@@ -1,0 +1,21 @@
+//! case: l9_6_9982
+//! doc: stdlib
+//! section: 9.6
+//! title: assigning through a string's read-only Range indexer is rejected
+//! rule: public pure readonly property [r: Range<int>]: string;
+//! cites: 9.6, 4.6, 23.4
+//! expect: reject
+//! diagnostic: read-only
+//! notes: Harvested from the #9402 review (r43-rev-m174-9402, probes a2_rej / a1_twins). The stdlib String
+//!   declares this member `readonly`, so it has a getter and no setter; the fixture has no other error
+//!   ground. Accepting twins: l9_6_9985 (a user property of the same name with a setter), l9_6_9986 (a
+//!   string-typed slot is assignable).
+module Conf;
+
+public class Program
+  public static method Main(): int
+    var s: string := "abc";
+    s[0..1] := "xy";
+    return 0;
+  end Main;
+end Program;
