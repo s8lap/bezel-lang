@@ -43668,9 +43668,24 @@ inline const ast::Expr* closureIdentityCallForwardedArg(
 //     collection still holds.
 //   * `returnTy` — the enclosing method's RETURN type: the slot a
 //     `return [f, g];` stores its literal into.
+//
+// fix #9458 (§28.9 / §27.6, v0.360): the third fact the closure walker
+// needs, for the same reason — it cannot reach the Emitter's own answer
+// for itself:
+//
+//   * `mixedBorrowArm` — "is `arm` the BORROW arm of the MIXED closure
+//     conditional `cond`?" (a conditional that mixes a +1 closure PRODUCER
+//     with a BORROW). The Emitter answers it with its OWN
+//     `isMixedArmClosureConditional`, the SAME predicate `lowerConditional`
+//     uses to RETAIN the borrow arm in its own block and the same predicate
+//     `isPlusOneClosureProducer` uses to call the merge a producer — so the
+//     walker's relief and the lowering's per-arm mint are driven by one
+//     question and cannot drift apart.
 struct ClosureSlotPolicy {
     std::function<bool(const sema::TypeRef*)> slotTakesRef;
     const sema::TypeRef* returnTy = nullptr;
+    std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>
+        mixedBorrowArm;
 };
 
 struct ClosureEscapeWalker {
@@ -45183,8 +45198,50 @@ struct ClosureEscapeWalker {
         // the parent position, so inherit `safeRead`.
         if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
             expr(c->condition.get(), /*safeRead=*/true);
-            expr(c->thenValue.get(), safeRead);
-            expr(c->elseValue.get(), safeRead);
+            // fix #9458 (§28.9 / §27.6, v0.360): the BORROW arm of a MIXED
+            // closure conditional is a SAFE read of the SOURCE.
+            //
+            // THE MIXED MERGE TAKES ITS OWN REFERENCE. #9257 (v0.359)
+            // NORMALIZES the mixed merge to +1: `lowerConditional` RETAINS the
+            // borrow arm IN ITS OWN BLOCK (the #1948 / #2200 per-arm mint the
+            // `string` result already uses), so the MERGE carries one reference
+            // of its own on EVERY path — the producer arm's fresh +1 on the
+            // producer path, the retained +1 on the borrow path — and the
+            // consumer discharges it once. The retain mints the MERGE's
+            // reference and leaves the SOURCE's own reference untouched, so
+            // the SOURCE still owns its cell and must still RELEASE it at its
+            // own scope end (§28.9: "the type's lifetime is managed by the
+            // runtime without user involvement", the closure object being
+            // released exactly once).
+            //
+            // WITHOUT THIS the borrow arm's read of the source read as a plain
+            // ESCAPE — the walker's LocalDecl arm walks a non-owned-alias
+            // initializer with `safeRead=false` and this arm inherits that into
+            // each branch — so the source's scope-end release was never armed
+            // and the source's own 64 B cell leaked, once per scope, on the
+            // borrow path (issue #9458: 199 allocations over 200 iterations of
+            // the issue's own repro, the program's OUTPUT correct).
+            //
+            // WHY IT IS SOUND. The relief is the OWNED-ALIAS relief's twin
+            // (the `ownedAliasDecls` arm of `stmt()`, below): a bind that
+            // takes a reference of its own does not spend the source's. Here
+            // the reference of its own is taken by the MERGE's per-arm retain,
+            // so the source's reference survives and the source releases it.
+            // The relief is asked only of the BORROW arm — the producer arm
+            // mints a fresh cell and never reads the source — and the
+            // predicate is the Emitter's own `isMixedArmClosureConditional`,
+            // the very question `lowerConditional` asks before it retains.
+            // A source that escapes for any OTHER reason (a lambda capture, a
+            // `return`, a field store) still escapes: this arm only decides
+            // whether THIS read spends the source's reference.
+            const bool thenBorrow =
+                slotPolicy && slotPolicy->mixedBorrowArm &&
+                slotPolicy->mixedBorrowArm(c, c->thenValue.get());
+            const bool elseBorrow =
+                slotPolicy && slotPolicy->mixedBorrowArm &&
+                slotPolicy->mixedBorrowArm(c, c->elseValue.get());
+            expr(c->thenValue.get(), thenBorrow ? true : safeRead);
+            expr(c->elseValue.get(), elseBorrow ? true : safeRead);
             return;
         }
         // `f is T` reads only.
@@ -47141,7 +47198,31 @@ void Emitter::collectClosureReleaseEligible(
                 (!collTy->genericArgs.empty()) ? collTy->genericArgs[0] : nullptr;
             return isFunctionElementSlotPaired(collTy, el);
         },
-        nullptr};
+        nullptr,
+        // fix #9458 (§28.9 / §27.6, v0.360): the third slot fact — the
+        // walker's MIXED-CONDITIONAL relief (the ConditionalExpr arm of
+        // `expr()`): is this arm the BORROW arm of a MIXED closure
+        // conditional? The Emitter answers it with its OWN
+        // `isMixedArmClosureConditional`, the SAME predicate `lowerConditional`
+        // asks before it RETAINS the borrow arm in its own block and the same
+        // predicate `isPlusOneClosureProducer` asks before it calls the merge
+        // a producer. So the walker's relief (the source keeps its own
+        // reference) and the lowering's per-arm mint (the merge takes a
+        // reference of its own) are driven by ONE question and cannot drift
+        // apart: a relief the mint does not honour would release a reference
+        // the merge still owns.
+        [this](const ast::ConditionalExpr* cond, const ast::Expr* arm) {
+            if (!cond || !arm) return false;
+            if (!isMixedArmClosureConditional(cond)) return false;
+            // The mixed conditional has exactly one producer arm; the other
+            // one is the BORROW arm `isMixedArmClosureConditional` retained
+            // in its own block.
+            const bool thenP =
+                isPlusOneClosureProducer(cond->thenValue.get());
+            const ast::Expr* borrowArm =
+                thenP ? cond->elseValue.get() : cond->thenValue.get();
+            return borrowArm == arm;
+        }};
     {
         const ast::Type* rtn = returnReprTypeNode();
         slotPolicy.returnTy = rtn ? ctx_.resolvedType(*rtn) : nullptr;
