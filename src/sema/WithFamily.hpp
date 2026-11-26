@@ -184,11 +184,33 @@ inline WithSourceKind withSourceKind(const TypeRef* rt) {
 // ("the replacement value must be assignable to the component's DECLARED
 // type") is checked against it.
 enum class BuiltinRecordComponentType {
-    String,  // `string`
-    Bool,    // `bool`
-    Int,     // `int`
-    Arg0,    // the record's FIRST type argument (`DictionaryEntry<K, V>`'s K)
-    Arg1,    // the record's SECOND type argument (`DictionaryEntry<K, V>`'s V)
+    String,       // `string`
+    Bool,         // `bool`
+    Int,          // `int`
+    Long,         // `long`
+    Arg0,         // the record's FIRST type argument (`DictionaryEntry<K, V>`'s K)
+    Arg1,         // the record's SECOND type argument (`DictionaryEntry<K, V>`'s V)
+    Arg0Nullable, // the record's FIRST type argument, NULLABLE (`Range<T>`'s `T?`)
+};
+
+// How a component's VALUE is carried in the record's runtime layout.
+//
+//   Slot       — the component's value IS the slot (the #9445 model: the
+//                record's slots ARE its declared components).
+//   SlotAbsent — the slot holds the value and a FLAGS bit beside it says
+//                whether the value is ABSENT (`Range<T>`'s open-ended sides —
+//                spec §16.3: "`Start` and `End` are nullable; a `null`
+//                endpoint indicates the range is open-ended on that side").
+//   FlagBit    — the component's value IS one bit of the flags slot
+//                (`Range<T>`'s `IsEndInclusive`).
+//   Computed   — the component is RECOMPUTED, not stored (stdlib §9.8:
+//                "`IsOpenEnded` and `IsEmpty` are recomputed"), so it has no
+//                backing storage and is NOT a `with` target (§9.5, #878).
+enum class BuiltinRecordComponentStorage {
+    Slot,
+    SlotAbsent,
+    FlagBit,
+    Computed,
 };
 
 // One DECLARED component of a built-in record: its name, the SLOT it occupies
@@ -198,6 +220,14 @@ struct BuiltinRecordComponent {
     std::string_view name;
     int slot;
     BuiltinRecordComponentType type;
+    // The slot the component's flags byte lives in (-1 when it has none).
+    int flagsSlot = -1;
+    // The bit within `flagsSlot` that carries the component's flag (-1 when it
+    // has none).
+    int flagsBit = -1;
+    // How the component's value is carried (the plain-slot model is `Slot`).
+    BuiltinRecordComponentStorage storage =
+        BuiltinRecordComponentStorage::Slot;
 };
 
 // stdlib §4.8 — `public record DictionaryEntry<K, V>(Key: K, Value: V);`
@@ -227,6 +257,41 @@ inline constexpr std::array<BuiltinRecordComponent, 5> kJsonOptionsComponents = 
     {"MaxDepth", 4, BuiltinRecordComponentType::Int},
 }};
 
+// spec §16.3 / stdlib §9.8 — `public record Range<T>: IEnumerable<T>`, whose
+// DECLARED auto-property surface is
+//
+//   public readonly property Start: T?;              // null if open-ended low
+//   public readonly property End: T?;                // null if open-ended high
+//   public readonly property Step: long;             // default 1; signed
+//   public readonly property IsEndInclusive: bool;   // true for `..`, false for `..<`
+//   public pure readonly property IsOpenEnded: bool; // RECOMPUTED
+//   public pure readonly property IsEmpty: bool;     // RECOMPUTED
+//
+// The runtime layout is `{i64 start, i64 end, i64 step, i8 flags}`
+// (LlvmBackend_impl.hpp's `rangeStructType`, §9.8/#499): each endpoint is its
+// T value sign-extended to i64, and the flags byte carries bit 0 =
+// IsEndInclusive, bit 1 = the start side is open, bit 2 = the end side is open
+// (LlvmBackend_Exprs.cpp's RangeExpr lowering, §16.3/§16.4/#8637).
+//
+// `IsOpenEnded` and `IsEmpty` are RECOMPUTED (stdlib §9.8: "`IsOpenEnded` and
+// `IsEmpty` are recomputed and therefore carry `pure` as the stated contract
+// of a runtime-provided body"), so they have no backing storage and are not
+// `with` targets (§9.5, #878).
+inline constexpr std::array<BuiltinRecordComponent, 6> kRangeComponents = {{
+    {"Start", 0, BuiltinRecordComponentType::Arg0Nullable, 3, 1,
+     BuiltinRecordComponentStorage::SlotAbsent},
+    {"End", 1, BuiltinRecordComponentType::Arg0Nullable, 3, 2,
+     BuiltinRecordComponentStorage::SlotAbsent},
+    {"Step", 2, BuiltinRecordComponentType::Long, -1, -1,
+     BuiltinRecordComponentStorage::Slot},
+    {"IsEndInclusive", 3, BuiltinRecordComponentType::Bool, 3, 0,
+     BuiltinRecordComponentStorage::FlagBit},
+    {"IsOpenEnded", -1, BuiltinRecordComponentType::Bool, -1, -1,
+     BuiltinRecordComponentStorage::Computed},
+    {"IsEmpty", -1, BuiltinRecordComponentType::Bool, -1, -1,
+     BuiltinRecordComponentStorage::Computed},
+}};
+
 // The DECLARED components of the built-in record `head`; empty when `head` is
 // not a built-in record whose copy the compiler mints.
 inline std::span<const BuiltinRecordComponent> builtinRecordComponents(
@@ -234,6 +299,7 @@ inline std::span<const BuiltinRecordComponent> builtinRecordComponents(
     if (head == "DictionaryEntry") return kDictionaryEntryComponents;
     if (head == "ExceptionInfo") return kExceptionInfoComponents;
     if (head == "JsonOptions") return kJsonOptionsComponents;
+    if (head == "Range") return kRangeComponents;
     return {};
 }
 
@@ -249,14 +315,28 @@ inline const BuiltinRecordComponent* builtinRecordComponent(
 // Does the compiler mint the §9.5 copy of this built-in record's storage?
 // The intrinsic span records (stdlib §3.3 / §4.14 / §4.15 — their copy is
 // minted from the shared `{ptr source, i32 start, i32 length}` struct, see
-// sema/SpanFamily.hpp) and the three families whose runtime layout is a plain
-// struct (the components table above).  A built-in record outside those — the
+// sema/SpanFamily.hpp) and the families whose runtime layout is a plain struct
+// (the components table above).  A built-in record outside those — the
 // §2.5 / §2.6 / §7.4 / §10.0 value family — has no copy yet, so a `with` over
 // it cannot be made.
 inline bool builtinRecordCopyMinted(const TypeRef* rt) {
     if (!isBuiltinRecordTypeRef(rt)) return false;
-    return isIntrinsicSpanRecord(rt) ||
-           !builtinRecordComponents(rt->headName()).empty();
+    // The table is keyed by the record's NAME — the synthetic symbol's name or
+    // the head name of a declaration-less Named TypeRef (`builtinRecordName`),
+    // never `rt->headName()` alone: `Range<T>` can resolve to the synthetic
+    // `builtinClassSym("Range")` (ModuleLoader.cpp's imported-name arm), whose
+    // TypeRef carries no AST node, so `headName()` reads empty there.
+    const std::string_view head = builtinRecordName(rt);
+    // The NULLABLE spelling of `Range<T>` keeps the honest decline.  A
+    // nullable source lowers to the tagged `{i8 hasValue, T}` carrier (§7.4),
+    // whose slots are the CARRIER's — while the §9.5 copy mints the RECORD's
+    // own slots — so the nullable copy is the #9445 nullable-carrier defect
+    // (filed separately, out of this lane's scope).  The plain-slot families
+    // reach that defect as the #9445 internal diagnostic; for `Range<T>`
+    // reaching it produced a copy whose `ToString` SEGFAULTS the compiler
+    // (measured), so the decline stands here instead.
+    if (head == "Range" && rt->nullable) return false;
+    return isIntrinsicSpanRecord(rt) || !builtinRecordComponents(head).empty();
 }
 
 }  // namespace bezel::sema

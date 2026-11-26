@@ -20670,6 +20670,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     return ctx_.primitiveTypeRef(PrimitiveType::Bool);
                 case sema::BuiltinRecordComponentType::Int:
                     return ctx_.primitiveTypeRef(PrimitiveType::Int);
+                case sema::BuiltinRecordComponentType::Long:
+                    return ctx_.primitiveTypeRef(PrimitiveType::Long);
                 case sema::BuiltinRecordComponentType::Arg0:
                     return (rt && rt->genericArgs.size() > 0)
                                ? rt->genericArgs[0]
@@ -20678,6 +20680,16 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     return (rt && rt->genericArgs.size() > 1)
                                ? rt->genericArgs[1]
                                : nullptr;
+                case sema::BuiltinRecordComponentType::Arg0Nullable: {
+                    // `Range<T>`'s `Start: T?` / `End: T?` (stdlib §9.8) —
+                    // the NULLABLE form of the record's first type argument.
+                    if (!rt || rt->genericArgs.empty()) return nullptr;
+                    TypeRef* arg = rt->genericArgs[0];
+                    if (!arg) return nullptr;
+                    TypeRef* nn = ctx_.makeTypeRef(*arg);
+                    nn->nullable = true;
+                    return nn;
+                }
             }
             return nullptr;
         };
@@ -20805,7 +20817,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // and §5.1's replacement-value rule apply to them exactly as
                 // they apply to a user record's.
                 if (builtinRecordSrc) {
-                    const std::string_view head = srcTy->headName();
+                    const std::string_view head = builtinRecordName(srcTy);
                     const sema::BuiltinRecordComponent* comp =
                         sema::builtinRecordComponent(head, ia.name);
                     if (!comp) {
@@ -20818,6 +20830,23 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                             "` — `with` targets must be positional-field "
                             "properties, auto-properties, or public fields "
                             "(§9.5, #876)");
+                        continue;
+                    }
+                    if (comp->storage ==
+                        sema::BuiltinRecordComponentStorage::Computed) {
+                        // §9.5 / #878: a COMPUTED property has no backing
+                        // storage and is not a valid `with` target — the
+                        // USER-record path's own wording (the `with` arm's
+                        // `isAutoPropertyStorageSymbol` arm).  `Range<T>`'s
+                        // `IsOpenEnded` / `IsEmpty` are recomputed (stdlib
+                        // §9.8), so they are rejected here exactly as a user
+                        // record's computed property is.
+                        ctx_.diagnostics().report(
+                            Severity::Error, valLoc,
+                            "`" + std::string(ia.name) + "` is a computed "
+                            "property and cannot be a `with` target — `with` "
+                            "requires backing storage (auto-property) "
+                            "(§9.5, #878)");
                         continue;
                     }
                     // §5.1 / #875: the replacement value must be assignable to

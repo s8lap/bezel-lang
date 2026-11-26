@@ -6469,6 +6469,15 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
     // slots ARE its DECLARED components (the slot order is the declaration
     // order), so the copy is the source's slots with the NAMED ones
     // replaced — no constructor is invoked.
+    //
+    // fix #9473 (§9.5, §16.3, v0.360): `Range<T>` (spec §16.3 / stdlib §9.8)
+    // joins them — a compiler-INTRINSIC record whose layout is
+    // `{i64 start, i64 end, i64 step, i8 flags}` (rangeStructType, §9.8/#499).
+    // Its slots are NOT its declared components one-for-one: the two
+    // endpoints are stored as `i64` slots with an OPEN-ENDED flag bit beside
+    // them, and `IsEndInclusive` IS a flag bit.  The components table's
+    // per-component `storage` says which shape each component has, so the
+    // copy below mints all three shapes from the same spill-and-re-store.
     if (!sema::isIntrinsicSpanRecord(rt) && sema::builtinRecordCopyMinted(rt)) {
         llvm::Type* rtTy = lowerTypeRef(rt);
         auto* bst = llvm::dyn_cast<llvm::StructType>(rtTy);
@@ -6497,13 +6506,49 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
         // The copy: the source's own slots, with the named ones replaced.
         llvm::Value* base = entryAlloca(bst);
         builder_.CreateStore(payload, base);
+        // The record's FLAGS byte — `Range<T>`'s `IsEndInclusive` bit and its
+        // two open-ended-side bits (spec §16.3: "`Start` and `End` are
+        // nullable; a `null` endpoint indicates the range is open-ended on that
+        // side"; stdlib §9.8's `IsEndInclusive`).  It is loaded ONCE, amended
+        // by each replacement, and stored once, so two replacements of the
+        // same record cannot lose each other's bit.
+        llvm::Value* flagsVal = nullptr;
+        int flagsSlotIdx = -1;
+        auto loadFlags = [&](int fslot) -> llvm::Value* {
+            if (!flagsVal) {
+                flagsSlotIdx = fslot;
+                flagsVal = builder_.CreateLoad(
+                    bst->getElementType(fslot),
+                    builder_.CreateStructGEP(bst, base, fslot), "with.flags");
+            }
+            return flagsVal;
+        };
+        // Set (cond true) or clear (cond false) one flag bit.
+        auto setFlagBit = [&](int fslot, int bit, llvm::Value* cond) {
+            llvm::Value* f = loadFlags(fslot);
+            llvm::Value* mask =
+                llvm::ConstantInt::get(f->getType(), 1u << bit);
+            llvm::Value* notMask =
+                builder_.CreateNot(mask, "with.flag.notmask");
+            flagsVal = builder_.CreateSelect(
+                cond, builder_.CreateOr(f, mask, "with.flag.set"),
+                builder_.CreateAnd(f, notMask, "with.flag.clear"),
+                "with.flags");
+        };
         for (const auto& a : we.assigns) {
             if (!a.value) continue;
             const sema::BuiltinRecordComponent* comp =
-                sema::builtinRecordComponent(rt->headName(), a.name);
+                sema::builtinRecordComponent(sema::builtinRecordName(rt),
+                                             a.name);
             // §9.5 / #876: a name the record does not declare is rejected at
             // sema; there is no slot to store it into, so it is skipped here.
             if (!comp) continue;
+            // §9.5 / #878: a COMPUTED component (`Range<T>`'s `IsOpenEnded` /
+            // `IsEmpty`) has no backing storage; sema rejected it, so there
+            // is nothing to store.
+            if (comp->storage ==
+                sema::BuiltinRecordComponentStorage::Computed)
+                continue;
             llvm::Value* v = lowerExpr(*a.value);
             if (!v) {
                 // #1386: ICE — lowerExpr returned null for a with-expression
@@ -6515,19 +6560,110 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                     "field/property replacement value — #1386");
                 continue;
             }
-            llvm::Value* slot =
-                builder_.CreateStructGEP(bst, base, comp->slot);
             llvm::Type* slotTy = bst->getElementType(comp->slot);
+            if (comp->storage ==
+                sema::BuiltinRecordComponentStorage::FlagBit) {
+                // The component's value IS one bit of the flags slot
+                // (`Range<T>`'s `IsEndInclusive` — spec §16.3 / stdlib §9.8).
+                if (!v->getType()->isIntegerTy()) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, a.value->span.begin,
+                        "internal: the `with` replacement value for `" +
+                            std::string(comp->name) +
+                            "` does not lower to the component's declared type — "
+                            "#9473");
+                    continue;
+                }
+                llvm::Value* on = builder_.CreateICmpNE(
+                    v, llvm::ConstantInt::get(v->getType(), 0),
+                    "with.flag.truth");
+                setFlagBit(comp->flagsSlot, comp->flagsBit, on);
+                continue;
+            }
             // The replacement value's DECLARED type is checked at sema
             // (§5.1), so only the WIDTH can differ here — an integer value
             // landing in an integer slot of another width.
-            if (v->getType() != slotTy && v->getType()->isIntegerTy() &&
-                slotTy->isIntegerTy()) {
-                const unsigned vb = v->getType()->getIntegerBitWidth();
-                const unsigned sb = slotTy->getIntegerBitWidth();
-                v = sb > vb ? builder_.CreateSExt(v, slotTy)
-                            : builder_.CreateTrunc(v, slotTy);
-            } else if (v->getType() != slotTy) {
+            auto coerceToSlot = [&](llvm::Value* x) -> llvm::Value* {
+                if (x->getType() == slotTy) return x;
+                if (x->getType()->isIntegerTy() && slotTy->isIntegerTy()) {
+                    const unsigned vb = x->getType()->getIntegerBitWidth();
+                    const unsigned sb = slotTy->getIntegerBitWidth();
+                    return sb > vb ? builder_.CreateSExt(x, slotTy)
+                                   : builder_.CreateTrunc(x, slotTy);
+                }
+                return nullptr;
+            };
+            llvm::Value* slot =
+                builder_.CreateStructGEP(bst, base, comp->slot);
+            if (comp->storage ==
+                sema::BuiltinRecordComponentStorage::SlotAbsent) {
+                // The component's value is the slot, and the FLAGS bit beside
+                // it says whether the value is ABSENT (`Range<T>`'s
+                // open-ended sides — spec §16.3: "`Start` and `End` are
+                // nullable; a `null` endpoint indicates the range is
+                // open-ended on that side").
+                llvm::Value* present = nullptr;
+                llvm::Value* val = v;
+                auto* vst = llvm::dyn_cast<llvm::StructType>(v->getType());
+                if (v->getType()->isPointerTy()) {
+                    // The `null` literal (§7.4) — the endpoint is ABSENT.
+                    present = builder_.getFalse();
+                    val = nullptr;
+                } else if (vst && vst->getNumElements() == 2 &&
+                           vst->getElementType(0)->isIntegerTy() &&
+                           vst->getElementType(1)->isIntegerTy()) {
+                    // The §7.4 NULLABLE carrier `{i8 hasValue, T}`.
+                    llvm::Value* has =
+                        builder_.CreateExtractValue(v, {0u}, "with.absent.has");
+                    present = builder_.CreateICmpNE(
+                        has, llvm::ConstantInt::get(has->getType(), 0),
+                        "with.absent.present");
+                    val = builder_.CreateExtractValue(v, {1u},
+                                                      "with.absent.val");
+                } else {
+                    present = builder_.getTrue();
+                }
+                if (!slotTy->isIntegerTy()) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, a.value->span.begin,
+                        "internal: the `with` replacement value for `" +
+                            std::string(comp->name) +
+                            "` does not lower to the component's declared type — "
+                            "#9473");
+                    continue;
+                }
+                llvm::Value* coerced =
+                    val ? coerceToSlot(val) : llvm::ConstantInt::get(slotTy, 0);
+                if (!coerced) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, a.value->span.begin,
+                        "internal: the `with` replacement value for `" +
+                            std::string(comp->name) +
+                            "` does not lower to the component's declared type — "
+                            "#9473");
+                    continue;
+                }
+                // An ABSENT value stores the slot's ZERO and raises the
+                // open-ended bit; a present one stores the value and clears
+                // it.  The construction convention is the same one the range
+                // expression's own lowering uses (LlvmBackend_Exprs.cpp's
+                // RangeExpr arm: "flags: bit 0 = IsEndInclusive; bit 1 =
+                // startOpen; bit 2 = endOpen"), and the endpoint is stored
+                // SIGN-EXTENDED to i64 — the same convention, so a narrow
+                // unsigned T round-trips through the truncation the endpoint
+                // READ applies (§16.3 / #8637).
+                llvm::Value* stored = builder_.CreateSelect(
+                    present, coerced, llvm::ConstantInt::get(slotTy, 0),
+                    "with.absent.slot");
+                builder_.CreateStore(stored, slot);
+                setFlagBit(comp->flagsSlot, comp->flagsBit,
+                           builder_.CreateNot(present, "with.absent.open"));
+                continue;
+            }
+            // The plain-slot model (the #9445 shape): the component's value
+            // IS the slot.
+            llvm::Value* coerced = coerceToSlot(v);
+            if (!coerced) {
                 ctx_.diagnostics().report(
                     Severity::Error, a.value->span.begin,
                     "internal: the `with` replacement value for `" +
@@ -6541,7 +6677,13 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
             // records are always borrows") and has no disposer — a plain
             // store, no retain (the same treatment the user-record path
             // gives).
-            builder_.CreateStore(v, slot);
+            builder_.CreateStore(coerced, slot);
+        }
+        // The amended flags byte (a replacement that touched one).
+        if (flagsVal) {
+            builder_.CreateStore(
+                flagsVal,
+                builder_.CreateStructGEP(bst, base, flagsSlotIdx));
         }
         llvm::Value* recCopy = builder_.CreateLoad(bst, base, "with.copy");
         if (nullableBuiltinRecord && nullableTag) {
