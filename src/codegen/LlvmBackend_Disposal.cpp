@@ -10520,6 +10520,252 @@ bool Emitter::unboundOwningChoiceTemp(const ast::Expr* e,
 }
 
 
+// fix #9517 (§28.3 / §28.9 / §21.9 / §17.13, v0.360): is `e`, of static type
+// `rt`, a DISCARDED value-shaped temporary whose runtime-managed payload the
+// discarded value PROVABLY OWNS?
+//
+// THE DEFECT (issue #9517). A `record` or a copyable `choice` VALUE holds no
+// disposer of its own (§9.7: "a record has no disposer"), but its `string`
+// component is a RUNTIME-MANAGED reference (§28.9) and the construction
+// site's store is a BARE store — the record/choice ALIASES the +1 the
+// argument producer minted, so the +1 is the VALUE's to discharge. BOUND, the
+// value's scope-end pass discharges it (the `recordStringFields` /
+// `valueLikeChoiceStrRelease` Disposals). DISCARDED, there is no scope: the
+// value is dropped on the floor and NOTHING released its payload —
+// MEASURED on r30-c1 @ 9a91d6792, 200 iterations: "7600 byte(s) leaked in 400
+// allocation(s)" for `Shape.Named("p" + (i + 1000).ToString());` as a bare
+// expression statement, for the `_ :=` spelling of the same shape, and for
+// `new N("p" + (i + 1000).ToString(), 30);`. The BOUND twins of all three
+// are clean (0 B), which is the asymmetry that identifies the defect.
+//
+// THE GATE. Three admitted shapes, and every one of them must PROVE the
+// payload is the discarded value's own:
+//
+//  * a `new` construction of a RECORD whose every string positional argument
+//    is a +1 producer or a literal — `isFreshRecordConstructionOfExactType`
+//    (the #2448 gate), the SAME gate the BOUND record local's
+//    `recordStringFields` registration reads, so the two positions cannot
+//    disagree about which construction is fresh;
+//  * a CASE construction of a COPYABLE choice whose every string payload
+//    argument is a +1 producer or a literal — `isFreshChoiceCaseConstruction`
+//    below, the choice-side twin of the same proof (the BOUND choice local's
+//    `valueLikeChoiceStrRelease` registration reads the same question in
+//    `valueLikeChoiceLocalMintsStringPayload`);
+//  * a CALL to a PROVABLY-FRESH record factory — one that MINTS the payload
+//    itself. The factory-parameter PASSTHROUGH (`Wrap(s: string): P return
+//    new P(s); end Wrap;`) is EXCLUDED: there the construction aliases the
+//    CALLER's string, and the caller discharges its own argument reference
+//    (the `calleeReturnMayAliasArgUnretained` suppression), so releasing the
+//    discarded value's payload would free the same string twice.
+//
+// WHAT IS EXCLUDED, and why each exclusion is the SAFE direction:
+//  * a BORROW argument (a local, a parameter, a field read): the
+//    construction ALIASES the source's string (the §35.3 / #4254 bare store)
+//    and no retain is taken at the discard position (the retain is armed only
+//    for an ARMED bound local), so the SOURCE owns the reference and the
+//    discarded value must not release it — a double free;
+//  * a borrowed FIELD READ of a record/choice value (`h.V;`): the value is a
+//    borrow of the field's storage (§28.3 K1.5), owned by the field — the
+//    same exclusion `unboundOwningChoiceTemp` makes;
+//  * an OWNING choice: its `owned` payloads are discharged by the
+//    owning-choice arm (the `unboundOwningChoiceTemp` sibling), which is a
+//    different walk (§35.4's active-case disposal) and must not be doubled;
+//  * a BORROW-BEARING choice: it owns nothing.
+Emitter::DiscardedValueShapedTemp
+Emitter::classifyDiscardedValueShapedTemp(const ast::Expr* e,
+                                          const sema::TypeRef* rtIn) {
+    if (!e || !rtIn) return DiscardedValueShapedTemp::None;
+    const sema::TypeRef* rt = resolveTypeParamRef(rtIn);
+    if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
+        !rt->declaration)
+        return DiscardedValueShapedTemp::None;
+    const sema::TypeSymbol* ts = rt->declaration;
+    if (ts->kind == ast::TypeDeclKind::Record) {
+        // The record must OWN a string somewhere (directly or through a
+        // nested record / choice / inline-array component) — otherwise there
+        // is no payload to release.
+        if (!recordHasStringFields(rt)) return DiscardedValueShapedTemp::None;
+        if (auto* ne = dynamic_cast<const ast::NewExpr*>(e)) {
+            // The `new` construction of EXACTLY this record type, proven
+            // fresh by the #2448 gate.
+            if (!isFreshRecordConstructionOfExactType(ne, ts))
+                return DiscardedValueShapedTemp::None;
+            return DiscardedValueShapedTemp::Record;
+        }
+        if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (!call->callee) return DiscardedValueShapedTemp::None;
+            auto* ms = dynamic_cast<const sema::MethodSymbol*>(
+                ctx_.exprSymbol(*call->callee));
+            if (!ms) return DiscardedValueShapedTemp::None;
+            // A provably-fresh factory that MINTS its own payload (no
+            // factory-parameter passthrough) — see the gate comment above.
+            if (!isProvablyFreshRecordFactoryMethod(
+                    ms, ts, /*admitThisPassthrough=*/false,
+                    /*admitFactoryParamPassthrough=*/false))
+                return DiscardedValueShapedTemp::None;
+            return DiscardedValueShapedTemp::Record;
+        }
+        return DiscardedValueShapedTemp::None;
+    }
+    if (ts->kind == ast::TypeDeclKind::Choice) {
+        // Only a COPYABLE (value-like) choice: an OWNING choice's `owned`
+        // payloads belong to the owning-choice walk, and a BORROW-BEARING
+        // choice owns nothing.
+        auto verdict = common::classifyChoiceType(rt, ctx_);
+        if (!verdict || *verdict != common::ChoiceClassification::ValueLike)
+            return DiscardedValueShapedTemp::None;
+        if (!choiceHasStringFields(ts)) return DiscardedValueShapedTemp::None;
+        if (!isFreshChoiceCaseConstruction(e, rt, ts))
+            return DiscardedValueShapedTemp::None;
+        return DiscardedValueShapedTemp::Choice;
+    }
+    return DiscardedValueShapedTemp::None;
+}
+
+
+// fix #9517 (§28.3 / §28.9 / §35.3 / §35.4, v0.360): is `e` a CHOICE-CASE
+// CONSTRUCTION of `choiceTs` (instantiated at `rt`) whose payload the
+// constructed value PROVABLY OWNS?
+//
+// THE SHAPE. §35.3's case construction (`Outcome.Fetched(new Widget())`) is
+// a CallExpr whose callee resolves to a `ChoiceCaseSymbol`. The payload
+// arguments are bound to the case's payload fields POSITIONALLY (§35.1: "a
+// payload field is never `ref` / `out` / `scoped`", so every payload argument
+// is a by-value position).
+//
+// THE PROOF, per payload field:
+//  * a `string` field: its argument must be a +1 producer (a concatenation,
+//    an interpolation, a range slice — `isPlusOneStringProducer`) or a
+//    string LITERAL (a sentinel global: `bz_string_release` is a no-op on
+//    it). A BORROW argument (a local, a parameter, a field read) DISQUALIFIES
+//    the shape: the §35.3 construction stores it RAW (no retain at the
+//    discard position — the retain is armed only for an ARMED bound local,
+//    #6170), so the SOURCE still owns that reference and releasing it here
+//    would free a string the source's own scope-end release also frees —
+//    a double free. This is the choice-side twin of the record gate
+//    `isFreshRecordConstructionOfExactType`'s string arm;
+//  * a nested RECORD field: the argument must itself be a fresh record
+//    construction (the same proof, recursively);
+//  * a nested CHOICE field: the argument must itself be a fresh case
+//    construction (the same proof, recursively).
+//
+// POSITIONAL ARGUMENTS ONLY: the payload↔argument mapping below is by
+// position, and a §22.5 named-argument reorder would break it, so a
+// named-argument call is declined (the safe direction — a leak, never a
+// wrong release).
+bool Emitter::isFreshChoiceCaseConstruction(const ast::Expr* e,
+                                            const sema::TypeRef* rt,
+                                            const sema::TypeSymbol* choiceTs) {
+    if (!e || !rt || !choiceTs) return false;
+    auto* call = dynamic_cast<const ast::CallExpr*>(e);
+    if (!call || !call->callee) return false;
+    auto* cc = dynamic_cast<sema::ChoiceCaseSymbol*>(
+        ctx_.exprSymbol(*call->callee));
+    if (!cc || !cc->caseDecl) return false;
+    for (const auto& a : call->args)
+        if (!a.name.empty()) return false;  // positional only — see above
+    if (call->args.size() != cc->caseDecl->payload.size()) return false;
+    for (std::size_t i = 0; i < cc->caseDecl->payload.size(); ++i) {
+        const ast::Param& pf = cc->caseDecl->payload[i];
+        if (!pf.type) continue;
+        // fix #2115 / #3945: resolve the payload type through the
+        // instantiation's generic arguments (`substitutedChoicePayloadType`),
+        // so a generic payload declared as the bare `T` is classified at its
+        // concrete instantiation — the same resolution the BOUND choice
+        // local's gate (`valueLikeChoiceLocalMintsStringPayload`) reads.
+        const sema::TypeRef* ft =
+            common::substitutedChoicePayloadType(pf, choiceTs, rt, ctx_);
+        if (!ft) continue;
+        const ast::Expr* arg =
+            (i < call->args.size() && call->args[i].value)
+                ? call->args[i].value.get()
+                : nullptr;
+        if (!arg) return false;  // under-bound — defensive (sema rejects)
+        if (ft->kind == sema::TypeRef::Kind::Primitive &&
+            ft->primitive == sema::PrimitiveType::String) {
+            bool isLiteral = dynamic_cast<const ast::StringLiteralExpr*>(arg) ||
+                             dynamic_cast<const ast::VerbatimStringExpr*>(arg);
+            if (!isLiteral && !isPlusOneStringProducer(arg)) return false;
+            continue;
+        }
+        if (!ft->nullable && ft->kind == sema::TypeRef::Kind::Named &&
+            ft->declaration &&
+            ft->declaration->kind == ast::TypeDeclKind::Record) {
+            if (!isFreshRecordConstructionOfExactType(arg, ft->declaration))
+                return false;
+            continue;
+        }
+        if (!ft->nullable && ft->kind == sema::TypeRef::Kind::Named &&
+            ft->declaration &&
+            ft->declaration->kind == ast::TypeDeclKind::Choice) {
+            if (!isFreshChoiceCaseConstruction(arg, ft, ft->declaration))
+                return false;
+            continue;
+        }
+    }
+    return true;
+}
+
+
+// fix #9517 (§28.3 / §28.9 / §9.7 / §35.4, v0.360): emit the end-of-
+// statement release of a DISCARDED value-shaped temporary's runtime-managed
+// payload.
+//
+// The two releases are the SAME walks the BOUND positions use, so the
+// discarded and the bound value are discharged identically:
+//  * a RECORD: the `recordStringFields` Disposal →
+//    `emitRecordStringFieldReleases` (the arbitrary-depth walker: the
+//    record's own string storage members, plus a nested record / choice /
+//    inline-array component's, each released and nulled);
+//  * a COPYABLE CHOICE: the `choiceStringFields` Disposal →
+//    `emitChoiceStringFieldReleases` (the tag-switched walker: the ACTIVE
+//    case's string payload fields, plus a nested record / choice payload's).
+//
+// The value is a VALUE (a struct), so it is spilled to an entry alloca
+// first — the shape the §35.5 scrutinee temporary and the owning-choice
+// temporary use.
+//
+// EXACTLY ONCE. The release fires on the discard's own one-entry dispose
+// scope, so it runs on the statement's normal edge (and on the unwind edge,
+// if a later cleanup in the same statement throws). The disposed value is a
+// FRESH production whose payload the construction site transferred to it
+// (the gate above), so nothing else owns those references: no leak, no
+// double free. The one-entry scope is opened AFTER the lower, for #3293's
+// reason (opening it first would RE-HOME every disposal the expression's own
+// lowering pushes onto `disposeStack_.back()` into this statement scope).
+void Emitter::emitDiscardedValueShapedTempRelease(
+        DiscardedValueShapedTemp kind, llvm::Value* v,
+        const sema::TypeRef* rtIn) {
+    if (kind == DiscardedValueShapedTemp::None || !v) return;
+    const sema::TypeRef* rt = resolveTypeParamRef(rtIn);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
+        return;
+    const sema::TypeSymbol* ts = rt->declaration;
+    if (kind == DiscardedValueShapedTemp::Record &&
+        ts->kind != ast::TypeDeclKind::Record)
+        return;
+    if (kind == DiscardedValueShapedTemp::Choice &&
+        ts->kind != ast::TypeDeclKind::Choice)
+        return;
+    disposeStack_.emplace_back();
+    llvm::AllocaInst* slot = entryAlloca(v->getType());
+    builder_.CreateStore(v, slot);
+    Disposal d{slot, ts};
+    if (kind == DiscardedValueShapedTemp::Record) {
+        d.recordStringFields = true;
+        // fix #3945: the per-instantiation TypeRef, not the bare TypeSymbol —
+        // a bare-type-parameter component needs the substitution at release
+        // time.
+        d.clsRef = rt;
+    } else {
+        d.choiceStringFields = true;
+    }
+    disposeStack_.back().push_back(d);
+    emitDisposals(disposeStack_.back());
+    disposeStack_.pop_back();
+}
+
+
 // fix #4609 / §35.5 *The owning match* (v0.306): the SECOND announcing
 // scrutinee form — "a named owned binding under an explicit scrutinee
 // transfer marker — `case move outcome of …`, the scrutinee an

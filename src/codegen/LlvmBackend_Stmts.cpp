@@ -5698,6 +5698,53 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             }
             return diverged_;
         }
+        // fix #9517 (§28.3 / §28.9 / §21.9, v0.360): a DISCARDED value-shaped
+        // TEMPORARY — a `record` or a copyable `choice` CONSTRUCTION whose
+        // runtime-managed payload the value owns — leaked that payload.
+        //
+        // §21.9: "An expression statement whose result is a non-`()` type is
+        // permitted but the compiler emits a warning: the result is silently
+        // discarded" — and §28.3 K8 fixes the boundary: "in an expression
+        // statement, 'end of the full expression' and 'end of the statement'
+        // coincide", so the temporary is discharged AT THE END OF THIS
+        // STATEMENT. §28.9: the `string` component is a runtime-managed
+        // reference and §9.7: the record has no disposer of its own — so the
+        // discharge has to come from the temporary's own end-of-statement
+        // release. The construction site's store is a BARE store (the +1 the
+        // argument producer minted is ALIASED, not copied), so the payload's
+        // reference is the discarded value's to give back.
+        //
+        // MEASURED on this fix's base (r30-c1 @ 9a91d6792), 200 iterations
+        // under LeakSanitizer:
+        //   `Shape.Named("p" + (i + 1000).ToString());`
+        //       → "7600 byte(s) leaked in 400 allocation(s)";
+        //   `new N("p" + (i + 1000).ToString(), 30);`
+        //       → the same;
+        //   the BOUND twins (`var s := Shape.Named(...);`,
+        //   `var r := new N(...);`) → 0 B. The asymmetry is the defect: the
+        //   BOUND value's scope-end pass discharges its payload, the
+        //   DISCARDED value has no scope and nothing discharged it.
+        //
+        // THE GATE is `classifyDiscardedValueShapedTemp` (LlvmBackend_
+        // Disposal.cpp) — the SAME freshness proof the BOUND positions read
+        // (`isFreshRecordConstructionOfExactType` for a record,
+        // `isFreshChoiceCaseConstruction` for a choice, the provably-fresh
+        // factory for a call), so the two positions cannot disagree about
+        // which construction owns its payload. A BORROW argument, a borrowed
+        // field read, an owning choice and a borrow-bearing choice are all
+        // EXCLUDED — releasing those would be a double free, never a leak
+        // fix (the gate's own comment lists each exclusion).
+        if (es->expr) {
+            const sema::TypeRef* esRt = ctx_.exprType(*es->expr);
+            const auto kind =
+                classifyDiscardedValueShapedTemp(es->expr.get(), esRt);
+            if (kind != DiscardedValueShapedTemp::None) {
+                llvm::Value* v = lowerExpr(*es->expr);
+                if (!diverged_ && v)
+                    emitDiscardedValueShapedTempRelease(kind, v, esRt);
+                return diverged_;
+            }
+        }
         // fix #2728 / §32.6 + §28.3 + §21.9 (v0.240): a BARE FFI-buffer factory
         // statement — `CString.From(s);` on a line of its own — mints a malloc'd
         // buffer the Bezel side owns (§32.6: "The `CString` class is for
@@ -5903,6 +5950,15 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     }
     if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
         if (ds->value) {
+            // fix #9517 (§28.3 / §28.9 / §17.13, v0.360): the DISCARD's own
+            // value-shaped-TEMPORARY classification, computed ONCE here (the
+            // `else if` chain below reads it) — a `record` or a copyable
+            // `choice` CONSTRUCTION whose runtime-managed payload the
+            // discarded value owns. See the arm that uses it for the gate and
+            // the measurement.
+            const DiscardedValueShapedTemp vShape =
+                classifyDiscardedValueShapedTemp(ds->value.get(),
+                                                 ctx_.exprType(*ds->value));
             if (ds->discardOutOwnedVar) {
                 // fix #1892 / §17.13 / §28.5: FIRST, an announced-consume discard
                 // of a named owning-COLLECTION local (OwningArray/OwningDictionary/
@@ -6439,6 +6495,41 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     emitDisposals(disposeStack_.back());
                     disposeStack_.pop_back();
                 }
+            } else if (vShape != DiscardedValueShapedTemp::None) {
+                // fix #9517 (§28.3 / §28.9 / §17.13, v0.360): the DISCARD
+                // spelling `_ := expression;` of a value-shaped TEMPORARY —
+                // a `record` or a copyable `choice` CONSTRUCTION — leaked the
+                // temporary's runtime-managed payload, exactly as the bare
+                // expression-statement spelling did (the ExpressionStmt arm
+                // above). §17.13 is the discard's own rule ("the discard form
+                // `_ := expr;` disposes the value at the end of the discard
+                // statement"), and §21.9's warning NAMES this spelling as the
+                // remedy for the bare statement's discarded result — so the
+                // remedy leaked exactly as much as the disease.
+                //
+                // MEASURED on this fix's base (r30-c1 @ 9a91d6792), 200
+                // iterations under LeakSanitizer:
+                //   `_ := Shape.Named("p" + (i + 1000).ToString());`
+                //       → "7600 byte(s) leaked in 400 allocation(s)";
+                //   the BOUND twin (`var s := Shape.Named(...);`) → 0 B.
+                //
+                // THE GATE is `classifyDiscardedValueShapedTemp` — the same
+                // freshness proof the bare-statement arm and the BOUND
+                // positions read, so a shape that is released here is released
+                // for the same reason there. A BORROW argument, a borrowed
+                // field read, an owning choice and a borrow-bearing choice
+                // are EXCLUDED (releasing those would be a double free).
+                //
+                // NOT A DOUBLE FREE: the discarded value is a FRESH
+                // production whose payload the construction site transferred
+                // to it (the gate proves every string argument is a +1
+                // producer or a literal), so nothing else owns those
+                // references.
+                // per §17.13, §28.3, §28.9
+                const sema::TypeRef* vkRt = ctx_.exprType(*ds->value);
+                llvm::Value* v = lowerExpr(*ds->value);
+                if (!diverged_ && v)
+                    emitDiscardedValueShapedTempRelease(vShape, v, vkRt);
             } else {
                 // §17.13 / stdlib §5 / §28 (#1015): a discard of a FRESH-ownerless
                 // collection materializer (`_ := items.ToArray()` / `.Sorted()` /

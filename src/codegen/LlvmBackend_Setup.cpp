@@ -53186,7 +53186,7 @@ bool Emitter::isFreshRecordConstructionOfExactType(
 // remains a follow-up, out of this fix's scope — see the commit message.)
 bool Emitter::isProvablyFreshRecordFactoryMethod(
         const sema::MethodSymbol* ms, const sema::TypeSymbol* recTs,
-        bool admitThisPassthrough) const {
+        bool admitThisPassthrough, bool admitFactoryParamPassthrough) const {
     if (!ms || !recTs) return false;
     // fix #3645 (§9.7 / §28.9 / §2.8.3 rule 4, v0.286): `ms->decl` is no
     // longer null for an imported method that returns a record class — the
@@ -53212,8 +53212,23 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
         // OTHER caller of that predicate (the #4237 nested-record
         // recursion inside it, the #2866/#4253 direct-NewExpr admissions,
         // boxValueNeedsStringRetain) omits it and is unaffected.
-        return isFreshRecordConstructionOfExactType(md->exprBody.get(), recTs,
-                                                      ms, admitThisPassthrough);
+        //
+        // fix #9517: `admitFactoryParamPassthrough` decides whether `ms` is
+        // threaded through at all. The factory's OWN parameter read once into
+        // the construction is a PASSTHROUGH — the construction ALIASES the
+        // caller's string — and the alias is sound only where the CALLER
+        // keeps the reference: the caller-side `calleeReturnMayAliasArgUnre-
+        // tained` suppression withholds the caller's own release, so the
+        // bound local's scope-end release is the single one. A DISCARDED
+        // value has no such local: the caller discharges its own argument
+        // reference, so the discarded value's payload must NOT be released
+        // (a double free). Passing `nullptr` as the enclosing factory
+        // disables the passthrough arm outright (it requires a non-null
+        // enclosing factory), admitting only a factory that MINTS its own
+        // payload.
+        return isFreshRecordConstructionOfExactType(
+            md->exprBody.get(), recTs,
+            admitFactoryParamPassthrough ? ms : nullptr, admitThisPassthrough);
     }
     if (md->bodyKind == ast::MethodBodyKind::Block) {
         // fix #3745 / §9.7 / §28.9 (v0.286): also admit the two-statement
@@ -53235,9 +53250,12 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
             if (!rs) return false;
             // fix #4295: `ms` threaded through — see the expression-bodied
             // arm above.
-            return isFreshRecordConstructionOfExactType(rs->value.get(),
-                                                          recTs, ms,
-                                                          admitThisPassthrough);
+            // fix #9517: `admitFactoryParamPassthrough` — see the
+            // expression-bodied arm above.
+            return isFreshRecordConstructionOfExactType(
+                rs->value.get(), recTs,
+                admitFactoryParamPassthrough ? ms : nullptr,
+                admitThisPassthrough);
         }
         if (md->stmts.size() == 2) {
             // fix #3591 (LOCALDECL-ONLY WALKER RATCHET): the prior shape
@@ -53267,8 +53285,12 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
             // Initializer must be a provably-fresh construction of recTs.
             // fix #4295: `ms` threaded through — see the expression-bodied
             // arm above.
-            if (!isFreshRecordConstructionOfExactType(view.init, recTs, ms,
-                                                      admitThisPassthrough))
+            // fix #9517: `admitFactoryParamPassthrough` — see the
+            // expression-bodied arm above.
+            if (!isFreshRecordConstructionOfExactType(
+                    view.init, recTs,
+                    admitFactoryParamPassthrough ? ms : nullptr,
+                    admitThisPassthrough))
                 return false;
             // Return value must be a bare-identifier read of THAT local —
             // not a field access, member call, indexer, or any other

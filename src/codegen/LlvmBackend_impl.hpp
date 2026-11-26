@@ -18679,9 +18679,21 @@ private:
     // deliberately narrow scope.
     // fix #7841: `admitThisPassthrough` — see
     // isFreshRecordConstructionOfExactType.
+    //
+    // fix #9517 (§28.3 / §28.9, v0.360): `admitFactoryParamPassthrough` — the
+    // factory's OWN parameter read once into the construction
+    // (`Wrap(s: string): P return new P(s); end Wrap;`). That alias is sound
+    // for a BOUND local (the caller-side `calleeReturnMayAliasArgUnretained`
+    // suppression withholds the caller's own reference, so the record's
+    // scope-end release is the single one) but NOT for a DISCARDED value: the
+    // caller discharges its own argument reference, so a release of the
+    // discarded record's payload would free the same string twice. The
+    // discard-position classifier therefore passes `false` and admits only a
+    // factory that MINTS its payload itself.
     bool isProvablyFreshRecordFactoryMethod(
         const sema::MethodSymbol* ms, const sema::TypeSymbol* recTs,
-        bool admitThisPassthrough = false) const;
+        bool admitThisPassthrough = false,
+        bool admitFactoryParamPassthrough = true) const;
 
     // fix #2428 / §9.8 / §28.9 / §35.4, generalized by fix #2448 / §9.7: is
     // `call` a call to SOME type's own SYNTHESIZED `Deserialize` factory?
@@ -26861,6 +26873,44 @@ private:
     // "announcing scrutinee form"? See the definition for the admitted and
     // excluded scrutinee shapes and why this gate is codegen-side.
     bool unboundOwningChoiceTemp(const ast::Expr* e, const sema::TypeRef* rt);
+
+    // fix #9517 (§28.3 / §28.9 / §21.9 / §17.13, v0.360): the KIND of
+    // value-shaped temporary a DISCARDED expression is. A value-shaped
+    // temporary is a `record` or a copyable `choice` VALUE whose
+    // runtime-managed payload (a `string`) is owned by the value itself: the
+    // construction site's store is a BARE store, so the payload's +1 is the
+    // VALUE's to discharge. Bound, the value's scope-end pass discharges it
+    // (the `recordStringFields` / `valueLikeChoiceStrRelease` Disposals);
+    // DISCARDED, nothing did — the payload leaked once per discarded
+    // construction (issue #9517's 7600 B / 400 allocs over 200 iterations).
+    //
+    // The three shapes the classifier admits are the ones whose payload the
+    // discarded value provably OWNS: a `new` construction of a record whose
+    // every string argument is a +1 producer or a literal, a case
+    // construction of a copyable choice whose every string payload argument
+    // is a +1 producer or a literal, and a call to a PROVABLY-FRESH record
+    // factory (one that mints the payload itself — never one that takes it
+    // from its own parameter, whose reference the CALLER owns).
+    enum class DiscardedValueShapedTemp {
+        None,
+        Record,
+        Choice,
+    };
+    DiscardedValueShapedTemp classifyDiscardedValueShapedTemp(
+        const ast::Expr* e, const sema::TypeRef* rt);
+    // fix #9517: is `e` a CHOICE-CASE construction of `choiceTs` whose every
+    // string payload argument is a +1 producer or a literal (and whose nested
+    // record / choice payload arguments are themselves fresh)? See the
+    // definition for why a BORROW payload argument disqualifies the shape.
+    bool isFreshChoiceCaseConstruction(const ast::Expr* e,
+                                       const sema::TypeRef* rt,
+                                       const sema::TypeSymbol* choiceTs);
+    // fix #9517: emit the end-of-statement release of a DISCARDED
+    // value-shaped temporary's runtime-managed payload. `v` is the already
+    // lowered value; `rt` is its per-instantiation TypeRef.
+    void emitDiscardedValueShapedTempRelease(
+        DiscardedValueShapedTemp kind, llvm::Value* v,
+        const sema::TypeRef* rt);
 
     // fix #4609 / §35.5 *The owning match* form 2 (v0.306): §35.5's OTHER
     // announcing scrutinee form — "a named owned binding under an explicit
