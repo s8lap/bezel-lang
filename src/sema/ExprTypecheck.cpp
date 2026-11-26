@@ -28467,29 +28467,6 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         pendingLambdaTargetReturn_ = savedLamTargetRet;
         pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
         currentLiteralWideningHint_ = savedHint;
-        // stdlib §5 (#755): reject STORING a bare lazy GroupBy result in a local —
-        // the lazy IGrouping<TKey,T> enumerator dangles after the store and
-        // SIGSEGVs on iteration (#755 [8]). The IGrouping value model is not yet
-        // implemented, so a GroupBy(...) result may currently only be consumed
-        // INLINE (a direct `for var g in <seq>.GroupBy(...)`, or a terminal
-        // `.ToArray()/.Count()/.Any()`), never bound to a variable. This converts
-        // a clean-compile-then-crash into a clean diagnostic (decline-with-reasons
-        // until the value model lands).
-        // fix #9058 (stdlib §5, v0.359): the diagnostic's tracker citation is
-        // the OPEN successor #4694 (the follow-up to the CLOSED #755) — a reader
-        // following the number must land on open work. The TEXT is the only
-        // change: the verdict (the stored shape is refused) is unchanged.
-        if (ld->initializer) {
-            if (const TypeRef* it = ctx_.exprType(*ld->initializer))
-                if (isBareLazyGroupingType(it))
-                    ctx_.diagnostics().report(
-                        Severity::Error, ld->initializer->span.begin,
-                        "a GroupBy(...) result cannot be stored in a variable yet: "
-                        "the IGrouping<TKey, T> value model is not implemented "
-                        "(#4694). Consume it inline — iterate "
-                        "`for var g in <seq>.GroupBy(...)`, or use a terminal "
-                        "operator such as `.ToArray()`, `.Count()`, or `.Any()`");
-        }
         // fix #3835 / §17.13 "The anonymous owning binding `using var _`"
         // (v0.288, axiom A6): the anonymous `using var _ := expr;` (and
         // `await using var _ := expr;`, isAwaitUsing implies isUsing) over a

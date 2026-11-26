@@ -1,15 +1,13 @@
-// partial #755 / stdlib §5: gate the crashing GroupBy "stored-in-a-variable"
-// path with a clean diagnostic. The IGrouping<TKey,T> value model is not yet
-// implemented; a BARE lazy `GroupBy(...)` result (IEnumerable<IGrouping<TKey,T>>)
-// dangles when bound to a variable and SIGSEGVs on iteration (#755 [8]). Sema now
-// rejects storing it with a clean message — a clean compile never crashes.
+// partial #755 / stdlib §5: a GroupBy result stored in a variable. The #755
+// gate refused the store with a clean diagnostic while the IGrouping value model
+// was missing (a BARE lazy `GroupBy(...)` result dangled when bound to a
+// variable and SIGSEGVed on iteration, #755 [8]). F5 #4694 (stdlib §5, §29.11,
+// v0.360) removed the gate: a stored GroupBy is now a deferred query, so the
+// two store rows below flipped from "rejected" to "accepted and runs".
 //
-// The gate is precise: it matches ONLY the bare lazy enumerable of IGrouping
-// (sema's makeLazyEnumerable(IGrouping<…>), a Named TypeRef with no astNode). A
-// MATERIALIZED `.ToArray()` (Array<IGrouping>) or a terminal `.Count()`/`.Any()`
-// is a different, working type and is NOT gated; the inline `for var g in
-// <seq>.GroupBy(...)` form is a ForStmt (not a stored variable) and is untouched.
-// These drive the real Driver (the diagnostic is in the front-end typecheck).
+// The no-false-positive rows are unchanged: a MATERIALIZED `.ToArray()`
+// (Array<IGrouping>), a terminal `.Count()`/`.Any()`, and the inline `for var g
+// in <seq>.GroupBy(...)` form. These drive the real Driver.
 
 #include <cstdio>
 #include <filesystem>
@@ -70,23 +68,28 @@ bool compileFails(const std::string& source) {
 }
 }  // namespace
 
-// #755 [8]: a BARE lazy GroupBy result stored in an inferred `var` then iterated
-// used to compile cleanly and SIGSEGV at runtime. It is now a clean diagnostic.
-BEZEL_TEST(groupby_store_gate_755, bare_groupby_stored_in_var_rejected) {
-    BEZEL_EXPECT_TRUE(compileFails(prog(
+// #755 [8] -> F5 #4694 (stdlib §5 "`GroupBy` semantics", v0.360): a BARE lazy
+// GroupBy result stored in an inferred `var` then iterated used to SIGSEGV, was
+// then refused by the #4694 gate, and is now a supported stored query: it
+// compiles and the loop sees both groups (keys 1 and 0).
+BEZEL_TEST(groupby_store_gate_755, bare_groupby_stored_in_var_accepted) {
+    BEZEL_EXPECT_EQ(compileAndRun(prog(
         "var n := 0; "
         "var groups := a.GroupBy(lambda(x: int) => x mod 2); "
         "for var g in groups do n := n + 1; end; "
-        "return n;")));
+        "return n;")), 2);
 }
 
-// #755 [8]: the same store with an explicit `IEnumerable<IGrouping<…>>` type
-// annotation is also rejected (the dangling lazy enumerator is the same).
-BEZEL_TEST(groupby_store_gate_755, annotated_groupby_store_rejected) {
-    BEZEL_EXPECT_TRUE(compileFails(prog(
+// #755 [8] -> F5 #4694: the same store with an explicit
+// `IEnumerable<IGrouping<…>>` annotation (stdlib §5's declared return type) is
+// accepted too; enumerating it sees both groups.
+BEZEL_TEST(groupby_store_gate_755, annotated_groupby_store_accepted) {
+    BEZEL_EXPECT_EQ(compileAndRun(prog(
+        "var n := 0; "
         "var groups: IEnumerable<IGrouping<int, int>> := "
         "  a.GroupBy(lambda(x: int) => x mod 2); "
-        "return 0;")));
+        "for var g in groups do n := n + 1; end; "
+        "return n;")), 2);
 }
 
 // #755 (no false positive): the inline `for var g in <seq>.GroupBy(...)` form is

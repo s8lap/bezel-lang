@@ -4365,7 +4365,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     // result — scope-end for a proven non-escaping bound local, else it leaks).
     bool ownGroupByGroups = false;     // #1924 scalar terminal: free ALL groups after
     bool keepGroupByGrouping = false;  // #1930 element terminal: keep the returned one
-    if (lazyTerminal && isGroupByCall(ma->target.get())) {
+    // F5 #4694 (stdlib §5, §29.11, v0.360): a STORED GroupBy binding takes the
+    // same two paths — its node hands the groups over (bz_lazy_groupby_take).
+    const ast::LocalDecl* storedGb =
+        lazyTerminal ? storedGroupByDecl(ma->target.get()) : nullptr;
+    if (lazyTerminal && (isGroupByCall(ma->target.get()) || storedGb)) {
         // Gate on the TERMINAL's result type, not the method name: a result that is
         // NOT an IGrouping<…> pointer is a scalar (free ALL after); a result that IS
         // an IGrouping pointer is an element-returning terminal (keep the returned).
@@ -4405,7 +4409,30 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // lazy terminals use). lowerGroupByMaterialize already drains+disposes the
         // GroupBy's own inner source (bz_groupby_to_array) and releases the key
         // closure — so only the fresh groups temporary is left for us to reclaim.
-        llvm::Value* groups = lowerGroupByMaterialize(*gbCall);
+        llvm::Value* groups = nullptr;
+        if (storedGb) {
+            // F5 #4694 (§29.11 point 1: a terminal spends the right): the same
+            // null-guard and slot null the other bound-lazy terminals use
+            // (#1252), then the node materializes (if it has not) and hands the
+            // groups array and every grouping to this terminal.
+            llvm::Value* node = lowerExpr(*ma->target);
+            if (!node) return nullptr;
+            emitGuardThrow(builder_.CreateICmpEQ(
+                               node, llvm::ConstantPointerNull::get(ptrTy()),
+                               "lz.term.isnull"),
+                           "InvalidOperationException");
+            groups = builder_.CreateCall(
+                declareC("bz_lazy_groupby_take", ptrTy(), {ptrTy()}), {node},
+                "linq.groupby.take");
+            if (llvm::AllocaInst* boundSlot = localSlot(*ma->target)) {
+                llvm::Type* ety = nullptr;
+                llvm::Value* addr = boxedStorage(boundSlot, ety);
+                builder_.CreateStore(
+                    llvm::ConstantPointerNull::get(ptrTy()), addr);
+            }
+        } else {
+            groups = lowerGroupByMaterialize(*gbCall);
+        }
         if (!groups) return nullptr;
         recv = groups;
         lazyTempArr = groups;

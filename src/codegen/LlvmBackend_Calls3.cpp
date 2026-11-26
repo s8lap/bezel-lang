@@ -2490,7 +2490,21 @@ bool Emitter::isGroupByCall(const ast::Expr* e) const {
     return ctx_.exprSymbol(*call->callee) == nullptr;
 }
 
-llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall) {
+const ast::LocalDecl* Emitter::storedGroupByDecl(const ast::Expr* e) const {
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+    if (!id) return nullptr;
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    // LOCALDECL-ONLY: only a `var` / `using var` initializer is lowered to the
+    // stored node (lowerLocalDecl); a `const` binds no lazy query.
+    auto* ld = loc ? dynamic_cast<const ast::LocalDecl*>(loc->decl) : nullptr;
+    if (!ld || ld->type || !ld->initializer ||
+        !isGroupByCall(ld->initializer.get()))
+        return nullptr;
+    return ld;
+}
+
+llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
+                                              bool deferred) {
     // The caller guarantees isGroupByCall(&srcCall).
     auto* srcMa = dynamic_cast<const ast::MemberAccessExpr*>(srcCall.callee.get());
     if (!srcMa || !srcMa->target) return nullptr;
@@ -2550,6 +2564,34 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall) {
     llvm::Value* keyEq = buildLinqTrampoline(3, keyElemTy, nullptr,
                                              hashKeyRecordOfRef(keyElemRef),
                                              keyElemRef);
+    if (deferred) {
+        // F5 #4694 (stdlib §5: "lazy until first enumeration"; §5 *Callback
+        // retention*): the node keeps the source and the key closure until its
+        // first MoveNext, so nothing runs here. It owns an inline closure
+        // (`relCl`) and releases it with its parts.
+        auto* lzFn = declareC("bz_lazy_groupby", ptrTy(),
+            {ptrTy(), i64(), i64(), ptrTy(), ptrTy(), ptrTy(), i32()});
+        llvm::Value* node = builder_.CreateCall(lzFn,
+            {srcLazy, builder_.getInt64(val_esz), builder_.getInt64(key_esz),
+             closure, keyTramp, keyEq, builder_.getInt32(relCl ? 1 : 0)},
+            "linq.groupby.stored");
+        // The node's STRUCT is freed by its scope-end owner, whatever consumer
+        // spent it (bz_lazy_dispose); a never-enumerated binding's owner also
+        // releases the source and the closure (§29.11: the frame's disposal
+        // obligation stays with the binding's scope).
+        if (!disposeStack_.empty()) {
+            auto* ownFn = declareC("bz_lazy_groupby_owner", ptrTy(), {ptrTy()});
+            llvm::Value* owner =
+                builder_.CreateCall(ownFn, {node}, "linq.groupby.owner");
+            llvm::AllocaInst* oslot = entryAlloca(ptrTy());
+            builder_.CreateStore(owner, oslot);
+            if (smStateStruct_) asyncHandlerSpillSlots_.push_back(oslot);
+            Disposal d{oslot, nullptr};
+            d.iterEnumDispose = true;
+            disposeStack_.back().push_back(d);
+        }
+        return node;
+    }
     auto* gbFn = declareC("bz_groupby_to_array", ptrTy(),
         {ptrTy(), i64(), i64(), ptrTy(), ptrTy(), ptrTy()});
     llvm::Value* groups = builder_.CreateCall(gbFn,
@@ -2879,6 +2921,22 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
             declareC("bz_lazy_from_owned_array", ptrTy(), {ptrTy(), i64()});
         return builder_.CreateCall(wrapFn, {matArr, builder_.getInt64(esz)},
                                    "lazy.ienum");
+    }
+    // F5 #4694 (stdlib §5, §29.11, v0.360): a STORED GroupBy binding already
+    // holds a lazy node. A for-in (ownFreshGroupings) reads each grouping only
+    // during the loop, so the node keeps owning them; any other consumer may
+    // hand a grouping out of the drain, so the node lends them instead.
+    if (storedGroupByDecl(&recvExpr)) {
+        llvm::Value* node = lowerExpr(recvExpr);
+        if (!node) return nullptr;
+        elemRef = (recvTy && !recvTy->genericArgs.empty())
+                  ? recvTy->genericArgs[0] : nullptr;
+        if (!ownFreshGroupings)
+            builder_.CreateCall(declareC("bz_lazy_groupby_borrow",
+                                         llvm::Type::getVoidTy(llvm_),
+                                         {ptrTy()}),
+                                {node});
+        return node;
     }
     llvm::Value* recv = lowerExpr(recvExpr);
     if (!recv) return nullptr;

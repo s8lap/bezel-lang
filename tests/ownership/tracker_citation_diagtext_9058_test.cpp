@@ -16,7 +16,9 @@
 //      unimplemented).
 //
 // THIS IS A TEXT FIX, NOT A BEHAVIOUR FIX. Every shape is still refused with
-// the same verdict; only the tracker NUMBERS in the message change.
+// the same verdict; only the tracker NUMBERS in the message change. (Except
+// diagnostic 1: F5 #4694, v0.360, implemented the stored `GroupBy`, so its
+// row now pins that the repro compiles and runs.)
 //
 // OBSERVABILITY. The pre-fix behaviour is a clean COMPILE-TIME REJECT whose
 // message names the closed tracker, so the oracle is the SPECIFIC diagnostic
@@ -42,19 +44,15 @@ using bezel::test::runAot;
 namespace {
 
 // The NEW citations (the open successors).
-constexpr const char* kGroupByNew = "(#4694)";
 constexpr const char* kGetTypeNew = "(\xc2\xa7""8.2, #3819, #4630)";
 constexpr const char* kTypeofNew = "(\xc2\xa7""17.10, #3819, #4630)";
 
 // The OLD citations (the closed trackers) — asserted ABSENT on every row.
-constexpr const char* kGroupByOld = "(#755)";
 constexpr const char* kGetTypeOld = "(\xc2\xa7""8.2, #487)";
 constexpr const char* kTypeofOld = "(\xc2\xa7""17.10, #487)";
 
 // The stable prefixes — the diagnostics themselves, so a row pins the
 // refusal and not merely a number that could appear anywhere.
-constexpr const char* kGroupByPrefix =
-    "a GroupBy(...) result cannot be stored in a variable yet";
 constexpr const char* kGetTypePrefix =
     "reflection is not yet implemented: 'GetType()'";
 constexpr const char* kTypeofPrefix = "reflection is not yet implemented: 'typeof'";
@@ -127,23 +125,19 @@ end Program;
 
 }  // namespace
 
-// Row 1 — the stored-`GroupBy` gate names the OPEN successor #4694 and no
-// longer the CLOSED #755.
-//
-// FAILS WITHOUT THE FIX: the base message reads "... is not implemented
-// (#755) ..." — the positive needle (#4694) does not match and the negative
-// one ((#755)) does.
+// Row 1 — the stored-`GroupBy` gate this row pinned is GONE: F5 #4694
+// (stdlib §5 "`GroupBy` semantics", §29.11, v0.360) implemented the stored
+// query, so the issue's own repro now compiles and runs. Behaviour flip of the
+// former `stored_groupby_gate_cites_the_open_successor_4694` (it asserted the
+// refusal text "(#4694)"). The oracle is the program's own output; the
+// never-enumerated binding runs no key selector (stdlib §5: lazy until first
+// enumeration).
 BEZEL_TEST(tracker_citation_diagtext_9058,
-           stored_groupby_gate_cites_the_open_successor_4694) {
+           stored_groupby_repro_compiles_and_runs_after_4694) {
     auto r = runAot(kGroupByProgram);
-    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
-    BEZEL_EXPECT_FALSE(r.ran);
-    // the same refusal, on the same shape
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kGroupByPrefix));
-    // the tracker is the OPEN successor
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kGroupByNew));
-    // and the CLOSED one is gone
-    BEZEL_EXPECT_TRUE(noDiagnosticContains(r, kGroupByOld));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("x\n"));
 }
 
 // Row 2 — the `GetType()` reflection refusal cites the OPEN successors

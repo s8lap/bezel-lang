@@ -29726,7 +29726,19 @@ private:
     // `GroupBy(...).ToArray()` interception and by lowerToLazyEnumerator (a bare
     // `GroupBy(...)` lowers to a lazy enumerator over this array so it composes
     // with Count/Any/Sum/for-in like any other lazy source).
-    llvm::Value* lowerGroupByMaterialize(const ast::CallExpr& srcCall);
+    //
+    // F5 #4694 (stdlib §5 "`GroupBy` semantics", §29.11, v0.360): with
+    // `deferred`, build the STORED form instead — a deferred bz_lazy_t node
+    // (bz_lazy_groupby) that groups on its first MoveNext and keeps the key
+    // closure until then — and register its scope-end owner on the current
+    // scope. Used only for a GroupBy call bound to a local (lowerLocalDecl).
+    llvm::Value* lowerGroupByMaterialize(const ast::CallExpr& srcCall,
+                                         bool deferred = false);
+
+    // F5 #4694: the declaration of a local whose value is a STORED GroupBy node
+    // (`var g := xs.GroupBy(k);`, unannotated, so the slot holds the
+    // bz_lazy_groupby node), when `e` is a plain read of it; else null.
+    const ast::LocalDecl* storedGroupByDecl(const ast::Expr* e) const;
 
     // stdlib §5 (#651/#752): is `e` a bare `GroupBy(keySelector)` call — a
     // CallExpr whose callee is a MemberAccessExpr with member "GroupBy" and

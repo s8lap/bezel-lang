@@ -3419,6 +3419,11 @@ enum bz_lazy_kind {
     // issue #775 / §16.3: a `Range<T>` source — a counted sequence from
     // idx(start)→n(end) by up_esz(step), inclusive/exclusive per phase bit0.
     BZ_LAZY_RANGE,
+    // F5 #4694 (stdlib §5 "`GroupBy` semantics", spec §29.11, v0.360): a
+    // STORED `GroupBy(key)` — deferred until its first MoveNext, which drains
+    // `up` into the groups array (bz_groupby_to_array) and then iterates it like
+    // ARRAY. See bz_lazy_groupby below for the field use and the shell's owner.
+    BZ_LAZY_GROUPBY,
 };
 
 struct bz_lazy_t {
@@ -3537,7 +3542,11 @@ static void bz_lazy_release_str_dict_keys(void* arr, int64_t esz);  // #2544, de
 
 static int32_t bz_lazy_movenext(bz_lazy_t* e);
 static void*   bz_lazy_current(bz_lazy_t* e) { return e->cur; }
-static void    bz_lazy_dispose(bz_lazy_t* e) {
+static void    bz_lazy_dispose(bz_lazy_t* e);
+// Release everything a lazy node holds EXCEPT the node struct itself.
+// bz_lazy_dispose frees the struct after it; a stored GroupBy node (F5 #4694)
+// defers that free to its binding's scope-end owner (bz_lazy_groupby_owner).
+static void    bz_lazy_release_parts(bz_lazy_t* e) {
     if (!e) return;
     if (e->up) bz_lazy_dispose(e->up);
     if (e->down) bz_lazy_dispose(e->down);   // CONCAT/ZIP second source
@@ -3623,6 +3632,25 @@ static void    bz_lazy_dispose(bz_lazy_t* e) {
     // THENBY secondary closure release (same ownership convention).
     if (e->own_closure2 && e->closure2) bz_closure_release(e->closure2);
     free(e->levels);  // ORDERBY/THENBY sort keys (the closures are borrows)
+}
+
+static void bz_lazy_dispose(bz_lazy_t* e) {
+    if (!e) return;
+    // F5 #4694 (§29.11, v0.360): a stored GroupBy node is disposed by whichever
+    // consumer spends it (a for-in's loop-end Dispose, a terminal's drain, a
+    // chained operator's cascade, an argument wrapper's Dispose) AND its struct
+    // is owned by the binding's scope-end owner. The first disposal releases
+    // the parts and marks the node spent (`stopped`); any later one is a no-op;
+    // only the owner frees the struct. So every consumer shape discharges the
+    // frame exactly once without having to null the binding's slot.
+    if (e->kind == BZ_LAZY_GROUPBY && (e->phase & 1)) {
+        if (!e->stopped) {
+            e->stopped = 1;
+            bz_lazy_release_parts(e);
+        }
+        return;
+    }
+    bz_lazy_release_parts(e);
     free(e);
 }
 
@@ -4362,6 +4390,115 @@ static void bz_lazy_ordered_materialize(bz_lazy_t* e) {
 // lowerToLazyEnumerator / buildSelectManyTrampoline's rangeInner path). See
 // emitCharRangeStep's comment for the dense-index-bijection derivation;
 // `cur` is assumed already a valid (non-surrogate) char code point.
+// ---------------------------------------------------------------------------
+// F5 #4694 (stdlib §5 "`GroupBy` semantics (single-consumption scoping)", spec
+// §29.11, v0.360): a STORED `GroupBy(key)` result.
+//
+//   stdlib §5: "`GroupBy` is lazy until first enumeration. At that point it
+//   materializes the entire source ... before yielding any group."
+//
+// The node keeps the source enumerator (`up`) and the key selector (`closure` +
+// `sel` trampoline, `eqfn` key equality; `up_esz` = element size, `down_esz` =
+// key size) until its first MoveNext, which runs bz_groupby_to_array — the same
+// grouping the unstored `GroupBy` uses, so group order (first occurrence of the
+// key) and element order (source order) are the same — and then yields the
+// bz_grouping_t* pointers in order. Each group is a fully materialized array, so
+// it is re-enumerable and stays valid after the outer sequence advances.
+//
+// Ownership:
+//   * `own_closure` — the key closure was an inline +1 lambda, released with the
+//     node (bz_lazy_release_parts).
+//   * `arr_is_groupings` — the node owns the groupings it built and frees them
+//     at its disposal. A consumer that may hand a grouping pointer OUT of the
+//     drain (a chained operator, a predicate terminal) first calls
+//     bz_lazy_groupby_borrow, which leaves the groupings to leak (the safe
+//     direction, the same one the unstored chain takes).
+//   * `skipped` — set by bz_lazy_groupby_borrow (the groupings are borrowed).
+//   * `phase` bit 0 — the node STRUCT is owned by the binding's scope-end owner
+//     (bz_lazy_groupby_owner), see bz_lazy_dispose.
+//   * `stopped` — the node's parts are released (it was spent).
+// ---------------------------------------------------------------------------
+extern "C" void* bz_lazy_groupby(void* up, int64_t val_esz, int64_t key_esz,
+                                 void* closure, void* key_fn, void* key_eq,
+                                 int32_t own_closure) {
+    auto* e = bz_lazy_new(BZ_LAZY_GROUPBY, (int64_t)sizeof(void*));
+    e->up = (bz_lazy_t*)up;
+    e->up_esz = val_esz;
+    e->down_esz = key_esz;
+    e->closure = closure;
+    e->sel = (bz_sel_fn)key_fn;
+    e->eqfn = (bz_eq_fn)key_eq;
+    e->own_closure = own_closure;
+    e->phase = 1;
+    return e;
+}
+
+static void bz_lazy_groupby_materialize(bz_lazy_t* e) {
+    if (e->materialized) return;
+    e->materialized = 1;
+    bz_lazy_t* src = e->up;
+    e->up = nullptr;  // bz_groupby_to_array drains AND disposes the source
+    e->arr = src ? bz_groupby_to_array(src, e->up_esz, e->down_esz, e->closure,
+                                       (void*)e->sel, (void*)e->eqfn)
+                 : bz_array_alloc(sizeof(void*), 4);
+    e->own_arr = 1;
+    e->arr_is_groupings = e->skipped ? 0 : 1;
+    e->idx = 0;
+}
+
+// The groupings may outlive the drain: never free them with the node.
+extern "C" void bz_lazy_groupby_borrow(void* p) {
+    auto* e = (bz_lazy_t*)p;
+    if (!e || e->kind != BZ_LAZY_GROUPBY) return;
+    e->skipped = 1;
+    e->arr_is_groupings = 0;
+}
+
+// A terminal that reclaims the groups itself (the #1924 scalar / #1930 element
+// paths): materialize, hand the groups array (and every grouping in it) to the
+// caller, and spend the node. A spent node yields an empty array.
+extern "C" void* bz_lazy_groupby_take(void* p) {
+    auto* e = (bz_lazy_t*)p;
+    if (!e || e->kind != BZ_LAZY_GROUPBY || e->stopped)
+        return bz_array_alloc(sizeof(void*), 4);
+    bz_lazy_groupby_materialize(e);
+    void* groups = e->arr;
+    e->arr = nullptr;
+    e->own_arr = 0;
+    e->arr_is_groupings = 0;
+    bz_lazy_dispose(e);
+    return groups;
+}
+
+// The binding's scope-end owner of a stored GroupBy node's STRUCT: an object in
+// the §29.7 iterator-vtable shape ([1] = Dispose, which frees the object), so
+// the ordinary scope-end `iterEnumDispose` entry discharges it. Its Dispose
+// releases the node's parts if no consumer spent it (a never-enumerated
+// binding), then frees the node struct and itself.
+struct bz_lazy_groupby_owner_t {
+    void*      vtable;
+    bz_lazy_t* node;
+};
+static void bz_lazy_groupby_owner_dispose(void* p) {
+    auto* o = (bz_lazy_groupby_owner_t*)p;
+    if (!o) return;
+    if (bz_lazy_t* e = o->node) {
+        if (!e->stopped) bz_lazy_release_parts(e);
+        free(e);
+    }
+    free(o);
+}
+static void* bz_lazy_groupby_owner_vtable[4] = {
+    nullptr, (void*)bz_lazy_groupby_owner_dispose, nullptr, nullptr,
+};
+extern "C" void* bz_lazy_groupby_owner(void* node) {
+    auto* o = (bz_lazy_groupby_owner_t*)calloc(1, sizeof(bz_lazy_groupby_owner_t));
+    bz_lazy_groupby_owner_vtable[0] = bz_lazy_groupby_owner_vtable;
+    o->vtable = bz_lazy_groupby_owner_vtable;
+    o->node = (bz_lazy_t*)node;
+    return o;
+}
+
 static int64_t bz_char_range_step(int64_t cur, int64_t step) {
     int64_t d = (cur >= 0xD800) ? (cur - 0x800) : cur;
     int64_t d2 = d + step;
@@ -4370,6 +4507,14 @@ static int64_t bz_char_range_step(int64_t cur, int64_t step) {
 
 static int32_t bz_lazy_movenext(bz_lazy_t* e) {
     switch (e->kind) {
+    case BZ_LAZY_GROUPBY: {  // F5 #4694: materialize on the first MoveNext
+        if (e->stopped) return 0;
+        bz_lazy_groupby_materialize(e);
+        if (e->idx >= bz_array_len(e->arr)) return 0;
+        memcpy(e->cur, bz_array_ptr_at(e->arr, e->idx, e->esz), (size_t)e->esz);
+        e->idx++;
+        return 1;
+    }
     case BZ_LAZY_ARRAY: {
         if (e->idx >= bz_array_len(e->arr)) return 0;
         memcpy(e->cur, bz_array_ptr_at(e->arr, e->idx, e->esz), (size_t)e->esz);

@@ -19492,7 +19492,18 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // MUST flip to `true` in the same change, or the value is disposed TWICE.
     // (The `??` right operand and the expression-`case` arms of #9340 follow
     // the same flag.)
-    llvm::Value* v = lowerChainCallHandedOff(init, /*handArmsOff=*/false);
+    // F5 #4694 (stdlib §5 "`GroupBy` semantics", §29.11, v0.360): a GroupBy
+    // call bound to a local is STORED as a deferred node (lazy until its first
+    // enumeration); every other initializer lowers as before.
+    // LOCALDECL-ONLY: a §21.1 `const` cannot bind a GroupBy result (sema
+    // rejects it as an owned production), so no const local reaches here.
+    const bool storedGroupBy = dynamic_cast<const ast::LocalDecl*>(declNode) &&
+                               isGroupByCall(init);
+    llvm::Value* v =
+        storedGroupBy
+            ? lowerGroupByMaterialize(*static_cast<const ast::CallExpr*>(init),
+                                      /*deferred=*/true)
+            : lowerChainCallHandedOff(init, /*handArmsOff=*/false);
     expectedFunctionType_ = savedExpectedForLambdaDecl;
     // fix #4342: restore the flags (saved above) so a subsequent LocalDecl
     // in the same enclosing scope starts from the right state. The early-
@@ -20018,7 +20029,16 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                 // keeps its concrete lazy type and iterates via lowerLazyLinqFor —
                 // only the interface-widened binding needs this bridge. The
                 // drain+owning-wrap is shared with the RETURN variant (#1916).
-                v = drainLazyPipelineToOwnedIEnumerable(v, declTR);
+                //
+                // F5 #4694 (stdlib §5, §29.11, v0.360): a STORED GroupBy stays
+                // deferred behind the single-consumption wrapper instead (the
+                // #5612 argument shape): the drain would enumerate it here and
+                // free the groupings the pointer snapshot still names. The
+                // wrapper's slot-1 Dispose discharges the node once.
+                if (isGroupByCall(init))
+                    v = wrapLazyFrameAsSingleUseIEnumerable(v, declTR);
+                else
+                    v = drainLazyPipelineToOwnedIEnumerable(v, declTR);
             } else if (initTR && initTR->kind == sema::TypeRef::Kind::Named &&
                        initTR->declaration) {
                 // fix #2424 (§28 preamble/§28.9, §29.1, v0.235): a genuinely
@@ -52654,7 +52674,11 @@ bool Emitter::isFreshGroupingTerminalLocal(const LocalDeclInitView& view) const 
     if (!call || !call->callee) return false;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
     if (!ma || !ma->target) return false;
-    return isGroupByCall(ma->target.get());
+    // F5 #4694 (stdlib §5, v0.360): a STORED GroupBy binding's terminal hands
+    // out a grouping the same way (bz_lazy_groupby_take / the borrow path), so
+    // the bound result is reclaimed exactly like the inline form's.
+    return isGroupByCall(ma->target.get()) ||
+           storedGroupByDecl(ma->target.get()) != nullptr;
 }
 
 
