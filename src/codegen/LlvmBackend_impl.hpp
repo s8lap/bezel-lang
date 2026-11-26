@@ -24327,6 +24327,21 @@ private:
     // but `isPlusOneClosureProducer` DELIBERATELY declines every CallExpr,
     // so the call arms are spelled out here.
     bool isClosureSlotProducer(const ast::Expr* e) const;
+    // fix #9257 (§27.6 / §28.9 / §20 / §28.3, v0.359): true when `cond` is an
+    // `if` expression whose arms MIX exactly one +1 closure producer (a lambda
+    // literal, a method reference — `isPlusOneClosureProducer`) with one arm
+    // that carries no reference of its own (a closure-typed borrow, a `null`
+    // literal, a diverging `throw`).
+    //
+    // The mixed shape's MERGE is normalized to +1 by `lowerConditional`'s
+    // per-arm retain (the borrow arm is retained in its own block, exactly as
+    // `lowerConditional` retains a borrow arm of a `string` result — the
+    // #1948/#2200 per-arm mint), so BOTH paths yield the same ownership and
+    // the consumer may discharge the merge once. The producer side
+    // (`isPlusOneClosureProducer`'s conditional arm) and the mint side
+    // (`lowerConditional`) ask THIS ONE question, so the two halves of the
+    // protocol cannot disagree.
+    bool isMixedArmClosureConditional(const ast::ConditionalExpr* cond) const;
     // fix #8763 (follow-up, §27.5 / §28.9, v0.359): true when a READ of this
     // property hands the reader a +1 closure reference — the FUNCTION-TYPED
     // block getter's own protocol (#8763): the getter's `return` either

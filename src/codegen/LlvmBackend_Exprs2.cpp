@@ -20030,6 +20030,50 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
         }
     }
 
+    // fix #9257 (§27.6 / §28.9 / §20 / §28.3, v0.359): an `if` expression
+    // whose arms MIX a +1 closure producer (a method reference — §27.6 forms
+    // it as a function value whose backing object §28.9 puts under the
+    // runtime's lifetime) with a BORROW (a closure-typed local), a `null`
+    // literal or a diverging `throw`.
+    //
+    // THE MERGE MUST CARRY ONE OWNERSHIP. Only the runtime-selected arm runs,
+    // so the merge is the producer arm's fresh +1 cell on the producer path
+    // and the borrow arm's +0 alias on the borrow path — a PATH-DEPENDENT
+    // reference that no consumer can discharge (the eager terminal's
+    // call-bounded argument release and the function-typed local's scope-end
+    // release both ask `isPlusOneClosureProducer`, which answers false for
+    // the mixed shape, so nobody dropped the producer's cell and it leaked).
+    //
+    // THE PER-ARM MINT. Exactly as the `string` result above (the #1948 /
+    // #2200 per-arm mint: a producer arm transfers its reference, a borrow arm
+    // is RETAINED so the merge carries +1 on EVERY path), the borrow arm is
+    // retained IN ITS OWN BLOCK here, so the merge carries exactly +1 on
+    // whichever arm the runtime selects. `bz_closure_retain` is null-safe, so
+    // the `null` arm's retain is a no-op and the merge is "null or +1" — a
+    // shape every discharge (`bz_closure_release`) handles, being null-safe.
+    // The diverging `throw` arm produces no value, so nothing is retained and
+    // the merge is the producer arm's +1 on every path.
+    //
+    // WHY IT CANNOT OVER-RELEASE. The retain mints exactly the one reference
+    // the merge needs, and the source's own reference is untouched (a borrow
+    // arm's +1 belongs to the source). The consumer that discharges the merge
+    // gives back exactly what the merge took. The producer side
+    // (`isPlusOneClosureProducer`'s conditional arm) asks the SAME
+    // `isMixedArmClosureConditional` question, so the mint and the discharge
+    // cannot drift apart.
+    if (isMixedArmClosureConditional(&c)) {
+        if (tv && !thenDiv && tv->getType()->isPointerTy() &&
+            !isPlusOneClosureProducer(c.thenValue.get())) {
+            builder_.SetInsertPoint(thenEnd);
+            emitClosureRetain(tv);
+        }
+        if (ev && !elseDiv && ev->getType()->isPointerTy() &&
+            !isPlusOneClosureProducer(c.elseValue.get())) {
+            builder_.SetInsertPoint(elseEnd);
+            emitClosureRetain(ev);
+        }
+    }
+
     // Emit branch terminators now that widening (if any) is complete.
     // SetInsertPoint restores the correct block before each CreateBr.
     if (!thenDiv) {

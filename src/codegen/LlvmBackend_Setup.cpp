@@ -39452,6 +39452,68 @@ bool Emitter::propertyReadMintsClosureRef(const ast::Expr* e) const {
     return r;
 }
 
+bool Emitter::isMixedArmClosureConditional(
+        const ast::ConditionalExpr* cond) const {
+    if (!cond || !cond->thenValue || !cond->elseValue) return false;
+    // The MERGE must be a function value: §27.6 (v0.359) forms a method
+    // reference as a function value and §28.9 (v0.359) puts the backing
+    // closure object under the runtime's lifetime, so only a function-typed
+    // result carries a closure cell to discharge.
+    const sema::TypeRef* rt = ctx_.exprType(*cond);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Function) return false;
+    const bool thenP = isPlusOneClosureProducer(cond->thenValue.get());
+    const bool elseP = isPlusOneClosureProducer(cond->elseValue.get());
+    // MIXED means EXACTLY ONE arm mints a fresh +1 cell. Both producers is
+    // #9170's shape (already a producer); neither producer is a pure borrow
+    // merge (no cell to discharge).
+    if (thenP == elseP) return false;
+    // The NON-producer arm must be a shape that carries NO reference of its
+    // own, so that retaining it in its own block mints exactly the one +1 the
+    // merge needs:
+    //   * a `throw` arm — it DIVERGES, so it produces no value at all and the
+    //     merge is the producer arm's +1 on every path;
+    //   * a `null` literal — its value is null and `bz_closure_retain` is
+    //     null-safe, so the retain is a no-op and the merge is "null or the
+    //     producer's +1";
+    //   * a closure-typed BORROW — a read of a LOCAL, a PARAMETER or a FIELD.
+    //     The source owns the reference and the merge borrows it, so the
+    //     retain mints the merge's own +1 and the source's reference is
+    //     untouched.
+    // A closure-returning CALL is NOT admitted: `isUserMethodClosureReturnCall`
+    // / `isLambdaClosureReturnCall` / `isAwaitedClosureReturnCall` say the
+    // callee mints +1 ON RETURN, so retaining it here would mint a second +1
+    // the consumer never discharges (a leak). That shape is #8175's.
+    //
+    // A PROPERTY read is NOT admitted either: what a function-typed property's
+    // getter hands over is NOT uniform today — a getter returning a stored
+    // value yields a BORROWED pointer, a getter returning a fresh lambda
+    // yields a +1 minted in the READER's frame (#8481's open seam, tracked
+    // there). Retaining such a read would mint a reference the read may not
+    // own. The borrow arm this fix admits is therefore exactly the shape
+    // #9257 names: a function-typed local, a parameter, a field, a `null`
+    // literal, or a diverging `throw`.
+    const ast::Expr* borrowArm =
+        thenP ? cond->elseValue.get() : cond->thenValue.get();
+    if (!borrowArm) return false;
+    if (dynamic_cast<const ast::ThrowExpr*>(borrowArm)) return true;
+    if (dynamic_cast<const ast::NullLiteralExpr*>(borrowArm)) return true;
+    if (isUserMethodClosureReturnCall(borrowArm) ||
+        isLambdaClosureReturnCall(borrowArm) ||
+        isAwaitedClosureReturnCall(borrowArm))
+        return false;
+    if (!dynamic_cast<const ast::IdentifierExpr*>(borrowArm) &&
+        !dynamic_cast<const ast::MemberAccessExpr*>(borrowArm))
+        return false;
+    sema::Symbol* sym = ctx_.exprSymbol(*borrowArm);
+    if (!sym) return false;
+    if (!dynamic_cast<sema::LocalSymbol*>(sym) &&
+        !dynamic_cast<sema::ParameterSymbol*>(sym) &&
+        !dynamic_cast<sema::FieldSymbol*>(sym))
+        return false;
+    const sema::TypeRef* at = ctx_.exprType(*borrowArm);
+    return at && at->kind == sema::TypeRef::Kind::Function;
+}
+
 bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
     if (!init) return false;
     if (dynamic_cast<const ast::LambdaExpr*>(init)) return true;
@@ -39550,7 +39612,26 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
     // once. A conditional that mixes a producer with a borrow (a
     // function-typed local, a `null` literal, a `throw` arm) answers false
     // here, exactly as it did before — the arms' recursion is unchanged.
+    //
+    // fix #9257 (§27.6 / §28.9 / §20 / §28.3, v0.359) SUPERSEDES that last
+    // sentence for the MIXED shape: a conditional that mixes a producer with a
+    // borrow is now a producer too, because `lowerConditional` NORMALIZES its
+    // merge to +1 (the borrow arm is retained in its own block, the #1948 /
+    // #2200 per-arm mint the `string` result already uses) — so BOTH paths
+    // yield the same ownership and the consumer discharges the merge once.
+    // The mixed shape's arms' recursion is unchanged; what changed is the
+    // MERGE's uniformity, and with it this answer.
     if (auto* cond = dynamic_cast<const ast::ConditionalExpr*>(init)) {
+        // fix #9257 (§27.6 / §28.9 / §20 / §28.3, v0.359): a conditional whose
+        // arms MIX a +1 producer with a borrow (a closure-typed local, a `null`
+        // literal, a diverging `throw`) — see `isMixedArmClosureConditional`.
+        // The mixed shape's merge is NORMALIZED to +1 by `lowerConditional`'s
+        // per-arm retain (the borrow arm is retained in its own block, exactly
+        // as `lowerConditional` retains a borrow arm of a `string` result), so
+        // BOTH paths yield the same ownership and this predicate may answer
+        // "producer" for it. The per-arm retain and this answer are driven by
+        // the SAME helper, so the two halves cannot disagree.
+        if (isMixedArmClosureConditional(cond)) return true;
         const sema::TypeRef* rt = ctx_.exprType(*cond);
         if (rt) {
             if (rt->nullable) return false;              // non-nullable only
