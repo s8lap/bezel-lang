@@ -34821,6 +34821,20 @@ struct StringEscapeWalker {
     // walk keeps its stricter conservative treatment. Only the borrowing-array
     // eligibility analysis (collectBorrowingArrayFreeEligible) sets it.
     bool borrowingArrayMode = false;
+    // fix #9362 / §28.7 / §28.9 / §28.11 (v0.359): OPT-IN predicate —
+    // "is this expression a FRESH collection producer for THIS local?" — supplied
+    // by the OWNER of the walk (the Emitter, which owns the fresh-producer
+    // recognizers and the element-slot policy). When set, the AssignmentStmt arm
+    // below treats a plain `:=` reassignment of the tracked local whose
+    // RIGHT-HAND SIDE is fresh as a NON-escape: the reassignment DISPLACES the
+    // tracked value (§28.7's drop-on-overwrite releases it) instead of ALIASING
+    // it, so the local remains the sole owner of the value in its slot and the
+    // scope-end reclaim frees it exactly once. The second argument is the
+    // tracked local's declaration node (the walker's `target`), so the predicate
+    // can consult that local's element policy. Null for every walk that does not
+    // opt in (the string / record / choice walks), leaving them bit-identical.
+    const std::function<bool(const ast::Expr*, const void*)>*
+        freshCollectionProducer = nullptr;
     // fix #3706 (§28.9 / §28.11 / §29.2 "Iterator yield ownership", v0.294):
     // OPT-IN, borrowingArrayMode-ADJACENT gate — a `yield return` of the bare
     // tracked identifier is a borrow-position read, not an escape. Set ONLY
@@ -38497,6 +38511,45 @@ struct StringEscapeWalker {
                         escaped = true;
                         return;
                     }
+                    expr(as->value.get(), /*safeRead=*/true);
+                    return;
+                }
+                // fix #9362 / §28.7 / §28.9 / §28.11 (v0.359): the
+                // COLLECTION-family twin of the string relaxation above. A
+                // plain `:=` reassignment of the tracked collection local is
+                // NOT an escape when the RIGHT-HAND SIDE is a FRESH collection
+                // producer (a collection literal): the reassignment does not
+                // ALIAS the tracked local's value — it DISPLACES it, and
+                // §28.7's drop-on-overwrite releases the displaced collection
+                // (the `disposeDisplacedCollectionLocal` pass, #5421) — so after
+                // the store the local holds a collection NOBODY else owns, and
+                // the scope-end reclaim frees it exactly once.
+                //
+                // WHY THE FRESHNESS GATE IS LOAD-BEARING. The general rule for
+                // this walker is that a reassignment of a collection local IS a
+                // conservative escape (see the stringReleaseMode comment above:
+                // "a reassignment aliases the value while the original binding
+                // still owns it") — because a collection slot holds a BORROWED
+                // pointer with no per-binding reference count (§29.7), so
+                // `d := u` would make TWO scope-end frees target ONE backing
+                // (a double free) or free a backing the caller still owns (a
+                // use-after-free). A FRESH producer introduces NO alias: the
+                // value it yields is reachable only through the local's own
+                // slot, so the rest of this walk (which still proves the local
+                // itself never escapes) proves the FINAL value never escapes
+                // either. An ALIASING right-hand side (an identifier, a field
+                // read, a call result that is not a fresh producer) keeps the
+                // conservative escape, so the local stays ineligible and the
+                // collection simply leaks — the safe direction, never a
+                // double free.
+                //
+                // OPT-IN via freshCollectionProducer: the predicate is
+                // supplied by the OWNER of the walk (the Emitter, which owns
+                // the fresh-producer recognizers), and only the collection
+                // eligibility loops set it — the string / record / choice walks
+                // leave it null and are bit-identical to before.
+                if (freshCollectionProducer && as->op == ":=" &&
+                    (*freshCollectionProducer)(as->value.get(), target)) {
                     expr(as->value.get(), /*safeRead=*/true);
                     return;
                 }
@@ -53718,6 +53771,58 @@ void Emitter::collectBorrowingArrayFreeEligible(
     };
     for (auto& s : body) scan(s.get());
 
+    // fix #9362 / §28.7 / §28.9 / §28.11 (v0.359): the "is this expression a
+    // FRESH collection producer for THIS local?" predicate the escape walk
+    // consults for a plain `:=` REASSIGNMENT of the tracked collection local.
+    // FRESH means "the value is reachable only through the target's own slot" —
+    // the reassignment DISPLACES the tracked value instead of ALIASING it, so
+    // the scope-end reclaim stays exactly-once.
+    //
+    // ONLY a collection LITERAL qualifies. A `new Array<T>()` RHS does NOT:
+    // the ownership pass arms the §28.3 auto-drop for a local that is
+    // reassigned an owned value, and the auto-drop's scope-end discharge
+    // already frees the slot's final value — admitting the local to the
+    // eligibility walk as well would give the slot TWO scope-end frees. (The
+    // same reason keeps a materializer-call RHS out: its own reclaim path
+    // registers the entry.) The literal RHS has no such second obligation —
+    // the `new` twin is measured CLEAN on the base (p2), the literal twin
+    // leaks (p3) — so the literal is exactly the shape this issue is about.
+    //
+    // The CLASS-ELEMENT narrowing (§28.11's owned-slot row): the scope-end
+    // free of a collection of CLASS elements runs the class disposer over its
+    // slots, so it may only free a value whose elements it OWNS. The tracked
+    // local's reclaim entry takes its per-element disposer from the local's
+    // INITIALIZER literal, while the value the free actually sees is the
+    // FINAL one (the reassignment's literal) — so a final literal whose
+    // elements are BORROWS (`st := [c]`) would have a borrowed element
+    // disposed by the collection that only borrows it (a double dispose).
+    // Hence: for a class-element local the relaxation fires only when the
+    // REASSIGNING literal is itself all-fresh (every element source a fresh
+    // producer — the array then owns what it disposes). A value-element,
+    // string-element or closure-element collection has no class disposer at
+    // all, so its scope-end free reclaims the backing only, and the
+    // relaxation is sound for it unconditionally.
+    const std::function<bool(const ast::Expr*, const void*)>
+        freshCollectionProducer =
+            [this](const ast::Expr* e, const void* localKey) -> bool {
+            auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e);
+            if (!cl || cl->isDict) return false;
+            const sema::TypeRef* rt = nullptr;
+            if (localKey) {
+                LocalDeclInitView v =
+                    localDeclInitView(static_cast<const ast::Node*>(localKey));
+                if (v.type) rt = ctx_.resolvedType(*v.type);
+            }
+            if (!rt || rt->genericArgs.empty()) return true;
+            const sema::TypeRef* el = rt->genericArgs[0];
+            ElementPolicy ep = elementPolicyFor(el, /*owningFamily=*/false);
+            bool classElement =
+                ep.cat == ElementPolicy::Category::ClassBorrow ||
+                ep.cat == ElementPolicy::Category::ClassOwned;
+            if (!classElement) return true;
+            return collectionLiteralElementsAllFresh(cl);
+        };
+
     for (const ast::Node* ld : candidates) {
         // #1871: gather this array's pure-`IEnumerable<T>` VIEW aliases that are
         // themselves proven non-escaping — a binding into such a view is a borrow,
@@ -53747,6 +53852,13 @@ void Emitter::collectBorrowingArrayFreeEligible(
         // dict-materializer / grouping / set-literal / aggregate-root loops
         // below, which keep the conservative path-insensitive taint.
         w.pathSensitiveBranchMode = true;
+        // fix #9362 / §28.7 / §28.9 / §28.11 (v0.359): the collection-family
+        // relaxation — a plain `:=` REASSIGNMENT of the tracked local whose
+        // RIGHT-HAND SIDE is a FRESH collection producer is a DISPLACEMENT,
+        // not an ALIAS, so it is not an escape. See the walker's field comment
+        // for the soundness argument and the predicate's own comment above
+        // for why only a collection LITERAL counts as fresh.
+        w.freshCollectionProducer = &freshCollectionProducer;
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
         if (!w.escaped)
             borrowingArrayFreeEligible_.insert(static_cast<const void*>(ld));

@@ -139,6 +139,57 @@ static bool coalesceTargetOwns(sema::Symbol* tsym) {
     return true;
 }
 
+// fix #9362 (§28.7 / §28.9 / §28.11, v0.359): does the collection LITERAL
+// being assigned NAME THE TARGET LOCAL?
+//
+// WHY THE QUESTION EXISTS. §28.7's drop-on-overwrite disposes the DISPLACED
+// value, and for a collection local that disposal runs the collection's
+// per-element disposer (§28.11's owned-slot row: a borrowing `Array<T>` of
+// class elements co-owns them and disposes each at the free). So the release
+// is safe only while the NEW value holds no reference to an element of the
+// collection being displaced.
+//
+// `var st: Array<Rec> := [new Rec(), new Rec()]; st := [st[0]];` is exactly
+// that shape: the new literal's element is a READ of the displaced array's
+// element, so the displaced array still owns it — and disposing the displaced
+// array would dispose an element the new array still references (a
+// use-after-free in `bz$elemDispose` <- `bz_array_free`, MEASURED on the
+// fix-forward build of this lane).
+//
+// The walk is the shared, EXHAUSTIVE one (`common::forEachSyncSubExpr` —
+// every `ast::*Expr` kind, aborting loudly on a kind it does not know), so
+// the answer is "does ANY sub-expression of ANY element name the target
+// local". A literal element that merely READS the target (`st.Count`) also
+// matches: the answer is then a false positive, and the caller keeps the
+// pre-fix behaviour (the displaced collection is not released) — the safe
+// direction, never a double dispose.
+//
+// FALSE POSITIVES ARE THE SAFE DIRECTION, FALSE NEGATIVES ARE NOT: a literal
+// that does not name the target local cannot alias an element of it (the
+// only way to name an element is an indexer read on the array itself), so
+// releasing the displaced collection is sound there.
+static bool collectionLiteralNamesTargetLocal(
+    const sema::SemaContext& ctx, const ast::CollectionLiteralExpr* lit,
+    const ast::Expr* target) {
+    if (!lit || !target) return false;
+    auto* tid = dynamic_cast<const ast::IdentifierExpr*>(target);
+    if (!tid) return false;
+    const sema::Symbol* tsym = ctx.exprSymbol(*tid);
+    if (!tsym) return false;
+    for (const auto& el : lit->elements) {
+        if (!el) continue;
+        bool names = false;
+        common::forEachSyncSubExpr(el.get(), [&](const ast::Expr& n) {
+            if (names) return;
+            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&n)) {
+                if (ctx.exprSymbol(*id) == tsym) names = true;
+            }
+        });
+        if (names) return true;
+    }
+    return false;
+}
+
 // fix #2858 (§17.6 / §12.1 / §12.3 / §11.2, v0.240): `P++` / `P--` on a
 // VIRTUAL, OVERRIDE, ABSTRACT or INTERFACE property.
 //
@@ -1411,8 +1462,74 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                     // targets the helper returns false and we fall
                                     // through to the plain store below.
                                     if (!lowerOwnedCollectionFieldStore(
-                                            *as->target, aaddr, arr))
+                                            *as->target, aaddr, arr)) {
+                                        // fix #9362 / §28.7 / §28.9 / §28.11
+                                        // (v0.359): a COLLECTION LOCAL that is
+                                        // REASSIGNED must dispose the collection
+                                        // it held (§28.7's drop-on-overwrite:
+                                        // "the displaced value is disposed"),
+                                        // exactly as the non-literal RHS
+                                        // spellings do — the shared `:=` store
+                                        // sequence runs
+                                        // `disposeDisplacedCollectionLocal`
+                                        // (LlvmBackend_Disposal.cpp, #5421) for
+                                        // this obligation, but THIS arm
+                                        // short-circuits past that sequence
+                                        // (`return false` below), so the
+                                        // displaced collection was ORPHANED:
+                                        // its backing AND every reference its
+                                        // slots co-owned (§28.11) leaked, once
+                                        // per reassignment. MEASURED on
+                                        // r30-c1 (6ddec30b2) under ASan/LSan,
+                                        // 200 iterations:
+                                        //   `var st: Array<int> := new Array<int>();
+                                        //    st := [1, 2];`
+                                        //   → "32000 byte(s) leaked in 400
+                                        //    allocation(s)" (the displaced
+                                        //    array's header + backing store),
+                                        //    while the `new` → `new` twin
+                                        //    (`st := new Array<int>();`) is
+                                        //    CLEAN — the RHS shape, not the
+                                        //    reassignment, was the trigger.
+                                        // §28.7 order: the RHS is evaluated
+                                        // FIRST (the literal is materialized
+                                        // above), then the displaced value is
+                                        // disposed, then the new value is
+                                        // stored — the same order the shared
+                                        // store sequence uses. The helper is a
+                                        // no-op for a non-local target (a
+                                        // field / property / indexer lvalue has
+                                        // no local slot entry) and for a local
+                                        // with no registered collection
+                                        // disposal, so the borrowed-field and
+                                        // `using var` shapes are untouched.
+                                        // Same moved-from suppression as the
+                                        // shared sequence (§28.7: "a moved-from
+                                        // or null location therefore stores
+                                        // without disposal").
+                                        //
+                                        // The ALIAS GUARD (fix #9362): the
+                                        // release runs the collection's
+                                        // per-element disposer, so it is sound
+                                        // only while the NEW value holds no
+                                        // reference to an element of the
+                                        // collection being displaced. A literal
+                                        // that NAMES the target local can
+                                        // (`st := [st[0]]` borrows the
+                                        // displaced array's element), so there
+                                        // the release is skipped and the
+                                        // collection keeps its pre-fix
+                                        // behaviour (it leaks) — the safe
+                                        // direction, never a double dispose.
+                                        // See collectionLiteralNamesTargetLocal
+                                        // above for the full argument.
+                                        if (!as->lhsMovedFromAtStore &&
+                                            !collectionLiteralNamesTargetLocal(
+                                                ctx_, cl, as->target.get()))
+                                            disposeDisplacedCollectionLocal(
+                                                as->target.get(), aaddr, arr);
                                         builder_.CreateStore(arr, aaddr);
+                                    }
                                     return false;  // handled
                                 }
                             }
