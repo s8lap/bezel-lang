@@ -16972,6 +16972,166 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
 }
 
 
+// fix #9499 (§22.7 / §22.8, v0.360): the compiled PER-INSTANTIATION
+// constructor — the escape from the generic constructor-body inlining
+// re-entrancy (see the guard in `inlineCtorBody`).
+//
+// `void(ptr this, params...)`: the instance under construction plus the
+// constructor's own parameters, at the CONCRETE types the inline path bound
+// the call site's arguments into (so the call that reaches this function and
+// the body that runs here agree on the signature).
+//
+// Created on demand — the FIRST re-entrant request for that constructor and
+// instantiation — and cached per (constructor, type-argument signature,
+// parameter-type vector). The BODY is emitted at the END of the module
+// (`emitInstCtorBodies`), under the instantiation's own type-argument
+// substitution: a generic instantiation's field layout and field stores are
+// the concrete ones, and the substitution is not active at the end of the
+// module.
+llvm::Function* Emitter::instCtorFnFor(sema::ConstructorSymbol* cs,
+                                       const std::string& sig,
+                                       const std::vector<llvm::Type*>& paramTys) {
+    for (const InstCtorEntry& e : instCtorEntries_)
+        if (e.cs == cs && e.sig == sig && e.paramTys == paramTys)
+            return e.fn;
+
+    auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl);
+    if (!cd) return nullptr;
+
+    std::vector<llvm::Type*> argTys;
+    argTys.push_back(ptrTy());  // this
+    for (llvm::Type* t : paramTys) argTys.push_back(t);
+    auto* fnType = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
+                                           argTys, /*isVarArg=*/false);
+    // The name mirrors the `bz$<Type>$…` convention of the other per-type
+    // entry points (`bz$<Type>$ctor`, `bz$<Type>$init`, …); the instantiation
+    // signature disambiguates a generic class's instantiations. LLVM
+    // uniquifies the name if two entries collide.
+    std::string name = "bz$" + mangledTypeName(cs->parent) + "$ctor";
+    if (!sig.empty()) name += "$" + sig;
+    auto* fn = llvm::Function::Create(fnType, llvm::GlobalValue::InternalLinkage,
+                                      name, module_.get());
+    // REGISTER BEFORE the body is emitted: the body lowers the very
+    // constructor that asks for this class again, and that nested request
+    // must find this function (and emit a CALL to it — the recursion becomes
+    // a runtime call, not another inline).
+    InstCtorEntry e;
+    e.cs = cs;
+    e.sig = sig;
+    e.fn = fn;
+    e.paramTys = paramTys;
+    e.substTypes = genericSubst_;
+    e.substSemaTys = genericSubstSemaTy_;
+    instCtorEntries_.push_back(std::move(e));
+    return fn;
+}
+
+
+// fix #9499 (§22.7 / §22.8, v0.360): the RE-ENTRANT construction — CALL the
+// compiled per-instantiation constructor instead of inlining its body a second
+// time.
+//
+// The constructor's own arguments are read from the slots the inline path
+// bound them into: the values are the ones the INLINED body would have read
+// (the inline path coerces each argument to the formal's concrete type
+// before binding it, so the slot holds the coerced value), and a `ref`/`out`
+// parameter's slot is the caller's storage ADDRESS — which is what the
+// compiled constructor takes for it (§22.3).
+//
+// The compiled constructor reports a throw the way every compiled callee
+// does: it leaves the exception in `bz_exc` and returns. The pending check
+// below is the edge that notices — it reclaims the instance block and routes
+// the exception to the enclosing unwind (§22.9), exactly as the ordinary
+// (non-generic) constructor-call path does.
+void Emitter::emitInstCtorCall(sema::ConstructorSymbol* cs,
+                               const std::string& sig, llvm::Value* obj) {
+    std::vector<llvm::Value*> callArgs;
+    std::vector<llvm::Type*> paramTys;
+    callArgs.push_back(obj);
+    for (sema::Symbol* psym : cs->params) {
+        auto rit = refParams_.find(psym);
+        if (rit != refParams_.end()) {
+            callArgs.push_back(rit->second.first);
+            paramTys.push_back(ptrTy());
+            continue;
+        }
+        auto pit = paramSlots_.find(psym);
+        if (pit == paramSlots_.end()) {
+            // DEFENSIVE: every path that reaches `inlineCtorBody` binds the
+            // constructor's parameters BEFORE it (lowerNew's inline arm,
+            // emitChainCall's inline path, and emitSpecializedImplicitBaseCtor's
+            // parameterless-only path), so this is unreachable. Bind a zero
+            // value rather than dropping the argument, so the call's arity
+            // always matches the compiled constructor's signature.
+            auto* ps = dynamic_cast<sema::ParameterSymbol*>(psym);
+            llvm::Type* formalTy =
+                (ps && ps->declType) ? lowerType(ps->declType) : i32();
+            callArgs.push_back(llvm::Constant::getNullValue(formalTy));
+            paramTys.push_back(formalTy);
+            continue;
+        }
+        llvm::AllocaInst* slot = pit->second;
+        llvm::Type* slotTy = slot->getAllocatedType();
+        callArgs.push_back(builder_.CreateLoad(slotTy, slot, "ctor.arg"));
+        paramTys.push_back(slotTy);
+    }
+    llvm::Function* fn = instCtorFnFor(cs, sig, paramTys);
+    if (!fn) return;
+    builder_.CreateCall(fn, callArgs);
+    emitNewPendingCheck(obj);
+}
+
+
+// fix #9499 (§22.7 / §22.8, v0.360): emit the recorded per-instantiation
+// constructor bodies.
+//
+// Each body is the class's own constructor body (§22.8 step 3), emitted with
+// the SAME compiled-constructor discipline as an ordinary compiled
+// constructor: its own frame, the base/this chain first (§22.8 step 1), then
+// the class's own field initializers (§22.8 step 2), then the body — and a
+// throw leaves the exception in `bz_exc` for the CALLER's pending check (the
+// compiled callee's own cleanup disposes the assigned owned fields and the
+// base subobject; the caller's pending check reclaims the instance block).
+//
+// The re-entrancy guard is ARMED while the body is emitted: the constructor's
+// own body constructs its own class, and that nested request must CALL this
+// function rather than inline the body a second time.
+//
+// The worklist re-reads its size on every iteration, so a compiled
+// constructor created while this loop runs (a constructor body that asks for
+// one while it is being lowered) is emitted as well.
+void Emitter::emitInstCtorBodies() {
+    for (std::size_t i = 0; i < instCtorEntries_.size(); ++i) {
+        InstCtorEntry& e = instCtorEntries_[i];
+        if (e.emitted) continue;
+        e.emitted = true;
+        // COPY the entry's own facts into locals: emitting the body can
+        // create ANOTHER entry (the body's own nested construction asks for
+        // one), and that `push_back` may reallocate the vector — so the
+        // reference `e` must not be read after the call.
+        sema::ConstructorSymbol* cs = e.cs;
+        llvm::Function* fn = e.fn;
+        const std::string sig = e.sig;
+        auto substTypes = e.substTypes;
+        auto substSemaTys = e.substSemaTys;
+        // The body is lowered under the INSTANTIATION's own type-argument
+        // substitution: a generic instantiation's field layout and field
+        // stores are the concrete ones (issue #585's ABI reason), and the
+        // substitution is not active at the end of the module.
+        auto savedSubst = genericSubst_;
+        auto savedSemaTy = genericSubstSemaTy_;
+        genericSubst_ = std::move(substTypes);
+        genericSubstSemaTy_ = std::move(substSemaTys);
+        const auto key = std::make_pair(cs, sig);
+        ctorBodyInProgress_.insert(key);
+        emitConstructorBody(cs, fn);
+        ctorBodyInProgress_.erase(key);
+        genericSubst_ = std::move(savedSubst);
+        genericSubstSemaTy_ = std::move(savedSemaTy);
+    }
+}
+
+
 // §12 / §14 (issue #585): inline a constructor's body into the current function
 // with the active generic substitution. `obj` is `this` (already the correct
 // subobject), and the ctor's parameters must already be bound in paramSlots_.
@@ -16989,6 +17149,67 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
 void Emitter::inlineCtorBody(sema::ConstructorSymbol* cs, llvm::Value* obj) {
     auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl);
     if (!cd) return;
+    // fix #9499 (§22.7 / §22.8, v0.360): the RE-ENTRANCY GUARD around the
+    // generic constructor-body inlining.
+    //
+    // THE DEFECT (issue #9499): a GENERIC class whose constructor BODY
+    // constructs an instance of its OWN class makes the COMPILER recurse
+    // forever and die with a SIGSEGV (a stack overflow in codegen). The
+    // cycle is
+    //
+    //   lowerNew(K<int>) → inlineCtorBody(K<int>) → lowerExpr(the ctor body)
+    //                    → lowerNew(K<int>) → inlineCtorBody(K<int>) → …
+    //
+    // because a generic class's constructor body is INLINED at the
+    // construction site (issue #585's ABI reason: the T-typed field stores
+    // must use the CONCRETE layout), and the body itself contains a
+    // `new K<T>(...)` of the very class being constructed.
+    //
+    // §22.7 / §22.8 do not forbid it: the constructed object is a DIFFERENT
+    // object from the one under construction, so the body observes no
+    // half-built receiver. The spec does not reject the program, so the
+    // compiler must COMPILE it — a SIGSEGV is neither a compilation nor a
+    // diagnostic, and it loses the program's exit status.
+    //
+    // THE FIX: a RE-ENTRANT request — one for a constructor whose body is
+    // ALREADY being inlined — must not inline that body a second time. It
+    // CALLS the compiled per-instantiation constructor (`instCtorFnFor`),
+    // which runs the SAME body (the base chain, the class's own field
+    // initializers and the body itself — §22.8 steps 1/2/3), so the nested
+    // construction still constructs a fully-initialized instance and the
+    // recursion becomes a CALL — the generated program's OWN runtime
+    // recursion, which is a question about the program, not about the
+    // compiler.
+    //
+    // The guard is reachable ONLY for a program that today CRASHES the
+    // compiler (a generic class whose constructor body constructs its own
+    // class), so no admitted program changes shape. A NON-generic class
+    // never reaches the inline path (its constructor is CALLED, `ctorFns_`),
+    // so it needs no guard — and the key is the constructor AND its active
+    // type-argument signature, so two instantiations of one generic class
+    // (different bodies, different layouts) are guarded separately.
+    const bool guarded = cs->parent && !cs->parent->genericParams.empty();
+    const std::string instSig =
+        guarded ? ownFieldInitSubstSig(cs->parent) : std::string();
+    const auto instKey = std::make_pair(cs, instSig);
+    if (guarded) {
+        if (ctorBodyInProgress_.count(instKey)) {
+            // The re-entrant request — see the comment above.
+            emitInstCtorCall(cs, instSig, obj);
+            return;
+        }
+        ctorBodyInProgress_.insert(instKey);
+    }
+    // The guard is disarmed on every exit from this function (the body may
+    // diverge — an unconditional `throw` — but it always returns here).
+    struct InstCtorGuard {
+        Emitter* self;
+        std::pair<sema::ConstructorSymbol*, std::string> key;
+        bool armed;
+        ~InstCtorGuard() {
+            if (armed) self->ctorBodyInProgress_.erase(key);
+        }
+    } instGuard{this, instKey, guarded};
     // fix #5018 (§28.9 / §14.1, v0.307): defensive reset. The narrow
     // release-safety window #5018 arms around an inlined SETTER body's own
     // statements (`inlinedSetterBareTFieldReleaseSafe_`) must not leak into a

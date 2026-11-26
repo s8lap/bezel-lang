@@ -1567,6 +1567,18 @@ public:
             emitConstructorBody(sym, fn);
             }
         }
+        // fix #9499 (§22.7 / §22.8, v0.360): emit the compiled
+        // PER-INSTANTIATION constructors — the escape from the generic
+        // constructor-body inlining re-entrancy (a generic class whose
+        // constructor body constructs an instance of its OWN class used to make
+        // the compiler recurse forever and die with a SIGSEGV).
+        //
+        // AFTER the ctorFns_ loop above, so the compiled per-instantiation
+        // bodies are lowered alongside every other constructor body. The
+        // worklist re-reads its size on every iteration, so a compiled
+        // constructor created while this loop runs (a constructor body that
+        // asks for one while it is being lowered) is emitted as well.
+        emitInstCtorBodies();
         for (auto& e : staticCtors_) {
             emitStaticConstructorBody(e.cs, e.type, e.fn);
         }
@@ -4028,6 +4040,45 @@ private:
     // instantiations are different layouts and are lowered separately.
     std::set<std::pair<const sema::TypeSymbol*, std::string>>
         ownFieldInitInProgress_;
+    // fix #9499 (§22.7 / §22.8, v0.360): the compiled PER-INSTANTIATION
+    // constructor functions — the escape from the generic constructor-body
+    // inlining re-entrancy (see `inlineCtorBody`).
+    //
+    // A generic class's constructor body is INLINED at the construction site
+    // (issue #585's ABI reason: the T-typed field stores must use the
+    // CONCRETE layout), and a body that constructs an instance of its OWN
+    // class asks for the same inlining again — so the inlining never
+    // terminated and the compiler died with a SIGSEGV (issue #9499). The
+    // re-entrant request CALLS the compiled per-instantiation constructor
+    // instead, so the recursion becomes a CALL — the generated program's OWN
+    // runtime recursion, which is a question about the program, not about the
+    // compiler.
+    //
+    // One entry per (constructor, type-argument signature, parameter-type
+    // vector): a generic instantiation has its own layout, so each needs its
+    // own compiled constructor, and the parameter types are the ones the
+    // inline path bound the call site's arguments into.
+    struct InstCtorEntry {
+        sema::ConstructorSymbol* cs = nullptr;
+        std::string sig;
+        llvm::Function* fn = nullptr;
+        std::vector<llvm::Type*> paramTys;
+        // The type-argument substitution the body is lowered under — the
+        // instantiation's OWN (a generic class's field layout and field
+        // stores are the concrete ones).
+        std::unordered_map<std::string_view, llvm::Type*> substTypes;
+        std::unordered_map<std::string_view, const sema::TypeRef*> substSemaTys;
+        bool emitted = false;
+    };
+    std::vector<InstCtorEntry> instCtorEntries_;
+    // fix #9499 (§22.7 / §22.8, v0.360): the constructors whose body is
+    // ALREADY being inlined RIGHT NOW — the RE-ENTRANCY GUARD's set. A
+    // constructor in this set is the one whose body is already being lowered,
+    // so a request for it is the RE-ENTRANT one (the cycle of issue #9499).
+    // Keyed by the constructor AND its active type-argument signature: a
+    // generic class's two instantiations are different bodies.
+    std::set<std::pair<sema::ConstructorSymbol*, std::string>>
+        ctorBodyInProgress_;
     // #362 / stdlib §4.5: the cached per-element dispose thunk (built lazily).
     llvm::Function* elementDisposerThunk_ = nullptr;
     // fix #5949 (§30.5 / §28.9, v0.338): the cached `void(void*)` reclaim thunk
@@ -21557,6 +21608,36 @@ private:
     // substitution for `t` (empty for a non-generic class) — the per-
     // instantiation part of the compiled function's cache key.
     std::string ownFieldInitSubstSig(const sema::TypeSymbol* t);
+
+    // fix #9499 (§22.7 / §22.8, v0.360): the compiled PER-INSTANTIATION
+    // constructor — the escape from the generic constructor-body inlining
+    // re-entrancy (see `inlineCtorBody`). `paramTys` are the LLVM types of
+    // the constructor's own parameters (the types the inline path bound the
+    // call site's arguments into), so the compiled constructor's signature
+    // agrees with the call that reaches it. Created on demand — the FIRST
+    // re-entrant request for that constructor and instantiation — and its BODY
+    // is emitted at the end of the module (`emitInstCtorBodies`), under the
+    // instantiation's own type-argument substitution.
+    llvm::Function* instCtorFnFor(sema::ConstructorSymbol* cs,
+                                   const std::string& sig,
+                                   const std::vector<llvm::Type*>& paramTys);
+
+    // fix #9499 (§22.7 / §22.8, v0.360): the RE-ENTRANT construction — CALL
+    // the compiled per-instantiation constructor instead of inlining its body
+    // a second time. `obj` is the instance under construction; the
+    // constructor's own arguments are read from the slots the inline path
+    // bound them into (the values the inlined body would have read).
+    void emitInstCtorCall(sema::ConstructorSymbol* cs, const std::string& sig,
+                          llvm::Value* obj);
+
+    // fix #9499 (§22.7 / §22.8, v0.360): emit the recorded per-instantiation
+    // constructor bodies — each under its own type-argument substitution, and
+    // each with the re-entrancy guard armed (the constructor's own body
+    // constructs its own class, and that nested request must CALL this
+    // function rather than inline the body again). Runs at the END of the
+    // module, so the compiled constructor's frame is a fresh one and the
+    // lowering that asked for the call is undisturbed.
+    void emitInstCtorBodies();
 
     // §2.5 / §2.6 / §22.8 (issue #328 item 2+3): emit the exported
     // `bz$<Type>$init(ptr this)` for a public non-generic class — it calls
