@@ -48168,6 +48168,24 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 else if (m != "Write" && m != "WriteLine")
                     rejectBuiltinStatic("§2.1");
             }
+            // fix #9385 (stdlib §2.4, v0.360; changelog v0.231 Migration:
+            // "the long spellings become unknown-member errors"; language
+            // spec §26.5): `Environment` is a closed static class — its
+            // complete member list is the ACCEPT-list below, built from the
+            // declared §2.4 surface in the builtin registry (the property
+            // rows: NewLine, MachineName, UserName, OSVersion, ProcessorCount,
+            // CommandLineArgs; the parameter-table rows: Get, GetInt,
+            // GetBool, Set, Variables, Exit). Anything else is an unknown
+            // member, not a degrade-with-note admission (#2434): that
+            // includes the three long names v0.231 removed, but the check is
+            // the surface, not a deny-list of them. Qualified spellings
+            // (`System.Environment`, an aliased import) are rewritten to the
+            // bare head before this arm runs (#7996, #4698).
+            if (cls == "Environment" &&
+                !common::builtinDeclaredProperty(cls, m) &&
+                common::builtinParamForms(cls, m, common::kBuiltinAnyArity)
+                    .empty())
+                rejectBuiltinStatic("§2.4");
             // Random class methods.
             if (cls == "Random") {
                 if (m == "Next" || m == "NextInt")
