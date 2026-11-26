@@ -1390,8 +1390,26 @@ void ExprTC::checkNotInstanceMember(const ast::IdentifierExpr& id, Symbol* sym) 
     // initializer runs. isSubtype is reflexive, so this covers both the
     // same-type case and the inherited case; an unrelated type's member is
     // still skipped.
-    if (currentType_ && mem->parent && mem->parent != currentType_ &&
-        !isSubtype(currentType_, mem->parent))
+    //
+    // fix-forward #9369 (§22.8 / §8.1, v0.359): the root `Object`'s universal
+    // INSTANCE members (`GetType`, `Equals`, `GetHashCode`, `ToString` —
+    // §8.1's declaration block) are INHERITED members of EVERY class (§8.1:
+    // "`Object` is the universal root. Every type derives from it: classes
+    // ... directly through the inheritance chain"), so they are instance
+    // members of the type being initialized exactly as a USER base's
+    // instance method is. The root is a compiler intrinsic (§8.1: "`Object`
+    // is a compiler intrinsic; method bodies are provided by the runtime")
+    // modelled as the PRIMITIVE `Object`, so the synthesized root symbol
+    // sits in no class's `baseTypes` chain and the test below SKIPPED these
+    // members — leaving a field initializer free to call a virtual method on
+    // the half-built object (§22.8: "Field initializers may not reference:
+    // `this`, instance members, `base`, virtual methods, or any expression
+    // that would observe `this` indirectly"), and leaving a STATIC
+    // initializer to reach the `internal:` #1386 codegen failure instead of
+    // this diagnostic. The root's members are instance members of the
+    // current type, so they are NOT skipped.
+    if (!ctx_.isRootObjectSurfaceMethod(sym) && currentType_ && mem->parent &&
+        mem->parent != currentType_ && !isSubtype(currentType_, mem->parent))
         return;
     // per §22.8 / §22.10: a primary-constructor parameter (a FieldSymbol
     // whose `posParam` is non-null AND whose parent type is a CLASS, not a
