@@ -306,3 +306,132 @@ BEZEL_TEST(conditional_mixed_arm_closure_release_9257,
         "end Program;";
     expectClean(runAotChecked(src), 0, "1000\n");
 }
+
+// ---------------------------------------------------------------------------
+// FIX-FORWARD (review r43-rev-m136-9257, finding F1). The per-arm retain makes
+// the mixed merge own one reference on EVERY path, so every consumer of the
+// merge must give that reference back. The consumers above all ask
+// `isPlusOneClosureProducer`; the three below did not, so on the fix's first
+// cut the BORROW path's retain was never released (a borrow-only run that was
+// clean on the base leaked `g`'s 64 B cell) and every PRODUCER path leaked
+// `P`'s fresh cell exactly as on the base. They now release the merge once
+// used (`Emitter::isMixedArmClosureConditionalOperand`).
+//
+// Each row alternates the two paths (100 producer, 100 borrow iterations), so
+// it is RED both on the base (100 producer cells, the pre-existing leak) and
+// on the first cut (those 100 plus the never-released borrow retain), and
+// GREEN only when both paths are discharged.
+// ---------------------------------------------------------------------------
+
+// ROW 5 — F1's DIRECT INVOCATION `(if c then P else g)(5)` (review probes
+// s03 / q01 / u07). The callee is neither a symbol nor a call, so the call
+// reaches the closure-valued-expression arm of `lowerCall`, which released
+// only a chain-call result. 100 x P(5) + 100 x g(5) = 500 + 3500 = 4000.
+//
+// RED on the base: 100 allocations leaked (P's cell on each producer path).
+// RED on the first cut (3b610efbe): 101 (plus `g`'s retained cell). GREEN with
+// the fix-forward.
+BEZEL_TEST(conditional_mixed_arm_closure_release_9257,
+           direct_invocation_of_mixed_conditional_releases_the_merge) {
+    const std::string src =
+        "module M; "
+        "public class Program "
+        "  static method P(i: int): int => i; "
+        "  public static method Main(): int "
+        "    var t := 0; "
+        "    var g := lambda(x: int) => x * 7; "
+        "    for var i in 0 ..< 200 do "
+        "      t := t + (if i mod 2 = 0 then P else g)(5); "
+        "    end for; "
+        "    Console.WriteLine(t); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "4000\n");
+}
+
+// ROW 6 — F1's `=` COMPARISON of a mixed conditional with a function value
+// (review probe u09). §27.7.1 routes `=` on two function-typed operands
+// through `bz_closure_value_equals`; the comparison is the merge's last use.
+// `g = g` holds on the 100 borrow iterations and `P = g` never does, so the
+// count is 100.
+//
+// RED on the base: 100 allocations leaked. RED on the first cut: 101. GREEN
+// with the fix-forward.
+BEZEL_TEST(conditional_mixed_arm_closure_release_9257,
+           equality_comparison_of_mixed_conditional_releases_the_merge) {
+    const std::string src =
+        "module M; "
+        "public class Program "
+        "  static method P(i: int): int => i; "
+        "  public static method Main(): int "
+        "    var t := 0; "
+        "    var g := lambda(x: int) => x * 7; "
+        "    for var i in 0 ..< 200 do "
+        "      if (if i mod 2 = 0 then P else g) = g then t := t + 1; end if; "
+        "    end for; "
+        "    Console.WriteLine(t); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "100\n");
+}
+
+// ROW 7 — the NULL-TEST twin of ROW 6: `(if c then P else null) <> null`.
+// A null-literal operand is not a function-typed operand, so the comparison
+// takes the plain pointer test (the `isPlusOneStringProducer` arm's closure
+// twin now releases the merge); the merge is "null or P's +1", and
+// `bz_closure_release` is null-safe. The 100 producer iterations count.
+//
+// RED on the base and on the first cut: 100 allocations leaked (P's cell on
+// each producer path). GREEN with the fix-forward.
+BEZEL_TEST(conditional_mixed_arm_closure_release_9257,
+           null_test_of_mixed_conditional_releases_the_merge) {
+    const std::string src =
+        "module M; "
+        "public class Program "
+        "  static method P(i: int): int => i; "
+        "  public static method Main(): int "
+        "    var t := 0; "
+        "    for var i in 0 ..< 200 do "
+        "      if (if i mod 2 = 0 then P else null) <> null then t := t + 1; end if; "
+        "    end for; "
+        "    Console.WriteLine(t); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "100\n");
+}
+
+// ROW 8 — the review's NOTE: a borrow arm spelt with the null-forgiving `!`
+// (`fq!`, a NULLABLE function-typed parameter). §17.12's `!` yields the
+// operand's own pointer, so `fq!` is the same borrow as `fq` and the mixed
+// shape is #9257's own; `isMixedArmClosureConditional` declined it on the
+// first cut (the arm was not an identifier), so the merge stayed
+// path-dependent and the producer path leaked exactly as on the base.
+// 200 x 3 = 600.
+//
+// RED on the base and on the first cut: 100 allocations leaked (Q's cell on
+// each producer path). GREEN with the fix-forward.
+BEZEL_TEST(conditional_mixed_arm_closure_release_9257,
+           null_forgiving_borrow_arm_takes_the_per_arm_retain) {
+    const std::string src =
+        "module M; "
+        "public class Program "
+        "  static method P(i: int): int => i; "
+        "  static method Q(i: int): int => i; "
+        "  static method Mix(fq: ((int) -> int)?, c: bool): int "
+        "    var h := (if c then Q else fq!); "
+        "    return h(3); "
+        "  end Mix; "
+        "  public static method Main(): int "
+        "    var t := 0; "
+        "    for var i in 0 ..< 200 do "
+        "      t := t + Mix(P, i mod 2 = 0); "
+        "    end for; "
+        "    Console.WriteLine(t); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "600\n");
+}

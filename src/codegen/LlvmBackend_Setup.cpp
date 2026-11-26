@@ -39494,6 +39494,12 @@ bool Emitter::isMixedArmClosureConditional(
     // literal, or a diverging `throw`.
     const ast::Expr* borrowArm =
         thenP ? cond->elseValue.get() : cond->thenValue.get();
+    // fix-forward #9257 (§17.12, v0.359): the null-forgiving `!` is
+    // transparent — `gq!` yields `gq`'s own pointer (a borrow of the same
+    // reference, null-checked), so a `!`-wrapped local / parameter / field
+    // is the same borrow arm and takes the same per-arm retain.
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(borrowArm))
+        borrowArm = pb->operand.get();
     if (!borrowArm) return false;
     if (dynamic_cast<const ast::ThrowExpr*>(borrowArm)) return true;
     if (dynamic_cast<const ast::NullLiteralExpr*>(borrowArm)) return true;
@@ -39512,6 +39518,19 @@ bool Emitter::isMixedArmClosureConditional(
         return false;
     const sema::TypeRef* at = ctx_.exprType(*borrowArm);
     return at && at->kind == sema::TypeRef::Kind::Function;
+}
+
+// fix-forward #9257 (§28.9 / §28.3.11, v0.359): see the declaration. The
+// mixed conditional's merge OWNS one reference on every path (the producer
+// arm's fresh cell, or the borrow arm's per-arm retain), and §28.9 puts that
+// closure object under the runtime's lifetime: an expression that only USES
+// the merge — invokes it, or compares it — must release it once used, as the
+// chain-call arm already releases a closure-returning call's result.
+bool Emitter::isMixedArmClosureConditionalOperand(const ast::Expr* e) const {
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+        e = pb->operand.get();
+    auto* cond = dynamic_cast<const ast::ConditionalExpr*>(e);
+    return cond && isMixedArmClosureConditional(cond);
 }
 
 bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {

@@ -13911,6 +13911,21 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             if (calleeIsField && !diverged_ && closurePtr &&
                 closurePtr->getType()->isPointerTy())
                 emitClosureRelease(closurePtr);
+            // fix-forward #9257 (§28.9 / §28.3.11, v0.359): a DIRECTLY
+            // invoked mixed-arm conditional `(if c then P else g)(5)`. Its
+            // merge owns one reference on EVERY path (`lowerConditional`'s
+            // per-arm retain of the borrow arm, or the producer arm's fresh
+            // cell), and nothing else discharges it: no local slot holds it
+            // and this consumer never asks `isPlusOneClosureProducer`. So the
+            // call gives it back here, once. MEASURED before this: a
+            // borrow-only run (`c` never true) leaked `g`'s cell (the retain
+            // was never released) and every producer path leaked `P`'s cell.
+            // The callee is not a CallExpr, so the chain-call release below
+            // does not also fire; `!diverged_` as for the field arm above.
+            if (!diverged_ && closurePtr &&
+                closurePtr->getType()->isPointerTy() &&
+                isMixedArmClosureConditionalOperand(call.callee.get()))
+                emitClosureRelease(closurePtr);
             // fix #9040 (§28.3.5 *The announcement table* row 4, v0.359): the
             // scope-end disposal is registered ONLY when the announcement
             // table says the caller OWNS the chain-call result. The

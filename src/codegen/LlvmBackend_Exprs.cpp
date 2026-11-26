@@ -14797,6 +14797,21 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 emitStringRelease(pv);
                 return op == "=" ? isNull : builder_.CreateNot(isNull);
             }
+            // fix-forward #9257 (§28.9 / §28.3.11, v0.359): the closure twin
+            // of the string arm above — a mixed-arm closure conditional's
+            // merge is "null or +1" (its `null` arm retains nothing), and
+            // the null test is its last use. `bz_closure_release` is
+            // null-safe.
+            if (pv->getType()->isPointerTy() &&
+                isMixedArmClosureConditionalOperand(pe)) {
+                llvm::Value* isNull = builder_.CreateICmpEQ(
+                    pv,
+                    llvm::ConstantPointerNull::get(
+                        llvm::cast<llvm::PointerType>(pv->getType())),
+                    "nullcmp.tmp");
+                emitClosureRelease(pv);
+                return op == "=" ? isNull : builder_.CreateNot(isNull);
+            }
         }
     }
     // fix #2497 / §8.3 / §9.2 / §35.2: `this` (or `base`) inside a record/
@@ -16133,6 +16148,16 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             llvm::Value* raw = builder_.CreateCall(eqFn, {l, r}, "fn.eqraw");
             llvm::Value* eq = builder_.CreateICmpNE(
                 raw, builder_.getInt32(0), "fn.eq");
+            // fix-forward #9257 (§28.9 / §28.3.11, v0.359): a mixed-arm
+            // closure conditional operand OWNS its merge's one reference on
+            // every path (`lowerConditional`'s per-arm retain), and the
+            // comparison is its last use — give it back once compared.
+            // MEASURED before this: `(if i < 0 then P else g) = g` (the
+            // borrow path only) leaked `g`'s cell.
+            if (isMixedArmClosureConditionalOperand(bin.left.get()))
+                emitClosureRelease(l);
+            if (isMixedArmClosureConditionalOperand(bin.right.get()))
+                emitClosureRelease(r);
             return op == "=" ? eq : builder_.CreateNot(eq);
         }
     }
