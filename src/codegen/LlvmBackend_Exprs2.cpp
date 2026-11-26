@@ -6394,9 +6394,33 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
     // record.  Without this the source carried no TypeDecl, the record path
     // below never ran, and `lowerWith` returned the SOURCE value unchanged:
     // the init-assignment was silently DROPPED.
+    //
+    // fix-forward #9481 (§9.5, §7.4, v0.360): the RESOLVED type must keep
+    // the SOURCE's own nullability.  `resolveTypeParamRef` returns the
+    // SUBSTITUTION (`T := R`), which carries no `?` — but a source declared
+    // `T?` is a §7.4 NULLABLE record at that substitution, and its STORAGE
+    // is the tagged `{i8, R}` carrier.  Dropping the flag made the copy path
+    // below treat the TAGGED value as a BARE `R`: the `{i8, R}` carrier was
+    // stored into the `R`-shaped copy slot — a 24-byte store into an 8-byte
+    // slot (AddressSanitizer: stack-buffer-overflow, WRITE of size 12, in
+    // review r43-rev-m201-9481's probe p23).
+    //
+    // So the resolved type is COPIED and the copy's `nullable` is the OR of
+    // the substitution's and the source's: a `T?` source stays nullable
+    // (§7.4) and the copy path unwraps the carrier's payload and re-wraps
+    // the result with the source's own tag (the #1273 shape); a non-nullable
+    // `T` at a `R?` substitution stays nullable too (the substitution says
+    // so).  The copy is a LOCAL — the resolved TypeRef belongs to the
+    // substitution table and must not be mutated.
+    sema::TypeRef resolvedCopy;
     if (rt) {
-        if (const sema::TypeRef* res = resolveTypeParamRef(rt))
-            rt = const_cast<sema::TypeRef*>(res);
+        if (const sema::TypeRef* res = resolveTypeParamRef(rt)) {
+            if (res != rt) {
+                resolvedCopy = *res;
+                resolvedCopy.nullable = res->nullable || rt->nullable;
+                rt = &resolvedCopy;
+            }
+        }
     }
     // fix #9394 (§9.5, v0.360): the compiler-INTRINSIC span records (stdlib
     // §3.3 / §4.14 / §4.15) are RECORDS, but the compiler models them

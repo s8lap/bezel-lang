@@ -60,11 +60,36 @@
 // SOURCE's A) and the rejection row COMPILES CLEAN.  The CONTROL row is
 // green on the base by design (it pins what the fix must NOT change) and is
 // red under the plausible wrong fix the commit body names.
+//
+// ---------------------------------------------------------------------------
+// fix-forward #9481 — the rows this commit ADDS, after the review
+// (r43-rev-m201-9481) REJECTED 36e9dcacd for two memory-unsafety defects
+// the fix itself introduced:
+//
+//  (1) only the FIRST `with` over a type parameter was RECORDED, while
+//      codegen minted the copy for EVERY `with` — so a second `with` was
+//      never checked at any instantiation: an undeclared target compiled
+//      (p19), a mistyped replacement value was stored into the substituted
+//      record's field (p20), and an int stored into a string field SEGFAULTED
+//      under ASan (p28).  The BASE was memory-safe on all three (it dropped
+//      every init-assignment silently), so the unchecked copy turned an
+//      ill-typed program into UB.
+//
+//  (2) a `T?` source at a record substitution OVERFLOWED the stack: the
+//      codegen resolved the source's type parameter to the substitution
+//      (`T := R`), which carries no `?`, so the BARE-record copy ran on the
+//      §7.4 TAGGED `{i8, R}` carrier (p23).
+//
+// The three rows below are those probes: two REJECTION rows (p19, p28) that
+// pin the specific diagnostic AND the line it is reported at, and one ASan
+// ACCEPT row (p23) that pins the copy's value under the sanitizer, looped
+// 200×.
 
 #include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/aot_support.hpp"          // runAot / runAotChecked — AOT harness
 #include "test_harness.hpp"
 
+#include <regex>
 #include <string>
 
 using bezel::test::JitResult;
@@ -108,6 +133,78 @@ const char* kPrimitiveSubstitution =
     "  end Main; "
     "end Program;";
 
+// fix-forward #9481 (review r43-rev-m201-9481, probe p19): TWO `with`s over
+// the SAME type parameter, the SECOND naming a field the substituted record
+// does not declare.
+//
+// The line numbers are part of the contract below: the second `with` is at
+// line 6, the instantiation at line 10.
+const char* kSecondWithUndeclaredTarget =
+    "module M; import System;\n"
+    "public record R(A: int, B: int);\n"
+    "public class Program\n"
+    "  public static method F<T>(x: T): T\n"
+    "    var a := x with(A := 1);\n"
+    "    var b := a with(Zzz := 2);\n"
+    "    return b;\n"
+    "  end F;\n"
+    "  public static method Main(): int\n"
+    "    var r := F(new R(5, 6));\n"
+    "    Console.WriteLine(r.A.ToString());\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// fix-forward #9481 (review r43-rev-m201-9481, probe p28): the same shape,
+// but the SECOND `with` names a DECLARED field and supplies a value of the
+// WRONG type — an `int` for a `string` field.  §5.1 admits no implicit
+// int-to-string conversion (§4.6: "The compiler does not implicitly convert
+// other types to `string`"), so the instantiation must be rejected.
+//
+// The line numbers are part of the contract below: the second `with` is at
+// line 6, the instantiation at line 10.
+const char* kSecondWithMistypedValue =
+    "module M; import System;\n"
+    "public record R(A: int, S: string);\n"
+    "public class Program\n"
+    "  public static method F<T>(x: T): T\n"
+    "    var a := x with(A := 1);\n"
+    "    var b := a with(S := 5);\n"
+    "    return b;\n"
+    "  end F;\n"
+    "  public static method Main(): int\n"
+    "    var r := F(new R(5, \"hello\"));\n"
+    "    Console.WriteLine(r.S);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// fix-forward #9481 (review r43-rev-m201-9481, probe p23): a NULLABLE
+// type-parameter source (`x: T?`) at a RECORD substitution.  §7.4's nullable
+// record is the TAGGED `{i8, R}` carrier, so the §9.5 copy is made from the
+// carrier's PAYLOAD and re-wrapped with the source's own tag.
+//
+// The copy is minted 200× (a one-shot leak/overflow repro can hide under
+// the sanitizer's noise — lane contract §8), and the accumulated value goes
+// to stdout.
+const char* kNullableTypeParamSource =
+    "module M; import System;\n"
+    "public record R(A: int, B: int);\n"
+    "public class Program\n"
+    "  public static method F<T>(x: T?): T?\n"
+    "    return x with(A := 1);\n"
+    "  end F;\n"
+    "  public static method Main(): int\n"
+    "    var total := 0;\n"
+    "    for var i in 0..<200 do\n"
+    "      var r := F<R>(new R(5, 6));\n"
+    "      total := total + r!.A;\n"
+    "    end;\n"
+    "    Console.WriteLine(total);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
 // Every diagnostic of `r`, one per line — the channel the sanitizer's report
 // and LSan's SUMMARY line arrive on.
 std::string diagnosticText(const JitResult& r) {
@@ -117,6 +214,33 @@ std::string diagnosticText(const JitResult& r) {
         out += '\n';
     }
     return out;
+}
+
+// The driver renders a compile-time rejection as `<path>:<line>:<col>:
+// <message>`, one diagnostic per line, all packed into ONE Diagnostic
+// (aot_support.hpp).  This returns the LINE the diagnostic carrying
+// `needle` is reported at, or 0 when there is none.  It is what pins
+// "the rejection lands at the INSTANTIATION site" (§3.6 rule 2) rather than
+// at the definition site — the two are different lines of the program.
+int diagnosticLineFor(const JitResult& r, const std::string& needle) {
+    static const std::regex kLoc(R"(:(\d+):(\d+):)");
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        std::size_t start = 0;
+        while (start <= d.message.size()) {
+            const std::size_t nl = d.message.find('\n', start);
+            const std::string text = d.message.substr(
+                start, nl == std::string::npos ? std::string::npos : nl - start);
+            if (text.find(needle) != std::string::npos) {
+                std::smatch m;
+                if (std::regex_search(text, m, kLoc))
+                    return std::stoi(m[1].str());
+                return 0;
+            }
+            if (nl == std::string::npos) break;
+            start = nl + 1;
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -217,6 +341,131 @@ BEZEL_TEST(with_type_param_source_9481,
     BEZEL_EXPECT_EQ(r.stdoutText, "19800\n");
     const std::string text = diagnosticText(r);
     BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary =
+        bezel::test::aot_detail::parseLeakSummary(text, leakedBytes, leakedAllocs);
+    BEZEL_EXPECT_TRUE(!sawSummary);
+    BEZEL_EXPECT_EQ(leakedAllocs, 0ull);
+    BEZEL_EXPECT_EQ(leakedBytes, 0ull);
+}
+
+// ---------------------------------------------------------------------------
+// fix-forward #9481 (review r43-rev-m201-9481, probe p19) — the SECOND
+// `with` over the SAME type parameter, naming a field the substituted record
+// does not declare.
+//
+// The defect this row pins.  The fix's codegen half mints a §9.5 copy for
+// EVERY `with`, but the sema half recorded only the FIRST `with` over a
+// parameter ("one is enough"), so every LATER `with` reached codegen
+// UNCHECKED: `a with(Zzz := 2)` over a `T = R` instantiation compiled clean
+// and the undeclared target was copied as if it were a field (the base
+// dropped the assignment silently, so the base was memory-safe and this fix
+// made an ill-typed program reach codegen).
+//
+// §9.5: "The named fields must be auto-generated positional-field
+// properties …, auto-properties declared in the record body, or public
+// fields" — so the instantiation is rejected (§3.6 rule 2), at ITS site.
+//
+// RED on the base AND on the rejected commit 36e9dcacd: both compile the
+// program clean (the base silently drops the init; 36e9dcacd mints the copy
+// for the unchecked `with`).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(with_type_param_source_9481,
+           a_second_with_over_the_same_type_parameter_is_rejected_9_5) {
+    auto r = runAot(kSecondWithUndeclaredTarget);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    // The SPECIFIC diagnostic: §9.5's target rule, naming the field the
+    // substituted record does not declare and the record it was judged
+    // against.
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "field `Zzz` does not exist in record `R`"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, "§9.5"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, "§3.6 rule 2"));
+    // The offending `with` is the SECOND one (line 6) — the first `with`
+    // (line 5) names a declared field and is not reported.  This is what
+    // distinguishes "every `with` is judged" from "the first `with` is
+    // judged".
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "the offending `with` is at line 6"));
+    // ... and the rejection lands at the INSTANTIATION site (line 10), not
+    // at the definition site (§3.6 rule 2).
+    BEZEL_EXPECT_EQ(diagnosticLineFor(r, "field `Zzz`"), 10);
+}
+
+// ---------------------------------------------------------------------------
+// fix-forward #9481 (review r43-rev-m201-9481, probe p28) — the SECOND
+// `with` over the SAME type parameter, with a DECLARED target but a value of
+// the WRONG type: an `int` for a `string` field.
+//
+// The defect this row pins.  With only the FIRST `with` recorded, this
+// second one was never checked against the substituted record, and the
+// codegen copy STORED the int into the string field — an AddressSanitizer
+// SEGV on the next read of that field (the base dropped the assignment
+// silently, so the base was memory-safe).
+//
+// §5.1: the replacement value must be implicitly convertible to the
+// target's declared type, and §4.6: "The compiler does not implicitly
+// convert other types to `string`" — so the instantiation is rejected
+// (§3.6 rule 2), at ITS site.
+//
+// RED on the base AND on the rejected commit 36e9dcacd: the base compiles
+// the program clean (silent drop); 36e9dcacd compiles it clean and then
+// SEGFAULTS under ASan.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(with_type_param_source_9481,
+           a_second_with_with_a_mistyped_value_is_rejected_5_1) {
+    auto r = runAot(kSecondWithMistypedValue);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    // The SPECIFIC diagnostic: §5.1's replacement-value rule, naming the
+    // target the value was checked against.
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "replacement value for `S`"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, "§5.1"));
+    // The offending `with` is the SECOND one (line 6) — the first `with`
+    // (line 5) supplies an `int` for an `int` field and is not reported.
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "the offending `with` is at line 6"));
+    // ... and the rejection lands at the INSTANTIATION site (line 10).
+    BEZEL_EXPECT_EQ(diagnosticLineFor(r, "replacement value for `S`"), 10);
+}
+
+// ---------------------------------------------------------------------------
+// fix-forward #9481 (review r43-rev-m201-9481, probe p23) — a NULLABLE
+// type-parameter source (`x: T?`) at a RECORD substitution.
+//
+// The defect this row pins.  The fix's codegen half resolved the source's
+// type parameter to the SUBSTITUTION (`T := R`), and the substitution
+// carries no `?` — so the source's own nullability was dropped, and the
+// §9.5 copy path ran the BARE-record copy on the §7.4 TAGGED `{i8, R}`
+// carrier: a 24-byte store into the 8-byte record slot (AddressSanitizer:
+// stack-buffer-overflow, WRITE of size 12).
+//
+// The fix keeps the nullability through `lowerWith`: the resolved type is
+// COPIED and the copy's `nullable` is the source's, so the copy is made
+// from the carrier's PAYLOAD and re-wrapped with the source's own tag (the
+// #1273 shape) — a null source stays null, a present one keeps its values.
+//
+// The copy is minted 200× inside ONE program (lane contract §8) and the
+// accumulated value goes to stdout under the ASan/LSan oracle.
+//
+// RED on the rejected commit 36e9dcacd: it overflows the stack (ASan
+// reports it and the program dies).  GREEN on the base (the base drops the
+// init-assignment silently and prints the SOURCE's A — so the base's
+// stdout is 1200, not 200).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(with_type_param_source_9481,
+           a_nullable_type_parameter_source_copies_at_a_record_substitution) {
+    auto r = runAotChecked(kNullableTypeParamSource);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    // A := 1 replaced (200 times over) — the copy, not the source.
+    BEZEL_EXPECT_EQ(r.stdoutText, "200\n");
+    const std::string text = diagnosticText(r);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("stack-buffer-overflow") == std::string::npos);
     unsigned long long leakedBytes = 0, leakedAllocs = 0;
     const bool sawSummary =
         bezel::test::aot_detail::parseLeakSummary(text, leakedBytes, leakedAllocs);
