@@ -231,6 +231,15 @@ BEZEL_TEST(imported_extension_builtin_head_9247,
         "C");
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    // fix #9323 (stdlib §7.4, §26.5 rule 2, v0.359): the refusal is now SEMa's
+    // — the ordinary no-member diagnostic at the name, naming the receiver's
+    // static type — where it used to be codegen's #2457 "produced no value, and
+    // no dispatch arm emitted any code for this call" reject (the built-in
+    // `TextReader` has no user declaration, so the ordinary member lookup found
+    // no member on it and the verdict came from codegen). The VERDICT is
+    // unchanged — the program is still REFUSED, and the diagnostic still names
+    // the member and the receiver's type; only the layer that refuses it moved
+    // from codegen to sema.
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "`Bogus` on built-in type `TextReader`"));
+        r, "no member `Bogus` on type `TextReader`"));
 }

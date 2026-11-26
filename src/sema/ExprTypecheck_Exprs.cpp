@@ -3555,15 +3555,58 @@ std::string consoleStreamDeclaredType(SemaContext& ctx,
     return std::string(d->type);
 }
 
-// The §7.4 declared member surface of the two built-in console stream
-// classes, transcribed from stdlib §7.4's declaration blocks (v0.359).
+// fix #9323 (stdlib §7.1 / §7.4, §26.5 rule 2, v0.359): the stdlib-DECLARED
+// type of a TYPED built-in I/O-class receiver — a VALUE whose static type is
+// one of the three compiler-known built-in I/O classes:
 //
-// The two `destructor;` rows are the compiler-generated `Dispose()` (§8.7:
+//     public abstract class Stream      (stdlib §7.1)
+//     public abstract class TextReader  (stdlib §7.4)
+//     public abstract class TextWriter  (stdlib §7.4)
+//
+// THE SHAPE IS THE COMPILER'S OWN. Each of the three has NO user `TypeDecl`
+// (`TypeResolution_Names.cpp` resolves each of them to "a Named TypeRef with
+// a null declaration"), so the ordinary member lookup finds NO instance
+// member on them: the access is left UNTYPED and — before this fix —
+// UNREPORTED, and codegen's own "no dispatch arm" reject answered only the
+// positions that happen to reach it. A USER class of the same name keeps its
+// own declaration and its own surface, so the null-declaration test excludes
+// it (the same test `builtinTextReaderReceiver` — ExprTypecheck_Calls.cpp —
+// asks for the §7.4 member typing).
+//
+// THE POSTFIX-`!` WRAPPER IS TRANSPARENT, for the reason the sibling helper
+// above gives: A.7's `PostfixBangExpr` is "`x!` is `x`'s own type" (§7.8),
+// and §26.5 rule 2 reads the member of a postfix-`!` receiver "at its
+// underlying non-nullable type".
+//
+// Returns the receiver's TypeRef when it is one of the three, null otherwise.
+// The TypeRef (not just the name) is what the caller hands the §26.5 rule-2
+// extension matcher, which is strictly more permissive than the name alone —
+// so the matcher can only ever stand the check down, never make it fire.
+const TypeRef* builtinIoClassReceiverType(SemaContext& ctx,
+                                           const ast::Expr* target) {
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(target))
+        target = pb->operand.get();
+    if (!target) return nullptr;
+    const TypeRef* tt = ctx.exprType(*target);
+    if (!tt || tt->kind != TypeRef::Kind::Named || tt->declaration)
+        return nullptr;
+    const std::string_view head = tt->headName();
+    if (head == "TextReader" || head == "TextWriter" || head == "Stream")
+        return tt;
+    return nullptr;
+}
+
+// The stdlib-DECLARED member surface of the three compiler-known built-in I/O
+// classes, transcribed from the standard library's own declaration blocks
+// (v0.359): stdlib §7.4's `TextReader` and `TextWriter`, and stdlib §7.1's
+// `Stream`.
+//
+// The `destructor;` rows are the compiler-generated `Dispose()` (§8.7:
 // `Dispose()` is a member of a class type), and §8.1's universal members are
 // members of every type, so neither is ever "no member" here — the same
 // exemptions the #7661 closed-surface check gives its own built-ins.
-bool consoleStreamSurfaceDeclares(std::string_view typeName,
-                                  std::string_view member) {
+bool builtinIoSurfaceDeclares(std::string_view typeName,
+                              std::string_view member) {
     if (member == "ToString" || member == "Equals" ||
         member == "GetHashCode" || member == "GetType" ||
         member == "ReferenceEquals" || member == "Dispose")
@@ -3579,6 +3622,21 @@ bool consoleStreamSurfaceDeclares(std::string_view typeName,
         // are the same NAMES, so they add nothing to this name set.
         return member == "Write" || member == "WriteLine" ||
                member == "Flush";
+    if (typeName == "Stream")
+        // §7.1: the properties `CanRead` / `CanWrite` / `CanSeek` / `Length`
+        // / `Position`, the methods `Read` (the windowed `Array<byte>` form
+        // and the `Span<byte>` form) / `Write` (the windowed `Array<byte>`
+        // form and the `ReadOnlySpan<byte>` form) / `Flush()` /
+        // `Seek(offset: long, origin: SeekOrigin)` / `ReadAll()` /
+        // `ReadAllAsync(...)`, and the async windowed pair `ReadAsync(...)` /
+        // `WriteAsync(...)`. The overloads of `Read` / `Write` are the same
+        // NAMES, so they add nothing to this name set.
+        return member == "CanRead" || member == "CanWrite" ||
+               member == "CanSeek" || member == "Length" ||
+               member == "Position" || member == "Read" || member == "Write" ||
+               member == "Flush" || member == "Seek" || member == "ReadAll" ||
+               member == "ReadAllAsync" || member == "ReadAsync" ||
+               member == "WriteAsync";
     return false;
 }
 
@@ -3587,6 +3645,15 @@ bool consoleStreamSurfaceDeclares(std::string_view typeName,
 // fix #9184: the check itself. Asked for every member access, so it is
 // independent of which arm of `resolveMemberAccess` the access took (the
 // same discipline #7661 established for the by-name built-ins).
+//
+// fix #9323 (stdlib §7.1 / §7.4, §26.5 rule 2, v0.359): the check's SCOPE
+// widens from the SYNTACTIC console-stream property read to the TYPED
+// receiver — a VALUE of one of the three compiler-known built-in I/O classes
+// (`TextReader` / `TextWriter` / `Stream`) — and to stdlib §7.1's `Stream`
+// beside §7.4's two. The two receiver shapes denote the SAME type, so they
+// must not disagree about whether a member exists (§26.5 rule 2: "the outcome
+// is the same for every member access on a value"); the shared core below
+// asks the one question for both.
 void ExprTC::checkConsoleStreamMemberAccess(const ast::MemberAccessExpr& ma,
                                             std::size_t errorsBefore) {
     if (!ma.target) return;
@@ -3636,16 +3703,47 @@ void ExprTC::checkConsoleStreamMemberAccessOn(const ast::Expr* target,
     // diagnostic for it (the same discipline `checkBuiltinClosedRecordMember`
     // uses).
     if (ctx_.diagnostics().errorCount() != errorsBefore) return;
-    const std::string typeName = consoleStreamDeclaredType(ctx_, target);
-    if (typeName.empty()) return;
-    if (consoleStreamSurfaceDeclares(typeName, member)) return;
+    // fix #9323 (stdlib §7.1 / §7.4, §26.5 rule 2, v0.359): the TYPED
+    // receiver — a VALUE of one of the three compiler-known built-in I/O
+    // classes — is the SAME access as the syntactic property read, and the
+    // two spellings may not disagree about whether the member exists.
+    //
+    // THE DEFECT THIS CLOSES. The check above recognises the SYNTACTIC
+    // receiver (`Console.In` / `Console.Out` / `Console.Error` — a property
+    // read the compiler leaves UNTYPED outside a call-argument position), so
+    // it never saw a VALUE of the built-in type. Such a value has no user
+    // declaration, so the ordinary member lookup finds no instance member on
+    // it, and the access was left UNTYPED and UNREPORTED — the verdict came
+    // from codegen, which rejects only the positions that reach its own
+    // dispatch: MEASURED on r30-c1, `Console.WriteLine(t.Bogus());` and
+    // `var v := t.Bogus();` were refused by codegen's #2457 reject, but
+    // `Console.WriteLine(t.Bogus().ToString());` — the SAME unknown member,
+    // one hop further out — compiled with only the `internal:` #2434 / #3079
+    // degrade notes, DROPPED the whole statement and exited 0.
+    //
+    // §26.5 rule 2 (v0.359): "Where neither rule 1 nor this search supplies
+    // the name, nothing supplies it: the access names no member and is a
+    // compile error at the name, the diagnostic naming the receiver's static
+    // type." The receiver's static type here is the stdlib-DECLARED one —
+    // `TextReader`, `TextWriter` or `Stream` — so the refusal is the ORDINARY
+    // no-member diagnostic, the one the syntactic spelling already draws.
+    std::string typeName = consoleStreamDeclaredType(ctx_, target);
+    const TypeRef* recvTy = nullptr;
+    if (typeName.empty()) {
+        recvTy = builtinIoClassReceiverType(ctx_, target);
+        if (!recvTy) return;
+        typeName = std::string(recvTy->headName());
+    }
+    if (builtinIoSurfaceDeclares(typeName, member)) return;
     // §26.5 rule 2's extension search: a member an extension block whose
     // head applies to the receiver's type declares IS a member of it, so the
-    // name is not "no member". The receiver has no TypeRef to offer the
-    // matcher (the property read is untyped), so the head's NAME is what the
-    // predicate is asked — the same escape the #7661 closed-surface check
-    // takes (`anyExtensionAppliesToBuiltin`).
-    if (anyExtensionAppliesToBuiltin(nullptr, typeName, member, nullptr))
+    // name is not "no member". The SYNTACTIC receiver has no TypeRef to offer
+    // the matcher (the property read is untyped), so the head's NAME is what
+    // the predicate is asked — the same escape the #7661 closed-surface check
+    // takes (`anyExtensionAppliesToBuiltin`). The TYPED receiver has one, and
+    // it is handed over: the matcher is strictly more permissive with a
+    // receiver than without one, so it can only stand this check down.
+    if (anyExtensionAppliesToBuiltin(recvTy, typeName, member, nullptr))
         return;
     // The access span is degenerate (line 0) when the access is a call callee
     // (`x.M()`); fall back to the receiver's span.
