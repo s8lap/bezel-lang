@@ -40231,6 +40231,22 @@ bool Emitter::propertyReadMintsClosureRef(const ast::Expr* e) const {
     return r;
 }
 
+// fix #9479 (§28.9 / §28.14, v0.360): the null-forgiving `!` is TRANSPARENT
+// (§17.12) — `e!` yields `e`'s own pointer (a null-checked borrow of the same
+// reference) — so every question about the VALUE `e!` names is the question
+// about `e`.
+//
+// ONE helper, so the discharge sites cannot drift apart in the one thing they
+// must agree on: whether the `!` is there at all. The sites that ask
+// "is this a closure producer?" peel it through here; the site that asks
+// "is this a mixed closure conditional?" peels it through here as well (the
+// borrow arm of a mixed merge may itself be `!`-wrapped).
+static const ast::Expr* peelPostfixBang(const ast::Expr* e) {
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+        e = pb->operand.get();
+    return e;
+}
+
 bool Emitter::isMixedArmClosureConditional(
         const ast::ConditionalExpr* cond) const {
     if (!cond || !cond->thenValue || !cond->elseValue) return false;
@@ -40277,8 +40293,11 @@ bool Emitter::isMixedArmClosureConditional(
     // transparent — `gq!` yields `gq`'s own pointer (a borrow of the same
     // reference, null-checked), so a `!`-wrapped local / parameter / field
     // is the same borrow arm and takes the same per-arm retain.
-    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(borrowArm))
-        borrowArm = pb->operand.get();
+    // fix #9479 (§28.9 / §28.14, v0.360): the `!` is peeled by the ONE shared
+    // helper (`peelPostfixBang`), the same helper the new
+    // `isPlusOneClosureProducerPeelingBang` uses — so the discharge sites
+    // cannot drift apart in the one thing they must agree on.
+    borrowArm = peelPostfixBang(borrowArm);
     if (!borrowArm) return false;
     if (dynamic_cast<const ast::ThrowExpr*>(borrowArm)) return true;
     if (dynamic_cast<const ast::NullLiteralExpr*>(borrowArm)) return true;
@@ -40318,11 +40337,40 @@ bool Emitter::isMixedArmClosureConditional(
 // leaked 0; the `= g` comparison likewise. Asking the producer question also
 // releases a plain both-producer merge `(if c then P else Q)(5)`, whose fresh
 // cell nothing released before (#8892's direct-call shape).
+// fix #9479 (§28.9 / §28.14, v0.360): the `!` is peeled by the ONE shared
+// helper (`peelPostfixBang`), the same helper the new
+// `isPlusOneClosureProducerPeelingBang` uses — so the discharge sites cannot
+// drift apart in the one thing they must agree on.
 bool Emitter::isPlusOneClosureConditionalOperand(const ast::Expr* e) const {
-    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
-        e = pb->operand.get();
+    e = peelPostfixBang(e);
     auto* cond = dynamic_cast<const ast::ConditionalExpr*>(e);
     return cond && isPlusOneClosureProducer(cond);
+}
+
+// fix #9479 (§28.9 / §28.14, v0.360): the PRODUCER question, asked THROUGH the
+// null-forgiving `!`.
+//
+// THE `!` IS TRANSPARENT (§17.12): `e!` yields `e`'s own pointer (a
+// null-checked borrow of the same reference), so a producer behind a `!` is
+// the producer it wraps. #9257 (v0.359) NORMALIZED the mixed merge to +1 —
+// `lowerConditional` RETAINS the borrow arm in its own block — so the merge
+// carries one reference of its OWN on every path, and a CONSUMER discharges
+// it once. Three discharge sites asked a `!`-peeping question
+// (`isPlusOneClosureConditionalOperand`); the ARGUMENT position asked the
+// PLAIN `isPlusOneClosureProducer`, which does not peel — so a `!`-wrapped
+// mixed merge passed as a call argument was never recognized as a producer
+// and its reference was stranded (issue #9479: 12800 B / 200 allocations over
+// 200 iterations of the issue's own repro).
+//
+// ONE PEEL, FOUR SITES. The peel itself is the shared helper
+// (`peelPostfixBang`) that `isPlusOneClosureConditionalOperand`, this
+// predicate and `isMixedArmClosureConditional` all use, so the four
+// discharge sites cannot drift apart in the one thing they must agree on —
+// whether the `!` is there at all (the #5672 "sibling trap" the codebase's
+// own notes warn about).
+bool Emitter::isPlusOneClosureProducerPeelingBang(const ast::Expr* e) const {
+    e = peelPostfixBang(e);
+    return isPlusOneClosureProducer(e);
 }
 
 bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {

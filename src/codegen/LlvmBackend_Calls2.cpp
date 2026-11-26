@@ -12527,7 +12527,12 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // `Kind::Function` after substitution. The `producerArg` check
             // excludes non-closure arg exprs (an int literal, a local read,
             // etc.) — those carry no +1 to drop.
-            bool producerArg = isPlusOneClosureProducer(a.value.get());
+            // fix #9479 (§28.9 / §28.14, v0.360): the `!` is transparent for
+            // the producer question — a `!`-wrapped MIXED merge passed to a
+            // function VALUE's call-bounded formal is a producer whose
+            // reference this call site must drop (see the call-bounded arm's
+            // own note in `prepareCallClosureArgRelease`).
+            bool producerArg = isPlusOneClosureProducerPeelingBang(a.value.get());
             bool callBoundedFormal = false;
             if (producerArg && pi < rt->funcParams.size()) {
                 const auto& fp = rt->funcParams[pi];
@@ -20570,7 +20575,11 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
             // referenced at all; if so, apply the conservative check.
             for (std::size_t ai = clOffset;
                  ai < args.size() && ai < argExprs.size(); ++ai) {
-                if (!argExprs[ai] || !isPlusOneClosureProducer(argExprs[ai]))
+                // fix #9479 (§28.9 / §28.14, v0.360): the `!` is transparent
+                // for the producer question — see the call-bounded arm's own
+                // note.
+                if (!argExprs[ai] ||
+                    !isPlusOneClosureProducerPeelingBang(argExprs[ai]))
                     continue;
                 const std::size_t pi = ai - (args.size() - mdIt->params.size());
                 if (pi >= mdIt->params.size()) continue;
@@ -21159,7 +21168,15 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                 if (isPlainAsyncCallee &&
                     !calleeFrameHoldsClosureParam(ms, pi))
                     continue;
-                if (!argExprs[ai] || !isPlusOneClosureProducer(argExprs[ai]))
+                // fix #9479 (§28.9 / §28.14, v0.360): the PRODUCER question
+                // is asked THROUGH the null-forgiving `!` — a `!`-wrapped
+                // MIXED merge passed here is a producer whose reference the
+                // call site must discharge after the call (the plain
+                // `isPlusOneClosureProducer` does not peel, so the merge's
+                // own per-arm retain was stranded: issue #9479, 12800 B /
+                // 200 allocations over 200 iterations).
+                if (!argExprs[ai] ||
+                    !isPlusOneClosureProducerPeelingBang(argExprs[ai]))
                     continue;
                 if (isPlainAsyncCallee)
                     rel.callBoundedAsync.push_back(args[ai]);
@@ -21204,7 +21221,11 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                     std::string_view formalHead = p.type->name->parts.front();
                     if (!isClassOwnTp(formalHead)) continue;
                     const std::size_t ai = off + pi;
-                    if (!argExprs[ai] || !isPlusOneClosureProducer(argExprs[ai]))
+                    // fix #9479 (§28.9 / §28.14, v0.360): the `!` is
+                    // transparent for the producer question — see the call-
+                    // bounded arm's own note.
+                    if (!argExprs[ai] ||
+                        !isPlusOneClosureProducerPeelingBang(argExprs[ai]))
                         continue;
                     const sema::TypeRef* argTy = ctx_.exprType(*argExprs[ai]);
                     if (!argTy || argTy->kind != sema::TypeRef::Kind::Function)
@@ -21358,7 +21379,11 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                 // one shape in which a callee could drop a reference it never
                 // owned — is not expressible for a `scoped` formal.
                 const std::size_t ai = off + pi;
-                if (argExprs[ai] && isPlusOneClosureProducer(argExprs[ai]))
+                // fix #9479 (§28.9 / §28.14, v0.360): the `!` is transparent
+                // for the producer question — see the call-bounded arm's own
+                // note.
+                if (argExprs[ai] &&
+                    isPlusOneClosureProducerPeelingBang(argExprs[ai]))
                     rel.scoped.push_back(args[ai]);
             }
         }
@@ -21388,7 +21413,11 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                 const sema::TypeRef* pt = sema::formalParamResolvedType(*ms, pi);
                 if (!pt || pt->kind != sema::TypeRef::Kind::Function) continue;
                 const std::size_t ai = off + pi;
-                if (argExprs[ai] && isPlusOneClosureProducer(argExprs[ai]))
+                // fix #9479 (§28.9 / §28.14, v0.360): the `!` is transparent
+                // for the producer question — see the call-bounded arm's own
+                // note.
+                if (argExprs[ai] &&
+                    isPlusOneClosureProducerPeelingBang(argExprs[ai]))
                     rel.scoped.push_back(args[ai]);
             }
         }

@@ -24552,6 +24552,24 @@ private:
     // borrow path's retain (and a producer path's fresh cell) is never
     // released.
     bool isPlusOneClosureConditionalOperand(const ast::Expr* e) const;
+    // fix #9479 (§28.9 / §28.14, v0.360): the PRODUCER question, asked
+    // THROUGH the null-forgiving `!`. The `!` is TRANSPARENT (§17.12): `e!`
+    // yields `e`'s own pointer (a null-checked borrow of the same reference),
+    // so a producer behind a `!` is the producer it wraps.
+    //
+    // The ARGUMENT position asked the PLAIN `isPlusOneClosureProducer`, which
+    // does not peel — so a `!`-wrapped MIXED merge passed as a call argument
+    // was not recognized as a producer and the merge's own reference (the
+    // per-arm retain #9257 mints for it) was stranded: 12800 B / 200
+    // allocations over 200 iterations of the issue's own repro.
+    //
+    // The peel is ONE shared helper (`peelPostfixBang` in
+    // LlvmBackend_Setup.cpp), used by this predicate, by
+    // `isPlusOneClosureConditionalOperand` and by
+    // `isMixedArmClosureConditional` — so the four discharge sites cannot
+    // drift apart in the one thing they must agree on (the #5672 "sibling
+    // trap" the codebase's own notes warn about).
+    bool isPlusOneClosureProducerPeelingBang(const ast::Expr* e) const;
     // fix #8763 (follow-up, §27.5 / §28.9, v0.359): true when a READ of this
     // property hands the reader a +1 closure reference — the FUNCTION-TYPED
     // block getter's own protocol (#8763): the getter's `return` either
