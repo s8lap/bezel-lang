@@ -35205,6 +35205,90 @@ sema::ParameterSymbol* MethodOwnership::callBoundedSourceOf(
     return nullptr;
 }
 
+// fix #9506 (§28.14 / §28.3.8 / §28.9, v0.360): the call-bounded parameter a
+// MIXED conditional's merge carries.
+//
+// THE MERGE IS AN OWNED FUNCTION VALUE THAT CARRIES THE PARAMETER. §28.3.4
+// (v0.360) gives an if-expression / expression-`case` the MEET of its arms'
+// ownership states; a MIXED arm set — one arm a producer, the other a borrow
+// — is the merge #9257 (v0.359) NORMALIZED to +1: `lowerConditional`
+// RETAINS the borrow arm IN ITS OWN BLOCK, so the merge carries one
+// reference of its OWN on every path. §28.9 (v0.360) — "runtime management
+// governs the FUNCTION VALUE ITSELF — the heap-allocated closure object that
+// backs it" — makes that reference the merge's own, so the merge is not a
+// mere alias of the parameter: it is a NEW runtime-managed value that
+// CARRIES the parameter's reference (the caller's closure cell).
+//
+// WHY THE MIXED MERGE IS THE SINK AND THE ALL-BORROW MERGE IS NOT. The
+// merge's own reference makes it an owned value, and §28.3.8's *sink rule*
+// (v0.360) reads the SOURCE SET of a function value placed in an
+// announcement-erasing position: "While its source set is non-empty, a
+// function value may not be stored in a field, in any collection, in a
+// property or indexer, or through an `out` or `ref` parameter". The merge's
+// source set is non-empty — the plain function-typed parameter contributes
+// itself (§28.3.8's Provenance clause 3: "A plain function-typed parameter of
+// the enclosing body contributes itself") — so a function-typed holder
+// (§28.11's element-slot policy: a runtime-managed-reference element in a
+// borrowing collection is a shared-reference slot) may not receive it.
+//
+// The ALL-BORROW merge (`if c then g else g`) is a BORROW of the parameter
+// (§28.3.4's meet: borrowed ⊓ borrowed = borrowed), so its store is
+// §28.11's *borrowing collections* rule — "stores the borrow; the element's
+// source must outlive the collection's use of it" — which a purely local
+// collection satisfies; and the DIRECT spelling (the parameter itself stored
+// in a collection) is #5518's open question, which this lane does not decide.
+sema::ParameterSymbol* MethodOwnership::callBoundedMixedMergeSource(
+    const ast::Expr& e) {
+    // No call-bounded parameter in this body: no merge can carry one.
+    if (callBoundedParams_.empty() && callBoundedAlias_.empty())
+        return nullptr;
+    std::vector<const ast::Expr*> arms;
+    if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        if (!cd->thenValue || !cd->elseValue) return nullptr;
+        arms = {cd->thenValue.get(), cd->elseValue.get()};
+    } else if (auto* ce = dynamic_cast<const ast::CaseExpr*>(&e)) {
+        // An expression-position `case`: the meet ranges over EVERY arm's
+        // result expression (§28.3.4's if-expression row). A block-body arm
+        // is not structurally inspectable here, so the merge is not read as
+        // mixed (conservative in the admitting direction, as everywhere else
+        // in this walk).
+        for (const auto& arm : ce->arms) {
+            if (arm.bodyKind != ast::CaseArmBodyKind::Expression || !arm.exprBody)
+                return nullptr;
+            arms.push_back(arm.exprBody.get());
+        }
+    } else {
+        return nullptr;
+    }
+    if (arms.size() < 2) return nullptr;
+    // MIXED: exactly ONE arm carries a call-bounded source. The all-borrow
+    // merge (every arm a carrier) and the all-owned merge (no arm a carrier)
+    // are not mixed, and are not this sink.
+    sema::ParameterSymbol* mixed = nullptr;
+    int carriers = 0;
+    for (const ast::Expr* arm : arms) {
+        if (sema::ParameterSymbol* s = callBoundedSourceOf(*arm)) {
+            mixed = s;
+            ++carriers;
+        }
+    }
+    if (carriers != 1) return nullptr;
+    return mixed;
+}
+
+// fix #9506: the same, read at a STORE SITE: the value there is either the
+// mixed conditional itself or a local bound from one.
+sema::ParameterSymbol* MethodOwnership::callBoundedMixedMergeSourceOf(
+    const ast::Expr& e) {
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
+        sema::Symbol* sym = ctx_.exprSymbol(*id);
+        if (!sym) return nullptr;
+        auto it = callBoundedMergeAlias_.find(sym);
+        return it != callBoundedMergeAlias_.end() ? it->second : nullptr;
+    }
+    return callBoundedMixedMergeSource(e);
+}
+
 bool MethodOwnership::exprReachableBeyondCall(const ast::Expr& recv) {
     const ast::IdentifierExpr* root = identifierRoot(recv);
     if (!root) return true;  // unrooted (temporary/complex) — conservative
@@ -35488,6 +35572,20 @@ void MethodOwnership::callBoundedWalkStmt(const ast::Stmt& s) {
                 if (sema::LocalSymbol* ls = findLocalSymbol(*ld))
                     callBoundedAlias_[ls] = src;
             }
+            // fix #9506 (§28.14 / §28.3.8 / §28.9, v0.360): a local bound
+            // from a MIXED conditional is not a mere alias of the parameter —
+            // the merge takes a reference of its OWN (§28.9 + #9257's
+            // normalization) and CARRIES the parameter's. Record it as the
+            // merge carrier, so a store of it into a collection is the
+            // §28.3.8 sink (a function-typed holder admits only a
+            // capture-free value). The all-borrow merge is a BORROW
+            // (§28.3.4's meet) and is not this carrier; the all-owned merge
+            // carries no source at all.
+            if (sema::ParameterSymbol* msrc =
+                    callBoundedMixedMergeSource(*ld->initializer)) {
+                if (sema::LocalSymbol* ls = findLocalSymbol(*ld))
+                    callBoundedMergeAlias_[ls] = msrc;
+            }
             // A local rooted at a parameter / field / call result reaches
             // beyond-call storage — a collection reached through it is not a
             // "purely local collection".
@@ -35721,6 +35819,15 @@ void MethodOwnership::callBoundedWalkExpr(const ast::Expr& e) {
         for (std::size_t i = 0; i < args->size(); ++i) {
             const auto& a = (*args)[i];
             if (!a.value) continue;
+            // fix #9506 (§28.14 / §28.3.8 / §28.9, v0.360): the MIXED
+            // conditional's merge — an OWNED function value that CARRIES the
+            // parameter's reference. Read at the store site: the value is
+            // either the conditional itself or a local bound from one (the
+            // carrier map). The `case` spelling is not in
+            // `callBoundedSourceOf`'s arms, so it is read HERE — the merge
+            // sink must not depend on the alias map following it.
+            sema::ParameterSymbol* mergeSrc =
+                callBoundedMixedMergeSourceOf(*a.value);
             if (sema::ParameterSymbol* src = callBoundedSourceOf(*a.value)) {
                 // Forward into a `scoped` position: reported by the §28.14
                 // admission (checkScopedAdmission), which sees the same call
@@ -35771,6 +35878,24 @@ void MethodOwnership::callBoundedWalkExpr(const ast::Expr& e) {
                         a.value->span.begin, src->name,
                         "stored into a collection reachable beyond the call");
                     continue;
+                } else if (mergeSrc && builtinCollectionStoreCallee(callee)) {
+                    // fix #9506 (§28.3.8 *sink rule* / §28.14, v0.360): the
+                    // MIXED conditional's MERGE stored into a collection. The
+                    // merge is an OWNED function value (§28.9 + #9257's
+                    // normalization) that CARRIES the parameter's reference,
+                    // so a function-typed holder (§28.11's element-slot
+                    // policy: a runtime-managed-reference element in a
+                    // borrowing collection is a shared-reference slot) would
+                    // hold the caller's closure — §28.3.8's sink rule: "While
+                    // its source set is non-empty, a function value may not be
+                    // stored in a field, in any collection, …"; §28.14: "It
+                    // may not be … stored into any collection, a local one
+                    // included". The store is rejected for a PURELY LOCAL
+                    // collection too — the collection's localness is not the
+                    // question; the merge's source set is.
+                    reportCallBoundedHolderStore(*a.value, mergeSrc->name,
+                                                 "stored into a collection");
+                    continue;
                 } else if (const auto* deferCe =
                                dynamic_cast<const ast::CallExpr*>(&e);
                            deferCe && isDeferredActivationCallResult(*deferCe)) {
@@ -35790,6 +35915,14 @@ void MethodOwnership::callBoundedWalkExpr(const ast::Expr& e) {
                 // bounded position (whose own §28.14 pre-pass bounds the
                 // retention), or a terminal/eager builtin — the callback is not
                 // retained past the call. // per §28.14 v0.177
+            } else if (mergeSrc && builtinCollectionStoreCallee(callee)) {
+                // fix #9506: the MIXED merge stored into a collection, in the
+                // spelling `callBoundedSourceOf` does not follow (the
+                // expression-position `case`). Same sink, same diagnostic as
+                // the arm above.
+                reportCallBoundedHolderStore(*a.value, mergeSrc->name,
+                                             "stored into a collection");
+                continue;
             }
             callBoundedWalkExpr(*a.value);
         }

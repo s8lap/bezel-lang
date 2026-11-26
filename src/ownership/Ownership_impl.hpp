@@ -8438,6 +8438,17 @@ private:
     // in source order; flow-insensitive (an alias is never un-recorded —
     // conservative, may over-reject a rebound name, never under-rejects).
     std::unordered_map<sema::Symbol*, sema::ParameterSymbol*> callBoundedAlias_;
+    // fix #9506 (§28.14 / §28.3.8 / §28.9, v0.360): the locals bound from a
+    // MIXED conditional whose arms carry a call-bounded parameter on ONE arm
+    // only. §28.9 gives the merge a reference of its own (the #9257
+    // normalization retains the borrow arm in the merge's own block), so the
+    // merge is an OWNED function value that CARRIES the parameter's
+    // reference — a value the §28.14 sink rule cannot admit in a
+    // function-typed holder (§28.3.8). Maps the merge local to the
+    // parameter it carries. Recorded in source order, flow-insensitive (the
+    // same conservative discipline as `callBoundedAlias_`).
+    std::unordered_map<sema::Symbol*, sema::ParameterSymbol*>
+        callBoundedMergeAlias_;
     // Locals whose initializer is ROOTED at a parameter / field / `this` /
     // call result — a collection reached through one is reachable beyond the
     // call. (Only consulted for collection receivers.)
@@ -8483,6 +8494,17 @@ private:
     // identifier, carrier local, capturing lambda, conditional, collection
     // literal, postfix-bang), or null.
     sema::ParameterSymbol* callBoundedSourceOf(const ast::Expr& e);
+    // fix #9506 (§28.14 / §28.3.8 / §28.9, v0.360): the call-bounded
+    // parameter a MIXED conditional's merge carries, or null. A merge is
+    // MIXED when exactly one of its arms carries a call-bounded source and
+    // the other does not — the §28.3.4 meet of an owned arm with a borrow
+    // arm. §28.9 ("runtime management governs the function value itself")
+    // and #9257's normalization give the merge a reference of its OWN, so it
+    // is an OWNED function value that CARRIES the parameter's reference.
+    sema::ParameterSymbol* callBoundedMixedMergeSource(const ast::Expr& e);
+    // fix #9506: the same, for a VALUE at a store site: a local bound from
+    // a mixed conditional (the carrier map) or the conditional itself.
+    sema::ParameterSymbol* callBoundedMixedMergeSourceOf(const ast::Expr& e);
     // True when `recv` (a collection receiver / index-store target) is
     // reachable beyond the call: rooted at a parameter, field, `this`, a call
     // result, or a beyond-call-rooted local. Conservative for unresolved
