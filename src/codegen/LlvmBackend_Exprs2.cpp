@@ -5,6 +5,7 @@
 #include "common/OwnershipFacts.hpp"  // #2098: bindClauseNeedsAtomDisposal (§17.15/K8.5)
 #include "sema/EnumValues.hpp"  // enumDeclaredValues — §5.4 checked cast (#3044)
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
+#include "sema/SpanFamily.hpp"  // isIntrinsicSpanRecord — §3.3 / §4.14 / §4.15 intrinsic span records (fix #9394)
 
 // This translation unit continues the definitions of Emitter's expression-lowering
 // member functions begun in LlvmBackend_Exprs.cpp.  It was split off mechanically
@@ -6312,6 +6313,145 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
     llvm::Value* src = lowerThisAddrOr(*we.source);
     if (!src) return nullptr;
     auto* rt = ctx_.exprType(*we.source);
+    // fix #9394 (§9.5, v0.360): the compiler-INTRINSIC span records (stdlib
+    // §3.3 / §4.14 / §4.15) are RECORDS, but the compiler models them
+    // WITHOUT a user TypeDecl — each resolves to a declaration-less Named
+    // TypeRef (TypeResolution_Names.cpp's §4.14-§4.15 arm: "a null
+    // declaration (no user TypeDecl)").  The record path below keys on that
+    // TypeDecl, so for an intrinsic span it never ran: `t` stayed null,
+    // `lowerWith` returned the SOURCE value unchanged, and every
+    // init-assignment was silently DROPPED — `s with(Length := 2)` compiled
+    // clean and produced the SOURCE's length (the wrong-value defect #9394
+    // reports).
+    //
+    // The intrinsic span's DECLARED components are the three slots of the
+    // shared `{ptr source, i32 start, i32 length}` value struct, so the copy
+    // is minted here, exactly as §9.5 describes it ("`with` copies field
+    // values directly; it does not invoke the record's constructor … the
+    // result has the same static type as the source").
+    if (sema::isIntrinsicSpanRecord(rt)) {
+        // THE COPY. §9.5: "`with` copies field values directly; it does not
+        // invoke the record's constructor … The result has the same static
+        // type as the source."  The intrinsic span lowers to the shared
+        // `{ptr source, i32 start, i32 length}` value struct
+        // (arraySpanStructType()), whose three slots ARE the record's
+        // declared components — the source component (`Buffer` / `Source`) =
+        // slot 0, `Start` = slot 1, `Length` = slot 2 — so the copy is the
+        // source's three slots with the NAMED ones replaced, built exactly
+        // as the span's own constructor builds it (buildArraySpan).  No
+        // constructor is invoked.
+        //
+        // THE SOURCE COMPONENT'S SLOT holds the backing pointer the span
+        // VIEWS — the `bz_array_t*` of an `Array<T>` / `OwningBuffer<T>`, the
+        // `bz_string*` of a `string`.  That is the same pointer the span's
+        // own constructors store (the `new Span<T>(buffer, start, length)`
+        // path lowers its buffer argument to that backing pointer, and
+        // `string.AsSpan()` passes the string pointer), so a replacement
+        // component lowers to the same pointer.
+        //
+        // §5.1's admissibility of the replacement value is checked at sema
+        // (the `with` arm of ExprTypecheck_Exprs.cpp), so the value that
+        // reaches here has the DECLARED component type.
+        auto* spanSt = arraySpanStructType();
+        const std::string_view spanHead = rt->headName();
+        // A §7.4-nullable span source lowers to the tagged `{i8 hasValue,
+        // span}` carrier; the copy is built from the PAYLOAD and re-wrapped
+        // with the source's own tag (the same shape the nullable-record
+        // `with` path uses, #1273) so a null source stays null.
+        const bool nullableSpan =
+            rt->nullable && !src->getType()->isPointerTy() &&
+            src->getType()->isStructTy() &&
+            src->getType()->getStructNumElements() == 2;
+        llvm::Value* nullableTag = nullptr;
+        llvm::Value* payload = src;
+        if (nullableSpan) {
+            nullableTag =
+                builder_.CreateExtractValue(src, {0u}, "with.span.tag");
+            payload =
+                builder_.CreateExtractValue(src, {1u}, "with.span.payload");
+        }
+        // The source's three components.
+        auto* spanSlot = entryAlloca(spanSt);
+        builder_.CreateStore(payload, spanSlot);
+        llvm::Value* comp[3] = {
+            builder_.CreateLoad(ptrTy(),
+                                builder_.CreateStructGEP(spanSt, spanSlot, 0),
+                                "with.sp.src"),
+            builder_.CreateLoad(i32(),
+                                builder_.CreateStructGEP(spanSt, spanSlot, 1),
+                                "with.sp.st"),
+            builder_.CreateLoad(i32(),
+                                builder_.CreateStructGEP(spanSt, spanSlot, 2),
+                                "with.sp.len"),
+        };
+        for (const auto& a : we.assigns) {
+            if (!a.value) continue;
+            const int s =
+                sema::intrinsicSpanComponentSlot(spanHead, a.name);
+            // §9.5 / #876: a name the record does not declare is rejected at
+            // sema; there is no slot to store it into, so it is skipped here.
+            if (s < 0) continue;
+            llvm::Value* v = lowerExpr(*a.value);
+            if (!v) {
+                // #1386: ICE — lowerExpr returned null for a with-expression
+                // field replacement value; the expression kind is not yet
+                // handled.
+                ctx_.diagnostics().report(
+                    Severity::Error, a.value->span.begin,
+                    "internal: lowerExpr returned null for with-expression "
+                    "field/property replacement value — #1386");
+                continue;
+            }
+            if (s == 0) {
+                // The SOURCE component: its slot holds the backing pointer
+                // the span views, which is what `lowerExpr` produces for an
+                // `Array<T>` / `OwningBuffer<T>` (the `bz_array_t*`) and for
+                // a `string` (the `bz_string*`).
+                if (v->getType() != ptrTy()) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, a.value->span.begin,
+                        "internal: the `with` replacement value for the "
+                        "span's source component did not lower to a pointer "
+                        "— #9394");
+                    continue;
+                }
+                comp[0] = v;
+                continue;
+            }
+            // `Start` / `Length` are `int`: the same i32 coercion the span's
+            // own constructor applies to its start/length arguments.
+            v = unwrapNarrowedNullableOperand(v, a.value.get());
+            llvm::Type* vt = v->getType();
+            if (!vt->isIntegerTy()) {
+                ctx_.diagnostics().report(
+                    Severity::Error, a.value->span.begin,
+                    "internal: the `with` replacement value for the span's `" +
+                        std::string(sema::intrinsicSpanComponentName(
+                            spanHead, s)) +
+                        "` component did not lower to an integer — #9394");
+                continue;
+            }
+            if (vt != i32()) {
+                if (vt->getIntegerBitWidth() < 32)
+                    v = typeRefIsUnsigned(ctx_.exprType(*a.value))
+                            ? builder_.CreateZExt(v, i32())
+                            : builder_.CreateSExt(v, i32());
+                else
+                    v = builder_.CreateTrunc(v, i32());
+            }
+            comp[s] = v;
+        }
+        llvm::Value* spanCopy = buildArraySpan(comp[0], comp[1], comp[2]);
+        if (nullableSpan && nullableTag) {
+            llvm::StructType* nst =
+                llvm::StructType::get(llvm_, {nullablePrimHasValTy(), spanSt});
+            llvm::Value* wrapped = llvm::UndefValue::get(nst);
+            wrapped = builder_.CreateInsertValue(wrapped, nullableTag, {0u});
+            wrapped = builder_.CreateInsertValue(wrapped, spanCopy, {1u});
+            return wrapped;
+        }
+        return spanCopy;
+    }
     const sema::TypeSymbol* t = nullptr;
     if (rt && rt->kind == sema::TypeRef::Kind::Named && rt->declaration) {
         t = rt->declaration;

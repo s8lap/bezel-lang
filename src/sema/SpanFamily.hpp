@@ -55,4 +55,58 @@ inline bool isSpanFamilyTypeRef(const TypeRef* rt) {
     return isSpanFamilyHead(rt->headName());
 }
 
+// ── The compiler-INTRINSIC span RECORDS (stdlib §3.3 / §4.14 / §4.15) ─────
+//
+// The five span heads above are RECORDS in the stdlib:
+//
+//   public record Span<T>(Buffer: OwningBuffer<T>, Start: int, Length: int)
+//   public record ReadOnlySpan<T>(Buffer: OwningBuffer<T>, Start: int, Length: int)
+//   public record ArraySpan<T>(Source: Array<T>, Start: int, Length: int)
+//   public record ReadOnlyArraySpan<T>(Source: Array<T>, Start: int, Length: int)
+//   public record ReadOnlyStringSpan(Source: string, Start: int, Length: int)
+//
+// but the compiler models them WITHOUT a user TypeDecl: each resolves to a
+// declaration-less Named TypeRef ("a null declaration (no user TypeDecl)" —
+// TypeResolution_Names.cpp, the §4.14-§4.15 arm) and lowers to the shared
+// `{ptr source, i32 start, i32 length}` value struct.  So every piece of
+// record machinery that keys on `declaration` — the §9.5 `with` copy among
+// them — cannot see them, and `isIntrinsicSpanRecord` is the ONE read that
+// recognises them.
+//
+// A USER's own `record Span<T>` is a DIFFERENT record (it carries a TypeDecl
+// and keeps the ordinary record path), so this predicate deliberately
+// requires a null declaration.
+//
+// THE SLOT NUMBERS below are the field indices of the shared span struct:
+// 0 = the source component, 1 = `Start`, 2 = `Length` — the same indices the
+// span member reads use (codegen's `arraySpanStructType()` layout).
+
+// Is `rt` one of the compiler-INTRINSIC span records?
+inline bool isIntrinsicSpanRecord(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    if (rt->declaration) return false;  // a USER record named `Span` is not this
+    return isSpanFamilyHead(rt->headName());
+}
+
+// The DECLARED component NAME of slot `slot` of the intrinsic span record
+// `head`; empty when `head` is not a span-record head.
+inline std::string_view intrinsicSpanComponentName(std::string_view head,
+                                                   int slot) {
+    if (!isSpanFamilyHead(head)) return {};
+    if (slot == 0)
+        return (head == "Span" || head == "ReadOnlySpan") ? "Buffer" : "Source";
+    if (slot == 1) return "Start";
+    if (slot == 2) return "Length";
+    return {};
+}
+
+// The slot of the DECLARED component `name` of the intrinsic span record
+// `head`; -1 when the record declares no such component.
+inline int intrinsicSpanComponentSlot(std::string_view head,
+                                      std::string_view name) {
+    for (int slot = 0; slot < 3; ++slot)
+        if (intrinsicSpanComponentName(head, slot) == name) return slot;
+    return -1;
+}
+
 }  // namespace bezel::sema

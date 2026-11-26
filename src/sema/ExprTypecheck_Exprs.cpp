@@ -20460,13 +20460,94 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // §9.5, #875-878: validate each `with` assignment target.
         // Resolve the source's TypeSymbol so we can look up named fields.
         TypeSymbol* srcTs = nullptr;
-        if (we->source) {
-            if (auto* st = ctx_.exprType(*we->source)) {
-                if (st->kind == TypeRef::Kind::Named && st->declaration &&
-                    st->declaration->kind == ast::TypeDeclKind::Record)
-                    srcTs = st->declaration;
-            }
+        const TypeRef* srcTy = we->source ? ctx_.exprType(*we->source) : nullptr;
+        if (srcTy) {
+            if (srcTy->kind == TypeRef::Kind::Named && srcTy->declaration &&
+                srcTy->declaration->kind == ast::TypeDeclKind::Record)
+                srcTs = srcTy->declaration;
         }
+        // fix #9394 (§9.5, v0.360): the compiler-INTRINSIC span records
+        // (stdlib §3.3 / §4.14 / §4.15) are RECORDS, but the compiler models
+        // them WITHOUT a user TypeDecl — each resolves to a declaration-less
+        // Named TypeRef (TypeResolution_Names.cpp's §4.14-§4.15 arm: "a null
+        // declaration (no user TypeDecl)") — so `srcTs` is null for them and
+        // the ordinary record path below cannot run.  That made EVERY `with`
+        // target on an intrinsic span UNCHECKED (a name that the record does
+        // not declare, and a replacement value of the wrong type, were both
+        // admitted silently) — and the copy codegen mints for it dropped the
+        // init-assignment outright (the wrong-value defect #9394 reports).
+        //
+        // The intrinsic span's DECLARED components are read from the stdlib
+        // declaration (`Span<T>(Buffer: OwningBuffer<T>, Start: int, Length:
+        // int)` and the four siblings — sema/SpanFamily.hpp holds the one
+        // table), so §9.5's target rule and §5.1's replacement-value rule
+        // apply to them exactly as they apply to a user record's.
+        const bool intrinsicSpanSrc = !srcTs && isIntrinsicSpanRecord(srcTy);
+        // fix #9394 (§5.1, v0.360): the §5.1 admissibility check for an
+        // intrinsic span record's `with` replacement value.  The DECLARED
+        // component types (stdlib §3.3 / §4.14 / §4.15) are:
+        //
+        //   slot 0 — the SOURCE component: `OwningBuffer<T>` (Span /
+        //            ReadOnlySpan, §4.14), `Array<T>` (ArraySpan /
+        //            ReadOnlyArraySpan, §4.15) or `string`
+        //            (ReadOnlyStringSpan, §3.3);
+        //   slots 1/2 — `Start` / `Length`: `int` in all five.
+        //
+        // The two CLASS-typed components are checked against the EXACT builtin
+        // type (head + element type): `checkAssignable`'s declaration-less-
+        // Named arm carries no opinion on a builtin generic class (§5.1's
+        // implicit-conversion list names no row for `OwningBuffer<T>` ←
+        // `Array<T>`), so a head/element comparison is what actually enforces
+        // the DECLARED type here.
+        auto checkIntrinsicSpanWithValue =
+            [&](const TypeRef* spanTy, std::string_view head, int slot,
+                const ast::Expr* value, SourceLocation valLoc) {
+                TypeRef* valTy = ctx_.exprType(*value);
+                if (!valTy) return;
+                const std::string compName(
+                    intrinsicSpanComponentName(head, slot));
+                if (slot == 1 || slot == 2) {
+                    checkAssignable(
+                        valTy, ctx_.primitiveTypeRef(PrimitiveType::Int),
+                        valLoc, "replacement value for `" + compName + "`",
+                        value);
+                    return;
+                }
+                if (head == "ReadOnlyStringSpan") {
+                    checkAssignable(
+                        valTy, ctx_.primitiveTypeRef(PrimitiveType::String),
+                        valLoc, "replacement value for `" + compName + "`",
+                        value);
+                    return;
+                }
+                // The buffer/array-backed SOURCE component.
+                const std::string_view wantHead =
+                    (head == "Span" || head == "ReadOnlySpan") ? "OwningBuffer"
+                                                                : "Array";
+                const TypeRef* wantElem =
+                    spanTy->genericArgs.empty() ? nullptr
+                                                : spanTy->genericArgs[0];
+                const bool headOk = valTy->kind == TypeRef::Kind::Named &&
+                                    !valTy->declaration &&
+                                    valTy->headName() == wantHead;
+                const bool elemOk =
+                    wantElem && !valTy->genericArgs.empty() &&
+                    valTy->genericArgs[0] &&
+                    typeRefEqual(wantElem, valTy->genericArgs[0]);
+                if (headOk && elemOk) return;
+                std::string msg =
+                    "the replacement value for `" + compName +
+                    "` has a type that is not implicitly convertible to the "
+                    "target type (§5.1): the component is declared `" +
+                    std::string(wantHead) + "<T>`";
+                if (!headOk)
+                    msg += " and the value is not a `" +
+                           std::string(wantHead) + "` value";
+                else
+                    msg += " and the value's element type differs from the "
+                           "span's own";
+                ctx_.diagnostics().report(Severity::Error, valLoc, msg);
+            };
         // §9.5 (#935): a field name may appear at most once in a `with`
         // initializer list. The names are static identifiers, so a duplicate is
         // always statically detectable; the first assignment would be dead code.
@@ -20487,9 +20568,39 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 continue;
             }
             // §9.5: validate only when we have a known record source type.
-            if (!srcTs) continue;
             SourceLocation valLoc =
                 ia.value ? ia.value->span.begin : we->span.begin;
+            if (!srcTs) {
+                // fix #9394 (§9.5 / §5.1, v0.360): the compiler-INTRINSIC span
+                // records (stdlib §3.3 / §4.14 / §4.15) — the one record
+                // family the compiler models without a user TypeDecl.  §9.5's
+                // target rule and §5.1's replacement-value rule are checked
+                // against the stdlib's DECLARED components.
+                if (intrinsicSpanSrc) {
+                    const std::string_view head = srcTy->headName();
+                    const int slot =
+                        intrinsicSpanComponentSlot(head, ia.name);
+                    if (slot < 0) {
+                        // §9.5 / #876: the record declares no such component.
+                        ctx_.diagnostics().report(
+                            Severity::Error, valLoc,
+                            "field `" + std::string(ia.name) +
+                            "` does not exist in record `" +
+                            std::string(head) +
+                            "` — `with` targets must be positional-field "
+                            "properties, auto-properties, or public fields "
+                            "(§9.5, #876)");
+                        continue;
+                    }
+                    // §5.1 / #875: the replacement value must be assignable to
+                    // the component's DECLARED type.
+                    if (ia.value) {
+                        checkIntrinsicSpanWithValue(srcTy, head, slot,
+                                                    ia.value.get(), valLoc);
+                    }
+                }
+                continue;
+            }
             // fix #4330 (§9.5/§5.1/§11.2/§15.4, v0.298): a `with`-clause
             // replacement value is NEVER target-typed at all — unlike every
             // other #4310-family position (LocalDecl/FieldDecl/PropertyDecl/
