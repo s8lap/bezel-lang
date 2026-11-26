@@ -35944,6 +35944,37 @@ TypeRef* ExprTC::linqSourceElementType(TypeRef* recvTy) {
         entryTy->genericArgs.push_back(recvTy->genericArgs[1]); // V
         return entryTy;
     }
+    // fix #9346 (stdlib §4.9 / §5, v0.359): an `OwningDictionary<K, V>`
+    // receiver is NOT a LINQ source and has NO element type. stdlib §4.9's
+    // conformance is `IDisposable` ONLY — "not
+    // `IOwningCollection<DictionaryEntry<K, V>>` … Default `for var entry in
+    // ownedDict do` iteration is not provided on `OwningDictionary<K, V>` …
+    // a borrowing look-don't-take entry view over an owning dictionary is a
+    // separate decision deliberately not taken here" — so §5's
+    // `extension IEnumerable<T>` block has no applicable member on it, and
+    // there is no element type to give a §5 operator's lambda parameter.
+    //
+    // The fallback below answers `recvTy->genericArgs[0]` — the receiver's
+    // KEY type K — for the heads that carry their ELEMENT type there (a
+    // collection: `Array<T>` / `Set<T>` / `Stack<T>` / …). For this head
+    // genericArgs[0] is the KEY, so the answer was a category error: a
+    // predicate written against it read the KEYS, not the entries, and a
+    // member access on it named the wrong type.
+    //
+    // MEASURED at the base (r30-c1 @ bc729a887): on an
+    // `OwningDictionary<string, Box>` receiver, `od.Select(lambda(x) => x.V)`
+    // reported "string member `.V` is not yet supported in codegen" — the
+    // compiler looking for `.V` on the KEY's `string` — and
+    // `od.Select(lambda(x) => x.Length)` was ACCEPTED (a `string` member).
+    // The EAGER tier showed the same wrong type: `od.First(lambda(x) =>
+    // x.V)` reported "string member `.V` is not yet supported in codegen".
+    //
+    // So the head is excluded here, as a user class is (the line below): the
+    // receiver is not a LINQ source, so there is no element type to answer.
+    // The refusal the user reads is stdlib §4.9's own (the `.` spelling's
+    // `OwningDictionary` block), not a diagnostic that names the KEY type.
+    if (concreteCollectionReceiverHead(recvTy) == "OwningDictionary")
+        return nullptr;
     if (recvTy->declaration && recvTy->declaration->name != "Range")
         return nullptr;
     return recvTy->genericArgs[0];
@@ -35988,6 +36019,20 @@ std::vector<TypeRef*> ExprTC::aggregateFoldLambdaParamTypes(const ast::CallExpr&
     // enumerable-shaped TypeRef?").
     if (TypeRef* grpElem = iGroupingElemTypeRef(recvTy))
         return { seedTy, grpElem };                       // {TAccum, T}
+    // fix #9346 (stdlib §4.9 / §5, v0.359): an `OwningDictionary<K, V>`
+    // receiver has NO element type, so the fold's element slot has none to
+    // seed either — the same answer `linqSourceElementType` gives for this
+    // head (see its comment below). stdlib §4.9's conformance is
+    // `IDisposable` only, so §5's operators do not apply to the receiver at
+    // all and there is no element type to give the fold's second parameter.
+    //
+    // MEASURED at the base (r30-c1 @ bc729a887): the fallback below seeded
+    // it with the receiver's KEY type, so `od.Aggregate(0, lambda(acc, x) =>
+    // x.V)` on an `OwningDictionary<string, Box>` reported "string member
+    // `.V` is not yet supported in codegen" — the compiler looking for `.V`
+    // on the KEY's `string`.
+    if (concreteCollectionReceiverHead(recvTy) == "OwningDictionary")
+        return {};
     // Same source gate as linqLambdaElementType: a collection / lazy-IEnumerable
     // sentinel carries the element as genericArgs[0]; a user class is excluded
     // (except Range, which is IEnumerable<T> over genericArgs[0]).
