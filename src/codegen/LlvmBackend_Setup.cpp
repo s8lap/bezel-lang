@@ -45766,7 +45766,29 @@ struct ClosureEscapeWalker {
             expr(ce->scrutinee.get(), /*safeRead=*/scrutineeSafe);
             for (auto& arm : ce->arms) {
                 expr(arm.guard.get(), /*safeRead=*/false);
-                expr(arm.exprBody.get(), /*safeRead=*/false);
+                // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): an arm's RESULT
+                // is the whole `case` expression's value — §19.2: "the
+                // ownership of the `case` result follows the arm-meet rule of
+                // §28.3's producers table — identical to `??` and the `if`
+                // expression". So an arm body occupies the SAME value
+                // position the whole `case` expression occupies, and it
+                // forwards the value on to the parent position — exactly what
+                // the ConditionalExpr arm below does for an `if` branch
+                // ("each branch forwards the value on to the parent position,
+                // so inherit `safeRead`"). Walking every arm body with
+                // `safeRead=false` instead read the arm's local as a plain
+                // ESCAPE, and an escaping local gets NO scope-end release
+                // (the walker suppresses it) — so the closure cell a
+                // function-typed local owns was never given back: 64 B per
+                // scope, the program's OUTPUT correct (issue #9472:
+                // `var a := (case k of 0 => f, _ => null);`).
+                //
+                // The relief is exactly the `if` branch's: the arm's read is
+                // safe only where the PARENT position is safe, so a `case`
+                // whose value escapes the frame (a call argument, a
+                // collection element) still reads as an escape and the
+                // source keeps its reference — the conservative direction.
+                expr(arm.exprBody.get(), /*safeRead=*/safeRead);
                 for (auto& s : arm.stmts) stmt(s.get());
             }
             return;
@@ -47805,12 +47827,42 @@ void Emitter::collectClosureReleaseEligible(
         as.fromArrayRead = &arrayReadAssignedLocals;
         for (auto& s : body) as.stmt(s.get());
     }
+    // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): the ARM of a `case`
+    // expression that carries a VALUE is either a borrowed read (a local /
+    // parameter / field read) or an ABSORBING arm — a `null` literal or a
+    // diverging `throw`, which §28.3's `??` row reads as absorbing to the
+    // other arm's state (K7.5: "a `null`-literal or bottom-typed (`throw`)
+    // arm absorbs to the other arm's state"). The arm-level predicate is
+    // `isBorrowedClosureArm` below; `isBorrowedClosureRead` is the
+    // borrowed-read half.
+    std::function<bool(const ast::Expr*)> isBorrowedClosureArm;
     std::function<bool(const ast::Expr*)> isBorrowedClosureRead =
             [&](const ast::Expr* e) -> bool {
         if (!e) return false;
         if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e))
             return isBorrowedClosureRead(c->thenValue.get()) &&
                    isBorrowedClosureRead(c->elseValue.get());
+        // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): a `case` expression
+        // whose arms are all borrowed reads (or absorbing null / throw arms)
+        // is the SAME borrowed read the `if` expression over the same arms
+        // is — §19.2: "the ownership of the `case` result follows the
+        // arm-meet rule of §28.3's producers table — identical to `??` and
+        // the `if` expression", and §28.3's producers row for the result of
+        // an expression-position `case` is the arm-meet of the arms.
+        //
+        // The `case` arm was missing from this predicate, so a `var` bound
+        // from a `case` over borrows was NOT an owned alias: its slot took
+        // no reference of its own, and the walker's CaseExpr arm read the
+        // arm's local as an ESCAPE — so the source's scope-end
+        // `bz_closure_release` was never armed and the closure cell leaked
+        // (issue #9472: 64 B per scope, the program's OUTPUT correct).
+        if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
+            if (ce->arms.empty()) return false;
+            for (const auto& arm : ce->arms)
+                if (!isBorrowedClosureArm(arm.exprBody.get()))
+                    return false;
+            return true;
+        }
         if (dynamic_cast<const ast::IndexExpr*>(e)) {
             // An element of a built-in collection; a user indexer is a call.
             return ctx_.exprSymbol(*e) == nullptr;
@@ -47823,6 +47875,26 @@ void Emitter::collectClosureReleaseEligible(
                    dynamic_cast<sema::FieldSymbol*>(sym);
         }
         return false;
+    };
+    isBorrowedClosureArm = [&](const ast::Expr* e) -> bool {
+        if (!e) return false;
+        // K7.5 (§28.3): a `null`-literal or bottom-typed (`throw`) arm
+        // ABSORBS to the other arm's state, so it carries no reference of
+        // its own and does not break a borrow join.
+        if (dynamic_cast<const ast::NullLiteralExpr*>(e)) return true;
+        if (dynamic_cast<const ast::ThrowExpr*>(e)) return true;
+        return isBorrowedClosureRead(e);
+    };
+    // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): is `e` a `case` expression
+    // whose arms are all borrowed reads (or absorbing null / throw arms)?
+    // Such a JOIN is a borrowed read of its sources (§19.2: the `case`
+    // result follows §28.3's arm-meet rule, "identical to `??` and the `if`
+    // expression"), so a local bound from it takes its own reference at the
+    // bind, exactly as a local bound from the `if` join over the same arms
+    // does.
+    auto isBorrowedClosureCaseJoin = [&](const ast::Expr* e) -> bool {
+        if (!dynamic_cast<const ast::CaseExpr*>(e)) return false;
+        return isBorrowedClosureRead(e);
     };
     // fix #9327: an element read of a built-in `Array` (`arr[i]`), the one
     // borrowed read a NULLABLE function-typed alias is admitted for.
@@ -47905,7 +47977,8 @@ void Emitter::collectClosureReleaseEligible(
                         static_cast<const void*>(s));
                 } else if (lt && lt->nullable &&
                            lt->kind == sema::TypeRef::Kind::Function &&
-                           isArrayElementRead(v.init) &&
+                           (isArrayElementRead(v.init) ||
+                            isBorrowedClosureCaseJoin(v.init)) &&
                            !compoundAssignedLocals.count(
                                static_cast<const void*>(s)) &&
                            !isCapturedByLambda(s)) {
@@ -47927,6 +48000,25 @@ void Emitter::collectClosureReleaseEligible(
                     // (`g ??= e;`) is a plain store and a CAPTURED local
                     // takes the capture machinery, which classifies only a
                     // non-nullable local, so both keep the pre-fix behaviour.
+                    //
+                    // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): the same
+                    // admission for a `case` JOIN over borrowed arms
+                    // (`var a := (case k of 0 => f, _ => null);`). The join
+                    // is a BORROW of its sources (§19.2: the `case` result
+                    // follows §28.3's arm-meet rule — "identical to `??` and
+                    // the `if` expression"), and a `null` arm ABSORBS (K7.5),
+                    // so the join's type is the nullable function type. The
+                    // local takes its own reference at the bind (the retain
+                    // is null-safe), so the SOURCE keeps its own reference
+                    // and releases it at its own scope end, and this local
+                    // releases its own at its own scope end — the closure
+                    // cell is released exactly once, as §28.9 requires.
+                    // Without the admission the local took NO reference of
+                    // its own while the walker's CaseExpr arm still read the
+                    // arm's local as an ESCAPE (it walked every arm body
+                    // with `safeRead=false`), so the source's scope-end
+                    // release was never armed and the cell leaked (issue
+                    // #9472: 64 B per scope, the program's OUTPUT correct).
                     closureAliasOwned_.insert(static_cast<const void*>(s));
                     candidates.push_back(s);
                     closureLocalCandidates_.insert(
