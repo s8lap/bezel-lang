@@ -14449,6 +14449,67 @@ void Emitter::emitInstanceInit(const sema::TypeSymbol* t, llvm::Value* obj,
 }
 
 
+// fix #9448 (§22.8, v0.360): the RE-ENTRANCY GUARD around §22.8 step 2.
+//
+// THE DEFECT (issue #9448): a class whose OWN field initializer constructs an
+// instance of its OWN class makes the COMPILER recurse forever and die with a
+// SIGSEGV. The cycle is
+//
+//   lowerNew(K) → emitOwnFieldInit(K) → lowerExpr(the initializer)
+//               → lowerNew(K) → emitOwnFieldInit(K) → …
+//
+// because the no-explicit-ctor construction path INLINES the class's own
+// field-initializer sequence at the construction site, and the initializer
+// itself contains a `new K()`. §22.8 (v0.360) ADMITS that initializer —
+// "Field initializers may reference: … `new` expressions" — and forbids only
+// the expressions that would observe `this`; `(new K()).ToString()` observes a
+// DIFFERENT object, so the program is legal and the compiler must COMPILE it.
+// A compiler crash is the worst possible answer: the diagnostic is lost and
+// the exit status carries no information about the program.
+//
+// THE FIX: a RE-ENTRANT request — one for a class whose own field-initializer
+// sequence is ALREADY being lowered — must not inline that sequence a second
+// time. It CALLS the compiled per-class function that runs it
+// (`ownFieldInitFnFor`), which runs the SAME sequence, so the nested
+// construction still runs the class's own field initializers (§22.8: they run
+// exactly once per instance construction, on every instance). The recursion
+// becomes a CALL — the generated program's OWN runtime recursion, which is a
+// question about the program, not about the compiler.
+//
+// The guard is reachable ONLY for a program that today CRASHES the compiler
+// (a field initializer that constructs its own class, directly or through a
+// cycle of classes), so no admitted program changes shape.
+void Emitter::emitOwnFieldInit(const sema::TypeSymbol* t, llvm::Value* obj,
+                               llvm::StructType* st) {
+    // The key of this class's own-field-initializer sequence: the class and
+    // its active type-argument signature (empty for a non-generic class). A
+    // generic class's two instantiations are different layouts, so each is
+    // its own sequence with its own compiled function.
+    const std::string sig = ownFieldInitSubstSig(t);
+    const auto key = std::make_pair(t, sig);
+    if (ownFieldInitInProgress_.count(key)) {
+        // The re-entrant request — see the comment above. The compiled
+        // function reports a throwing field initializer the way every compiled
+        // callee does: it leaves the exception in `bz_exc` and returns. The
+        // pending check below routes THAT exception to the enclosing unwind
+        // (the construction site's own cleanup block, §22.9), and only an
+        // exception the call itself raised — a pre-existing in-flight one
+        // (the #792 / #1468 "is-new" gate) — takes that edge.
+        llvm::Function* fn = ownFieldInitFnFor(t, sig);
+        llvm::Value* preExc =
+            builder_.CreateLoad(ptrTy(), emitExcSlot(), "ofi.preexc");
+        builder_.CreateCall(fn, {obj});
+        llvm::Value* postExc =
+            builder_.CreateLoad(ptrTy(), emitExcSlot(), "ofi.postexc");
+        emitPendingCheckIf(builder_.CreateICmpNE(preExc, postExc, "ofi.raised"));
+        return;
+    }
+    ownFieldInitInProgress_.insert(key);
+    emitOwnFieldInitSeq(t, obj, st);
+    ownFieldInitInProgress_.erase(key);
+}
+
+
 // §22.8 step 2 (#929/#930): run class `t`'s OWN field initializers and own
 // EventSource allocations — NOT inherited ones. Per §22.8 the v0.73 order is
 // base/chained ctor (step 1) → field initializers (step 2) → ctor body (step 3).
@@ -14461,8 +14522,13 @@ void Emitter::emitInstanceInit(const sema::TypeSymbol* t, llvm::Value* obj,
 // initialized by that base's own constructor (or no-ctor construction sequence)
 // reached through the base chain — so there is no double-init. `st` is
 // classStruct(t) and `obj` points at the instance (base subobject at offset 0).
-void Emitter::emitOwnFieldInit(const sema::TypeSymbol* t, llvm::Value* obj,
-                               llvm::StructType* st) {
+//
+// fix #9448 (§22.8, v0.360): this is the sequence WITHOUT the re-entrancy
+// guard — `emitOwnFieldInit` is the guarded entry point, and the compiled
+// per-class function's body calls this one directly (calling the guard there
+// would emit a call to the very function being built).
+void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
+                                  llvm::StructType* st) {
     // fix-forward #8127 (§8.5 / §18.5, v0.355): a field initializer is lowered
     // with `currentThis_` = the new object, in whatever function the
     // construction site is in (`lowerNew`, `emitChainCall`,
@@ -15127,6 +15193,156 @@ void Emitter::emitOwnFieldInit(const sema::TypeSymbol* t, llvm::Value* obj,
         builder_.CreateStore(
             esrc, builder_.CreateStructGEP(st, obj, idxIt->second));
     }
+}
+
+
+// fix #9448 (§22.8, v0.360): the compiled per-class "own field initializers"
+// function — the escape from the §22.8 step-2 re-entrancy (see
+// `emitOwnFieldInit`). `void(ptr this)`: the instance whose own field
+// initializers the function runs.
+//
+// Created on demand — the FIRST re-entrant request for the class — and cached
+// per class and per instantiation (a generic class's instantiations have
+// different layouts, so each needs its own function; the signature is the
+// active type-argument substitution, `ownFieldInitSubstSig`).
+//
+// The body is emitted HERE, at the first re-entrant request, rather than at
+// the end of the module: the sequence must be lowered under the ACTIVE
+// type-argument substitution (a generic instantiation's field initializer
+// lowers against its own concrete types), and the substitution is active at
+// the construction site that asked for it.
+llvm::Function* Emitter::ownFieldInitFnFor(const sema::TypeSymbol* t,
+                                          const std::string& sig) {
+    const auto key = std::make_pair(t, sig);
+    auto it = ownFieldInitFns_.find(key);
+    if (it != ownFieldInitFns_.end()) return it->second;
+
+    auto* fnType = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy()}, /*isVarArg=*/false);
+    // The name mirrors the `bz$<Type>$…` convention of the other per-type
+    // entry points (`bz$<Type>$init`, `bz$<Type>$ctor`, …); the instantiation
+    // signature disambiguates a generic class's instantiations.
+    std::string name = "bz$" + mangledTypeName(t) + "$ownfields";
+    if (!sig.empty()) name += "$" + sig;
+    auto* fn = llvm::Function::Create(fnType, llvm::GlobalValue::InternalLinkage,
+                                      name, module_.get());
+    // REGISTER BEFORE the body is emitted: the body lowers the very
+    // initializer that asks for this class again, and that nested request
+    // must find this function (and emit a CALL to it — the recursion becomes
+    // a runtime call, not another inline).
+    ownFieldInitFns_[key] = fn;
+    emitOwnFieldInitFnBody(t, fn, sig);
+    return fn;
+}
+
+
+// fix #9448 (§22.8, v0.360): the body of the compiled per-class function —
+// the class's OWN field-initializer sequence (§22.8 step 2) in its own LLVM
+// function, so a construction that re-enters the sequence CALLS it instead of
+// inlining it a second time.
+//
+// The frame is a fresh one, exactly like the compiled static-field
+// initializer's (`genericInstSfinitFn`): the per-function emitter state is
+// saved and restored around the body, so the enclosing frame's locals,
+// parameters, disposal stack, unwind target and exception state are untouched.
+//
+// The class is marked "in progress" for the body's duration: the nested
+// `new K()` inside the initializer asks for K's own field initializers again,
+// and that request must become a CALL to THIS function (a direct recursive
+// call — the function is already declared), not another inline.
+void Emitter::emitOwnFieldInitFnBody(const sema::TypeSymbol* t,
+                                     llvm::Function* fn,
+                                     const std::string& sig) {
+    // Save/restore the per-function emitter state — the same list (and the
+    // same reasons) as `genericInstSfinitFn`'s lazy build: this body lowers
+    // USER code (the field initializers) in a frame of its own.
+    llvm::Function* savedFn = currentFn_;
+    llvm::BasicBlock* savedInsert = builder_.GetInsertBlock();
+    llvm::Value* savedThis = currentThis_;
+    auto savedLocals = locals_;
+    auto savedParams = paramSlots_;
+    auto savedRef = refParams_;
+    auto savedOutOwned = outOwnedRecipients_;
+    auto savedDispose = disposeStack_;
+    PendingLambdaCellsScope pendingLambdaCells(*this);
+    auto savedLoop = loopStack_;
+    auto savedFinally = finallyStack_;
+    llvm::BasicBlock* savedProp = propagateBB_;
+    llvm::BasicBlock* savedUnwind = unwindTarget_;
+    llvm::Value* savedCaught = currentCaughtExc_;
+    std::string_view savedCaughtName = currentCaughtName_;
+    std::size_t savedUnwindDepth = unwindScopeDepth_;
+    bool savedDiverged = diverged_;
+    const ast::Type* savedRetNode = currentReturnTypeNode_;
+
+    // Fresh per-function state.
+    currentFn_ = fn;
+    currentReturnTypeNode_ = nullptr;
+    currentThis_ = &*fn->args().begin();
+    locals_.clear();
+    paramSlots_.clear();
+    refParams_.clear();
+    outOwnedRecipients_.clear();
+    disposeStack_.clear();
+    loopStack_.clear();
+    finallyStack_.clear();
+    propagateBB_ = nullptr;
+    unwindTarget_ = nullptr;
+    currentCaughtExc_ = nullptr;
+    currentCaughtName_ = {};
+    unwindScopeDepth_ = 0;
+    diverged_ = false;
+
+    builder_.SetInsertPoint(llvm::BasicBlock::Create(llvm_, "entry", fn));
+
+    // §22.8 step 2: the class's own field initializers (and own event
+    // allocations) — the SAME sequence the construction site runs inline.
+    // The class is marked in progress so a nested construction of the same
+    // class inside an initializer CALLS this function instead of inlining the
+    // sequence again (the §22.8 cycle of issue #9448).
+    ownFieldInitInProgress_.insert(std::make_pair(t, sig));
+    emitOwnFieldInitSeq(t, currentThis_, classStruct(t));
+    ownFieldInitInProgress_.erase(std::make_pair(t, sig));
+
+    builder_.CreateRetVoid();
+
+    currentFn_ = savedFn;
+    currentThis_ = savedThis;
+    locals_ = std::move(savedLocals);
+    paramSlots_ = std::move(savedParams);
+    refParams_ = std::move(savedRef);
+    outOwnedRecipients_ = std::move(savedOutOwned);
+    disposeStack_ = std::move(savedDispose);
+    loopStack_ = std::move(savedLoop);
+    finallyStack_ = std::move(savedFinally);
+    propagateBB_ = savedProp;
+    unwindTarget_ = savedUnwind;
+    currentCaughtExc_ = savedCaught;
+    currentCaughtName_ = savedCaughtName;
+    unwindScopeDepth_ = savedUnwindDepth;
+    diverged_ = savedDiverged;
+    currentReturnTypeNode_ = savedRetNode;
+    if (savedInsert) builder_.SetInsertPoint(savedInsert);
+}
+
+
+// fix #9448 (§22.8, v0.360): the signature of the ACTIVE type-argument
+// substitution for `t` — empty for a non-generic class, and the mangled type
+// arguments (in the class's own parameter order) for a generic one. It is the
+// per-instantiation half of the compiled function's cache key: two
+// instantiations of one generic class have different layouts, so each needs
+// its own compiled "own field initializers" function.
+std::string Emitter::ownFieldInitSubstSig(const sema::TypeSymbol* t) {
+    if (!t || t->genericParams.empty()) return {};
+    std::string sig;
+    for (const sema::Symbol* p : t->genericParams) {
+        if (!p) continue;
+        sig += "_" + mangleTypeRefForSymbol(
+                            genericSubstSemaTy_.count(p->name)
+                                ? genericSubstSemaTy_.at(p->name)
+                                : nullptr);
+    }
+    return sig;
 }
 
 

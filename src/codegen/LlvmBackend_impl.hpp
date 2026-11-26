@@ -4012,6 +4012,22 @@ private:
     // external declaration). Installs the vtable + runs field initializers, so a
     // cross-module `new` runs §22.8 step-1+2 by linking to the exporter's code.
     std::unordered_map<const sema::TypeSymbol*, llvm::Function*> initFns_;
+    // fix #9448 (§22.8, v0.360): the compiled per-class "own field
+    // initializers" functions — the escape from the §22.8 step-2 re-entrancy
+    // (see `emitOwnFieldInit`). Keyed by the class and its active type-argument
+    // signature: a generic instantiation has its own layout, so it needs its
+    // own function.
+    std::map<std::pair<const sema::TypeSymbol*, std::string>, llvm::Function*>
+        ownFieldInitFns_;
+    // fix #9448 (§22.8, v0.360): the classes whose own-field-initializer
+    // sequence is being emitted RIGHT NOW — inline at a construction site, or
+    // inside the compiled per-class function above. A class in this set is the
+    // one whose sequence is already being lowered, so a request for it is the
+    // RE-ENTRANT one (the §22.8 step-2 cycle of issue #9448). Keyed by the
+    // class AND its active type-argument signature: a generic class's two
+    // instantiations are different layouts and are lowered separately.
+    std::set<std::pair<const sema::TypeSymbol*, std::string>>
+        ownFieldInitInProgress_;
     // #362 / stdlib §4.5: the cached per-element dispose thunk (built lazily).
     llvm::Function* elementDisposerThunk_ = nullptr;
     // fix #5949 (§30.5 / §28.9, v0.338): the cached `void(void*)` reclaim thunk
@@ -21486,8 +21502,50 @@ private:
     // the no-explicit-ctor construction sequence after the base sequence, so
     // §22.8's base-ctor → field-init → body order holds. emitInstanceInit only
     // installs the vtable; this performs step 2.
+    //
+    // fix #9448 (§22.8, v0.360): this is the RE-ENTRANCY GUARD around that
+    // step — a class whose OWN field initializer constructs an instance of its
+    // OWN class asks for the same sequence again, and the inlining this path
+    // does never terminated (the compiler died with a SIGSEGV — issue #9448).
+    // The re-entrant request CALLS the compiled per-class function
+    // (`ownFieldInitFnFor`) that runs the same sequence, so the nested
+    // construction still runs the class's own field initializers (§22.8: they
+    // run exactly once per instance construction) and the recursion becomes a
+    // CALL — the generated program's OWN runtime recursion, which is a
+    // question about the program, not about the compiler.
     void emitOwnFieldInit(const sema::TypeSymbol* t, llvm::Value* obj,
                           llvm::StructType* st);
+
+    // fix #9448 (§22.8, v0.360): the §22.8 step-2 sequence itself, with no
+    // re-entrancy guard — `emitOwnFieldInit` calls this, and so does the
+    // compiled per-class function's body (which must NOT call back into the
+    // guard: the guard would then emit a call to the very function being
+    // built).
+    void emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
+                              llvm::StructType* st);
+
+    // fix #9448 (§22.8, v0.360): the compiled per-class "own field
+    // initializers" function (`void(ptr this)`) — the escape from the
+    // re-entrancy above. Created on demand (the first re-entrant request for
+    // the class), one per class and, for a generic class, per instantiation
+    // (each instantiation has its own layout, so each needs its own
+    // function). `sig` is the active type-argument signature — the
+    // per-instantiation half of the cache key. Cached in ownFieldInitFns_.
+    llvm::Function* ownFieldInitFnFor(const sema::TypeSymbol* t,
+                                      const std::string& sig);
+
+    // fix #9448 (§22.8, v0.360): the body of the compiled per-class function
+    // above — the class's own field-initializer sequence, emitted into its own
+    // LLVM function (a fresh frame, exactly like the compiled static-field
+    // initializer's `genericInstSfinitFn`). `sig` is the active type-argument
+    // signature the body is lowered under.
+    void emitOwnFieldInitFnBody(const sema::TypeSymbol* t, llvm::Function* fn,
+                                 const std::string& sig);
+
+    // fix #9448 (§22.8, v0.360): the signature of the ACTIVE type-argument
+    // substitution for `t` (empty for a non-generic class) — the per-
+    // instantiation part of the compiled function's cache key.
+    std::string ownFieldInitSubstSig(const sema::TypeSymbol* t);
 
     // §2.5 / §2.6 / §22.8 (issue #328 item 2+3): emit the exported
     // `bz$<Type>$init(ptr this)` for a public non-generic class — it calls
