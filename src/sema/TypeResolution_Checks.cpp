@@ -9373,10 +9373,43 @@ void Resolver::checkAbstractImplementations() {
         // below was individually audited for class-specific assumptions (see
         // the per-check comments) before being left enabled for records.
         const char* kindWord =
-            (t->kind == ast::TypeDeclKind::Record) ? "record" : "class";
+            (t->kind == ast::TypeDeclKind::Record) ? "record"
+            : (t->kind == ast::TypeDeclKind::Enum) ? "enum" : "class";
+        // fix #9398 (§10.5 / §14.2 rule 4 / §11.2, v0.360): an ENUM may
+        // implement interfaces ("An enum may implement one or more interfaces.
+        // … The enum must provide matching public members for every interface
+        // member" — §10.5; §14.2 rule 4: "T is an enum that lists I … and
+        // declares the matching public members"), and an enum that lists
+        // `IComparable<E>` but declares a `CompareTo` whose parameter type does
+        // NOT match the interface's member was admitted silently, where the
+        // record twin of the same shape is rejected (§11.2). The enum reached
+        // NONE of the checks below, because this loop filtered to Class and
+        // Record only. Admit Enum here: the §11.2 machinery below is the same
+        // one the record twin runs, so the enum's obligation is judged under
+        // the same rule (the §12.5-flavored reports it makes are re-worded for
+        // the enum below, which cites §10.5 / §14.2 rule 4 instead).
         if (t->kind != ast::TypeDeclKind::Class &&
-            t->kind != ast::TypeDeclKind::Record)
+            t->kind != ast::TypeDeclKind::Record &&
+            t->kind != ast::TypeDeclKind::Enum)
             continue;
+        // fix #9398 (§11.2, v0.360): a member MATCHES an interface member only
+        // when it is declared `public` — "A member matches an interface member
+        // when it is declared `public`, has the same name, the same arity …"
+        // (§11.2). The enum path reads the member's visibility; the
+        // class/record path does not (the publicity clause is not enforced
+        // there — filed separately), so the enum's witness search below skips
+        // a non-public member. `Visibility::None` is the parser's default for
+        // a member that spells no visibility keyword (§13.3 requires the
+        // keyword, which sema does not enforce — also filed separately), and
+        // the rest of the compiler reads it as accessible
+        // (ExprTC::isMemberAccessible), so it counts as public here too.
+        const bool isEnum = (t->kind == ast::TypeDeclKind::Enum);
+        auto memberIsPublic = [](const Symbol* m) -> bool {
+            const auto* bms = dynamic_cast<const MemberSymbol*>(m);
+            if (!bms) return true;
+            return bms->visibility == ast::Visibility::Public ||
+                   bms->visibility == ast::Visibility::None;
+        };
         // #2416: `isAbstract` — records cannot be inherited from and are
         // implicitly sealed (§9.6), and the grammar's shared Modifier*
         // production over-admits `abstract` on a RecordDecl the same way it
@@ -9772,6 +9805,10 @@ void Resolver::checkAbstractImplementations() {
                                 IfaceObligation{ms, cur, curSubst});
                         }
                     } else {
+                        // fix #9398 (§11.2, v0.360): a non-public member does
+                        // not MATCH an interface member, so for an ENUM it
+                        // cannot discharge the obligation below either.
+                        if (isEnum && !memberIsPublic(ms)) continue;
                         concreteNames.insert(ms->name);
                         concreteArities[ms->name].insert(ms->params.size());
                     }
@@ -9846,6 +9883,12 @@ void Resolver::checkAbstractImplementations() {
                         // implements `Base`).
                         abstractPropertyNames.insert(ps->name);
                     } else {
+                        // fix #9398 (§11.2, v0.360): only a `public` member
+                        // MATCHES an interface member, so for an ENUM a
+                        // non-public PROPERTY is not a witness either — the
+                        // interface-property obligation below then reports the
+                        // enum's absent public property.
+                        if (isEnum && !memberIsPublic(ps)) continue;
                         // A class PropertySymbol satisfies the contract.
                         concretePropertyNames.insert(ps->name);
                         concreteProps.emplace(ps->name, ps);
@@ -9949,6 +9992,11 @@ void Resolver::checkAbstractImplementations() {
             concreteArities["Equals"].insert(1);  // Equals(T): 1 param
         }
         for (auto name : abstractNames) {
+            // fix #9398 (§10.5 / §14.2 rule 4, v0.360): the ENUM path reports
+            // its absent witness in the obligation loop below, where the
+            // interface is known and the §10.5 / §14.2-rule-4 wording is
+            // right; the class/record path keeps the §12.5 wording here.
+            if (isEnum) continue;
             if (!witnessOnly && !concreteNames.count(name)) {
                 ctx_.diagnostics().report(
                     Severity::Error, t->declLoc,
@@ -9982,6 +10030,11 @@ void Resolver::checkAbstractImplementations() {
         // (ABI corruption, garbage results). Report it as a conformance error.
         for (auto& [name, arities] : abstractArities) {
             if (witnessOnly) break;  // fix #8259: abstract / `closed`: no report
+            // fix #9398 (§10.5 / §14.2 rule 4, v0.360): the ENUM path reports
+            // the absent witness in the obligation loop below (one report per
+            // interface member, naming the interface); the class/record path
+            // keeps this arity report.
+            if (isEnum) continue;
             if (!concreteNames.count(name)) continue;  // missing name reported above
             auto cit = concreteArities.find(name);
             for (std::size_t arity : arities) {
@@ -10018,9 +10071,48 @@ void Resolver::checkAbstractImplementations() {
         // against the SAME concrete candidate codegen's `findInterfaceImpl`
         // (LlvmBackend_impl.hpp) wires into the itable slot: most-derived
         // class first, first same-arity overload in declaration order.
+        // §8.1's three virtual members, as an INTERFACE member spells them:
+        // `Equals(other: Object?)` — also `Equals(other: Object)` by §11.2's
+        // nullability widening — `GetHashCode(): int`, `ToString(): string`.
+        // Keyed on the resolved parameter type, not on its spelling, and read
+        // through the both-sources pattern (an IMPORTED interface member's
+        // parameter carries no syntactic `declType` — it carries the resolved
+        // type on `resolvedDeclType` instead; #2294/#2373's fallback).
+        auto isObjectSlotInterfaceMember = [&](const MethodSymbol* im) -> bool {
+            if (!im || im->isOperator) return false;
+            if (im->name == "GetHashCode" || im->name == "ToString")
+                return im->params.empty();
+            if (im->name != "Equals" || im->params.size() != 1) return false;
+            auto* p = dynamic_cast<ParameterSymbol*>(im->params.front());
+            if (!p) return false;
+            const TypeRef* pt = p->declType ? resolvedOf(p->declType)
+                                            : p->resolvedDeclType;
+            return pt && pt->kind == TypeRef::Kind::Primitive &&
+                   pt->primitive == PrimitiveType::Object;
+        };
         for (auto& [name, obligations] : ifaceObligationsByName) {
             for (auto& obl : obligations) {
                 MethodSymbol* im = obl.method;
+                // fix #9398 (§14.2 *Object's virtual members as witnesses*,
+                // §8.1, v0.360): an interface member spelled as one of `Object`'s
+                // three virtual members — `Equals(other: Object?)` (or
+                // `Equals(other: Object)` by §11.2's nullability widening),
+                // `GetHashCode(): int`, `ToString(): string` — "is matched,
+                // under rules 1, 2, 4 and 7, by the member that fills that
+                // type's `Object` slot: … on a value kind … the own-typed
+                // `Equals` and the `GetHashCode` it declares or generates …
+                // and the `ToString` it declares or generates". An ENUM has
+                // all three (it is hashable — §3.6 — and §8.5's qualified-name
+                // rendering is its default `ToString`), so such an obligation
+                // is discharged for an enum and is NOT read through the §11.2
+                // signature match: the slot's member is the enum's own-typed
+                // `Equals(other: E)`, which is not the interface member's
+                // parameter type. The enum's behaviour here is UNCHANGED by
+                // this fix — the enum reached no conformance check at all
+                // before it (the shape the existing
+                // `interface_object_slot_witness_6015` row pins: an enum that
+                // lists `IEq`/`IShow` and declares nothing is admitted).
+                if (isEnum && isObjectSlotInterfaceMember(im)) continue;
                 MethodSymbol* impl = nullptr;
                 MethodSymbol* nameOnly = nullptr;
                 // #2186: track the declaring class of the chosen impl so its
@@ -10131,6 +10223,12 @@ void Resolver::checkAbstractImplementations() {
                         if (!ms || ms->isOperator || hasMod(ms, "static") ||
                             ms->name != im->name || methodIsAbstract(ms))
                             continue;
+                        // fix #9398 (§11.2, v0.360): only a `public` member
+                        // MATCHES an interface member, so for an ENUM a
+                        // non-public member is not a witness at all — it is
+                        // skipped here, and the obligation loop below reports
+                        // the enum's absent public witness.
+                        if (isEnum && !memberIsPublic(ms)) continue;
                         if (ms->params.size() == im->params.size()) {
                             if (!firstArityMatch) {
                                 firstArityMatch = ms;
@@ -10168,8 +10266,31 @@ void Resolver::checkAbstractImplementations() {
                     c = nextClass;
                 }
                 if (!impl) impl = nameOnly;
-                if (!impl || impl->params.size() != im->params.size())
+                if (!impl || impl->params.size() != im->params.size()) {
+                    // fix #9398 (§10.5 / §14.2 rule 4 / §11.2, v0.360): an
+                    // ENUM that lists an interface must provide a matching
+                    // PUBLIC member for every interface member (§10.5; §14.2
+                    // rule 4). Report the absent witness here, where the
+                    // interface is known — the class/record path reports it
+                    // through the `abstractNames` / `abstractArities` loops
+                    // above, which the enum path skips.
+                    if (isEnum && !witnessOnly) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, t->declLoc,
+                            std::string("enum `") + std::string(t->name) +
+                            "` does not implement interface `" +
+                            std::string(obl.iface->name) + "`'s member `" +
+                            std::string(name) + "` — an enum must provide a "
+                            "matching public member for every interface member "
+                            "it lists (§10.5 / §14.2 rule 4): the member must "
+                            "be declared `public` and have the same arity, with "
+                            "its parameter and return types matching exactly "
+                            "under the interface's substitution, with only the "
+                            "T -> T? parameter nullability widening admitted "
+                            "(§11.2)");
+                    }
                     continue;  // missing/arity mismatch already reported above
+                }
                 // §11.2 (v0.314, #5392): an implementing method declares exactly as
                 // many type parameters of its own as the interface member. Without this
                 // check, a non-generic method using the class's own type parameter

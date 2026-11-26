@@ -519,12 +519,24 @@ BEZEL_TEST(disposal_interface_chain_7354,
 
 // The ENUM half of the "a non-disposal interface is still admitted" control:
 // the check keys on the disposal CHAIN, not on "the enum lists an interface".
+//
+// fix #9398 (§10.5 / §14.2 rule 4, v0.360): the enum now declares the
+// matching PUBLIC member for the interface member it lists — "The enum must
+// provide matching public members for every interface member" (§10.5; §14.2
+// rule 4) — so an enum that lists `IFoo` and declares no `Bar` is rejected at
+// the DECLARATION, for a reason unrelated to the §28.12 disposal chain this
+// row controls. The row's subject is unchanged: an enum that lists a
+// NON-disposal interface is still admitted; it now spells the enum the way
+// the rule requires (the conforming form), so the row still measures the
+// disposal check's scope and nothing else.
 BEZEL_TEST(disposal_interface_chain_7354,
            enum_listing_a_non_disposal_interface_is_still_admitted_spec_9_7) {
     const std::string p = prog({
         "module Conf;",
         "public interface IFoo method Bar(): int; end IFoo;",
-        "public enum E: IFoo A, B; end E;",
+        "public enum E: IFoo A, B;",
+        "  public method Bar(): int => 0;",
+        "end E;",
         "public class Program",
         "  public static method Main()",
         "    Console.WriteLine(\"hi\");",
