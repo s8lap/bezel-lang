@@ -13360,12 +13360,144 @@ void ExprTC::checkLValueChainShape(const ast::Expr& target,
     }
 }
 
+// fix #9392 / #9393 (stdlib §3.3 / §4.14 / §4.15 / §7.1 / §7.2, §9.1 /
+// §9.4 / §23.3 / §17.6, v0.360): the receiver's BUILT-IN head, and the two
+// diagnostics the RECEIVER-keyed rules of `checkPropertyWriteTarget` report.
+//
+// THE HEAD. "" when the receiver is a USER type — §2.3's shadowing
+// discriminator (#5272): every always-available name but the first row's is
+// shadowable, so a user `class Stream` / `record Span<T>` wins the name and
+// its OWN members answer — a user type's WRITABLE member of the same name
+// must keep compiling.  The §9.6 `string` primitive is not a head at all (it
+// carries no TypeSymbol); it is recognised by its PrimitiveType.
+static std::string_view builtinReceiverHead(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return {};
+    if (rt->declaration) {
+        if (isUserDeclaredTypeSym(rt->declaration)) return {};
+        return rt->declaration->name;
+    }
+    return rt->headName();
+}
+
+// fix #9272 / #9392 (stdlib §3.3 / §4.14 / §4.15, §9.1 / §9.4, v0.360): the
+// diagnostic for a write to a positional record's auto-generated property —
+// the one a USER record's positional field already takes (fix #2309).
+static std::string positionalRecordPropertyWriteMessage(
+    std::string_view member, bool increment) {
+    return std::string("cannot ") +
+           (increment ? "increment/decrement " : "assign to ") +
+           "the auto-generated property `" + std::string(member) +
+           "` of a positional record — a record's positional-field "
+           "properties are read-only (§9.1 / §9.4" +
+           (increment ? " / §17.6" : "") + ")";
+}
+
 void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                                       const SourceLocation& loc,
                                       const char* incOp) {
     PropertySymbol* ps = nullptr;
     std::string propName;
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&target)) {
+        // The receiver's TypeRef, its BUILT-IN head ("" when the receiver is a
+        // USER type — §2.3's shadowing discriminator, #5272) and the §9.6
+        // primitive spelling.  ONE read of the receiver, shared by the
+        // receiver-keyed rules below.
+        const sema::TypeRef* rt =
+            ma->target ? ctx_.exprType(*ma->target) : nullptr;
+        std::string_view head = builtinReceiverHead(rt);
+        const bool isStringPrimitive =
+            rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+            rt->primitive == PrimitiveType::String;
+        // fix #9392 (stdlib §3.3 / §4.14 / §4.15, §9.1 / §9.4, v0.360) and
+        // fix #9393 (stdlib §7.1 / §7.2, §23.3 / §17.6, v0.360): the two
+        // RECEIVER-keyed rules, run BEFORE the chain below.
+        //
+        // WHY BEFORE. The chain below is an `else if` chain: its FIRST branch
+        // claims every write to a member named `Length`, and a branch that is
+        // entered but rejects nothing ENDS the chain.  So a rule that owns a
+        // member the first branch also claims (`Stream.Length`) — or a member
+        // no branch claims (`Start` / `Buffer` / `Source`) — cannot live
+        // inside it without restructuring the chain.  These two run here
+        // instead, and both are keyed on the RECEIVER, which is the question
+        // they are about: is the write target an assignable location at all?
+        //
+        // A builtin member carries NO `PropertySymbol` (it is typed by a
+        // registry row, not by a property symbol), so the chain below — every
+        // rule of which is keyed on the `PropertySymbol` — skips it.  The
+        // guard here is the SAME discriminator the chain uses, so the two see
+        // the same programs.
+        if (ma->target &&
+            !dynamic_cast<PropertySymbol*>(ctx_.exprSymbol(target))) {
+            // fix #9272 / #9392 (stdlib §3.3 / §4.14 / §4.15, §9.1 / §9.4,
+            // v0.360): the SPAN family's POSITIONAL FIELDS.
+            //
+            // The span family's `Length` is a POSITIONAL FIELD of a record, so
+            // its auto-generated property is read-only — §9.4: "Properties
+            // auto-generated from positional fields are read-only", §9.1:
+            // "Public read-only properties, one per positional field, with
+            // the same names". The compiler-INTRINSIC span records (stdlib
+            // §3.3 `ReadOnlyStringSpan`, §4.14 `Span<T>` / `ReadOnlySpan<T>`,
+            // §4.15 `ArraySpan<T>` / `ReadOnlyArraySpan<T>` — the five heads
+            // `sema::isSpanFamilyHead` names) are RECORDS, and §9.1's rule
+            // applies to them exactly as it applies to a user record — whose
+            // positional-field property the compiler already refuses with the
+            // §9.1 / §9.4 diagnostic (fix #2309). The intrinsic span did not
+            // get that refusal: its `Length` resolves to no PropertySymbol and
+            // no FieldSymbol, so every rule keyed on a symbol was skipped and
+            // the write reached codegen, where a span member has no lvalue
+            // address to store into — the store was DROPPED and the program
+            // compiled with exit 0 and only the `internal:` #4045 backstop
+            // warning. MEASURED on the base r30-c1 (`bc729a887`): `s.Length :=
+            // 3;` on a `Span<T>` compiled with exit 0 and that single warning;
+            // `s.Length++` produced NO diagnostic at all.
+            //
+            // fix #9392 (stdlib §3.3 / §4.14 / §4.15, §9.1 / §9.4, v0.360)
+            // WIDENS the rule to the record's OTHER positional fields —
+            // `Buffer` (§4.14), `Source` (§3.3 / §4.15) and `Start` (all
+            // three) — which are positional fields exactly as `Length` is, so
+            // §9.4 makes their auto-generated properties read-only too.  They
+            // were the same silent acceptance: MEASURED on the base, `s.Start
+            // := 3;` and `s.Buffer := b;` on a `Span<T>` each compiled with
+            // exit 0 and the single `internal:` #4045 warning, and
+            // `s.Start += 1;` (the §6.6 compound family) did the same.
+            //
+            // The COMPONENT SET is the RECORD'S OWN, not a hand-list of
+            // member names: `sema::intrinsicSpanComponentSlot` (SpanFamily.hpp)
+            // maps a head's DECLARED component name to its slot — 0 is the
+            // source component (`Buffer` for §4.14's `Span<T>` /
+            // `ReadOnlySpan<T>`, `Source` for §3.3's `ReadOnlyStringSpan` and
+            // §4.15's `ArraySpan<T>` / `ReadOnlyArraySpan<T>`), 1 is `Start`
+            // and 2 is `Length` — and answers -1 for a name the record does
+            // not declare.  So the rule covers exactly the record's positional
+            // fields, and a member the record does not declare is not this
+            // rule's business.
+            //
+            // The USER record's twin is NOT this branch: a user's own
+            // `record Span<T>(…)` shadows the stdlib's (§2.3), and its
+            // positional-field property is refused by the existing
+            // `checkReadonlyAssignment` branch — so the `isUserDeclaredTypeSym`
+            // discriminator above keeps this branch off it (and keeps that
+            // program to ONE diagnostic).
+            //
+            // The `with` remedy the user-record diagnostic offers is NOT
+            // repeated here: MEASURED on the base, `s with(Length := 2)` on an
+            // intrinsic `Span<T>` compiles and RUNS but silently keeps the
+            // OLD length (it prints the source's 4, not the 2) — the
+            // intrinsic span's `with` does not carry the init-assignment.
+            // §9.5 requires it to ("The named fields must be auto-generated
+            // positional-field properties (regardless of their read-only
+            // status)"), so that is a SEPARATE defect (filed), and pointing
+            // the reader at a spelling that silently does the wrong thing
+            // would be worse than naming no remedy.
+            if (!head.empty() &&
+                sema::intrinsicSpanComponentSlot(head, ma->member) >= 0) {
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    positionalRecordPropertyWriteMessage(ma->member,
+                                                        incOp != nullptr));
+                return;
+            }
+        }
         if ((ps = dynamic_cast<PropertySymbol*>(ctx_.exprSymbol(target))))
             propName = std::string(ma->member);
         // fix #9214 / #9250 (stdlib §4.19 / §3.1 / §4.14 / §9.6, §23.3,
@@ -13461,10 +13593,10 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
         // — MEASURED on the base; fixed by #9251, which gates that rule on
         // the same `isUserDeclaredTypeSym` discriminator.)
         else if (ma->member == "Length" && ma->target) {
-            const sema::TypeRef* rt = ctx_.exprType(*ma->target);
             // The receiver's BUILT-IN head — "" when the receiver is a USER
             // type (§2.3's shadowing discriminator, #5272) — and the §9.6
-            // primitive spelling.
+            // primitive spelling are read ONCE, above, and shared by the
+            // receiver-keyed rules (`head` / `isStringPrimitive`).
             //
             // fix #9271 (§23.3 / §17.6, v0.360): the receiver's NULLABILITY
             // is NOT part of this question, so #9214 / #9250's `!rt->nullable`
@@ -13482,75 +13614,10 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
             // then … end;`) was accepted too — the TypeRef still carries the
             // `nullable` flag after the narrowing. The diagnostic is
             // byte-identical to #9250's.
-            std::string_view head;
-            bool isStringPrimitive = false;
-            if (rt) {
-                if (rt->kind == sema::TypeRef::Kind::Primitive) {
-                    // stdlib §9.6: `String`'s `Length` — the `string`
-                    // primitive carries NO TypeSymbol at all, so it is
-                    // recognised by its PrimitiveType (the same test the
-                    // §9.6 property-read arm makes).
-                    isStringPrimitive =
-                        rt->primitive == PrimitiveType::String;
-                } else if (rt->kind == sema::TypeRef::Kind::Named) {
-                    if (rt->declaration) {
-                        if (!isUserDeclaredTypeSym(rt->declaration))
-                            head = rt->declaration->name;
-                    } else {
-                        head = rt->headName();
-                    }
-                }
-            }
-            // fix #9272 (stdlib §3.3 / §4.14 / §4.15, §9.1 / §9.4, v0.360):
-            // the SPAN family's `Length` is a POSITIONAL FIELD of a record, so
-            // its auto-generated property is read-only — §9.4: "Properties
-            // auto-generated from positional fields are read-only", §9.1:
-            // "Public read-only properties, one per positional field, with
-            // the same names". The compiler-INTRINSIC span records (stdlib
-            // §3.3 `ReadOnlyStringSpan`, §4.14 `Span<T>` / `ReadOnlySpan<T>`,
-            // §4.15 `ArraySpan<T>` / `ReadOnlyArraySpan<T>` — the five heads
-            // `sema::isSpanFamilyHead` names) are RECORDS, and §9.1's rule
-            // applies to them exactly as it applies to a user record — whose
-            // positional-field property the compiler already refuses with the
-            // §9.1 / §9.4 diagnostic (fix #2309). The intrinsic span did not
-            // get that refusal: its `Length` resolves to no PropertySymbol and
-            // no FieldSymbol, so every rule keyed on a symbol was skipped and
-            // the write reached codegen, where a span member has no lvalue
-            // address to store into — the store was DROPPED and the program
-            // compiled with exit 0 and only the `internal:` #4045 backstop
-            // warning. MEASURED on the base r30-c1 (`bc729a887`): `s.Length :=
-            // 3;` on a `Span<T>` compiled with exit 0 and that single warning;
-            // `s.Length++` produced NO diagnostic at all.
-            //
-            // The USER record's twin is NOT this branch: a user's own
-            // `record Span<T>(…)` shadows the stdlib's (§2.3), and its
-            // positional-field property is refused by the existing
-            // `checkReadonlyAssignment` branch — so the `isUserDeclaredTypeSym`
-            // discriminator above keeps this branch off it (and keeps that
-            // program to ONE diagnostic).
-            //
-            // The `with` remedy the user-record diagnostic offers is NOT
-            // repeated here: MEASURED on the base, `s with(Length := 2)` on an
-            // intrinsic `Span<T>` compiles and RUNS but silently keeps the
-            // OLD length (it prints the source's 4, not the 2) — the
-            // intrinsic span's `with` does not carry the init-assignment.
-            // §9.5 requires it to ("The named fields must be auto-generated
-            // positional-field properties (regardless of their read-only
-            // status)"), so that is a SEPARATE defect (filed), and pointing
-            // the reader at a spelling that silently does the wrong thing
-            // would be worse than naming no remedy.
-            if (!head.empty() && sema::isSpanFamilyHead(head)) {
-                ctx_.diagnostics().report(
-                    Severity::Error, loc,
-                    std::string("cannot ") +
-                        (incOp ? "increment/decrement "
-                               : "assign to ") +
-                        "the auto-generated property `Length` of a positional "
-                        "record — a record's positional-field properties are "
-                        "read-only (§9.1 / §9.4" +
-                        (incOp ? " / §17.6" : "") + ")");
-                return;
-            }
+            // The §9.6 primitive spelling: `String`'s `Length` — the `string`
+            // primitive carries NO TypeSymbol at all, so it is recognised by
+            // its PrimitiveType (the same test the §9.6 property-read arm
+            // makes).
             // fix #9272 (stdlib §10.1 / §10.2 / §10.3, §23.3, v0.360): the
             // FFI-boundary trio's `Length` is a `readonly` property too —
             // §10.1 `CString`, §10.2 `WString` and §10.3 `RawBytes` each
@@ -13631,13 +13698,12 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
         // reaches this branch too.
         else if ((ma->member == "IsEmpty" || ma->member == "IsAscii") &&
                  ma->target) {
-            const sema::TypeRef* rt = ctx_.exprType(*ma->target);
             // The §9.6 primitive: the `string` head carries NO TypeSymbol at
             // all, so it is recognised by its PrimitiveType — the same test
             // the §9.6 property-read arm makes, and the same test the
-            // `Length` branch above makes for its own spelling.
-            if (rt && rt->kind == sema::TypeRef::Kind::Primitive &&
-                rt->primitive == PrimitiveType::String) {
+            // `Length` branch above makes for its own spelling (read once,
+            // above, as `isStringPrimitive`).
+            if (isStringPrimitive) {
                 ctx_.diagnostics().report(
                     Severity::Error, loc,
                     std::string("cannot ") +
