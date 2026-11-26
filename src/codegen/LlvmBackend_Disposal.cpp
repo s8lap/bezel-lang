@@ -1160,6 +1160,72 @@ void Emitter::emitOwnedParamCaptureDispose(sema::Symbol* p, llvm::Value* obj) {
     // `generic_owned_param_value_substitution_is_never_freed` in
     // `async_owned_generic_param_frame_discharge_6367_test.cpp`.
     pt = resolveTypeParamRef(pt);
+    // (1b) fix #9396 (§28.3 / §28.8 / §30.1, stdlib §7.4, v0.359): the
+    // built-in `TextReader` — an ASYNC or an ITERATOR frame's OWNED PARAMETER
+    // of that head was NEVER discharged at the frame's terminal auto-dispose.
+    //
+    // THE DEFECT. `TextReader` is a declaration-less built-in class (stdlib
+    // §7.4): it has no user `TypeDecl`, so `TypeRef::declaration ==
+    // nullptr`. Arm (3) below gates on `pt->declaration` and arm (4) on the
+    // `IDisposable` / `IAsyncDisposable` heads, so BOTH missed it, and the
+    // shape fell to arm (5) — the loud "internal: emitOwnedParamCaptureDispose:
+    // unrecognised owned parameter type … the slot is left un-reclaimed (a
+    // bounded leak) — #3157" report. In an async frame (LlvmBackend_Async.cpp
+    // — the plain-async terminal sweep and the async-iterator Dispose sweep)
+    // and in a sync iterator's owned-param sweep (LlvmBackend_Iterators.cpp)
+    // that report IS the whole behaviour: the owned reader is never
+    // reclaimed, so the object leaks once per call. This is the SAME
+    // declaration-blindness #6345 fixed for the §31.4 built-in EXCEPTIONS at
+    // this very site, and the same family #3157 opened; the SYNC spelling's
+    // twin (`registerUnwindOwnedParam`) is #9304's site.
+    //
+    // THE DISCRIMINATOR. `builtinTypeName` — the ONE chokepoint that answers
+    // "does this TypeRef name a compiler BUILT-IN?" (#2997's rule: a built-in
+    // carries no user `TypeDecl`, while an IMPORTED user type of the same name
+    // carries a module name and is excluded). `pt->declaration` is null for
+    // the built-in head, and `isResolvedTypeParam()` is false for it — a TYPE
+    // PARAMETER that happens to be spelled `TextReader` is not the head (the
+    // resolver recorded that spelling as a parameter, #8213).
+    //
+    // WHAT THE FRAME HOLDS. The frame's capture slot for this parameter is
+    // typed by `lowerParamTypeRef(resolvedType(declType))` — the face
+    // `buildStateMachineFrame` asks (LlvmBackend_Iterators.cpp), so the slot
+    // and the signature agree by construction; the question is asked again
+    // HERE, in the arm, rather than inferred from the loaded value, because
+    // the sweep loads EVERY capture as a `ptr`
+    // (`CreateLoad(ptrTy(), fptr)`) whatever the slot holds.
+    //
+    //   * A POINTER slot holds an OBJECT REFERENCE, and §28.8 gives the CALLEE
+    //     the disposal obligation while §30.1 puts the frame's terminal
+    //     auto-dispose at the frame's end: the reader's Dispose is dispatched
+    //     and its block reclaimed, ONCE, through the same `emitDisposeAndReclaim`
+    //     the user-class arm (3) uses — a `TextReader` is an ordinary class
+    //     instance with a vtable (stdlib §7.4 / §2.1), so a USER subclass's
+    //     overrides run. (`Console.In`, §2.1's one library instance, is
+    //     runtime-owned and is REFUSED at an `owned` sink — §28.8 — so it can
+    //     never be the value in this slot.)
+    //   * A NON-POINTER slot holds the reader DESCRIPTOR: the `TextReader`
+    //     head has no object representation on this tree (`lowerTypeRef`
+    //     answers the console reader's `i32`), so there is NO heap object to
+    //     reclaim. The frame discharges the slot without freeing anything,
+    //     and does NOT report a leak it cannot have.
+    if (pt && pt->kind == sema::TypeRef::Kind::Named && !pt->declaration &&
+        !pt->isResolvedTypeParam() && pt->genericArgs.empty() &&
+        builtinTypeName(pt) == "TextReader") {
+        llvm::Type* slotTy = nullptr;
+        if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(p)) {
+            if (ps->declType) {
+                if (const sema::TypeRef* declRt =
+                        ctx_.resolvedType(*ps->declType))
+                    slotTy = lowerParamTypeRef(declRt);
+            }
+        }
+        if (slotTy && slotTy->isPointerTy()) {
+            // §28.8 / §30.1: the frame owns the reader; discharge it once.
+            emitDisposeAndReclaim(obj);
+        }
+        return;
+    }
     // (2a) fix #6368 (§28.11 / §28.3 / §30.1, v0.338): the vtable-less BUILT-IN
     // COLLECTION family. Dispatched HERE, before arm (2)'s name table, because
     // a collection's release is not name-keyed — see
