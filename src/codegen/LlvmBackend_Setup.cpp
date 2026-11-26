@@ -35763,6 +35763,17 @@ struct StringEscapeWalker {
     const std::function<bool(const ast::Expr*,
                              const std::vector<ast::CallArgument>&,
                              std::size_t)>* valueArgNonEscaping = nullptr;
+    // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): OPT-IN hook for the
+    // RECEIVER-taint relaxation — the Emitter's
+    // `isCalleeValueReceiverNonEscaping`: does the callee of a member CALL on
+    // the tracked value-shaped receiver leave an UNOWNED alias of the
+    // receiver's runtime-managed payload behind? The answer is "no" only when
+    // the callee's body mentions the receiver solely through a §27.6 method
+    // reference over it (the capture takes its own +1 and the cell's env
+    // disposer discharges it), so the receiver's own scope-end release stays
+    // armed.
+    const std::function<bool(const sema::MethodSymbol*)>*
+        valueReceiverNonEscaping = nullptr;
     // fix #9442 (§27.6 / §28.9 / §28.3, v0.360): OPT-IN gate for the
     // VALUE-LIKE CHOICE walk's by-value argument pass (the relaxation in
     // walkCallArgs below). Set ONLY by `valueLikeChoiceOwnerFixpoint` — the
@@ -38359,6 +38370,11 @@ struct StringEscapeWalker {
             const bool valueShapedRef =
                 recordFieldReleaseMode && !inCallCallee &&
                 isTargetIdent(m->target.get()) && isValueShapedMethodRef(m);
+            // fix #9492 (§27.6 / §28.9, v0.360): was this member access the
+            // CALLEE of a call? The flag tells the receiver-taint below the
+            // two spellings apart: a method REFERENCE (value position) is the
+            // disciplined capture, a method CALL runs user code.
+            const bool calleeCall = inCallCallee;
             inCallCallee = false;
             // fix #7804 (§15.1.2 / §26.2, v0.353): an INLINE ARRAY's member
             // surface is FIXED and compiler-provided — §26.2 forbids extending
@@ -38378,7 +38394,28 @@ struct StringEscapeWalker {
                 bool storageRead =
                     (dynamic_cast<sema::FieldSymbol*>(sym) != nullptr) ||
                     (sym && sema::isAutoPropertyStorageSymbol(sym, ctx));
-                if (!storageRead) recSafe = false;
+                if (!storageRead) {
+                    // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): a CALL to a
+                    // value-shaped receiver's method whose callee leaves no
+                    // UNOWNED alias of the receiver's runtime-managed payload
+                    // behind is a SAFE read: the callee's only use of the
+                    // receiver is a §27.6 method reference over it, and that
+                    // capture takes its own +1 (§28.9) with the cell's env
+                    // disposer discharging it — so nothing the callee leaves
+                    // behind aliases the caller's +1, and the receiver's own
+                    // scope-end release stays armed.
+                    //
+                    // WITHOUT this the receiver's payload is never released
+                    // (the #1747 taint withholds the release and the
+                    // producer's +1 is orphaned): the leak of issue #9492.
+                    bool disciplined = false;
+                    if (calleeCall && valueReceiverNonEscaping) {
+                        auto* ms =
+                            dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*m));
+                        if (ms) disciplined = (*valueReceiverNonEscaping)(ms);
+                    }
+                    if (!disciplined) recSafe = false;
+                }
             }
             if (recordFieldReleaseMode) noteClosureComponentRead(m);
             expr(m->target.get(), /*safeRead=*/recSafe);
@@ -39159,6 +39196,10 @@ struct StringEscapeWalker {
                 isTargetIdent(ld->initializer.get())) {
                 StringEscapeWalker w2{ctx, static_cast<const void*>(ld)};
                 w2.recordFieldReleaseMode = true;
+                // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER-taint hook
+                // travels with the walk (the copy is walked by the same
+                // rules).
+                w2.valueReceiverNonEscaping = valueReceiverNonEscaping;
                 // fix #7804 (§15.1.2 / §26.2, v0.353): the copy is of the
                 // SAME KIND as the tracked local — propagate the INLINE-ARRAY
                 // member-read relaxation to it.
@@ -39314,6 +39355,10 @@ struct StringEscapeWalker {
                 isTargetIdent(lc->value.get())) {
                 StringEscapeWalker w2{ctx, static_cast<const void*>(lc)};
                 w2.recordFieldReleaseMode = true;
+                // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER-taint hook
+                // travels with the walk (the copy is walked by the same
+                // rules).
+                w2.valueReceiverNonEscaping = valueReceiverNonEscaping;
                 // fix #7804 (§15.1.2 / §26.2, v0.353): the INLINE-ARRAY
                 // member-read relaxation, propagated to the copy.
                 w2.inlineArrayReleaseMode = inlineArrayReleaseMode;
@@ -52881,6 +52926,15 @@ void Emitter::collectRecordCallResultReleaseEligible(
                            std::size_t i) {
             return valueArgToUserCallNonEscaping(callee, args, i);
         };
+    // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): the RECEIVER-taint hook —
+    // the Emitter's `isCalleeValueReceiverNonEscaping`: does the callee of a
+    // member CALL on the tracked value-shaped receiver leave an unowned alias
+    // of the receiver's runtime-managed payload behind? (See the walker's
+    // MemberAccessExpr arm.)
+    const std::function<bool(const sema::MethodSymbol*)>
+        valueReceiver = [this](const sema::MethodSymbol* ms) {
+            return isCalleeValueReceiverNonEscaping(ms);
+        };
 
     for (const ast::Node* ld : candidates) {
         // fix #5855: a record whose construction BORROWS a string local
@@ -52907,6 +52961,12 @@ void Emitter::collectRecordCallResultReleaseEligible(
         // exactly preserved for every other mode and call site.
         w.paramNonEscaping = &paramNonEscaping;
         w.recordFieldReleaseMode = true;
+        // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER-taint hook (see the
+        // walker's MemberAccessExpr arm): a CALL to a value-shaped receiver's
+        // method whose callee leaves no unowned alias of the receiver's
+        // runtime-managed payload behind is a SAFE read, so the receiver's own
+        // scope-end release stays armed (the leak of issue #9492).
+        w.valueReceiverNonEscaping = &valueReceiver;
         // fix #4266: arm the declare-then-assign exclusion ONLY for a
         // candidate admitted via that path — a map-lookup miss for the
         // ordinary `var p := <call>;` candidates leaves this null, so

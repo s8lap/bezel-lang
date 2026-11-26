@@ -849,9 +849,15 @@ static bool isReadOnlyStringSpanTypeRef(const sema::TypeRef* rt) {
 // agree by construction: either both answer the owner, or neither does and
 // the hole keeps its pre-recovery lowering.
 const sema::TypeRef* Emitter::thisReceiverTypeRef(const ast::Expr* e) {
-    if (!e) return nullptr;
-    auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
-    if (!id || (id->name != "this" && id->name != "base")) return nullptr;
+    // fix #9492 (§27.6 / §28.9, v0.360): a NULL expression means "the CURRENT
+    // receiver, whatever its spelling" — the BARE method-reference spelling
+    // (`Desc`, with the receiver implicit) has no receiver EXPRESSION at all,
+    // and the receiver's static type is the same one either way (§9 "Value
+    // receivers are borrows": a bare member read resolves to the receiver).
+    if (e) {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id || (id->name != "this" && id->name != "base")) return nullptr;
+    }
     const ThisReceiverOwner o = thisReceiverOwner();
     // A ready-made TypeRef, for the one receiver kind whose type is not a
     // user TypeSymbol: an EXTENSION block's target type (`extension int`).
@@ -11980,6 +11986,157 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             }
         }
     }
+    // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): the §27.6 method reference
+    // over a VALUE-SHAPED receiver takes its OWN +1 on the receiver's
+    // runtime-managed payload and installs the cell's env disposer — the
+    // #9442 capture ownership, now SHARED by the two receiver spellings.
+    //
+    // WHY IT IS SHARED. #9442 covered a reference formed over a local, a
+    // parameter or a field — a receiver whose STATIC TYPE sema publishes, so
+    // the capture's ownership could be computed from it. The `this.M` and
+    // the bare `M` spelling (the type's OWN member body, §9 "Value receivers
+    // are borrows": "a bare member read resolving to the receiver") have NO
+    // sema exprType for the receiver — `this` carries none — so the capture
+    // owned NOTHING: the captured copy was an unowned alias of the
+    // receiver's payload, and the cell's envdtor slot stayed NULL.
+    // MEASURED on r30-c1 (issue #9492): the capture's copy read the
+    // receiver's string payload after the receiver's own release freed it
+    // — a heap-use-after-free — and the payload's producer-side +1 was
+    // orphaned — a leak.
+    //
+    // THE PREDICATE is the ONE shared shape
+    // (`isValueShapedMethodSymbol`, LlvmBackend_ValueShapedMRef.hpp — the
+    // same one the escape analyses consult, so the capture's ownership and
+    // their verdict cannot come apart), PLUS the two dispatch-table checks:
+    // it mirrors `makeMethodThunk`'s own by-copy arms (a non-extension
+    // instance method declared on a record / a choice, NOT dispatched
+    // through an itable / a vtable): only that capture stores the receiver's
+    // VALUE in the env block, so only that capture has a payload to own.
+    auto installValueShapedMRefCapture =
+        [&](llvm::Value* cell, const sema::MethodSymbol* emitMs,
+            const sema::TypeRef* captureRecvTy) {
+        // fix #9442 (§27.6 / §28.9 / §35.4, v0.360): a bound method
+        // reference over a VALUE-SHAPED receiver — a record or a copyable
+        // choice — captures the receiver's VALUE (§27.6: "by copy for
+        // value-shaped receivers — a record, an enum, a copyable choice,
+        // …"). §28.9: a `string` payload is a runtime-managed REFERENCE,
+        // so the capture is a COPY of a value that owns one: it takes its
+        // own +1, and the cell's env disposer drops it when the cell
+        // dies. The lambda path's by-copy `this` capture does exactly
+        // that (#6721) and the `string`-receiver path above does it for
+        // its own receiver (#7518).
+        //
+        // Without it the captured copy owns NOTHING: the source's
+        // scope-end release frees the payload while the reference is
+        // still live — a heap-use-after-free (MEASURED on r30-c1: the
+        // reviewer's p09 / p10 probes, `heap-use-after-free ... in
+        // bz$M.Shape$Size` through `thunk$0`) — and the source's own +1
+        // is orphaned whenever the source's release is suppressed (the
+        // leak).
+        //
+        // The env block IS the receiver's storage: `buildMethodClosureCell`
+        // stores the receiver's VALUE at the env block's start, so the
+        // same helpers the lambda path uses on its by-copy cell apply to
+        // the env block's address — the retain at the formation site, and
+        // the matching release in the cell's env disposer (the envdtor
+        // slot the #7518 string-receiver path above already uses).
+        //
+        // The predicate is the ONE shared shape
+        // (`isValueShapedMethodSymbol`, LlvmBackend_ValueShapedMRef.hpp —
+        // the same one the escape analyses consult, so the capture's
+        // ownership and their verdict cannot come apart), PLUS the two
+        // dispatch-table checks: it mirrors `makeMethodThunk`'s own
+        // by-copy arms (a non-extension instance method declared on a
+        // record / a choice, NOT dispatched through an itable / a
+        // vtable): only that capture stores the receiver's VALUE in the
+        // env block, so only that capture has a payload to own.
+        //
+        // The shared predicate is NARROWER than this block's condition
+        // (it also requires the receiver's declared type to be the
+        // member's own declaring type), so a capture this block retains
+        // but the escape analyses do not recognise leaves the receiver's
+        // own release withheld — the leak-over-UAF direction, never a
+        // release without its matching retain.
+        //
+        // fix #9483 (§7.4 / §22.6, v0.360): the predicate admits a
+        // NULLABLE receiver type too — at a §27.6 method reference the
+        // receiver is §7.4-NARROWED (the un-narrowed spelling is a
+        // compile error), so the escape analyses recognise this capture
+        // as well and the receiver's own release stays armed. The
+        // capture's OWNERSHIP is computed from `captureRecvTy`, the
+        // receiver's NON-NULLABLE type (§22.6): the capture's layout is
+        // the receiver's own VALUE, not the nullable carrier's.
+        if (cell && captureRecvTy &&
+            isValueShapedMethodSymbol(emitMs, captureRecvTy) &&
+            ifaceMethodIndex_.find(emitMs) == ifaceMethodIndex_.end() &&
+            vtableSlot_.find(emitMs) == vtableSlot_.end()) {
+            const sema::TypeSymbol* vts = emitMs->parent;
+            const bool isChoice =
+                vts->kind == ast::TypeDeclKind::Choice;
+            // §14.1: a generic record / choice's layout and payload types
+            // are the INSTANTIATED ones, so the receiver's substitution is
+            // installed around the whole block (the lambda path's #6721
+            // capture does the same).
+            RecordSubstGuard vsubst(this, captureRecvTy);
+            // The env block's address: the cell's env slot (index 1).
+            llvm::Value* envPtr = builder_.CreateLoad(
+                ptrTy(),
+                builder_.CreateStructGEP(closureCellType(), cell, 1),
+                "mref.env");
+            // The per-shape env disposer: ONE function per receiver type
+            // (the env's layout is the receiver's struct for every
+            // reference to it), created on first use and looked up in the
+            // module — the #7518 string-receiver disposer's own pattern,
+            // without a new Emitter member (CLAUDE.md rule 20).
+            llvm::StructType* vst =
+                isChoice ? choiceStruct(vts) : recordStruct(vts);
+            if (vst) {
+                std::string dtorName =
+                    "bz$mref$valrecv$envdtor$" + vst->getName().str();
+                llvm::Function* dtorFn = module_->getFunction(dtorName);
+                if (!dtorFn) {
+                    auto* dtorTy = llvm::FunctionType::get(
+                        llvm::Type::getVoidTy(llvm_), {ptrTy()}, false);
+                    dtorFn = llvm::Function::Create(
+                        dtorTy, llvm::Function::InternalLinkage, dtorName,
+                        module_.get());
+                    // The disposer body is emitted with the builder
+                    // inside the disposer itself: `currentFn_` is the
+                    // BLOCK AUTHORITY for every block the release helpers
+                    // create (the choice walk's tag switch), and the
+                    // capture site's own blocks must not receive them
+                    // (the lambda path's #4135 note).
+                    llvm::BasicBlock* savedBB = builder_.GetInsertBlock();
+                    llvm::Function* savedFn = currentFn_;
+                    currentFn_ = dtorFn;
+                    builder_.SetInsertPoint(
+                        llvm::BasicBlock::Create(llvm_, "entry", dtorFn));
+                    llvm::Value* envArg = &*dtorFn->args().begin();
+                    if (isChoice)
+                        emitValueLikeChoiceActiveCaseStrRelease(
+                            envArg, vts, captureRecvTy, /*retain=*/false);
+                    else
+                        emitRecordStringFieldReleases_impl(envArg,
+                                                            captureRecvTy);
+                    builder_.CreateRetVoid();
+                    builder_.SetInsertPoint(savedBB);
+                    currentFn_ = savedFn;
+                }
+                // §28.9: the capture takes its own +1 on the payload(s)
+                // the receiver's value owns …
+                if (isChoice)
+                    emitValueLikeChoiceActiveCaseStrRelease(
+                        envPtr, vts, captureRecvTy, /*retain=*/true);
+                else
+                    emitRecordStringFieldRetains_impl(envPtr,
+                                                      captureRecvTy);
+                // … and the env disposer drops it at the cell's last drop.
+                builder_.CreateStore(
+                    dtorFn,
+                    builder_.CreateStructGEP(closureCellType(), cell, 3));
+            }
+        }
+        };
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
         // §24 (#747): a BARE event identifier read in VALUE position (e.g.
         // `return Clicked;` returning the event as an IEvent<T>) yields the
@@ -12287,8 +12444,31 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // there is no static interface type to instantiate from; the #2766
             // substitution simply does not apply and the erased signature is
             // used, exactly as before.
-            if (isStaticMethod(emitMs)) return makeMethodThunk(emitMs, nullptr, nullptr, &e);
-            else if (currentThis_) return makeMethodThunk(emitMs, currentThis_, nullptr, &e);
+            if (isStaticMethod(emitMs))
+                return makeMethodThunk(emitMs, nullptr, nullptr, &e);
+            else if (currentThis_) {
+                // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): the BARE
+                // spelling — a member read resolving to the receiver (§9 "Value
+                // receivers are borrows": "a lambda that names `this`,
+                // explicitly or through a bare member read resolving to the
+                // receiver, or a bound method reference over it") — captures
+                // the receiver BY COPY, exactly as the `this.M` spelling does,
+                // so it takes its own +1 on the receiver's runtime-managed
+                // payload (§28.9) and the cell's env disposer discharges it
+                // when the cell dies. Without it the captured copy is an
+                // unowned alias: MEASURED on r30-c1, the copy read the
+                // receiver's string payload after the receiver's own release
+                // freed it — a heap-use-after-free (issue #9492).
+                //
+                // The receiver's type is the enclosing member's own type —
+                // the member's declaring type, the one
+                // `isValueShapedMethodSymbol` requires.
+                llvm::Value* cell =
+                    makeMethodThunk(emitMs, currentThis_, nullptr, &e);
+                installValueShapedMRefCapture(cell, emitMs,
+                                              thisReceiverTypeRef(nullptr));
+                return cell;
+            }
         }
     }
     // CG60: `Class.StaticMethod` or `obj.InstanceMethod` used as a
@@ -12404,6 +12584,16 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             const sema::TypeRef* recvTy =
                 (!isStaticMethod(emitMs) && ma->target) ? ctx_.exprType(*ma->target)
                                                     : nullptr;
+            // fix #9492 (§27.6 / §28.9, v0.360): `this` / `base` carry NO sema
+            // exprType — the receiver's static type is recovered from the
+            // emitter's own receiver state (`thisReceiverTypeRef`, the ONE
+            // recovery of "which type's body am I in"). Without this the §27.6
+            // capture over the type's OWN receiver had no type, so the
+            // capture owned nothing (issue #9492). The recovery is the
+            // receiver's own type, so it is the member's declaring type — the
+            // one `isValueShapedMethodSymbol` requires.
+            if (!recvTy && ma->target)
+                recvTy = thisReceiverTypeRef(ma->target.get());
             // fix #9483 (§7.4 / §22.6 / §27.6, v0.360): a NARROWED NULLABLE
             // value-shaped receiver lowers to its tagged-optional
             // `{i8 hasValue; T}` CARRIER, but §27.6's capture is of the
@@ -12510,127 +12700,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                  llvm::Type::getVoidTy(llvm_), {ptrTy()})),
                     builder_.CreateStructGEP(closureCellType(), cell, 3));
             }
-            // fix #9442 (§27.6 / §28.9 / §35.4, v0.360): a bound method
-            // reference over a VALUE-SHAPED receiver — a record or a copyable
-            // choice — captures the receiver's VALUE (§27.6: "by copy for
-            // value-shaped receivers — a record, an enum, a copyable choice,
-            // …"). §28.9: a `string` payload is a runtime-managed REFERENCE,
-            // so the capture is a COPY of a value that owns one: it takes its
-            // own +1, and the cell's env disposer drops it when the cell
-            // dies. The lambda path's by-copy `this` capture does exactly
-            // that (#6721) and the `string`-receiver path above does it for
-            // its own receiver (#7518).
-            //
-            // Without it the captured copy owns NOTHING: the source's
-            // scope-end release frees the payload while the reference is
-            // still live — a heap-use-after-free (MEASURED on r30-c1: the
-            // reviewer's p09 / p10 probes, `heap-use-after-free ... in
-            // bz$M.Shape$Size` through `thunk$0`) — and the source's own +1
-            // is orphaned whenever the source's release is suppressed (the
-            // leak).
-            //
-            // The env block IS the receiver's storage: `buildMethodClosureCell`
-            // stores the receiver's VALUE at the env block's start, so the
-            // same helpers the lambda path uses on its by-copy cell apply to
-            // the env block's address — the retain at the formation site, and
-            // the matching release in the cell's env disposer (the envdtor
-            // slot the #7518 string-receiver path above already uses).
-            //
-            // The predicate is the ONE shared shape
-            // (`isValueShapedMethodSymbol`, LlvmBackend_ValueShapedMRef.hpp —
-            // the same one the escape analyses consult, so the capture's
-            // ownership and their verdict cannot come apart), PLUS the two
-            // dispatch-table checks: it mirrors `makeMethodThunk`'s own
-            // by-copy arms (a non-extension instance method declared on a
-            // record / a choice, NOT dispatched through an itable / a
-            // vtable): only that capture stores the receiver's VALUE in the
-            // env block, so only that capture has a payload to own.
-            //
-            // The shared predicate is NARROWER than this block's condition
-            // (it also requires the receiver's declared type to be the
-            // member's own declaring type), so a capture this block retains
-            // but the escape analyses do not recognise leaves the receiver's
-            // own release withheld — the leak-over-UAF direction, never a
-            // release without its matching retain.
-            //
-            // fix #9483 (§7.4 / §22.6, v0.360): the predicate admits a
-            // NULLABLE receiver type too — at a §27.6 method reference the
-            // receiver is §7.4-NARROWED (the un-narrowed spelling is a
-            // compile error), so the escape analyses recognise this capture
-            // as well and the receiver's own release stays armed. The
-            // capture's OWNERSHIP is computed from `captureRecvTy`, the
-            // receiver's NON-NULLABLE type (§22.6): the capture's layout is
-            // the receiver's own VALUE, not the nullable carrier's.
-            if (cell && captureRecvTy &&
-                isValueShapedMethodSymbol(emitMs, captureRecvTy) &&
-                ifaceMethodIndex_.find(emitMs) == ifaceMethodIndex_.end() &&
-                vtableSlot_.find(emitMs) == vtableSlot_.end()) {
-                const sema::TypeSymbol* vts = emitMs->parent;
-                const bool isChoice =
-                    vts->kind == ast::TypeDeclKind::Choice;
-                // §14.1: a generic record / choice's layout and payload types
-                // are the INSTANTIATED ones, so the receiver's substitution is
-                // installed around the whole block (the lambda path's #6721
-                // capture does the same).
-                RecordSubstGuard vsubst(this, captureRecvTy);
-                // The env block's address: the cell's env slot (index 1).
-                llvm::Value* envPtr = builder_.CreateLoad(
-                    ptrTy(),
-                    builder_.CreateStructGEP(closureCellType(), cell, 1),
-                    "mref.env");
-                // The per-shape env disposer: ONE function per receiver type
-                // (the env's layout is the receiver's struct for every
-                // reference to it), created on first use and looked up in the
-                // module — the #7518 string-receiver disposer's own pattern,
-                // without a new Emitter member (CLAUDE.md rule 20).
-                llvm::StructType* vst =
-                    isChoice ? choiceStruct(vts) : recordStruct(vts);
-                if (vst) {
-                    std::string dtorName =
-                        "bz$mref$valrecv$envdtor$" + vst->getName().str();
-                    llvm::Function* dtorFn = module_->getFunction(dtorName);
-                    if (!dtorFn) {
-                        auto* dtorTy = llvm::FunctionType::get(
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()}, false);
-                        dtorFn = llvm::Function::Create(
-                            dtorTy, llvm::Function::InternalLinkage, dtorName,
-                            module_.get());
-                        // The disposer body is emitted with the builder
-                        // inside the disposer itself: `currentFn_` is the
-                        // BLOCK AUTHORITY for every block the release helpers
-                        // create (the choice walk's tag switch), and the
-                        // capture site's own blocks must not receive them
-                        // (the lambda path's #4135 note).
-                        llvm::BasicBlock* savedBB = builder_.GetInsertBlock();
-                        llvm::Function* savedFn = currentFn_;
-                        currentFn_ = dtorFn;
-                        builder_.SetInsertPoint(
-                            llvm::BasicBlock::Create(llvm_, "entry", dtorFn));
-                        llvm::Value* envArg = &*dtorFn->args().begin();
-                        if (isChoice)
-                            emitValueLikeChoiceActiveCaseStrRelease(
-                                envArg, vts, captureRecvTy, /*retain=*/false);
-                        else
-                            emitRecordStringFieldReleases_impl(envArg,
-                                                                captureRecvTy);
-                        builder_.CreateRetVoid();
-                        builder_.SetInsertPoint(savedBB);
-                        currentFn_ = savedFn;
-                    }
-                    // §28.9: the capture takes its own +1 on the payload(s)
-                    // the receiver's value owns …
-                    if (isChoice)
-                        emitValueLikeChoiceActiveCaseStrRelease(
-                            envPtr, vts, captureRecvTy, /*retain=*/true);
-                    else
-                        emitRecordStringFieldRetains_impl(envPtr,
-                                                          captureRecvTy);
-                    // … and the env disposer drops it at the cell's last drop.
-                    builder_.CreateStore(
-                        dtorFn,
-                        builder_.CreateStructGEP(closureCellType(), cell, 3));
-                }
-            }
+            // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): the capture
+            // ownership — the receiver's payload is retained and the cell's
+            // env disposer discharges it (see
+            // installValueShapedMRefCapture above).
+            installValueShapedMRefCapture(cell, emitMs, captureRecvTy);
             return cell;
         }
         // fix #7025 (§8.7 / §27.6 / §28.2, v0.340): a bare method-group

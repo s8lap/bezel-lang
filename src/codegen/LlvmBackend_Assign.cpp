@@ -22005,6 +22005,21 @@ struct ValueParamEscapeWalker {
     // the caller, `collectCtorRecordBorrowEligible`) instead of the
     // parameter `paramDeclType` names.
     const ast::Node* targetLocalDecl = nullptr;
+    // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode — the walk tracks
+    // the enclosing member's IMPLICIT receiver (`this`) instead of a by-value
+    // parameter. §9 "Value receivers are borrows": "in every instance member
+    // body of a value kind … `this` binds a borrow of the receiver value", so
+    // the receiver of a value-shaped member body is a by-value value whose
+    // runtime-managed payload (§28.9) is the caller's — exactly what a
+    // by-value parameter is, and exactly what the walker above models.
+    //
+    // `receiverOwner` is the receiver's TYPE — the type the enclosing member
+    // is declared on. It is what the §27.6 method-reference rule is keyed on
+    // (the receiver of the `this.M` / bare `M` spelling has no sema
+    // exprType, so the member's OWN declaring type answers it — see
+    // `isValueShapedMethodSymbolOf`).
+    bool trackReceiver = false;
+    const sema::TypeSymbol* receiverOwner = nullptr;
 
     bool isTargetSym(const sema::Symbol* sym) const {
         if (targetLocalDecl) {
@@ -22016,9 +22031,15 @@ struct ValueParamEscapeWalker {
     }
     bool isTarget(const ast::Expr* e) const {
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
-        return id && isTargetSym(ctx.exprSymbol(*id));
+        if (!id) return false;
+        // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode tracks the
+        // `this` identifier — the enclosing member's implicit receiver. The
+        // receiver has no ParameterSymbol (it is not a parameter of the
+        // member), so the mode reads the NAME.
+        if (trackReceiver) return id->name == "this";
+        return isTargetSym(ctx.exprSymbol(*id));
     }
-    // fix #9442 (§27.6 / §28.9, v0.360): is this member access a §27.6
+    // fix #9492 (§27.6 / §28.9, v0.360): is this member access a §27.6
     // METHOD REFERENCE over a VALUE-SHAPED receiver — a record or a copyable
     // choice — i.e. the shape whose capture takes its own reference on the
     // receiver's runtime-managed payload? See
@@ -22027,12 +22048,29 @@ struct ValueParamEscapeWalker {
         if (!m || !m->target) return false;
         auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*m));
         if (!ms) return false;
+        // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode — the member
+        // access must be OVER the receiver (`this.M`), and the member must be
+        // one of the RECEIVER'S OWN type's methods. The receiver of that
+        // spelling has no sema exprType, so the member's own declaring type
+        // answers the question — it IS the receiver's type.
+        if (trackReceiver)
+            return isTarget(m->target.get()) &&
+                   isValueShapedMethodSymbolOf(ms, receiverOwner);
         return isValueShapedMethodSymbol(ms, ctx.exprType(*m->target.get()));
     }
 
     // The storage read `p.F`'s type, or null when `e` is not one.
     const sema::TypeRef* storageReadType(const ast::Expr* e) const {
         if (lambdaDepth != 0) return nullptr;
+        // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode reads NO
+        // storage type. A field read of the receiver is an ESCAPE in this
+        // walk — the read may outlive the call (the value's payload is the
+        // callee's to use), so the receiver's own +1 must stay with the
+        // caller — and the interpolation position must not admit it either:
+        // the narrow rule the receiver mode implements admits ONLY the §27.6
+        // method reference over the receiver, whose capture takes its own +1
+        // (§28.9) and is discharged by the cell's env disposer.
+        if (trackReceiver) return nullptr;
         auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e);
         if (!m || !isTarget(m->target.get())) return nullptr;
         sema::Symbol* sym = ctx.exprSymbol(*m);
@@ -22068,7 +22106,31 @@ struct ValueParamEscapeWalker {
     void expr(const ast::Expr* e) {
         if (!e || escaped) return;
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
-            if (isTarget(id)) escaped = true;
+            if (isTarget(id)) { escaped = true; return; }
+            // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode — a BARE
+            // member read that resolves to the receiver (§9 "Value receivers
+            // are borrows": "a bare member read resolving to the receiver") is
+            // the §27.6 METHOD REFERENCE over the receiver, so it is the
+            // disciplined shape the mode admits: its capture takes its own +1
+            // on the receiver's payload (§28.9) and the cell's env disposer
+            // discharges it, so it leaves no unowned alias behind.
+            //
+            // A bare read of a member of the receiver's own type that is NOT
+            // a value-shaped method is refused here: a STATIC member captures
+            // nothing (no receiver at all), but a DISPATCHED one (a virtual /
+            // override / abstract member) does not form the by-copy capture
+            // this mode relies on, so the conservative ESCAPE stands.
+            if (trackReceiver) {
+                auto* ms =
+                    dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*id));
+                if (ms && ms->parent == receiverOwner &&
+                    !isValueShapedMethodSymbolOf(ms, receiverOwner)) {
+                    bool isStatic = false;
+                    for (const auto& mod : ms->modifiers)
+                        if (mod == "static") isStatic = true;
+                    if (!isStatic) escaped = true;
+                }
+            }
             return;
         }
         if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
@@ -22206,6 +22268,14 @@ struct ValueParamEscapeWalker {
             return;
         }
         if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e)) {
+            // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode — a
+            // LAMBDA in the callee body captures the receiver (§9 "Value
+            // receivers are borrows": "a closure formed in the body — a lambda
+            // that names `this` …"), and the closure's capture cell may
+            // outlive the call, so the conservative ESCAPE stands here (the
+            // narrow rule the receiver mode implements admits only the §27.6
+            // method reference over the receiver).
+            if (trackReceiver) { escaped = true; return; }
             if (lambdaCaptures) {
                 std::unordered_set<const sema::Symbol*> caps;
                 lambdaCaptures(*lam, caps);
@@ -22330,6 +22400,14 @@ struct ValueParamEscapeWalker {
             expr(d->value.get()); return;
         }
         if (auto* y = dynamic_cast<const ast::YieldStmt*>(s)) {
+            // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode — an
+            // ITERATOR member holds the fixed receiver value in its frame
+            // (§29.4: "a member whose activation outlives the call — an async
+            // member or an iterator member — holds the fixed receiver value
+            // in its frame"), so the frame outlives the call and the
+            // receiver's payload must stay with the caller: an ESCAPE, the
+            // conservative direction.
+            if (trackReceiver) { escaped = true; return; }
             expr(y->value.get()); return;
         }
         if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
@@ -22461,6 +22539,69 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
     const bool result = nonEscape.count(paramIdx) != 0;
     calleeValueParamNonEscape_[callee] = std::move(nonEscape);
     return result;
+}
+
+
+// fix #9492 (§27.6 / §28.9 / §35.4, v0.360): does the callee leave an
+// UNOWNED alias of its RECEIVER's runtime-managed payload behind?
+//
+// THE QUESTION. §27.6 binds a method reference over a value-shaped receiver
+// "by copy", so the capture is a NEW HOLDER of the receiver's payload: it
+// takes its own +1 at the formation and the cell's env disposer drops it when
+// the cell dies (the #9442 capture ownership — now also for the `this` / bare
+// member spelling, issue #9492). A member CALL on a value-shaped receiver
+// hands the callee a BORROW instead (§9 "Value receivers are borrows": "the
+// borrow `this` is bounded by it"), so the callee MAY leave an unowned alias
+// of the receiver's payload behind — the #1747 receiver-taint, whose price is
+// the caller's withheld scope-end release (the producer's +1 orphaned: the
+// leak of issue #9492).
+//
+// THE VERDICT. The callee leaves none iff its body mentions the receiver ONLY
+// through a §27.6 METHOD REFERENCE over it: each such capture is disciplined
+// (its own +1, the cell's env disposer), so nothing the callee leaves behind
+// is an unowned alias of the caller's +1. ANY other mention of the receiver —
+// a field read, a call on it, the receiver value itself, a lambda over it, an
+// iterator's frame — is an ESCAPE: the conservative direction (the
+// leak-over-UAF default).
+//
+// THE NARROWNESS. This is the callee-body analysis the by-value PARAMETER
+// walk already models (`ValueParamEscapeWalker`), run in its RECEIVER mode:
+// the same walker, the same rules, the target being the member's implicit
+// receiver instead of a parameter. Cached per callee.
+bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
+    if (!ms) return false;
+    auto it = calleeValueReceiverEscape_.find(ms);
+    if (it != calleeValueReceiverEscape_.end()) return it->second;
+    calleeValueReceiverEscape_[ms];  // seed: the receiver escapes
+    bool ok = false;
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    // The receiver's TYPE must be the value-shaped one, and the member must
+    // be the by-copy capture's own shape: a STATIC member has no receiver, and
+    // a DISPATCHED one (§12.1) does not form the by-copy capture this verdict
+    // relies on.
+    if (md && isValueShapedMethodSymbolOf(ms, ms->parent)) {
+        // §30.1: an ASYNC member holds the fixed receiver value in its frame
+        // (§29.4), so the frame outlives the call and the receiver's payload
+        // must stay with the caller.
+        bool refused = false;
+        for (auto mod : md->modifiers)
+            if (mod == "async") refused = true;
+        if (!refused) {
+            ValueParamEscapeWalker w{ctx_, nullptr, nullptr, nullptr, nullptr};
+            w.trackReceiver = true;
+            w.receiverOwner = ms->parent;
+            if (md->bodyKind == ast::MethodBodyKind::Expression) {
+                w.expr(md->exprBody.get());
+            } else if (md->bodyKind == ast::MethodBodyKind::Block) {
+                for (auto& s : md->stmts) w.stmt(s.get());
+            } else {
+                refused = true;  // no body here: nothing proves it
+            }
+            ok = !refused && !w.escaped;
+        }
+    }
+    calleeValueReceiverEscape_[ms] = ok;
+    return ok;
 }
 
 

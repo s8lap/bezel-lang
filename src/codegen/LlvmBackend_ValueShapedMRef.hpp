@@ -1,5 +1,41 @@
 #pragma once
 
+// fix #9442 (§27.6 / §28.9, v0.360): is `ms` the member of a VALUE-SHAPED
+// receiver — a record or a copyable choice — whose §27.6 reference form is
+// the by-copy capture that takes its own reference on the receiver's
+// runtime-managed payload?
+//
+// `receiverType` is the STATIC type of the receiver the member access reads
+// (the target of the MemberAccessExpr). It is read for two facts the
+// capture's own formation site reads the same way:
+//   * it must name the DECLARING type of the member — the by-copy capture is
+//     the receiver type's own layout, so a member reached through another
+//     type is not this shape;
+//   * it must be a VALUE-shaped type (a record or a copyable choice) — the
+//     capture's own layout is that type's.
+//
+// fix #9483 (§7.4 / §22.6, v0.360): a NULLABLE receiver type is ADMITTED
+// here. §7.4 (v0.360) is unambiguous: "Member access, method calls, and
+// indexing on a nullable value are compile errors unless the compiler has
+// narrowed it to non-null" — so a member access over a nullable value that
+// sema ACCEPTED has a receiver the compiler HAS narrowed non-null, and §22.6
+// (v0.360): "a read of a binding §7.4 has narrowed non-null is of its
+// non-nullable type". The receiver's VALUE is therefore the PAYLOAD, and the
+// capture is of the payload — the shape this predicate names.
+//
+// (The un-narrowed spelling is a COMPILE ERROR, so the admission above
+// cannot be reached by an un-narrowed receiver: sema's §7.4 member-access
+// gate rejects it before codegen runs. The DECLINE direction stays the safe
+// one for everything else: a capture the analysis does not recognise is
+// treated as an unowned alias, so the captured value's own release is
+// withheld — the leak-over-UAF default.)
+//
+// WHY THE TWO SIDES CANNOT COME APART. A nullable VALUE-shaped type lowers to
+// the tagged-optional `{i8 hasValue; T}` carrier (§7.2) — EVERY value of such
+// a type has that shape, so the formation site's unwrap (the carrier of the
+// receiver's own nullable type) always fires for a receiver this predicate
+// admits: the capture really holds the PAYLOAD, and the capture's ownership
+// (its own +1 and the cell's env disposer) is installed for it.
 // fix #9442 (§27.6 / §28.9 / §35.4, v0.360): the §27.6 method reference over
 // a VALUE-SHAPED receiver — a record, a copyable choice — is the ONE shape
 // whose capture TAKES A REFERENCE OF ITS OWN.
@@ -44,45 +80,24 @@
 
 namespace bezel::codegen {
 
-// fix #9442 (§27.6 / §28.9, v0.360): is `ms` the member of a VALUE-SHAPED
-// receiver — a record or a copyable choice — whose §27.6 reference form is
-// the by-copy capture that takes its own reference on the receiver's
-// runtime-managed payload?
+// fix #9492 (§27.6 / §28.9, v0.360): the SAME predicate, keyed on the
+// member's OWN declaring type.
 //
-// `receiverType` is the STATIC type of the receiver the member access reads
-// (the target of the MemberAccessExpr). It is read for two facts the
-// capture's own formation site reads the same way:
-//   * it must name the DECLARING type of the member — the by-copy capture is
-//     the receiver type's own layout, so a member reached through another
-//     type is not this shape;
-//   * it must be a VALUE-shaped type (a record or a copyable choice) — the
-//     capture's own layout is that type's.
+// WHY A SECOND ENTRY POINT. The receiver's STATIC TYPE is what the
+// `isValueShapedMethodSymbol` entry point takes, and the receiver of the
+// `this` / bare-member spelling has none: `this` carries no sema exprType
+// (the receiver's type is recovered from the emitter's own receiver state —
+// `thisReceiverTypeRef`), and the bare spelling has no receiver EXPRESSION at
+// all (§9 "Value receivers are borrows": "a bare member read resolving to the
+// receiver"). In that spelling the receiver's type IS the type the
+// enclosing member is declared on — the member's own declaring type — so the
+// declaring type answers the same question, and the ONE predicate stays ONE.
 //
-// fix #9483 (§7.4 / §22.6, v0.360): a NULLABLE receiver type is ADMITTED
-// here. §7.4 (v0.360) is unambiguous: "Member access, method calls, and
-// indexing on a nullable value are compile errors unless the compiler has
-// narrowed it to non-null" — so a member access over a nullable value that
-// sema ACCEPTED has a receiver the compiler HAS narrowed non-null, and §22.6
-// (v0.360): "a read of a binding §7.4 has narrowed non-null is of its
-// non-nullable type". The receiver's VALUE is therefore the PAYLOAD, and the
-// capture is of the payload — the shape this predicate names.
-//
-// (The un-narrowed spelling is a COMPILE ERROR, so the admission above
-// cannot be reached by an un-narrowed receiver: sema's §7.4 member-access
-// gate rejects it before codegen runs. The DECLINE direction stays the safe
-// one for everything else: a capture the analysis does not recognise is
-// treated as an unowned alias, so the captured value's own release is
-// withheld — the leak-over-UAF default.)
-//
-// WHY THE TWO SIDES CANNOT COME APART. A nullable VALUE-shaped type lowers to
-// the tagged-optional `{i8 hasValue; T}` carrier (§7.2) — EVERY value of such
-// a type has that shape, so the formation site's unwrap (the carrier of the
-// receiver's own nullable type) always fires for a receiver this predicate
-// admits: the capture really holds the PAYLOAD, and the capture's ownership
-// (its own +1 and the cell's env disposer) is installed for it.
-inline bool isValueShapedMethodSymbol(const sema::MethodSymbol* ms,
-                                      const sema::TypeRef* receiverType) {
+// `owner` is the receiver's type: the member's declaring type must be it.
+inline bool isValueShapedMethodSymbolOf(const sema::MethodSymbol* ms,
+                                        const sema::TypeSymbol* owner) {
     if (!ms || !ms->parent) return false;
+    if (!owner) return false;
     // §27.6: the value-shaped receivers are a record and a copyable choice.
     // An ENUM has no runtime-managed payload at all, so it is not a shape
     // this predicate has to reason about.
@@ -101,12 +116,18 @@ inline bool isValueShapedMethodSymbol(const sema::MethodSymbol* ms,
         if (mod == "virtual" || mod == "override" || mod == "abstract")
             return false;
     }
-    if (!receiverType) return false;
-    if (receiverType->kind != sema::TypeRef::Kind::Named) return false;
     // The receiver must be the member's own declaring type: the capture's
     // layout is that type's.
-    return receiverType->declaration == ms->parent;
+    return ms->parent == owner;
 }
+
+inline bool isValueShapedMethodSymbol(const sema::MethodSymbol* ms,
+                                      const sema::TypeRef* receiverType) {
+    if (!receiverType) return false;
+    if (receiverType->kind != sema::TypeRef::Kind::Named) return false;
+    return isValueShapedMethodSymbolOf(ms, receiverType->declaration);
+}
+
 
 // fix #9483 (§22.6, v0.360): the NON-NULLABLE form of a receiver's type —
 // the type a §7.4-narrowed read is OF (§22.6: "a read of a binding §7.4 has

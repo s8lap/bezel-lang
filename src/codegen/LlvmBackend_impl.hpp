@@ -14442,6 +14442,17 @@ private:
                                         size_t paramIdx);
     std::unordered_map<const ast::Member*, std::unordered_set<size_t>>
         calleeValueParamNonEscape_;
+    // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): does the callee leave an
+    // UNOWNED alias of its RECEIVER's runtime-managed payload behind? The
+    // callee-body analysis the by-value parameter walk already models
+    // (ValueParamEscapeWalker), run in its RECEIVER mode: the callee leaves
+    // none iff its body mentions the receiver ONLY through a §27.6 method
+    // reference over it (the capture takes its own +1 — §28.9 — and the
+    // cell's env disposer discharges it). Any other mention of the receiver
+    // is an ESCAPE. Cached per callee in `calleeValueReceiverEscape_`.
+    bool isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms);
+    std::unordered_map<const sema::MethodSymbol*, bool>
+        calleeValueReceiverEscape_;
     // fix #5855 (§9.1 / §9.2, v0.357): a record's SYNTHESIZED `Equals(other)`
     // / `GetHashCode()` on a non-nullable, non-generic record value, with a
     // same-typed plain argument — neither operand is kept or boxed.
