@@ -6354,6 +6354,92 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 return ncPhi;
             }
         }
+        // fix #8614 (§7.5, stdlib §4.1 / §4.2, v0.360): `c?.IsReadOnly` on a
+        // collection INTERFACE receiver — the `?.` twin of the `.` spelling's
+        // #7017 read.
+        //
+        // THE DEFECT. A NullCondMemberExpr is a DISTINCT AST node, so the `.`
+        // form's #7017 arm (the MemberAccessExpr arm that lowers
+        // `IsReadOnly` on `ICollection` / `IList` / `IOwningCollection` /
+        // `IOwningList` to the constant `false`) never ran, and the access
+        // lowered to NOTHING: the enclosing statement emitted nothing at all —
+        // the `internal:` #3079 "failed to lower" warning and an empty stdout
+        // (issue #8614).
+        //
+        // THE RULE. §7.5 (v0.360): "`x?.M` returns null if `x` is null;
+        // otherwise it performs the access. The result type is always
+        // nullable." stdlib §4.1 fixes the VALUE: "`IsReadOnly` is `false` for
+        // every standard collection implementing `ICollection<T>` … The
+        // standard library currently ships no read-only `ICollection<T>`
+        // implementation" — the same constant the `.` spelling answers, and
+        // §4.2's owning pair is implemented by the owning standard
+        // collections, whose `IsReadOnly` is `false` as well.
+        //
+        // Lower the receiver ONCE (§7.5: "the receiver is evaluated first; if
+        // it is null the access does not occur"); a null receiver yields null,
+        // otherwise the `.` form's OWN lowering runs on a synthetic `.` node
+        // whose target is a pinned placeholder carrying the already-lowered
+        // receiver (the #6024 / #7423 pattern) — so the two spellings of ONE
+        // member cannot disagree about the value.
+        if (nm->member == "IsReadOnly" && ctx_.exprSymbol(e) == nullptr) {
+            const sema::TypeRef* ncIroRcvTy = ctx_.exprType(*nm->target);
+            const sema::TypeRef* ncIroResTy = ctx_.exprType(e);
+            if (ncIroRcvTy &&
+                ncIroRcvTy->kind == sema::TypeRef::Kind::Named &&
+                !ncIroRcvTy->declaration &&
+                (ncIroRcvTy->headName() == "ICollection" ||
+                 ncIroRcvTy->headName() == "IList" ||
+                 ncIroRcvTy->headName() == "IOwningCollection" ||
+                 ncIroRcvTy->headName() == "IOwningList") &&
+                ncIroResTy && ncIroResTy->nullable &&
+                isNullableValueTy(ncIroResTy)) {
+                llvm::Value* ncIroRecv = lowerExpr(*nm->target);
+                if (!ncIroRecv || !ncIroRecv->getType()->isPointerTy())
+                    return nullptr;
+                auto* ncIroEntryBB = builder_.GetInsertBlock();
+                auto* ncIroAccessBB = llvm::BasicBlock::Create(
+                    llvm_, "nciro.access", currentFn_);
+                auto* ncIroEndBB = llvm::BasicBlock::Create(
+                    llvm_, "nciro.end", currentFn_);
+                builder_.CreateCondBr(
+                    builder_.CreateICmpEQ(
+                        ncIroRecv, llvm::ConstantPointerNull::get(ptrTy())),
+                    ncIroEndBB, ncIroAccessBB);
+                builder_.SetInsertPoint(ncIroAccessBB);
+                auto ncIroPlaceholder = std::make_unique<ast::IdentifierExpr>();
+                ncIroPlaceholder->name = "<nullcond-receiver>";  // #6681
+                sema::TypeRef* ncIroPlaceholderTy =
+                    ctx_.makeTypeRef(*ncIroRcvTy);
+                ncIroPlaceholderTy->nullable = false;
+                ctx_.setExprType(ncIroPlaceholder.get(), ncIroPlaceholderTy);
+                exprValueOverride_[ncIroPlaceholder.get()] = ncIroRecv;
+                const ast::Expr* ncIroKey = ncIroPlaceholder.get();
+                auto ncIroDotted = std::make_unique<ast::MemberAccessExpr>();
+                ncIroDotted->span = e.span;
+                ncIroDotted->member = nm->member;
+                ncIroDotted->target = std::move(ncIroPlaceholder);
+                // The `.` form's own type: the member's declared `bool`
+                // (non-nullable); §7.5's nullable is applied to the RESULT.
+                sema::TypeRef* ncIroDotTy = ctx_.makeTypeRef(*ncIroResTy);
+                ncIroDotTy->nullable = false;
+                ctx_.setExprType(ncIroDotted.get(), ncIroDotTy);
+                llvm::Value* ncIroInner = lowerExpr(*ncIroDotted);
+                exprValueOverride_.erase(ncIroKey);
+                nullCondCountSynth_.push_back(std::move(ncIroDotted));
+                if (!ncIroInner || !ncIroInner->getType()->isIntegerTy(1))
+                    return nullptr;
+                llvm::Value* ncIroWrapped =
+                    wrapNullableValue(ncIroResTy, ncIroInner);
+                auto* ncIroAccessEnd = builder_.GetInsertBlock();
+                builder_.CreateBr(ncIroEndBB);
+                builder_.SetInsertPoint(ncIroEndBB);
+                auto* ncIroPhi = builder_.CreatePHI(ncIroWrapped->getType(), 2);
+                ncIroPhi->addIncoming(nullableValueNull(ncIroResTy),
+                                      ncIroEntryBB);
+                ncIroPhi->addIncoming(ncIroWrapped, ncIroAccessEnd);
+                return ncIroPhi;
+            }
+        }
         // fix #3015 (§7.5 / §23.2 / §23.3, v0.240): `q?.P` on a nullable class
         // receiver, where P is a NON-VIRTUAL computed property getter —
         // expression-bodied `=> expr` (§23.2) or block-form `get => do … end;`

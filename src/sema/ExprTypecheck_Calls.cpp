@@ -50732,6 +50732,57 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
             }
         }
     }
+    // fix #8614 (§7.5, stdlib §4.1 / §4.2, v0.360): `c?.IsReadOnly` on a
+    // collection INTERFACE head that DECLARES the property.
+    //
+    // THE DEFECT. `IsReadOnly` is a PROPERTY of four collection interface
+    // heads: stdlib §4.1 declares `readonly property IsReadOnly: bool;` on
+    // `ICollection<T>` (which `IList<T>` extends) and stdlib §4.2 declares the
+    // same member on `IOwningCollection<T>` (which `IOwningList<T>` extends).
+    // The `.` spelling PERFORMS the read on all four — codegen's #7017 arm
+    // lowers it to the constant `false`, which stdlib §4.1 fixes outright
+    // ("`IsReadOnly` is `false` for every standard collection implementing
+    // `ICollection<T>` … The standard library currently ships no read-only
+    // `ICollection<T>` implementation"). The `?.` spelling reached NO typing
+    // arm here, so the node stayed UNTYPED: the `??` had nothing to lower and
+    // the whole enclosing statement was DROPPED behind the internal #3079
+    // warning — the program printed NOTHING, not even the line terminator
+    // (issue #8614).
+    //
+    // THE RULE. §7.5 (v0.360): "`x?.M` returns null if `x` is null;
+    // otherwise it performs the access. The result type is always nullable."
+    // The `?.` spelling resolves the member exactly as the `.` spelling does,
+    // so the two spellings of ONE member may not disagree (the rule #8582 and
+    // #8583 record). Here the `.` spelling PERFORMS, so the `?.` spelling
+    // PERFORMS: the result is `bool?` — null for a null receiver, the
+    // member's value otherwise.
+    //
+    // The receiver predicate is `isDocumentedBuiltinCollectionMember` — the
+    // ONE authority for which collection-interface head declares which member
+    // (stdlib §4.1 / §4.2) — so this arm and the `.` spelling's own surface
+    // cannot drift apart. It admits exactly the FOUR heads that declare
+    // `IsReadOnly`: `ICollection` / `IList` (stdlib §4.1) and
+    // `IOwningCollection` / `IOwningList` (stdlib §4.2).
+    // `IReadOnlyCollection` / `IReadOnlyList` declare NO `IsReadOnly`, so
+    // `c?.IsReadOnly` there stays the diagnostic it already is — MEASURED on
+    // this base: "no member `IsReadOnly` on `IReadOnlyCollection` (stdlib
+    // §4.1)", the SAME diagnostic the `.` spelling draws.
+    //
+    // A CALL spelling (`c?.IsReadOnly()`) is left to the paths below: §27.1 /
+    // §27.7 refuse the call of a non-function property, and the house refusal
+    // #8650 / #8651 installed refuses BOTH spellings with the same
+    // diagnostic.
+    if (!member && recvTyForDiag && currentCallArity_ <= 0 &&
+        &nm != calleeOfCallCtx_ && nm.member == "IsReadOnly" &&
+        recvTyForDiag->kind == TypeRef::Kind::Named &&
+        !recvTyForDiag->declaration &&
+        isDocumentedBuiltinCollectionMember(recvTyForDiag->headName(),
+                                            "IsReadOnly")) {
+        ctx_.setExprType(
+            &nm, ctx_.primitiveTypeRef(PrimitiveType::Bool,
+                                       /*nullable=*/true));
+        return;
+    }
     // fix #8749 (§7.5 / §7.7, stdlib §4.6 / §4.18, v0.359): `l?.First` /
     // `l?.Last` on a `LinkedList<T>` / `OwningLinkedList<T>` / `SortedSet<T>`
     // receiver. The lists declare `public pure readonly property First: T?`
