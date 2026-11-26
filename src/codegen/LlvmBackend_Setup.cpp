@@ -37613,6 +37613,10 @@ struct StringEscapeWalker {
         if (!ps) return nullptr;
         const sema::TypeRef* fty = ps->resolvedDeclType;
         if (!fty && ms->decl) {
+            // SEAM-ACCESSOR: both-sources read — `resolvedDeclType` (sema) is
+            // consulted first; the AST formal type is only a fallback, and an
+            // imported method (null `decl`) declines to nullptr, i.e. the
+            // conservative no-borrow-slot answer.
             if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl))
                 if (i < md->params.size() && md->params[i].type)
                     fty = ctx.resolvedType(*md->params[i].type);
