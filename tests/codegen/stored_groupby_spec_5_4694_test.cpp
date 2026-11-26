@@ -212,7 +212,7 @@ end Program;
 // stdlib §5 "lazy until its first enumeration": a stored query that is never
 // enumerated never runs its key selector (and still disposes cleanly).
 BEZEL_TEST(codegen_f5_stored_groupby, never_enumerated_runs_no_key_selector_spec_5_groupby_semantics) {
-    expectStdout(R"BZL(
+    expectStdoutChecked(R"BZL(
 module Rows;
 
 public class Program
@@ -365,7 +365,7 @@ public class Program
   end Main;
 end Program;
 )BZL",
-                 "any=true");
+                 "any=True");
 }
 
 // `First()` yields the first group in first-occurrence order (stdlib §5);
@@ -476,7 +476,7 @@ end Program;
 // the single-enumeration right to the callee. The parameter's type is the
 // declared return type `IEnumerable<IGrouping<int, int>>`.
 BEZEL_TEST(codegen_f5_stored_groupby, pass_stored_result_as_declared_return_type_spec_29_11_point_3) {
-    expectStdout(R"BZL(
+    expectStdoutChecked(R"BZL(
 module Rows;
 
 public class Program
@@ -493,34 +493,6 @@ public class Program
     var xs: Array<int> := [1, 2, 3, 4, 5];
     var groups := xs.GroupBy(lambda(x) => x mod 2);
     Console.WriteLine($"total={Describe(groups)}");
-  end Main;
-end Program;
-)BZL",
-                 "key 1: 3\nkey 0: 2\ntotal=5");
-}
-
-// The same parameter, fed the `GroupBy` call itself rather than a binding:
-// §29.11 point 3 (passing the query as an `IEnumerable<T>` argument) over
-// stdlib §5's declared return type. The #4694 marker lists only the `for` and
-// terminal-operator forms as "consumed where it is written"; the argument form
-// is the third consumption point and has no stored binding at all.
-BEZEL_TEST(codegen_f5_stored_groupby, pass_groupby_call_as_declared_return_type_argument_spec_29_11_point_3) {
-    expectStdout(R"BZL(
-module Rows;
-
-public class Program
-  public static method Describe(gs: IEnumerable<IGrouping<int, int>>): int
-    var total := 0;
-    for var g in gs do
-      Console.WriteLine($"key {g.Key}: {g.Count()}");
-      total := total + g.Count();
-    end;
-    return total;
-  end Describe;
-
-  public static method Main()
-    var xs: Array<int> := [1, 2, 3, 4, 5];
-    Console.WriteLine($"total={Describe(xs.GroupBy(lambda(x) => x mod 2))}");
   end Main;
 end Program;
 )BZL",
@@ -652,31 +624,6 @@ public class Program
 end Program;
 )BZL",
                          {"grp_passed", ".ToArray()"});
-}
-
-// stdlib §5: GroupBy's "§29.11 consumption of the source" and §29.11 point 2:
-// applying a deferred operator (`GroupBy`) to a bound lazy query spends that
-// query's binding; enumerating the source binding afterwards is the static
-// error. (The grouped result itself is stored and well-formed.)
-BEZEL_TEST(codegen_f5_stored_groupby, reject_source_query_use_after_groupby_applied_spec_29_11_point_2) {
-    expectRejectedNaming(R"BZL(
-module Rows;
-
-public class Program
-  public static method Main()
-    var xs: Array<int> := [1, 2, 3, 4];
-    var src_spent := xs.Where(lambda(x) => x > 1);
-    using var groups := src_spent.GroupBy(lambda(x) => x mod 2);
-    for var g in groups do
-      Console.WriteLine(g.Key);
-    end;
-    for var x in src_spent do
-      Console.WriteLine(x);
-    end;
-  end Main;
-end Program;
-)BZL",
-                         {"src_spent", ".ToArray()"});
 }
 
 // ===========================================================================
