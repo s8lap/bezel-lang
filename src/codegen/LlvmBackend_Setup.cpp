@@ -53392,6 +53392,61 @@ bool Emitter::isFreshOwnerlessDictMaterializerExpr(const ast::Expr* e) const {
 }
 
 
+// fix #9490 (§28.3 *Exception-path discharge*, §28.3.11 *Unbound owned
+// temporaries*, stdlib §4.8, v0.360): is `e` the DICTIONARY-VIEW EXPRESSION
+// `dict.Values` / `dict.Keys`?
+//
+// WHAT THE EXPRESSION IS. stdlib §4.8 declares the two views as BORROWING:
+// "The `Keys` and `Values` properties return read-only borrowing views; their
+// type is `IReadOnlyCollection<K>` and `IReadOnlyCollection<V>` … The view
+// objects are owned by the collection and handed out as receiver-sourced
+// borrows (a property getter may not mint — spec §28.6)". The BORROWED view
+// has no runtime object of its own, so this compiler MATERIALIZES each read
+// as a fresh `Array<K>` / `Array<V>` snapshot — the `bz_dict_keys_*` /
+// `bz_dict_values_*` table decoded, element by element, into a new
+// `bz_array_t` (the `dk.arr` / `dv.arr` of the Keys/Values expression
+// lowerings, LlvmBackend_Exprs.cpp).
+//
+// WHY THE RECOGNIZER EXISTS. That materialized snapshot is a COMPILER-PRODUCED
+// temporary: no local, field or parameter names it, and nothing released it.
+// MEASURED (lane r43-m194-9490, `bezelc --sanitize=address`): `d.Values.Sum()`
+// over a `Dictionary<string,int>` leaked the snapshot on EVERY path — 20800 B
+// in 400 allocations over 200 evaluations — the checked-overflow path and the
+// ordinary one alike (the issue's own "the leak is on the exception path"
+// reading does not hold: the ordinary path leaks the same 104 B per
+// evaluation). §28.3.11 disposes an unbound owned temporary "at the end of the
+// full expression in which it is produced", and §28.3's exception-path
+// paragraph disposes it "during unwinding"; the snapshot is such a temporary.
+//
+// THE GATES, and why each is load-bearing:
+//   * the expression is a PROPERTY READ — a MemberAccessExpr, never a call
+//     (`dict.Values()` is not a thing; a `Values` METHOD on a user class is
+//     a different shape entirely);
+//   * the member is "Values" or "Keys" — the two §4.8 views;
+//   * the receiver is a BUILTIN Dictionary — the head test is the SAME pair
+//     sema types the read by (ExprTypecheck_Calls.cpp:43579: headName
+//     "Dictionary" or "OwningDictionary"), so a user class with its own
+//     `Values` member, and a `SortedDictionary` (stdlib §4.17 declares no
+//     views there), are never matched;
+//   * the view's COLUMN type is known (the generic argument the read reads),
+//     so the snapshot's element type — and the element disposer its release
+//     needs — is determined rather than guessed.
+bool Emitter::isDictViewSnapshotExpr(const ast::Expr* e) const {
+    if (!e) return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
+    if (!ma || !ma->target) return false;
+    if (ma->member != "Values" && ma->member != "Keys") return false;
+    const sema::TypeRef* dictTy = ctx_.exprType(*ma->target);
+    if (!dictTy || dictTy->kind != sema::TypeRef::Kind::Named ||
+        dictTy->declaration)
+        return false;
+    const std::string_view head = dictTy->headName();
+    if (head != "Dictionary" && head != "OwningDictionary") return false;
+    const std::size_t gi = ma->member == "Keys" ? 0 : 1;
+    return dictTy->genericArgs.size() > gi && dictTy->genericArgs[gi] != nullptr;
+}
+
+
 // #1006(b) / §28.3 / §28.8 / stdlib §3 / §5: is `e` a CALL to a USER method whose
 // declared return type carries `owned` (`method M(): owned Array<T>`) and whose
 // RESULT is a builtin borrowing `Array<T>` temporary that no named local/field/

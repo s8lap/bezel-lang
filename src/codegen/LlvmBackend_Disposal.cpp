@@ -11025,6 +11025,105 @@ void Emitter::registerFreshOwnedVtablelessBuiltinReceiverTempK8(
 }
 
 
+// fix #9490 (§28.3 *Exception-path discharge*, §28.3.11 *Unbound owned
+// temporaries*, stdlib §4.8, v0.360): register the DICTIONARY-VIEW snapshot
+// (`dict.Values` / `dict.Keys`) the receiver expression MATERIALIZED, so it
+// is released on BOTH edges.
+//
+// THE TWO CHANNELS are the ones this codebase already uses for the obligation
+// (§28.3 K8.1's "the end of the full expression"):
+//   * the EXCEPTION edge — an `releaseOnUnwindOnly` disposeStack_ entry, so a
+//     throw out of the rest of the expression disposes the snapshot while
+//     unwinding (§28.3's *Exception-path discharge*: "every already-produced,
+//     not-yet-consumed unbound owned temporary is disposed during unwinding
+//     by the same implicit `try`/`finally` mechanism as named locals");
+//   * the NORMAL edge — a `k8RecvTemps_` queue entry, discharged by
+//     `flushK8RecvTemps` at the K8 full-expression boundary, which frees the
+//     backing and NULLS the slot, so the registered entry reads null and
+//     skips — exactly once, on both edges.
+//
+// This is the SAME pair the owned-`Array` ARGUMENT path registers
+// (LlvmBackend_Assign.cpp's `buildOrderedArgs` arm) and `registerHoleOwnedTemp`'s
+// collection arm registers: the two-edge discipline of the K8 boundary.
+//
+// THE RELEASE is `bz_array_free(snapshot, disposer)`, and the two views carry
+// DIFFERENT element ownership:
+//   * the VALUES view holds the DICTIONARY'S OWN values: the `bz_dict_values_*`
+//     table's raw pointers are COPIED into the snapshot (the decode copies the
+//     pointer, it does not retain), so the snapshot BORROWS them and its free
+//     must NOT release them — the disposer is null;
+//   * the KEYS view holds the FRESH +1 strings its decode produced ("the
+//     decode produces a fresh +1 string"), so the snapshot OWNS them and its
+//     free gives one back per key — the §28.11 string-release thunk, the same
+//     one the `Array<string>` family uses.
+//
+// THE ELEMENT-RETURNING TERMINAL over a string-keyed KEYS view is DECLINED
+// (§28.11, the same reason `freeFreshInputTempUnlessStringElementEscapes`
+// declines the ToArray family): the terminal hands the caller one of the
+// snapshot's own strings, and the snapshot's free would release it — a
+// use-after-free on the caller's reference. The test is the RESULT type (the
+// terminal's own), not the member name: a `string`/`string?` result may be the
+// element, so the registration is declined for it (the snapshot leaks, which
+// §28.3 calls the safe direction); every scalar result (int/bool/double/…)
+// cannot alias an element, so the registration stands. The VALUES view needs
+// no such gate: it borrows the dictionary's own values, so releasing the
+// snapshot releases nothing the caller can reach.
+//
+// WHERE IT FIRES. The registration is at the receiver's PRODUCTION (the
+// snapshot is materialized there), so every unwind edge emitted after it —
+// the terminal's own checked-arithmetic throw (`d.Values.Sum()` overflowing),
+// a later argument's throw — reaches the scope's unwind walk and releases the
+// snapshot. MEASURED (lane r43-m194-9490, `bezelc --sanitize=address`): before
+// this registration the snapshot leaked on EVERY path — 20800 B in 400
+// allocations over 200 evaluations of `d.Values.Sum()` — the overflow path and
+// the ordinary one alike.
+void Emitter::registerDictViewSnapshotTempK8(const ast::Expr* recvExpr,
+                                             llvm::Value* recvPtr,
+                                             const sema::TypeRef* resultTy) {
+    if (!recvExpr || !recvPtr) return;
+    if (!isDictViewSnapshotExpr(recvExpr)) return;
+    if (!recvPtr->getType()->isPointerTy()) return;
+    if (llvm::isa<llvm::ConstantPointerNull>(recvPtr)) return;
+    if (disposeStack_.empty() || emittingDisposerBody_ || !currentFn_) return;
+    const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(recvExpr);
+    const sema::TypeRef* dictTy =
+        (ma && ma->target) ? ctx_.exprType(*ma->target) : nullptr;
+    if (!dictTy) return;
+    const bool isValues = ma->member == "Values";
+    const std::size_t gi = isValues ? 1 : 0;
+    const sema::TypeRef* colTy =
+        dictTy->genericArgs.size() > gi ? dictTy->genericArgs[gi] : nullptr;
+    const bool strColumn = colTy &&
+        colTy->kind == sema::TypeRef::Kind::Primitive &&
+        colTy->primitive == sema::PrimitiveType::String;
+    // §28.11: an element-returning terminal over the string-keyed KEYS view
+    // hands the caller one of the snapshot's own strings — declined (see the
+    // comment above).
+    if (!isValues && strColumn) {
+        const bool resultIsString = resultTy &&
+            resultTy->kind == sema::TypeRef::Kind::Primitive &&
+            resultTy->primitive == sema::PrimitiveType::String;
+        if (resultIsString) return;
+    }
+    llvm::AllocaInst* slot = entryAllocaNullPtr();
+    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    builder_.CreateStore(recvPtr, slot);
+    Disposal d{slot, nullptr};
+    // `collection` (not `dict`/`linkedList`): the snapshot is a `bz_array_t*`,
+    // so its release is `bz_array_free` — the collection arm of `emitDisposals`,
+    // never a vtable dispatch.
+    d.collection = true;
+    d.collectionElemDisposer = nullptr;
+    if (!isValues && strColumn)
+        d.collectionElemDisposer = stringElementReleaseThunk();
+    d.unwindOnly = false;
+    d.dynamicDispose = false;
+    d.releaseOnUnwindOnly = true;  // FIRES on the exception edge, skipped on the normal one
+    disposeStack_.back().push_back(d);
+    k8RecvTemps_.push_back(K8RecvTemp{slot, currentFn_, "Array"});
+}
+
+
 // fix #7841 (§26.7, §28.3 K8.1, §28.9, v0.355) — see the declaration of
 // `k8ExtStringRecvCalls_` in LlvmBackend_impl.hpp.
 const ast::Expr* Emitter::extStringRecvReadClaimTarget(

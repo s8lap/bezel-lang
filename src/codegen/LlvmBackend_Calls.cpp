@@ -4542,6 +4542,31 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         }
         recv = lowerExpr(*effectiveRecvExpr);
         if (isStrBld) registerFreshBuiltinNewReceiverTempK8(effectiveRecvExpr, recv);
+        // fix #9490 (§28.3 *Exception-path discharge*, §28.3.11 *Unbound owned
+        // temporaries*, stdlib §4.8, v0.360): the receiver may be the
+        // DICTIONARY-VIEW snapshot (`d.Values` / `d.Keys`) — the fresh
+        // `Array<T>` (stdlib §4.4) this compiler MATERIALIZES for the
+        // borrowed views stdlib §4.8 declares, because the borrowed view has
+        // no runtime object of its own. That snapshot is a COMPILER-PRODUCED
+        // temporary that no
+        // local, field or parameter owns, so §28.3.11 disposes it at the end
+        // of the full expression in which it is produced and §28.3's
+        // exception-path paragraph disposes it while unwinding; without the
+        // registration below it leaked on EVERY path.
+        //
+        // MEASURED (lane r43-m194-9490, `bezelc --sanitize=address`, 200
+        // evaluations of `d.Values.Sum()` over a `Dictionary<string,int>`):
+        // 20800 B leaked in 400 allocations — 104 B per evaluation, the
+        // snapshot's header plus its buffer — on the checked-overflow path AND
+        // on the ordinary one (the issue's own "the leak is on the exception
+        // path" reading does not hold: the ordinary path leaks the same).
+        //
+        // The registration is at the receiver's PRODUCTION, so it covers EVERY
+        // terminal over this receiver (Sum/Average/Min/Max/Count/Any/All/…)
+        // and every unwind edge after it — the terminal's own checked-arithmetic
+        // throw included.
+        registerDictViewSnapshotTempK8(effectiveRecvExpr, recv,
+                                      ctx_.exprType(call));
     }
     if (!recv) return nullptr;
 

@@ -23469,6 +23469,24 @@ private:
     // (`recv.ToDictionary(...)`) returning a builtin borrowing `Dictionary<K,V>`
     // temporary — reclaimed at end-of-statement via bz_dict_free.
     bool isFreshOwnerlessDictMaterializerExpr(const ast::Expr* e) const;
+    // fix #9490 (§28.3 *Exception-path discharge*, §28.3.11 *Unbound owned
+    // temporaries*, stdlib §4.8, v0.360): true if `e` is the DICTIONARY-VIEW
+    // EXPRESSION `dict.Values` / `dict.Keys` — the borrowed view stdlib §4.8
+    // declares, which this compiler MATERIALIZES as a fresh `Array<V>` /
+    // `Array<K>` snapshot (the `bz_dict_values_*` / `bz_dict_keys_*` table
+    // decoded into a new `bz_array_t`), because the borrowed view has no
+    // runtime object of its own. The materialized snapshot is a COMPILER-
+    // PRODUCED temporary that no local, field or parameter owns, so §28.3.11
+    // disposes it at the end of the full expression in which it is produced
+    // and §28.3's exception-path paragraph disposes it while unwinding.
+    //
+    // Narrow by construction: the expression is a PROPERTY READ (a
+    // MemberAccessExpr, never a call) of the member "Values" or "Keys" over a
+    // BUILTIN Dictionary receiver, the same rule sema types the read by
+    // (ExprTypecheck_Calls.cpp, #556) — so a user class with its own `Values`
+    // member is never matched, and neither is a `SortedDictionary` (stdlib
+    // §4.17 declares no views there).
+    bool isDictViewSnapshotExpr(const ast::Expr* e) const;
     // #1006(b): true if `e` is a CALL to a USER method declared `owned`-return
     // (`method M(): owned Array<T>`) whose result is a builtin borrowing
     // `Array<T>` temporary — i.e. an unbound, must-consume owned array. Used at
@@ -26224,6 +26242,23 @@ private:
     // already-vetted fresh receiver `recvPtr` for the K8 boundary reclaim plus
     // the exception-edge `unwindOnly` entry. fix #7728 (v0.350).
     void queueFreshReceiverTempK8(llvm::Value* recvPtr);
+    // fix #9490 (§28.3 *Exception-path discharge*, §28.3.11 *Unbound owned
+    // temporaries*, stdlib §4.8, v0.360): register the DICTIONARY-VIEW
+    // snapshot (`dict.Values` / `dict.Keys`) the receiver expression
+    // MATERIALIZED, so it is released on BOTH edges: the K8 full-expression
+    // flush (the normal edge) and the scope's unwind walk (the exception
+    // edge) — the same two-channel discipline the owned-`Array` argument path
+    // uses (`releaseOnUnwindOnly` entry + K8 queue entry). The release is
+    // `bz_array_free` of the snapshot with the element disposer its OWN view
+    // implies: the VALUES view holds the dictionary's own values (borrowed —
+    // no disposer), the KEYS view holds the fresh +1 strings its decode
+    // produced (the §28.11 string-release thunk). `resultTy` is the CALL's own
+    // result type: an element-returning terminal over the string-keyed KEYS
+    // view hands the caller one of the snapshot's own strings, so the
+    // registration is declined for a `string` result (§28.11).
+    void registerDictViewSnapshotTempK8(const ast::Expr* recvExpr,
+                                        llvm::Value* recvPtr,
+                                        const sema::TypeRef* resultTy);
     // Emit the queued reclaims at a K8 full-expression boundary.
     void flushK8RecvTemps();
     // fix #5297 / §28.3 *Unbound owned temporaries* rule 1, §22.6 (v0.313):
