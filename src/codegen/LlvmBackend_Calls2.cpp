@@ -5645,7 +5645,41 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     bool isEquals      = member == "Equals"       && call.args.size() == 1;
     if (!isToString && !isGetHashCode && !isEquals) return nullptr;
 
-    auto* recvTy = ctx_.exprType(*ma->target);
+    const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
+
+    // fix #9403 (§8.1 / §8.3 / §9.2 / §35.7, v0.360): a `this` receiver
+    // carries NO sema exprType (`this` / `base` are left unresolved by sema —
+    // see `thisReceiverTypeRef`), so `recvTy` was null for the
+    // `this.`-qualified spelling and the whole value-semantics dispatch below
+    // (the record's field-by-field `Equals` / hash, the enum's, the choice's
+    // §35.7 tag+payload forms) was skipped: the call degraded to a constant
+    // behind the #2491 `internal:` note — `this.Equals(this)` answered
+    // `False` on a record, `this.GetHashCode()` answered `0`. Recover the
+    // receiver's STATIC type — the enclosing record / enum / choice — exactly
+    // as the `x.Equals(x)` spelling finds it, so the two spellings of §8.1's
+    // ONE member cannot disagree.
+    //
+    // The `this` SPELLING only: `base` names the BASE class (§12.3), and its
+    // own `Equals` / `GetHashCode` answer is non-virtual, so recovering the
+    // ENCLOSING type for it would dispatch virtually — i.e. recurse.
+    //
+    // ⚠ `Equals` / `GetHashCode` ONLY — NOT `ToString`. This function's
+    // `ToString` arm mints a FRESH +1 string (`emitRecordToString` /
+    // `emitChoiceToString`), and the CONSUMER's ownership classification of
+    // that result (`isPlusOneStringProducer`, LlvmBackend_Setup.cpp) reads the
+    // RECEIVER's sema type to recognise the shape — a `this` receiver carries
+    // none, so the result would be classified as a BORROW and the producer's
+    // +1 would LEAK (measured: a record's `this.ToString()` leaked 40 bytes
+    // per call under ASan/LSan). The `ToString` half of the gap is a
+    // SEPARATE defect (the producer classification needs the same recovery,
+    // and `isPlusOneStringProducer` is a `const` method while
+    // `thisReceiverTypeRef` is not); it is filed alongside this fix and the
+    // `this.ToString()` spelling keeps its current behaviour.
+    if ((isEquals || isGetHashCode) && !recvTy) {
+        auto* thisId = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+        if (thisId && thisId->name == "this")
+            recvTy = thisReceiverTypeRef(ma->target.get());
+    }
 
     // A user-declared method of this name wins (the callee resolves to it).
     //
@@ -15322,7 +15356,33 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         }
                     }
                 }
+                // fix #9403 (§8.1 / §8.3, v0.360): a `this` receiver carries
+                // NO sema exprType (`this` / `base` are left unresolved by
+                // sema — see `thisReceiverTypeRef`), so `recvTy` was null for
+                // the `this.`-qualified spelling and EVERY receiver-kind
+                // predicate below it (`isObjectRecv` / `isIfaceRecv` /
+                // `isNamedClassRecv`) was false: the call was never lowered,
+                // the generic zero-init fallback took over — the #2491
+                // `internal:` note, and a WRONG VALUE (`this.Equals(this)`
+                // answered `False`, `this.GetHashCode()` answered `0`).
+                // Recover the receiver's STATIC type — the enclosing type of
+                // the member body — so the very same dispatch the
+                // non-`this` spelling (`k.Equals(k)`) uses answers here. The
+                // `this.ToString()` sibling already does this (the #8127
+                // recovery, a few thousand lines above).
+                //
+                // The `base` spelling is NOT recovered here: §12.3's `base`
+                // call dispatches NON-virtually to the base class's
+                // implementation, and the `base` arm above answers it; the
+                // enclosing type would dispatch virtually to the most-derived
+                // override (i.e. recurse).
                 const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
+                if (!recvTy) {
+                    auto* thisId =
+                        dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+                    if (thisId && thisId->name == "this")
+                        recvTy = thisReceiverTypeRef(ma->target.get());
+                }
                 using K = sema::TypeRef::Kind;
                 using P = sema::PrimitiveType;
                 // #2458/#2459 (stdlib §4.12; language spec §8.3): the
