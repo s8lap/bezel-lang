@@ -81,14 +81,31 @@
 // nothing over a long run (200 captures × 200 iterations of the surrounding
 // scope), and so the row matches the issue's own measurement.
 //
-// THE OWNED-OPERAND ROW (#9370's third shape) uses the LENIENT oracle, and
-// the reason is stated at the row: that program leaks 64 B per iteration under
-// a SEPARATE defect — the escape walker's `??`-operand arm treats the join's
-// operand read as an ESCAPE of the operand local (the #9458 defect's shape,
-// in the `??` form), so the operand's own cell is never released. That leak
-// is NOT this issue's subject (this issue's subject is the OVER-RELEASE) and
-// it is filed on its own; the row therefore pins the over-release fix only,
-// and makes no leak claim that the other defect owns.
+// THE OWNED-OPERAND ROWS (#9370's third shape) AND THEIR `if`-MERGE TWIN.
+//
+// The join's right arm (or the merge's then arm) is a local that owns a closure
+// of its own, so the join's arms are a field read (a borrow) and a local read
+// (a borrow of that local) — the meet is still a borrow, and the bound local
+// still owns no reference.
+//
+// On the base these rows over-release (exit 134). On the tip of the FIRST
+// attempt at this fix (#9370's original commit) they COMPLETED — the
+// over-release was gone — but LEAKED 64 B per iteration: the escape walker
+// reads the operand's read of the owned local as an ESCAPE of it, so that
+// local's own cell was never released, and the capture's new +1 had nothing to
+// pair with.
+//
+// THE FIX-FORWARD (#9370, this commit) makes the ownership PAIR EXACTLY ONCE:
+// the capture's +1 is the CAPTURE's reference, and the SOURCE (the owned local)
+// keeps its own and releases it at its own scope end (§28.9: the closure
+// object is released exactly once). That is what the forwarded-bind pass
+// decides for a `??` operand (fix #8717's level 1) — and, with this commit,
+// for an `if`-MERGE arm as well (the merge of two borrowed arms takes no
+// reference of its own, §28.3.4's "borrowed ⊓ borrowed = borrowed").
+//
+// So these rows now use the CHECKED oracle (`runAotChecked`), which asserts
+// that LEAK SANITIZER counts nothing: the owned local's cell is released
+// exactly once, by its own scope end.
 
 #include <iostream>
 #include <string>
@@ -99,7 +116,6 @@
 
 using bezel::test::JitResult;
 using bezel::test::runAotChecked;
-using bezel::test::runAotCheckedLenient;
 
 namespace {
 
@@ -278,13 +294,10 @@ const char* kPlainBindCaptured =
 //
 // RED on the base: over-release, exit 134.
 //
-// On the tip the program COMPLETES (the over-release is gone) but leaks 64 B
-// per iteration: the escape walker reads the `??` operand's read of the owned
-// local as an ESCAPE of it, so that local's own cell is never released. That
-// is a different defect (a leak, not a double release) and it is filed on its
-// own; this row therefore pins the over-release only, with the LENIENT
-// oracle (LeakSanitizer off), and asserts the program's own output and the
-// ABSENCE of the §28.9 over-release abort.
+// The owned local's own cell must be released EXACTLY ONCE — by its own scope
+// end — while the capture's +1 is the capture's own reference (dropped by the
+// capture cell's destructor). So the row is CHECKED: LeakSanitizer must count
+// nothing.
 const char* kJoinOwnedOperand =
     "module M;\n"
     "public class Hx\n"
@@ -299,6 +312,68 @@ const char* kJoinOwnedOperand =
     "      var hn: Hx? := h;\n"
     "      var o := lambda(x: int): int => x + 7;\n"
     "      var d := hn?.F ?? o; var k := lambda(x: int): int => d(x); t := t + k(1);\n"
+    "      t := t + h.F(0);\n"
+    "    end for;\n"
+    "    Console.WriteLine(t);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// The OWNED-OPERAND row's LEFT-ARM twin: the join's LEFT arm is the local
+// that owns a closure of its own. The join then yields that local's own cell
+// on every iteration (`o` is never null), so the owned local's cell is the
+// one the capture retains and the capture cell's destructor drops.
+//
+// `k(1) = 8` (the owned local is `x + 7`) and `h.F(0) = 100`, so the program
+// prints 200 x 108 = 21600.
+//
+// RED on the base: over-release, exit 134.
+const char* kJoinOwnedOperandLeft =
+    "module M;\n"
+    "public class Hx\n"
+    "  public F: (int) -> int;\n"
+    "  public constructor() F := lambda(x: int): int => x + 100; end constructor;\n"
+    "end Hx;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    var t := 0;\n"
+    "    for var i in 0 ..< 200 do\n"
+    "      using var h := new Hx();\n"
+    "      var hn: Hx? := h;\n"
+    "      var o: ((int) -> int)? := lambda(x: int): int => x + 7;\n"
+    "      var d := o ?? h.F; var k := lambda(x: int): int => d(x); t := t + k(1);\n"
+    "      t := t + h.F(0);\n"
+    "    end for;\n"
+    "    Console.WriteLine(t);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// The `if`-MERGE whose THEN arm is the local that owns a closure of its own:
+// the merge's arms are a local read (a borrow) and a `??` join of two field
+// reads (a borrow), so the merge holds NO reference of its own
+// (§28.3.4's "borrowed ⊓ borrowed = borrowed") and the bound local owns none.
+//
+// `i >= 0` holds on every iteration, so the merge yields the owned local's own
+// cell: `k(1) = 8` and `h.F(0) = 100`, so the program prints 200 x 108 =
+// 21600.
+//
+// RED on the base: over-release, exit 134.
+const char* kIfArmIsOwnedLocal =
+    "module M;\n"
+    "public class Hx\n"
+    "  public F: (int) -> int;\n"
+    "  public G: (int) -> int;\n"
+    "  public constructor() F := lambda(x: int): int => x + 100; G := lambda(x: int): int => x + 200; end constructor;\n"
+    "end Hx;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    var t := 0;\n"
+    "    for var i in 0 ..< 200 do\n"
+    "      using var h := new Hx();\n"
+    "      var hn: Hx? := h;\n"
+    "      var o := lambda(x: int): int => x + 7;\n"
+    "      var d := (if i >= 0 then o else (hn?.G ?? h.G)); var k := lambda(x: int): int => d(x); t := t + k(1);\n"
     "      t := t + h.F(0);\n"
     "    end for;\n"
     "    Console.WriteLine(t);\n"
@@ -405,17 +480,30 @@ BEZEL_TEST(closure_capture_join_borrow_over_release_9370,
 
 // The OWNED-OPERAND row: the join's right arm is a local that owns a closure
 // of its own. RED on the base (over-release, exit 134). On the tip the
-// over-release is GONE and the program prints 40200 — the row pins that, and
-// makes no leak claim (the owned arm's own cell is a SEPARATE, filed defect:
-// the escape walker reads the `??` operand's read as an escape of it).
+// over-release is GONE, the program prints 40200, and the owned local's cell is
+// released EXACTLY ONCE (by its own scope end) — the row is CHECKED, so
+// LeakSanitizer must count nothing.
 BEZEL_TEST(closure_capture_join_borrow_over_release_9370,
            join_whose_operand_owns_a_closure) {
-    const JitResult r = runAotCheckedLenient(kJoinOwnedOperand);
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, "40200\n");
-    const std::string text = diagnosticText(r);
-    BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
-    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    expectClean(runAotChecked(kJoinOwnedOperand), 0, "40200\n");
+}
+
+// The OWNED-OPERAND row's LEFT-ARM twin: the join's LEFT arm is the local
+// that owns a closure of its own, so the join yields that local's own cell on
+// every iteration. The owned local's cell must be released exactly once (by
+// its own scope end) and the capture's reference by the capture cell's
+// destructor — so the row is CHECKED.
+BEZEL_TEST(closure_capture_join_borrow_over_release_9370,
+           join_whose_left_operand_owns_a_closure) {
+    expectClean(runAotChecked(kJoinOwnedOperandLeft), 0, "21600\n");
+}
+
+// The `if`-MERGE whose THEN arm is the local that owns a closure of its own:
+// the merge of two borrowed arms holds no reference of its own, so the bound
+// local owns none — and the owned local's cell must be released exactly once
+// (by its own scope end) while the capture's reference is dropped by the
+// capture cell's destructor. The row is CHECKED.
+BEZEL_TEST(closure_capture_join_borrow_over_release_9370,
+           if_merge_whose_arm_owns_a_closure) {
+    expectClean(runAotChecked(kIfArmIsOwnedLocal), 0, "21600\n");
 }

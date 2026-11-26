@@ -44585,6 +44585,20 @@ struct ClosureSlotPolicy {
     const sema::TypeRef* returnTy = nullptr;
     std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>
         mixedBorrowArm;
+    // fix-forward #9370 (§28.9 / §28.3.4, v0.360): the FOURTH slot fact —
+    // "does this `if`-merge take a reference of its OWN?". A merge of two
+    // BORROWED arms takes none: it holds the arm's value, unwrapped
+    // (§28.3.4's "borrowed ⊓ borrowed = borrowed"), exactly like a `??` join
+    // of two borrows (§7.7). A merge with a PRODUCER arm takes one:
+    // `lowerConditional` NORMALIZES the mixed merge to +1 (fix #9257), so the
+    // bound local owns that reference and is NOT a forwarded bind.
+    //
+    // The Emitter answers it with its OWN producer predicates — the SAME ones
+    // `isPlusOneClosureProducer` and the local's own classification ask — so
+    // the walker's relief (the arms' sources keep their own references) and
+    // the lowering's per-arm mint (the merge takes a reference of its own)
+    // are driven by ONE question and cannot drift apart.
+    std::function<bool(const ast::ConditionalExpr*)> mergeOwnsReference;
 };
 
 struct ClosureEscapeWalker {
@@ -45056,6 +45070,49 @@ struct ClosureEscapeWalker {
                         closureIdentityCallForwardedArg(ctx, *c))
                     return forwardsTarget(fa, true);
         return sawWrap && isTargetIdent(e);
+    }
+    // fix-forward #9370 (§28.9 / §28.3.4, v0.360): is `e` an `if`-merge whose
+    // ARMS yield the target — a merge that FORWARDS its arms the way a `??`
+    // join forwards its operands?
+    //
+    // THE MERGE HOLDS NO REFERENCE OF ITS OWN when it is a merge of two
+    // BORROWED arms (§28.3.4: "borrowed ⊓ borrowed = borrowed"; §7.7's `??`
+    // row is the same rule for a join): the bound local then holds the ARM's
+    // value, unwrapped, exactly as a `??` join's bound local does — and the
+    // forwarded-bind pass decides the ARM's fate by what the bound local
+    // does, exactly as it decides a `??` operand's fate.
+    //
+    // A merge with a PRODUCER arm is NOT such a merge: `lowerConditional`
+    // NORMALIZES it to +1 (fix #9257 — the borrow arm is retained in its own
+    // block), so the bound local OWNS that reference and keeps its own
+    // scope-end release; it is not a forwarded bind. The Emitter answers that
+    // question with its own producer predicates (the slot fact
+    // `mergeOwnsReference`), the SAME ones the local's own classification
+    // asks, so the two halves cannot disagree.
+    //
+    // WHY THE MERGE NEEDS THE RELIEF AT ALL. The #9370 fix gives the CAPTURE
+    // of a local whose slot owns no reference a reference of its own (the env
+    // destructor releases the captured content, so the capture must own what
+    // it drops). That +1 needs a TWIN: the SOURCE keeps its own reference and
+    // releases it at its own scope end (§28.9: the closure object is released
+    // exactly once). For a `??` operand the forwarded-bind pass already
+    // arranged that (fix #8717's level 1). For an `if`-merge the arms were
+    // read as plain ESCAPES — the walker's ConditionalExpr arm walks a
+    // non-owned alias's initializer with `safeRead=false` — so the arm's
+    // source never armed its scope-end release, and the capture's +1 had
+    // nothing to pair with: MEASURED, `var o := lambda(...); var d := (if i
+    // >= 0 then o else (hn?.G ?? h.G));` captured — 12800 B in 200
+    // allocations, the source's 64 B cell never reclaimed.
+    bool mergeForwardsItsArms(const ast::Expr* e) const {
+        auto* c = dynamic_cast<const ast::ConditionalExpr*>(e);
+        if (!c || !c->thenValue || !c->elseValue) return false;
+        // The merge must take NO reference of its own (see above).
+        if (slotPolicy && slotPolicy->mergeOwnsReference &&
+            slotPolicy->mergeOwnsReference(c))
+            return false;
+        // And one of its arms must be able to yield the target.
+        return forwardsTarget(c->thenValue.get(), /*sawWrap=*/true) ||
+               forwardsTarget(c->elseValue.get(), /*sawWrap=*/true);
     }
     // fix #8863 (§8.1 / §28.9, v0.359): is `init` a BARE read of target bound
     // to a local DECLARED `Object` / `Object?` (`var g: Object := f;`)? Such
@@ -46439,8 +46496,16 @@ struct ClosureEscapeWalker {
             // (collectClosureReleaseEligible, the forwarded-bind pass).
             const bool ldSavedIdFwd = identityCallForwards_;
             identityCallForwards_ = true;  // fix #8743
+            // fix-forward #9370 (§28.9 / §28.3.4, v0.360): an `if`-MERGE
+            // bind is a forwarded bind too — the merge of two BORROWED arms
+            // holds no reference of its own (§28.3.4: "borrowed ⊓ borrowed =
+            // borrowed"), exactly as a `??` join of two borrows does, so the
+            // arms' sources keep their own references and the forwarded-bind
+            // pass decides their fate by what this bound local does. See
+            // `mergeForwardsItsArms`.
             const bool ldFwd =
                 !inLambda && (forwardsTarget(ld->initializer.get(), false) ||
+                              mergeForwardsItsArms(ld->initializer.get()) ||
                               bareObjectBind(ld->type.get(),
                                              ld->initializer.get()));
             if (ldFwd) expr(ld->initializer.get(), /*safeRead=*/true);
@@ -46483,6 +46548,7 @@ struct ClosureEscapeWalker {
             identityCallForwards_ = true;  // fix #8743
             const bool lcFwd =
                 !inLambda && (forwardsTarget(lc->value.get(), false) ||
+                              mergeForwardsItsArms(lc->value.get()) ||
                               bareObjectBind(lc->type.get(),
                                              lc->value.get()));
             if (lcFwd) expr(lc->value.get(), /*safeRead=*/true);  // #8717
@@ -48157,6 +48223,25 @@ void Emitter::collectClosureReleaseEligible(
             const ast::Expr* borrowArm =
                 thenP ? cond->elseValue.get() : cond->thenValue.get();
             return borrowArm == arm;
+        },
+        // fix-forward #9370 (§28.9 / §28.3.4, v0.360): the fourth slot fact —
+        // "does this `if`-merge take a reference of its OWN?". The Emitter
+        // answers it with the SAME producer predicates the local's own
+        // classification asks (`isPlusOneClosureProducer` and the three
+        // closure-returning-call twins), so the walker's relief (the arms'
+        // sources keep their own references) and the lowering's per-arm mint
+        // (the merge takes a reference of its own — fix #9257's mixed merge)
+        // are driven by ONE question and cannot drift apart.
+        [this](const ast::ConditionalExpr* cond) {
+            if (!cond || !cond->thenValue || !cond->elseValue) return true;
+            auto armMints = [&](const ast::Expr* e) {
+                return isPlusOneClosureProducer(e) ||
+                       isUserMethodClosureReturnCall(e) ||
+                       isLambdaClosureReturnCall(e) ||
+                       isAwaitedClosureReturnCall(e);
+            };
+            return armMints(cond->thenValue.get()) ||
+                   armMints(cond->elseValue.get());
         }};
     {
         const ast::Type* rtn = returnReprTypeNode();
@@ -48871,7 +48956,10 @@ void Emitter::collectClosureReleaseEligible(
                 auto xl = declList.find(x);
                 if (xl == declList.end() || xl->second != bl->second) continue;
                 ClosureEscapeWalker xw{ctx_, x, &slotPolicy};
-                if (!xw.forwardsTarget(as->value.get(), /*sawWrap=*/false))
+                // fix-forward #9370: an `if`-merge assign forwards its arms'
+                // sources too (see `mergeForwardsItsArms`).
+                if (!xw.forwardsTarget(as->value.get(), /*sawWrap=*/false) &&
+                    !xw.mergeForwardsItsArms(as->value.get()))
                     continue;
                 assignBinds.insert({x, static_cast<const void*>(as)});
                 auto it = std::find_if(assignBound.begin(), assignBound.end(),
@@ -49301,7 +49389,14 @@ void Emitter::collectClosureReleaseEligible(
                     // local still names it (heap-use-after-free). The
                     // record-holder arm below declines the same source.
                     xw.reassignedLocals = &assignedLocals;
+                    // fix-forward #9370 (§28.9 / §28.3.4, v0.360): an
+                    // `if`-MERGE bind forwards its arms' sources too — the
+                    // merge of two borrowed arms holds no reference of its
+                    // own, so what the bound local does decides the arms'
+                    // sources, exactly as it decides a `??` operand's
+                    // source. See `mergeForwardsItsArms`.
                     if (xw.forwardsTarget(v.init, /*sawWrap=*/false) ||
+                        xw.mergeForwardsItsArms(v.init) ||
                         xw.bareObjectBind(v.type, v.init))  // fix #8863
                         fb.sources.push_back(x);
                 }
@@ -49391,8 +49486,34 @@ void Emitter::collectClosureReleaseEligible(
                 continue;
             }
             if (bw.escaped || bw.mayOutliveScope_) {
+                // fix-forward #9370 (§28.9 / §28.3.4, v0.360): a CAPTURE of a
+                // forwarded bind is a REFERENCE-TAKING escape, not a "kept"
+                // one. The capture takes a reference of its OWN (the #9370
+                // fix at the capture site — the captured local's slot owns no
+                // reference of its own, so the capture cell must own one),
+                // so SOMETHING ELSE holds a reference for the bound local:
+                // the SOURCE keeps its own reference and must still release
+                // it at its own scope end (§28.9: the closure object is
+                // released exactly once).
+                //
+                // Before the #9370 fix the capture took NO reference of its
+                // own, so nothing else held a reference for the bound local
+                // and the source's own had to survive — level 2 ("kept"),
+                // which ERASES the source's scope-end release. With the
+                // capture's +1 that erasure is no longer needed, and keeping
+                // it leaked the source's cell: MEASURED, `var o :=
+                // lambda(...); var d := o ?? h.F;` captured — 12800 B in 200
+                // allocations ("SUMMARY: AddressSanitizer: 12800 byte(s)
+                // leaked in 200 allocation(s)"), the source's 64 B cell never
+                // reclaimed.
+                //
+                // The OTHER escapes keep their level: a collection store, an
+                // onward assignment and a transferring `return` hold the
+                // value on a reference of the SOURCE's (nothing takes one of
+                // its own there), so the source's release stays erased and
+                // the value stays callable — #8717's protection, unchanged.
                 const bool kept =
-                    bw.keptWithoutReference_ || bw.isCapturedCellSlot_ ||
+                    bw.keptWithoutReference_ ||
                     bw.escapedDueToReassign || bw.returnedByTransfer_ ||
                     bw.escapedDueToAssignIntoClosureLocal_ ||
                     (bw.isReturned_ && coalesceReturnTransfers);
