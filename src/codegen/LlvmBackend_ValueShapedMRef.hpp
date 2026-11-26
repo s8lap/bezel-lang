@@ -52,17 +52,34 @@ namespace bezel::codegen {
 // `receiverType` is the STATIC type of the receiver the member access reads
 // (the target of the MemberAccessExpr). It is read for two facts the
 // capture's own formation site reads the same way:
-//   * it must be NON-NULLABLE — a nullable receiver's reference form copies a
-//     value whose presence is checked at the call, and the formation site's
-//     own predicate declines it (`recvTy->nullable`);
-//   * it must be the DECLARING type of the member — the by-copy capture is
+//   * it must name the DECLARING type of the member — the by-copy capture is
 //     the receiver type's own layout, so a member reached through another
-//     type is not this shape.
+//     type is not this shape;
+//   * it must be a VALUE-shaped type (a record or a copyable choice) — the
+//     capture's own layout is that type's.
 //
-// DECLINE (answer false) is always the safe direction for the escape
-// analyses: a capture the analysis does not recognise is treated as an
-// unowned alias, so the captured value's own release is withheld — the
-// leak-over-UAF default.
+// fix #9483 (§7.4 / §22.6, v0.360): a NULLABLE receiver type is ADMITTED
+// here. §7.4 (v0.360) is unambiguous: "Member access, method calls, and
+// indexing on a nullable value are compile errors unless the compiler has
+// narrowed it to non-null" — so a member access over a nullable value that
+// sema ACCEPTED has a receiver the compiler HAS narrowed non-null, and §22.6
+// (v0.360): "a read of a binding §7.4 has narrowed non-null is of its
+// non-nullable type". The receiver's VALUE is therefore the PAYLOAD, and the
+// capture is of the payload — the shape this predicate names.
+//
+// (The un-narrowed spelling is a COMPILE ERROR, so the admission above
+// cannot be reached by an un-narrowed receiver: sema's §7.4 member-access
+// gate rejects it before codegen runs. The DECLINE direction stays the safe
+// one for everything else: a capture the analysis does not recognise is
+// treated as an unowned alias, so the captured value's own release is
+// withheld — the leak-over-UAF default.)
+//
+// WHY THE TWO SIDES CANNOT COME APART. A nullable VALUE-shaped type lowers to
+// the tagged-optional `{i8 hasValue; T}` carrier (§7.2) — EVERY value of such
+// a type has that shape, so the formation site's unwrap (the carrier of the
+// receiver's own nullable type) always fires for a receiver this predicate
+// admits: the capture really holds the PAYLOAD, and the capture's ownership
+// (its own +1 and the cell's env disposer) is installed for it.
 inline bool isValueShapedMethodSymbol(const sema::MethodSymbol* ms,
                                       const sema::TypeRef* receiverType) {
     if (!ms || !ms->parent) return false;
@@ -85,11 +102,28 @@ inline bool isValueShapedMethodSymbol(const sema::MethodSymbol* ms,
             return false;
     }
     if (!receiverType) return false;
-    if (receiverType->nullable) return false;
     if (receiverType->kind != sema::TypeRef::Kind::Named) return false;
     // The receiver must be the member's own declaring type: the capture's
     // layout is that type's.
     return receiverType->declaration == ms->parent;
+}
+
+// fix #9483 (§22.6, v0.360): the NON-NULLABLE form of a receiver's type —
+// the type a §7.4-narrowed read is OF (§22.6: "a read of a binding §7.4 has
+// narrowed non-null is of its non-nullable type"). It is the form the
+// capture's OWNERSHIP is computed from: the capture's layout is the
+// receiver type's own layout, and the nullable carrier's layout is the
+// `{i8 hasValue; T}` WRAPPER, not the value.
+//
+// `ctx` mints the copy (a `TypeRef` is owned by the SemaContext). Returns
+// `receiverType` unchanged when it is not nullable.
+inline const sema::TypeRef* nonNullableReceiverType(
+    sema::SemaContext& ctx, const sema::TypeRef* receiverType) {
+    if (!receiverType || !receiverType->nullable) return receiverType;
+    sema::TypeRef* nn = ctx.makeTypeRef();
+    *nn = *receiverType;
+    nn->nullable = false;
+    return nn;
 }
 
 }  // namespace bezel::codegen

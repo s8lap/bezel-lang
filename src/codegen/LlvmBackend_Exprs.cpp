@@ -12381,6 +12381,47 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             const sema::TypeRef* recvTy =
                 (!isStaticMethod(emitMs) && ma->target) ? ctx_.exprType(*ma->target)
                                                     : nullptr;
+            // fix #9483 (§7.4 / §22.6 / §27.6, v0.360): a NARROWED NULLABLE
+            // value-shaped receiver lowers to its tagged-optional
+            // `{i8 hasValue; T}` CARRIER, but §27.6's capture is of the
+            // receiver's VALUE — and §22.6: "a read of a binding §7.4 has
+            // narrowed non-null is of its non-nullable type". The capture
+            // therefore holds the PAYLOAD, not the wrapper.
+            //
+            // §7.4 makes this receiver NARROWED: "Member access, method
+            // calls, and indexing on a nullable value are compile errors
+            // unless the compiler has narrowed it to non-null" — so a member
+            // access over a nullable value that sema ACCEPTED has a receiver
+            // the compiler has narrowed non-null (the un-narrowed spelling is
+            // a compile error, rejected before codegen runs).
+            //
+            // BEFORE this, the capture stored the CARRIER verbatim and the
+            // thunk loaded the env block as the receiver's own struct (§27.6's
+            // by-copy capture is the receiver's VALUE), so the tag byte was
+            // read as the first field — MEASURED on r30-c1: a `record Pt(x:
+            // int, y: int)` receiver's `Sum` returned 4 instead of 7 (the tag
+            // byte read as `x`), and a `choice Shape` receiver's `Size` SEGVed
+            // in `bz$M.Shape$Size` through `thunk$0` (the bogus tag). The
+            // unwrap is the SAME one the CALL spelling has always done
+            // (LlvmBackend_Calls2.cpp's #2106 fix: "a flow-narrowed nullable
+            // VALUE-type receiver … lowers to its tagged-optional
+            // `{i8 hasValue; T payload}` struct, but sema has typed the
+            // receiver as the non-nullable T (the narrowing). Form `this`
+            // from the unwrapped payload"), and it is guarded by the EXACT
+            // carrier of the receiver's own nullable type — so a receiver that
+            // is not the carrier is untouched.
+            //
+            // `captureRecvTy` is the receiver's type in the form the capture's
+            // OWNERSHIP is computed from (§22.6): the non-nullable one, whose
+            // layout is the receiver's own value and not the carrier's.
+            const sema::TypeRef* captureRecvTy = recvTy;
+            if (recv && recvTy && recvTy->nullable) {
+                if (llvm::StructType* carrier = nullableValueStructTy(recvTy))
+                    if (recv->getType() == carrier) {
+                        recv = nullablePrimValue(recv);
+                        captureRecvTy = nonNullableReceiverType(ctx_, recvTy);
+                    }
+            }
             llvm::Value* cell = makeMethodThunk(emitMs, recv, recvTy, &e);
             // fix #6057 (§27.6 / §8.6 / §28.9, v0.338): a reference over a
             // local that holds a §8.6 box captures the BOX pointer. The
@@ -12482,14 +12523,23 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // vtable): only that capture stores the receiver's VALUE in the
             // env block, so only that capture has a payload to own.
             //
-            // The shared predicate is strictly NARROWER than this block's
-            // condition (it also requires the receiver's declared type to be
-            // the member's own declaring type), so a capture this block
-            // retains but the escape analyses do not recognise leaves the
-            // receiver's own release withheld — the leak-over-UAF direction,
-            // never a release without its matching retain.
-            if (cell && recvTy &&
-                isValueShapedMethodSymbol(emitMs, recvTy) &&
+            // The shared predicate is NARROWER than this block's condition
+            // (it also requires the receiver's declared type to be the
+            // member's own declaring type), so a capture this block retains
+            // but the escape analyses do not recognise leaves the receiver's
+            // own release withheld — the leak-over-UAF direction, never a
+            // release without its matching retain.
+            //
+            // fix #9483 (§7.4 / §22.6, v0.360): the predicate admits a
+            // NULLABLE receiver type too — at a §27.6 method reference the
+            // receiver is §7.4-NARROWED (the un-narrowed spelling is a
+            // compile error), so the escape analyses recognise this capture
+            // as well and the receiver's own release stays armed. The
+            // capture's OWNERSHIP is computed from `captureRecvTy`, the
+            // receiver's NON-NULLABLE type (§22.6): the capture's layout is
+            // the receiver's own VALUE, not the nullable carrier's.
+            if (cell && captureRecvTy &&
+                isValueShapedMethodSymbol(emitMs, captureRecvTy) &&
                 ifaceMethodIndex_.find(emitMs) == ifaceMethodIndex_.end() &&
                 vtableSlot_.find(emitMs) == vtableSlot_.end()) {
                 const sema::TypeSymbol* vts = emitMs->parent;
@@ -12499,7 +12549,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // are the INSTANTIATED ones, so the receiver's substitution is
                 // installed around the whole block (the lambda path's #6721
                 // capture does the same).
-                RecordSubstGuard vsubst(this, recvTy);
+                RecordSubstGuard vsubst(this, captureRecvTy);
                 // The env block's address: the cell's env slot (index 1).
                 llvm::Value* envPtr = builder_.CreateLoad(
                     ptrTy(),
@@ -12536,9 +12586,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         llvm::Value* envArg = &*dtorFn->args().begin();
                         if (isChoice)
                             emitValueLikeChoiceActiveCaseStrRelease(
-                                envArg, vts, recvTy, /*retain=*/false);
+                                envArg, vts, captureRecvTy, /*retain=*/false);
                         else
-                            emitRecordStringFieldReleases_impl(envArg, recvTy);
+                            emitRecordStringFieldReleases_impl(envArg,
+                                                                captureRecvTy);
                         builder_.CreateRetVoid();
                         builder_.SetInsertPoint(savedBB);
                         currentFn_ = savedFn;
@@ -12547,9 +12598,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     // the receiver's value owns …
                     if (isChoice)
                         emitValueLikeChoiceActiveCaseStrRelease(
-                            envPtr, vts, recvTy, /*retain=*/true);
+                            envPtr, vts, captureRecvTy, /*retain=*/true);
                     else
-                        emitRecordStringFieldRetains_impl(envPtr, recvTy);
+                        emitRecordStringFieldRetains_impl(envPtr,
+                                                          captureRecvTy);
                     // … and the env disposer drops it at the cell's last drop.
                     builder_.CreateStore(
                         dtorFn,
