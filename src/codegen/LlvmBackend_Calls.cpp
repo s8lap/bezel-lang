@@ -7784,6 +7784,185 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
                     return builder_.CreateLoad(ptrTy(), accSlot, "mm.r");
                 }
+                // fix #9367 (stdlib §5 / §2.8, spec §14.2, v0.360): a USER
+                // RECORD `U` — the RECORD FOLD.
+                //
+                // WHAT THE DOCUMENTS REQUIRE. stdlib §5 declares
+                //     public method Min<U>(selector: (T) -> U): U
+                //                                     where U: IComparable<U>;
+                // (and `Max<U>` beside it), so `U` is the SELECTOR's return
+                // type — here the RECORD itself — and spec §14.2's
+                // conformance rule admits it: "`where T: IFoo` | Non-nullable
+                // types conforming to `IFoo`: classes implementing it,
+                // **records and enums implementing it**, interfaces extending
+                // it …". The ORDER is then the record's own
+                // `IComparable<Self>.CompareTo` (stdlib §2.8: "`a.CompareTo(b)`
+                // returns a negative number if `a < b`, zero if equal, a
+                // positive number if `a > b`").
+                //
+                // THE DEFECT. The pointer arm above dispatches `CompareTo`
+                // for a `Class` / `Interface` `U` only — both probes
+                // (`uCmpMs`, `uIfaceCmpFn`) require a class-or-interface
+                // declaration — and the NUMERIC arm below keys its
+                // accumulator off `uRef->primitive`, a `Kind::Primitive`
+                // test a record never satisfies. So a record `U` fell
+                // through to the numeric arm: the accumulator stayed the
+                // `int` DEFAULT (a 4-byte word where the 8-byte record is
+                // expected) and the closure was lowered against an `int`
+                // return type, so the ORDER was the record's FIRST FIELD
+                // and the RESULT was read out of bounds.
+                //
+                // MEASURED on the base (r30-c1 @ bc729a887), the issue's own
+                // repro — `record Pt(tag: int, cents: int): IComparable<Pt>`
+                // whose `CompareTo` orders by `cents` — printed `3` (the
+                // LAST inserted element, i.e. the raw `tag`) and then ASan
+                // reported "stack-buffer-overflow … READ of size 4" on the
+                // second field read.
+                //
+                // THE FIX is the RECORD FOLD — the shape the no-selector
+                // sibling already has (fix #8092 / #8140): the accumulator
+                // holds the WHOLE record value and the order is the record's
+                // OWN `CompareTo`, dispatched through
+                // `buildRecordCompareToThunk` /
+                // `buildGenericRecordCompareToThunk` — the ONE thunk builder
+                // that already serves a record's `CompareTo` for the sorted
+                // collections (fix #3740), with the ABI
+                // `int cmp(const void* a, const void* b)`: `a` is the
+                // record's own address (its `this`), `b` the other record's
+                // address — both read through a slot, because a record is a
+                // VALUE type stored inline (spec §9 / CG29).
+                //
+                // A record `U` with NO dispatchable `CompareTo` does not
+                // satisfy stdlib §5's `where U: IComparable<U>` at all, so
+                // the arm FAILS CLOSED (the same discipline as the #2770
+                // guard in the no-selector path): it reports a diagnostic
+                // instead of falling through to the numeric arm, whose
+                // `int` accumulator is NARROWER than the record and reads
+                // out of bounds.
+                if (!uIsStr && !uCmpMs && !uIfaceCmpFn && !uRef->nullable &&
+                    uRef->kind == sema::TypeRef::Kind::Named &&
+                    uRef->declaration &&
+                    uRef->declaration->kind == ast::TypeDeclKind::Record) {
+                    // The §2.8 `IComparable<T>` shape: the `CompareTo`
+                    // parameter must BE the record itself (`CompareTo(other:
+                    // Pt)`) — the thunk's second operand is the record's own
+                    // bytes, passed BY VALUE (§9.4/CG29). This is the same
+                    // check `buildGenericRecordCompareToThunk` makes; the
+                    // non-generic builder does not need it, because for the
+                    // NO-SELECTOR path SEMA owns the `IComparable<Self>`
+                    // admission (spec §14.2 rule 2) — but the SELECTOR
+                    // path's `where U: IComparable<U>` is NOT checked there,
+                    // so this arm checks the shape itself and FAILS CLOSED
+                    // (an INHERITED `CompareTo(other: Base)` would be called
+                    // with the wrong ABI).
+                    sema::MethodSymbol* recCmpMs =
+                        findMethodByName(uRef->declaration, "CompareTo");
+                    bool cmpTakesSelf = false;
+                    if (recCmpMs && recCmpMs->params.size() == 1) {
+                        const auto* ps =
+                            dynamic_cast<const sema::ParameterSymbol*>(
+                                recCmpMs->params[0]);
+                        const sema::TypeRef* formal =
+                            (ps && ps->declType)
+                                ? ctx_.resolvedType(*ps->declType)
+                                : (ps ? ps->resolvedDeclType : nullptr);
+                        cmpTakesSelf = formal && !formal->nullable &&
+                            formal->kind == sema::TypeRef::Kind::Named &&
+                            formal->declaration == uRef->declaration;
+                    }
+                    llvm::Function* recCmpThunk = nullptr;
+                    if (cmpTakesSelf)
+                        recCmpThunk = buildRecordCompareToThunk(uRef);
+                    if (!recCmpThunk && cmpTakesSelf)
+                        recCmpThunk = buildGenericRecordCompareToThunk(uRef);
+                    if (!recCmpThunk) {
+                        const std::string_view en = uRef->declaration->name;
+                        ctx_.diagnostics().report(
+                            Severity::Error, call.span.begin,
+                            std::string(m) +
+                            "() with a selector requires the selector's result "
+                            "type to satisfy `U: IComparable<U>` (stdlib §5 / "
+                            "§2.8, spec §14.2); `" +
+                            (en.empty() ? std::string("<result>")
+                                        : std::string(en)) +
+                            "` does not — its `CompareTo` could not be "
+                            "resolved for dispatch.");
+                        return llvm::ConstantPointerNull::get(ptrTy());
+                    }
+                    // The record's own layout — the same struct the thunk
+                    // reads and the same struct an inline element slot uses
+                    // (`recordStruct`, through `lowerTypeRef`).
+                    llvm::Type* recLLTy = lowerTypeRef(uRef);
+                    if (!recLLTy) recLLTy = i32();
+                    llvm::Value* closureP =
+                        lowerLinqLambda(call.args[0].value.get(), uRef);
+                    if (!closureP) return nullptr;
+                    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                    llvm::Value* len = builder_.CreateCall(lenFn, {recv});
+                    llvm::Value* isEmpty =
+                        builder_.CreateICmpEQ(len, builder_.getInt64(0));
+                    // stdlib §5's empty-source rule: `Min`/`Max` raise
+                    // `InvalidOperationException` on an empty source.
+                    emitGuardThrow(isEmpty, "InvalidOperationException");
+                    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
+                    auto* idxSlot = entryAlloca(i64());
+                    auto* accSlot = entryAlloca(recLLTy);
+                    auto* initSlot = entryAlloca(i1());
+                    builder_.CreateStore(builder_.getInt64(0), idxSlot);
+                    builder_.CreateStore(
+                        llvm::Constant::getNullValue(recLLTy), accSlot);
+                    builder_.CreateStore(builder_.getFalse(), initSlot);
+                    auto* condBB = llvm::BasicBlock::Create(llvm_, "mmr.c", currentFn_);
+                    auto* bodyBB = llvm::BasicBlock::Create(llvm_, "mmr.b", currentFn_);
+                    auto* updBB  = llvm::BasicBlock::Create(llvm_, "mmr.u", currentFn_);
+                    auto* nextBB = llvm::BasicBlock::Create(llvm_, "mmr.n", currentFn_);
+                    auto* endBB  = llvm::BasicBlock::Create(llvm_, "mmr.e", currentFn_);
+                    builder_.CreateBr(condBB);
+                    builder_.SetInsertPoint(condBB);
+                    llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
+                    builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len),
+                                          bodyBB, endBB);
+                    builder_.SetInsertPoint(bodyBB);
+                    llvm::Value* ep = builder_.CreateCall(
+                        ptrFn, {recv, idx, builder_.getInt64(esz)});
+                    llvm::Value* el = builder_.CreateLoad(elemTy, ep);
+                    // The selector PROJECTS each element to the record `U` —
+                    // the value the accumulator holds.
+                    llvm::Value* pv = callClosure(closureP, el, recLLTy);
+                    // The thunk reads BOTH operands through POINTERS, so the
+                    // projected value is spilled to its own slot; the
+                    // accumulator already lives in `accSlot`.
+                    auto* pvSlot = entryAlloca(recLLTy);
+                    builder_.CreateStore(pv, pvSlot);
+                    llvm::Value* cmp = builder_.CreateCall(
+                        recCmpThunk,
+                        {builder_.CreateBitCast(pvSlot, ptrTy()),
+                         builder_.CreateBitCast(accSlot, ptrTy())},
+                        "mmr.cmp");
+                    llvm::Value* inited = builder_.CreateLoad(i1(), initSlot);
+                    // stdlib §2.8's `CompareTo`: negative when the projection
+                    // orders BEFORE the accumulator, positive when after.
+                    llvm::Value* ordered = isMax
+                        ? builder_.CreateICmpSGT(cmp, builder_.getInt32(0))
+                        : builder_.CreateICmpSLT(cmp, builder_.getInt32(0));
+                    builder_.CreateCondBr(
+                        builder_.CreateOr(builder_.CreateNot(inited), ordered),
+                        updBB, nextBB);
+                    builder_.SetInsertPoint(updBB);
+                    builder_.CreateStore(pv, accSlot);
+                    builder_.CreateStore(builder_.getTrue(), initSlot);
+                    builder_.CreateBr(nextBB);
+                    builder_.SetInsertPoint(nextBB);
+                    builder_.CreateStore(
+                        builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
+                    builder_.CreateBr(condBB);
+                    builder_.SetInsertPoint(endBB);
+                    if (relCl) emitClosureRelease(closureP);  // #422 inline-lambda
+                    freeLazyTemp();
+                    freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                    return builder_.CreateLoad(recLLTy, accSlot, "mmr.r");
+                }
             }
 
             // --- Numeric U (selector) or the no-selector numeric element.
