@@ -8,9 +8,9 @@
 //         public method Max<U>(selector: (T) -> U): U where U: IComparable<U>;
 //     ⇒ `U` is the SELECTOR's RETURN TYPE — here the RECORD itself — and the
 //     ORDER is that type's own `IComparable<U>.CompareTo`.
-//   * stdlib §2.8 (v0.360) fixes what `CompareTo` means: "`a.CompareTo(b)`
-//     returns a negative number if `a < b`, zero if equal, a positive number
-//     if `a > b`."
+//   * stdlib §2.8 (v0.360) declares `IComparable<T>`, and its comparison
+//     fixes what the ORDER means: "`a.CompareTo(b)` returns a negative number
+//     if `a < b`, zero if equal, a positive number if `a > b`."
 //   * spec §14.2 (v0.360) admits the RECORD as that `U`: "`where T: IFoo` |
 //     Non-nullable types conforming to `IFoo`: classes implementing it,
 //     **records and enums implementing it**, interfaces extending it, and

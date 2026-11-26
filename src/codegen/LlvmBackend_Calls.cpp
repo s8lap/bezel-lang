@@ -7887,12 +7887,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // VALUE type stored inline (spec §9 / CG29).
                 //
                 // A record `U` with NO dispatchable `CompareTo` does not
-                // satisfy stdlib §5's `where U: IComparable<U>` at all, so
-                // the arm FAILS CLOSED (the same discipline as the #2770
-                // guard in the no-selector path): it reports a diagnostic
-                // instead of falling through to the numeric arm, whose
-                // `int` accumulator is NARROWER than the record and reads
-                // out of bounds.
+                // satisfy stdlib §2.8's `IComparable<T>` — the bound that
+                // stdlib §5's selector overloads put on the result type — at
+                // all, so the arm FAILS CLOSED (the same discipline as the
+                // #2770 guard in the no-selector path): it reports a
+                // diagnostic instead of falling through to the numeric arm,
+                // whose `int` accumulator is NARROWER than the record and
+                // reads out of bounds.
                 if (!uIsStr && !uCmpMs && !uIfaceCmpFn && !uRef->nullable &&
                     uRef->kind == sema::TypeRef::Kind::Named &&
                     uRef->declaration &&
@@ -7935,8 +7936,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                             Severity::Error, call.span.begin,
                             std::string(m) +
                             "() with a selector requires the selector's result "
-                            "type to satisfy `U: IComparable<U>` (stdlib §5 / "
-                            "§2.8, spec §14.2); `" +
+                            "type to satisfy `U: IComparable<U>` (stdlib §5 / §2.8, "
+                            "spec §14.2); `" +
                             (en.empty() ? std::string("<result>")
                                         : std::string(en)) +
                             "` does not — its `CompareTo` could not be "
@@ -7998,8 +7999,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                          builder_.CreateBitCast(accSlot, ptrTy())},
                         "mmr.cmp");
                     llvm::Value* inited = builder_.CreateLoad(i1(), initSlot);
-                    // stdlib §2.8's `CompareTo`: negative when the projection
-                    // orders BEFORE the accumulator, positive when after.
+                    // The record's own `CompareTo`: negative when the
+                    // projection orders BEFORE the accumulator, positive when
+                    // after (stdlib §2.8).
                     llvm::Value* ordered = isMax
                         ? builder_.CreateICmpSGT(cmp, builder_.getInt32(0))
                         : builder_.CreateICmpSLT(cmp, builder_.getInt32(0));
