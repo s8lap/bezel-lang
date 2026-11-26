@@ -22120,15 +22120,47 @@ struct ValueParamEscapeWalker {
             // nothing (no receiver at all), but a DISPATCHED one (a virtual /
             // override / abstract member) does not form the by-copy capture
             // this mode relies on, so the conservative ESCAPE stands.
+            //
+            // fix-forward #9492 (the r43-rev-m208-9492 review's REJECT, §27.6
+            // / §28.9, v0.360): the bare-identifier admission is a VALUE
+            // POSITION reading — the §27.6 METHOD REFERENCE `Desc`, whose
+            // capture takes its own +1 (§28.9) and is discharged by the
+            // cell's env disposer. In CALL position the same name is a CALL:
+            // user code runs with `this` pointing at the receiver's storage
+            // and may copy the receiver's VALUE (its un-retained payload)
+            // into a longer-lived location — the #1747 concern. The review's
+            // probe q1_bare_call_dup measures what admitting it cost: a
+            // record's `Dup(): N => this` and `Outer(): N => Dup()` — a BARE
+            // CALL — were judged non-escaping, the caller's scope-end release
+            // was re-armed, and the raw copy the callee returned dangled:
+            // "ERROR: AddressSanitizer: heap-use-after-free … in main" (on
+            // the base the same program LEAKS 7562 B / 398 allocs and prints
+            // 1000 — the fix turned a leak into a use-after-free).
+            //
+            // So a bare CALL to a member of the receiver's own type ESCAPES
+            // here: the conservative direction (the receiver's payload stays
+            // with the caller), exactly what the #1747 taint does for a
+            // member call. A STATIC member is still exempt — it has no
+            // receiver at all.
             if (trackReceiver) {
                 auto* ms =
                     dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*id));
-                if (ms && ms->parent == receiverOwner &&
-                    !isValueShapedMethodSymbolOf(ms, receiverOwner)) {
+                if (ms && ms->parent == receiverOwner) {
                     bool isStatic = false;
                     for (const auto& mod : ms->modifiers)
                         if (mod == "static") isStatic = true;
-                    if (!isStatic) escaped = true;
+                    if (!isStatic) {
+                        if (inCallCallee) {
+                            // a BARE CALL — see the note above.
+                            escaped = true;
+                        } else if (!isValueShapedMethodSymbolOf(
+                                       ms, receiverOwner)) {
+                            // a DISPATCHED member in VALUE position: it does
+                            // not form the by-copy capture this mode relies
+                            // on, so the conservative ESCAPE stands.
+                            escaped = true;
+                        }
+                    }
                 }
             }
             return;
@@ -22203,7 +22235,20 @@ struct ValueParamEscapeWalker {
                 // pointing at the value: an escape (the generic arm below).
                 expr(m->target.get());
             } else {
+                // fix-forward #9492 (the r43-rev-m208-9492 review's REJECT,
+                // §27.6 / §28.9, v0.360): a BARE callee — an identifier
+                // naming a member of the receiver's own type — is walked in
+                // CALL position, so the identifier arm can tell a bare CALL
+                // (`Dup()`, which runs user code with `this` pointing at the
+                // receiver's storage) from a bare §27.6 METHOD REFERENCE
+                // (`Desc`, whose capture is disciplined). The flag is set in
+                // the RECEIVER mode only: the by-value PARAMETER mode's
+                // identifier arm does not read it, so that mode's verdict is
+                // unchanged.
+                const bool savedCallee = inCallCallee;
+                if (trackReceiver) inCallCallee = true;
                 expr(c->callee.get());
+                inCallCallee = savedCallee;
             }
             for (size_t i = 0; i < c->args.size(); ++i) {
                 const ast::CallArgument& a = c->args[i];

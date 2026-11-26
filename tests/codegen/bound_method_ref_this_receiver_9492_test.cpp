@@ -525,3 +525,73 @@ BEZEL_TEST(bound_method_ref_this_receiver_9492,
     const JitResult r = runAot(source);
     didNotCrash(r, 0, "1000\n");
 }
+
+// ---- ROW 10: a BARE CALL to a member of the receiver's own type -----------
+//
+// The review's probe `q1_bare_call_dup` (r43-rev-m208-9492): a record's
+// `Dup(): N => this` and `Outer(): N => Dup()` — the second is a BARE CALL —
+// and a caller that keeps the result (`keep := n.Outer()`), lets the
+// receiver local die, and then reads the kept copy.
+//
+// The bare-identifier arm of the receiver-mode escape walk reads a bare name
+// that resolves to a value-shaped method of the receiver as a §27.6 METHOD
+// REFERENCE — a VALUE position reading, whose capture takes its own +1
+// (§28.9) and is discharged by the cell's env disposer. In CALL position the
+// same name is a CALL: user code runs with `this` pointing at the receiver's
+// storage and may copy the receiver's VALUE (its un-retained payload) into a
+// longer-lived location — the #1747 concern.
+//
+// RED on the tip this row corrects (de62018ce): the bare call was admitted as
+// a method reference, so the callee was judged receiver-non-escaping, the
+// caller's scope-end release was re-armed, and the raw copy the callee
+// returned dangled — "ERROR: AddressSanitizer: heap-use-after-free … READ of
+// size 8 … in main" (the program died before it could print). On the BASE
+// (r30-c1 @ b0f735958) the same program LEAKS 7562 B / 398 allocs and prints
+// 1000 — the fix turned a leak into a use-after-free.
+//
+// GREEN with the fix-forward: the bare CALL escapes (the conservative
+// direction), so the receiver's payload stays with the caller and the kept
+// copy is never a dangling one.
+//
+// The row does NOT assert dispose-exactly-once: the conservative verdict
+// deliberately withholds the receiver's scope-end release (that is the #1747
+// taint, and it is the direction the BASE takes for this program too), so the
+// receiver's payload is not discharged. What the row pins is the memory
+// SAFETY of the shape: the program answers, and it never uses the receiver's
+// payload after the receiver's release.
+BEZEL_TEST(bound_method_ref_this_receiver_9492,
+           bare_call_to_a_receiver_member_never_uses_the_freed_payload_spec_27_6) {
+    const std::string source =
+        "module M; import System;\n"
+        "public record N(Name: string, Age: int)\n"
+        "  public method Dup(): N => this;\n"
+        "  public method Outer(): N => Dup();\n"
+        "end N;\n"
+        "public class Program\n"
+        "  public static method Main()\n"
+        "    var i := 0;\n"
+        "    var total := 0;\n"
+        "    while i < 200 do\n"
+        "      var keep := new N(\"z\", 1);\n"
+        "      do\n"
+        "        var n := new N(" + std::string(kMkSuffix) + ", 30);\n"
+        "        keep := n.Outer();\n"
+        "      end;\n"
+        "      total := total + keep.Name.Length;\n"
+        "      i := i + 1;\n"
+        "    end;\n"
+        "    Console.WriteLine(total);\n"
+        "  end Main;\n"
+        "end Program;\n";
+    const JitResult r = runAotChecked(source);
+    const std::string text = diagnosticText(r);
+    // The program answered before any sanitizer report (a use-after-free
+    // kills it mid-loop, so the output is empty).
+    BEZEL_EXPECT_EQ(r.stdoutText, "1000\n");
+    // No memory-safety violation: the receiver's payload is not used after
+    // the receiver's release.
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("heap-use-after-free") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("double-free") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
+}
