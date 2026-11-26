@@ -3,7 +3,7 @@
 //! section: 9.5
 //! title: a with over this inside a record method replaces the named field and keeps the other
 //! rule: `with` produces a copy with the named fields replaced — the original record value is unchanged
-//! cites: 9.1
+//! cites: 9.5, 9.1
 //! expect: run
 //! output: 1
 //!   7

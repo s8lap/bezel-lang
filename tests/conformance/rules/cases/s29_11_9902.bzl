@@ -6,7 +6,7 @@
 //!   can see it statically
 //! cites: 29.11, l5
 //! expect: reject
-//! diagnostic: already enumerated
+//! diagnostic: already consumed
 //! notes: Harvested from the F5 stored-GroupBy review (r43-rev-c97-f5-ff, probe n04_for_twice). Accepting
 //!   twin: the next case (single for, run 7). The static-reject wording is reported, not gated.
 module Conf;

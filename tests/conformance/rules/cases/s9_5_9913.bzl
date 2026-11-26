@@ -3,7 +3,7 @@
 //! section: 9.5
 //! title: a with over a property read and over a call result replaces the named field
 //! rule: `with` produces a copy with the named fields replaced — the original record value is unchanged
-//! cites: 9.1
+//! cites: 9.5, 9.1
 //! expect: run
 //! output: 8
 //!   0
