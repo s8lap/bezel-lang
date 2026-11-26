@@ -28128,6 +28128,13 @@ void MethodOwnership::checkDeferredActivationTempSitesExpr(const ast::Expr& e,
         // losers) through the receiver-sourced-borrow result classification.
         // // per §28.3 / stdlib §5 (#1915)
         checkMinMaxMintingSelector(*ce);
+        // §28.3 / stdlib §5 (#9374): the same laundering class reached through
+        // a GENERIC method's PARAMETER — the selector reaches the §5
+        // aggregation inside the callee's body, so the #1915 gate (which reads
+        // the selector's body at the `Min`/`Max` call site) cannot see it; the
+        // selector's body is visible HERE, at the instantiation. // per §28.3 /
+        // stdlib §5 (#9374)
+        checkMinMaxMintingSelectorThroughParam(*ce);
         // §28.3 / stdlib §5 (#7201): the same laundering class for the §5
         // COMBINER — a lazy `Zip(other, combine)` whose combiner mints a fresh
         // cleanup-bearing value per pair leaks every minted combination (the
@@ -28591,6 +28598,273 @@ void MethodOwnership::checkMinMaxMintingSelector(const ast::CallExpr& ce) {
         "launder the `Aggregate` minted-seed rejection forbids; project a borrow "
         "of the element (a field, or the element itself), or compute the extremum "
         "over a borrowed key and pick the owning element separately");
+}
+
+namespace {
+
+// §28.3 / stdlib §5 (#9374): the §5 `Min<U>/Max<U>(selector)` aggregation
+// whose SELECTOR is one of the METHOD'S OWN PARAMETERS.
+//
+// The #1915 gate reads the selector's BODY, so it fires only where the
+// selector is spelled out — an inline lambda at the `Min`/`Max` call site. The
+// generic form reaches the aggregation through a parameter
+// (`static method H<T,U>(a: Array<T>, f: (T) -> U): U where U: IComparable<U>
+// => a.Max(f);`), so the gate sees no lambda there and the laundering passes;
+// the selector's body is visible only at the INSTANTIATION (the call site of
+// `H`), where the argument is an inline lambda again.
+//
+// This scan finds, in a method body, a §5 `Min`/`Max` call whose single
+// selector argument is a plain identifier naming one of the method's OWN
+// parameters, and remembers that parameter's index. The scan is SYNTACTIC and
+// deliberately narrow: it recognises the identifier spelling of the selector
+// (a selector reached through a local, through another call, or written as an
+// inline lambda is NOT this shape — the inline-lambda shape is the #1915
+// gate's own), and it does not descend into a nested lambda's body (a nested
+// lambda is its own scope — the §28.3 mint walk's convention).
+//
+// The `Min`/`Max` must be the stdlib §5 INTRINSIC: a user-defined method also
+// named `Min`/`Max` resolves to a MethodDecl and its selector's ownership is
+// governed by its declared parameter modifier, exactly as the #1915 gate's own
+// `calleeMethodDecl` gate excludes. // per §28.3 / stdlib §5 (#9374)
+struct MinMaxSelectorParamScan {
+    const std::vector<ast::Param>& params;
+    const sema::SemaContext& ctx;
+    // The parameter index the scan found, or -1. // per §28.3 (#9374)
+    int found = -1;
+
+    int paramIndexOf(std::string_view name) const {
+        for (size_t i = 0; i < params.size(); ++i)
+            if (params[i].name == name) return static_cast<int>(i);
+        return -1;
+    }
+
+    void considerExpr(const ast::Expr& e);
+    void considerStmt(const ast::Stmt& s);
+};
+
+void MinMaxSelectorParamScan::considerExpr(const ast::Expr& e) {
+    if (found >= 0) return;
+    if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
+        // The §5 selector form `Min<U>/Max<U>(selector)` is the SINGLE-argument
+        // one; the no-selector `Min()`/`Max()` (§5.1) and `Math.Min`/`Max`
+        // (value args) are excluded by the argument count and by the
+        // identifier-selector requirement below. // per §28.3 (#9374)
+        if (ce->args.size() == 1 && ce->args[0].value &&
+            !ce->args[0].isDiscard && ce->args[0].name.empty() &&
+            ce->args[0].modifier.empty()) {
+            auto* ma =
+                dynamic_cast<const ast::MemberAccessExpr*>(ce->callee.get());
+            if (ma && (ma->member == "Min" || ma->member == "Max")) {
+                // The stdlib §5 INTRINSIC only: a user-defined method also
+                // named `Min`/`Max` resolves to a MethodDecl and its
+                // selector's ownership is governed by its declared parameter
+                // modifier (the #1915 gate's own `calleeMethodDecl` gate).
+                if (!common::calleeMethodDecl(*ce, ctx)) {
+                    auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                        ce->args[0].value.get());
+                    if (id) {
+                        int idx = paramIndexOf(id->name);
+                        if (idx >= 0) {
+                            found = idx;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if (ce->callee) considerExpr(*ce->callee);
+        for (const auto& a : ce->args)
+            if (a.value) considerExpr(*a.value);
+        return;
+    }
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        if (ma->target) considerExpr(*ma->target);
+        return;
+    }
+    if (auto* be = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+        if (be->left) considerExpr(*be->left);
+        if (be->right) considerExpr(*be->right);
+        return;
+    }
+    if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(&e)) {
+        if (ue->operand) considerExpr(*ue->operand);
+        return;
+    }
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
+        if (ix->target) considerExpr(*ix->target);
+        for (const auto& i : ix->indices)
+            if (i.value) considerExpr(*i.value);
+        return;
+    }
+    if (auto* cond = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        if (cond->condition) considerExpr(*cond->condition);
+        if (cond->thenValue) considerExpr(*cond->thenValue);
+        if (cond->elseValue) considerExpr(*cond->elseValue);
+        return;
+    }
+    if (auto* ne = dynamic_cast<const ast::NewExpr*>(&e)) {
+        for (const auto& a : ne->args)
+            if (a.value) considerExpr(*a.value);
+        return;
+    }
+    if (auto* te = dynamic_cast<const ast::TypeTestExpr*>(&e)) {
+        if (te->operand) considerExpr(*te->operand);
+        return;
+    }
+    if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&e)) {
+        if (pb->operand) considerExpr(*pb->operand);
+        return;
+    }
+    if (auto* th = dynamic_cast<const ast::ThrowExpr*>(&e)) {
+        if (th->operand) considerExpr(*th->operand);
+        return;
+    }
+    if (auto* is = dynamic_cast<const ast::InterpolatedStringExpr*>(&e)) {
+        for (const auto& part : is->parts)
+            if (part.expr) considerExpr(*part.expr);
+        return;
+    }
+    // A nested lambda's body is its own scope (the §28.3 mint walk's
+    // convention): do not descend into it. // per §28.3 (#9374)
+}
+
+void MinMaxSelectorParamScan::considerStmt(const ast::Stmt& s) {
+    if (found >= 0) return;
+    if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
+        if (ld->initializer) considerExpr(*ld->initializer);
+        return;
+    }
+    if (auto* lcd = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
+        if (lcd->value) considerExpr(*lcd->value);
+        return;
+    }
+    if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
+        if (es->expr) considerExpr(*es->expr);
+        return;
+    }
+    if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(&s)) {
+        if (rs->value) considerExpr(*rs->value);
+        return;
+    }
+    if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
+        if (ds->value) considerExpr(*ds->value);
+        return;
+    }
+    if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
+        if (as->value) considerExpr(*as->value);
+        return;
+    }
+    if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&s)) {
+        if (ifs->ifBranch.condition)
+            considerExpr(*ifs->ifBranch.condition);
+        for (const auto& bs : ifs->ifBranch.body)
+            if (bs) considerStmt(*bs);
+        for (const auto& el : ifs->elifBranches) {
+            if (el.condition) considerExpr(*el.condition);
+            for (const auto& bs : el.body)
+                if (bs) considerStmt(*bs);
+        }
+        for (const auto& bs : ifs->elseBody)
+            if (bs) considerStmt(*bs);
+        return;
+    }
+    if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
+        if (ws->condition) considerExpr(*ws->condition);
+        for (const auto& bs : ws->body)
+            if (bs) considerStmt(*bs);
+        return;
+    }
+    if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
+        if (fs->iterable) considerExpr(*fs->iterable);
+        for (const auto& bs : fs->body)
+            if (bs) considerStmt(*bs);
+        return;
+    }
+    if (auto* dob = dynamic_cast<const ast::DoEndBlock*>(&s)) {
+        for (const auto& bs : dob->body)
+            if (bs) considerStmt(*bs);
+        return;
+    }
+    if (auto* ts = dynamic_cast<const ast::TryStmt*>(&s)) {
+        for (const auto& bs : ts->body)
+            if (bs) considerStmt(*bs);
+        for (const auto& arm : ts->catches)
+            if (arm.body) considerStmt(*arm.body);
+        for (const auto& bs : ts->finallyBody)
+            if (bs) considerStmt(*bs);
+        return;
+    }
+}
+
+}  // namespace
+
+// §28.3 / stdlib §5 (#9374): the minting-selector gate, extended to the
+// GENERIC form — see the declaration comment. // per §28.3 / stdlib §5 (#9374)
+void MethodOwnership::checkMinMaxMintingSelectorThroughParam(
+    const ast::CallExpr& ce) {
+    // The callee must be a USER method with a body in this compilation unit:
+    // the generic helper whose body reaches the §5 aggregation through one of
+    // its parameters. // per §28.3 (#9374)
+    const ast::MethodDecl* md = common::calleeMethodDecl(ce, ctx_);
+    if (!md) return;
+    // Find the `Min`/`Max` call in the callee's own body whose selector is
+    // one of the callee's parameters. // per §28.3 (#9374)
+    MinMaxSelectorParamScan scan{md->params, ctx_};
+    if (md->bodyKind == ast::MethodBodyKind::Expression) {
+        if (md->exprBody) scan.considerExpr(*md->exprBody);
+    } else if (md->bodyKind == ast::MethodBodyKind::Block) {
+        for (const auto& s : md->stmts)
+            if (s) scan.considerStmt(*s);
+    }
+    if (scan.found < 0) return;
+    // Map the callee's parameter to the ARGUMENT at this call site: a named
+    // argument by name, else the positional argument at the parameter's index
+    // (only when no argument is named — a named argument reorders the
+    // positional ones, and this map would then be wrong; the "cannot prove"
+    // direction leaves the shape admitted). // per §28.3 (#9374)
+    const ast::Param& p = md->params[static_cast<size_t>(scan.found)];
+    const ast::CallArgument* arg = nullptr;
+    for (const auto& a : ce.args) {
+        if (!a.name.empty() && a.name == p.name) {
+            arg = &a;
+            break;
+        }
+    }
+    if (!arg) {
+        bool anyNamed = false;
+        for (const auto& a : ce.args)
+            if (!a.name.empty()) anyNamed = true;
+        if (anyNamed) return;
+        if (static_cast<size_t>(scan.found) >= ce.args.size()) return;
+        arg = &ce.args[static_cast<size_t>(scan.found)];
+    }
+    if (!arg || arg->isDiscard || !arg->value || !arg->modifier.empty())
+        return;
+    // The argument must be an INLINE lambda — the same requirement the #1915
+    // gate places on a selector spelled at the `Min`/`Max` call site. A
+    // method-group or a variable holding a function value is not classified
+    // here (the "cannot prove it mints" direction). // per §28.3 (#9374)
+    auto* lam = dynamic_cast<const ast::LambdaExpr*>(arg->value.get());
+    if (!lam) return;
+    const ast::Expr* mintingReturn = selectorLambdaMintingReturn(*lam);
+    if (!mintingReturn) return;
+    report(
+        Severity::Error, mintingReturn->span.begin,
+        "a `Min`/`Max` selector that mints a fresh owned value per element "
+        "(a `new` of a class, an `owned`-returning call, or a fresh string "
+        "such as a `+` concatenation or an interpolation) launders that value "
+        "out through the aggregation result — stdlib §5 classifies the selector "
+        "`Min<U>`/`Max<U>`'s result `U` as a receiver-sourced borrow, so the "
+        "aggregation takes no disposal obligation on any projected value and "
+        "every minted projection leaks (the selector runs on every element to "
+        "find the extremum — winner and losers alike — and nothing reclaims "
+        "the minted values) — §28.3 *Bare-type-parameter returns* (v0.194), the "
+        "same launder the `Aggregate` minted-seed rejection forbids; project a "
+        "borrow of the element (a field, or the element itself), or compute the "
+        "extremum over a borrowed key and pick the owning element separately "
+        "— here the selector reaches the aggregation through the method's own "
+        "parameter, so the laundering is only visible at this instantiation, "
+        "where the selector is spelled out");
 }
 
 // §28.3 / stdlib §5 (#7201): reject a lazy `Zip<U,R>(other, combine)` whose

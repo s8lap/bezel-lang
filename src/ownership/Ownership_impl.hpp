@@ -7401,6 +7401,29 @@ private:
     // deferred-activation walk visits (position-independent). // per §28.3 /
     // stdlib §5 (#1915)
     void checkMinMaxMintingSelector(const ast::CallExpr& ce);
+    // §28.3 / stdlib §5 (#9374): the SAME laundering class as
+    // checkMinMaxMintingSelector, reached through a GENERIC method's
+    // PARAMETER instead of through an inline lambda.
+    //
+    // The #1915 gate classifies the selector by its BODY, so it fires only for
+    // an inline lambda spelled at the `Min`/`Max` call site. The generic form
+    // of stdlib §5's selector aggregation reaches the aggregation through a
+    // PARAMETER — `static method H<T,U>(a: Array<T>, f: (T) -> U): U where
+    // U: IComparable<U> => a.Max(f);` — so the gate sees no lambda at the
+    // `Max` call and the laundering passes. The selector's body is visible
+    // only at the INSTANTIATION — the call site of `H`, where the argument is
+    // an inline lambda again — so this check runs THERE: it finds the
+    // `Min`/`Max` call in the callee's own body, maps the callee's parameter
+    // to the argument at this call site, and rejects when that argument
+    // MINTS.
+    //
+    // The same laundering, the same remedy: stdlib §5 ("Ownership at
+    // class-typed substitutions", v0.194) classifies the selector
+    // `Min<U>`/`Max<U>`'s result `U` as a receiver-sourced borrow, so the
+    // aggregation takes no disposal obligation on any projected value and
+    // every minted projection leaks (winner and losers alike). // per §28.3 /
+    // stdlib §5 (#9374)
+    void checkMinMaxMintingSelectorThroughParam(const ast::CallExpr& ce);
     // §28.3 / stdlib §5 (#7201): a lazy LINQ `Zip<U,R>(other, combine)` whose
     // combiner MINTS a fresh cleanup-bearing value per PAIR — an inline lambda
     // combiner (`lambda(a, b) => a + b`) or a METHOD-REFERENCE combiner whose
