@@ -38988,10 +38988,24 @@ struct StringEscapeWalker {
                 // always escapes — the env outlives the scope), the same
                 // `inLambda` clause the #1997 / #2764 / #2806 / #8214
                 // relaxations use.
+                //
+                // fix #8696 (§17.8 / §28.9, v0.360): the SOURCE may be
+                // spelled through the null-forgiving `!`, so the tracked
+                // local is named under a `!`-run (`o := x!`). §17.8: `x!`
+                // "preserves ownership … it does not move, copy, or borrow
+                // beyond what reading `x` already does", so the run names
+                // the source's OWN pointer — the same pointer the slot
+                // retains — and the source must keep its own release. The
+                // set membership is what keeps the two halves in lockstep:
+                // `isObjectStringSource` admits the `!`-run exactly when
+                // the reassignment site retains it, so an `as`-only run (which
+                // the retain does NOT cover) is not in the set and this arm
+                // does not fire for it.
                 if (stringReleaseMode && !inLambda &&
                     objectStringReassignRetain &&
                     objectStringReassignRetain->count(as) &&
-                    isTargetIdent(as->value.get())) {
+                    (isTargetIdent(as->value.get()) ||
+                     isTargetThroughAliasWrappers(as->value.get()))) {
                     expr(as->target.get(), /*safeRead=*/false);
                     expr(as->value.get(), /*safeRead=*/true);
                     return;
@@ -55184,8 +55198,7 @@ llvm::AllocaInst* Emitter::pinBoxBorrowArgument(llvm::Value* v) {
 // reassignment stored the source's raw pointer with no reference of its own
 // and the source's release freed the string under the slot (measured
 // heap-use-after-free, #8598). The `string`-typed local's own shape (#2900)
-// and the `!` / `as` wrapper runs (fix #8514, at the LocalDecl level) are
-// unchanged.
+// is unchanged.
 //
 // fix #8695 (§28.9 / §21.4 / §29.2 / §28.3, v0.360): a FOR-LOOP VARIABLE
 // (`for var s in arr`) is admitted as a string source. Sema anchors the loop
@@ -55196,20 +55209,88 @@ llvm::AllocaInst* Emitter::pinBoxBorrowArgument(llvm::Value* v) {
 // LENDS), so the variable is a LENT source: the slot must retain the
 // element's string, or the array's own release (its `Clear()`, its disposal)
 // frees it under the slot (measured heap-use-after-free, #8695).
+//
+// fix #8696 (§28.9 / §17.8 / §7.4, v0.360): two more SOURCE SHAPES are
+// admitted. Both spell the same fact — the value the slot stores IS a
+// `string` — so §28.9's "the type's lifetime is managed by the runtime"
+// makes the slot owe a reference of its own:
+//
+//   * the §17.8 null-forgiving RUN (`o := x!`): `x!` "asserts that `x` is
+//     non-null" and "preserves ownership … it does not move, copy, or borrow
+//     beyond what reading `x` already does", so the slot holds the source's
+//     OWN pointer — the very pointer a bare read of `x` names. The run is
+//     unwrapped to the source it names and THAT source is classified, exactly
+//     as `collectObjectStringReleaseEligible`'s #8514 bind arm does. (The
+//     BIND spelling `var o: Object := x!;` was already admitted by #8514; the
+//     REASSIGNMENT spelling was not.)
+//   * a NULLABLE `string` source (`string?`): the value is a string or
+//     `null`, and `bz_string_retain` / `bz_string_release` are null-safe, so
+//     the retain is sound whether or not §7.4 narrowed the read. A `string?`
+//     source was rejected outright before, so `o := x;` stored the source's
+//     raw pointer and the source's own release freed the string under the
+//     slot (measured heap-use-after-free, #8696).
 int Emitter::isObjectStringSource(const ast::Expr* valueExpr) {
     if (!valueExpr) return -1;
     // fix #8598: a +1 producer is not a borrow — its `+1` is in the
     // producer's own slot, and the Object-aliased retain/release pair would
     // alias one heap string with two releases from one producer.
     if (isPlusOneStringProducer(valueExpr)) return 0;
-    const sema::TypeRef* srcTy = ctx_.exprType(*valueExpr);
-    if (!srcTy || srcTy->nullable) return 0;
-    if (srcTy->kind != sema::TypeRef::Kind::Primitive ||
-        srcTy->primitive != sema::PrimitiveType::String) return 0;
+    // fix #8696 (§17.8 / §28.9, v0.360): the SOURCE may be spelled through
+    // the null-forgiving `!` (and a pointer-preserving §17.4 `as` under it).
+    // The run is unwrapped to the source it names; that source is what the
+    // slot would hold, so THAT is what is classified.
+    const ast::Expr* src = valueExpr;
+    if (dynamic_cast<const ast::PostfixBangExpr*>(valueExpr)) {
+        auto isStr = [&](const ast::Expr* x) {
+            const sema::TypeRef* t = ctx_.exprType(*x);
+            return t && t->kind == sema::TypeRef::Kind::Primitive &&
+                   t->primitive == sema::PrimitiveType::String;
+        };
+        const ast::Expr* e = valueExpr;
+        bool stringLayer = false;
+        for (;;) {
+            if (!e) return 0;
+            // A +1 producer under any layer is the producer path's
+            // (collectStringReleaseEligible): its slot already owns the
+            // producer's reference, so it is never an alias source. (The
+            // bind-time collector's #8514 arm applies the same test at each
+            // layer of the run.)
+            if (isPlusOneStringProducer(e)) return 0;
+            if (isStr(e)) stringLayer = true;
+            if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+                e = pb->operand.get();
+                continue;
+            }
+            auto* tt = dynamic_cast<const ast::TypeTestExpr*>(e);
+            if (!tt) break;
+            if (tt->op != "as" || !tt->testType || !tt->operand) return 0;
+            const sema::TypeRef* asTy = ctx_.resolvedType(*tt->testType);
+            const bool asString =
+                asTy && asTy->kind == sema::TypeRef::Kind::Primitive &&
+                asTy->primitive == sema::PrimitiveType::String;
+            // §17.4: `as` is a BORROW of its operand; only a
+            // pointer-preserving `as` (to `Object`, an interface or `string`)
+            // keeps the operand's own pointer.
+            if (!asString && !isObjectOrInterfaceTarget(asTy)) return 0;
+            e = tt->operand.get();
+        }
+        // A run with no statically-`string` layer (`x!` over an `Object?`)
+        // may hold a class instance: it is not a string source.
+        if (!stringLayer) return 0;
+        src = e;
+    } else {
+        // fix #8696 (§7.4 / §28.9, v0.360): a NULLABLE `string` source is a
+        // string source: the value is a string or `null`, and the runtime's
+        // retain / release are null-safe.
+        const sema::TypeRef* srcTy = ctx_.exprType(*src);
+        if (!srcTy) return 0;
+        if (srcTy->kind != sema::TypeRef::Kind::Primitive ||
+            srcTy->primitive != sema::PrimitiveType::String) return 0;
+    }
     // A bare string-typed IDENTIFIER. The source may be a `var` / `const`
     // local (the #2900 shape) or — fix #8598 — a source that is not a local
     // at all: a `string` PARAMETER, or a CAPTURED binding.
-    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(valueExpr)) {
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(src)) {
         auto* loc =
             dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
         if (loc && loc->decl) {
@@ -55242,7 +55323,7 @@ int Emitter::isObjectStringSource(const ast::Expr* valueExpr) {
     // fix #8598 (§28.9, v0.357): a string-typed FIELD read (`k.S`) — the
     // field's own reference, lent to the reader. A read of a TEMPORARY's
     // field is a +1 producer and was excluded above.
-    if (dynamic_cast<const ast::MemberAccessExpr*>(valueExpr)) return 1;
+    if (dynamic_cast<const ast::MemberAccessExpr*>(src)) return 1;
     return 0;
 }
 
