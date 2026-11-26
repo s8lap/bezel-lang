@@ -1465,12 +1465,47 @@ struct BuiltinPropertyDecl {
     // + §27.1/§27.7) decides, and the corpus vehicle that rode on the old
     // behaviour is the spec owner's to re-cut.
     bool refusesCall = true;
+
+    // The stdlib declares this property READ-ONLY — a `readonly` /
+    // `abstract readonly` declaration, or a positional record's auto-generated
+    // component (§9.4) — so it is GET-ONLY: no setter exists, and the property
+    // is therefore NOT an assignable location (language spec §23.3, v0.360).
+    //
+    // EVERY row of the stdlib's declaration blocks is read-only, so the flag
+    // defaults to true; the ONE exception in the whole table is §7.1's
+    // `Stream.Position` (`public abstract property Position: long;` — no
+    // `readonly`), which §7.2's `FileStream` inherits, and whose row says so.
+    // MEASURED on r30-c1 (`4e63ae00e`): of the 155 (head, member) rows, the
+    // only declarations the stdlib spells WITHOUT `readonly` are §7.1's
+    // `Position` and §2.15's five `JsonOptions` components — the latter are
+    // positional record components, so §9.4 makes them read-only too.
+    bool isReadonly = true;
 };
 
 // The declared PROPERTY `member` of the built-in head `head`, or nullptr when
 // the head declares no property of that name.
 const BuiltinPropertyDecl* builtinDeclaredProperty(std::string_view head,
                                                    std::string_view member);
+
+// fix #9393 (stdlib §7.1 / §7.2, §23.3, §17.6, v0.360): does the `Stream`
+// family — stdlib §7.1's `Stream` and §7.2's `FileStream` (which inherits
+// §7.1's five declared properties) — DECLARE the property `member` READ-ONLY?
+//
+// `Stream` declares `CanRead` / `CanWrite` / `CanSeek` / `Length` as
+// `public abstract readonly property` and `Position` as `public abstract
+// property` (NO `readonly` — it is writable); `FileStream` inherits §7.1's
+// five and declares `public readonly property Path: string`.
+//
+// The DECLARATION TABLE is the authority for which member the head declares
+// and the row's `isReadonly` bit is the stdlib's own marking, so `Position` —
+// the one writable member — is admitted and every other declared member of
+// the family is refused.  A read-only property has no setter, so it is not an
+// assignable location (§23.3) and cannot be incremented (§17.6).
+//
+// A USER type that shadows the stdlib's `Stream` / `FileStream` (§2.3) is NOT
+// this predicate's business: the caller excludes a user-declared receiver.
+bool isBuiltinStreamReadOnlyProperty(std::string_view head,
+                                     std::string_view member);
 
 // fix #7543 / #7984 (§26.5 rule 1, §27.1, §27.7): the ONE diagnostic for
 // "a property was called as a method". `declNote` names the declaration —

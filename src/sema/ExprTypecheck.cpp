@@ -13392,6 +13392,17 @@ static std::string positionalRecordPropertyWriteMessage(
            (increment ? " / §17.6" : "") + ")";
 }
 
+// fix #9250 / #9272 / #9393 (stdlib §9.6 / §10.1 / §7.1, §23.3 / §17.6,
+// v0.360): the compiler's ORDINARY read-only-property diagnostic — the one a
+// user get-only property takes, byte-identical in shape.
+static std::string readOnlyPropertyWriteMessage(std::string_view member,
+                                                 bool increment) {
+    return std::string("cannot ") +
+           (increment ? "increment/decrement " : "assign to ") +
+           "read-only property `" + std::string(member) +
+           "` — it has no setter (" + (increment ? "§17.6 / " : "") + "§23.3)";
+}
+
 void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                                       const SourceLocation& loc,
                                       const char* incOp) {
@@ -13495,6 +13506,63 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                     Severity::Error, loc,
                     positionalRecordPropertyWriteMessage(ma->member,
                                                         incOp != nullptr));
+                return;
+            }
+            // fix #9393 (stdlib §7.1 / §7.2, §23.3 / §17.6, v0.360): the
+            // `Stream` family's READ-ONLY declared properties.
+            //
+            // stdlib §7.1 (v0.360) declares, on `Stream`:
+            //
+            //   public abstract readonly property CanRead: bool;
+            //   public abstract readonly property CanWrite: bool;
+            //   public abstract readonly property CanSeek: bool;
+            //   public abstract readonly property Length: long;
+            //   public abstract property Position: long;   // NO `readonly`
+            //
+            // and stdlib §7.2 (v0.360) declares, on `FileStream` (which
+            // inherits §7.1's five):
+            //
+            //   public readonly property Path: string;
+            //
+            // EVERY one of those declarations but `Position` is a `readonly`
+            // property — GET-ONLY, so no setter exists and the property is
+            // NOT an assignable location: language spec §23.3 (v0.360) makes
+            // a property with no setter read-only ("A read-only property in
+            // block form omits `set`"), and §17.6 (v0.360) adds "Read-only
+            // locations cannot be incremented."
+            //
+            // `Stream.Length` is `long`, not `int`, so it is NOT in
+            // `common::isBuiltinIntLengthPropertyHead` (the registry row that
+            // names §3.1 StringBuilder / §4.14 OwningBuffer<T> / §4.19
+            // FrozenArray<T>); the predicate is
+            // `common::isBuiltinStreamReadOnlyProperty` — the stdlib's own
+            // DECLARATION TABLE (which says which member the head declares)
+            // plus the row's `isReadonly` bit (which says how the stdlib
+            // spells it).  So `Position` — the one member the stdlib declares
+            // WITHOUT `readonly` — stays WRITABLE and admitted, and every
+            // other declared member of the family is refused.
+            //
+            // THE DEFECT. The builtin members carry NO `PropertySymbol` (they
+            // are typed by a registry row, not by a property symbol), so
+            // every rule keyed on a symbol was skipped and the write reached
+            // codegen, where a builtin member has no lvalue address to store
+            // into: the store was DROPPED and the program compiled with exit 0
+            // and only the `internal:` #4045 backstop warning. MEASURED on
+            // the base r30-c1 (`4e63ae00e`): `st.Length := 3;` on a
+            // `FileStream` compiled with exit 0 and that single warning, and
+            // `st.Length++` produced NO diagnostic at all.
+            //
+            // The USER type's twin is NOT this branch: the always-available
+            // names are shadowable (§2.3), so a user `class Stream` /
+            // `class FileStream` wins the name and its OWN members answer —
+            // a user type's WRITABLE `Length` must keep compiling.  The
+            // `isUserDeclaredTypeSym` discriminator above keeps this branch
+            // off it.
+            if (!head.empty() &&
+                common::isBuiltinStreamReadOnlyProperty(head, ma->member)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    readOnlyPropertyWriteMessage(ma->member, incOp != nullptr));
                 return;
             }
         }
@@ -13636,12 +13704,8 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                   common::isFfiBufferBuiltinName(head)))) {
                 ctx_.diagnostics().report(
                     Severity::Error, loc,
-                    std::string("cannot ") +
-                        (incOp ? "increment/decrement "
-                               : "assign to ") +
-                        "read-only property `Length` — it has no setter (" +
-                        (incOp ? "§17.6 / " : "") +
-                        "§23.3)");
+                    readOnlyPropertyWriteMessage("Length",
+                                                    incOp != nullptr));
                 return;
             }
         }
@@ -13706,13 +13770,8 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
             if (isStringPrimitive) {
                 ctx_.diagnostics().report(
                     Severity::Error, loc,
-                    std::string("cannot ") +
-                        (incOp ? "increment/decrement "
-                               : "assign to ") +
-                        "read-only property `" + std::string(ma->member) +
-                        "` — it has no setter (" +
-                        (incOp ? "§17.6 / " : "") +
-                        "§23.3)");
+                    readOnlyPropertyWriteMessage(ma->member,
+                                                    incOp != nullptr));
                 return;
             }
         }

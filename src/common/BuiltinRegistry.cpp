@@ -3265,7 +3265,17 @@ const std::vector<BuiltinPropertyDecl>& builtinPropertyDecls() {
         {"Stream", "CanWrite", "bool", "7.1", false, true},
         {"Stream", "CanSeek", "bool", "7.1", false, true},
         {"Stream", "Length", "long", "7.1", false, true},
-        {"Stream", "Position", "long", "7.1", false, true},
+        // fix #9393 (stdlib §7.1, §23.3, v0.360): `Position` is the ONE
+        // declared property of the `Stream` family the stdlib spells WITHOUT
+        // `readonly` — `public abstract property Position: long;` — so it is
+        // WRITABLE and a write to it is not a read-only-property violation.
+        // (EVERY initialiser is designated, so the row cannot be mis-read
+        // against the struct's field order — and a MIXED designated /
+        // non-designated list would trip `-Wc99-designator`, which CI turns
+        // into a hard error under `BEZEL_WERROR=ON`.)
+        {.head = "Stream", .member = "Position", .type = "long",
+         .section = "7.1", .isStatic = false, .readModelled = true,
+         .refusesCall = true, .isReadonly = false},
         // `FileStream: Stream` (stdlib §7.2) INHERITS §7.1's five properties,
         // so the same call spelling is a property call on a `FileStream`
         // receiver too. MEASURED: `st.Position` / `st.Length` / `st.CanRead`
@@ -3274,7 +3284,11 @@ const std::vector<BuiltinPropertyDecl>& builtinPropertyDecls() {
         {"FileStream", "CanWrite", "bool", "7.1", false, true},
         {"FileStream", "CanSeek", "bool", "7.1", false, true},
         {"FileStream", "Length", "long", "7.1", false, true},
-        {"FileStream", "Position", "long", "7.1", false, true},
+        // fix #9393 (stdlib §7.2, §23.3, v0.360): `FileStream` INHERITS
+        // §7.1's `Position` — the one writable member of the family.
+        {.head = "FileStream", .member = "Position", .type = "long",
+         .section = "7.1", .isStatic = false, .readModelled = true,
+         .refusesCall = true, .isReadonly = false},
         {"FileStream", "Path", "string", "7.2", false, true},
         {"Stopwatch", "IsRunning", "bool", "8.1", false, true},
         {"Stopwatch", "Elapsed", "TimeSpan", "8.1", false, true},
@@ -3311,6 +3325,47 @@ const BuiltinPropertyDecl* builtinDeclaredProperty(std::string_view head,
     }
     return nullptr;
 }  // per §26.5 rule 1 / §27.1 / §27.7, fix #7543 + #7984
+
+// fix #9393 (stdlib §7.1 / §7.2, §23.3, v0.360): the `Stream` family's
+// READ-ONLY declared properties.
+//
+// stdlib §7.1 (v0.360) declares, on `Stream`:
+//
+//   public abstract readonly property CanRead: bool;
+//   public abstract readonly property CanWrite: bool;
+//   public abstract readonly property CanSeek: bool;
+//   public abstract readonly property Length: long;
+//   public abstract property Position: long;      // NO `readonly` — WRITABLE
+//
+// and stdlib §7.2 (v0.360) declares, on `FileStream` (which inherits §7.1's
+// five):
+//
+//   public readonly property Path: string;
+//
+// EVERY one of those declarations but `Position` is a `readonly` property —
+// GET-ONLY, so no setter exists and the property is NOT an assignable
+// location: language spec §23.3 (v0.360) makes a property with no setter
+// read-only ("A read-only property in block form omits `set`"), and §17.6
+// (v0.360) adds "Read-only locations cannot be incremented."
+//
+// THE AUTHORITY IS THE DECLARATION TABLE, NOT A HAND-LIST of member names:
+// `builtinDeclaredProperty` (the stdlib's declaration blocks, transcribed
+// member by member) says which member the head declares, and the row's
+// `isReadonly` bit says how the stdlib spells it.  So `Position` — the one
+// member the stdlib declares WITHOUT `readonly` — is admitted, and every
+// other declared member of the family is refused.
+//
+// A USER type that shadows the stdlib's `Stream` / `FileStream` (§2.3: every
+// always-available name but the first row's is shadowable) is not this
+// predicate's business: the caller excludes a user-declared receiver with the
+// same `isUserDeclaredTypeSym` discriminator every other built-in surface in
+// this file carries (§2.3 / #5272).
+bool isBuiltinStreamReadOnlyProperty(std::string_view head,
+                                     std::string_view member) {
+    if (head != "Stream" && head != "FileStream") return false;
+    const BuiltinPropertyDecl* d = builtinDeclaredProperty(head, member);
+    return d != nullptr && d->isReadonly;
+}  // per §7.1 / §7.2 / §23.3 / §17.6, fix #9393
 
 std::string propertyCalledAsMethodMessage(std::string_view member,
                                           std::string_view owner,
