@@ -784,6 +784,19 @@ private:
     bool linqSelectorUnsatisfied(const ast::CallExpr& ce, const TypeRef* u,
                                  std::string_view m);
     std::unordered_set<const ast::CallExpr*> linqSelectorGateReported_;
+    // fix #9471 (stdlib §5 / §5.1, spec §14.2 *Interface conformance* rule 4
+    // / §10.5, v0.360): does the ENUM `elem` conform to `IComparable<elem>`
+    // (the self-recurrent bound an enum satisfies only by LISTING
+    // `IComparable<Self>`)? And the SELECTOR `Min`/`Max`'s `U:
+    // IComparable<U>` gate — `true` means the call was REFUSED (a diagnostic
+    // was reported, once per call). Defined beside `linqSelectorUnsatisfied`
+    // in ExprTypecheck_Calls.cpp.
+    bool enumSelfComparable(const TypeRef* elem);
+    bool linqSelectorComparableUnsatisfied(const ast::CallExpr& ce,
+                                           std::string_view m);
+    bool linqNoSelectorEnumNotComparable(const ast::CallExpr& ce,
+                                         std::string_view m,
+                                         const TypeRef* elem);
     // fix #8198 (spec §14.2 *A type parameter as the type argument* /
     // *Interface conformance* rule 6, §26.5.1, v0.355): is the §5 block's
     // `where` clause PROVABLY unsatisfied at the element type `elem` — a type

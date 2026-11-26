@@ -42,13 +42,14 @@
 // RUN and PRINT the expected values. A refusal, a wrong order and a crash are
 // all observed as a FAILURE of the row.
 //
-// THE ONE CONTROL. The last row's enum declares NO `CompareTo` — the shape the
-// fix must NOT touch — so it is green on the BASE as well as on the tip. It is
-// the suite's named boundary control; it goes RED under a wrong fix that
-// FAILED CLOSED on an enum with no `CompareTo` (the #9367 record arm's
-// discipline), or under a wrong fix that widened the RECORD arm to enums (the
-// record arm refuses a `U` it cannot dispatch, and it holds the WHOLE record
-// value — an enum's value is its underlying integer, §10.3).//
+// ⚠ THE LAST ROW IS NO LONGER A CONTROL (fix #9471, spec §14.2 *Interface
+// conformance* rule 4 / §10.5, v0.360): the enum that declares NO
+// `CompareTo` does not satisfy stdlib §5's `U: IComparable<U>`, so the call
+// is REFUSED at the call instead of answering by the ORDINAL. That row is now
+// a REJECT row (RED on the base), and the suite's named boundary control is
+// the leak-looped admitting twin in
+// `tests/sema/minmax_enum_icomparable_9471_test.cpp`.
+//
 // New tests use the `runAot` oracle only (the in-process JIT harness is
 // deprecated); the memory-safety leg uses the checked oracle
 // (`runAotChecked`), so the generated code is compiled with AddressSanitizer
@@ -89,9 +90,9 @@ const char* kFill =
 // `Max(...) = Lvl.Hi` is False) and the MINIMUM is `Hi` (so
 // `Min(...) = Lvl.Hi` is True).
 const char* kByCompareTo = "False\nTrue\n";
-// The order the pre-fix numeric arm produced (the ORDINAL): the MAXIMUM is
-// `Hi` (True) and the MINIMUM is `Lo` (False).
-const char* kByOrdinal = "True\nFalse\n";
+// (The ORDINAL order — the MAXIMUM is `Hi` and the MINIMUM is `Lo` — was the
+// pre-#9471 answer for an enum with no `CompareTo`; fix #9471 REFUSES that
+// shape, so the constant that named it is gone with the row that used it.)
 
 // The program's stdout, verbatim. "<did-not-run>" when the program was
 // rejected, crashed or timed out.
@@ -246,32 +247,35 @@ BEZEL_TEST(linq_minmax_selector_enum_u_9459,
     BEZEL_EXPECT_EQ(r.stdoutText, "False\n");
 }
 
-// ── Row 5: THE CONTROL (green on the BASE as well as on the tip) ───────────
+// ── Row 5: the CONTROL — FLIPPED by fix #9471 (RED on the base) ─────────────
 // The SAME shape — a SELECTOR `Min`/`Max` whose result type `U` is an ENUM —
-// but the enum declares NO `CompareTo` at all. There is then no order to
-// dispatch, and the compiler keeps the pre-fix numeric arm: the ORDINAL.
-// The enum lists NO interface: since #9398 an enum that lists
-// `IComparable<Lvl>` without declaring `CompareTo` is rejected (§10.5 /
-// §14.2 rule 4, v0.360), so the control cannot list it.
+// but the enum declares NO `CompareTo` at all, and lists NO interface: since
+// #9398 an enum that lists `IComparable<Lvl>` without declaring `CompareTo` is
+// rejected (§10.5 / §14.2 rule 4, v0.360), so the control cannot list it.
 //
-// MEASURED on the base: the program printed `True` / `False` (the ORDINAL),
-// and it prints the same with the fix.
+// ⚠ BEHAVIOUR FLIP (fix #9471, spec §14.2 *Interface conformance* rule 4 /
+// §10.5 *Ordering*, v0.360). This row USED to pin the OLD ADMISSION: the
+// program compiled and ran, and printed `True` / `False` — the ORDINAL order.
+// It now pins the REFUSAL: stdlib §5's selector form declares
+//     public method Min<U>(selector: (T) -> U): U where U: IComparable<U>;
+// and spec §14.2 rule 4 admits an enum only when it "lists I (or any
+// interface extending I) in its inheritance clause and declares the matching
+// public members", so an enum that states no order does NOT satisfy the
+// bound, and spec §10.5 says why: "An enum has no intrinsic ordering. […] An
+// enum that wants an order states it".
 //
-// It is the suite's named boundary control, and it goes RED under two wrong
-// fixes:
-//   * a fix that FAILED CLOSED on an enum with no `CompareTo` (the #9367
-//     record arm's discipline) would REFUSE this program instead of running
-//     it;
-//   * a fix that WIDENED the RECORD arm to enums would hold the WHOLE value
-//     in the accumulator and refuse the shape the same way.
-// The row also pins the SHAPE — an enum `U` is an admissible `U` at all —
-// independently of the ORDER it defines.
+// MEASURED on the base (r30-c1 @ aba40331b): the program compiled and ran
+// (exit 0) and printed `True` / `False`. On the tip it is REJECTED, with the
+// diagnostic on the CALL's line (the `Max` call is on line 8 and the `Min`
+// call on line 9).
 //
-// The companion shape (an enum that LISTS `IComparable<Self>` but declares no
-// `CompareTo`) and the §10.5 reading it decides are in the lane's
-// `corpus-candidates/` directory.
+// The row is now RED on the base (it asserts a refusal the base does not
+// make), so it is no longer this suite's green boundary control — the
+// admitting twin (an enum that DOES declare `CompareTo`) is in the lane's
+// `corpus-candidates/` directory, and the leak-looped twin is the named
+// boundary control of `tests/sema/minmax_enum_icomparable_9471_test.cpp`.
 BEZEL_TEST(linq_minmax_selector_enum_u_9459,
-           enum_u_without_a_compare_to_control_keeps_the_ordinal_order) {
+           enum_u_without_a_compare_to_is_rejected_spec_14_2) {
     const char* kNoCompareTo =
         "module M;\n"
         "public enum Lvl\n"
@@ -285,7 +289,16 @@ BEZEL_TEST(linq_minmax_selector_enum_u_9459,
                     "    Console.WriteLine(lv.Min(lambda(x) => x) = Lvl.Hi);\n"
                     "  end Main;\n"
                     "end Program;\n");
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, std::string(kByOrdinal));
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r,
+        "Max(selector) requires the selector's result type to satisfy "
+        "`U: IComparable<U>` (stdlib §5 / spec §14.2 / #9471)"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r,
+        "Min(selector) requires the selector's result type to satisfy "
+        "`U: IComparable<U>` (stdlib §5 / spec §14.2 / #9471)"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "`Lvl` does not conform to `IComparable<Lvl>`"));
 }

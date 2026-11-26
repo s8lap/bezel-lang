@@ -50,15 +50,15 @@
 // RUN and PRINT the expected values. A refusal, a wrong order and a crash are
 // all observed as a FAILURE of the row.
 //
-// THE ONE CONTROL. The last row's enum declares NO `CompareTo` — the shape the
-// fix must NOT touch — so it is green on the BASE as well as on the tip. It is
-// the suite's named boundary control; it goes RED under a wrong fix that
-// FAILED CLOSED on an enum with no `CompareTo` (the #9367 record arm's
-// discipline), or under a wrong fix that WIDENED the RECORD arm to enums (the
-// record arm refuses a `U` it cannot dispatch, and it holds the WHOLE record
-// value — an enum's value is its underlying integer, §10.3). The companion
-// shape and the deciding spec sentences are in the lane's
-// `corpus-candidates/` directory.
+// ⚠ THE LAST ROW IS NO LONGER A CONTROL (fix #9471, spec §14.2 *Interface
+// conformance* rule 4 / §10.5, v0.360): the enum that declares NO
+// `CompareTo` does not satisfy stdlib §5.1's `T: IComparable<T>`, so the
+// call is REFUSED at the call instead of answering by the ORDINAL. That row
+// is now a REJECT row (RED on the base), and the suite's named boundary
+// control is the leak-looped admitting twin in
+// `tests/sema/minmax_enum_icomparable_9471_test.cpp`. The companion shape and
+// the deciding spec sentences are in the lane's `corpus-candidates/`
+// directory.
 //
 // New tests use the `runAot` oracle only (the in-process JIT harness is
 // deprecated); the memory-safety leg uses the checked oracle
@@ -392,10 +392,21 @@ BEZEL_TEST(math_minmax_clamp_enum_compareto_9443,
     expectClean(r, 0, "2\n0\n2\n0\n");
 }
 
-// ── Row 10: THE CONTROL (green on the BASE as well as on the tip) ───────────
+// ── Row 10: THE CONTROL — FLIPPED by fix #9471 (RED on the base) ─────────────
 // The SAME shape — a no-selector `Min()`/`Max()` over an ENUM element — but
-// the enum declares NO `CompareTo` at all. There is then no order to
-// dispatch, and the compiler keeps the pre-fix numeric arm: the ORDINAL.
+// the enum declares NO `CompareTo` at all.
+//
+// ⚠ BEHAVIOUR FLIP (fix #9471, spec §14.2 *Interface conformance* rule 4 /
+// §10.5 *Ordering*, v0.360). This row USED to pin the OLD ADMISSION: the
+// program compiled and ran, and printed `0` / `2` — the ORDINAL order. It now
+// pins the REFUSAL: stdlib §5.1 declares the no-selector form as
+//     public extension IEnumerable<T> where T: IComparable<T>
+//       public method Min(): T;  public method Max(): T;
+// and spec §14.2 rule 4 admits an enum only when it "lists I (or any
+// interface extending I) in its inheritance clause and declares the matching
+// public members", so an enum that states no order does NOT satisfy the
+// bound, and spec §10.5 says why: "An enum has no intrinsic ordering. […] An
+// enum that wants an order states it".
 //
 // The enum lists NO interface: since #9398 an enum that lists
 // `IComparable<Self>` without declaring the matching public member is
@@ -403,25 +414,22 @@ BEZEL_TEST(math_minmax_clamp_enum_compareto_9443,
 // alive declares the interface-free enum (the same fixture change the #9459
 // control got).
 //
-// MEASURED on the base: the program printed `0` / `2` (the ORDINAL), and it
-// prints the same with the fix.
+// MEASURED on the base (r30-c1 @ aba40331b): the program compiled and ran
+// (exit 0) and printed `0` / `2`. On the tip it is REJECTED, with the
+// diagnostic on the CALL's line (the `Min()` call is on line 9 and the
+// `Max()` call on line 10).
 //
-// It is the suite's named boundary control, and it goes RED under two wrong
-// fixes:
-//   * a fix that FAILED CLOSED on an enum with no `CompareTo` (the #9367
-//     record arm's discipline) would REFUSE this program instead of running
-//     it;
-//   * a fix that WIDENED the RECORD arm to enums would hold the WHOLE value
-//     in the accumulator and refuse the shape the same way.
-//
-// The row also pins the SHAPE — an enum element is an admissible element at
-// all — independently of the ORDER it defines.
+// The row is now RED on the base (it asserts a refusal the base does not
+// make), so it is no longer this suite's green boundary control — the
+// admitting twin (an enum that DOES declare `CompareTo`) is in the lane's
+// `corpus-candidates/` directory, and the leak-looped twin is the named
+// boundary control of `tests/sema/minmax_enum_icomparable_9471_test.cpp`.
 //
 // The companion shape (an enum that LISTS `IComparable<Self>` but declares no
 // `CompareTo`) and the §10.5 reading it decides are in the lane's
 // `corpus-candidates/` directory.
 BEZEL_TEST(math_minmax_clamp_enum_compareto_9443,
-           enum_without_a_compare_to_control_keeps_the_ordinal_order) {
+           enum_without_a_compare_to_is_rejected_spec_5_1) {
     const char* kNoCompareTo =
         "module M;\n"
         "enum Prio\n"
@@ -436,7 +444,16 @@ BEZEL_TEST(math_minmax_clamp_enum_compareto_9443,
                     "    return 0;\n"
                     "  end Main;\n"
                     "end Program;\n");
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, "0\n2\n");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r,
+        "Min() without a selector requires the element type to implement "
+        "IComparable<T> (stdlib §5.1 / §14.2 / #1198 / #9471)"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r,
+        "Max() without a selector requires the element type to implement "
+        "IComparable<T> (stdlib §5.1 / §14.2 / #1198 / #9471)"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "Prio does not implement IComparable<T>"));
 }

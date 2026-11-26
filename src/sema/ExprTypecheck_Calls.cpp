@@ -1401,6 +1401,92 @@ bool ExprTC::linqSelectorUnsatisfied(const ast::CallExpr& ce, const TypeRef* u,
     return true;
 }
 
+// fix #9471 (stdlib §5, spec §14.2 *Interface conformance* rule 4 / §10.5,
+// v0.360): the SELECTOR `Min`/`Max`'s `U: IComparable<U>` bound.
+//
+// stdlib §5 (v0.360) declares the selector form as
+//     public method Min<U>(selector: (T) -> U): U where U: IComparable<U>;
+//     public method Max<U>(selector: (T) -> U): U where U: IComparable<U>;
+// so `U` is the SELECTOR's return type, and spec §14.2 *Conditions* (v0.360)
+// reads the bound "at the use, after substitution": "Such a call is not a call
+// at a non-satisfying instantiation". An ENUM `U` satisfies the bound only
+// where it conforms to `IComparable<U>` — §14.2 rule 4, the enum's own rule —
+// so an enum that lists no interface (and therefore declares no `CompareTo`,
+// which #9398 makes the only other legal shape) has NO order to dispatch.
+//
+// `true` means the call was REFUSED (a diagnostic was reported, once per
+// call); `false` means "satisfied OR not decidable here" — the sound
+// direction, the call is KEPT. The undecidable shapes are kept on purpose:
+// a `U` that cannot be read (a generic method group, an untyped argument),
+// a `U` that is not a Named declared type, and a NON-ENUM `U` (a class, a
+// record, an interface, a primitive) — those are the selector gate's own
+// business, not this one's.
+bool ExprTC::linqSelectorComparableUnsatisfied(const ast::CallExpr& ce,
+                                               std::string_view m) {
+    TypeRef* u = linqSelectorResultOf(ce);
+    if (!u) return false;
+    if (u->kind != TypeRef::Kind::Named || !u->declaration) return false;
+    if (u->declaration->kind != ast::TypeDeclKind::Enum) return false;
+    if (enumSelfComparable(u)) return false;
+    if (!linqSelectorGateReported_.insert(&ce).second) return true;
+    const std::string spelling = spellTypeRefForDiag(u);
+    ctx_.diagnostics().report(
+        Severity::Error, ce.span.begin,
+        std::string(m) +
+            "(selector) requires the selector's result type to satisfy "
+            "`U: IComparable<U>` (stdlib §5 / spec §14.2 / #9471); `" +
+            spelling + "` does not conform to `IComparable<" + spelling +
+            ">` — an enum has no intrinsic ordering (spec §10.5).");
+    return true;
+}
+
+// fix #9471 (stdlib §5.1, spec §14.2 *Interface conformance* rule 4 / §10.5,
+// v0.360): the NO-SELECTOR `Min()`/`Max()` over an ENUM element that does NOT
+// conform to `IComparable<Self>`. `true` means the call was REFUSED (a
+// diagnostic was reported).
+//
+// stdlib §5.1 (v0.360) declares the no-selector form as
+//     public extension IEnumerable<T> where T: IComparable<T>
+//       public method Min(): T;  public method Max(): T;
+// and §14.2 rule 4 — the ENUM's own rule — admits an enum only when it "lists
+// I (or any interface extending I) in its inheritance clause and declares the
+// matching public members". An enum that lists NO interface states no order
+// (spec §10.5: "An enum has no intrinsic ordering. […] An enum that wants an
+// order states it"), so it does NOT satisfy the bound, and the call must be
+// refused AT THE CALL — as the class / interface / record arms refuse theirs
+// and as the SELECTOR arm refuses its own `U`.
+//
+// MEASURED on the base: the call was ADMITTED and answered by the enum's
+// ORDINAL — a silently chosen order the program never stated.
+//
+// ONE gate, read by the lazy, the vtable-backed and the concrete-collection
+// receiver arms, so the three families cannot disagree about which enum has
+// an order. The verdict is `enumSelfComparable` — the ONE computation the
+// SELECTOR gate reads too.
+//
+// A NULLABLE enum element is not decided here: §14.2 says a type-bound
+// constraint naming a class or interface "implies non-null T", so `T = E?`
+// does not satisfy the bound — but the nullable-element shape has its own
+// refusal elsewhere, so this gate answers only the NON-NULLABLE enum.
+bool ExprTC::linqNoSelectorEnumNotComparable(const ast::CallExpr& ce,
+                                             std::string_view m,
+                                             const TypeRef* elem) {
+    if (!elem || elem->nullable || elem->kind != TypeRef::Kind::Named ||
+        !elem->declaration ||
+        elem->declaration->kind != ast::TypeDeclKind::Enum)
+        return false;
+    if (enumSelfComparable(elem)) return false;
+    ctx_.diagnostics().report(
+        Severity::Error, ce.span.begin,
+        std::string(m) +
+            "() without a selector requires the element type to implement "
+            "IComparable<T> (stdlib §5.1 / §14.2 / #1198 / #9471); " +
+            std::string(elem->declaration->name) +
+            " does not implement IComparable<T>. Use " + std::string(m) +
+            "(selector: (T) -> U) instead.");
+    return true;
+}
+
 // fix-forward #8181: may the CURRENT method's type parameter `n` carry a
 // constraint it inherits rather than writes (spec §14.2, quoted above)? `true`
 // means "it may" and the caller KEEPS the §5 candidate (the sound direction);
@@ -8477,6 +8563,43 @@ bool ExprTC::classOrIfaceComparableAtInstance(const TypeRef* elem) {
         if (ga && typeRefEqual(ga, elem)) return true;
     }
     return false;
+}
+
+// fix #9471 (spec §14.2 *Interface conformance* rule 4, §10.5, v0.360): the
+// ENUM family of the `T: IComparable<T>` bound — does the ENUM element
+// `elem` conform to `IComparable<elem>`?
+//
+// THE ENUM'S OWN RULE. spec §14.2 *Interface conformance* rule 4 (v0.360):
+// "**T is an enum** that lists I (or any interface extending I) in its
+// inheritance clause and declares the matching public members (§10.5)". So
+// the enum must LIST `IComparable<Self>` — §14.2's self-recurrence — and
+// declare the matching public member. The second half is already enforced:
+// fix #9398 rejects an enum that lists an interface without declaring the
+// matching public member (§10.5 / §11.2), so an enum that lists
+// `IComparable<Self>` and survived has its `CompareTo`.
+//
+// spec §10.5 *Ordering* (v0.360) says the same of an enum: "An enum has no
+// intrinsic ordering. […] An enum that wants an order states it" — so an enum
+// that states no order has NO order at all, and the ORDINAL the compiler
+// would otherwise use is its own invention, not the program's.
+//
+// The computation is `linqConformsToSelfInterface` — the ONE verdict the
+// selector aggregates' bound reads (the `U: INumber<U>` gate) — with the
+// ENUM's kind restriction added, so the enum and the record cannot disagree
+// about what "conforms to the self-bounded builtin interface" means.
+//
+// A NULLABLE enum is not decided here: §14.2 says a type-bound constraint
+// naming a class or interface "implies non-null T", so `T = E?` does not
+// satisfy `where T: IComparable<T>` — but the nullable-element shape has its
+// own refusal elsewhere, so this predicate answers only the NON-NULLABLE
+// enum.
+bool ExprTC::enumSelfComparable(const TypeRef* elem) {
+    if (!elem || elem->nullable || elem->kind != TypeRef::Kind::Named ||
+        !elem->declaration ||
+        elem->declaration->kind != ast::TypeDeclKind::Enum)
+        return false;
+    return linqConformsToSelfInterface(
+        elem, ctx_.builtinInterfaceSym("IComparable"));
 }
 
 // fix #8331 (stdlib §1 *Block-by-name*, §4.4-§4.19, v0.355): the CONCRETE
@@ -16043,6 +16166,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                        ? NoSelCmp::Element
                                        : NoSelCmp::Refused;
                         }
+                        // fix #9471 (spec §14.2 *Interface conformance* rule 4
+                        // / §10.5, v0.360): an ENUM element is NOT decided
+                        // here either — the ENUM's own refusal is its own
+                        // gate (`linqNoSelectorEnumNotComparable`), which the
+                        // concrete-collection arm reads too, so the three
+                        // receiver families answer the enum in ONE voice. A
+                        // CONFORMING enum keeps the pre-existing result type
+                        // (the `int` default) exactly as #9443 left it: that
+                        // fix made the ORDER the enum's own `CompareTo`, and
+                        // the no-selector form's result type is a separate
+                        // question (filed separately).
                         return NoSelCmp::Undecided;
                     }
                     // A `string` element: stdlib §9.6 declares
@@ -16080,6 +16214,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // survives rather than collapsing to int.)
                     else if ((m == "Min" || m == "Max") && !ce.args.empty() &&
                              ce.args[0].value) {
+                        // fix #9471 (stdlib §5, spec §14.2 *Interface
+                        // conformance* rule 4 / §10.5, v0.360): the SELECTOR
+                        // form's `U: IComparable<U>` bound. An ENUM `U` that
+                        // does not conform has no order to dispatch, so the
+                        // call is REFUSED here, as the concrete-collection
+                        // twin below refuses it.
+                        if (linqSelectorComparableUnsatisfied(ce, m)) return;
                         TypeRef* uTy = nullptr;
                         if (auto* lt = ctx_.exprType(*ce.args[0].value))
                             if (lt->kind == TypeRef::Kind::Function &&
@@ -16106,6 +16247,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             Severity::Error, ce.span.begin,
                             noSelectorNotComparableMsg(m, srcElem));
                     }
+                    // fix #9471 (stdlib §5.1, spec §14.2 *Interface
+                    // conformance* rule 4 / §10.5, v0.360): an ENUM element
+                    // that does not conform to `IComparable<Self>` — the lazy
+                    // receiver's half of the one gate the
+                    // concrete-collection arm reads too. An enum states no
+                    // order, so §5.1's `where T: IComparable<T>` is not
+                    // satisfied and the call is refused AT THE CALL; on the
+                    // base it was admitted and answered by the ORDINAL.
+                    else if ((m == "Min" || m == "Max") && ce.args.empty() &&
+                             linqNoSelectorEnumNotComparable(ce, m, srcElem))
+                        return;
                     // fix #8240 (stdlib §5.1 / §2.8, spec §14.2 *Interface
                     // conformance* rule 6 / §3.6 rule 2, v0.355): the LAZY
                     // twin of the concrete-collection arm's type-parameter
@@ -16773,6 +16925,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             Severity::Error, ce.span.begin,
                             noSelectorNotComparableMsg(m, srcElem2));
                     else if (m == "Min" || m == "Max") {
+                        // fix #9471 (stdlib §5, spec §14.2 *Interface
+                        // conformance* rule 4 / §10.5, v0.360): the SELECTOR
+                        // form's `U: IComparable<U>` bound — the vtable-backed
+                        // twin of the lazy arm's gate and of the
+                        // concrete-collection arm's. A NO-SELECTOR call has no
+                        // selector, so `linqSelectorResultOf` reads no `U` and
+                        // the gate does not fire.
+                        if (linqSelectorComparableUnsatisfied(ce, m)) return;
                         // fix #1901 / stdlib §5: the selector overload
                         // `Min<U>/Max<U>(sel: (T) -> U): U` returns `U`, the
                         // selector's inferred return type — not int. (Same defect
@@ -16825,6 +16985,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // reads (`noSelectorComparableElem`), so the two
                         // receivers cannot drift.
                         if (!noSelTy && ce.args.empty() && srcElem2) {
+                            // fix #9471 (stdlib §5.1, spec §14.2 *Interface
+                            // conformance* rule 4 / §10.5, v0.360): an ENUM
+                            // element that does not conform to
+                            // `IComparable<Self>` — the vtable-backed
+                            // receiver's half of the one gate the
+                            // concrete-collection arm reads too.
+                            if (linqNoSelectorEnumNotComparable(ce, m,
+                                                                srcElem2))
+                                return;
                             const NoSelCmp verdict =
                                 noSelectorComparableElem(srcElem2);
                             if (verdict == NoSelCmp::Refused) {
@@ -16955,6 +17124,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             ctx_.setExprType(&ce, st);
                     }
                     else if (m == "Min" || m == "Max") {
+                        // fix #9471 (stdlib §5, spec §14.2 *Interface
+                        // conformance* rule 4 / §10.5, v0.360): the SELECTOR
+                        // form's `U: IComparable<U>` bound — the `string`
+                        // receiver's twin of the other three arms' gates. The
+                        // RECEIVER's element type is irrelevant to this bound
+                        // (`U` is the selector's result), so a selector that
+                        // yields a non-conforming enum is refused here too.
+                        if (linqSelectorComparableUnsatisfied(ce, m)) return;
                         // fix #1901 / stdlib §5: `Min<U>/Max<U>(sel: (char) -> U)`
                         // on a string (IEnumerable<char>, §9.6) returns `U`, the
                         // selector's inferred return type — not int.
@@ -18024,6 +18201,40 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     "(selector: (T) -> U) instead.");
                                 return;
                             }
+                            // fix #9471 (stdlib §5.1, spec §14.2 *Interface
+                            // conformance* rule 4 / §10.5, v0.360): an ENUM
+                            // element that does NOT conform to
+                            // `IComparable<Self>`.
+                            //
+                            // THE DEFECT. §14.2 rule 4 is the ENUM's own rule
+                            // — "T is an enum that lists I (or any interface
+                            // extending I) in its inheritance clause and
+                            // declares the matching public members" — and
+                            // spec §10.5 *Ordering* says "An enum has no
+                            // intrinsic ordering. […] An enum that wants an
+                            // order states it". An enum that lists NO
+                            // interface states no order, so it does NOT
+                            // satisfy §5.1's `where T: IComparable<T>`, and
+                            // the call must be REFUSED at the call — as the
+                            // record / class / interface arms above refuse
+                            // theirs. MEASURED on the base: the call was
+                            // ADMITTED and answered by the enum's ORDINAL, a
+                            // silently chosen order the program never stated.
+                            //
+                            // The verdict is `enumSelfComparable` — the ONE
+                            // computation the lazy / vtable-backed arms read
+                            // too — so the four receiver families cannot
+                            // disagree about which enum has an order.
+                            //
+                            // A CONFORMING enum is NOT decided here: it keeps
+                            // its pre-existing result type (the `int` default
+                            // below) exactly as #9443 left it — that fix made
+                            // the ORDER the enum's own `CompareTo`, and the
+                            // no-selector form's result type is a separate
+                            // question (filed separately).
+                            if ((m == "Min" || m == "Max") && ce.args.empty() &&
+                                linqNoSelectorEnumNotComparable(ce, m, elem))
+                                return;
                             // fix #8180 (stdlib §5.1, spec §14.2 *Interface
                             // conformance*, v0.355): a FUNCTION element, a
                             // NULLABLE primitive element and a `bool` element
@@ -18206,6 +18417,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 ctx_.setExprType(&ce, elem);
                             } else if ((m == "Min" || m == "Max") &&
                                        !ce.args.empty() && ce.args[0].value) {
+                                // fix #9471 (stdlib §5, spec §14.2 *Interface
+                                // conformance* rule 4 / §10.5, v0.360): the
+                                // SELECTOR form's `U: IComparable<U>` bound. An
+                                // ENUM `U` that does not conform has no order
+                                // to dispatch, so the call is REFUSED here, as
+                                // the lazy / vtable-backed / `string` receiver
+                                // arms refuse it.
+                                if (linqSelectorComparableUnsatisfied(ce, m))
+                                    return;
                                 // fix #1901 / stdlib §5 (v0.194): the selector
                                 // overload `Min<U>(selector: (T) -> U): U` /
                                 // `Max<U>(sel): U` returns `U` — the selector's
