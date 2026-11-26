@@ -35399,7 +35399,42 @@ bool isSequenceEqualSpanNonRetainingArg(const ast::Expr* callee, size_t i,
 //   * `returnTy` — the enclosing method's RETURN type: the slot a
 //     `return [s];` stores its literal into.
 struct StringSlotPolicy {
-    std::function<bool(const sema::TypeRef*, bool)> slotTakesOwnRef;
+    // fix-forward #9361 (review r43-rev-m204-9361, REGRESSION): the STORE
+    // POSITION a literal is stored at — §15.4's target-type contexts.
+    //
+    // The INLINE ARRAY is the ONE kind whose take half is position-
+    // dependent, and the difference is a REAL ownership difference, not a
+    // bookkeeping one:
+    //   * DECLARATION (`var a: [1]string := [s];`, and its `const` twin) —
+    //     `lowerLocalDecl`'s inline-array literal arm RETAINS a borrowed
+    //     element (fix #4296's follow-on: "Retain at the store for borrowed
+    //     sources so the array slot owns its own +1"), and the array's
+    //     scope-end `inlineArrayStringFields` release gives that reference
+    //     back (fix #5357's registration). The slot owns a reference of its
+    //     own, so the SOURCE local keeps its own and releases it.
+    //   * ASSIGNMENT (`var outer: [1]string; outer := [s];`) / RETURN
+    //     (`return [s];` against a `[1]string` return type) / CALL ARGUMENT
+    //     (`Take([s])` against a `[1]string` formal) — the element is stored
+    //     with a BARE `CreateStore` and NO retain (the assignment arm's
+    //     #736 element loop, the ReturnStmt inline-array materialization
+    //     fix #4265 names, and `buildOrderedArgs`' inline-array arm), so the
+    //     slot holds the SOURCE's own reference and the source must NOT
+    //     release it.
+    //
+    // Reading the inline-array slot as reference-taking at those positions
+    // arms the source local's scope-end release while the slot holds the
+    // SAME single reference — two releases for one reference. MEASURED (the
+    // review's repro `var outer: [1]string; outer := [s];`): `bezel: fatal:
+    // refcount over-release (string) — two releases for one reference`,
+    // exit 134, and a heap-use-after-free READ under forced ASan; the two
+    // existing rows that pin the shape
+    // (`inline_array_string_call_result_release_eligible_4296.
+    // direct_inline_construction_releases_strings` and
+    // `inline_array_string_call_result_param_alias_uaf_4265.
+    // narrow_scope_inline_construction_control_stays_clean`) went RED.
+    enum class Store { Declaration, Assignment, Return, Argument };
+
+    std::function<bool(const sema::TypeRef*, bool, Store)> slotTakesOwnRef;
     const sema::TypeRef* returnTy = nullptr;
 };
 
@@ -37548,7 +37583,8 @@ struct StringEscapeWalker {
             // their verdicts are unchanged.
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     a.value.get())) {
-                exprCollectionLiteral(cl, callFormalType(ms, i));
+                exprCollectionLiteral(cl, callFormalType(ms, i),
+                                      StringSlotPolicy::Store::Argument);
                 continue;
             }
             expr(a.value.get(), safeArg);
@@ -37611,7 +37647,8 @@ struct StringEscapeWalker {
     // release without the retain would free a value the collection still
     // holds.
     void exprCollectionLiteral(const ast::CollectionLiteralExpr* cl,
-                               const sema::TypeRef* targetTy) {
+                               const sema::TypeRef* targetTy,
+                               StringSlotPolicy::Store store) {
         if (!cl) return;
         const bool hasPolicy =
             stringReleaseMode && slotPolicy && slotPolicy->slotTakesOwnRef;
@@ -37633,10 +37670,10 @@ struct StringEscapeWalker {
         }
         const bool elemTakesRef =
             hasPolicy && targetTy &&
-            slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/false);
+            slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/false, store);
         const bool keyTakesRef =
             hasPolicy && targetTy &&
-            slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/true);
+            slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/true, store);
         for (auto& el : cl->elements) {
             if (!el) continue;
             // A NESTED literal's target is THIS literal's element slot type
@@ -37644,7 +37681,7 @@ struct StringEscapeWalker {
             // are the ones that take the references).
             if (auto* nested =
                     dynamic_cast<const ast::CollectionLiteralExpr*>(el.get())) {
-                exprCollectionLiteral(nested, elemSlotTy);
+                exprCollectionLiteral(nested, elemSlotTy, store);
                 continue;
             }
             // The relief applies to the TARGET's own read: a value that is
@@ -39142,7 +39179,8 @@ struct StringEscapeWalker {
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     ld->initializer.get())) {
                 exprCollectionLiteral(
-                    cl, ld->type ? ctx.resolvedType(*ld->type) : nullptr);
+                    cl, ld->type ? ctx.resolvedType(*ld->type) : nullptr,
+                    StringSlotPolicy::Store::Declaration);
                 return;
             }
             expr(ld->initializer.get(), /*safeRead=*/false);
@@ -39293,7 +39331,8 @@ struct StringEscapeWalker {
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     lc->value.get())) {
                 exprCollectionLiteral(
-                    cl, lc->type ? ctx.resolvedType(*lc->type) : nullptr);
+                    cl, lc->type ? ctx.resolvedType(*lc->type) : nullptr,
+                    StringSlotPolicy::Store::Declaration);
                 return;
             }
             expr(lc->value.get(), /*safeRead=*/false); return;
@@ -39306,7 +39345,8 @@ struct StringEscapeWalker {
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     r->value.get())) {
                 exprCollectionLiteral(
-                    cl, slotPolicy ? slotPolicy->returnTy : nullptr);
+                    cl, slotPolicy ? slotPolicy->returnTy : nullptr,
+                    StringSlotPolicy::Store::Return);
                 return;
             }
             expr(r->value.get(), /*safeRead=*/false); return;
@@ -39999,7 +40039,8 @@ struct StringEscapeWalker {
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     as->value.get())) {
                 expr(as->target.get(), /*safeRead=*/false);
-                exprCollectionLiteral(cl, ctx.exprType(*as->target));
+                exprCollectionLiteral(cl, ctx.exprType(*as->target),
+                                      StringSlotPolicy::Store::Assignment);
                 return;
             }
             expr(as->target.get(), /*safeRead=*/false);
@@ -50827,19 +50868,40 @@ void Emitter::collectStringReleaseEligible(
     //     dictionary is excluded.
     //   * Inline array — §15.4's FIRST target type, and a VALUE type rather
     //     than a §28.11 borrowing-family slot, but its `string` element slot
-    //     takes a reference of its OWN by the same rule: the literal store
-    //     RETAINS a borrowed element (fix #4296's follow-on — "Retain at the
-    //     store for borrowed sources so the array slot owns its own +1") and
-    //     the array's scope-end `inlineArrayStringFields` release gives that
-    //     reference back (fix #5357's registration). So the SOURCE local
-    //     keeps its own reference and releases it at its scope end.
+    //     takes a reference of its OWN by the same rule IN THE DECLARATION
+    //     FORM: the literal store RETAINS a borrowed element (fix #4296's
+    //     follow-on — "Retain at the store for borrowed sources so the array
+    //     slot owns its own +1") and the array's scope-end
+    //     `inlineArrayStringFields` release gives that reference back (fix
+    //     #5357's registration). So the SOURCE local keeps its own reference
+    //     and releases it at its scope end. The ASSIGNMENT / RETURN /
+    //     CALL-ARGUMENT stores do NOT retain (a bare `CreateStore`), so in
+    //     those forms the slot holds the source's own reference and the
+    //     source must not release it — see `StringSlotPolicy::Store`.
     StringSlotPolicy slotPolicy{
-        [this](const sema::TypeRef* collTy, bool isKeySlot) -> bool {
+        [this](const sema::TypeRef* collTy, bool isKeySlot,
+               StringSlotPolicy::Store store) -> bool {
             if (!collTy) return false;
             // The INLINE ARRAY (§15.1) — a VALUE type, so its element type
             // is `arrayElement`, not a generic argument. Checked FIRST: the
             // shape has no `genericArgs` at all.
+            //
+            // fix-forward #9361 (review r43-rev-m204-9361, REGRESSION): the
+            // DECLARATION store only. `lowerLocalDecl`'s inline-array literal
+            // arm RETAINS a borrowed element (fix #4296's follow-on), so the
+            // slot owns a reference of its own there; the ASSIGNMENT / RETURN
+            // / CALL-ARGUMENT stores use a bare `CreateStore` and NO retain
+            // (the assignment arm's #736 element loop, the ReturnStmt
+            // inline-array materialization fix #4265 names, and
+            // `buildOrderedArgs`' inline-array arm), so in those forms the
+            // slot holds the SOURCE's own reference and the source must NOT
+            // release it — reading them as reference-taking arms the local's
+            // scope-end release while the slot holds the SAME single
+            // reference, and the string is released twice (the review's
+            // repro: `bezel: fatal: refcount over-release (string)`, exit
+            // 134, and a heap-use-after-free READ under forced ASan).
             if (collTy->kind == sema::TypeRef::Kind::InlineArray) {
+                if (store != StringSlotPolicy::Store::Declaration) return false;
                 // An OWNED element (`[N owned]string`) is a TRANSFER, not a
                 // retained copy, so it is excluded.
                 if (collTy->arrayOwned) return false;

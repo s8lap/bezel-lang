@@ -24,7 +24,24 @@
 // EVERY POSITION §15.4 NAMES is affected, and the fix covers each of them:
 // the local declaration, the `const` local, the assignment, the `return`, the
 // CALL ARGUMENT ("the parameter type of a method call") and the INLINE ARRAY
-// (§15.4's first target type).
+// (§15.4's first target type) — with ONE per-position exception, the
+// INLINE ARRAY at a store that does not retain (see the FIX-FORWARD note
+// below).
+//
+// FIX-FORWARD (review r43-rev-m204-9361, REGRESSION). The first cut of this
+// fix read the INLINE ARRAY's element slot as reference-taking at EVERY
+// position. That is true of the DECLARATION form only (`var a: [1]string :=
+// [s];` — `lowerLocalDecl`'s inline-array literal arm RETAINS a borrowed
+// element, fix #4296's follow-on). The ASSIGNMENT / RETURN / CALL-ARGUMENT
+// forms store the element with a BARE `CreateStore` and NO retain, so there
+// the slot holds the SOURCE's own reference and the source must not release
+// it; arming it anyway released one reference twice — `bezel: fatal:
+// refcount over-release (string)`, exit 134, and a heap-use-after-free READ
+// under forced ASan, on `var outer: [1]string; outer := [s];`.
+//
+// The two rows below pin that shape (the single-element assignment and its
+// two-element twin): they are GREEN on the base and on the fixed tip, and RED
+// on the rejected tip — they are the regression's own guard.
 //
 // MEASURED on the base (r30-c1 @ 970e339c0, `bezelc --sanitize=address`, 200
 // iterations):
@@ -333,6 +350,80 @@ public class Program
 end Program;
 )BZL"),
         0, "1490\n");
+}
+
+// The INLINE-ARRAY ASSIGNMENT shape — the REGRESSION the first
+// fix-forward of this suite introduced (review r43-rev-m204-9361). The
+// DECLARATION form above retains a borrowed element into the slot (fix
+// #4296's follow-on), so the source local keeps its own reference and
+// releases it; the ASSIGNMENT form stores the element with a BARE
+// `CreateStore` and NO retain (the assignment arm's #736 element loop), so
+// the slot holds the SOURCE's own reference and the source must NOT release
+// it. Reading the assignment store as reference-taking arms the local's
+// scope-end release anyway — two releases for one reference.
+//
+// MEASURED on the rejected tip (4cca49097): `bezel: fatal: refcount
+// over-release (string) — two releases for one reference`, exit 134, and a
+// heap-use-after-free READ under forced ASan; the two existing rows that pin
+// the shape (`inline_array_string_call_result_release_eligible_4296.
+// direct_inline_construction_releases_strings` and
+// `inline_array_string_call_result_param_alias_uaf_4265.
+// narrow_scope_inline_construction_control_stays_clean`) went RED.
+//
+// GREEN with the fix-forward: prints 1490, exits 0, releases the string
+// exactly once — no over-release, no leak.
+BEZEL_TEST(collection_literal_string_element_release_9361,
+           inline_array_assignment_local_no_over_release_spec_28_15_1) {
+    expectClean(runAotChecked(R"BZL(
+module P;
+import System;
+import System.Collections;
+public class Program
+  public static method Main(): int
+    var acc := 0;
+    for var i in 0..<200 do
+      var s: string := "hello" + i.ToString();
+      var outer: [1]string;
+      outer := [s];
+      acc := acc + outer[0].Length;
+    end for;
+    Console.WriteLine(acc);
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+        0, "1490\n");
+}
+
+// The TWO-ELEMENT twin of the assignment row above: both elements are
+// string locals, and the slot holds BOTH of their references (no retain),
+// so neither local may release its own. It catches a fix that repaired only
+// the single-element spelling.
+//
+// GREEN with the fix-forward: prints 2980, exits 0, releases each string
+// exactly once — no over-release, no leak.
+BEZEL_TEST(collection_literal_string_element_release_9361,
+           inline_array_assignment_two_locals_no_over_release_spec_28_15_1) {
+    expectClean(runAotChecked(R"BZL(
+module P;
+import System;
+import System.Collections;
+public class Program
+  public static method Main(): int
+    var acc := 0;
+    for var i in 0..<200 do
+      var s: string := "hello" + i.ToString();
+      var t: string := "world" + i.ToString();
+      var outer: [2]string;
+      outer := [s, t];
+      acc := acc + outer[0].Length + outer[1].Length;
+    end for;
+    Console.WriteLine(acc);
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+        0, "2980\n");
 }
 
 // The STACK spelling: a `Stack<string>` literal (stdlib §4.11). Its element
