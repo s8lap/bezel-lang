@@ -18903,23 +18903,77 @@ Symbol* ExprTC::lookupExtensionMember(
         // admitted a member at all: this change only ADDS the members the
         // old filter dropped (a member that admits the call's arity only by
         // leaving a DEFAULTED formal unbound).
-        Symbol* blockPick = nullptr;
-        if (arity >= 0) {
-            // ONE scan of the block's members: the first member that takes
-            // the call's arguments EXACTLY, else the first that admits the
-            // arity by leaving a DEFAULTED formal unbound.
+        // ONE PASS over the block's members (fix #9519, §22.6 / §22.5 /
+        // §26.5.1, v0.360): the §22.6 pick — which of the block's same-name
+        // members is the one for THIS call — and the candidate the block
+        // contributes are decided TOGETHER, in ONE pass over `ext->members`.
+        // The AST-gated free-var-constraint decision (#3672) each member
+        // needs is read ONCE per member — ONE `ms->decl` read — and carried to
+        // both, so the pick and the filters cannot disagree with each other
+        // (and the file's imported-symbol read count does not grow).
+        Symbol* blockCand = nullptr;  // the member this block contributes
+        {
+            // §22.6's pick, among the block's METHODS: the first member that
+            // takes the call's arguments EXACTLY, else the first that admits
+            // the arity by leaving a DEFAULTED formal unbound.
+            Symbol* methodPick = nullptr;
+            std::size_t methodIdx = 0;
             Symbol* defaultPick = nullptr;
+            std::size_t defaultIdx = 0;
+            // The first same-name member that is NOT a method: an extension
+            // PROPERTY is a bare reference and is exempt from the per-call
+            // arity filter (§26.5), so it is this block's candidate as soon as
+            // it is reached.
+            Symbol* propPick = nullptr;
+            std::size_t propIdx = 0;
+            std::size_t idx = 0;
             for (Symbol* m : ext->members) {
                 if (!m || m->name != name) continue;
+                const std::size_t at = idx++;
                 auto* ms = dynamic_cast<MethodSymbol*>(m);
-                if (!ms) continue;
-                const bool exact =
-                    sema::formalParamCount(*ms) ==
-                    static_cast<std::size_t>(arity);
-                if (!exact &&
-                    !sema::FormalsView::of(*ms).admitsArity(
-                        static_cast<std::size_t>(arity)))
+                if (!ms) {
+                    if (!propPick) { propPick = m; propIdx = at; }
                     continue;
+                }
+                // fix #2328 (§26.5, v0.236): per-call arity filter on
+                // extension methods (the relevant kind for an
+                // arity-mismatched call — extension PROPERTYs are bare
+                // references and exempt). Skipping a non-matching member
+                // drops it from the candidate set; the per-block scan
+                // continues to the next name match.
+                //
+                // fix #9519 (§22.5 / §26.5 / §26.5.1, v0.360): the filter is
+                // DEFAULT-AWARE. It used to compare the member's FORMAL count
+                // with the call's SUPPLIED count, so a member that declares a
+                // default (`method M(a: int := 0)`) was dropped from the
+                // candidate set whenever the caller OMITTED the argument —
+                // and the call was refused with a false arity diagnostic
+                // ("no extension method `M` on type `K` takes 0 argument(s)")
+                // for a member declared exactly as written. §22.5 says what
+                // the omitted argument takes: "Every parameter that declares
+                // no default must be bound" — a formal left unbound takes its
+                // declared default, so the member IS applicable. The test is
+                // therefore the §22.5 arity shadow over the SAME `FormalsView`
+                // facts the ordinary member path's binder (`bindArgsToParams`)
+                // reads — `FormalsView::admitsArity`, ONE spelling of "this
+                // formal list admits a call of this arity", so the two paths
+                // cannot drift. A call with TOO FEW arguments for a member
+                // that declares no default is still refused, exactly as
+                // before: its required formals are unbound (§22.5).
+                bool exact = false;
+                if (arity >= 0) {
+                    exact = sema::formalParamCount(*ms) ==
+                            static_cast<std::size_t>(arity);
+                    if (!exact &&
+                        !sema::FormalsView::of(*ms).admitsArity(
+                            static_cast<std::size_t>(arity)))
+                        continue;  // the arity filter drops it
+                }
+                // fix #3672 (§26.4/§26.5, v0.286, UNCHANGED by #4233): a
+                // method whose OWN generic constraint (not its param/return
+                // types — those are handled generically now, see #4233's
+                // comment above) references the extension's free var as a
+                // bound is still deferred.
                 if (!freeVars.empty() && !targetIsBuiltin) {
                     if (auto* md = dynamic_cast<const ast::MethodDecl*>(
                             ms->decl)) {
@@ -18927,73 +18981,55 @@ Symbol* ExprTC::lookupExtensionMember(
                             continue;
                     }
                 }
-                if (exact) { blockPick = m; break; }
-                if (!defaultPick) defaultPick = m;
+                if (arity < 0) {
+                    // A bare reference: there is no arity to read the
+                    // defaults against (§27.6 chooses at the use site), so the
+                    // first member this filter admits is the candidate.
+                    methodPick = m;
+                    methodIdx = at;
+                    break;
+                }
+                if (exact) {
+                    // The first EXACT member is the §22.6 pick: a sibling
+                    // that only fills a default never captures a call the
+                    // exact-arity member takes (§22.6's defaulted-arity
+                    // tie-break) — and the exact member wins even when it is
+                    // declared AFTER the defaulted sibling, because the
+                    // defaulted sibling is not the member the block's call
+                    // resolves to.
+                    methodPick = m;
+                    methodIdx = at;
+                    break;
+                }
+                if (!defaultPick) {
+                    defaultPick = m;
+                    defaultIdx = at;
+                }
             }
-            if (!blockPick) blockPick = defaultPick;
+            if (!methodPick && defaultPick) {
+                methodPick = defaultPick;
+                methodIdx = defaultIdx;
+            }
+            // The block's candidate is the FIRST member the filters above
+            // admit: a PROPERTY precedes the method pick when it is declared
+            // first (§26.5 exempts a property from the arity filter).
+            if (propPick && (methodPick == nullptr || propIdx < methodIdx))
+                blockCand = propPick;
+            else
+                blockCand = methodPick;
         }
-        for (Symbol* m : ext->members) {
-            if (!m || m->name != name) continue;
-            // fix #2328 (§26.5, v0.236): per-call arity filter on extension
-            // methods (the relevant kind for an arity-mismatched call — extension
-            // PROPERTYs are bare references and exempt). Skipping a non-matching
-            // member drops it from the candidate set; the per-block scan
-            // continues to the next name match.
-            //
-            // fix #9519 (§22.5 / §26.5 / §26.5.1, v0.360): the filter is
-            // DEFAULT-AWARE. It used to compare the member's FORMAL count with
-            // the call's SUPPLIED count, so a member that declares a default
-            // (`method M(a: int := 0)`) was dropped from the candidate set
-            // whenever the caller OMITTED the argument — and the call was
-            // refused with a false arity diagnostic ("no extension method `M`
-            // on type `K` takes 0 argument(s)") for a member declared exactly
-            // as written. §22.5 says what the omitted argument takes: "Every
-            // parameter that declares no default must be bound" — a formal
-            // left unbound takes its declared default, so the member IS
-            // applicable. The test is therefore the §22.5 arity shadow over
-            // the SAME `FormalsView` facts the ordinary member path's binder
-            // (`bindArgsToParams`) reads — `FormalsView::admitsArity`, ONE
-            // spelling of "this formal list admits a call of this arity", so
-            // the two paths cannot drift. A call with TOO FEW arguments for a
-            // member that declares no default is still refused, exactly as
-            // before: its required formals are unbound (§22.5).
-            //
-            // `blockPick` (above) is the block's member for this call; a
-            // sibling that only fills a default never captures a call the
-            // exact-arity member takes (§22.6's defaulted-arity tie-break).
-            if (arity >= 0) {
-                auto* ms = dynamic_cast<MethodSymbol*>(m);
-                if (ms) {
-                    if (!sema::FormalsView::of(*ms).admitsArity(
-                              static_cast<std::size_t>(arity)))
-                        continue;
-                    if (blockPick && m != blockPick) continue;
-                }
-            }
-            if (!freeVars.empty() && !targetIsBuiltin) {
-                // fix #3672 (§26.4/§26.5, v0.286, UNCHANGED by #4233): a
-                // method whose OWN generic constraint (not its param/return
-                // types — those are handled generically now, see #4233's
-                // comment above) references the extension's free var as a
-                // bound is still deferred.
-                if (auto* ms = dynamic_cast<MethodSymbol*>(m)) {
-                    if (auto* md =
-                            dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
-                        if (extMethodOwnConstraintUsesFreeVar(md, freeVars))
-                            continue;
-                    }
-                }
-            }
+        if (blockCand) {
             // fix #2328 (§26.5, v0.236): per-block same-name overloads are
-            // arity-filtered ABOVE (when `arity >= 0`), so the first surviving
-            // member within ONE block is the arity-correct candidate. A bare
-            // reference (`arity == -1`, the default) still picks the first
-            // same-named member per block — that gap is unchanged: per-block
-            // argument-type disambiguation for a name-matched, arity-matched
-            // overload set is a separate concern that §26.5 step 2 explicitly
-            // defers (the pre-#2328 comment in this slot). Adding a per-block
-            // arity/argument-type tie-break here would be out of scope for the
-            // fix; the call site can still surface an ambiguity in step 2.
+            // arity-filtered in the pass above, so the candidate is the
+            // arity-correct one. A bare reference (`arity == -1`, the default)
+            // still picks the first same-named member per block — that gap is
+            // unchanged: per-block argument-type disambiguation for a
+            // name-matched, arity-matched overload set is a separate concern
+            // that §26.5 step 2 explicitly defers (the pre-#2328 comment in
+            // this slot). Adding a per-block arity/argument-type tie-break
+            // here would be out of scope for the fix; the call site can still
+            // surface an ambiguity in step 2.
+            //
             // fix #7280 (§26.4 / §2.8.2, v0.344): is this the member the
             // importer must refuse? Only an IMPORTED block's member can be
             // refused (a same-module block monomorphizes its generic member
@@ -19004,16 +19040,16 @@ Symbol* ExprTC::lookupExtensionMember(
             bool genericMember = false;
             if (!shapeOnlyBlock &&
                 importedExtensionModule_.count(ext) != 0) {
-                if (auto* msym = dynamic_cast<MethodSymbol*>(m))
+                if (auto* msym = dynamic_cast<MethodSymbol*>(blockCand))
                     genericMember = !msym->genericParams.empty();
             }
-            found.push_back({m, matchedAnc, target, ext, decl, std::move(binding),
+            found.push_back({blockCand, matchedAnc, target, ext, decl,
+                                 std::move(binding),
                                  /*isStandardLibraryLinq=*/false,
                                  /*stdHead=*/std::string(),
                                  /*stdWhere=*/std::string(),
                                  /*shapeOnly=*/shapeOnlyBlock,
                                  /*genericMember=*/genericMember});
-            break;
         }
     }
     // fix #3343 (§26.5 rule 4 / §5 / stdlib §9.6, v0.278): §5's LINQ extension
