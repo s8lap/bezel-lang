@@ -114,49 +114,8 @@ const sema::TypeRef* ownedCollectionLiteralProducedType(
     return ownedCollectionLiteralProducedType(init, ls->declType);
 }
 
-// narrow #7980 (§15.4 literal-tree ownership rule, §28.3.4, v0.357): is this
-// collection literal PROVABLY FLAT — no element or key of it can be a fresh
-// node of the literal's aggregate, a boxed value, or an owned value consumed
-// into an owning slot?
-//
-// §15.4: "The fresh nodes of a collection literal — nested literal nodes,
-// fresh producer elements (`new` expressions and `owned`-returning calls in
-// element position), and any element expression whose arm-meet classification
-// is owned ... — form an aggregate per maximal borrowing-family subtree. Each
-// aggregate is owned by whatever owns its subtree's root: ... an `owned`
-// parameter or return through which the container transfers". That transfer
-// is #2699's unfinished stage-2 work: `Take([new Pt(3)])` (the literal passed
-// straight into an `owned Array<…>` parameter) compiles today and leaks every
-// interior node. A literal LOCAL that may carry such a node must therefore
-// not become movable ahead of #2699, and neither may its displaced tree be
-// treated as covered by §28.7's drop-on-overwrite.
-//
-// A WHITELIST, deny by default. (The first cut was a blacklist of fresh
-// element FORMS; it missed `x!`, `move x`, a range slice, `a ?? b` and a bind
-// atom with a `new` body, each of which §28.3.4 classifies Owned.) The test is
-// keyed on the SLOT TYPE first, because a slot of value type cannot hold a
-// heap node whatever expression fills it:
-//
-//   * VALUE slot — a primitive other than `Object` (the numerics, `bool`,
-//     `char`, and `string`, which is runtime-managed, §28.9) or an enum. Any
-//     element expression is admitted.
-//   * BORROWED-REFERENCE slot — a class or interface type. The element must
-//     be `null` or an unmarked NAMED BINDING (a local or a parameter) whose
-//     own static type is a class or interface: §28.3.4 classifies that read
-//     Borrowed, and §15.4 says "borrowed elements ... are never members and
-//     are never freed with it". Every other form (member, indexer and call
-//     results, `new`, `move`, `!`, `??`, conditionals, bind atoms, slices,
-//     nested literals, a record boxed into an interface slot) is declined.
-//   * every other slot type (`Object`, records, choices, inline arrays,
-//     function types, builtin collections, spans, bare type parameters) is
-//     declined, whether the literal is empty or not.
-//
-// An OWNING-family head (`OwningArray<T>` …) consumes its elements (§15.4:
-// "the literal's element expressions must produce owned values"), so it
-// qualifies only when the literal is EMPTY.
-// per §15.4, §28.3.4, §28.9, v0.357, #7980, #2699
-enum class LiteralSlotKind { Value, BorrowedReference, Declined };
-
+// A DECLARED class or interface type (a synthetic builtin TypeSymbol has no
+// declaring module and is not one).
 bool isDeclaredClassOrInterfaceType(const sema::TypeRef* t) {
     if (!t || t->kind != sema::TypeRef::Kind::Named || !t->declaration)
         return false;
@@ -169,62 +128,16 @@ bool isDeclaredClassOrInterfaceType(const sema::TypeRef* t) {
            d->kind == ast::TypeDeclKind::Interface;
 }
 
-LiteralSlotKind classifyLiteralSlot(const sema::TypeRef* t) {
-    if (!t) return LiteralSlotKind::Declined;
-    if (t->kind == sema::TypeRef::Kind::Primitive)
-        return (t->primitive != sema::PrimitiveType::Object &&
-                t->primitive != sema::PrimitiveType::None)
-                   ? LiteralSlotKind::Value
-                   : LiteralSlotKind::Declined;
-    if (t->kind != sema::TypeRef::Kind::Named || !t->declaration)
-        return LiteralSlotKind::Declined;
-    if (t->declaration->kind == ast::TypeDeclKind::Enum)
-        return LiteralSlotKind::Value;
-    if (isDeclaredClassOrInterfaceType(t))
-        return LiteralSlotKind::BorrowedReference;
-    return LiteralSlotKind::Declined;
-}
-
-bool collectionLiteralIsProvablyFlat(const ast::CollectionLiteralExpr& lit,
-                                     const sema::TypeRef& produced,
-                                     const sema::SemaContext& ctx) {
-    // The slot types: a `["k": v]` literal fills K from `keys` and V from
-    // `elements`; an element-list literal fills its head's one element type.
-    // An EMPTY literal (`[]`, never `isDict`) fills neither, whatever the
-    // head's arity — only its slot types are vetted, just below.
-    const sema::TypeRef* keySlot = nullptr;
-    const sema::TypeRef* elementSlot = nullptr;
-    if (produced.genericArgs.empty()) return false;
-    if (lit.isDict) {
-        if (produced.genericArgs.size() != 2) return false;
-        keySlot = produced.genericArgs[0];
-        elementSlot = produced.genericArgs[1];
-    } else if (!lit.elements.empty() || !lit.keys.empty()) {
-        if (produced.genericArgs.size() != 1) return false;
-        elementSlot = produced.genericArgs[0];
-    }
-    for (const sema::TypeRef* slot : produced.genericArgs)
-        if (classifyLiteralSlot(slot) == LiteralSlotKind::Declined)
-            return false;
-    if (common::isOwningPrefixedName(produced.headName()))
-        return lit.elements.empty() && lit.keys.empty();
-    auto admitted = [&](const ast::Expr* x, const sema::TypeRef* slot) -> bool {
-        if (!x || !slot) return false;
-        if (classifyLiteralSlot(slot) == LiteralSlotKind::Value) return true;
-        if (dynamic_cast<const ast::NullLiteralExpr*>(x)) return true;
-        const auto* id = dynamic_cast<const ast::IdentifierExpr*>(x);
-        if (!id) return false;
-        const sema::Symbol* sym = ctx.exprSymbol(*id);
-        if (!dynamic_cast<const sema::LocalSymbol*>(sym) &&
-            !dynamic_cast<const sema::ParameterSymbol*>(sym))
-            return false;
-        return isDeclaredClassOrInterfaceType(ctx.exprType(*id));
-    };
-    for (const auto& e : lit.elements)
-        if (!admitted(e.get(), elementSlot)) return false;
-    for (const auto& k : lit.keys)
-        if (!admitted(k.get(), keySlot)) return false;
-    return true;
+// §8.6 / §28.3.4: is this slot one where a VALUE-typed element is BOXED —
+// an `Object` slot or an interface slot (a class element is an UPCAST there,
+// not a box)?
+bool slotBoxesValueTypedElements(const sema::TypeRef* slot) {
+    if (!slot) return false;
+    if (slot->kind == sema::TypeRef::Kind::Primitive)
+        return slot->primitive == sema::PrimitiveType::Object;
+    if (slot->kind != sema::TypeRef::Kind::Named || !slot->declaration)
+        return false;
+    return slot->declaration->kind == ast::TypeDeclKind::Interface;
 }
 }  // namespace
 
@@ -8232,7 +8145,101 @@ void MethodOwnership::checkCoalesceMeetMixed(const ast::BinaryExpr& be) {
            "equalize by statement");
 }
 
-// narrow #7980 (§28.3.3 / §28.3.4 / §15.4, v0.357): is `sym` a `var` local
+// fix #8498 (§15.4 / §28.3.4, v0.359): is this literal ELEMENT a fresh node
+// of the literal's aggregate — i.e. a node the compiler must free together
+// with the container?
+//
+// §15.4's literal-tree rule (quoted at the old
+// `collectionLiteralIsProvablyFlat` site, above): "The fresh nodes of a
+// collection literal — nested literal
+// nodes, fresh producer elements (`new` expressions and `owned`-returning
+// calls in element position), and any element expression whose arm-meet
+// classification is owned ... — form an aggregate per maximal borrowing-family
+// subtree."
+//
+// The three member kinds, read off §28.3.4's producers table (the SAME
+// classification the literal's own state comes from):
+//
+//   * a NESTED LITERAL is a fresh node whatever its own classification is —
+//     a collection literal has no standalone type (§15.4: "A collection
+//     literal has no standalone type"), so `producerState` cannot see it;
+//   * a FRESH PRODUCER element — `new T(...)`, an `owned`-returning call, a
+//     marked `move x` / `owned x`, `x!` over a fresh producer, an owned `??`
+//     or `if` meet, a bind atom with an owned body — is an Owned producer
+//     (§28.3.4) and a fresh node of the tree;
+//   * a §8.6 BOX — a value-typed element in an `Object` / interface slot —
+//     is a fresh heap node the container co-owns (codegen's box-release
+//     thunk, the #2791 fix), so it is a member too.
+//
+// Everything else is a value, a copy or a BORROW, and §15.4 says of those:
+// "borrowed elements ... are never members and are never freed with it" — the
+// container's own free covers them.
+//
+// per §15.4, §28.3.4, §8.6, v0.359, #8498
+bool MethodOwnership::literalElementIsAggregateMember(const ast::Expr* x,
+                                                      const sema::TypeRef* slot) {
+    if (!x) return false;
+    // A nested literal is a fresh node of the tree (§15.4) — the literal's own
+    // classification is unreadable (it has no standalone type).
+    if (dynamic_cast<const ast::CollectionLiteralExpr*>(x)) return true;
+    // §28.3.4's producers table: the element's OWN classification.
+    if (producerState(*x) == OwnershipState::Owned) return true;
+    // §8.6: a value-typed element in an `Object` / interface slot is BOXED —
+    // a fresh heap node the container co-owns.
+    if (slotBoxesValueTypedElements(slot)) {
+        // A `null` literal has no value to own (§28.3.4's null row).
+        if (dynamic_cast<const ast::NullLiteralExpr*>(x)) return false;
+        // A class / interface element is an UPCAST into the slot, not a box.
+        const sema::TypeRef* srcTy = ctx_.exprType(*x);
+        if (srcTy && isDeclaredClassOrInterfaceType(srcTy)) return false;
+        return true;
+    }
+    return false;
+}
+
+// fix #8498 (§15.4 literal-tree ownership rule, §28.3.4, v0.359): is this
+// collection literal's tree FREE of AGGREGATE MEMBERS — the fresh nodes
+// §15.4's literal-tree rule puts under the tree's owner's obligation?
+//
+// §15.4: "The fresh nodes of a collection literal — nested literal nodes,
+// fresh producer elements (`new` expressions and `owned`-returning calls in
+// element position), and any element expression whose arm-meet classification
+// is owned ... — form an aggregate per maximal borrowing-family subtree. Each
+// aggregate is owned by whatever owns its subtree's root: ... an `owned`
+// parameter or return through which the container transfers". That transfer
+// is #2699's unfinished stage-2 work: `Take([new Pt(3)])` (the literal passed
+// straight into an `owned Array<…>` parameter) compiles today and leaks every
+// interior node. A literal LOCAL that may carry such a node must therefore
+// not become movable ahead of #2699, and neither may its displaced tree be
+// treated as covered by §28.7's drop-on-overwrite.
+//
+// The test is the SPEC's, not a whitelist of element FORMS. The narrow #7980
+// whitelist (`collectionLiteralIsProvablyFlat`) keyed on the SLOT TYPE and on
+// the element's SYNTAX (it admitted only `null` and an unmarked named binding
+// in a class/interface slot), so it declined shapes §28.3.4 classifies Owned
+// although no fresh node is involved at all — a member read, an indexer read,
+// a call result, a cast (`[b.f]`, `[xs[0]]`, `[C.Peek()]`, `[o as Pt]`), a
+// record-typed or builtin-collection-typed slot, and a NON-EMPTY owning-family
+// literal (§15.4 resolution 3: the owning slot CONSUMES the element, so it
+// leaves the aggregate at construction).
+//
+// What decides it is the element's OWNERSHIP CLASSIFICATION (§28.3.4's
+// producers table), which is the SAME classification the state of the literal
+// itself comes from: an element that is a fresh producer (`new`, an
+// `owned`-returning call, a marked `move x`, `x!` of a fresh producer, an
+// owned `??` / `if` meet, a bind atom with an owned body) or a nested literal
+// is a fresh node of the tree; every other element is a value, a copy or a
+// BORROW (§15.4: "borrowed elements ... are never members and are never freed
+// with it"), and the container's own free covers it.
+//
+// A §8.6 BOX is a fresh node too: a value-typed element in an `Object` /
+// interface slot is boxed into a heap node the container co-owns (codegen's
+// box-release thunk), so it is a member — and its release through an `owned`
+// sink is #7298's, not this fix's.
+//
+// per §15.4, §28.3.4, §8.6, v0.359, #7980, #8498, #2699
+
+// fix #8498 (§28.3.3 / §28.3.4 / §15.4, v0.359): is `sym` a `var` local
 // whose collection-literal initializer this pass records as an OWNED producer
 // (§28.3.4: "Collection literal ... targeting a reference type ... | Owned")?
 //
@@ -8240,13 +8247,21 @@ void MethodOwnership::checkCoalesceMeetMixed(const ast::BinaryExpr& be) {
 // scope-exit obligation arms (`run`) and §28.7's drop-on-overwrite coverage
 // (`localDropOnOverwriteCovered`) — so no reader can treat as Owned a literal
 // local another reader left Borrowed. It holds when the declared type is a
-// heap-collection head (`ownedCollectionLiteralProducedType`), the literal is
-// provably flat (`collectionLiteralIsProvablyFlat`), and no element / key /
-// value type is borrow-bearing at any depth (the #5847 holders; see
-// `handleLocalDecl`).
-// per §28.3.3, §28.3.4, §15.4, §9.7, v0.357, #7980
+// heap-collection head (`ownedCollectionLiteralProducedType`), no element /
+// key / value type is borrow-bearing at any depth (the #5847 holders; see
+// `handleLocalDecl`), and the literal's tree carries no AGGREGATE MEMBER
+// (`literalElementIsAggregateMember`) — the fresh nodes whose release path
+// through an `owned` sink is #2699's unfinished stage 2.
+//
+// An OWNING-family head (`OwningArray<T>` …) CONSUMES its elements (§15.4:
+// "the literal's element expressions must produce owned values"; resolution 3:
+// "an element consumed by an owned ingress position inside the literal leaves
+// the aggregate at construction"), so its literal has no member and is
+// movable — the collection's own cascade frees the elements.
+//
+// per §28.3.3, §28.3.4, §15.4, §9.7, v0.359, #7980, #8498, #2699
 bool MethodOwnership::isOwnedStateCollectionLiteralLocal(
-    const sema::Symbol* sym) const {
+    const sema::Symbol* sym) {
     const auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym);
     if (!ls) return false;
     // LOCALDECL-ONLY: a `const` local binds values and borrows that carry no
@@ -8258,7 +8273,6 @@ bool MethodOwnership::isOwnedStateCollectionLiteralLocal(
     const sema::TypeRef* produced =
         ownedCollectionLiteralProducedType(ld->initializer.get(), ls->declType);
     if (!lit || !produced) return false;
-    if (!collectionLiteralIsProvablyFlat(*lit, *produced, ctx_)) return false;
     std::function<bool(const sema::TypeRef*)> holdsBorrow =
         [&](const sema::TypeRef* t) -> bool {
         if (!t) return false;
@@ -8266,7 +8280,30 @@ bool MethodOwnership::isOwnedStateCollectionLiteralLocal(
             if (isBorrowBearingRecordOrSpan(ga) || holdsBorrow(ga)) return true;
         return false;
     };
-    return !holdsBorrow(produced);
+    if (holdsBorrow(produced)) return false;
+    // §15.4 resolution 3: an OWNING-family target consumes its elements into
+    // its own owned slots, so the literal's tree has no aggregate member.
+    if (common::isOwningPrefixedName(produced->headName())) return true;
+    // The slot types: a `["k": v]` literal fills K from `keys` and V from
+    // `elements`; an element-list literal fills its head's one element type.
+    // An EMPTY literal (`[]`, never `isDict`) fills neither, whatever the
+    // head's arity — and then carries no member either.
+    const sema::TypeRef* keySlot = nullptr;
+    const sema::TypeRef* elementSlot = nullptr;
+    if (produced->genericArgs.empty()) return false;
+    if (lit->isDict) {
+        if (produced->genericArgs.size() != 2) return false;
+        keySlot = produced->genericArgs[0];
+        elementSlot = produced->genericArgs[1];
+    } else if (!lit->elements.empty() || !lit->keys.empty()) {
+        if (produced->genericArgs.size() != 1) return false;
+        elementSlot = produced->genericArgs[0];
+    }
+    for (const auto& e : lit->elements)
+        if (literalElementIsAggregateMember(e.get(), elementSlot)) return false;
+    for (const auto& k : lit->keys)
+        if (literalElementIsAggregateMember(k.get(), keySlot)) return false;
+    return true;
 }
 
 bool MethodOwnership::localDropOnOverwriteCovered(const sema::Symbol* sym) {
@@ -9514,15 +9551,22 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
         // obligation arms in `run`.
         // per §28.3, §15.4, §28.8, v0.350, #7980
         //
-        // narrow #7980 (§15.4, §28.3.4, v0.357): the promotion is NARROWER
-        // than §28.3.4's row, which has no element condition. It is applied
-        // only where `isOwnedStateCollectionLiteralLocal` holds (recorded
-        // interpretation, the simplest one that admits no new unsound
-        // program); every other literal local keeps its prior
-        // classification:
-        //   * a literal that is not PROVABLY FLAT
-        //     (`collectionLiteralIsProvablyFlat`, above) — its aggregate's
-        //     transfer through an `owned` sink is #2699's;
+        // fix #8498 (§15.4, §28.3.4, v0.359): the promotion is now as WIDE as
+        // §28.3.4's row, which has no element condition — every annotated
+        // collection-literal local over a heap-collection type is Owned, and
+        // `isOwnedStateCollectionLiteralLocal` (the ONE predicate) decides it
+        // by the spec's own test: the literal's tree carries no AGGREGATE
+        // MEMBER (`literalElementIsAggregateMember`). Every other literal
+        // local keeps its prior classification:
+        //   * a literal whose tree carries an aggregate member — a nested
+        //     literal, a fresh producer element (`new`, an `owned`-returning
+        //     call, a marked `move x`, `x!` of a fresh producer, an owned
+        //     `??` / `if` meet, a bind atom with an owned body) or a §8.6 box
+        //     — because its aggregate's transfer through an `owned` sink is
+        //     #2699's unfinished stage 2: the receiver frees the container,
+        //     not the literal's interior nodes (MEASURED: 3 200 B / 200
+        //     objects leaked over 200 iterations for `var a: Array<IRank> :=
+        //     [new Pt(3)]; Take(move a);` under ASan/LSan);
         //   * a BORROW-BEARING HOLDER (`var spans: Array<Span<byte>> := [];`,
         //     an element / key / value type that is a span or a
         //     borrow-bearing record, at any depth). §9.7 decides a span read
@@ -9532,7 +9576,7 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
         //     `collection_holder_span_escape_5847`'s parameter-sourced rows
         //     red (the `new Array<Span<byte>>()` twin is already rejected
         //     that way, a pre-existing defect filed as #8452).
-        // per §15.4, §9.7, §28.3.4, v0.357, #2699
+        // per §15.4, §9.7, §28.3.4, v0.359, #8498, #2699, #8452
         if (lo.state == OwnershipState::Borrowed &&
             isOwnedStateCollectionLiteralLocal(lsym))
             lo.state = OwnershipState::Owned;
