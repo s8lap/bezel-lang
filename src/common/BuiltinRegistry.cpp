@@ -2802,6 +2802,30 @@ bool builtinParamIsNonNullable(std::string_view typeHead,
     if (member.empty() && (argCount == 1 || argCount == 2) &&
         position < argCount && isBuiltinExceptionName(typeHead))
         return true;
+    // fix #2625 (stdlib §2.7, §7.3, §7.4, §22.6, v0.359): `Random`'s two
+    // `Next` forms declare a NON-nullable `int` — `Next(maxValue: int)` and
+    // `Next(minValue: int, maxValue: int)` (stdlib §2.7) — and the `Random`
+    // class is a BUILT-IN one, so its methods have no MethodSymbol and
+    // `checkCallArity` never bound their arguments: an `int?` argument was
+    // never checked at all. A §7.4-NARROWED read reached the lowering with
+    // its `{i8 hasValue; int}` carrier, and `absRand`'s `CreateICmpSLT` on
+    // that carrier aborted the LLVM verifier ("Both operands to ICmp
+    // instruction are not of the same type!"); the UN-narrowed form was
+    // accepted at all. The §7 nullability gate reads THIS predicate, so
+    // answering it TRUE here is what makes the gate refuse the un-narrowed
+    // argument (§7.3) and publish the narrowed one (§7.4, #7621) — the
+    // shared #6674 unwrap then hands the lowering the `int` it declares.
+    //
+    // §2.7's declaration is transcribed HERE rather than as a table row
+    // because the table's `names` column is the §22.5 name surface, and a
+    // `Random` row would make the named-argument binder claim the head
+    // (`builtinParamNameCandidates`): `Random.Next` is lowered by POSITION
+    // in codegen, so a reordered named argument would be lowered at the
+    // wrong position (#3423's limitation). The question asked here is
+    // NULLABILITY only, and the §31.4 exception rows above answer it the
+    // same way.
+    if (member == "Next" && typeHead == "Random" && position < argCount)
+        return true;
     // A primitive receiver or a static call spelled with its keyword
     // (`int.Parse`, `bool.Parse`) names the same stdlib type as the declared
     // head; fix #7296 (§9.1, v0.344) extended that to the other integer

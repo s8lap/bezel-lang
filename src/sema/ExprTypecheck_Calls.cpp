@@ -32397,11 +32397,16 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
     // `query: T` / `key: K` parameter this helper covers? Borrows the SAME
     // stdlib-§4.x surface the typeCall result-typing branch (L4337+) dispatches
     // on; the only methods included here are those whose declared first or
-    // second parameter is the collection's element/key type. Integer index
-    // params (RemoveAt/PopAt/Insert's `index`), function-typed params
-    // (Sort's comparer, First(pred)), Range params (Slice/AsSpan), and
-    // `owned`/`out`-marked slots are excluded — they are not §7 nullable->
-    // non-nullable conversions.
+    // second parameter is the collection's element/key type. Function-typed
+    // params (Sort's comparer, First(pred)), Range params (Slice/AsSpan's
+    // `r: Range<int>` form), and `owned`/`out`-marked slots are excluded —
+    // they are not §7 nullable->non-nullable conversions.
+    //
+    // The INTEGER INDEX params (RemoveAt/PopAt/Insert's `index`,
+    // IndexOf's `startIndex`, AsSpan's `start`/`length`) were excluded here
+    // on the same grounds, which was WRONG: they declare a non-nullable
+    // `int` and §7 governs them like any other non-nullable target. They
+    // have their own gate — `isIndexPosition`, below (fix #2625).
     auto isItemPosition = [&](std::size_t pos) -> bool {
         // Position-0 item/query/key methods (all collection families).
         if (pos == 0 && (
@@ -32669,9 +32674,109 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
                                    colName == "OwningDictionary")));
     };
 
+    // fix #2625 (§7.4, §22.6, §5.1, §7.3, v0.359; stdlib §4.4, §4.5, §5):
+    // the collection surface's INTEGER INDEX parameters — the positions
+    // `isItemPosition` deliberately leaves alone ("Integer index params
+    // (RemoveAt/PopAt/Insert's `index`) … are excluded — they are not §7
+    // nullable->non-nullable conversions").
+    //
+    // THEY ARE. stdlib §4.4 declares `Array<T>.RemoveAt(index: int)`,
+    // `Array<T>.Insert(index: int, item: T)`, `Array<T>.IndexOf(item: T,
+    // startIndex: int := 0)`, `Array<T>.AsSpan(start: int[, length: int])`
+    // and the `AsReadOnlySpan` twins; stdlib §4.5 declares
+    // `OwningArray<T>.RemoveAt(index: int)`, `OwningArray<T>.Insert(index:
+    // int, owned item: T)` and `OwningArray<T>.PopAt(index: int)`; stdlib §5
+    // declares the lazy tier's `Take(count: int)` / `Skip(count: int)` on
+    // every `IEnumerable<T>`. Every one of those positions is a NON-nullable
+    // `int`, so §5.1 admits an `int?` at it ONLY as the §7.4-NARROWED read
+    // (§22.6: "The argument's static type is its type at the call: a read of
+    // a binding §7.4 has narrowed non-null is of its non-nullable type"), and
+    // an un-narrowed `int?` is NOT admissible there at all (§5.1 lifts a
+    // conversion to the nullable forms only — `int?` never converts to `int`).
+    //
+    // NOTHING checked them, so BOTH spellings reached codegen with the
+    // `{i8 hasValue; int}` carrier intact, and the lowering's `CreateSExt` /
+    // `CreateTrunc` on that carrier aborted the LLVM verifier ("SExt only
+    // operates on integer") — a compile-time ICE on a LEGAL program, and the
+    // same ICE for the ILLEGAL one (the un-narrowed `int?` was accepted at
+    // all). MEASURED on r30-c1 (bc729a887): `Array<T>.RemoveAt(n)`,
+    // `Array<T>.Insert(n, item)`, `OwningArray<T>.RemoveAt(n)`,
+    // `OwningArray<T>.PopAt(n)`, `Array<T>.AsSpan(n[, length])` and
+    // `Array<T>.AsReadOnlySpan(n[, length])` all abort the verifier, and
+    // `Array<T>.IndexOf(item, n)` lowers NOTHING (the #3079 "failed to lower
+    // to a value" warning) — a silent no-op on a legal program.
+    //
+    // THE FIX is the house's own two-step for a built-in parameter: the §7.3
+    // nullability gate (`reportBuiltinArgIfNullable`) refuses an argument
+    // that is still nullable, and the #7621 publish
+    // (`publishNarrowedBuiltinArg`) records the §7.4-NARROWED read so the
+    // shared #6674 unwrap (`Emitter::lowerExpr`) extracts its payload — the
+    // same two steps `checkBuiltinNullableArgs` runs for every other built-in
+    // position. The ORDER matters and is the soundness argument: the publish
+    // is only reached for an argument the gate has already accepted, so the
+    // carrier that arrives at the lowering is always a narrowed read's, whose
+    // payload is the value (§22.6).
+    auto isIndexPosition = [&](std::size_t pos) -> bool {
+        // stdlib §5's lazy tier — `Take(count: int)` / `Skip(count: int)` /
+        // `ElementAt(index: int)` / `ElementAtOrNull(index: int)` at pos 0, on
+        // ANY `IEnumerable<T>` receiver (the §4.4 / §4.5 families included:
+        // the operator surface applies to every `IEnumerable<T>`).
+        if (pos == 0 && (m == "Take" || m == "Skip" || m == "ElementAt" ||
+                         m == "ElementAtOrNull"))
+            return true;
+        // stdlib §4.4 — `Array<T>`.
+        if (colName == "Array")
+            return (pos == 0 && (m == "Insert" || m == "RemoveAt" ||
+                                 m == "AsSpan" || m == "AsReadOnlySpan")) ||
+                   (pos == 1 && (m == "IndexOf" || m == "AsSpan" ||
+                                 m == "AsReadOnlySpan"));
+        // stdlib §4.5 — `OwningArray<T>`.
+        if (colName == "OwningArray")
+            return pos == 0 &&
+                   (m == "Insert" || m == "RemoveAt" || m == "PopAt");
+        return false;
+    };
+
+    // ONE diagnostic per call: a check that has already spoken about THIS call
+    // has the first word (the same discipline `checkBuiltinNullableArgs`
+    // follows — a refused call must not draw a second diagnostic). The §4.9
+    // tier's own refusal of the eager element-access names (`ElementAt` on an
+    // `OwningDictionary`, #9285) is such a call.
+    bool callAlreadyRefused = false;
+    for (const auto& d : ctx_.diagnostics().diagnostics()) {
+        if (d.severity != Severity::Error) continue;
+        if (d.location.line != ce.span.begin.line) continue;
+        if (d.location.offset < ce.span.begin.offset) continue;
+        if (d.location.offset > ce.span.end.offset) continue;
+        callAlreadyRefused = true;
+        break;
+    }
+
     for (std::size_t i = 0; i < ce.args.size(); ++i) {
         const auto& a = ce.args[i];
         if (!a.value || a.isDiscard) continue;
+        // fix #2625 (§7.4, §22.6, §5.1, §7.3, v0.359): the INTEGER INDEX
+        // positions above — a declared non-nullable `int`. The §7.3 gate
+        // refuses an argument that is still nullable; a §7.4-NARROWED read is
+        // admitted and PUBLISHED, so the shared #6674 unwrap hands the
+        // lowering the `int` it declares instead of the `{i8, int}` carrier.
+        if (isIndexPosition(i)) {
+            if (callAlreadyRefused) continue;
+            // §5's operators are declared on `IEnumerable<T>` (stdlib §5), so
+            // the diagnostic names the INTERFACE the operator belongs to, not
+            // the concrete family the receiver happens to be.
+            const bool isLinqIndex = (m == "Take" || m == "Skip" ||
+                                      m == "ElementAt" || m == "ElementAtOrNull");
+            std::string_view diagName =
+                isLinqIndex || colName.empty() ? std::string_view("IEnumerable")
+                                               : colName;
+            reportBuiltinArgIfNullable(
+                a.value.get(),
+                std::string("argument to `") + std::string(diagName) + "<T>." +
+                    std::string(m) + "`");
+            publishNarrowedBuiltinArg(a.value.get());
+            continue;
+        }
         // §22.3: a `ref`/`out`/`owned`/`scoped` modifier aliases or transfers
         // the caller slot under its own rule and is not a §7 nullable->non-
         // nullable conversion; skip the nullability check below. (Conformance
