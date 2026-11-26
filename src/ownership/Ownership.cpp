@@ -8149,8 +8149,7 @@ void MethodOwnership::checkCoalesceMeetMixed(const ast::BinaryExpr& be) {
 // of the literal's aggregate — i.e. a node the compiler must free together
 // with the container?
 //
-// §15.4's literal-tree rule (quoted at the old
-// `collectionLiteralIsProvablyFlat` site, above): "The fresh nodes of a
+// §15.4's literal-tree rule: "The fresh nodes of a
 // collection literal — nested literal
 // nodes, fresh producer elements (`new` expressions and `owned`-returning
 // calls in element position), and any element expression whose arm-meet
@@ -8214,14 +8213,14 @@ bool MethodOwnership::literalElementIsAggregateMember(const ast::Expr* x,
 // treated as covered by §28.7's drop-on-overwrite.
 //
 // The test is the SPEC's, not a whitelist of element FORMS. The narrow #7980
-// whitelist (`collectionLiteralIsProvablyFlat`) keyed on the SLOT TYPE and on
-// the element's SYNTAX (it admitted only `null` and an unmarked named binding
-// in a class/interface slot), so it declined shapes §28.3.4 classifies Owned
-// although no fresh node is involved at all — a member read, an indexer read,
-// a call result, a cast (`[b.f]`, `[xs[0]]`, `[C.Peek()]`, `[o as Pt]`), a
-// record-typed or builtin-collection-typed slot, and a NON-EMPTY owning-family
-// literal (§15.4 resolution 3: the owning slot CONSUMES the element, so it
-// leaves the aggregate at construction).
+// whitelist keyed on the SLOT TYPE and on the element's SYNTAX (it admitted
+// only `null` and an unmarked named binding in a class/interface slot), so it
+// declined shapes §28.3.4 classifies Owned although no fresh node is involved
+// at all — a member read, an indexer read, a call result, a cast (`[b.f]`,
+// `[xs[0]]`, `[C.Peek()]`, `[o as Pt]`), a record-typed or
+// builtin-collection-typed slot, and a NON-EMPTY owning-family literal
+// (§15.4 resolution 3: the owning slot CONSUMES the element, so it leaves the
+// aggregate at construction).
 //
 // What decides it is the element's OWNERSHIP CLASSIFICATION (§28.3.4's
 // producers table), which is the SAME classification the state of the literal
@@ -8238,6 +8237,41 @@ bool MethodOwnership::literalElementIsAggregateMember(const ast::Expr* x,
 // sink is #7298's, not this fix's.
 //
 // per §15.4, §28.3.4, §8.6, v0.359, #7980, #8498, #2699
+
+// fix #8498 (§28.3.4's producers table / §28.11's element-slot policy /
+// §15.4 resolution 3, v0.359): can an OWNING-family slot CONSUME this
+// element — i.e. does the collection take responsibility for disposing it?
+//
+// The owning family's element type is a CLASS type (the owning heads declare
+// `where T: class` — stdlib §4.2 / §14.4; a value-typed element is rejected
+// at the instantiation site, #1327), so an element in an owned slot is
+//
+//   * `null` — no value to own (§28.3.4's null row);
+//   * an OWNED producer — `new T(...)`, an `owned`-returning call, a marked
+//     `move x`, `x!` over a fresh producer, an owned `??` / `if` meet, a
+//     nested literal — which the slot consumes (§28.3.4's producers table;
+//     §15.4 resolution 3: "an element consumed by an owned ingress position
+//     inside the literal leaves the aggregate at construction"). The
+//     collection's own cascade frees it exactly once.
+//
+// and NOTHING else. Every other element expression is a BORROW of a value
+// owned elsewhere — a member read, an indexer read, a call result, a cast,
+// or an UNMARKED named owned local (§28.3.4's storage rows; K3.13: an
+// unmarked owned-local read is a borrow of the binding). An owned ingress
+// position does not consume a borrow, and the owning collection's cascade
+// frees every element it holds — so such an element would be freed twice,
+// by its owner and by the collection (#9383). The literal therefore keeps
+// the pre-#8498 Borrowed classification, and its transfer into an `owned`
+// sink is still rejected with §28.8's diagnostic.
+//
+// per §28.3.4, §15.4, §28.11, §28.8, v0.359, #8498, #9383
+bool MethodOwnership::owningSlotConsumes(const ast::Expr* x) {
+    if (!x) return false;
+    // `null` has no value to own (§28.3.4's null row).
+    if (dynamic_cast<const ast::NullLiteralExpr*>(x)) return true;
+    // An OWNED producer — the slot consumes it.
+    return producerState(*x) == OwnershipState::Owned;
+}
 
 // fix #8498 (§28.3.3 / §28.3.4 / §15.4, v0.359): is `sym` a `var` local
 // whose collection-literal initializer this pass records as an OWNED producer
@@ -8257,7 +8291,13 @@ bool MethodOwnership::literalElementIsAggregateMember(const ast::Expr* x,
 // "the literal's element expressions must produce owned values"; resolution 3:
 // "an element consumed by an owned ingress position inside the literal leaves
 // the aggregate at construction"), so its literal has no member and is
-// movable — the collection's own cascade frees the elements.
+// movable — the collection's own cascade frees the elements. That is the
+// owning slot's half of the rule, and it holds only where the slot really
+// consumes the element: `owningSlotConsumes` — an owned ingress position
+// consumes `null` and an OWNED producer, and NOTHING else (§28.3.4's
+// producers table; §28.11's element-slot policy). A borrow the slot does not
+// consume stays a borrow, and the collection's cascade would free it a
+// second time.
 //
 // per §28.3.3, §28.3.4, §15.4, §9.7, v0.359, #7980, #8498, #2699
 bool MethodOwnership::isOwnedStateCollectionLiteralLocal(
@@ -8281,9 +8321,6 @@ bool MethodOwnership::isOwnedStateCollectionLiteralLocal(
         return false;
     };
     if (holdsBorrow(produced)) return false;
-    // §15.4 resolution 3: an OWNING-family target consumes its elements into
-    // its own owned slots, so the literal's tree has no aggregate member.
-    if (common::isOwningPrefixedName(produced->headName())) return true;
     // The slot types: a `["k": v]` literal fills K from `keys` and V from
     // `elements`; an element-list literal fills its head's one element type.
     // An EMPTY literal (`[]`, never `isDict`) fills neither, whatever the
@@ -8299,8 +8336,28 @@ bool MethodOwnership::isOwnedStateCollectionLiteralLocal(
         if (produced->genericArgs.size() != 1) return false;
         elementSlot = produced->genericArgs[0];
     }
-    for (const auto& e : lit->elements)
-        if (literalElementIsAggregateMember(e.get(), elementSlot)) return false;
+    // §15.4 resolution 3 / §28.11's element-slot policy: an OWNING-family
+    // target CONSUMES its elements into its own owned slots, so its literal
+    // carries no aggregate member — but only where the slot really consumes
+    // the element (`owningSlotConsumes`). An owned ingress position does NOT
+    // consume a borrow: the owning collection's cascade frees every element
+    // it holds, so a borrowed element (a member read, an indexer read, a call
+    // result, a cast, or an unmarked named owned local) would be freed twice
+    // — by its owner and by the collection. Such a literal keeps the
+    // pre-#8498 Borrowed classification, so the transfer into an `owned`
+    // sink is still rejected with §28.8's diagnostic.
+    //
+    // An owning DICTIONARY owns its VALUES, not its KEYS (stdlib §4.9), so
+    // the key slot is a NOT-owned slot in every family and keeps the
+    // aggregate-member rule.
+    if (common::isOwningPrefixedName(produced->headName())) {
+        for (const auto& e : lit->elements)
+            if (!owningSlotConsumes(e.get())) return false;
+    } else {
+        for (const auto& e : lit->elements)
+            if (literalElementIsAggregateMember(e.get(), elementSlot))
+                return false;
+    }
     for (const auto& k : lit->keys)
         if (literalElementIsAggregateMember(k.get(), keySlot)) return false;
     return true;

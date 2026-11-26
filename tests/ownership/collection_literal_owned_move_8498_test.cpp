@@ -26,20 +26,35 @@
 //   §15.4, resolution 3: "an element consumed by an owned ingress position
 //   inside the literal leaves the aggregate at construction" — an
 //   owning-family literal's elements are consumed by the collection's own
-//   owned slots, so such a literal carries no aggregate member.
+//   owned slots, so such a literal carries no aggregate member. The
+//   consuming half is §28.11's element-slot policy: an OWNED slot consumes
+//   `null` and an Owned producer (§28.3.4's producers table) and NOTHING
+//   else — a borrow (a member read, an indexer read, a call result, a cast,
+//   or an unmarked named owned local) stays a borrow, and the owning
+//   collection's cascade frees every element it holds.
 //
 // => A literal local whose tree carries NO aggregate member — every element is
 // a value, a copy or a BORROW — is Owned, and `move a` may take it. A literal
 // whose tree DOES carry a member (a nested literal, a fresh producer element,
 // a §8.6 box) keeps the pre-#8498 classification: its aggregate's release
 // through an `owned` sink is #2699's unfinished stage 2 (the receiver frees the
-// container, not the literal's interior nodes).
+// container, not the literal's interior nodes). An OWNING-family literal is
+// Owned only where its owned slot really consumes the element; a borrow in
+// such a slot keeps the pre-#8498 BORROWED classification.
 //
 // ORACLES. The accept rows use `runAotChecked` (compiled, linked, run; the
 // ASan leg runs under BEZEL_AOT_FORCE_SANITIZE=address). On the pre-fix
 // compiler every row below is RED: the program is rejected at compile time
 // with §28.8's borrow diagnostic. The rows repeat the transfer 200 times so a
 // per-iteration leak of the moved literal is visible to LeakSanitizer.
+//
+// The two OWNING-FAMILY rows at the end are the boundary controls of this
+// suite: they pin the shapes the owning family's owned slot does NOT consume
+// (a borrow element and an unmarked owned local), which the pre-#8498
+// compiler already refused and the tip `22c967f00` admitted (compiling, then
+// a heap-use-after-free under ASan). They use `runAot` — the program must be
+// REFUSED, so there is no binary to check — and assert §28.8's diagnostic
+// text.
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
@@ -47,6 +62,9 @@
 
 #include <string>
 
+using bezel::test::diagnosticMessageContains;
+using bezel::test::failedAtCompileTimeWithRealLocation;
+using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -336,4 +354,85 @@ BEZEL_TEST(ownership_collection_literal_owned_move_8498,
         "    return 0; "));
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("200\n"));
+}
+
+// The OWNING-FAMILY half, shape 1: a BORROW element in an OWNED slot
+// (§28.11's element-slot policy / §28.3.4's storage rows, v0.359). An owning
+// collection's cascade frees EVERY element it holds, and an owned ingress
+// position does not consume a borrow (§28.3.4: "Field access `obj.f` where
+// `f` is `owned` | Borrowed (source: `obj`)") — so the borrowed element would
+// be freed twice: by its owner (`b`) and by the collection.
+//
+// The literal local therefore keeps the pre-#8498 BORROWED classification and
+// the transfer is refused with §28.8's diagnostic — exactly as on the base.
+//
+// RED on the tip `22c967f00`: the owning-family branch of
+// `isOwnedStateCollectionLiteralLocal` returned true for EVERY owning-family
+// literal, so this program compiled and the transfer was a heap-use-after-free
+// under ASan.
+BEZEL_TEST(ownership_collection_literal_owned_move_8498,
+           owning_family_borrow_element_literal_moved_spec_28_8) {
+    auto r = runAot(program(
+        "interface IRank method Rank(): int; end IRank; "
+        "class Pt: IRank "
+        "  public v: int; "
+        "  public constructor(v: int) this.v := v; end constructor; "
+        "  public method Rank(): int return v; end Rank; "
+        "end Pt; "
+        "class Box "
+        "  public owned f: Pt?; "
+        "  public constructor() this.f := null; end constructor; "
+        "end Box; ",
+        "  public static method Take(x: owned OwningArray<Pt>): int "
+        "    using var hold := move x; "
+        "    return hold.Count; "
+        "  end Take; ",
+        "    var i := 0; var acc := 0; "
+        "    while i < 200 do "
+        "      var b := new Box(); "
+        "      b.f := new Pt(3); "
+        "      var arr: OwningArray<Pt> := [b.f!]; "
+        "      acc := acc + Take(move arr); "
+        "      i := i + 1; "
+        "    end while; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "));
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "a borrow cannot be passed where an `owned` value is required"));
+}
+
+// The OWNING-FAMILY half, shape 2: an UNMARKED named owned local in an OWNED
+// slot (§28.3.4's owned-local-read row / K3.13, v0.359). An unmarked read of
+// an owned local is a BORROW of the binding; the owning slot does not consume
+// it, and the collection's cascade frees it — so the local's own scope-end
+// free and the collection's free dispose the same object twice.
+//
+// The literal local therefore keeps the pre-#8498 BORROWED classification and
+// the transfer is refused with §28.8's diagnostic — exactly as on the base.
+//
+// RED on the tip `22c967f00`: the owning-family branch of
+// `isOwnedStateCollectionLiteralLocal` returned true for EVERY owning-family
+// literal, so this program compiled and the transfer was a heap-use-after-free
+// under ASan.
+BEZEL_TEST(ownership_collection_literal_owned_move_8498,
+           owning_family_unmarked_owned_local_element_moved_spec_28_8) {
+    auto r = runAot(program(
+        kRankTypes,
+        "  public static method Take(x: owned OwningArray<Pt>): int "
+        "    using var hold := move x; "
+        "    return hold.Count; "
+        "  end Take; ",
+        "    var i := 0; var acc := 0; "
+        "    while i < 200 do "
+        "      var p := new Pt(1); "
+        "      var arr: OwningArray<Pt> := [p]; "
+        "      acc := acc + Take(move arr); "
+        "      i := i + 1; "
+        "    end while; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "));
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "a borrow cannot be passed where an `owned` value is required"));
 }

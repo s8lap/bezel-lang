@@ -5192,6 +5192,12 @@ private:
     // a §8.6 box. Definition and rationale: Ownership.cpp.
     bool literalElementIsAggregateMember(const ast::Expr* x,
                                           const sema::TypeRef* slot);
+    // fix #8498 (§28.3.4 / §28.11 / §15.4 resolution 3, v0.359): true when an
+    // OWNING-family slot CONSUMES the literal element `x` — `null` or an
+    // Owned producer (§28.3.4's producers table). A borrow is not consumed,
+    // and the owning collection's cascade would free it twice. Definition and
+    // rationale: Ownership.cpp.
+    bool owningSlotConsumes(const ast::Expr* x);
 
     // True when `sym` is a tracked local currently in the Owned state — the
     // scope-bound discharge obligation that a borrow may not outlive. Used by
