@@ -332,7 +332,7 @@ end Program;
     expectOut(src, "True\n1\nFalse\nFalse\n1\nTrue\n0\nFalse\n0\n");
 }
 
-// stdlib §4.20: iteration is insertion-ordered "exactly as `Dictionary`
+// stdlib §4.20 / §4.8: iteration is insertion-ordered "exactly as `Dictionary`
 // (§4.8)"; stdlib §4.8: "Removing a key and re-adding it places it at the end
 // of the iteration order". a, b, c; Remove(a); Increment(a) gives b, c, a with
 // a at 1.
@@ -406,7 +406,7 @@ end Program;
     expectOut(src, "0\n0\n2\n6\n");
 }
 
-// stdlib §4.20: "iteration is **insertion-ordered**, exactly as `Dictionary`
+// stdlib §4.20 / §4.8: "iteration is **insertion-ordered**, exactly as `Dictionary`
 // (§4.8)". Corpus twin: l4_20_0005 (b then a).
 BEZEL_TEST(counter_spec_4_20_8472, spec_4_20_iteration_is_insertion_ordered) {
     const std::string src = R"BZL(module A13;
@@ -606,7 +606,7 @@ end Program;
     expectOut(src, "2\n1\n0\n2\n");
 }
 
-// stdlib §4.20: "the key regime is `Dictionary`'s (class-typed keys are
+// stdlib §4.20 / §4.8: "the key regime is `Dictionary`'s (class-typed keys are
 // borrows)"; spec §8.3 table: a class's default `Equals` is reference
 // equality. w1 is counted twice, w2 once; a third widget never counted is
 // absent. Both widgets are declared before the tally, so the stored borrows do
@@ -707,7 +707,7 @@ end Program;
     expectOut(src, "2\n1\n");
 }
 
-// stdlib §1 "Key membership is `Contains(key)`" (v0.360): `ContainsKey` "is
+// stdlib §1 / §4.8 "Key membership is `Contains(key)`" (v0.360): `ContainsKey` "is
 // the inherited .NET alias ... and is not minted on new types — `Counter<K>`
 // (§4.20) declares `Contains` alone". Calling `ContainsKey` on a Counter is
 // rejected as an unknown member.
