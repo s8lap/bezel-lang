@@ -737,6 +737,11 @@ private:
     // types per A.3 / A.4; sema rejects the static-class+base-shape
     // combination here.
     void checkStaticClassInheritance();
+    // §31.4 *Who may conform* (v0.360, #8416): only an `Exception`-derived
+    // class outside the `OperationCanceledException` tree may list the
+    // failure marker `IFailure`, or an interface extending it; an interface
+    // may extend it. Reported at the declaration.
+    void checkFailureMarkerConformance();
     void checkStaticIndexers();  // §23.5: static indexers are not supported
     // fix #2758 (§23.5, v0.241): "Indexer parameters may not declare default
     // values" — the declaration-side premise of the positional-only index-

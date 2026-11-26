@@ -839,6 +839,9 @@ void Resolver::run(const ast::SourceFile& src) {
     // after type resolution populates it (it does — every preceding
     // type-resolution pass has finished by here).
     checkStaticClassInheritance();
+    // §31.4 *Who may conform* (#8416): walks the resolved base lists, so it
+    // runs with checkStaticClassInheritance, after type resolution.
+    checkFailureMarkerConformance();
     // fix #3100 (§19.6 / §11.7, v0.254): a `closed` class whose hierarchy
     // has a non-public concrete subclass makes the cross-module
     // exhaustiveness guarantee unsound (the leaf is invisible to importers

@@ -4540,6 +4540,69 @@ void Resolver::checkStaticClassInheritance() {
     });
 }
 
+// §31.4 *Who may conform* (v0.360, #8416), verbatim: "Only an
+// `Exception`-derived class: a record, an enum, a choice, or a class outside
+// the `Exception` family that lists `IFailure`, or an interface extending it,
+// is a compile error at the declaration. … And a class with
+// `OperationCanceledException` in its base chain may not implement it: listing
+// `IFailure`, or an interface extending it, on such a class is a compile error
+// at the declaration … An interface may extend `IFailure`; both restrictions
+// then bind its implementers."
+//
+// The marker is recognised by IDENTITY with the synthesized built-in symbol
+// (`isSynthesizedBuiltinInterface`), never by name, so a program's own
+// `interface IFailure` (§2.3 shadowing) is an ordinary interface here. Only a
+// type's OWN declared bases are inspected: a class that inherits the marker
+// through a class base is either legal or its ancestor already reported.
+void Resolver::checkFailureMarkerConformance() {
+    if (!ctx_.module()) return;
+    // Does the declared base `b` bring in the built-in marker — is it the
+    // marker, or an interface that extends it (transitively)?
+    std::function<bool(const TypeSymbol*, unsigned)> reachesMarker =
+        [&](const TypeSymbol* b, unsigned depth) -> bool {
+        if (!b || depth > 64u) return false;
+        if (b->isSynthesizedBuiltinInterface && b->name == "IFailure")
+            return true;
+        if (b->kind != ast::TypeDeclKind::Interface) return false;
+        for (const TypeSymbol* bb : b->baseTypes)
+            if (bb != b && reachesMarker(bb, depth + 1)) return true;
+        return false;
+    };
+    forEachTypeAndNested([&](TypeSymbol* t) {
+        if (t->kind == ast::TypeDeclKind::Interface) return;  // may extend it
+        bool lists = false;
+        for (const TypeSymbol* b : t->baseTypes)
+            if (b != t && reachesMarker(b, 0)) { lists = true; break; }
+        if (!lists) return;
+        const std::string name(t->name);
+        std::string_view exBase = builtinExceptionBaseOf(t);
+        if (t->kind != ast::TypeDeclKind::Class || exBase.empty()) {
+            const char* what = t->kind == ast::TypeDeclKind::Record ? "record"
+                             : t->kind == ast::TypeDeclKind::Enum   ? "enum"
+                             : t->kind == ast::TypeDeclKind::Choice ? "choice"
+                             : "class outside the `Exception` family";
+            ctx_.diagnostics().report(
+                Severity::Error, t->declLoc,
+                std::string("`") + name + "` cannot implement the failure "
+                "marker `IFailure`: only an Exception-derived class may list "
+                "`IFailure`, or an interface extending it, and `" + name +
+                "` is a " + what + " (§31.4)");
+            return;
+        }
+        unsigned guard = 0;
+        for (std::string_view cur = exBase; !cur.empty() && guard < 64u;
+             ++guard, cur = common::builtinExceptionParentOf(cur)) {
+            if (cur != "OperationCanceledException") continue;
+            ctx_.diagnostics().report(
+                Severity::Error, t->declLoc,
+                std::string("`") + name + "` cannot implement the failure "
+                "marker `IFailure`: it has `OperationCanceledException` in "
+                "its base chain, and cancellation is never a failure (§31.4)");
+            return;
+        }
+    });
+}
+
 // §23.5 (#747 R42): static indexers are not supported — in ANY class or record,
 // not only static classes. A `static` indexer was silently accepted and then
 // miscompiled (the access lowered to garbage). Reject it at the declaration.
