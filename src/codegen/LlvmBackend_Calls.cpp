@@ -9447,6 +9447,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // kind, so the arms below keep their pre-#8584 choices.
             llvm::Function* recordCmpFn =
                 buildRecordSortComparator(elemTRResolved);
+            // fix #8652 (spec §10.5 *Ordering*, stdlib §4.4 / §2.8, v0.360): an
+            // ENUM element that declares a `CompareTo` is ranked by THAT member
+            // — the enum analogue of the record arm above, which an enum never
+            // reaches (the probe above requires `TypeDeclKind::Class`, and the
+            // record builder requires `TypeDeclKind::Record`). Null for every
+            // other element kind, so the arms below keep their pre-#8652
+            // choices.
+            llvm::Function* enumCmpFn =
+                buildEnumCompareToThunk(elemTRResolved);
             // fix #2768 (stdlib §4.4/§2.8, spec §14.2, v0.240): an INTERFACE
             // element `IFoo: IComparable<IFoo>` is neither a Class (so
             // classCompareMs stays null) nor a string, yet it lowers to
@@ -9592,6 +9601,23 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // FIRST `int`-shaped field — so the elements were ranked by
                 // that field instead of by `CompareTo`.
                 cmpFn = recordCmpFn;
+            } else if (enumCmpFn) {
+                // fix #8652 (spec §10.5 *Ordering*, stdlib §4.4 / §2.8,
+                // v0.360): an ENUM element is ranked by its OWN `CompareTo` —
+                // the enum analogue of the record arm above. The thunk's `a`/
+                // `b` are pointers to the ELEMENT SLOT, which holds the
+                // enum's underlying integer INLINE (§10.3, CG24/CG30), so
+                // `this` is the enum VALUE and `other` is the other element's
+                // value.
+                //
+                // Without this arm the order fell through to `bz$intcmp`,
+                // which loads an i32 out of the element SLOT — for an enum
+                // that slot IS the ORDINAL — so the elements were ranked by
+                // their ORDINAL and the enum's `CompareTo` was never called
+                // (MEASURED on the base: an enum whose `CompareTo` reverses
+                // the ordinal order sorted `012`, where §4.4 requires the
+                // order `CompareTo` defines).
+                cmpFn = enumCmpFn;
             } else if (isStringElem) {
                 // fix #4495 (stdlib §9.6 + spec §4.6, v0.306): this thunk used
                 // to extract each element's raw `.data` pointer and call plain
@@ -9649,9 +9675,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         buildPrimitiveSortComparator(elemTRResolved)) {
                     cmpFn = primCmp;
                 } else {
-                    // Not a primitive this builder orders (a user RECORD
-                    // or an ENUM element): the pre-fix integer comparator
-                    // stands, so those shapes keep the order they had.
+                    // Not a primitive this builder orders: the pre-fix integer
+                    // comparator stands, so those shapes keep the order they
+                    // had. (A user RECORD element reaches the record arm
+                    // above — #8584 — and an ENUM element the enum arm above —
+                    // #8652 — so neither falls through to this one.)
                     // Integer comparator
                     auto* cmpName = "bz$intcmp";
                     cmpFn = module_->getFunction(cmpName);
@@ -9888,6 +9916,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // Null for every other element kind.
             llvm::Function* recordCmpFn2 =
                 buildRecordSortComparator(elemTR2Resolved);
+            // fix #8652 (spec §10.5 *Ordering*, stdlib §4.4 / §2.8, v0.360): the
+            // `Sorted()` twin of the `Sort()` arm's #8652 block above — the SAME
+            // builder (`buildEnumCompareToThunk` → the enum's own `CompareTo`),
+            // so the copy-form's order is the in-place form's order (the
+            // `bz$strcmp` pair's house pattern). Null for every other element
+            // kind.
+            llvm::Function* enumCmpFn2 =
+                buildEnumCompareToThunk(elemTR2Resolved);
             // fix #2768: interface element — see the Sort() site above. The
             // sema gate on the comparerless Sorted() (ExprTypecheck_Calls.cpp)
             // admits exactly the same self-referential shape, so this arm and
@@ -9996,6 +10032,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // in-place form did, and ranked a record element by its first
                 // `int`-shaped field.
                 cmpFn2 = recordCmpFn2;
+            } else if (enumCmpFn2) {
+                // fix #8652 (spec §10.5 *Ordering*, stdlib §4.4 / §2.8,
+                // v0.360): the `Sorted()` twin of the `Sort()` arm's enum arm
+                // above — the SAME builder, so the copy-form's order is the
+                // in-place form's order. Without it the copy-form fell
+                // through to `bz$intcmp` exactly as the in-place form did,
+                // and ranked an enum element by its ORDINAL.
+                cmpFn2 = enumCmpFn2;
             } else if (isStringElem2) {
                 // fix #4495 (stdlib §9.6 + spec §4.6, v0.306): the `.Sorted()`
                 // twin of the `Sort()` thunk above — both build the SAME
@@ -10031,9 +10075,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         buildPrimitiveSortComparator(elemTR2Resolved)) {
                     cmpFn2 = primCmp2;
                 } else {
-                    // Not a primitive this builder orders (a user RECORD or an
-                    // ENUM element): the pre-fix integer comparator stands, so
-                    // those shapes keep the order they had.
+                    // Not a primitive this builder orders: the pre-fix integer
+                    // comparator stands, so those shapes keep the order they
+                    // had. (A user RECORD element reaches the record arm above
+                    // — #8584 — and an ENUM element the enum arm above — #8652
+                    // — so neither falls through to this one.)
                     auto* cmpName = "bz$intcmp";
                     cmpFn2 = module_->getFunction(cmpName);
                     if (!cmpFn2) {

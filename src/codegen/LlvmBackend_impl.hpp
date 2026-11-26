@@ -29255,6 +29255,32 @@ private:
     // Null for a non-record, or a record with no single-parameter `CompareTo`.
     llvm::Function* buildRecordCompareToThunk(const sema::TypeRef* ty);
 
+    // fix #8652 (spec §10.5 *Ordering*, stdlib §4.4 / §2.8, v0.360): the ENUM
+    // analogue of `buildRecordCompareToThunk` above — a `CompareTo`-dispatch
+    // comparator thunk `int cmp(const void* a, const void* b)` for an ENUM
+    // element/key.
+    //
+    // An enum is a VALUE type whose representation IS its underlying integer
+    // (§10.3, CG24/CG30), so the element slot holds that integer INLINE and an
+    // enum's instance methods take the enum VALUE as `this` (CG30 / §10.3):
+    // the thunk loads both operands out of their slots and calls the compiled
+    // body DIRECTLY — no vtable dispatch applies (enums are not polymorphic,
+    // CG29; and spec §10.4 requires the enum ITSELF to declare the interface's
+    // members, so there is no inherited `CompareTo` to dispatch to).
+    //
+    // ONE spelling: the LINQ `OrderBy`/`ThenBy` key path (#8384) and the
+    // `Array<T>.Sort()` / `Array<T>.Sorted()` element path (#8652) share this
+    // builder, exactly as `buildObjectCompareToThunk` /
+    // `buildRecordCompareToThunk` are shared. The thunk's name is
+    // MODULE-QUALIFIED (§2.8.3 rule 3), so two modules' same-named enums do
+    // not collapse onto one thunk.
+    //
+    // Null for a non-enum, a NULLABLE enum (its slot holds the §19.3 nullable
+    // CARRIER, not the value), an enum that declares no single-parameter
+    // `CompareTo`, and an enum whose `CompareTo` does not take the enum
+    // itself (the §2.8 `IComparable<T>` shape).
+    llvm::Function* buildEnumCompareToThunk(const sema::TypeRef* ty);
+
     // fix #8140 (stdlib §5.1 / §2.8, spec §14.1 / §14.2, v0.355): the
     // record analogue of `specializedClassCompareToFn` — the comparator thunk
     // `int cmp(const void* a, const void* b)` for a GENERIC RECORD element,

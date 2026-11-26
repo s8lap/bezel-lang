@@ -1417,6 +1417,93 @@ llvm::Function* Emitter::buildRecordCompareToThunk(const sema::TypeRef* ty) {
     return fn;
 }
 
+// fix #8652 (spec §10.5 *Ordering*, stdlib §4.4 / §2.8, v0.360): the ENUM
+// analogue of `buildRecordCompareToThunk` above — a `CompareTo`-dispatch
+// comparator thunk `int cmp(const void* a, const void* b)` for an ENUM
+// element/key.
+//
+// WHAT THE DOCUMENTS REQUIRE.
+//
+//   * spec §10.5 *Ordering* (v0.360): "An enum has no intrinsic ordering. […]
+//     An enum that wants an order states it: at the use, by comparing the
+//     underlying values explicitly (`int(a) < int(b)`); on the type, by
+//     declaring the four-operator group, whose bodies are the order; or, for
+//     interface-constrained generics such as `Sort` and `OrderBy`, by
+//     implementing `IComparable<E>` as above." — so an enum that implements
+//     `IComparable<E>` and declares the member (spec §10.4's
+//     `enum Priority: IComparable<Priority>` example) is ordered by THAT
+//     member wherever an `IComparable<T>` order is required — `Sort()`,
+//     `Sorted()` and `OrderBy` alike.
+//   * stdlib §4.4 declares, on `Array<T>`:
+//         public method Sort() where T: IComparable<T>;                  // in place
+//         public method Sorted(): owned Array<T> where T: IComparable<T>; // fresh copy
+//     and states of the parameterless natural-order form: "for a concrete
+//     element type the natural-order comparer is that type's own `CompareTo`
+//     (for example `int.CompareTo`)".
+//   * stdlib §2.8 gives that member its meaning: "`a.CompareTo(b)` returns a
+//     negative number if `a < b`, zero if equal, a positive number if
+//     `a > b`".
+//
+// THE ABI. An enum is a VALUE type whose representation IS its underlying
+// integer (§10.3, CG24/CG30): the element slot holds that integer INLINE and
+// an enum's instance methods take the enum VALUE as `this` (CG30 / §10.3 —
+// the method declaration in `LlvmBackend_Setup.cpp`), so the thunk loads both
+// operands out of their slots and calls the compiled body DIRECTLY. No
+// vtable dispatch applies: enums are not polymorphic (CG29), and spec §10.4
+// requires the enum ITSELF to declare the interface's members, so there is no
+// inherited `CompareTo` to dispatch to.
+//
+// ONE spelling: the LINQ `OrderBy`/`ThenBy` key path (#8384) and the
+// `Array<T>.Sort()` / `Array<T>.Sorted()` element path (#8652) share this
+// builder, exactly as `buildObjectCompareToThunk` / `buildRecordCompareToThunk`
+// are shared — a second spelling of one decision is this codebase's dominant
+// defect generator (narrow #3488's own note). The thunk's name is
+// MODULE-QUALIFIED (§2.8.3 rule 3 — `mangledTypeName`), so two modules'
+// same-named enums do not collapse onto one thunk.
+//
+// Null for a non-enum, a NULLABLE enum (its slot holds the §19.3 nullable
+// CARRIER — `{i8 hasValue; T value}` — not the value, so there is no
+// single-width value to load), an enum that declares no single-parameter
+// `CompareTo`, and an enum whose `CompareTo` does not take the enum itself.
+llvm::Function* Emitter::buildEnumCompareToThunk(const sema::TypeRef* ty) {
+    if (!ty || ty->kind != sema::TypeRef::Kind::Named || !ty->declaration ||
+        ty->declaration->kind != ast::TypeDeclKind::Enum)
+        return nullptr;
+    if (ty->nullable) return nullptr;
+    const sema::TypeSymbol* en = ty->declaration;
+    sema::MethodSymbol* cmpMs = findMethodByName(en, "CompareTo");
+    if (!cmpMs || cmpMs->params.size() != 1) return nullptr;
+    auto fnIt = methodFns_.find(cmpMs);
+    if (fnIt == methodFns_.end() || !fnIt->second) return nullptr;
+    llvm::Type* et = enumLlvmType(en);
+    llvm::FunctionType* cft = fnIt->second->getFunctionType();
+    // The COMPILED signature IS the §2.8 shape check: an enum's `this` is the
+    // enum VALUE and its one operand is the enum VALUE, so a `CompareTo` whose
+    // parameter is some OTHER type does not match the interface's member
+    // (spec §14.2 *Interface conformance* rule 2) and does not compile to this
+    // signature — it is declined here rather than called with the wrong ABI.
+    if (!et || cft->getNumParams() != 2 || cft->getParamType(0) != et ||
+        cft->getParamType(1) != et || !cft->getReturnType()->isIntegerTy(32))
+        return nullptr;
+    std::string name = std::string("bz$enumcmp$") + mangledTypeName(en);
+    if (llvm::Function* existing = module_->getFunction(name))
+        return existing;
+    auto* fnTy = llvm::FunctionType::get(i32(), {ptrTy(), ptrTy()}, false);
+    auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
+                                      name, module_.get());
+    auto* bb = llvm::BasicBlock::Create(llvm_, "entry", fn);
+    // A LOCAL IRBuilder, not `builder_` — mirrors `buildObjectCompareToThunk`
+    // and `buildRecordCompareToThunk`: the thunk is built mid-lowering of
+    // another function, and touching `builder_`/`currentFn_` here would drag
+    // `propagateBB_`/`unwindTarget_` with it (the hazard
+    // `buildObjectCompareToThunk`'s own comment records).
+    llvm::IRBuilder<> eb(bb);
+    llvm::Value* av = eb.CreateLoad(et, fn->getArg(0), "ka");
+    llvm::Value* bv = eb.CreateLoad(et, fn->getArg(1), "kb");
+    eb.CreateRet(eb.CreateCall(fnIt->second, {av, bv}, "cmp.result"));
+    return fn;
+}
+
 // fix #8140 (stdlib §5.1 / §2.8, spec §14.1 / §14.2, v0.355): the
 // comparator thunk for a GENERIC RECORD element — the record analogue of
 // `specializedClassCompareToFn` (the generic CLASS's monomorphized
@@ -4896,35 +4983,20 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
             case ast::TypeDeclKind::Record:
                 if (llvm::Function* f = buildRecordCompareToThunk(kt)) return f;
                 return buildGenericRecordCompareToThunk(kt);
-            case ast::TypeDeclKind::Enum: {
+            case ast::TypeDeclKind::Enum:
                 // spec §10.5 (v0.357): an enum is ordered only by a `CompareTo` it
                 // declares. Its members are dispatched statically and take the
                 // enum VALUE as `this` (its underlying integer), so the thunk
                 // loads both operands from their slots and calls the compiled
                 // body directly.
-                const sema::TypeSymbol* en = kt->declaration;
-                sema::MethodSymbol* cmpMs = findMethodByName(en, "CompareTo");
-                if (!cmpMs || cmpMs->params.size() != 1) return nullptr;
-                auto fnIt = methodFns_.find(cmpMs);
-                if (fnIt == methodFns_.end() || !fnIt->second) return nullptr;
-                llvm::Type* et = enumLlvmType(en);
-                llvm::FunctionType* cft = fnIt->second->getFunctionType();
-                if (!et || cft->getNumParams() != 2 || cft->getParamType(0) != et ||
-                    cft->getParamType(1) != et || !cft->getReturnType()->isIntegerTy(32))
-                    return nullptr;
-                std::string name = std::string("bz$enumcmp$") + mangledTypeName(en);
-                if (llvm::Function* existing = module_->getFunction(name))
-                    return existing;
-                auto* fnTy = llvm::FunctionType::get(i32(), {ptrTy(), ptrTy()}, false);
-                auto* fn = llvm::Function::Create(
-                    fnTy, llvm::Function::InternalLinkage, name, module_.get());
-                auto* bb = llvm::BasicBlock::Create(llvm_, "entry", fn);
-                llvm::IRBuilder<> eb(bb);
-                llvm::Value* av = eb.CreateLoad(et, fn->getArg(0), "ka");
-                llvm::Value* bv = eb.CreateLoad(et, fn->getArg(1), "kb");
-                eb.CreateRet(eb.CreateCall(fnIt->second, {av, bv}, "cmp.result"));
-                return fn;
-            }
+                //
+                // fix #8652 (v0.360): the thunk is now built by the SHARED
+                // `buildEnumCompareToThunk` — the same builder the
+                // `Array<T>.Sort()` / `Array<T>.Sorted()` element path uses —
+                // so the LINQ key path and the array path cannot drift (one
+                // spelling of one decision). The body it builds is the body
+                // this inline copy built.
+                return buildEnumCompareToThunk(kt);
             default:
                 return nullptr;  // a choice: no CompareTo dispatch yet (#8462)
         }
