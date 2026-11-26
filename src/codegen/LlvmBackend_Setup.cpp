@@ -39520,17 +39520,30 @@ bool Emitter::isMixedArmClosureConditional(
     return at && at->kind == sema::TypeRef::Kind::Function;
 }
 
-// fix-forward #9257 (§28.9 / §28.3.11, v0.359): see the declaration. The
-// mixed conditional's merge OWNS one reference on every path (the producer
-// arm's fresh cell, or the borrow arm's per-arm retain), and §28.9 puts that
-// closure object under the runtime's lifetime: an expression that only USES
-// the merge — invokes it, or compares it — must release it once used, as the
-// chain-call arm already releases a closure-returning call's result.
-bool Emitter::isMixedArmClosureConditionalOperand(const ast::Expr* e) const {
+// fix-forward #9257 (§28.9 / §28.3.11, v0.359): see the declaration. A
+// conditional that `isPlusOneClosureProducer` calls a producer OWNS one
+// reference on every path (a producer arm's fresh cell, or a mixed shape's
+// per-arm retain of its borrow arm), and §28.9 puts that closure object under
+// the runtime's lifetime: an expression that only USES the merge — invokes
+// it, or compares it — must release it once used, as the chain-call arm
+// already releases a closure-returning call's result.
+//
+// fix-forward 2 #9257: the question is the PRODUCER question, not the
+// narrower "is it mixed?" one. A mixed conditional is itself a producer, so a
+// conditional with a mixed conditional as one arm and a producer as the other
+// — `(if c then P else (if d then Q else g))` — is a BOTH-PRODUCER merge,
+// which is not "mixed". Its inner arm still retains `g` on the borrow path,
+// so asking "mixed?" here left that retain unreleased. MEASURED on the first
+// fix-forward (`bezelc --sanitize=address`, 200 iterations, `g` minted per
+// iteration): the direct invocation leaked 200 allocations where the base
+// leaked 0; the `= g` comparison likewise. Asking the producer question also
+// releases a plain both-producer merge `(if c then P else Q)(5)`, whose fresh
+// cell nothing released before (#8892's direct-call shape).
+bool Emitter::isPlusOneClosureConditionalOperand(const ast::Expr* e) const {
     while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
         e = pb->operand.get();
     auto* cond = dynamic_cast<const ast::ConditionalExpr*>(e);
-    return cond && isMixedArmClosureConditional(cond);
+    return cond && isPlusOneClosureProducer(cond);
 }
 
 bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
@@ -39652,8 +39665,24 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
         // the SAME helper, so the two halves cannot disagree.
         if (isMixedArmClosureConditional(cond)) return true;
         const sema::TypeRef* rt = ctx_.exprType(*cond);
+        // fix-forward 2 #9257 (§28.9 / §17.12, v0.359): a NULLABLE merge of
+        // two producers is still one reference when an arm is itself a
+        // producer CONDITIONAL — a mixed conditional whose borrow arm is a
+        // NULLABLE local or a `null` literal (its type makes this merge
+        // nullable) is "null or +1" on every path, and every discharge
+        // (`bz_closure_release`) is null-safe. Declining it here left that
+        // inner arm's per-arm retain of the borrow (the mixed shape's own
+        // mint) unreleased on the borrow path: MEASURED on the first
+        // fix-forward, `var f: ((int) -> int)? := (if c then P else
+        // (if d then Q else gq))` with `gq` a nullable local leaked one
+        // allocation per iteration where the base leaked none. The #4040
+        // nullable gate is unchanged for every other both-producer merge.
+        const bool armIsProducerConditional =
+            dynamic_cast<const ast::ConditionalExpr*>(cond->thenValue.get()) ||
+            dynamic_cast<const ast::ConditionalExpr*>(cond->elseValue.get());
         if (rt) {
-            if (rt->nullable) return false;              // non-nullable only
+            if (rt->nullable && !armIsProducerConditional)
+                return false;                            // non-nullable only
             if (rt->kind != sema::TypeRef::Kind::Function) return false;
         }
         return isPlusOneClosureProducer(cond->thenValue.get()) &&

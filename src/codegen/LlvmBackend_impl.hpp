@@ -24343,13 +24343,16 @@ private:
     // protocol cannot disagree.
     bool isMixedArmClosureConditional(const ast::ConditionalExpr* cond) const;
     // fix-forward #9257 (§28.9 / §28.3.11, v0.359): true when the OPERAND `e`
-    // (seen through the null-forgiving `!`, §17.12) is a mixed-arm closure
-    // conditional. Its merge carries +1 on every path, so a consumer that
-    // never asks `isPlusOneClosureProducer` — the DIRECT invocation
-    // `(if c then P else g)(5)` and an `=` / `<>` operand — must give that
-    // reference back at the end of its full expression, or the borrow
-    // path's retain (and the producer path's fresh cell) is never released.
-    bool isMixedArmClosureConditionalOperand(const ast::Expr* e) const;
+    // (seen through the null-forgiving `!`, §17.12) is a closure conditional
+    // that `isPlusOneClosureProducer` calls a producer — a mixed-arm one, or
+    // a both-producer one (including a merge whose arm is itself a mixed
+    // conditional, fix-forward 2). Its merge carries +1 on every path, so a
+    // consumer that never asks `isPlusOneClosureProducer` — the DIRECT
+    // invocation `(if c then P else g)(5)` and an `=` / `<>` operand — must
+    // give that reference back at the end of its full expression, or the
+    // borrow path's retain (and a producer path's fresh cell) is never
+    // released.
+    bool isPlusOneClosureConditionalOperand(const ast::Expr* e) const;
     // fix #8763 (follow-up, §27.5 / §28.9, v0.359): true when a READ of this
     // property hands the reader a +1 closure reference — the FUNCTION-TYPED
     // block getter's own protocol (#8763): the getter's `return` either

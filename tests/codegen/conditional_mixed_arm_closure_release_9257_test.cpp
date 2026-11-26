@@ -435,3 +435,117 @@ BEZEL_TEST(conditional_mixed_arm_closure_release_9257,
         "end Program;";
     expectClean(runAotChecked(src), 0, "600\n");
 }
+
+// ---------------------------------------------------------------------------
+// FIX-FORWARD 2 (review r43-rev-c83-9257-ff, finding §5). A mixed conditional
+// is itself a +1 producer, so a conditional with a mixed conditional as one
+// arm and a producer as the other — `(if c then P else (if d then Q else g))`
+// — is a BOTH-PRODUCER merge, not a "mixed" one. Its inner arm still retains
+// `g` on the borrow path. The first fix-forward released the merge at the
+// direct invocation, the `=` comparison and the null test only when the
+// conditional was MIXED, so that retain was never given back: a borrow-only
+// run, clean on the base, leaked one allocation per call. The release sites
+// now ask the PRODUCER question (`Emitter::isPlusOneClosureConditionalOperand`
+// asks `isPlusOneClosureProducer`).
+//
+// `g` is minted PER ITERATION, so each unreleased retain is one leaked
+// allocation, and every row cycles through EVERY arm, so it is RED on the base
+// (the producer paths' fresh cells, never released there) and on the first
+// fix-forward 3ccb4cb39 (those plus the borrow path's retain), and GREEN only
+// when every path is discharged. The deciding sentence is §28.9 (v0.359):
+// "Runtime management governs the *function value itself* — the
+// heap-allocated closure object that backs it".
+// ---------------------------------------------------------------------------
+
+// ROW 9 — the review's repro (harvest o05) with every path taken: a DIRECTLY
+// invoked conditional whose else arm is a mixed conditional. i mod 3 picks
+// P (67 x 5), Q (67 x 6) and g (66 x 35): 335 + 402 + 2310 = 3047.
+//
+// MEASURED (`bezelc --sanitize=address`, this program): the first
+// fix-forward leaked 200 allocations (67 P cells + 67 Q cells + 66 retains of
+// `g`).
+BEZEL_TEST(conditional_mixed_arm_closure_release_9257,
+           direct_invocation_of_conditional_with_nested_mixed_arm_releases_the_merge) {
+    const std::string src =
+        "module M; "
+        "public class Program "
+        "  static method P(i: int): int => i; "
+        "  static method Q(i: int): int => i + 1; "
+        "  public static method Main(): int "
+        "    var t := 0; "
+        "    for var i in 0 ..< 200 do "
+        "      var g := lambda(x: int) => x * 7; "
+        "      t := t + (if i mod 3 = 0 then P else (if i mod 3 = 1 then Q else g))(5); "
+        "    end for; "
+        "    Console.WriteLine(t); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "3047\n");
+}
+
+// ROW 10 — the DEPTH-3 twin of ROW 9: the innermost conditional is mixed, the
+// middle one is a both-producer merge of `Q` and the innermost, and the outer
+// one a both-producer merge of `P` and the middle. i mod 4 picks P, Q, R and
+// g 50 times each: 50 x (5 + 6 + 7 + 35) = 2650.
+//
+// MEASURED: the first fix-forward leaked 200 allocations (150 producer cells
+// + 50 retains of `g`).
+BEZEL_TEST(conditional_mixed_arm_closure_release_9257,
+           direct_invocation_of_depth3_nested_mixed_conditional_releases_the_merge) {
+    const std::string src =
+        "module M; "
+        "public class Program "
+        "  static method P(i: int): int => i; "
+        "  static method Q(i: int): int => i + 1; "
+        "  static method R(i: int): int => i + 2; "
+        "  public static method Main(): int "
+        "    var t := 0; "
+        "    for var i in 0 ..< 200 do "
+        "      var g := lambda(x: int) => x * 7; "
+        "      t := t + (if i mod 4 = 0 then P else (if i mod 4 = 1 then Q "
+        "               else (if i mod 4 = 2 then R else g)))(5); "
+        "    end for; "
+        "    Console.WriteLine(t); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "2650\n");
+}
+
+// ROW 11 — the NULLABLE twin of ROW 9, bound to a local: the inner mixed
+// conditional's borrow arm is a NULLABLE parameter `fq`, so both conditionals
+// are typed nullable and the outer both-producer merge fell under #4040's
+// nullable gate in `isPlusOneClosureProducer` — the local's scope-end release
+// never fired, and the inner arm's retain of `fq` leaked on the borrow path.
+// The merge is "null or +1" on every path and `bz_closure_release` is
+// null-safe, so a both-producer merge with a producer-CONDITIONAL arm is now
+// a producer even when nullable. A fresh lambda is passed per call, so each
+// unreleased retain keeps one cell alive. Output as ROW 9: 3047.
+//
+// MEASURED: the first fix-forward leaked 200 allocations (and its borrow-only
+// twin, clean on the base, 200 too).
+BEZEL_TEST(conditional_mixed_arm_closure_release_9257,
+           nullable_local_bound_to_conditional_with_nested_mixed_arm_releases_the_merge) {
+    const std::string src =
+        "module M; "
+        "public class Program "
+        "  static method P(i: int): int => i; "
+        "  static method Q(i: int): int => i + 1; "
+        "  static method Mix(fq: ((int) -> int)?, i: int): int "
+        "    var f: ((int) -> int)? := "
+        "      (if i mod 3 = 0 then P else (if i mod 3 = 1 then Q else fq)); "
+        "    if f <> null then return f(5); end if; "
+        "    return 0; "
+        "  end Mix; "
+        "  public static method Main(): int "
+        "    var t := 0; "
+        "    for var i in 0 ..< 200 do "
+        "      t := t + Mix(lambda(x: int) => x * 7, i); "
+        "    end for; "
+        "    Console.WriteLine(t); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "3047\n");
+}

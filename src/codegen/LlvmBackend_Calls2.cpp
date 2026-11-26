@@ -13922,9 +13922,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // was never released) and every producer path leaked `P`'s cell.
             // The callee is not a CallExpr, so the chain-call release below
             // does not also fire; `!diverged_` as for the field arm above.
+            // fix-forward 2: the gate is the PRODUCER question
+            // (`isPlusOneClosureConditionalOperand`), so a both-producer
+            // merge — `(if c then P else (if d then Q else g))(5)`, whose
+            // inner mixed arm retained `g`, or a plain `(if c then P else
+            // Q)(5)` — is released here too.
             if (!diverged_ && closurePtr &&
                 closurePtr->getType()->isPointerTy() &&
-                isMixedArmClosureConditionalOperand(call.callee.get()))
+                isPlusOneClosureConditionalOperand(call.callee.get()))
                 emitClosureRelease(closurePtr);
             // fix #9040 (§28.3.5 *The announcement table* row 4, v0.359): the
             // scope-end disposal is registered ONLY when the announcement
