@@ -8257,6 +8257,7 @@ static bool concreteCollectionCallHasDedicatedDiagnostic(
 static std::string_view concreteCollectionReceiverHead(const TypeRef* t);
 static bool isDocumentedStdlibLinqOperatorName(std::string_view n);
 static bool isStdlibLinqLazyTierOperatorName(std::string_view n);
+static bool isStdlibLinqRemainingTierOperatorName(std::string_view n);
 static std::string owningDictionaryStdlib49Rejection(std::string_view n);
 
 void ExprTC::typeCall(const ast::CallExpr& ce) {
@@ -19395,7 +19396,35 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                          // the one block that knows this receiver's
                          // conformance — has to be extended by hand, the same
                          // shape as #8232 and #9262 above.
-                         isStdlibLinqLazyTierOperatorName(m))) {
+                         isStdlibLinqLazyTierOperatorName(m) ||
+                         // fix #9345 (stdlib §4.9 / §5, v0.359): §5's
+                         // REMAINING TIER — the QUANTIFIERS `Any` / `All`,
+                         // the ORDERING `Reverse`, the GROUPING `GroupBy`,
+                         // the AGGREGATIONS `Sum` / `Min` / `Max` /
+                         // `Average` / `Aggregate` (and §5.1's `MinOrNull` /
+                         // `MaxOrNull`), the COMBINATIONS `Concat` / `Zip`
+                         // and the SET-LIKE `Union` / `Intersect` / `Except`
+                         // — are members of the SAME §5 blocks as the two
+                         // tiers above (the `extension IEnumerable<T>` block,
+                         // its `where T: hashable` and `where T:
+                         // IComparable<T>` siblings), so §4.9's
+                         // `IDisposable`-only conformance leaves them with no
+                         // applicable stdlib member on an
+                         // `OwningDictionary<K, V>` either — exactly as it
+                         // leaves their eager and lazy twins with none.
+                         //
+                         // MEASURED at the base (r30-c1 @ bc729a887): these
+                         // names were refused with CODEGEN's #2457 wording
+                         // ("produced no value, and no dispatch arm emitted
+                         // any code for this call"), `Concat` / `Zip` were
+                         // ADMITTED outright (the program COMPILED, exit 0),
+                         // and `Union` / `Intersect` / `Except` aborted the
+                         // compile in codegen's hash lowering ("IR
+                         // verification failed (malformed IR emitted)"). The
+                         // rule that decides the case is §4.9's, so the
+                         // refusal belongs HERE, in sema, like the rest of
+                         // §5's operator tiers.
+                         isStdlibLinqRemainingTierOperatorName(m))) {
                         ctx_.diagnostics().report(
                             Severity::Error, ce.span.begin,
                             owningDictionaryStdlib49Rejection(m));
@@ -39669,6 +39698,66 @@ static bool isStdlibLinqLazyTierOperatorName(std::string_view n) {
            n == "OrderByDescending" || n == "Distinct";
 }
 
+// fix #9345 (stdlib §4.9 / §5, v0.359): stdlib §5's REMAINING tier — the
+// operator names §4.9's `IDisposable`-only conformance leaves with no
+// applicable stdlib member on an `OwningDictionary<K, V>`, and which the
+// compiler REFUSED with codegen's own #2457 wording ("produced no value, and
+// no dispatch arm emitted any code for this call") instead of stdlib §4.9's
+// rule — the rule that decides the case.
+//
+// THE SET.
+//
+//   * the QUANTIFIERS `Any` / `All` and the ORDERING `Reverse`;
+//   * the GROUPING `GroupBy`;
+//   * the AGGREGATIONS `Sum` / `Min` / `Max` / `Average` / `Aggregate`
+//     (stdlib §5's `public extension IEnumerable<T>` block) and §5.1's
+//     `MinOrNull` / `MaxOrNull` (its `where T: IComparable<T>` block);
+//   * the COMBINATIONS `Concat` / `Zip`;
+//   * the SET-LIKE `Union` / `Intersect` / `Except` (stdlib §5's
+//     `where T: hashable` block).
+//
+// WHY THE SET MATTERS ON THIS RECEIVER. stdlib §4.9's `OwningDictionary<K,
+// V>` conformance is `IDisposable` ONLY — "not
+// `IOwningCollection<DictionaryEntry<K, V>>` … Default `for var entry in
+// ownedDict do` iteration is not provided on `OwningDictionary<K, V>` … a
+// borrowing look-don't-take entry view over an owning dictionary is a
+// separate decision deliberately not taken here" — so the receiver is not an
+// `IEnumerable<T>` and NO member of §5's `extension IEnumerable<T>` block
+// (nor of its `where T: hashable` / `IComparable<T>` / `INumber<T>` blocks)
+// has an applicable stdlib member on it. These names are therefore members
+// the stdlib does not declare on this receiver, exactly as `First` / `Last` /
+// `Single` / `ElementAt` (the EAGER element-access tier, refused since
+// #3716) and §5's LAZY tier (refused since #9285) are.
+//
+// MEASURED at the base (r30-c1 @ bc729a887), on an
+// `OwningDictionary<string, Box>` receiver: `Any` / `Any(pred)` / `All` /
+// `Reverse` / `GroupBy` / `Sum` / `Min` / `Max` / `Average` / `Aggregate` /
+// `MinOrNull` / `MaxOrNull` were REFUSED with codegen's #2457 wording;
+// `Concat` / `Zip` were ADMITTED outright (the program COMPILED, exit 0);
+// `Union` / `Intersect` / `Except` reached codegen's hash lowering and
+// aborted the compile with "IR verification failed (malformed IR emitted)".
+// stdlib §4.9's rule decides all of them, and the refusal belongs to sema,
+// where the rest of §5's operator tiers are refused.
+//
+// The names NOT in this set are the ones §4.9's OWN declaration block
+// declares (`Count` — a `pure readonly property Count: int` — and
+// `Contains(key: K)`; §26.5 rule 1 commits to the instance member and the §5
+// extension is never consulted), the ones with their OWN dedicated
+// diagnostic (`ToArray` / `ToSet` / `ToDictionary` — stdlib §4.5's
+// owning-collection copy-form refusal), the REMOVED name (`OfType` — stdlib
+// §5 dropped it at v0.284, and it has its own removal wording), and §5's
+// `extension IOrderedEnumerable<T>` block's `ThenBy` / `ThenByDescending`
+// (a DIFFERENT head: the receiver is not an `IOrderedEnumerable<T>` either,
+// but those two are a silent-acceptance defect of their own, not the
+// wording defect this list fixes).
+static bool isStdlibLinqRemainingTierOperatorName(std::string_view n) {
+    return n == "Any" || n == "All" || n == "Reverse" || n == "GroupBy" ||
+           n == "Sum" || n == "Min" || n == "Max" || n == "Average" ||
+           n == "Aggregate" || n == "MinOrNull" || n == "MaxOrNull" ||
+           n == "Concat" || n == "Zip" || n == "Union" || n == "Intersect" ||
+           n == "Except";
+}
+
 // fix #9285 (stdlib §4.9 / §5, v0.359): the §4.9 refusal's TEXT, in ONE
 // place, so the `.` spelling (typeCall's `OwningDictionary` block) and the
 // `?.` spelling (the null-conditional call path's gate) cannot disagree
@@ -50359,12 +50448,36 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
         // this fix does not change an already-admitted program's verdict.
         // Filed alongside this fix.
         //
+        // fix #9345 (stdlib §4.9 / §5, v0.359): the `?.` TWIN of the `.`
+        // spelling's §4.9 refusal for §5's REMAINING TIER — the operator
+        // names `isStdlibLinqRemainingTierOperatorName` holds (the
+        // QUANTIFIERS `Any` / `All`, the ORDERING `Reverse`, the GROUPING
+        // `GroupBy`, the AGGREGATIONS `Sum` / `Min` / `Max` / `Average` /
+        // `Aggregate` (and §5.1's `MinOrNull` / `MaxOrNull`), the
+        // COMBINATIONS `Concat` / `Zip` and the SET-LIKE `Union` /
+        // `Intersect` / `Except`).
+        //
+        // The SAME §26.5 rule 2 (v0.359) reason as the LAZY tier above:
+        // "`x?.M` resolves `M` as `x.M` does" — and the `.` spelling's
+        // refusal is what the speculative twin rolls back. MEASURED at the
+        // base (r30-c1 @ bc729a887): `od2?.Any()` and its siblings COMPILED
+        // (exit 0) with only codegen's #2434 zero-initialized-slot
+        // degradation warning, while the `.` spellings of the same calls
+        // were refused — and `od2?.Union(arr)` aborted the compile inside
+        // codegen's hash lowering. The refusal is raised HERE so the two
+        // spellings of ONE member cannot disagree.
+        //
+        // The EAGER tier stays out of this arm (see above): it is #9344's
+        // own scope, and this fix does not change an already-admitted
+        // program's verdict.
+        //
         // §26.5 rule 2 is preserved exactly as the gate below preserves it: a
         // USER extension that declares the name on the receiver IS the member
         // and is NOT refused.
         if (&nm == calleeOfCallCtx_ && recvTyForDiag &&
             concreteCollectionReceiverHead(recvTyForDiag) == "OwningDictionary" &&
-            isStdlibLinqLazyTierOperatorName(nm.member)) {
+            (isStdlibLinqLazyTierOperatorName(nm.member) ||
+             isStdlibLinqRemainingTierOperatorName(nm.member))) {
             SourceLocation loc = nm.span.begin;
             if (loc.line == 0 && nm.target) loc = nm.target->span.begin;
             if (!lookupExtensionMember(recvTyForDiag, nm.member, nullptr, loc,
