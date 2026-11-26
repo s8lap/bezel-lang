@@ -473,3 +473,202 @@ BEZEL_TEST(with_type_param_source_9481,
     BEZEL_EXPECT_EQ(leakedAllocs, 0ull);
     BEZEL_EXPECT_EQ(leakedBytes, 0ull);
 }
+
+// ===========================================================================
+// fix-forward 2 #9481 — the rows this commit ADDS, after the second review
+// (r43-rev-m201-9481-ff1) REJECTED 8107ce33a for two remaining defects:
+//
+//  (1) a `with` reached through a CHAIN of generics (the #9527 shape) was
+//      never judged: `F<T>` passes its own `T` to `G<T>`, whose body holds
+//      the `with`, so G's only instantiation site has a bare type parameter
+//      as its argument (unjudgeable there) and F's instantiations carried no
+//      `with` use of their own — while codegen still minted the copy at
+//      `G$spec$R`.  At `R(A: string, B: int)` the `int` 1 was stored into
+//      the `string` slot `A`: AddressSanitizer SEGV in bz_string_to_utf8z
+//      on the next read (probe n21b; the base r30-c1 printed "hello").
+//
+//      §3.6 rule 2 (v0.360): "where a user declaration forms an
+//      instantiation at a type argument that is or contains a type parameter
+//      in scope — … a call `Eq<U>(a, b)` in the body of `F<U>` — a
+//      requirement of that instantiation … is decided not at that site but at
+//      the instantiations the declaration's own instantiations form by
+//      substitution: … `F<R>` at each call where `Eq<R>` would be, through
+//      any chain of such declarations, the diagnostic landing at the first
+//      site whose argument decides the requirement and naming the chain."
+//
+//  (2) a FALSE rejection at a BUILT-IN record substitution: `F(0..<5)` over
+//      `x with(Start := 1)` was rejected with "field `Start` does not exist
+//      in record `Range`" (probe n25), while the concrete
+//      `(0..<5) with(Start := 1)` is admitted and prints 1 (#9473; stdlib
+//      §9.8 declares `Start` a positional component of `Range<T>`).
+// ===========================================================================
+
+namespace {
+
+// Probe n21b of review r43-rev-m201-9481-ff1 (#9527's shape at a record
+// whose `A` is a `string`).
+const char* kChainMistypedValue =
+    "module M; import System;\n"
+    "public record R(A: string, B: int);\n"
+    "public class Program\n"
+    "  public static method G<T>(x: T): T\n"
+    "    return x with(A := 1);\n"
+    "  end G;\n"
+    "  public static method F<T>(x: T): T\n"
+    "    return G<T>(x);\n"
+    "  end F;\n"
+    "  public static method Main(): int\n"
+    "    var r := F(new R(\"hello\", 6));\n"
+    "    Console.WriteLine(r.A);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// Probe n22: the same chain at a NON-record substitution (`string`).
+const char* kChainStringSubstitution =
+    "module M; import System;\n"
+    "public record R(A: int);\n"
+    "public class Program\n"
+    "  public static method G<T>(x: T): T\n"
+    "    return x with(A := 1);\n"
+    "  end G;\n"
+    "  public static method F<T>(x: T): T\n"
+    "    return G<T>(x);\n"
+    "  end F;\n"
+    "  public static method Main(): int\n"
+    "    var r := F(\"abc\");\n"
+    "    Console.WriteLine(r);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// The ADMITTING twin of the chain: a well-typed `with` through `F<T>` ->
+// `G<T>` at a record substitution still copies — looped 200x under the
+// ASan/LSan leg, the accumulated replaced field on stdout.
+const char* kChainRecordCopies =
+    "module M; import System;\n"
+    "public record R(A: int, B: int);\n"
+    "public class Program\n"
+    "  public static method G<T>(x: T): T\n"
+    "    return x with(A := 1);\n"
+    "  end G;\n"
+    "  public static method F<T>(x: T): T\n"
+    "    return G<T>(x);\n"
+    "  end F;\n"
+    "  public static method Main(): int\n"
+    "    var total := 0;\n"
+    "    for var i in 0..<200 do\n"
+    "      var r := F(new R(5, 6));\n"
+    "      total := total + r.A + r.B;\n"
+    "    end;\n"
+    "    Console.WriteLine(total);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// Probe n25: a `with` over `T` at the BUILT-IN record `Range<int>`.
+const char* kRangeSubstitution =
+    "module M; import System;\n"
+    "public class Program\n"
+    "  public static method F<T>(x: T): T\n"
+    "    return x with(Start := 1);\n"
+    "  end F;\n"
+    "  public static method Main(): int\n"
+    "    var r := F(0..<5);\n"
+    "    Console.WriteLine((r.Start ?? -1).ToString());\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// (1) THE CHAIN, a mistyped replacement value.  §5.1: the replacement value
+// must be implicitly convertible to the target's declared type; §4.6: "The
+// compiler does not implicitly convert other types to `string`".  At
+// `F<R>`, `G<R>` would be formed, and `G<R>`'s `with` stores an `int` into
+// the `string` field `A` — so `F<R>` is rejected at ITS call (line 11), the
+// first site whose argument decides the requirement, naming the chain
+// (G's instantiation at line 8) and the offending `with` (line 5).
+//
+// RED on 8107ce33a: compiles clean, then AddressSanitizer SEGV.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(with_type_param_source_9481,
+           a_with_reached_through_a_generic_chain_is_judged_at_the_chains_instantiation_3_6) {
+    auto r = runAot(kChainMistypedValue);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "replacement value for `A`"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, "§5.1"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "the offending `with` is at line 5, reached through the generic "
+           "instantiation at line 8"));
+    BEZEL_EXPECT_EQ(diagnosticLineFor(r, "replacement value for `A`"), 11);
+}
+
+// ---------------------------------------------------------------------------
+// (1) THE CHAIN at a NON-record substitution.  §9.5: "The source expression
+// must be **record-typed**" — at `F<string>`, `G<string>` would be formed,
+// so `F<string>` is rejected at its call (line 11), naming the chain.
+//
+// RED on 8107ce33a: compiles clean.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(with_type_param_source_9481,
+           a_with_reached_through_a_generic_chain_at_a_string_is_rejected_9_5) {
+    auto r = runAot(kChainStringSubstitution);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "at type substitution `string` the source is a `string`, and "
+           "`with` requires a record-typed source"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "(line 5, reached through the generic instantiation at line 8)"));
+    BEZEL_EXPECT_EQ(diagnosticLineFor(r, "at type substitution `string`"), 11);
+}
+
+// ---------------------------------------------------------------------------
+// (1) CONTROL: the chain's ADMITTING twin.  §9.5: at `T = R` the source IS
+// record-typed, so the copy carries the replacement: (1 + 6) * 200 = 1400.
+// Green on 8107ce33a by design (it pins what the chain propagation must NOT
+// reject); red under the wrong fix that rejects every instantiation whose
+// argument is a type parameter, and on r30-c1 (which drops the `A := 1`:
+// 2200).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(with_type_param_source_9481,
+           a_well_typed_with_through_a_generic_chain_still_copies) {
+    auto r = runAotChecked(kChainRecordCopies);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "1400\n");
+    const std::string text = diagnosticText(r);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary =
+        bezel::test::aot_detail::parseLeakSummary(text, leakedBytes, leakedAllocs);
+    BEZEL_EXPECT_TRUE(!sawSummary);
+    BEZEL_EXPECT_EQ(leakedAllocs, 0ull);
+    BEZEL_EXPECT_EQ(leakedBytes, 0ull);
+}
+
+// ---------------------------------------------------------------------------
+// (2) A BUILT-IN record substitution.  Spec §16.3 / stdlib §9.8 declare
+// `public record Range<T>` with `Start: T?` a positional component, and §9.5
+// admits it as a `with` target — the concrete `(0..<5) with(Start := 1)` is
+// admitted (#9473).  At `T = Range<int>` the copy carries the replacement.
+//
+// RED on 8107ce33a: REJECTED with "field `Start` does not exist in record
+// `Range`".
+// ---------------------------------------------------------------------------
+BEZEL_TEST(with_type_param_source_9481,
+           a_with_over_a_type_parameter_at_a_range_substitution_copies_9_5) {
+    auto r = runAotChecked(kRangeSubstitution);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "1\n");
+    const std::string text = diagnosticText(r);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("does not exist in record") == std::string::npos);
+}

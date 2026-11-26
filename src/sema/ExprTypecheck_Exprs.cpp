@@ -20917,104 +20917,22 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         const bool builtinRecordSrc =
             builtinRecordCopyMinted(srcTy) && !intrinsicSpanSrc;
         // The DECLARED type of a built-in record's component — §5.1's
-        // replacement-value rule is checked against it.
+        // replacement-value rule is checked against it.  Shared with the
+        // §3.6 rule 2 join (`checkDeferredWithSourceInstantiations`), which
+        // judges the same rule at a type-parameter source's substitution.
         auto builtinRecordComponentType =
             [&](const sema::BuiltinRecordComponent& c,
                 const TypeRef* rt) -> TypeRef* {
-            switch (c.type) {
-                case sema::BuiltinRecordComponentType::String:
-                    return ctx_.primitiveTypeRef(PrimitiveType::String);
-                case sema::BuiltinRecordComponentType::Bool:
-                    return ctx_.primitiveTypeRef(PrimitiveType::Bool);
-                case sema::BuiltinRecordComponentType::Int:
-                    return ctx_.primitiveTypeRef(PrimitiveType::Int);
-                case sema::BuiltinRecordComponentType::Long:
-                    return ctx_.primitiveTypeRef(PrimitiveType::Long);
-                case sema::BuiltinRecordComponentType::Arg0:
-                    return (rt && rt->genericArgs.size() > 0)
-                               ? rt->genericArgs[0]
-                               : nullptr;
-                case sema::BuiltinRecordComponentType::Arg1:
-                    return (rt && rt->genericArgs.size() > 1)
-                               ? rt->genericArgs[1]
-                               : nullptr;
-                case sema::BuiltinRecordComponentType::Arg0Nullable: {
-                    // `Range<T>`'s `Start: T?` / `End: T?` (stdlib §9.8) —
-                    // the NULLABLE form of the record's first type argument.
-                    if (!rt || rt->genericArgs.empty()) return nullptr;
-                    TypeRef* arg = rt->genericArgs[0];
-                    if (!arg) return nullptr;
-                    TypeRef* nn = ctx_.makeTypeRef(*arg);
-                    nn->nullable = true;
-                    return nn;
-                }
-            }
-            return nullptr;
+            return withBuiltinRecordComponentType(c, rt);
         };
         // fix #9394 (§5.1, v0.360): the §5.1 admissibility check for an
-        // intrinsic span record's `with` replacement value.  The DECLARED
-        // component types (stdlib §3.3 / §4.14 / §4.15) are:
-        //
-        //   slot 0 — the SOURCE component: `OwningBuffer<T>` (Span /
-        //            ReadOnlySpan, §4.14), `Array<T>` (ArraySpan /
-        //            ReadOnlyArraySpan, §4.15) or `string`
-        //            (ReadOnlyStringSpan, §3.3);
-        //   slots 1/2 — `Start` / `Length`: `int` in all five.
-        //
-        // The two CLASS-typed components are checked against the EXACT builtin
-        // type (head + element type): `checkAssignable`'s declaration-less-
-        // Named arm carries no opinion on a builtin generic class (§5.1's
-        // implicit-conversion list names no row for `OwningBuffer<T>` ←
-        // `Array<T>`), so a head/element comparison is what actually enforces
-        // the DECLARED type here.
+        // intrinsic span record's `with` replacement value — shared with the
+        // §3.6 rule 2 join (see `checkIntrinsicSpanWithReplacement`).
         auto checkIntrinsicSpanWithValue =
             [&](const TypeRef* spanTy, std::string_view head, int slot,
                 const ast::Expr* value, SourceLocation valLoc) {
-                TypeRef* valTy = ctx_.exprType(*value);
-                if (!valTy) return;
-                const std::string compName(
-                    intrinsicSpanComponentName(head, slot));
-                if (slot == 1 || slot == 2) {
-                    checkAssignable(
-                        valTy, ctx_.primitiveTypeRef(PrimitiveType::Int),
-                        valLoc, "replacement value for `" + compName + "`",
-                        value);
-                    return;
-                }
-                if (head == "ReadOnlyStringSpan") {
-                    checkAssignable(
-                        valTy, ctx_.primitiveTypeRef(PrimitiveType::String),
-                        valLoc, "replacement value for `" + compName + "`",
-                        value);
-                    return;
-                }
-                // The buffer/array-backed SOURCE component.
-                const std::string_view wantHead =
-                    (head == "Span" || head == "ReadOnlySpan") ? "OwningBuffer"
-                                                                : "Array";
-                const TypeRef* wantElem =
-                    spanTy->genericArgs.empty() ? nullptr
-                                                : spanTy->genericArgs[0];
-                const bool headOk = valTy->kind == TypeRef::Kind::Named &&
-                                    !valTy->declaration &&
-                                    valTy->headName() == wantHead;
-                const bool elemOk =
-                    wantElem && !valTy->genericArgs.empty() &&
-                    valTy->genericArgs[0] &&
-                    typeRefEqual(wantElem, valTy->genericArgs[0]);
-                if (headOk && elemOk) return;
-                std::string msg =
-                    "the replacement value for `" + compName +
-                    "` has a type that is not implicitly convertible to the "
-                    "target type (§5.1): the component is declared `" +
-                    std::string(wantHead) + "<T>`";
-                if (!headOk)
-                    msg += " and the value is not a `" +
-                           std::string(wantHead) + "` value";
-                else
-                    msg += " and the value's element type differs from the "
-                           "span's own";
-                ctx_.diagnostics().report(Severity::Error, valLoc, msg);
+                checkIntrinsicSpanWithReplacement(spanTy, head, slot, value,
+                                                  valLoc, {});
             };
         // §9.5 (#935): a field name may appear at most once in a `with`
         // initializer list. The names are static identifiers, so a duplicate is

@@ -40,6 +40,10 @@
 
 namespace bezel::sema {
 
+// Declared in WithFamily.hpp (fix-forward 2 #9481: the built-in-record `with`
+// component table, read by `withBuiltinRecordComponentType`).
+struct BuiltinRecordComponent;
+
 // Declared in TypeResolution.hpp. Forward-declared rather than included to keep
 // this header's include graph unchanged. #2787: the §14.2 rule-3 self-recurrence
 // test now lives there as the single shared definition.
@@ -2108,6 +2112,10 @@ private:
         SourceLocation loc;  // the `x with(...)` site (named in the diagnostic)
         const ast::WithExpr* expr;  // the `with` expression itself — its
                                     // TARGETS and their replacement values
+        // fix-forward 2 #9481: a DERIVED use (propagated through a chain of
+        // generic instantiations, `propagateWithSourceTypeParamChains`) names
+        // the chain here — empty for a use in the owner's own body.
+        std::string via = {};
     };
     std::vector<WithSourceTypeParamUse> withSourceTypeParamUses_;
     // Record that `owner`'s body holds a `with` whose source's static type is
@@ -2119,6 +2127,21 @@ private:
     // type), the substituted type argument decides — §9.5's record-typed
     // source and §9.5's target rule / §5.1's replacement-value rule.
     void checkDeferredWithSourceInstantiations();
+    // fix-forward 2 #9481: a site whose type argument is a bare type
+    // parameter of the enclosing generic owner forwards every `with` use of
+    // the callee's parameter to that owner's parameter (a DERIVED use), so a
+    // `with` reached through a chain of generics is judged at the chain's
+    // concrete instantiations (§3.6 rule 2).  Fixpoint; run by the join.
+    void propagateWithSourceTypeParamChains();
+    // fix-forward 2 #9481: the built-in-record `with` checks, shared by the
+    // concrete `with` arm (ExprTypecheck_Exprs.cpp) and the join above.
+    TypeRef* withBuiltinRecordComponentType(const BuiltinRecordComponent& c,
+                                            const TypeRef* rt);
+    void checkIntrinsicSpanWithReplacement(const TypeRef* spanTy,
+                                           std::string_view head, int slot,
+                                           const ast::Expr* value,
+                                           SourceLocation valLoc,
+                                           std::string_view where);
 
     // Slice DR1 (§21.7): does control definitely leave this statement
     // list abruptly (return / throw / non-terminating loop) before

@@ -1354,9 +1354,203 @@ void ExprTC::recordWithSourceTypeParamUse(const void* owner,
         {owner, std::string(param), loc, expr});
 }
 
+// The DECLARED type of a built-in record's component (sema/WithFamily.hpp's
+// components table) — §5.1's replacement-value rule for a `with` over a
+// built-in record is checked against it.  Hoisted out of the `with` arm of
+// ExprTypecheck_Exprs.cpp by fix-forward 2 #9481, so the §3.6 rule 2 join
+// (`checkDeferredWithSourceInstantiations`) judges a type-parameter source's
+// built-in-record substitution by the SAME table the concrete path reads.
+TypeRef* ExprTC::withBuiltinRecordComponentType(
+    const BuiltinRecordComponent& c, const TypeRef* rt) {
+    switch (c.type) {
+        case sema::BuiltinRecordComponentType::String:
+            return ctx_.primitiveTypeRef(PrimitiveType::String);
+        case sema::BuiltinRecordComponentType::Bool:
+            return ctx_.primitiveTypeRef(PrimitiveType::Bool);
+        case sema::BuiltinRecordComponentType::Int:
+            return ctx_.primitiveTypeRef(PrimitiveType::Int);
+        case sema::BuiltinRecordComponentType::Long:
+            return ctx_.primitiveTypeRef(PrimitiveType::Long);
+        case sema::BuiltinRecordComponentType::Arg0:
+            return (rt && rt->genericArgs.size() > 0)
+                       ? rt->genericArgs[0]
+                       : nullptr;
+        case sema::BuiltinRecordComponentType::Arg1:
+            return (rt && rt->genericArgs.size() > 1)
+                       ? rt->genericArgs[1]
+                       : nullptr;
+        case sema::BuiltinRecordComponentType::Arg0Nullable: {
+            // `Range<T>`'s `Start: T?` / `End: T?` (stdlib §9.8) —
+            // the NULLABLE form of the record's first type argument.
+            if (!rt || rt->genericArgs.empty()) return nullptr;
+            TypeRef* arg = rt->genericArgs[0];
+            if (!arg) return nullptr;
+            TypeRef* nn = ctx_.makeTypeRef(*arg);
+            nn->nullable = true;
+            return nn;
+        }
+    }
+    return nullptr;
+}
+
+// fix #9394 (§5.1, v0.360): the §5.1 admissibility check for an
+// intrinsic span record's `with` replacement value.  The DECLARED
+// component types (stdlib §3.3 / §4.14 / §4.15) are:
+//
+//   slot 0 — the SOURCE component: `OwningBuffer<T>` (Span /
+//            ReadOnlySpan, §4.14), `Array<T>` (ArraySpan /
+//            ReadOnlyArraySpan, §4.15) or `string`
+//            (ReadOnlyStringSpan, §3.3);
+//   slots 1/2 — `Start` / `Length`: `int` in all five.
+//
+// The two CLASS-typed components are checked against the EXACT builtin
+// type (head + element type): `checkAssignable`'s declaration-less-
+// Named arm carries no opinion on a builtin generic class (§5.1's
+// implicit-conversion list names no row for `OwningBuffer<T>` ←
+// `Array<T>`), so a head/element comparison is what actually enforces
+// the DECLARED type here.
+// `where` is appended to each diagnostic's "what" text (the §3.6 rule 2 join
+// names the offending `with` there; the concrete path passes nothing).
+void ExprTC::checkIntrinsicSpanWithReplacement(const TypeRef* spanTy,
+                                               std::string_view head, int slot,
+                                               const ast::Expr* value,
+                                               SourceLocation valLoc,
+                                               std::string_view where) {
+    TypeRef* valTy = ctx_.exprType(*value);
+    if (!valTy) return;
+    const std::string compName(
+        intrinsicSpanComponentName(head, slot));
+    if (slot == 1 || slot == 2) {
+        checkAssignable(
+            valTy, ctx_.primitiveTypeRef(PrimitiveType::Int),
+            valLoc, "replacement value for `" + compName + "`" + std::string(where),
+            value);
+        return;
+    }
+    if (head == "ReadOnlyStringSpan") {
+        checkAssignable(
+            valTy, ctx_.primitiveTypeRef(PrimitiveType::String),
+            valLoc, "replacement value for `" + compName + "`" + std::string(where),
+            value);
+        return;
+    }
+    // The buffer/array-backed SOURCE component.
+    const std::string_view wantHead =
+        (head == "Span" || head == "ReadOnlySpan") ? "OwningBuffer"
+                                                    : "Array";
+    const TypeRef* wantElem =
+        spanTy->genericArgs.empty() ? nullptr
+                                    : spanTy->genericArgs[0];
+    const bool headOk = valTy->kind == TypeRef::Kind::Named &&
+                        !valTy->declaration &&
+                        valTy->headName() == wantHead;
+    const bool elemOk =
+        wantElem && !valTy->genericArgs.empty() &&
+        valTy->genericArgs[0] &&
+        typeRefEqual(wantElem, valTy->genericArgs[0]);
+    if (headOk && elemOk) return;
+    std::string msg =
+        "the replacement value for `" + compName +
+        "` has a type that is not implicitly convertible to the "
+        "target type (§5.1): the component is declared `" +
+        std::string(wantHead) + "<T>`";
+    if (!headOk)
+        msg += " and the value is not a `" +
+               std::string(wantHead) + "` value";
+    else
+        msg += " and the value's element type differs from the "
+               "span's own";
+    msg += where;
+    ctx_.diagnostics().report(Severity::Error, valLoc, msg);
+}
+
+// fix-forward 2 #9481 (§9.5, §3.6 rule 2, §14.1, v0.360): a `with` over a
+// type parameter reached through a CHAIN of generic declarations.
+//
+//     public static method G<T>(x: T): T  return x with(A := 1);  end G;
+//     public static method F<T>(x: T): T  return G<T>(x);         end F;
+//     ... F(new R("hello", 6)) ...         // R(A: string, B: int)
+//
+// The only instantiation site of `G` is `G<T>` inside `F`, whose argument is
+// F's own bare `T`: the join below cannot judge it (the substitution's kind
+// is unknowable there, `WithSourceKind::Unknown`), and `F`'s body holds no
+// `with` of its own — so NO instantiation was judged, while codegen still
+// minted the §9.5 copy at `G$spec$R` and stored the `int` 1 into the
+// `string` slot `A` (review r43-rev-m201-9481-ff1 probe n21b: an
+// AddressSanitizer SEGV in bz_string_to_utf8z on the next read of `r.A`).
+//
+// §3.6 rule 2 decides it: "where a user declaration forms an instantiation
+// at a type argument that is or contains a type parameter in scope — … a
+// call `Eq<U>(a, b)` in the body of `F<U>` — a requirement of that
+// instantiation … is decided not at that site but at the instantiations the
+// declaration's own instantiations form by substitution: … `F<R>` at each
+// call where `Eq<R>` would be, through any chain of such declarations, the
+// diagnostic landing at the first site whose argument decides the
+// requirement and naming the chain."  So a site whose type argument is a
+// bare type parameter `S` (or `S?`) of the ENCLOSING generic owner makes
+// every `with` the callee's parameter carries a DERIVED use of `S` on the
+// enclosing owner — the same `with` expression, so the join judges its
+// targets and replacement values against whatever `S` is bound to at the
+// enclosing owner's own instantiations — and the derived use's `via` names
+// the chain's sites.
+// Iterated to a fixpoint; each round adds only a not-yet-recorded
+// (owner, param, `with`) triple out of a finite set, so mutual recursion
+// terminates.  The method's own parameter list shadows the enclosing type's
+// (the #2713 guard the recorder in ExprTypecheck_Exprs.cpp uses).
+void ExprTC::propagateWithSourceTypeParamChains() {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& site : genericInstantiationSites_) {
+            const TypeRef* a = site.arg;
+            if (!a || a->kind != TypeRef::Kind::Named || a->declaration ||
+                !a->genericArgs.empty())
+                continue;
+            const std::string_view s = a->headName();
+            if (s.empty()) continue;
+            const void* key = nullptr;
+            std::string_view keyParam;
+            if (site.inMethod)
+                for (const auto& gp : site.inMethod->genericParams)
+                    if (gp.name == s) {
+                        key = site.inMethod;
+                        keyParam = gp.name;
+                        break;
+                    }
+            if (!key && site.inType)
+                for (const Symbol* gp : site.inType->genericParams)
+                    if (gp && gp->name == s) {
+                        key = classParamOwner(site.inType);
+                        keyParam = gp->name;
+                        break;
+                    }
+            if (!key) continue;
+            // Index-based: the push_back below may reallocate the vector.
+            for (std::size_t i = 0; i < withSourceTypeParamUses_.size(); ++i) {
+                const WithSourceTypeParamUse u = withSourceTypeParamUses_[i];
+                if (u.owner != site.owner || u.param != site.param) continue;
+                bool have = false;
+                for (const auto& v : withSourceTypeParamUses_)
+                    if (v.owner == key && v.param == keyParam &&
+                        v.expr == u.expr) {
+                        have = true;
+                        break;
+                    }
+                if (have) continue;
+                withSourceTypeParamUses_.push_back(
+                    {key, std::string(keyParam), u.loc, u.expr,
+                     ", reached through the generic instantiation at line " +
+                         std::to_string(site.loc.line) + u.via});
+                changed = true;
+            }
+        }
+    }
+}
+
 void ExprTC::checkDeferredWithSourceInstantiations() {
     if (withSourceTypeParamUses_.empty() || genericInstantiationSites_.empty())
         return;
+    propagateWithSourceTypeParamChains();
     // The source's REAL kind, in the words the §9.5 gate uses for it — the
     // diagnostic must never state a kind the source does not have (the
     // #9446 / #9447 precedent).
@@ -1406,7 +1600,7 @@ void ExprTC::checkDeferredWithSourceInstantiations() {
                 "type parameter `" + site.param +
                 "` is used as the source of a `with` expression in the "
                 "generic body (line " + std::to_string(uses[0]->loc.line) +
-                "), so this instantiation is rejected at the instantiation "
+                uses[0]->via + "), so this instantiation is rejected at the instantiation "
                 "site (§9.5, §3.6 rule 2): at type substitution `" +
                 site.argName + "` the source is " + kindName(k) +
                 ", and `with` requires a record-typed source");
@@ -1417,10 +1611,27 @@ void ExprTC::checkDeferredWithSourceInstantiations() {
         // record body, or public fields") and §5.1's replacement-value rule,
         // against the SUBSTITUTED record — for EVERY `with` over the
         // parameter.
+        //
+        // fix-forward 2 #9481 (§9.5, v0.360; stdlib §9.8): a BUILT-IN record
+        // substitution is judged by its DECLARED components — the table the
+        // concrete `with` arm reads (sema/WithFamily.hpp, sema/SpanFamily.hpp)
+        // — never by `lookupMember` on its TypeSymbol: `Range<T>` can resolve
+        // to the compiler's SYNTHETIC `builtinClassSym("Range")`, a non-null
+        // declaration whose members are not the record's components, so
+        // `F(0..<5)` over `x with(Start := 1)` was rejected with a FALSE
+        // "field `Start` does not exist in record `Range`" (review
+        // r43-rev-m201-9481-ff1 probe n25), while the concrete
+        // `(0..<5) with(Start := 1)` is admitted (#9473).
+        const bool spanRec = isIntrinsicSpanRecord(a);
+        const bool builtinRec = spanRec || isBuiltinRecordTypeRef(a);
         TypeSymbol* rec = nullptr;
-        if (a->kind == TypeRef::Kind::Named) rec = a->declaration;
+        if (a->kind == TypeRef::Kind::Named && !builtinRec)
+            rec = a->declaration;
         const std::string_view recName =
-            rec ? std::string_view(rec->name) : a->headName();
+            spanRec      ? a->headName()
+            : builtinRec ? builtinRecordName(a)
+            : rec        ? std::string_view(rec->name)
+                         : a->headName();
         for (const WithSourceTypeParamUse* use : uses) {
             // The offending `with` is named by its LINE, so a body with
             // SEVERAL `with`s over the same parameter says which one the
@@ -1428,10 +1639,10 @@ void ExprTC::checkDeferredWithSourceInstantiations() {
             // above uses for the body's line).
             const std::string atLine =
                 "; the offending `with` is at line " +
-                std::to_string(use->loc.line);
+                std::to_string(use->loc.line) + use->via;
             const std::string atLineIn =
                 " (the offending `with` is at line " +
-                std::to_string(use->loc.line) + ")";
+                std::to_string(use->loc.line) + use->via + ")";
             for (const auto& ia : use->expr->assigns) {
                 // fix-forward #9481: the §5.1 value check is reported at
                 // the INSTANTIATION site, like every other diagnostic of
@@ -1455,9 +1666,7 @@ void ExprTC::checkDeferredWithSourceInstantiations() {
                             "record's storage (§9.5)" + atLine);
                         continue;
                     }
-                    const sema::BuiltinRecordComponent* comp =
-                        sema::builtinRecordComponent(recName, ia.name);
-                    if (!comp) {
+                    auto reportMissing = [&] {
                         ctx_.diagnostics().report(
                             Severity::Error, site.loc,
                             "field `" + std::string(ia.name) +
@@ -1465,7 +1674,54 @@ void ExprTC::checkDeferredWithSourceInstantiations() {
                             "` — `with` targets must be positional-field "
                             "properties, auto-properties, or public fields "
                             "(§9.5, #876)" + atLine);
+                    };
+                    // The intrinsic span records (stdlib §3.3 / §4.14 /
+                    // §4.15): their three declared components, the same
+                    // §5.1 check the concrete arm runs (fix #9394).
+                    if (spanRec) {
+                        const int slot =
+                            intrinsicSpanComponentSlot(recName, ia.name);
+                        if (slot < 0) {
+                            reportMissing();
+                            continue;
+                        }
+                        if (ia.value)
+                            checkIntrinsicSpanWithReplacement(
+                                a, recName, slot, ia.value.get(), site.loc,
+                                atLineIn);
                         continue;
+                    }
+                    const sema::BuiltinRecordComponent* comp =
+                        sema::builtinRecordComponent(recName, ia.name);
+                    if (!comp) {
+                        reportMissing();
+                        continue;
+                    }
+                    // §9.5 / #878: a COMPUTED component (`Range<T>`'s
+                    // `IsOpenEnded` / `IsEmpty`, stdlib §9.8) has no backing
+                    // storage — the concrete arm's own rejection (fix #9445).
+                    if (comp->storage ==
+                        sema::BuiltinRecordComponentStorage::Computed) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, site.loc,
+                            "`" + std::string(ia.name) + "` is a computed "
+                            "property and cannot be a `with` target — `with` "
+                            "requires backing storage (auto-property) "
+                            "(§9.5, #878)" + atLine);
+                        continue;
+                    }
+                    // §5.1 / #875: the replacement value must be assignable to
+                    // the component's DECLARED type at this substitution.
+                    if (ia.value) {
+                        TypeRef* valTy = ctx_.exprType(*ia.value);
+                        TypeRef* compTy =
+                            withBuiltinRecordComponentType(*comp, a);
+                        if (valTy && compTy)
+                            checkAssignable(
+                                valTy, compTy, site.loc,
+                                "replacement value for `" +
+                                    std::string(ia.name) + "`" + atLineIn,
+                                ia.value.get());
                     }
                     continue;
                 }
