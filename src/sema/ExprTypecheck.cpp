@@ -19626,7 +19626,22 @@ Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType,
             // instance method gets in a static body.
             if (rootObjectSurface && !inStaticMember_ &&
                 currentType_->kind == ast::TypeDeclKind::Class) {
-                if (Symbol* m = ctx_.rootObjectMethodSym(name)) return m;
+                if (Symbol* m = ctx_.rootObjectMethodSym(name)) {
+                    // fix-forward #9369 (§22.5, v0.360): the root `Object`'s
+                    // universal members are INSTANCE members of every class
+                    // (§8.1: "`Object` is the universal root. Every type
+                    // derives from it"), exactly as a USER instance member is.
+                    // §22.5 (v0.360): "a default-value expression may not:
+                    // reference instance state (`this`, instance fields,
+                    // instance properties) — the default belongs to the
+                    // method's signature, not to a particular receiver's
+                    // frame". The user-member arm above records the hit in
+                    // `defaultValueInstanceStateRef_`; mirror it here, or the
+                    // root's members slip past the gate the user's obey.
+                    if (inDefaultValueExpr_)
+                        defaultValueInstanceStateRef_ = std::string(name);
+                    return m;
+                }
             }
         }
         auto it = s->names.find(name);
@@ -19700,7 +19715,15 @@ Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType,
         // class's own (and its bases') members are consulted.
         if (rootObjectSurface && !inStaticMember_ &&
             currentType_->kind == ast::TypeDeclKind::Class) {
-            if (Symbol* m = ctx_.rootObjectMethodSym(name)) return m;
+            if (Symbol* m = ctx_.rootObjectMethodSym(name)) {
+                // fix-forward #9369 (§22.5, v0.360): the twin of the arm
+                // above, for the scope chain that does not include
+                // `moduleScope_` (a local type's body, §21.10). Same
+                // §22.5 gate, same recording.
+                if (inDefaultValueExpr_)
+                    defaultValueInstanceStateRef_ = std::string(name);
+                return m;
+            }
         }
     }
     return nullptr;

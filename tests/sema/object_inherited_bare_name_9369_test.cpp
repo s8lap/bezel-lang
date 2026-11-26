@@ -227,3 +227,162 @@ BEZEL_TEST(object_inherited_bare_name_9369,
         r, "the universal `Object.Equals` member takes 1 argument(s)"));
     BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "unresolved identifier"));
 }
+
+// ===========================================================================
+// ROWS 5-8 — §22.5's DEFAULT-VALUE POSITION.
+//
+// The rows above pin the bare-name SURFACE; these pin the §22.5 GATE on it.
+// §22.5 (v0.360) — "A default-value expression may not: reference instance
+// state (`this`, instance fields, instance properties) — the default belongs
+// to the method's signature, not to a particular receiver's frame". §8.1 makes
+// the root `Object`'s four universal members INHERITED INSTANCE members of
+// every class, so a bare `ToString()` in a default-value expression is
+// `this.ToString()` — the very reference §22.5 forbids, and exactly as a
+// USER instance member's bare reference is.
+//
+// The user-member arm of `ExprTC::lookupName` records the hit in
+// `defaultValueInstanceStateRef_` while `inDefaultValueExpr_` holds, and
+// `ExprTC::runMethodBody` reports it after the default expression is
+// visited. The root-`Object` arm did NOT record it, so the root's inherited
+// members slipped past the gate the user's obey: a default that called one
+// COMPILED (and the call's value silently vanished).
+//
+// The diagnostic asserted below is the ONE a USER instance member gets in the
+// same position, so the root's inherited members answer exactly like a user's.
+//
+// ORACLE. `runAot` (the strict AOT path). Every row asserts the DIAGNOSTIC
+// TEXT — the program is REJECTED, so the diagnostics are filled and the
+// assertion is not a vacuous absence-check.
+// ===========================================================================
+
+// The §22.5 diagnostic for an instance member `name` referenced in a
+// default-value expression:
+// "a default-value expression may not reference instance state (`ToString` is
+// an instance member) — the default belongs to the method's signature, not to
+// a particular receiver's frame (§22.5)".
+std::string expectDefaultValueRejects(const JitResult& r, const char* name) {
+    // The program must be REJECTED, by the compiler, with a real source
+    // location — not by a crash, a timeout or a sanitizer report.
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    const std::string needle =
+        std::string(
+            "a default-value expression may not reference instance state (`") +
+        name + "` is an instance member)";
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, needle.c_str()));
+    // The citation §22.5 rides the same diagnostic line.
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "(§22.5)"));
+    // The base's answer — "unresolved identifier `ToString`", §2.7's — must
+    // NOT be there any more: the bare name REACHES the member (§2.7 /
+    // §8.1), so the refusal is §22.5's and not §2.7's.
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "unresolved identifier"));
+    return needle;
+}
+
+// ---------------------------------------------------------------------------
+// ROW 5 — a METHOD parameter's default-value expression: the root's
+// `ToString` (§8.1's `public virtual method ToString(): string;`).
+//
+// FAILS-WITHOUT: the program COMPILES — with only the `internal:` #3079
+//   warning ("the argument of this `Console.WriteLine` failed to lower to a
+//   value, so the whole statement emits nothing") — so the row's rejection
+//   assertions fail.
+// PASSES-WITH: "a default-value expression may not reference instance state
+//   (`ToString` is an instance member) ... (§22.5)".
+// ---------------------------------------------------------------------------
+BEZEL_TEST(object_inherited_bare_name_9369,
+           spec_22_5_default_value_may_not_call_bare_ToString) {
+    auto r = runAot(
+        "module M; class K "
+        "  public method M(s: string := ToString()): string => s; "
+        "end K; "
+        "class C "
+        "  public static method Main(): int "
+        "    var k := new K(); "
+        "    Console.WriteLine(k.M()); "
+        "    return 0; "
+        "  end Main; "
+        "end C;");
+    expectDefaultValueRejects(r, "ToString");
+}
+
+// ---------------------------------------------------------------------------
+// ROW 6 — the same position, the root's OTHER inherited instance member:
+// `GetHashCode` (§8.1's `public virtual method GetHashCode(): int;`).
+//
+// FAILS-WITHOUT: the program COMPILES — with only the `internal:` #3079
+//   warning.
+// PASSES-WITH: "a default-value expression may not reference instance state
+//   (`GetHashCode` is an instance member) ... (§22.5)".
+// ---------------------------------------------------------------------------
+BEZEL_TEST(object_inherited_bare_name_9369,
+           spec_22_5_default_value_may_not_call_bare_GetHashCode) {
+    auto r = runAot(
+        "module M; class K "
+        "  public method M(h: int := GetHashCode()): int => h; "
+        "end K; "
+        "class C "
+        "  public static method Main(): int "
+        "    var k := new K(); "
+        "    Console.WriteLine(k.M() - k.M()); "
+        "    return 0; "
+        "  end Main; "
+        "end C;");
+    expectDefaultValueRejects(r, "GetHashCode");
+}
+
+// ---------------------------------------------------------------------------
+// ROW 7 — and the third: `Equals` (§8.1's `public virtual method
+// Equals(other: Object?): bool;`). The argument is `null`, so the row is
+// about the RECEIVER — the implicit `this` that §22.5 forbids — and not
+// about the argument.
+//
+// FAILS-WITHOUT: the program COMPILES.
+// PASSES-WITH: "a default-value expression may not reference instance state
+//   (`Equals` is an instance member) ... (§22.5)".
+// ---------------------------------------------------------------------------
+BEZEL_TEST(object_inherited_bare_name_9369,
+           spec_22_5_default_value_may_not_call_bare_Equals) {
+    auto r = runAot(
+        "module M; class K "
+        "  public method M(b: bool := Equals(null)): bool => b; "
+        "end K; "
+        "class C "
+        "  public static method Main(): int "
+        "    var k := new K(); "
+        "    Console.WriteLine(k.M().ToString()); "
+        "    return 0; "
+        "  end Main; "
+        "end C;");
+    expectDefaultValueRejects(r, "Equals");
+}
+
+// ---------------------------------------------------------------------------
+// ROW 8 — the CONSTRUCTOR parameter's default-value expression: the same
+// §22.5 gate, at the position a constructor's parameter list sits in. A
+// constructor's default is the called constructor's signature too, so §22.5
+// governs it exactly as it governs a method's.
+//
+// FAILS-WITHOUT: the program COMPILES WITH NO DIAGNOSTIC AT ALL, runs, and
+//   prints an empty line — the default's value silently vanished.
+// PASSES-WITH: "a default-value expression may not reference instance state
+//   (`ToString` is an instance member) ... (§22.5)".
+// ---------------------------------------------------------------------------
+BEZEL_TEST(object_inherited_bare_name_9369,
+           spec_22_5_constructor_default_value_may_not_call_bare_ToString) {
+    auto r = runAot(
+        "module M; class K "
+        "  public S: string; "
+        "  public constructor(s: string := ToString()) "
+        "    this.S := s; "
+        "  end constructor; "
+        "end K; "
+        "class C "
+        "  public static method Main(): int "
+        "    var k := new K(); "
+        "    Console.WriteLine(k.S); "
+        "    return 0; "
+        "  end Main; "
+        "end C;");
+    expectDefaultValueRejects(r, "ToString");
+}
