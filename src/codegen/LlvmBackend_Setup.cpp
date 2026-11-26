@@ -4,6 +4,7 @@
 #include "codegen/LlvmBackend_EnumMembers.hpp"  // fix #3862 (§10.4, v0.357): the ONE enum-member gate (lowering + ownership walk)
 #include "codegen/LlvmBackend_IndexerParams.hpp"  // fix #9102: the ONE indexer index-parameter shape (lowering + escape walk)
 #include "codegen/LlvmBackend_TextReader.hpp"  // fix #9199: the ONE built-in `TextReader.ReadToEnd()` classifier (lowering + consumer-side classification)
+#include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 
 #include "common/DisposalKind.hpp"   // §28.9/§28.12: the shared disposal anchor
@@ -34813,6 +34814,15 @@ struct StringEscapeWalker {
     // (use-after-free). The lambda's OWN params/locals are distinct LocalDecls
     // and never match `target`, so they are unaffected.
     bool inLambda = false;
+    // fix #9442 (§27.6 / §28.9, v0.360): true while walking the CALLEE of a
+    // call (`f(...)`'s callee expression). A member access in that position is
+    // a METHOD CALL, not a §27.6 method reference: the call runs user code
+    // with `this` pointing at the receiver's storage, and that code may copy
+    // the value (its un-retained string fields) into a longer-lived location.
+    // The MemberAccessExpr arm consumes the flag and the caller restores it,
+    // so a nested receiver chain (`a.b.c()`) reads the OUTERMOST access as
+    // the call and the inner ones as value positions.
+    bool inCallCallee = false;
 
     // #1871 / §28.9 / §28.11: enable the borrowing-`Array<T>`-ONLY safe-read
     // relaxations below (a for-in over the target array, and a binding of the
@@ -35084,18 +35094,38 @@ struct StringEscapeWalker {
     //     neither operand, so the occurrence is a read. (The general receiver
     //     rule — a member that runs user code may copy `this` — does not
     //     apply: no user code runs.)
-    //   * `recordArgNonEscaping` — the Emitter's
-    //     `recordArgToUserCallNonEscaping`: the tracked record passed BY
-    //     VALUE to a locally compiled, non-dispatched method whose record
-    //     parameter provably does not outlive the call. The callee's copy
-    //     shares the record's field strings (a by-value pass retains nothing,
-    //     §9.7), and since nothing it leaves behind still points at them, the
+    //   * `valueArgNonEscaping` — the Emitter's
+    //     `valueArgToUserCallNonEscaping`: the tracked VALUE-SHAPED value (a
+    //     record, a copyable choice) passed BY
+    //     VALUE to a locally compiled, non-dispatched method whose parameter
+    //     provably does not outlive the call. The callee's copy
+    //     shares the value's strings (a by-value pass retains nothing,
+    //     §9.7 / §35.4), and since nothing it leaves behind still points at them, the
     //     caller's scope-end release of the fields stays sound.
     const std::function<bool(const ast::CallExpr&)>* synthesizedRecordValueCall =
         nullptr;
-    const std::function<bool(const ast::Expr*, 
+    const std::function<bool(const ast::Expr*,
                              const std::vector<ast::CallArgument>&,
-                             std::size_t)>* recordArgNonEscaping = nullptr;
+                             std::size_t)>* valueArgNonEscaping = nullptr;
+    // fix #9442 (§27.6 / §28.9 / §28.3, v0.360): OPT-IN gate for the
+    // VALUE-LIKE CHOICE walk's by-value argument pass (the relaxation in
+    // walkCallArgs below). Set ONLY by `valueLikeChoiceOwnerFixpoint` — the
+    // choice walk — and only there, so every other reuse of this walker
+    // (string / dict-materializer / grouping / borrowing-Array /
+    // record-call-result) keeps its conservative ESCAPE for a by-value
+    // argument.
+    //
+    // WHY THE CHOICE WALK NEEDS ITS OWN GATE. The #1430 relaxation is gated on
+    // `stringReleaseMode`, and the #2115 SOUNDNESS note explains why the
+    // value-like CHOICE walk cannot simply join it: "a field store of a
+    // CHOICE-typed param is a RAW aggregate memcpy with NO emitStringRetain of
+    // the payload string — the callee field aliases the caller's SAME +1", so
+    // a callee that field-stores the choice would dangle when the caller's
+    // scope-end release fires. That is exactly what the relaxation below
+    // rules out: it fires only when the callee provably lets the parameter
+    // NOT outlive the call (the callee-body analysis behind
+    // `valueArgNonEscaping`).
+    bool valueLikeChoiceReleaseMode = false;
     // fix #9372 (§28.9 / §28.11, v0.359): the DictionaryEntry-KEY walk's
     // hook — the Emitter's `isFreshDictEntryKeyReleaseTerminalLocal` applied
     // to an ARBITRARY expression (a reassignment's RHS) rather than to a
@@ -35431,6 +35461,18 @@ struct StringEscapeWalker {
         // type-parameter type) might: decline.
         if (t && t->kind == sema::TypeRef::Kind::Primitive) return;
         closureComponentRead = true;
+    }
+
+    // fix #9442 (§27.6 / §28.9, v0.360): is this member access a §27.6
+    // METHOD REFERENCE over a VALUE-SHAPED receiver — a record or a copyable
+    // choice — i.e. the shape whose capture takes its own reference on the
+    // receiver's runtime-managed payload? See
+    // LlvmBackend_ValueShapedMRef.hpp for the ONE predicate.
+    bool isValueShapedMethodRef(const ast::MemberAccessExpr* m) const {
+        if (!m || !m->target) return false;
+        auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*m));
+        if (!ms) return false;
+        return isValueShapedMethodSymbol(ms, ctx.exprType(*m->target.get()));
     }
 
     bool isTargetIdent(const ast::Expr* e) {
@@ -36364,10 +36406,50 @@ struct StringEscapeWalker {
                 }
             }
             // fix #5855 (§9.7 / §28.3, v0.357): the BY-VALUE twin of the
-            // boxed relaxation above — see `recordArgNonEscaping`.
-            if (recordFieldReleaseMode && recordArgNonEscaping && !safeArg &&
+            // boxed relaxation above — see `valueArgNonEscaping`.
+            if (recordFieldReleaseMode && valueArgNonEscaping && !safeArg &&
                 a.value && isTargetIdent(a.value.get()) &&
-                (*recordArgNonEscaping)(callee, args, i))
+                (*valueArgNonEscaping)(callee, args, i))
+                safeArg = true;
+            // fix #9442 (§27.6 / §28.9 / §28.3, v0.360): the VALUE-LIKE
+            // CHOICE walk's BY-VALUE argument pass — the choice twin of the
+            // record arm above, and the last shape that could not be
+            // discharged (issue #9442).
+            //
+            // WHAT THIS ADMITS. A value-like choice local passed BY VALUE to a
+            // plain parameter of a locally compiled method whose parameter
+            // provably does not outlive the call. §28.3 makes a plain
+            // parameter a BORROW SOURCE, and the callee's copy is a raw
+            // aggregate copy (§35.4: the payload is copied with the value — no
+            // retain), so the callee's copy shares the CALLER's +1. That is
+            // safe only while the caller's own scope-end release does not fire
+            // while the callee still names the payload — i.e. only if nothing
+            // the callee leaves behind still points at it.
+            //
+            // WHY THE #2115 GATE CANNOT SIMPLY BE LIFTED, AND WHY THIS IS THE
+            // NARROW FORM OF IT. The #2115 SOUNDNESS note above refuses the
+            // #1430 relaxation for this walk because "a field store of a
+            // CHOICE-typed param is a RAW aggregate memcpy with NO
+            // emitStringRetain of the payload string — the callee field
+            // aliases the caller's SAME +1", so a callee that field-stores the
+            // choice would dangle when the caller's scope-end release fires.
+            // THAT is exactly the case the callee-body analysis behind
+            // `valueArgNonEscaping` rules out: it walks the callee's body and
+            // marks a field store / a return / a capture / an onward pass of
+            // the parameter as an ESCAPE, so the admission below fires only for
+            // a callee that provably leaves nothing behind. A §27.6 method
+            // reference over the parameter is NOT such an escape: the capture
+            // is a BY-COPY that takes its own +1 (§28.9) and the cell's env
+            // disposer discharges it (the fix #9442 capture ownership).
+            //
+            // Gated on `valueLikeChoiceReleaseMode` — set ONLY by
+            // `valueLikeChoiceOwnerFixpoint` (the choice walk) — so every
+            // other reuse of this walker keeps its conservative ESCAPE for a
+            // by-value argument (leak-over-UAF, the safe default).
+            if (valueLikeChoiceReleaseMode && valueArgNonEscaping && !safeArg &&
+                a.modifier.empty() && a.name.empty() && !a.isDiscard &&
+                a.value && isTargetIdent(a.value.get()) &&
+                (*valueArgNonEscaping)(callee, args, i))
                 safeArg = true;
             // fix #5441 (§28.3 "Plain parameters are borrows" / §28.9, v0.330):
             // the #1430 relaxation's CLOSURE-CALLEE twin. The block above is
@@ -37462,6 +37544,26 @@ struct StringEscapeWalker {
             // `t->decl`), and because the wrong answer here is the wrong
             // answer to this family's question.
             bool recSafe = true;
+            // fix #9442 (§27.6 / §28.9, v0.360): a §27.6 METHOD REFERENCE
+            // over a VALUE-SHAPED receiver — a record, a copyable choice — is
+            // a DISCIPLINED ALIAS of the receiver: the reference form captures
+            // the receiver BY COPY (§27.6), and that copy takes its OWN +1 on
+            // the receiver's runtime-managed payload (§28.9) and drops it at
+            // the capture cell's death (the capture site's own retain/release
+            // pair). So the receiver's read is a SAFE read here, and the
+            // receiver local's own scope-end release stays armed — WITHOUT it
+            // the capture taints the receiver (the #1747 rule below) and the
+            // receiver's own +1 is orphaned: the leak of issue #9442.
+            //
+            // ONLY in VALUE position: a method CALL runs user code with `this`
+            // pointing at the receiver's storage, and that code may copy the
+            // whole value into a longer-lived location — the #1747 rule, which
+            // stays. `inCallCallee` is what tells the two apart (the callee of
+            // a call is walked with the flag set).
+            const bool valueShapedRef =
+                recordFieldReleaseMode && !inCallCallee &&
+                isTargetIdent(m->target.get()) && isValueShapedMethodRef(m);
+            inCallCallee = false;
             // fix #7804 (§15.1.2 / §26.2, v0.353): an INLINE ARRAY's member
             // surface is FIXED and compiler-provided — §26.2 forbids extending
             // an inline-array type and §15.1.2 enumerates the whole surface
@@ -37474,7 +37576,8 @@ struct StringEscapeWalker {
             // `inlineArrayReleaseMode` flag's own comment.)
             if (inlineArrayReleaseMode && isTargetIdent(m->target.get())) {
                 recSafe = true;
-            } else if (recordFieldReleaseMode && isTargetIdent(m->target.get())) {
+            } else if (recordFieldReleaseMode && isTargetIdent(m->target.get()) &&
+                       !valueShapedRef) {
                 sema::Symbol* sym = ctx.exprSymbol(*m);
                 bool storageRead =
                     (dynamic_cast<sema::FieldSymbol*>(sym) != nullptr) ||
@@ -37546,7 +37649,15 @@ struct StringEscapeWalker {
                 return;
             }
             noteCalleeChain(c->callee.get());
-            expr(c->callee.get(), /*safeRead=*/true);
+            {
+                // fix #9442 (§27.6 / §28.9, v0.360): the callee is a CALL
+                // position — a member access there is a method CALL, not a
+                // §27.6 method reference (see `inCallCallee`).
+                const bool savedCallee = inCallCallee;
+                inCallCallee = true;
+                expr(c->callee.get(), /*safeRead=*/true);
+                inCallCallee = savedCallee;
+            }
             walkCallArgs(c->callee.get(), c->args);
             return;
         }
@@ -37560,7 +37671,15 @@ struct StringEscapeWalker {
                 return;
             }
             noteCalleeChain(c->callee.get());
-            expr(c->callee.get(), /*safeRead=*/true);
+            {
+                // fix #9442 (§27.6 / §28.9, v0.360): the callee is a CALL
+                // position — a member access there is a method CALL, not a
+                // §27.6 method reference (see `inCallCallee`).
+                const bool savedCallee = inCallCallee;
+                inCallCallee = true;
+                expr(c->callee.get(), /*safeRead=*/true);
+                inCallCallee = savedCallee;
+            }
             walkCallArgs(c->callee.get(), c->args);
             return;
         }
@@ -48994,6 +49113,20 @@ std::unordered_set<const void*> Emitter::valueLikeChoiceOwnerFixpoint(
     std::unordered_set<const void*> owners;
     for (const ast::Node* ld : cands)
         owners.insert(static_cast<const void*>(ld));
+    // fix #9442 (§27.6 / §28.9 / §28.3, v0.360): the hook the choice walk's
+    // by-value argument pass consults — the Emitter's
+    // `valueArgToUserCallNonEscaping`: is the argument at `i` handed to a
+    // parameter the callee provably does not let outlive the call? Held by
+    // value so it outlives every walker in the loop below; the walker stores a
+    // pointer to it.
+    const std::function<bool(const ast::Expr*,
+                             const std::vector<ast::CallArgument>&,
+                             std::size_t)>
+        valueArg = [this](const ast::Expr* callee,
+                           const std::vector<ast::CallArgument>& args,
+                           std::size_t i) {
+            return valueArgToUserCallNonEscaping(callee, args, i);
+        };
     for (bool changed = true; changed;) {
         changed = false;
         for (const ast::Node* ld : cands) {
@@ -49002,6 +49135,11 @@ std::unordered_set<const void*> Emitter::valueLikeChoiceOwnerFixpoint(
             // stringReleaseMode stays false (see collectStringReleaseEligible).
             w.scrutineeBorrowMode = true;  // fix #2450
             w.choiceOwnerAliases = &owners;  // fix #6170 step 2
+            // fix #9442: the choice walk's by-value argument pass (the
+            // walkCallArgs relaxation) — the value-shaped parameter the
+            // callee provably does not let outlive the call.
+            w.valueLikeChoiceReleaseMode = true;
+            w.valueArgNonEscaping = &valueArg;
             for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
             if (w.escaped) {
                 owners.erase(static_cast<const void*>(ld));
@@ -50209,7 +50347,7 @@ void Emitter::collectCtorRecordBorrowEligible(
         }
         if (!plain || sources.empty()) continue;
         // (b): no copy of the record, and no raw alias of a field string,
-        // outlives the record local (RecordParamEscapeWalker's rules).
+        // outlives the record local (ValueParamEscapeWalker's rules).
         if (!recordLocalStrictlyCallBounded(ld, body)) continue;
         // (c): no source is written while the record holds it.
         std::unordered_set<const void*> admitted;
@@ -51139,7 +51277,7 @@ void Emitter::collectRecordCallResultReleaseEligible(
         };
 
     // fix #5855 (§9.1 / §9.2 / §9.7, v0.357): see the walker's
-    // `synthesizedRecordValueCall` / `recordArgNonEscaping` members.
+    // `synthesizedRecordValueCall` / `valueArgNonEscaping` members.
     const std::function<bool(const ast::CallExpr&)> synthValue =
         [this](const ast::CallExpr& c) {
             return isSynthesizedRecordValueMemberCall(c);
@@ -51147,10 +51285,10 @@ void Emitter::collectRecordCallResultReleaseEligible(
     const std::function<bool(const ast::Expr*,
                              const std::vector<ast::CallArgument>&,
                              std::size_t)>
-        recordArg = [this](const ast::Expr* callee,
+        valueArg = [this](const ast::Expr* callee,
                            const std::vector<ast::CallArgument>& args,
                            std::size_t i) {
-            return recordArgToUserCallNonEscaping(callee, args, i);
+            return valueArgToUserCallNonEscaping(callee, args, i);
         };
 
     for (const ast::Node* ld : candidates) {
@@ -51167,7 +51305,7 @@ void Emitter::collectRecordCallResultReleaseEligible(
         }
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
         w.synthesizedRecordValueCall = &synthValue;  // fix #5855
-        w.recordArgNonEscaping = &recordArg;         // fix #5855
+        w.valueArgNonEscaping = &valueArg;             // fix #5855
         // recordFieldReleaseMode = true (the gate above); the other modes
         // stay false so the string-release / borrowing-Array / value-like-
         // choice relaxation never affects this pass.

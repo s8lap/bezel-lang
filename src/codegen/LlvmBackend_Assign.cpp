@@ -1,5 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/LlvmBackend_IndexerParams.hpp"  // fix #9102: the ONE indexer index-parameter shape (lowering + escape walk)
+#include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "llvm/ADT/STLFunctionalExtras.h"  // llvm::function_ref (fix #4901)
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 
@@ -21888,12 +21889,22 @@ bool Emitter::isCalleeParamNonEscaping(
 
 namespace {
 // fix #5855 (§9.7 / §28.3 / §28.9, v0.357): walk a callee's body to decide
-// whether its by-value RECORD parameter can outlive the call. A record is a
-// value struct whose `string` fields are bit-copied, never retained, when it
-// is passed by value (§9.7: "no disposer"), so the callee's parameter shares
-// the caller's field strings. The caller may release those strings at its
-// local's scope end only if nothing the callee leaves behind still points at
-// them.
+// whether its by-value VALUE-SHAPED parameter — a RECORD's or a copyable
+// CHOICE's — can outlive the call. A record is a value struct whose `string`
+// fields are bit-copied, never retained, when it is passed by value (§9.7:
+// "no disposer"), so the callee's parameter shares the caller's field strings;
+// a copyable choice is the same shape (§35.4: the payload is copied with the
+// value — no retain). The caller may release those strings at its local's
+// scope end only if nothing the callee leaves behind still points at them.
+//
+// fix #9442 (§27.6 / §28.9, v0.360): the CHOICE arm is new — the value-like
+// choice walk's by-value argument pass was the last shape that could not be
+// discharged, so a choice local passed by value kept its payload alive
+// forever (the leak of issue #9442). The rules below are the record ones,
+// unchanged, plus ONE new rule: a §27.6 METHOD REFERENCE over the parameter
+// is not an escape (the capture is a BY-COPY that takes its own +1 on the
+// payload and the cell's env disposer discharges it — see
+// LlvmBackend_ValueShapedMRef.hpp).
 //
 // STRICTER THAN THE CALLER-SIDE RECORD WALK, on purpose. The parameter's
 // value may be used in exactly these ways, and every other occurrence is an
@@ -21918,7 +21929,7 @@ namespace {
 //     the boxed pass the record-call-result walk already admits (#5853).
 // Inside a lambda every occurrence escapes (the closure env may outlive the
 // call). A node kind this walker does not model escapes.
-struct RecordParamEscapeWalker {
+struct ValueParamEscapeWalker {
     const sema::SemaContext& ctx;
     const ast::Type* paramDeclType;
     std::function<void(const ast::LambdaExpr&,
@@ -21928,6 +21939,12 @@ struct RecordParamEscapeWalker {
     std::function<bool(const ast::CallExpr&, size_t)> argNonEscaping;
     bool escaped = false;
     int lambdaDepth = 0;
+    // fix #9442 (§27.6 / §28.9, v0.360): true while walking the CALLEE of a
+    // call. A member access in that position is a METHOD CALL — user code
+    // runs with `this` pointing at the parameter's storage and may copy the
+    // value (its un-retained strings) into a longer-lived location — so it is
+    // NOT the §27.6 method-reference shape the rule below admits.
+    bool inCallCallee = false;
     // When set, the walk tracks this LOCAL declaration (a record local of
     // the caller, `collectCtorRecordBorrowEligible`) instead of the
     // parameter `paramDeclType` names.
@@ -21944,6 +21961,17 @@ struct RecordParamEscapeWalker {
     bool isTarget(const ast::Expr* e) const {
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
         return id && isTargetSym(ctx.exprSymbol(*id));
+    }
+    // fix #9442 (§27.6 / §28.9, v0.360): is this member access a §27.6
+    // METHOD REFERENCE over a VALUE-SHAPED receiver — a record or a copyable
+    // choice — i.e. the shape whose capture takes its own reference on the
+    // receiver's runtime-managed payload? See
+    // LlvmBackend_ValueShapedMRef.hpp for the ONE predicate.
+    bool isValueShapedMethodRef(const ast::MemberAccessExpr* m) const {
+        if (!m || !m->target) return false;
+        auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*m));
+        if (!ms) return false;
+        return isValueShapedMethodSymbol(ms, ctx.exprType(*m->target.get()));
     }
 
     // The storage read `p.F`'s type, or null when `e` is not one.
@@ -21988,6 +22016,27 @@ struct RecordParamEscapeWalker {
             return;
         }
         if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            // fix #9442 (§27.6 / §28.9, v0.360): a §27.6 METHOD REFERENCE
+            // over the parameter — `p.M`, a member access whose resolved
+            // symbol is a method of a VALUE-SHAPED type — is NOT an escape.
+            // The reference form captures the receiver BY COPY (§27.6), and
+            // that copy takes its OWN +1 on the receiver's runtime-managed
+            // payload (§28.9); the capture cell's env disposer discharges it
+            // when the cell dies. So the capture is a DISCIPLINED alias of the
+            // parameter's value, not an unowned one, and the caller's
+            // scope-end release of the payload stays sound.
+            //
+            // A method CALL is a different thing and keeps the conservative
+            // verdict below: the call runs user code with `this` pointing at
+            // the parameter's storage, and that code may copy the value into
+            // a longer-lived location (a field store — a raw aggregate copy,
+            // no retain). The `inCallCallee` flag is what tells the two
+            // apart: the CallExpr arm walks the callee's TARGET directly, so
+            // this arm is reached for a member access only in VALUE
+            // position.
+            if (!inCallCallee && isTarget(m->target.get()) &&
+                isValueShapedMethodRef(m))
+                return;
             if (const sema::TypeRef* t = storageReadType(m)) {
                 if (isScalar(t)) return;
                 escaped = true;
@@ -22053,7 +22102,13 @@ struct RecordParamEscapeWalker {
             return;
         }
         if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
+            // fix #9442 (§27.6 / §28.9, v0.360): the callee is a CALL
+            // position — a member access there is a method CALL, not a §27.6
+            // method reference (see `inCallCallee`).
+            const bool savedCallee = inCallCallee;
+            inCallCallee = true;
             expr(c->callee.get());
+            inCallCallee = savedCallee;
             args(c->args);
             return;
         }
@@ -22274,22 +22329,31 @@ bool Emitter::isSynthesizedRecordValueMemberCall(const ast::CallExpr& c) {
 }
 
 
-// fix #5855 (§9.7 / §28.3 / §28.9, v0.357): may the by-value RECORD
-// parameter at `paramIdx` of `callee` outlive the call? See
-// RecordParamEscapeWalker. Only a locally compiled MethodDecl is answered;
+// fix #5855 (§9.7 / §28.3 / §28.9, v0.357): may the by-value VALUE-SHAPED
+// parameter at `paramIdx` of `callee` — a RECORD's or a copyable CHOICE's —
+// outlive the call? See ValueParamEscapeWalker. Only a locally compiled
+// MethodDecl is answered;
 // a dispatched (`virtual` / `abstract` / unsealed `override`) body, an
 // `async` method and an iterator answer "escapes" (the body that runs is not
 // this one, or the parameter is copied into a frame that outlives the call —
 // the same refusals as `isCalleeParamNonEscaping`). Cached per callee; a
 // cycle back to a callee still being analysed answers "escapes".
-bool Emitter::isCalleeRecordParamNonEscaping(const ast::Member* callee,
+//
+// fix #9442 (§27.6 / §28.9, v0.360): the CHOICE parameters are analysed too —
+// the value-like choice walk's by-value argument pass is the last shape that
+// could not be discharged (issue #9442). The rules are the record ones,
+// unchanged: a field store / a return / a capture / an onward pass of the
+// parameter is an ESCAPE. A §27.6 method reference over the parameter is NOT
+// (the capture takes its own +1) — see ValueParamEscapeWalker's
+// MemberAccessExpr arm.
+bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
                                              size_t paramIdx) {
     auto* md = dynamic_cast<const ast::MethodDecl*>(callee);
     if (!md) return false;
-    auto it = calleeRecordParamNonEscape_.find(callee);
-    if (it != calleeRecordParamNonEscape_.end())
+    auto it = calleeValueParamNonEscape_.find(callee);
+    if (it != calleeValueParamNonEscape_.end())
         return it->second.count(paramIdx) != 0;
-    calleeRecordParamNonEscape_[callee];  // seed: every parameter escapes
+    calleeValueParamNonEscape_[callee];  // seed: every parameter escapes
     bool refused = containsYield(md->stmts);
     bool dispatched = false, sealedMod = false;
     for (auto mod : md->modifiers) {
@@ -22307,7 +22371,7 @@ bool Emitter::isCalleeRecordParamNonEscaping(const ast::Member* callee,
         return isSynthesizedRecordValueMemberCall(c);
     };
     auto onward = [this](const ast::CallExpr& c, size_t i) {
-        return recordArgToUserCallNonEscaping(c.callee.get(), c.args, i) ||
+        return valueArgToUserCallNonEscaping(c.callee.get(), c.args, i) ||
                boxedRecordArgNonEscaping(c.callee.get(), c.args, i);
     };
     std::unordered_set<size_t> nonEscape;
@@ -22316,10 +22380,20 @@ bool Emitter::isCalleeRecordParamNonEscaping(const ast::Member* callee,
         if (!p.type || !p.modifier.empty()) continue;
         const sema::TypeRef* pt = ctx_.resolvedType(*p.type);
         if (!pt || pt->nullable || pt->kind != sema::TypeRef::Kind::Named ||
-            !pt->declaration ||
-            pt->declaration->kind != ast::TypeDeclKind::Record)
+            !pt->declaration)
             continue;
-        RecordParamEscapeWalker w{ctx_, p.type.get(), captures, synth, onward};
+        // fix #9442 (§27.6 / §28.9, v0.360): the VALUE-SHAPED parameters — a
+        // record's or a choice's — are the ones whose by-value pass copies the
+        // payload without retaining it (§9.7 / §35.4), so they are the ones
+        // the caller may not release while the callee still holds them. (A
+        // choice that is not copyable is not admitted here: the analysis
+        // below would answer "escapes" for it anyway, because the walker's
+        // rules are the copyable-value ones — the leak direction, which is
+        // the safe one.)
+        if (pt->declaration->kind != ast::TypeDeclKind::Record &&
+            pt->declaration->kind != ast::TypeDeclKind::Choice)
+            continue;
+        ValueParamEscapeWalker w{ctx_, p.type.get(), captures, synth, onward};
         if (md->bodyKind == ast::MethodBodyKind::Expression)
             w.expr(md->exprBody.get());
         else if (md->bodyKind == ast::MethodBodyKind::Block)
@@ -22329,7 +22403,7 @@ bool Emitter::isCalleeRecordParamNonEscaping(const ast::Member* callee,
         if (!w.escaped) nonEscape.insert(i);
     }
     const bool result = nonEscape.count(paramIdx) != 0;
-    calleeRecordParamNonEscape_[callee] = std::move(nonEscape);
+    calleeValueParamNonEscape_[callee] = std::move(nonEscape);
     return result;
 }
 
@@ -22359,14 +22433,19 @@ const sema::MethodSymbol* Emitter::plainLocalUserCallee(
 }
 
 
-// fix #5855 (§9.7 / §28.3, v0.357): is the argument at `i` a by-value record
-// handed to a parameter the callee provably does not let outlive the call?
-bool Emitter::recordArgToUserCallNonEscaping(
+// fix #5855 (§9.7 / §28.3, v0.357): is the argument at `i` a by-value
+// VALUE-SHAPED value (a record's, a choice's) handed to a parameter the
+// callee provably does not let outlive the call?
+//
+// fix #9442 (§27.6 / §28.9, v0.360): the choice is the new consumer — the
+// value-like choice walk's by-value argument pass (issue #9442). The
+// predicate itself is the record one, unchanged.
+bool Emitter::valueArgToUserCallNonEscaping(
         const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
         std::size_t i) {
     const sema::MethodSymbol* ms = plainLocalUserCallee(callee, args, i);
     if (!ms || !ms->genericParams.empty()) return false;
-    return isCalleeRecordParamNonEscaping(
+    return isCalleeValueParamNonEscaping(
         dynamic_cast<const ast::Member*>(ms->decl), i);
 }
 
@@ -22374,7 +22453,7 @@ bool Emitter::recordArgToUserCallNonEscaping(
 // fix #5855 (§8.6 / §9.7 / §28.3, v0.357): a record argument BOXED into a
 // non-generic callee's `Object`/interface parameter that the #2952 summary
 // proves non-escaping (the relaxation #5853 gave the record-call-result
-// walk, offered here to RecordParamEscapeWalker).
+// walk, offered here to ValueParamEscapeWalker).
 bool Emitter::boxedRecordArgNonEscaping(
         const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
         std::size_t i) {
@@ -22386,7 +22465,7 @@ bool Emitter::boxedRecordArgNonEscaping(
 
 
 // fix #5855 (§9.1 / §9.7 / §28.3, v0.357): is the record LOCAL `ld` used in
-// `body` only in the ways RecordParamEscapeWalker admits for a parameter —
+// `body` only in the ways ValueParamEscapeWalker admits for a parameter —
 // scalar field reads, string field reads that produce a new value, its
 // synthesized `Equals` / `GetHashCode`, and plain passes to callees that
 // keep nothing? `collectCtorRecordBorrowEligible` needs this stricter walk
@@ -22406,10 +22485,10 @@ bool Emitter::recordLocalStrictlyCallBounded(
         return isSynthesizedRecordValueMemberCall(c);
     };
     auto onward = [this](const ast::CallExpr& c, size_t i) {
-        return recordArgToUserCallNonEscaping(c.callee.get(), c.args, i) ||
+        return valueArgToUserCallNonEscaping(c.callee.get(), c.args, i) ||
                boxedRecordArgNonEscaping(c.callee.get(), c.args, i);
     };
-    RecordParamEscapeWalker w{ctx_, nullptr, captures, synth, onward};
+    ValueParamEscapeWalker w{ctx_, nullptr, captures, synth, onward};
     w.targetLocalDecl = ld;
     for (auto& s : body) {
         w.stmt(s.get());

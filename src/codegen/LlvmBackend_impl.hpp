@@ -14328,14 +14328,24 @@ private:
         const ast::Member* callee, size_t paramIdx,
         const std::unordered_map<std::string_view, const sema::TypeRef*>*
             typeParamSubst = nullptr);
-    // fix #5855 (§9.7 / §28.3 / §28.9, v0.357): may the by-value RECORD
-    // parameter at `paramIdx` of `callee` outlive the call? (See
-    // RecordParamEscapeWalker, LlvmBackend_Assign.cpp.) Cached per callee in
-    // `calleeRecordParamNonEscape_`.
-    bool isCalleeRecordParamNonEscaping(const ast::Member* callee,
+    // fix #5855 (§9.7 / §28.3 / §28.9, v0.357): may the by-value VALUE-SHAPED
+    // parameter at `paramIdx` of `callee` — a RECORD's or a copyable CHOICE's
+    // — outlive the call? (See ValueParamEscapeWalker,
+    // LlvmBackend_Assign.cpp.) Cached per callee in
+    // `calleeValueParamNonEscape_`.
+    //
+    // fix #9442 (§27.6 / §28.9, v0.360): the CHOICE arm is new — the
+    // value-like choice walk's by-value argument pass was the last shape that
+    // could not be discharged, so a choice local passed by value kept its
+    // payload alive forever (the leak of issue #9442). The analysis itself is
+    // the record one, unchanged: a field store / a return / a capture / an
+    // onward pass of the parameter is an ESCAPE, and a §27.6 method reference
+    // over it is NOT (the capture takes its own +1 — see
+    // LlvmBackend_ValueShapedMRef.hpp).
+    bool isCalleeValueParamNonEscaping(const ast::Member* callee,
                                         size_t paramIdx);
     std::unordered_map<const ast::Member*, std::unordered_set<size_t>>
-        calleeRecordParamNonEscape_;
+        calleeValueParamNonEscape_;
     // fix #5855 (§9.1 / §9.2, v0.357): a record's SYNTHESIZED `Equals(other)`
     // / `GetHashCode()` on a non-nullable, non-generic record value, with a
     // same-typed plain argument — neither operand is kept or boxed.
@@ -14348,7 +14358,10 @@ private:
         std::size_t i);
     // fix #5855 (§9.7 / §28.3, v0.357): a by-value record argument the callee
     // provably does not let outlive the call.
-    bool recordArgToUserCallNonEscaping(
+    // fix #5855 (§9.7 / §28.3 / §28.9, v0.357): a by-value VALUE-SHAPED
+    // argument (a record's, a copyable choice's) the callee provably does not
+    // let outlive the call.
+    bool valueArgToUserCallNonEscaping(
         const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
         std::size_t i);
     // fix #6149 (§8.6 / §14.1 / §28.3, v0.357): a box argument the callee
@@ -14369,7 +14382,7 @@ private:
     bool boxedRecordArgNonEscaping(
         const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
         std::size_t i);
-    // fix #5855 (v0.357): RecordParamEscapeWalker over a caller's record
+    // fix #5855 (v0.357): ValueParamEscapeWalker over a caller's record
     // LOCAL (see LlvmBackend_Assign.cpp).
     bool recordLocalStrictlyCallBounded(
         const ast::Node* ld,
