@@ -3759,6 +3759,9 @@ bool Resolver::typeRefEqualImpl(const TypeRef* a, const TypeRef* b,
             return a->primitive == b->primitive;
         case TypeRef::Kind::Named: {
             if (a->declaration != b->declaration) return false;
+            // stdlib §4.20 (#8472): `Counter<K>` and `Dictionary<K, int>`
+            // share a representation, not a type.
+            if (a->counterView != b->counterView) return false;
             if (sameScope && !a->declaration &&
                 a->headName() != b->headName())
                 return false;

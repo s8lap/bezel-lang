@@ -365,6 +365,32 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                        isSendableType(rt->genericArgs[1], ctx, inProgress);
             }
 
+            // stdlib §4.20 (#8472): "`Counter<K>` is sendable iff `K`'s
+            // element category (language spec §28.11) is sendable-value,
+            // `string` or `Type`, the borrowing maps' key condition; its counts
+            // are `int`. `Counter<string>` is sendable; a `Counter<K>` at a
+            // class- or interface-typed `K` carries borrows and is not." The
+            // view's head is the Dictionary machinery's, so it is decided here,
+            // before any Dictionary rule could claim it.
+            if (rt->counterView) {
+                if (rt->genericArgs.empty() || !rt->genericArgs[0])
+                    return false;
+                const TypeRef* K = rt->genericArgs[0];
+                if (K->kind == TypeRef::Kind::Primitive)
+                    return K->primitive != PrimitiveType::Object;
+                if (builtinTypeName(K) == "Type") return true;
+                if (K->kind == TypeRef::Kind::Named && K->declaration &&
+                    (K->declaration->kind == ast::TypeDeclKind::Class ||
+                     K->declaration->kind == ast::TypeDeclKind::Interface))
+                    return false;
+                if (isUserClass(K)) return false;
+                // A value-category key (record, enum, choice, ...): a
+                // sendable-value key is sendable.
+                if (K->kind == TypeRef::Kind::Named && K->declaration)
+                    return isSendableType(K, ctx, inProgress);
+                return false;
+            }
+
             // §30.14 stdlib table: borrowing collections (Array<T>, Stack<T>, etc.)
             //   sendable iff element is a value-sendable type (primitive or string)
             //   or a sendable class. Per spec: "A borrowing collection of sendable

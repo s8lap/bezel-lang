@@ -6105,6 +6105,19 @@ void ExprTC::visitExpr(const ast::Expr& e) {
     if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
         if (ix->target) {
             TypeRef* tt = ctx_.exprType(*ix->target);
+            // stdlib §4.20 (#8472, v0.360): `Counter<K>` declares no indexer —
+            // its surface is the declaration, read through `CountOf` and
+            // written through `Increment` — so `tally[k]` (read or `:=`) is
+            // refused rather than admitted through the Dictionary machinery
+            // the view is lowered onto. The typing below still runs, so no
+            // second error cascades.
+            if (tt && tt->counterView) {
+                ctx_.diagnostics().report(
+                    Severity::Error, e.span.begin,
+                    "`Counter<K>` declares no indexer (stdlib \xC2\xA7""4.20): "
+                    "read a count with `CountOf(key)` and change it with "
+                    "`Increment(key, delta)` (#8472)");
+            }
             // fix #7177 (§23.4 / §23.5 / §2.7, v0.344): the receiver of an
             // index must be a VALUE.  A type name is not a value — §23.4
             // (v0.344): "An indexer is a property whose name is replaced by
@@ -8562,6 +8575,23 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                             "(\xC2\xA7""4.11, #9112)");
                     }
                 }
+                // stdlib §4.20 (#8472): `Counter<K>` declares ONLY
+                // `public constructor();` — no capacity, no comparer, no
+                // copying form — so any argument has no constructor to bind
+                // to. (The tally is the Dictionary machinery, whose capacity
+                // and comparer overloads a `Counter<K>` does NOT inherit.)
+                if (rt->kind == TypeRef::Kind::Named && !rt->declaration &&
+                    rt->counterView && !ne->args.empty()) {
+                    const auto& a0 = ne->args[0];
+                    ctx_.diagnostics().report(
+                        Severity::Error,
+                        a0.value ? a0.value->span.begin : ne->span.begin,
+                        "stdlib \xC2\xA7""4.20: the `Counter<K>` constructor "
+                        "takes no arguments — it declares only the "
+                        "no-argument form — so this argument has no "
+                        "constructor to bind to. Build the tally empty and "
+                        "fill it through `Increment` (#8472)");
+                }
                 // stdlib §4.4 v0.165 (#1375): the sized-fill constructor
                 // `Array<T>(size: int, fill: T)` requires `fill` to be
                 // assignable to the element type T (and `size` to be int-like).
@@ -8779,6 +8809,10 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                                 if (elemTy->kind == TypeRef::Kind::Named) {
                                     if (elemTy->declaration)
                                         tName = std::string(elemTy->declaration->name);
+                                    // stdlib §4.20 (#8472): the Counter view
+                                    // is named as the user spelled it.
+                                    else if (elemTy->counterView)
+                                        tName = "Counter";
                                     else if (elemTy->astNode && elemTy->astNode->name &&
                                              !elemTy->astNode->name->parts.empty())
                                         tName = std::string(elemTy->headName());

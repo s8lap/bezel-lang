@@ -17631,7 +17631,11 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
                           // stores BOTH the key AND the factory's result (which
                           // carries the factory's sources, including what the key
                           // contributes) into borrowing slots. Neither was checked.
-                          m == "GetOrAdd";
+                          m == "GetOrAdd" ||
+                          // stdlib §4.20 (#8472): `Counter<K>.Increment`'s key
+                          // is a store, as `Dictionary<K, V>.Add`'s is (gated
+                          // to the Counter view below).
+                          m == "Increment";
     // §28.11 (#1886): `AddRange` is a BULK store — it copies every element of
     // its argument collection into the receiver, so an element borrow whose
     // source does not outlive the receiver escapes exactly as a single `.Add`
@@ -17654,6 +17658,7 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
     const sema::TypeRef* tt = ctx_.exprType(*ma->target);
     if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
         return;
+    if (m == "Increment" && !tt->counterView) return;
     const std::string_view cn = tt->headName();
     // fix #2773 (B1) / stdlib §4.18 (v0.286), per issue #3428's own "knock-on"
     // note: `SortedSet` was absent here ONLY because a class/interface-element
@@ -18481,15 +18486,26 @@ void MethodOwnership::checkSec154FreshStoreCall(const ast::CallExpr& call) {
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return;
     const std::string_view m = ma->member;
+    // stdlib §4.20 (#8472): `Counter<K>.Increment(key, ...)` "on an absent
+    // key stores the key — a store into the tally under language spec
+    // §28.11's store rule, as `Dictionary<K, V>.Add`'s is". `Increment` is a
+    // member of the Counter view only (the sema surface gate); a user type is
+    // excluded by the `declaration` test below.
     const bool storing = m == "Add" || m == "Insert" || m == "TryAdd" ||
                          m == "AddFirst" || m == "AddLast" ||
                          m == "AddBefore" || m == "AddAfter" || m == "Push" ||
-                         m == "Enqueue" || m == "GetOrAdd";
+                         m == "Enqueue" || m == "GetOrAdd" ||
+                         m == "Increment";
     if (!storing) return;
     const sema::TypeRef* tt = ctx_.exprType(*ma->target);
     if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
         return;
+    if (m == "Increment" && !tt->counterView) return;
     const std::string_view cn = tt->headName();
+    // The Counter view is the Dictionary machinery (its key position is the
+    // map's), named `Counter` in the diagnostic.
+    const std::string_view cnShown =
+        tt->counterView ? std::string_view("Counter") : cn;
     const bool borrowingFamily =
         cn == "Array" || cn == "Dictionary" || cn == "SortedDictionary" ||
         cn == "Set" || cn == "SortedSet" || cn == "Stack" || cn == "Queue" ||
@@ -18514,7 +18530,8 @@ void MethodOwnership::checkSec154FreshStoreCall(const ast::CallExpr& call) {
     const bool dictHead = (cn == "Dictionary" || cn == "SortedDictionary");
     for (std::size_t i = 0; i < call.args.size(); ++i) {
         if (!call.args[i].value) continue;
-        rejectSec154FreshStore(*call.args[i].value, storeSpelling, recvName, cn,
+        rejectSec154FreshStore(*call.args[i].value, storeSpelling, recvName,
+                               cnShown,
                                /*isDictionaryKeyPosition=*/dictHead && i == 0);
     }
 }

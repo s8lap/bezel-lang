@@ -13610,6 +13610,12 @@ private:
     llvm::Value* emitCheckedArith(llvm::Intrinsic::ID id, llvm::Value* l,
                                   llvm::Value* r);
 
+    // stdlib §4.20 (#8472): `Counter<K>.Total` — the checked (§6.1) sum of
+    // every count in the tally `dict` (the Counter view of the Dictionary
+    // machinery, `TypeRef::counterView`).
+    llvm::Value* emitCounterTotal(llvm::Value* dict,
+                                  const sema::TypeRef* counterTy);
+
     // CG19: lower `operand is T` / `operand is not T` / `operand as T`.
     // `is`/`is not` yield bool; `as` yields the operand reference when the
     // test holds, else null. The runtime check walks the operand's type

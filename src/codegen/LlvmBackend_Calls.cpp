@@ -1337,6 +1337,56 @@ bool Emitter::isDictTypeName(const sema::TypeRef* rt) {
     return isBuiltinDictionaryTypeRef(rt);
 }
 
+// stdlib §4.20 (#8472): `Counter<K>.Total: int` — "sum of all counts (may be
+// negative)". The tally is the Dictionary machinery with an `int` value column
+// (each count stored in the slot as `inttoptr`, the scalar encoding every
+// `Dictionary<K, int>` uses), so the sum walks the values snapshot — the
+// `bz_dict_values_str` / `_gen` pair keyed by which internal table backs the
+// key (fix #3720) — with §6.1's checked integer addition: a sum not
+// representable as `int` raises `OverflowException`.
+llvm::Value* Emitter::emitCounterTotal(llvm::Value* dict,
+                                       const sema::TypeRef* counterTy) {
+    const bool strKey =
+        genericBackingType(counterTy, 0, /*isSet=*/false, nullptr) == nullptr;
+    llvm::Value* valsSlot = entryAlloca(ptrTy());
+    llvm::Value* cntSlot = entryAlloca(i64());
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), valsSlot);
+    builder_.CreateStore(builder_.getInt64(0), cntSlot);
+    auto* vfn = declareC(strKey ? "bz_dict_values_str" : "bz_dict_values_gen",
+                         llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), ptrTy(), ptrTy()});
+    builder_.CreateCall(vfn, {dict, valsSlot, cntSlot});
+    llvm::Value* vals = builder_.CreateLoad(ptrTy(), valsSlot, "ctr.vals");
+    llvm::Value* n = builder_.CreateLoad(i64(), cntSlot, "ctr.n");
+    llvm::Value* idxSlot = entryAlloca(i64());
+    llvm::Value* sumSlot = entryAlloca(i32());
+    builder_.CreateStore(builder_.getInt64(0), idxSlot);
+    builder_.CreateStore(builder_.getInt32(0), sumSlot);
+    auto* condBB = llvm::BasicBlock::Create(llvm_, "ctr.total.cond", currentFn_);
+    auto* bodyBB = llvm::BasicBlock::Create(llvm_, "ctr.total.body", currentFn_);
+    auto* endBB = llvm::BasicBlock::Create(llvm_, "ctr.total.end", currentFn_);
+    builder_.CreateBr(condBB);
+    builder_.SetInsertPoint(condBB);
+    llvm::Value* i = builder_.CreateLoad(i64(), idxSlot);
+    builder_.CreateCondBr(builder_.CreateICmpSLT(i, n), bodyBB, endBB);
+    builder_.SetInsertPoint(bodyBB);
+    llvm::Value* slot = builder_.CreateGEP(ptrTy(), vals, i);
+    llvm::Value* raw = builder_.CreateLoad(ptrTy(), slot);
+    llvm::Value* cnt =
+        builder_.CreateTrunc(builder_.CreatePtrToInt(raw, i64()), i32());
+    llvm::Value* sum = builder_.CreateLoad(i32(), sumSlot);
+    llvm::Value* next =
+        emitCheckedArith(llvm::Intrinsic::sadd_with_overflow, sum, cnt);
+    builder_.CreateStore(next, sumSlot);
+    builder_.CreateStore(builder_.CreateAdd(i, builder_.getInt64(1)), idxSlot);
+    builder_.CreateBr(condBB);
+    builder_.SetInsertPoint(endBB);
+    // The snapshot array is the caller's to free; the counts are scalars.
+    auto* freeFn = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    builder_.CreateCall(freeFn, {vals});
+    return builder_.CreateLoad(i32(), sumSlot, "ctr.total");
+}
+
 
 // issue #401 / stdlib §4.1 / §4.2 / §4.3: the int-indexed list interfaces.
 // IReadOnlyList<T> (get-only, §4.1) is the shared read-only view of BOTH the
@@ -3984,9 +4034,20 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
          ((m == "First" || m == "Last") && call.args.empty() &&
           recvTy->headName() == "SortedSet"));
     bool setRecvTerm = isDictBackedSetRecv && !dictSetArmClaims;
+    // narrow #9463 / stdlib §4.20, §4.8, §5 (#8472, v0.360): a `Dictionary`
+    // (and so a `Counter<K>`, its `IEnumerable<DictionaryEntry<K, int>>`
+    // view) is an IEnumerable of its entries, but its selector aggregations
+    // `Sum(selector)` / `Max(selector)` had no arm and reached the #2457
+    // gap. Route exactly those through the materialize-then-run path:
+    // lowerToLazyEnumerator already materializes a dict's entries (the
+    // source `OrderByDescending` and `for` use), and the array arm folds the
+    // selector over the snapshot. The selector-less forms and the other
+    // terminals keep their existing dict-block arms (`Count`, `Contains`).
+    bool dictRecvTerm = isDictTypeName(recvTy) && !call.args.empty() &&
+                        (m == "Sum" || m == "Max");
     bool lazyTerminal =
         (lazyRecv || isLinkedList || isRangeRecv || vtIEnum ||
-         isStringRecvTerm || setRecvTerm) && isArrTerminal;
+         isStringRecvTerm || setRecvTerm || dictRecvTerm) && isArrTerminal;
 
     // fix #853 / stdlib §4.1–§4.3: a built-in collection member invoked through a
     // POLYMORPHIC collection interface (IReadOnlyCollection<T> / ICollection<T> /
@@ -4372,6 +4433,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // operators used when they were built (matching bz_lazy_to_array's esz).
         // Exception: for a string receiver, recvTy carries no genericArgs so
         // collectionElemSize returns 8 (wrong). char is always i32 = 4 bytes.
+        // narrow #9463 / stdlib §4.8, §5 (#8472): a dict source's elements are
+        // its `DictionaryEntry<K, V>` structs (the `elemRef` the materializer
+        // reports), not its key — restate the receiver as `Array<entry>` so
+        // the snapshot's stride and the array arm's element type both read
+        // the entry.
+        if (dictRecvTerm && elemRef) {
+            recvTy = elementArrayTypeRef(elemRef);
+            isDict = false;
+        }
         int64_t esz = isStringRecvTerm ? 4 : collectionElemSize(recvTy);
         auto* toArr = declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
         recv = builder_.CreateCall(toArr, {lazy, builder_.getInt64(esz)},
@@ -14572,6 +14642,82 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 return dtWrapped;
             }
             return dtEntryResult;
+        }
+
+        // stdlib §4.20 (#8472): the Counter view's own members.
+        //   Increment(key: K, delta: int := 1) — "absent key is created at
+        //     `delta`"; a present key "updates in place and preserves its
+        //     position" (the table's insert-or-overwrite keeps an existing
+        //     entry's slot in the insertion order, as the §4.8 indexer setter
+        //     does); the new count is the §6.1 checked sum.
+        //   CountOf(key: K): int — "0 when absent"; never inserts.
+        // One probe (`bz_dict_try_get_*`, the slot pre-nulled so the miss path
+        // reads the count 0) serves both. The key regime is `Dictionary`'s: a
+        // string key is copied into the table by value (so a fresh +1 KEY
+        // producer is released after its last use, fix #3703), a class key is
+        // stored as a borrow (spec §28.11's store rule, enforced in sema).
+        if (recvTy->counterView && (m == "Increment" || m == "CountOf") &&
+            !call.args.empty() && call.args[0].value) {
+            const ast::Expr* ctrKeyExpr = call.args[0].value.get();
+            llvm::Value* k = lowerExpr(*ctrKeyExpr);
+            if (!k) return nullptr;
+            llvm::Value* delta = nullptr;
+            if (m == "Increment") {
+                if (call.args.size() >= 2 && call.args[1].value) {
+                    delta = lowerExpr(*call.args[1].value);
+                    if (!delta) return nullptr;
+                    if (delta->getType() != i32() &&
+                        delta->getType()->isIntegerTy())
+                        delta = builder_.CreateSExtOrTrunc(delta, i32());
+                } else {
+                    delta = builder_.getInt32(1);
+                }
+            }
+            auto* ctrSlot = entryAlloca(ptrTy());
+            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                 ctrSlot);
+            llvm::Value* ctrKeyPtr = nullptr;
+            std::tuple<llvm::Value*, llvm::Value*, llvm::Value*> ctrStr;
+            if (keyTy) {
+                ctrKeyPtr = genKeyPtr(k, ctrKeyExpr);
+                auto* fn = declareC("bz_dict_try_get_gen", i1(),
+                                    {ptrTy(), ptrTy(), ptrTy()});
+                builder_.CreateCall(fn, {recv, ctrKeyPtr, ctrSlot});
+            } else {
+                ctrStr = strDataLen(k);
+                auto [kd, kl, kw] = ctrStr;
+                auto* fn = declareC("bz_dict_try_get_str", i1(),
+                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                builder_.CreateCall(fn, {recv, kd, kl, kw, ctrSlot});
+            }
+            llvm::Value* cur = builder_.CreateTrunc(
+                builder_.CreatePtrToInt(builder_.CreateLoad(ptrTy(), ctrSlot),
+                                        i64()),
+                i32(), "ctr.cur");
+            llvm::Value* result = cur;
+            if (m == "Increment") {
+                llvm::Value* next = emitCheckedArith(
+                    llvm::Intrinsic::sadd_with_overflow, cur, delta);
+                llvm::Value* vPtr = builder_.CreateIntToPtr(
+                    builder_.CreateSExt(next, i64()), ptrTy());
+                if (keyTy) {
+                    auto* fn = declareC("bz_dict_set_gen",
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), ptrTy()});
+                    builder_.CreateCall(fn, {recv, ctrKeyPtr, vPtr});
+                } else {
+                    auto [kd, kl, kw] = ctrStr;
+                    auto* fn = declareC("bz_dict_set_str",
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                    builder_.CreateCall(fn, {recv, kd, kl, kw, vPtr});
+                }
+                result = llvm::ConstantInt::get(i32(), 0);  // unit result
+            }
+            if (!keyTy && isPlusOneStringProducer(ctrKeyExpr))
+                emitStringRelease(k);
+            freeUnboundOwnedBorrowingArrayTemp(ma->target.get(), recv, recvTy);
+            return result;
         }
 
         // .Count: int

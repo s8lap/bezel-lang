@@ -20169,6 +20169,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     if (colName == "Dictionary" || colName == "OwningDictionary") {
                         if (m == "Count")
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Int));
+                        // stdlib §4.20 (#8472): `Counter<K>.CountOf(key: K):
+                        // int` — the count, 0 when absent. (`Increment` returns
+                        // nothing; the surface gate above admits these two
+                        // names on the Counter view only.)
+                        else if (m == "CountOf" && recvTy &&
+                                 recvTy->counterView)
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Int));
                         // stdlib §4.8 / §4.9 (v0.282, §1 Try shape (d), #3372):
                         // `TryAdd(key, value): bool` joins the bool-returning
                         // members. Without this arm the call is left untyped, so
@@ -32225,6 +32232,10 @@ static const std::vector<CollectionArityHead>& collectionMemberArities() {
         {"SortedSet", "stdlib §4.18",
          {{"Add", kAr1}, {"TryAdd", kAr1}, {"Contains", kAr1},
           {"Remove", kAr1}, {"Clear", kAr0}}},
+        // stdlib §4.20 (#8472): `Increment(key: K, delta: int := 1)`.
+        {"Counter", "stdlib §4.20",
+         {{"Increment", kAr1 | kAr2}, {"CountOf", kAr1}, {"Contains", kAr1},
+          {"Remove", kAr1}, {"Clear", kAr0}}},
     };
     return kRows;
 }
@@ -32254,7 +32265,9 @@ static void checkBuiltinCollectionCallArity(SemaContext& ctx,
     // The head, read as `checkBuiltinCollectionCallArgs` reads it: the alias
     // target wins (`type OA := OwningArray<R>`), else the spelled head.
     std::string_view colName;
-    if (!recvTy->aliasResolvedHead.empty())
+    if (recvTy->counterView)
+        colName = "Counter";  // stdlib §4.20 (#8472): the view's own row
+    else if (!recvTy->aliasResolvedHead.empty())
         colName = recvTy->aliasResolvedHead;
     else if (recvTy->astNode && recvTy->astNode->name &&
              !recvTy->astNode->name->parts.empty())
@@ -32901,6 +32914,12 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
             m == "IndexOf" || m == "Contains" ||
             (m == "Fill" && (colName == "ArraySpan" || colName == "Span"))))
             return true;
+        // stdlib §4.20 (#8472): `Counter<K>.Increment(key: K, ...)` and
+        // `CountOf(key: K)` declare a NON-nullable key at pos 0 (`Contains` /
+        // `Remove` are covered by the name-only block at the top).
+        if (recvTy->counterView && pos == 0 &&
+            (m == "Increment" || m == "CountOf"))
+            return true;
         // §7 / stdlib §6.4 (#2602): the atomic family's pos-0 value params.
         // `Exchange(value: T)` is on BOTH Atomic<T> and AtomicInteger<T>;
         // `CompareExchange(expected: T, replacement: T)` puts `expected` at
@@ -33003,7 +33022,10 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
         // not itemTy); the key K (pos 0) goes through isItemPosition(0) with
         // itemTy = K.
         return pos == 1 && valueTy &&
-               ((m == "Add" && (colName == "Dictionary" ||
+               // stdlib §4.20 (#8472): `Counter<K>.Increment(key: K, delta:
+               // int := 1)` — the view's V is `int`, so `delta` is V.
+               ((m == "Increment" && recvTy->counterView) ||
+                (m == "Add" && (colName == "Dictionary" ||
                                 colName == "SortedDictionary" ||
                                 colName == "OwningDictionary")) ||
                 (m == "TryAdd" && (colName == "Dictionary" ||
@@ -38566,6 +38588,15 @@ concreteCollectionSurfaces() {
           "GetOrAdd", "GetOrNull", "IsReadOnly", "Keys", "Remove", "TryAdd",
           "TryGetValue", "Values"},
          {}},
+        // stdlib §4.20 (#8472): `Counter<K>: IEnumerable<DictionaryEntry<K,
+        // int>>` — its own members plus the inherited `GetEnumerator`. It is
+        // a VIEW of the Dictionary machinery (`TypeRef::counterView`), and
+        // this row, not the Dictionary row, is its surface: no `ContainsKey`,
+        // `Add`, `TryGetValue`, `Keys`, ... (§4.20 declares none of them).
+        {"Counter", "4.20",
+         {"Clear", "Contains", "Count", "CountOf", "GetEnumerator",
+          "Increment", "Remove", "Total"},
+         {}},
         {"FrozenArray", "4.19", {"GetEnumerator", "Length", "ToArray"}, {"Get"}},
         {"LinkedList", "4.6",
          {"Add", "AddAfter", "AddBefore", "AddFirst", "AddLast", "Clear",
@@ -38858,6 +38889,9 @@ static std::string_view concreteCollectionReceiverHead(const TypeRef* t) {
         if (t->declaration->decl || !t->declaration->moduleName.empty())
             return {};
         head = t->declaration->name;
+    } else if (t->counterView) {
+        // stdlib §4.20 (#8472): the Counter view reads its OWN row.
+        head = "Counter";
     } else {
         head = t->headName();
     }
@@ -38899,6 +38933,8 @@ static std::string_view bareRefAnnotationCollectionHead(const TypeRef* t) {
     if (!t->astNode || !t->astNode->name ||
         t->astNode->name->parts.empty())
         return {};
+    // stdlib §4.20 (#8472): the Counter view reads its OWN row.
+    if (t->counterView) return "Counter";
     return t->headName();
 }
 
@@ -38934,7 +38970,8 @@ static std::string_view bareRefStubCollectionHead(const TypeRef* t) {
 // bare reference to a member §4.19 does not declare compiled silently and
 // degraded to a zero-initialized slot (issue #8350).
 static bool bareRefSurfaceHeadCovers(std::string_view head) {
-    return head == "Dictionary" || head == "SortedDictionary" ||
+    return head == "Dictionary" || head == "Counter" ||
+           head == "SortedDictionary" ||
            head == "OwningDictionary" || head == "Set" || head == "OwningSet" ||
            head == "SortedSet" || head == "LinkedList" ||
            head == "OwningLinkedList" || head == "FrozenArray";
@@ -43578,8 +43615,12 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // etc.) in this file.
         if (ma.target && (ma.member == "Keys" || ma.member == "Values")) {
             if (auto* tt = ctx_.exprType(*ma.target)) {
+                // stdlib §4.20 (#8472): `Counter<K>` declares no `Keys` /
+                // `Values` — its view of the Dictionary machinery is not
+                // typed here, so the bare-reference surface gate refuses it.
                 bool isDict =
                     tt->kind == TypeRef::Kind::Named && !tt->declaration &&
+                    !tt->counterView &&
                     tt->astNode && tt->astNode->name &&
                     !tt->astNode->name->parts.empty() &&
                     (tt->headName() == "Dictionary" ||
@@ -43615,6 +43656,21 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // collection properties directly: `Count` is `int` for every collection
         // (ICollection<T>.Count, stdlib §4.3); `Capacity` is `int` for the two
         // array types that declare it (Array<T>/OwningArray<T>, stdlib §4.4).
+        // stdlib §4.20 (#8472): `Counter<K>.Total: int` (`pure readonly
+        // property`, the sum of every count). The receiver is the Counter view
+        // of the Dictionary machinery (`counterView`), so the property is
+        // typed here, before the shared `Count` arm (which `Counter<K>.Count`
+        // reaches as the Dictionary's distinct-key count, §4.20 `Count`).
+        if (ma.target && ma.member == "Total") {
+            if (auto* tt = ctx_.exprType(*ma.target)) {
+                if (tt->kind == TypeRef::Kind::Named && !tt->declaration &&
+                    tt->counterView && &ma != calleeOfCallCtx_) {
+                    ctx_.setExprType(&ma, ctx_.primitiveTypeRef(
+                                              PrimitiveType::Int, false));
+                    return;
+                }
+            }
+        }
         if (ma.target && (ma.member == "Count" || ma.member == "Capacity")) {
             if (auto* tt = ctx_.exprType(*ma.target)) {
                 // fix #6921 (§2.5, v0.340): the imported shape (no astNode,

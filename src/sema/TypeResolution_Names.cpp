@@ -372,6 +372,9 @@ int Resolver::builtinTypeArity(std::string_view n) {
         n == "Queue" || n == "OwningQueue" ||
         n == "Set" || n == "OwningSet" ||
         n == "LinkedList" || n == "OwningLinkedList" ||
+        // stdlib §4.20 (arity 1, #8472): Counter<K> — resolved as a view of
+        // `Dictionary<K, int>` (see `TypeRef::counterView`).
+        n == "Counter" ||
         // stdlib §4.21 (arity 1): OwningSlotMap<T> — registered here so that
         // `new OwningSlotMap<T>()` and `OwningSlotMap<T>` as a type argument
         // resolve without an explicit import. spec #7878 states it declares no indexer.
@@ -1129,6 +1132,12 @@ void Resolver::checkExtensionHeadConstraints(const ast::ExtensionDecl& ext,
         {"IOwningAsyncEnumerator", 0, "class"},
         {"DrainedEntry", 1, "class"},
         {"OwningTaskCompletionSource", 0, "class"},
+        // #8472 (v0.360): unlike the hash-keyed maps above, the declaration
+        // `Counter<K> ... where K: hashable` (stdlib §4.20) DOES state a
+        // clause, and spec §26.4 names it: "`extension Counter<K>` likewise
+        // states `where K: hashable`". Matched only on the builtin Counter
+        // view (a user `Counter` is not this declaration).
+        {"Counter", 0, "hashable"},
     };
 
     if (!head->declaration || head->declaration->genericParams.empty()) {
@@ -1137,6 +1146,7 @@ void Resolver::checkExtensionHeadConstraints(const ast::ExtensionDecl& ext,
         const std::string_view headName = ext.targetType->name->parts.back();
         for (const BuiltinRequirement& req : kBuiltinHeadRequirements) {
             if (headName != req.name || req.slot >= argAsts.size()) continue;
+            if (req.name == "Counter" && !head->counterView) continue;
             std::string_view param = blockParamAt(req.slot);
             if (param.empty()) continue;
             const auto items = clauseOf(param);
@@ -5595,6 +5605,16 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     if (!ga) continue;
                     ref.genericArgs.push_back(resolveType(*ga, scope));
                 }
+                // stdlib §4.20 (#8472): `Counter<K>` is resolved as the
+                // `Dictionary<K, int>` it is lowered onto — the counts are
+                // `int` and "the key regime is `Dictionary`'s" — with the
+                // `counterView` bit keeping the TYPE distinct (TypeRef.hpp).
+                if (first == "Counter" && ok) {
+                    ref.genericArgs.push_back(
+                        ctx_.primitiveTypeRef(PrimitiveType::Int, false));
+                    ref.aliasResolvedHead = "Dictionary";
+                    ref.counterView = true;
+                }
                 // stdlib §4.2 / §14.4 (#1327, v0.165): owning collection types
                 // require a class or interface element type; value types (all
                 // primitives, records, enums, value builtins, inline arrays,
@@ -6120,7 +6140,9 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                 std::string_view hashRole;
                 if (first == "Set" || first == "OwningSet")
                     hashRole = "element";
-                else if (first == "Dictionary" || first == "OwningDictionary")
+                else if (first == "Dictionary" || first == "OwningDictionary" ||
+                         // stdlib §4.20: `Counter<K> where K: hashable`.
+                         first == "Counter")
                     hashRole = "key";
                 // fix #2742 (§3.6 rule 2 / §14.1, v0.306): apply the #2713
                 // MISATTRIBUTION guard here too. `checkHashContainerKeys`'
@@ -6170,7 +6192,10 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                first == "SortedDictionary") {
                         categorySlots.push_back({0, "K"});
                         categorySlots.push_back({1, "V"});
-                    } else if (first == "OwningDictionary") {
+                    } else if (first == "OwningDictionary" ||
+                               // stdlib §4.20: the key regime is
+                               // `Dictionary`'s; the counts are `int`.
+                               first == "Counter") {
                         categorySlots.push_back({0, "K"});
                     }
                     for (const auto& slot : categorySlots) {
@@ -6866,6 +6891,8 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
     // here via the qualified-name walk in the `else` branch with `sym` = the
     // outer TypeSymbol — that path is unchanged.)
     auto* tsym = dynamic_cast<TypeSymbol*>(sym);
+    // stdlib §4.20 (#8472): set by the #5172 arity redirect for `Counter<K>`.
+    bool counterRedirect = false;
     if (!tsym) {
         // §11.3 / #482 fix C: check for NestedTypeSymbol (inner enum/class
         // referenced by a single unqualified name inside the outer class body).
@@ -7593,6 +7620,13 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                 } else if (SemaContext::isSynthesizedBuiltinInterfaceName(
                                headName)) {
                     ref.declaration = ctx_.builtinInterfaceSym(headName);
+                } else if (headName == "Counter") {
+                    // stdlib §4.20 (#8472, v0.360), §2.2: "a non-generic
+                    // `Counter` and the always-available `Counter<K>` are two
+                    // names" — the redirected ref is the Counter VIEW, the
+                    // same shape Slice S24 records on the no-shadowing path
+                    // (applied after the argument loop below).
+                    counterRedirect = true;
                 }
             } else {
                 ctx_.diagnostics().report(
@@ -7606,6 +7640,15 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
         if (!ga) continue;
         TypeRef* arg = resolveType(*ga, scope);
         ref.genericArgs.push_back(arg);
+    }
+    if (counterRedirect && !ref.genericArgs.empty()) {
+        // stdlib §4.20 (#8472): `Counter<K>` is `[K, int]` over the
+        // Dictionary machinery, exactly as Slice S24 builds it.
+        ref.genericArgs.resize(1);
+        ref.genericArgs.push_back(
+            ctx_.primitiveTypeRef(PrimitiveType::Int, false));
+        ref.aliasResolvedHead = "Dictionary";
+        ref.counterView = true;
     }
     // §14.2 / Appendix C.4: validate that each supplied type argument
     // satisfies the constraints declared on its type parameter. Only for a

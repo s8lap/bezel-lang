@@ -449,6 +449,9 @@ std::string_view builtinReceiverHead(const TypeRef* rt, Symbol* recvSym) {
                 static_cast<int>(rt->primitive));
         }
         if (rt->kind != TypeRef::Kind::Named || rt->declaration) return {};
+        // stdlib §4.20 (#8472): the Counter view is the Dictionary machinery
+        // (headName() "Dictionary"), but its pure markers are §4.20's own.
+        if (rt->counterView) return "Counter";
         const std::string_view h = rt->headName();
         return isStdlibTypeHead(h) ? h : std::string_view{};
     }

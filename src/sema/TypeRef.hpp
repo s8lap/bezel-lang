@@ -73,6 +73,18 @@ struct TypeRef {
     // non-alias TypeRef (readers then fall back to astNode/importedName).
     std::string_view aliasResolvedHead;
 
+    // stdlib §4.20 (#8472): `Counter<K>` is a VIEW of the `Dictionary<K, int>`
+    // machinery. The resolver builds the ref exactly as it builds
+    // `Dictionary<K, int>` — `genericArgs` is `[K, int]` and
+    // `aliasResolvedHead` is "Dictionary", so every dictionary path (layout,
+    // iteration, the §5 operators, the store rule, disposal) sees the same
+    // `bz_dict_t*` with `int` counts — and sets this bit. The bit is what
+    // keeps the two TYPES apart: `typeRefEqual` compares it, the member
+    // surface (stdlib §4.20's declaration, not §4.8's) reads it, and so do
+    // sendability and the `Counter<K>` spelling of the type. A copy of the
+    // ref (SubstArgs, an alias arm) carries it, like `aliasResolvedHead`.
+    bool counterView = false;
+
     // #1462: the alias-transparent syntactic name-head of a Named TypeRef — the
     // ONE read every builtin-collection/wrapper identity check should use
     // instead of `astNode->name->parts[0]`, so a type alias resolves correctly.

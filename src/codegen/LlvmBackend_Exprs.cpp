@@ -9376,6 +9376,27 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // §3: Array<T>.Length / .Count — runtime bz_array_len.
     // StringBuilder.Length — sum of part lengths (total chars).
     // Dictionary<K,V>.Count — runtime bz_dict_count.
+    // stdlib §4.20 (#8472): `Counter<K>.Total` — the sum of every count.
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        const sema::TypeRef* ctrTy =
+            (ma->target && ma->member == "Total") ? ctx_.exprType(*ma->target)
+                                                  : nullptr;
+        if (ctrTy && ctrTy->counterView) {
+            llvm::Value* obj = lowerExpr(*ma->target);
+            if (!obj) return nullptr;
+            if (checkedDisposal_) {
+                llvm::Type* i8Ty = llvm::Type::getInt8Ty(llvm_);
+                auto* isFn = declareC("bz_dict_is_disposed", i8Ty, {ptrTy()});
+                llvm::Value* flag = builder_.CreateCall(isFn, {obj}, "cd.ddis");
+                emitGuardThrow(builder_.CreateICmpNE(
+                                   flag, llvm::ConstantInt::get(i8Ty, 0)),
+                               "DisposedAccessException");
+            }
+            llvm::Value* total = emitCounterTotal(obj, ctrTy);
+            freeUnboundOwnedBorrowingArrayTemp(ma->target.get(), obj, ctrTy);
+            return total;
+        }
+    }
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
         // fix #7488 (spec §27.6, v0.355): a member access SEMA bound to a
         // USER EXTENSION method is not the builtin's property. §27.6 resolves

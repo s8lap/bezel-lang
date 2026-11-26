@@ -10246,6 +10246,25 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 return tagOwningElems(builder_.CreateCall(allocFn,
                     {builder_.getInt64(elemSize), builder_.getInt64(16)}));
             }
+            // stdlib §4.20 (#8472): `new Counter<K>()` — the tally is the
+            // Dictionary machinery with an `int` value column (the sema type is
+            // the Counter VIEW, `TypeRef::counterView`), so it allocates the
+            // same hash table a `Dictionary<K, int>` does. §4.20 declares only
+            // the no-argument constructor; sema rejects any argument.
+            if (colName == "Counter" && rt && rt->counterView) {
+                uint64_t ksz = 0;
+                if (const sema::TypeRef* keyTy =
+                        genericBackingType(rt, 0, /*isSet=*/false, &ksz)) {
+                    llvm::Function* hashT = buildValueHashTrampoline(keyTy);
+                    llvm::Function* eqT   = buildValueEqTrampoline(keyTy);
+                    auto* allocFn = declareC("bz_dict_alloc_generic", ptrTy(),
+                                             {i64(), ptrTy(), ptrTy()});
+                    return builder_.CreateCall(allocFn,
+                        {builder_.getInt64((int64_t)ksz), hashT, eqT});
+                }
+                auto* allocFn = declareC("bz_dict_alloc", ptrTy(), {});
+                return builder_.CreateCall(allocFn, {});
+            }
             if (colName == "Dictionary" || colName == "OwningDictionary" ||
                 // stdlib §4.17 (#1354, #1406): SortedDictionary<K,V> shares
                 // the bz_dict_t* runtime representation (same hash-table backing
