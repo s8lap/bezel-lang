@@ -48957,9 +48957,12 @@ void Emitter::collectClosureReleaseEligible(
                 if (xl == declList.end() || xl->second != bl->second) continue;
                 ClosureEscapeWalker xw{ctx_, x, &slotPolicy};
                 // fix-forward #9370: an `if`-merge assign forwards its arms'
-                // sources too (see `mergeForwardsItsArms`).
+                // sources too (see `mergeForwardsItsArms`) — but only when
+                // the bound slot takes no reference of its own (an OWNED
+                // ALIAS owns one; see the forwarded-bind pass).
                 if (!xw.forwardsTarget(as->value.get(), /*sawWrap=*/false) &&
-                    !xw.mergeForwardsItsArms(as->value.get()))
+                    !(xw.mergeForwardsItsArms(as->value.get()) &&
+                      !closureAliasOwned_.count(b)))
                     continue;
                 assignBinds.insert({x, static_cast<const void*>(as)});
                 auto it = std::find_if(assignBound.begin(), assignBound.end(),
@@ -49395,8 +49398,24 @@ void Emitter::collectClosureReleaseEligible(
                     // own, so what the bound local does decides the arms'
                     // sources, exactly as it decides a `??` operand's
                     // source. See `mergeForwardsItsArms`.
+                    //
+                    // BUT ONLY when the bound local takes NO reference of its
+                    // own. An OWNED ALIAS (`closureAliasOwned_` — the bind
+                    // RETAINS the merge's value, `lowerLocalDecl`) owns its
+                    // reference, so the arms' sources keep their own and the
+                    // alias is NOT a forwarded bind. That is #8440's shape:
+                    // `var cmp := (if c then g else h);` — an owned alias of
+                    // a merge, later REASSIGNED. MEASURED: with the merge
+                    // treated as a forwarded bind, the alias's reassignment
+                    // ("kept", level 2) erased `g`'s and `h`'s scope-end
+                    // releases and their 64 B cells leaked ("SUMMARY:
+                    // AddressSanitizer: 128 byte(s) leaked in 2
+                    // allocation(s)").
+                    const bool mergeFwd =
+                        !closureAliasOwned_.count(static_cast<const void*>(s)) &&
+                        xw.mergeForwardsItsArms(v.init);
                     if (xw.forwardsTarget(v.init, /*sawWrap=*/false) ||
-                        xw.mergeForwardsItsArms(v.init) ||
+                        mergeFwd ||
                         xw.bareObjectBind(v.type, v.init))  // fix #8863
                         fb.sources.push_back(x);
                 }
