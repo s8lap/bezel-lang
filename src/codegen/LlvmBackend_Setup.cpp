@@ -44287,6 +44287,34 @@ inline bool closureArgBindsMethodOwnTypeParamBorrow(
         const sema::TypeRef* at = ctx.exprType(*a.value);
         if (!at || at->kind != sema::TypeRef::Kind::Function || at->nullable)
             return false;
+        // fix #9341 (§28.14 / §28.9 / §14.1 / §28.3, v0.360): a callee that
+        // only FORWARDS the formal is proved with the GENERIC-FORMAL
+        // forwarding walk (see
+        // `calleeBodyUsesGenericTypeParamFormalOnlyByForwarding` in
+        // LlvmBackend_CallBoundedDecl.hpp). The bare-`T` formal is a
+        // set-erasing position at this function-type instantiation (§28.3),
+        // so the callee holds no reference past the call and the CALLER keeps
+        // the obligation (§28.9) — the same verdict a plain function-typed
+        // formal gets, so the two shapes are treated alike.
+        //
+        // BEFORE this the arm used the strict invocation-only walk, which
+        // declines a forward: the argument was an ESCAPE, the caller's
+        // scope-end release was never armed, and one 64-byte closure cell
+        // leaked per call (MEASURED: 12800 byte(s) in 200 allocation(s) over
+        // 200 iterations — issue #9341's own repro).
+        if (calleeBodyUsesGenericTypeParamFormalOnlyByForwarding(
+                ctx, call, ai, *md, p.name, viaDeferredFrame, mixedBorrowArm))
+            return true;
+        // The STRICT invocation-only walk stays as the FALLBACK, so the fix is
+        // strictly ADDITIVE: a shape the base admitted keeps the base's
+        // verdict. That matters at an instantiation the forwarding proof
+        // declines — a type argument spelled `Object` (§14.5: the written list
+        // IS the binding), where the base's invocation-only proof admits the
+        // callee that never touches the formal, and the caller's local must
+        // still be released there (§28.3: an `Object` position is a
+        // set-erasing position too, so the callee holds no reference past the
+        // call). Dropping the fallback would turn that shape from CLEAN into
+        // a leak — a change this issue does not ask for.
         return calleeBodyUsesFormalOnlyByInvocation(*md, p.name);
     }
     // arm (d) — fix #8854: the ENCLOSING TYPE's own type parameter.

@@ -53,8 +53,12 @@
 // (src/codegen/LlvmBackend_Setup.cpp) — so the two cannot drift, the same
 // discipline LlvmBackend_IndexerParams.hpp follows for the indexer twin.
 
+#include <functional>
+#include <memory>
 #include <string_view>
+#include <vector>
 
+#include "ast/Node.hpp"
 #include "common/BuiltinRegistry.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/TypeRef.hpp"
@@ -195,5 +199,37 @@ inline bool declaredFormalIsCallBounded(const CallBoundedDeclaration& d,
     }
     return false;
 }
+
+// fix #9341 (§28.14 / §28.9 / §14.1 / §28.3, v0.360): the GENERIC-FORMAL
+// forwarding proof — a formal declared at the callee method's OWN type
+// parameter, which the CALL SITE instantiates at a FUNCTION type, that the
+// callee body only FORWARDS to a call-bounded position.
+//
+// §28.3's *Set-erasing positions*: a parameter whose declared, pre-substitution
+// type is a bare type parameter, at an instantiation substituting a function
+// type, announces no source set — so the callee holds no reference past the
+// call and the CALLER keeps the obligation (§28.9). The forward is safe
+// because the position it lands in is itself call-bounded at this
+// instantiation (§28.14's default is a property of the PARAMETER), and the
+// forwarded callee's body is walked with the SAME proof, recursively.
+//
+// EVERY CLAUSE FAILS CLOSED: an argument that is not a function value, an
+// explicit type argument that binds the type parameter to something else
+// (§14.5), a forwarded position declared at a type parameter the method does
+// not own, a `scoped` / `owned` / `ref` / `out` position, an imported /
+// virtual / async callee, a deferred-activation return, a call-graph cycle,
+// and every use of the formal other than the forward (a store, a return, a
+// capture) — which leave the argument an ESCAPE, a leak, never an early
+// release.
+//
+// Defined in src/codegen/LlvmBackend_Calls2.cpp (the ONE copy, shared with
+// the escape walk's generic-formal arm, LlvmBackend_Setup.cpp, so the two
+// cannot drift).
+bool calleeBodyUsesGenericTypeParamFormalOnlyByForwarding(
+        const sema::SemaContext& ctx, const ast::CallExpr& call,
+        std::size_t ai, const ast::MethodDecl& md, std::string_view formalName,
+        bool* viaDeferredFrame = nullptr,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm = nullptr);
 
 }  // namespace bezel::codegen

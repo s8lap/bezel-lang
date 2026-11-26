@@ -22815,7 +22815,11 @@ static bool forwardedArgPositionIsCallBounded(
         const sema::SemaContext& ctx, const ast::CallExpr& c, std::size_t i,
         int depth,
         const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
-            mixedBorrowArm);
+            mixedBorrowArm,
+        // fix #9341 (§28.14 / §28.9 / §14.1, v0.360): the function-typed
+        // INSTANTIATION facts of the current callee method (see
+        // `FormalInvocationOnlyWalk::valueIsFnTyped` / `::formalTypeParam`).
+        bool valueIsFnTyped = false, std::string_view formalTypeParam = {});
 // fix #9222 (§22.3 / §28.3.8 / §28.9 / §28.14, v0.359): the by-ref FORWARD
 // test — may the formal be handed on to another `ref`/`out` function-typed
 // formal? (declared here and defined after the walk below, which calls it,
@@ -22830,13 +22834,28 @@ static bool forwardedArgPositionIsRefFormal(const sema::SemaContext& ctx,
 // `viaDeferredFrame` reports that the verdict came from the FRAME-RESIDENT
 // arm (the callee's declared return slot announces a deferred-activation
 // frame) — see the definition's own note.
+//
+// fix #9341 (§28.14 / §28.9 / §14.1, v0.360): `valueIsFnTyped` carries the
+// function-typed INSTANTIATION fact of the current callee method — see the
+// definition's own note.
 static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
                                      const ast::MethodDecl& md,
                                      std::string_view name, int depth,
                                      bool* viaDeferredFrame,
                                      const std::function<bool(
                                          const ast::ConditionalExpr*,
-                                         const ast::Expr*)>* mixedBorrowArm);
+                                         const ast::Expr*)>* mixedBorrowArm,
+                                     bool valueIsFnTyped = false);
+// fix #9341 (§14.1 / §28.14 / §28.9, v0.360): the helpers the generic-formal
+// forwarding proof reads (declared here, defined after the walk below).
+static std::string_view methodOwnTypeParamOf(const ast::MethodDecl& md,
+                                             const ast::Param& p);
+static std::string_view methodOwnTypeParamNamed(const ast::MethodDecl& md,
+                                                std::string_view formalName);
+static bool explicitTypeArgBindsFunctionType(const sema::SemaContext& ctx,
+                                             const ast::CallExpr& c,
+                                             const ast::MethodDecl& md,
+                                             std::string_view name);
 // fix #8953 (§27.5 / §28.14 / §28.9, v0.359): does the closure held by the
 // local `decl` ESCAPE the callee? (declared here and defined after the walk
 // below, which the scan reuses.)
@@ -22888,6 +22907,24 @@ struct FormalInvocationOnlyWalk {
     // dynamic function-value storage field (needs `ctx`). See
     // calleeBodyUsesFormalOnlyByInvocationInspectionOrFnvalFieldStore.
     bool allowFnvalFieldStore = false;
+    // fix #9341 (§28.14 / §28.9 / §14.1, v0.360): the FUNCTION-TYPED
+    // INSTANTIATION facts of the CURRENT callee method — the facts a
+    // generic-formal forward needs and the callee's own body cannot know.
+    //   * `valueIsFnTyped` — the value under walk is a FUNCTION value at THIS
+    //     instantiation: the formal is declared at a type parameter the call
+    //     site instantiates at a function type (§14.1). A position declared
+    //     at a type parameter that binds THIS value is therefore a plain
+    //     function-typed parameter here, and §28.14's call-bounded default
+    //     applies to it.
+    //   * `formalTypeParam` — the type parameter the formal under walk is
+    //     declared at ("" when it is declared at none). A forwarded position
+    //     declared at the SAME type parameter carries the same instantiation,
+    //     so it is function-typed here too.
+    //
+    // Both are false/empty for every OTHER caller of this walk, so the
+    // admissions below fire only for the generic-formal arm.
+    bool valueIsFnTyped = false;
+    std::string_view formalTypeParam;
     // fix #9222 (§22.3 / §28.3.8 / §28.9, v0.359): the REF-FORMAL mode. The
     // walk then judges a `ref`/`out` FUNCTION-TYPED formal, whose position is
     // CALLER STORAGE (§28.3.8, *A `ref` or plain `out` location outlives the
@@ -23134,7 +23171,9 @@ struct FormalInvocationOnlyWalk {
                 (isFormalArg ||
                  (lambdaDepth == 0 && isAliasIdentifier(a.value.get()))) &&
                 (forwardedArgPositionIsCallBounded(*ctx, c, i, forwardDepth,
-                                                    mixedBorrowArm) ||
+                                                    mixedBorrowArm,
+                                                    valueIsFnTyped,
+                                                    formalTypeParam) ||
                  // fix #9222 (§22.3 / §28.3.8, v0.359): the by-ref forward —
                  // a `ref`/`out` function-typed formal handed to another
                  // `ref`/`out` function-typed formal. §28.3.8: the location
@@ -24008,6 +24047,69 @@ bool calleeBodyUsesFormalOnlyByInvocationInspectionOrForwarding(
                                     viaDeferredFrame, mixedBorrowArm);
 }
 
+// fix #9341 (§28.14 / §28.9 / §14.1 / §28.3, v0.360): the GENERIC-FORMAL
+// forwarding proof — a formal declared at the callee method's OWN type
+// parameter, which the CALL SITE instantiates at a FUNCTION type, that the
+// callee body only FORWARDS.
+//
+// THE SHAPE (issue #9341). `G.CallOnly<T>(x: T, f: (T) -> int): int return
+// f(x);` — a closure local passed to a bare-`T` formal, which the callee
+// hands on to a function-typed parameter. §28.3's *Set-erasing positions*:
+// the formal's declared, pre-substitution type is a bare type parameter, and
+// at this instantiation that type parameter is substituted with a FUNCTION
+// type — so the position announces no source set, the callee holds no
+// reference past the call, and the CALLER keeps the obligation (§28.9: the
+// caller's +1 on the closure cell is the caller's to discharge exactly once).
+// Before this proof the argument was classified as an ESCAPE: the caller's
+// scope-end release was never armed and one 64-byte closure cell leaked per
+// call (MEASURED on the base: 12800 byte(s) in 200 allocation(s) over 200
+// iterations, the issue's own repro).
+//
+// WHY THE FORWARD IS SAFE. The callee forwards the formal to a position that
+// is ITSELF call-bounded: §28.14's default is a property of the PARAMETER,
+// and at this instantiation the forwarded position's declared type — the same
+// bare type parameter, or the forwarded method's own type parameter, which
+// this call binds to the forwarded value's type — is substituted with the
+// same FUNCTION type. The position is therefore a plain function-typed
+// parameter here, so the callee may not retain the callback past its call
+// (§28.14), and the forwarded callee's own body is walked with the SAME
+// proof, recursively, so a chain of forwards keeps nothing past the call.
+//
+// EVERY CLAUSE FAILS CLOSED (→ ESCAPE → a leak, never an early release): an
+// argument whose own type is not a function type, an explicit type argument
+// that binds the type parameter to something else (§14.5: an explicit list IS
+// the binding, and no inference runs), a forwarded position declared at a type
+// parameter the method does not own, a `scoped` / `owned` / `ref` / `out`
+// position, an imported / virtual / async callee, a deferred-activation
+// return, a call-graph cycle, and every use of the formal other than the
+// forward — a store, a return, a capture — which the walk declines.
+bool calleeBodyUsesGenericTypeParamFormalOnlyByForwarding(
+        const sema::SemaContext& ctx, const ast::CallExpr& call,
+        std::size_t ai, const ast::MethodDecl& md, std::string_view formalName,
+        bool* viaDeferredFrame,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm) {
+    if (ai >= call.args.size() || !call.args[ai].value) return false;
+    const ast::CallArgument& a = call.args[ai];
+    if (!a.modifier.empty() || !a.name.empty()) return false;
+    // The ARGUMENT's own type must be a FUNCTION type: the formal's type
+    // parameter is instantiated AT it (§14.1 — inference binds a bare type
+    // parameter to the argument's own type, with no widening), so the
+    // position is a function-typed one here.
+    const sema::TypeRef* at = ctx.exprType(*a.value);
+    if (!at || at->kind != sema::TypeRef::Kind::Function || at->nullable)
+        return false;
+    // The formal's own type parameter — the one an explicit type argument
+    // would bind instead.
+    const std::string_view typeParam = methodOwnTypeParamNamed(md, formalName);
+    if (typeParam.empty()) return false;
+    if (!explicitTypeArgBindsFunctionType(ctx, call, md, typeParam))
+        return false;
+    return bodyWalkAllowsForwarding(ctx, md, formalName, /*depth=*/0,
+                                    viaDeferredFrame, mixedBorrowArm,
+                                    /*valueIsFnTyped=*/true);
+}
+
 // fix #9150 (§28.14 / §28.9 / §12.1 / §12.5 / §11.2 / §11.8, v0.359): the
 // DECLARATION-ONLY call-bounded proof for a callee with NO BODY to walk — an
 // ABSTRACT member (§12.5: an abstract member "declares it without a body; every
@@ -24107,6 +24209,77 @@ static bool noBodyCalleeFormalIsCallBounded(const sema::SemaContext& ctx,
     return declaredFormalIsCallBounded(d, viaDeferredFrame);
 }
 
+// fix #9341 (§14.1 / §28.14 / §28.9, v0.360): the METHOD's OWN type parameter
+// that the formal `p` is declared at — "" when the formal is declared at no
+// type parameter, or at one the method does not declare itself.
+//
+// §14.1: a generic method's type parameters are the method's own; a formal
+// declared at one is a SET-ERASING POSITION at an instantiation that
+// substitutes a function type (§28.3), so the callee holds no reference past
+// the call and the CALLER keeps the obligation.
+static std::string_view methodOwnTypeParamOf(const ast::MethodDecl& md,
+                                             const ast::Param& p) {
+    if (!p.type || p.type->kind != ast::TypeKind::Named || !p.type->name ||
+        p.type->name->parts.size() != 1 || p.type->nullable)
+        return {};
+    const std::string_view head = p.type->name->parts.front();
+    for (const ast::GenericParam& gp : md.genericParams)
+        if (gp.name == head) return head;
+    return {};
+}
+
+// fix #9341: the same, for the formal under walk, looked up by NAME.
+static std::string_view methodOwnTypeParamNamed(const ast::MethodDecl& md,
+                                                std::string_view formalName) {
+    if (formalName.empty()) return {};
+    for (const ast::Param& p : md.params)
+        if (p.name == formalName) return methodOwnTypeParamOf(md, p);
+    return {};
+}
+
+// fix #9341 (§14.5, v0.360): the EXPLICIT type arguments of a call, as sema
+// reads them (§14.5: "When a full explicit list is supplied, no inference
+// runs"). Null when the call carries none.
+static const std::vector<std::unique_ptr<ast::Type>>* callExplicitTypeArgs(
+        const ast::CallExpr& c) {
+    if (!c.callee) return nullptr;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(c.callee.get()))
+        return &ma->typeArgs;
+    if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
+                c.callee.get()))
+        return &ncm->typeArgs;
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(c.callee.get()))
+        return &id->typeArgs;
+    return nullptr;
+}
+
+// fix #9341 (§14.1 / §14.5, v0.360): is the type parameter `name` of `md`
+// instantiated at a FUNCTION type at this call?
+//
+// With an EXPLICIT type argument the written list IS the binding (§14.5), so
+// the argument must resolve to a function type. With no explicit list,
+// INFERENCE binds the parameter to the type of the argument it unifies with
+// (sema's `unifyArgSubst` binds a bare type parameter to the argument's own
+// type, with no widening), and the caller has already checked that argument
+// to be a function type — so the binding is a function type.
+static bool explicitTypeArgBindsFunctionType(const sema::SemaContext& ctx,
+                                             const ast::CallExpr& c,
+                                             const ast::MethodDecl& md,
+                                             std::string_view name) {
+    const auto* tas = callExplicitTypeArgs(c);
+    if (!tas || tas->empty()) return true;  // inference binds it
+    for (std::size_t gi = 0;
+         gi < md.genericParams.size() && gi < tas->size(); ++gi) {
+        if (md.genericParams[gi].name != name) continue;
+        if (!(*tas)[gi]) return false;
+        const sema::TypeRef* t = ctx.resolvedType(*(*tas)[gi]);
+        if (!t || t->kind != sema::TypeRef::Kind::Function || t->nullable)
+            return false;
+        return true;
+    }
+    return false;  // the parameter carries no explicit argument
+}
+
 // fix #8933: the walk driver with the forwarding chain depth.
 //
 // fix #9309 (§28.14 *Call-bounded × deferred activation* / §28.9, v0.359): the
@@ -24123,7 +24296,12 @@ static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
                                      bool* viaDeferredFrame,
                                      const std::function<bool(
                                          const ast::ConditionalExpr*,
-                                         const ast::Expr*)>* mixedBorrowArm) {
+                                         const ast::Expr*)>* mixedBorrowArm,
+                                     // fix #9341 (§28.14 / §28.9 / §14.1, v0.360):
+                                     // the function-typed INSTANTIATION fact of
+                                     // the CURRENT callee method (see
+                                     // `FormalInvocationOnlyWalk::valueIsFnTyped`).
+                                     bool valueIsFnTyped) {
     if (name.empty()) return false;
     // fix #9150 (§28.14 / §28.9 / §12.1 / §12.5 / §11.2 / §11.8, v0.359): a
     // callee with NO BODY — an ABSTRACT member or an INTERFACE member — is
@@ -24143,6 +24321,12 @@ static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
     w.allowForwarding = true;
     w.ctx = &ctx;
     w.forwardDepth = depth;
+    // fix #9341 (§28.14 / §28.9 / §14.1, v0.360): the function-typed
+    // INSTANTIATION facts of this callee method — the value under walk is a
+    // function value here, and the type parameter it is declared at ("" when
+    // it is declared at none) is the one a forwarded position may share.
+    w.valueIsFnTyped = valueIsFnTyped;
+    w.formalTypeParam = methodOwnTypeParamNamed(md, name);
     // fix #8953 (§27.5 / §28.14 / §28.9, v0.359): the CAPTURE admission —
     // a closure that captures the formal and does not escape the callee.
     // Only the forwarding walk arms it (this is the walk the caller's
@@ -24191,7 +24375,11 @@ static bool forwardedArgPositionIsCallBounded(
         const sema::SemaContext& ctx, const ast::CallExpr& c, std::size_t i,
         int depth,
         const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
-            mixedBorrowArm) {
+            mixedBorrowArm,
+        // fix #9341 (§28.14 / §28.9 / §14.1, v0.360): the function-typed
+        // INSTANTIATION facts of the current callee method (see
+        // `FormalInvocationOnlyWalk::valueIsFnTyped` / `::formalTypeParam`).
+        bool valueIsFnTyped, std::string_view formalTypeParam) {
     // A cycle in the call graph must not recurse forever; the limit fails
     // closed (a leak, never an early release).
     if (depth > 8) return false;
@@ -24239,7 +24427,26 @@ static bool forwardedArgPositionIsCallBounded(
         // The formal must be FUNCTION-TYPED — the §28.14 call-bounded default
         // is stated for a function-typed parameter. A bare type parameter
         // resolves to Kind::Named and can never arm this.
-        if (!resolvedFormalIsFunction(*p.type, ctx)) return false;
+        //
+        // fix #9341 (§28.14 / §28.9 / §14.1, v0.360): the GENERIC twin — a
+        // formal declared at the FORWARDED method's OWN type parameter, which
+        // this call instantiates at the FORWARDED VALUE's type. That value is
+        // a function value at this instantiation (the generic-formal arm's
+        // premise), so the position is a plain function-typed parameter HERE
+        // and §28.14's call-bounded default applies to it. An explicit type
+        // argument would be the binding instead (§14.5: "When a full explicit
+        // list is supplied, no inference runs"), so it must resolve to a
+        // function type too.
+        const bool fnTypedPosition = resolvedFormalIsFunction(*p.type, ctx);
+        if (!fnTypedPosition) {
+            if (!valueIsFnTyped) return false;
+            const std::string_view forwardedTypeParam =
+                    methodOwnTypeParamOf(*md, p);
+            if (forwardedTypeParam.empty()) return false;
+            if (!explicitTypeArgBindsFunctionType(ctx, c, *md,
+                                                   forwardedTypeParam))
+                return false;
+        }
         // The RETURN slot must not carry the callback out of the call, and
         // must not announce a deferred-activation frame.
         if (md->returnType) {
@@ -24264,7 +24471,7 @@ static bool forwardedArgPositionIsCallBounded(
         // set it.
         return bodyWalkAllowsForwarding(ctx, *md, p.name, depth + 1,
                                         /*viaDeferredFrame=*/nullptr,
-                                        mixedBorrowArm);
+                                        mixedBorrowArm, valueIsFnTyped);
     }
     // The FUNCTION-VALUE branch.
     const sema::TypeRef* ft = ctx.exprType(*c.callee);
@@ -24277,9 +24484,24 @@ static bool forwardedArgPositionIsCallBounded(
             return false;
     const auto& fp = ft->funcParams[i];
     if (!fp.modifier.empty()) return false;
-    if (!fp.type || fp.type->kind != sema::TypeRef::Kind::Function)
-        return false;
-    if (fp.type->isResolvedTypeParam()) return false;
+    if (!fp.type) return false;
+    // The position must be FUNCTION-TYPED — §28.14's call-bounded default is
+    // stated for a function-typed parameter, and a function value has no body
+    // to walk, so its SIGNATURE is the whole proof.
+    //
+    // fix #9341 (§28.14 / §28.9 / §14.1, v0.360): the GENERIC twin — a
+    // position declared at the type parameter the formal under walk is
+    // declared at. That type parameter is instantiated at the formal's own
+    // type, which is a FUNCTION type at this instantiation, so the position
+    // is a plain function-typed parameter here and §28.14's call-bounded
+    // default applies to it.
+    const bool fnTypedPosition = fp.type->kind == sema::TypeRef::Kind::Function;
+    if (!fnTypedPosition) {
+        if (!valueIsFnTyped || formalTypeParam.empty()) return false;
+        if (fp.type->kind != sema::TypeRef::Kind::Named) return false;
+        if (!fp.type->isResolvedTypeParam()) return false;
+        if (fp.type->headName() != formalTypeParam) return false;
+    }
     const sema::TypeRef* rt = ft->funcReturn;
     if (rt) {
         if (rt->kind == sema::TypeRef::Kind::Function) return false;
