@@ -18722,8 +18722,8 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
 // function type through a by-value class-typed parameter `p`, or a LOOP whose
 // body consists only of such stores (`for … do x := p.G; end for`, the r5
 // residual of #9249). Such a callee never reads `x`, never mints a closure,
-// never mutates `p` or anything else, and calls nothing, so the value in the
-// caller's slot after a normal return is either the slot's own value or a
+// never mutates `p` or anything else, and RUNS NO USER CODE, so the value in
+// the caller's slot after a normal return is either the slot's own value or a
 // field value of an object the CALLER passed in (§28.3.1 rule 5: "a field ...
 // read is a borrow whose source is the storage's holder"), still alive in the
 // caller — and the callee took no reference to it. A dispatched
@@ -18746,6 +18746,22 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
 // The intermediate values a loop displaces were never retained by the callee
 // (its store through the alias is a plain store), so they are nothing the
 // caller has to release either: their real owner still holds its reference.
+//
+// WHY A LOOP'S CONTROL EXPRESSIONS ARE PART OF THE CALLEE (the r5
+// follow-up, the non-author review's finding). A loop is more than its body:
+// the `while` CONDITION and the `for` ITERABLE run before every iteration,
+// and code they run can REPLACE the destination field — which RELEASES the
+// value the caller's transfer releases again (§28.9: one reference, one
+// release). So a loop is summarised only when its control expressions can run
+// NO USER CODE: the `while` condition must be built from literals,
+// parameter/local reads and plain FIELD reads (`callFree` below — a property
+// read is a getter CALL and an index is an indexer CALL, so neither is
+// admitted), and the `for` iterable must be a RANGE — the compiler's own
+// counted loop (`lowerRangeFor`) — because a COLLECTION iteration runs the
+// collection's ITERATION PROTOCOL, which for a user class is a user
+// `GetEnumerator` call. The `await for` form is refused (it can suspend and
+// resume). A loop whose control expressions run user code is NOT summarised
+// at all, which keeps the base behaviour for that shape.
 bool Emitter::refClosureParamStoresOnlyArgFieldBorrows(
         const ast::MethodDecl* md, size_t idx) {
     if (!md) return false;
@@ -18790,6 +18806,94 @@ bool Emitter::refClosureParamStoresOnlyArgFieldBorrows(
         return t && t->kind == sema::TypeRef::Kind::Function;
     };
     std::unordered_set<size_t> stored;
+    // fix #9249 (r5): an expression that can run NO USER CODE — it cannot
+    // CALL anything, cannot mint a closure, and cannot read through a
+    // property (whose getter is a call). Fail closed: an expression node form
+    // not named here is refused. The recursive lambda takes itself as an
+    // argument; the depth is bounded so a pathological AST cannot recurse
+    // without end (the parser's own nesting limit is far below it).
+    auto callFree = [&](auto&& self, const ast::Expr* e, int depth) -> bool {
+        if (!e || depth > 16) return false;
+        // Literals and the unit value: no code at all.
+        if (dynamic_cast<const ast::IntLiteralExpr*>(e) ||
+            dynamic_cast<const ast::FloatLiteralExpr*>(e) ||
+            dynamic_cast<const ast::CharLiteralExpr*>(e) ||
+            dynamic_cast<const ast::StringLiteralExpr*>(e) ||
+            dynamic_cast<const ast::VerbatimStringExpr*>(e) ||
+            dynamic_cast<const ast::BoolLiteralExpr*>(e) ||
+            dynamic_cast<const ast::NullLiteralExpr*>(e) ||
+            dynamic_cast<const ast::UnitExpr*>(e))
+            return true;
+        // A local, a parameter, a constant or an enum member: a read. A METHOD
+        // name in value position is a method reference (it mints a bound
+        // method value), so it is refused.
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+            sema::Symbol* s = ctx_.exprSymbol(*id);
+            return s && !dynamic_cast<sema::MethodSymbol*>(s);
+        }
+        // A FIELD read is a load. A PROPERTY read calls its getter and a
+        // method name in value position is a method reference: both refused.
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            if (!ma->target || !ma->typeArgs.empty()) return false;
+            if (!dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*ma)))
+                return false;
+            return self(self, ma->target.get(), depth + 1);
+        }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e))
+            return self(self, b->left.get(), depth + 1) &&
+                   self(self, b->right.get(), depth + 1);
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
+            // `await` suspends and `move` transfers ownership: both refused.
+            if (u->op != "+" && u->op != "-" && u->op != "~" && u->op != "not")
+                return false;
+            return self(self, u->operand.get(), depth + 1);
+        }
+        if (auto* r = dynamic_cast<const ast::RangeExpr*>(e)) {
+            // `lo`, `hi` and `step` are OPTIONAL (an open-ended range has no
+            // `lo`; a range without a `step` clause has no `step`): an absent
+            // bound is not code.
+            if (r->lo && !self(self, r->lo.get(), depth + 1)) return false;
+            if (r->hi && !self(self, r->hi.get(), depth + 1)) return false;
+            if (r->step && !self(self, r->step.get(), depth + 1)) return false;
+            return true;
+        }
+        if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e))
+            return self(self, t->operand.get(), depth + 1);
+        if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e))
+            return self(self, c->condition.get(), depth + 1) &&
+                   self(self, c->thenValue.get(), depth + 1) &&
+                   self(self, c->elseValue.get(), depth + 1);
+        if (auto* i = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
+            for (const auto& part : i->parts)
+                if (!self(self, part.expr.get(), depth + 1)) return false;
+            return true;
+        }
+        if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(e))
+            return self(self, p->operand.get(), depth + 1);
+        // `typeof` / `nameof` / `default` are compile-time.
+        if (dynamic_cast<const ast::TypeOfExpr*>(e) ||
+            dynamic_cast<const ast::NameOfExpr*>(e) ||
+            dynamic_cast<const ast::DefaultExpr*>(e))
+            return true;
+        // A CALL, a `new`, a lambda, an INDEX (an indexer getter is a call), a
+        // `case`, a `with`, a `bind`: every other form is refused.
+        return false;
+    };
+    // fix #9249 (r5): the `for` ITERABLE. Only a RANGE is admitted: the
+    // compiler's own counted loop (`lowerRangeFor`), whose bounds are the only
+    // code it runs. A COLLECTION iteration runs the collection's ITERATION
+    // PROTOCOL, which for a user class is a user `GetEnumerator` call — user
+    // code that may replace the destination field, exactly as a call in the
+    // `while` condition may.
+    auto forIterableIsSafe = [&](const ast::Expr* it) -> bool {
+        auto* r = dynamic_cast<const ast::RangeExpr*>(it);
+        if (!r) return false;
+        // A bound that is absent (an open-ended range) is not code.
+        if (r->lo && !callFree(callFree, r->lo.get(), 0)) return false;
+        if (r->hi && !callFree(callFree, r->hi.get(), 0)) return false;
+        if (r->step && !callFree(callFree, r->step.get(), 0)) return false;
+        return true;
+    };
     // fix #9249 (r5): a statement is accepted when it is one of the stores
     // below, or a LOOP whose body consists only of such stores. The
     // recursive lambda takes itself as an argument so a nested loop is
@@ -18830,11 +18934,23 @@ bool Emitter::refClosureParamStoresOnlyArgFieldBorrows(
         // summarised (its iteration can suspend and resume).
         if (auto* fs2 = dynamic_cast<const ast::ForStmt*>(st)) {
             if (fs2->isAwait) return false;
+            // The loop's CONTROL expressions are part of the callee's effect
+            // (the review's finding): a `with` clause or an iterable that runs
+            // user code may replace the destination field, which releases the
+            // value the caller's transfer releases again (§28.9). A `with`
+            // clause is absent on a synchronous `for`.
+            if (fs2->withExpr &&
+                !callFree(callFree, fs2->withExpr.get(), 0))
+                return false;
+            if (!forIterableIsSafe(fs2->iterable.get())) return false;
             for (const auto& s : fs2->body)
                 if (!self(self, s.get(), depth + 1)) return false;
             return true;
         }
         if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st)) {
+            // The CONDITION runs before every iteration: it must not run user
+            // code (the review's finding).
+            if (!callFree(callFree, ws->condition.get(), 0)) return false;
             for (const auto& s : ws->body)
                 if (!self(self, s.get(), depth + 1)) return false;
             return true;

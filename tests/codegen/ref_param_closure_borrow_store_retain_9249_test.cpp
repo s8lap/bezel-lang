@@ -60,6 +60,16 @@
 //      the body that runs is the body the caller summarises.
 //  10. a GENERIC callee — the summary reads the declared types, so the
 //      callee's own type parameter cannot change what it stores.
+//
+// THE LOOP'S CONTROL EXPRESSIONS (rows 11-12). A loop is more than its body:
+// the `while` CONDITION and the `for` ITERABLE run before every iteration, and
+// code they run can REPLACE the destination field — which releases the value
+// the caller's transfer releases again (§28.9: one reference, one release).
+// So a callee whose loop control calls something is NOT summarised, and the
+// rows below pin the BASE behaviour of such a callee (the program prints its
+// sum and exits 0 — the callee is not summarised, so the caller emits no
+// transfer). They are RED on a tip that summarises the loop regardless of its
+// control expressions (the over-release abort, exit 134).
 
 #include <string>
 
@@ -350,6 +360,71 @@ public class Program
 end Program;
 )BZL";
 
+// The `while` CONDITION calls a function that REPLACES the destination field.
+// The callee's loop therefore runs code that disposes the value the caller's
+// transfer would release again (§28.9: one reference, one release), so the
+// callee is NOT summarised and the caller emits no transfer: the base
+// behaviour. The program prints its sum (the replacement closure's 77 plus
+// the source holder's 2, 200 times) and exits 0.
+const char* kWhileCondCalls = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Program
+  public static method Reset(h: Hold): bool
+    h.F := lambda() => 77;
+    return false;
+  end Reset;
+  public static method Many(ref x: () -> int, src: Hold, h: Hold)
+    while Reset(h) do x := src.F; end while;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      Many(ref a.F, b, a);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The `for` ITERABLE calls a function that REPLACES the destination field —
+// the same hazard as the `while` condition, on the other control expression.
+const char* kForIterableCalls = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Program
+  public static method Empty(h: Hold): owned Array<int>
+    h.F := lambda() => 77;
+    var e: Array<int> := [];
+    return e;
+  end Empty;
+  public static method Many(ref x: () -> int, src: Hold, h: Hold)
+    for var k in Empty(h) do x := src.F; end for;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      Many(ref a.F, b, a);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
 }  // namespace
 
 // Issue #9249's own program. On r30-c1 it aborts with "bezel: fatal:
@@ -426,4 +501,21 @@ BEZEL_TEST(codegen_ref_param_closure_retain_9249,
 BEZEL_TEST(codegen_ref_param_closure_retain_9249,
            generic_callee_borrow_store_takes_the_field_s_own_reference_spec_22_3_28_9) {
     BEZEL_EXPECT_EQ(runOut(kGenericCallee), "800\n");
+}
+
+// The `while` CONDITION of the callee calls a function that replaces the
+// destination field: the callee is not summarised (its control expressions
+// run user code, which can release the value the caller's transfer releases
+// again), so the caller emits no transfer and the program prints its sum.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           while_condition_that_calls_is_not_summarised_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kWhileCondCalls), "15800\n");
+}
+
+// The `for` ITERABLE of the callee calls a function that replaces the
+// destination field: the same shape on the other control expression, and the
+// same refusal.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           for_iterable_that_calls_is_not_summarised_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kForIterableCalls), "15800\n");
 }
