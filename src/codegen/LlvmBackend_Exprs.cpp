@@ -14990,12 +14990,46 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
     // through THIS ONE lambda, so the null-test arm below and the §27.7.1
     // function-value arm further down cannot drift apart.
     //
+    // fix #9513 (§27.5 / §27.7.1 / §28.9, v0.360): the CALL producers join
+    // the set. `isPlusOneClosureProducer` DELIBERATELY declines every
+    // `CallExpr` (its own comment: "the callee may hand back a function
+    // value WITHOUT a fresh +1"), so the comparison consulted neither of the
+    // two narrow recognizers that DO know the callee mints exactly +1:
+    //
+    //   * `isUserMethodClosureReturnCall` — a call to a user-defined,
+    //     locally-compiled method whose DECLARED return type is a function
+    //     type (§27.5 / §28.9: the callee mints exactly +1 on return, so the
+    //     CALLER owns that single reference);
+    //   * `isLambdaClosureReturnCall` — a call through a lambda-typed local
+    //     or parameter (and the immediately-invoked lambda twin), whose body
+    //     shape is statically known to mint +1;
+    //
+    // The comparison only READS its operands, so the call's +1 is the
+    // comparison expression's LAST USE and the comparison is what discharges
+    // it — the same protocol every other discharge site already follows for
+    // these two recognizers (the index-argument release, LlvmBackend_Assign.cpp
+    // ~L4332; the console's unbound closure temporary, LlvmBackend_Calls.cpp
+    // ~L855; the closure slot's producer set, LlvmBackend_ElementPolicy.cpp
+    // ~L620). MEASURED on the base (r30-c1 @ aba40331b, `bezelc
+    // --sanitize=address`, the issue's own repro over 200 iterations):
+    // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s)."
+    // — one 64 B cell per comparison.
+    //
+    // NO OVER-RELEASE. The gate is the OPERAND EXPRESSION'S SHAPE, never its
+    // value: only a CALL can match these two recognizers, so a NAMED LOCAL, a
+    // field, a parameter or an alias — which owns its own reference and
+    // discharges it at its scope end — can NEVER match, and the comparison
+    // cannot double-free it. (The same discipline the console's closure
+    // discharge states, LlvmBackend_Calls.cpp ~L846.)
+    //
     // A spelling that does NOT mint a cell (the bare-identifier arm's "no
     // `this`" case lowers to null) is discharged harmlessly: every discharge
     // (`bz_closure_release`) is null-safe.
     const auto isProducerClosureOperand = [this](const ast::Expr* e) {
         return isPlusOneClosureConditionalOperand(e) ||
-               isPlusOneClosureProducer(e);
+               isPlusOneClosureProducer(e) ||
+               isUserMethodClosureReturnCall(e) ||
+               isLambdaClosureReturnCall(e);
     };
     // fix #8125 (§8.4, §28.9, v0.357): `P = null` / `P <> null` where `P` is
     // a +1 string producer. The comparison only READS the operand's
@@ -15041,6 +15075,15 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // `bezelc --sanitize=address`, `P = null` over 200 iterations):
             // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200
             // allocation(s)" — one 64 B cell per comparison.
+            //
+            // fix #9513 (§27.5 / §27.7.1 / §28.9, v0.360): the CALL
+            // producers join the operand set here too. A closure-returning
+            // CALL (`Mk()`) mints exactly +1 for the CALLER (§28.9), and the
+            // null test only READS the operand's null-ness, so the null test
+            // is that cell's last use. MEASURED on the base (r30-c1 @
+            // aba40331b, `bezelc --sanitize=address`, `Mk() = null` over 200
+            // iterations): "SUMMARY: AddressSanitizer: 12800 byte(s) leaked
+            // in 200 allocation(s)" — one 64 B cell per comparison.
             if (pv->getType()->isPointerTy() &&
                 isProducerClosureOperand(pe)) {
                 llvm::Value* isNull = builder_.CreateICmpEQ(
@@ -16407,6 +16450,19 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // in 200 allocation(s)" — one 64 B cell per comparison, and
             // 14400 B in 400 allocations for a BOUND instance-method
             // reference (the cell plus its 8 B env).
+            //
+            // fix #9513 (§27.5 / §27.7.1 / §28.9, v0.360): the CALL
+            // producers join the operand set. A closure-returning CALL
+            // (`Mk()` — a user method whose declared return type is a
+            // function type, or a call through a lambda-typed local) mints
+            // exactly +1 for the CALLER, and the comparison only READS its
+            // operands, so the comparison is that cell's LAST USE — the
+            // comparison expression is what discharges it (§28.9). MEASURED on
+            // the base (r30-c1 @ aba40331b, `bezelc --sanitize=address`, the
+            // issue's own repro over 200 iterations): "SUMMARY:
+            // AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s)."
+            // — one 64 B cell per comparison; 25600 B in 400 allocations
+            // when BOTH operands are such calls.
             if (isProducerClosureOperand(bin.left.get()))
                 emitClosureRelease(l);
             if (isProducerClosureOperand(bin.right.get()))
