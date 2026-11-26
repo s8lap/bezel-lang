@@ -2278,6 +2278,41 @@ void reportCollectionLiteralDictFormBadTarget(DiagnosticEngine& diags,
         "change the target type to a dictionary (§15.4)");
 }
 
+namespace {
+
+// The member a call names and the receiver it names it over — read from
+// EITHER callee node (`ast::MemberAccessExpr` for `.`, the distinct
+// `ast::NullCondMemberExpr` for `?.`). Empty for any other callee shape.
+//
+// fix #8166 (stdlib §5 / §7.5 / §27.4, v0.355): the `?.` SPELLING of a member
+// call is a DISTINCT AST node (`ast::NullCondMemberExpr` — §7.5), so a helper
+// that reads a call's callee must read BOTH nodes to answer ONE question
+// about the receiver: which member is named, and what is the receiver.
+//
+// §7.5 (v0.355, docs/Bezel_Language_Spec.md:1043): "`x?.M` returns null if `x`
+// is null; otherwise it performs the access" — the `?.` spelling names the
+// SAME member over the SAME receiver as the `.` spelling, so the two must
+// reach ONE answer wherever the question is about the receiver rather than
+// about the null check.
+//
+// This helper is hoisted ABOVE the §5 operator checks that consult it (the
+// #8450 / #8746 collection-literal refusal) — the §7.5 rule-2 answer must not
+// depend on where in this file the helper happens to sit.
+struct LinqCallee {
+    const ast::Expr* target = nullptr;
+    std::string_view member;
+};
+
+LinqCallee linqCalleeOf(const ast::Expr* callee) {
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+        return {ma->target.get(), ma->member};
+    if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+        return {ncm->target.get(), ncm->member};
+    return {};
+}
+
+}  // namespace
+
 // fix #8450 (§15.4, v0.357; stdlib §5): the receiver heads stdlib §5's
 // `extension IEnumerable<T>` block reaches — the built-in heap collections
 // (stdlib §4.4-§4.11, §4.17-§4.19) and the built-in collection interfaces
@@ -2299,6 +2334,50 @@ static bool isLinqEnumerableReceiverHead(std::string_view head) {
            head == "Dictionary" || head == "OwningDictionary" ||
            head == "FrozenArray" ||
            head == "IEnumerable" || head == "IList" || head == "IReadOnlyList";
+}
+
+// fix #8746 (§15.4, v0.357; stdlib §5 / §9.6): is `recvTy` a receiver the
+// stdlib §5 `extension IEnumerable<T>` block reaches?
+//
+// The `.`-spelled, Named-receiver shape is the one #8450's refusal covered
+// (`isLinqEnumerableReceiverHead` above, plus the lazy sentinel). Two MORE
+// shapes reach the same block and were NOT covered — this predicate is the
+// ONE answer for all of them, so the two spellings of one member cannot
+// disagree (§7.5 rule 2: "`x?.M` resolves `M` as `x.M` does"):
+//
+//   (a) the `string` receiver — stdlib §9.6 (v0.360): "It implements
+//       `IEnumerable<char>`, so strings may be iterated with `for`", and
+//       §9.6's own declaration reads `public class String: IEnumerable<char>,
+//       IComparable<string>, IEquatable<string>`. §5's block therefore reaches
+//       a `string` receiver, with T = char;
+//   (b) the `?.` spelling — the receiver's TYPE is the same; only the AST
+//       node the member is read from differs (`ast::NullCondMemberExpr`).
+static bool isLinqEnumerableReceiver(const TypeRef* recvTy) {
+    if (!recvTy) return false;
+    // (a) stdlib §9.6's `String` is `IEnumerable<char>`.
+    if (recvTy->kind == TypeRef::Kind::Primitive)
+        return recvTy->primitive == PrimitiveType::String;
+    if (recvTy->kind != TypeRef::Kind::Named) return false;
+    // THE LAZY SENTINEL — the Named / no-declaration / no-astNode /
+    // genericArgs shape the §5 typing mints (`makeLazyEnumerable`), i.e. the
+    // receiver of a CHAINED §5 call (`a.Where(..).Concat(..)`).
+    // The `importedName.empty()` clause is LOAD-BEARING — the same one
+    // `Emitter::isLazyEnumerableType` and `isLazyEnumerableExprType` carry:
+    // a builtin interface RECONSTRUCTED FROM MODULE METADATA has the same
+    // shape but names itself in `importedName`, and that receiver is the
+    // #995 vtable object, not a lazy query.
+    if (!recvTy->declaration && !recvTy->astNode &&
+        !recvTy->genericArgs.empty() && recvTy->importedName.empty())
+        return true;
+    // A USER's own type (a class or an interface) is not §5's surface:
+    // the built-in generic interfaces carry NO TypeSymbol (§2.5 / #495),
+    // so `declaration` is null for the built-ins and set for the user's.
+    if (recvTy->declaration) return false;
+    const std::string_view head =
+        recvTy->aliasResolvedHead.empty()
+            ? recvTy->headName()
+            : std::string_view(recvTy->aliasResolvedHead);
+    return isLinqEnumerableReceiverHead(head);
 }
 
 // fix #8450 (§15.4, v0.357; stdlib §5): the stdlib §5 `extension
@@ -2326,21 +2405,38 @@ static bool isLinqEnumerableReceiverHead(std::string_view head) {
 // `File.WriteAllLines` arm report — so one rule reads the same at every
 // position.
 //
+// fix #8746 (§15.4, v0.357; stdlib §5 / §9.6): the two receiver spellings
+// #8450's refusal did not reach.
+//
+//   (1) the `?.` spelling — `a?.Concat([2, 3])` on an `Array<int>?`. §7.5
+//       rule 2 (v0.359): "`x?.M` resolves `M` as `x.M` does", so the two
+//       spellings of ONE member must reach ONE answer. The `?.` CALL is typed
+//       by the SPECULATIVE `.` twin `typeCall` builds for it (fix #6529), and
+//       that twin DISCARDS whatever it reports
+//       (`ctx_.diagnostics().rollbackTo(mark)`) — so the `.` spelling's
+//       refusal was rolled back with the rest of the twin's report and the
+//       `?.` spelling compiled. The callee is read through `linqCalleeOf`
+//       (which reads BOTH callee nodes) so the two spellings answer alike.
+//   (2) the `string` receiver — `"abc".Concat(["x"])`. stdlib §9.6 declares
+//       `String: IEnumerable<char>`, so §5's block reaches a `string` with
+//       T = char; the `other` parameter is `IEnumerable<char>` and the
+//       literal is just as ill-formed there as on any other receiver.
+//
 // SCOPE — the `other` argument of the five operators, and nothing else:
 //   * `Zip`'s SECOND argument is the `combine` LAMBDA — a function-typed
 //     parameter (`combine: (T, U) -> R`), not an `IEnumerable<T>` one — so it
 //     is out of scope here (§15.4's target list names no function type
 //     either).
 //   * The receiver must be a SEQUENCE the §5 block reaches: the lazy sentinel
-//     a chained §5 call mints, a built-in heap collection, or a built-in
-//     collection interface. A receiver outside that set is a different call
-//     surface — the user's own declared member — where §15.4's target check
-//     already runs through `checkArgsAgainstParams`.
+//     a chained §5 call mints, a built-in heap collection, a built-in
+//     collection interface, or a `string`. A receiver outside that set is a
+//     different call surface — the user's own declared member — where §15.4's
+//     target check already runs through `checkArgsAgainstParams`.
 static void reportLinqEnumerableLiteralArg(SemaContext& ctx,
                                            const ast::CallExpr& ce) {
-    auto* bma = dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get());
-    if (!bma || !bma->target) return;
-    const std::string_view m = bma->member;
+    const LinqCallee lc = linqCalleeOf(ce.callee.get());
+    if (!lc.target) return;
+    const std::string_view m = lc.member;
     // The `other` argument is the FIRST argument of every one of the five
     // (stdlib §5's declared signatures, quoted above). The ARITY is the
     // signature's: one argument for Concat/Union/Intersect/Except, two for
@@ -2365,32 +2461,10 @@ static void reportLinqEnumerableLiteralArg(SemaContext& ctx,
     auto* lit =
         dynamic_cast<const ast::CollectionLiteralExpr*>(other.value.get());
     if (!lit) return;
-    // THE RECEIVER. Two shapes reach a §5 operator:
-    //   (a) the LAZY SENTINEL — the Named / no-declaration / no-astNode /
-    //       genericArgs shape the §5 typing mints (`makeLazyEnumerable`),
-    //       i.e. the receiver of a CHAINED §5 call (`a.Where(..).Concat(..)`);
-    //   (b) a built-in heap collection or a built-in collection interface.
-    // The `importedName.empty()` clause is LOAD-BEARING — the same one
-    // `Emitter::isLazyEnumerableType` and `isLazyEnumerableExprType` carry:
-    // a builtin interface RECONSTRUCTED FROM MODULE METADATA has the same
-    // shape but names itself in `importedName`, and that receiver is the
-    // #995 vtable object, not a lazy query.
-    const TypeRef* recvTy = ctx.exprType(*bma->target);
-    if (!recvTy || recvTy->kind != TypeRef::Kind::Named) return;
-    const bool lazySentinel = !recvTy->declaration && !recvTy->astNode &&
-                              !recvTy->genericArgs.empty() &&
-                              recvTy->importedName.empty();
-    if (!lazySentinel) {
-        // A USER's own type (a class or an interface) is not §5's surface:
-        // the built-in generic interfaces carry NO TypeSymbol (§2.5 / #495),
-        // so `declaration` is null for the built-ins and set for the user's.
-        if (recvTy->declaration) return;
-        const std::string_view head =
-            recvTy->aliasResolvedHead.empty()
-                ? recvTy->headName()
-                : std::string_view(recvTy->aliasResolvedHead);
-        if (!isLinqEnumerableReceiverHead(head)) return;
-    }
+    // THE RECEIVER — the shapes stdlib §5's `extension IEnumerable<T>` block
+    // reaches (see `isLinqEnumerableReceiver` above).
+    const TypeRef* recvTy = ctx.exprType(*lc.target);
+    if (!isLinqEnumerableReceiver(recvTy)) return;
     // THE ELEMENT TYPE. The receiver's element type T is the `other`
     // parameter's type argument for Concat/Union/Intersect/Except
     // (`IEnumerable<T>`). For `Zip` the parameter is `IEnumerable<U>` — U is
@@ -2398,8 +2472,14 @@ static void reportLinqEnumerableLiteralArg(SemaContext& ctx,
     // the literal's own elements (the literal has no type of its own,
     // §15.4) — so read it off the literal's first element, falling back to
     // the receiver's T when the literal is empty or its element is untyped.
-    const TypeRef* elem =
-        recvTy->genericArgs.empty() ? nullptr : recvTy->genericArgs[0];
+    const TypeRef* elem = nullptr;
+    if (recvTy->kind == TypeRef::Kind::Primitive &&
+        recvTy->primitive == PrimitiveType::String) {
+        // stdlib §9.6's `String` is `IEnumerable<char>` — T = char.
+        elem = ctx.primitiveTypeRef(PrimitiveType::Char);
+    } else {
+        elem = recvTy->genericArgs.empty() ? nullptr : recvTy->genericArgs[0];
+    }
     if (m == "Zip" && !lit->elements.empty() && lit->elements[0]) {
         if (const TypeRef* le = ctx.exprType(*lit->elements[0]))
             if (le->kind != TypeRef::Kind::Error) elem = le;
@@ -35775,26 +35855,6 @@ bool ExprTC::isEventSubscribeDrop(const ast::Expr* e) {
 // `bz_string_retain` (via `bz_array_retain_strings`) on the int element
 // bits. The `.` spelling of the same chain (`s!.Split(",").Select(...)`) was
 // correct, because its callee IS the `.` node.
-namespace {
-
-// The member a call names and the receiver it names it over — read from
-// EITHER callee node (`ast::MemberAccessExpr` for `.`, the distinct
-// `ast::NullCondMemberExpr` for `?.`). Empty for any other callee shape.
-struct LinqCallee {
-    const ast::Expr* target = nullptr;
-    std::string_view member;
-};
-
-LinqCallee linqCalleeOf(const ast::Expr* callee) {
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
-        return {ma->target.get(), ma->member};
-    if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
-        return {ncm->target.get(), ncm->member};
-    return {};
-}
-
-}  // namespace
-
 TypeRef* ExprTC::linqLambdaElementType(const ast::Expr* callee) {
     const LinqCallee lc = linqCalleeOf(callee);
     if (!lc.target) return nullptr;
