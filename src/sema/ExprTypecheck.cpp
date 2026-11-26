@@ -5939,6 +5939,104 @@ static bool functionSlotConvertible(
     return functionSlotTypeRefEqual(from, to);
 }
 
+// §27.1.1 (v0.360): do two FUNCTION types stand in the §20 common-type
+// relation — i.e. does a value of type `from` convert to a value of type `to`
+// under §27.1.1's function-VALUE assignability rule?
+//
+// §20 (v0.360) decides a `case`/`if` join by §5.1's implicit conversions:
+// "the common type of branch types A and B is whichever of the two the other
+// implicitly converts into", and §5.1's *Reference conversions* (v0.360) say
+// what converts among reference types: "Function-typed *values* additionally
+// convert under the identity-preserving variance rule of §27.1.1". So the
+// join of two function types is admitted ONLY when one converts into the
+// other under §27.1.1 — NOT merely because both of them are function types.
+//
+// §27.1.1 (v0.360), the rule itself: "A function-typed value may be used where
+// a different function type is expected under one narrow variance rule;
+// everything else requires an exact match — and every rule below is slot-wise
+// over **equal parameter counts**: a value is never usable at a function type
+// with a different number of parameter slots, whatever the slots' types";
+// parameter slots of class/interface type are CONTRAVARIANT ("the target's
+// parameter type must reach the value's by a reference conversion, its
+// nullable lift or the nullable view of a reference type, never the view's
+// reverse"); the return slot of class/interface type is COVARIANT ("the
+// value's return type must reach the target's by a reference conversion");
+// value-typed, record-typed and primitive slots are INVARIANT; and modifier
+// slots ("owned"/"ref"/"out"/"out owned"/"scoped") must match EXACTLY.
+//
+// The per-slot relation is `functionSlotConvertible` above — the SAME
+// implementation the assignment path (`checkAssignable`) uses — so the §20
+// join and the assignment cannot drift apart.
+static bool functionTypesConvertible(
+        const TypeRef* from, const TypeRef* to,
+        bool (*isSubtypeFn)(TypeSymbol*, TypeSymbol*)) {
+    if (!from || !to) return false;
+    if (from->kind != TypeRef::Kind::Function ||
+        to->kind != TypeRef::Kind::Function)
+        return false;
+    // §5.1's nullable conversion: a non-nullable `T` converts to `T?`, never
+    // the reverse (§7.1) — and a function type's nullable form is
+    // `((T1, …) -> R)?` (§27.2).
+    if (from->nullable && !to->nullable) return false;
+    // §27.1.1: "every rule below is slot-wise over equal parameter counts: a
+    // value is never usable at a function type with a different number of
+    // parameter slots, whatever the slots' types".
+    if (from->funcParams.size() != to->funcParams.size()) return false;
+    for (std::size_t i = 0; i < from->funcParams.size(); ++i) {
+        // §27.1's identity rule: "The modifier is part of the type — `(T) ->
+        // ()` and `(owned T) -> ()` are distinct function types, and the same
+        // applies to the other modifier forms"; §27.1.1's fourth bullet
+        // restates it ("Modifier slots … must match exactly").
+        if (from->funcParams[i].modifier != to->funcParams[i].modifier)
+            return false;
+        // §27.1.1's first bullet: a class/interface parameter slot is
+        // CONTRAVARIANT — the TARGET's parameter type must reach the VALUE's,
+        // so the operands go in swapped.
+        if (!functionSlotConvertible(to->funcParams[i].type,
+                                     from->funcParams[i].type, isSubtypeFn))
+            return false;
+    }
+    // §27.1.1's second bullet: a class/interface return slot is COVARIANT —
+    // the VALUE's return type must reach the TARGET's.
+    if (!functionSlotConvertible(from->funcReturn, to->funcReturn,
+                                 isSubtypeFn))
+        return false;
+    // The return slot's `owned` marker is a modifier slot too (§27.1.1's
+    // fourth bullet; §28.3.5 rows 1 and 4): `() -> owned K` and `() -> K`
+    // are distinct types, with no conversion between them.
+    if (from->funcReturnOwned != to->funcReturnOwned) return false;
+    return true;
+}
+
+// §20 / §27.1.1 (v0.360): the "no common type" diagnostic for a join
+// between two FUNCTION types. §20 decides the join by §5.1's implicit
+// conversions, and §5.1 routes a function-typed value through §27.1.1 — so
+// the pair has no common type because §27.1.1 does not relate them, and the
+// diagnostic must name THAT rule (the generic §20 wording names only the
+// rule that decided the join, and would leave the reader hunting for what
+// makes two function types convertible at all).
+//
+// `subject` names the construct whose arms/branches failed to join ("the two
+// branches of an `if` expression", "the arms of a `case` expression"). An
+// EMPTY result means the pair is not a function-type pair — the caller keeps
+// its generic §20 wording.
+static std::string functionJoinMismatchMessage(const char* subject,
+                                               const TypeRef* a,
+                                               const TypeRef* b) {
+    if (!a || !b) return std::string();
+    if (a->kind != TypeRef::Kind::Function ||
+        b->kind != TypeRef::Kind::Function)
+        return std::string();
+    return std::string(subject) +
+           " have no common type: neither function type converts into the "
+           "other — two function types share a common type only under "
+           "\xc2\xa7""27.1.1's narrow variance rule (identical signatures, or "
+           "equal parameter counts with matching modifier slots, a "
+           "contravariant class/interface parameter slot and a covariant "
+           "class/interface return slot); introduce an explicit conversion or "
+           "upcast (\xc2\xa7""20, \xc2\xa7""27.1.1)";
+}
+
 // per §8.6 (#2912): the locations that BOX a value-typed source — §8.6's
 // opening sentence, "When a value type is used where `Object` (or an interface
 // implemented by the value type) is expected, the value is **boxed**: a
@@ -11894,8 +11992,22 @@ TypeRef* ExprTC::commonTypeOf(TypeRef* a, TypeRef* b) {
             // #1621's unreliable multi-type catch-arm NCB.
             return hasNamedAncestor(from, namedRefSimpleName(to));
         }
-        // Other kinds (InlineArray/Function/Unit): conservatively treat
-        // same-kind as compatible to avoid false positives.
+        // §27.1.1 (v0.360): a FUNCTION type converts into another function
+        // type ONLY under §27.1.1's narrow variance rule (see
+        // `functionTypesConvertible` above) — NOT merely because both of them
+        // are function types. Before this, any two function types fell
+        // through the "same-kind is compatible" blanket below, so a `case` /
+        // `if` join of two DIFFERENT signatures silently took the FIRST arm's
+        // type, and a call through the joined value type-checked against the
+        // wrong signature: `(case k of 0 => h.F, _ => h.H)` with `F: (int) ->
+        // int` and `H: (string) -> int` joined to `(int) -> int`, and
+        // `a(1)` — an `int` — was dispatched to the `(string) -> int` closure
+        // (#9474). §20 admits the pair only when one converts into the
+        // other, and §5.1 routes a function-typed value through §27.1.1.
+        if (from->kind == TypeRef::Kind::Function)
+            return functionTypesConvertible(from, to, isSubtype);
+        // Other kinds (InlineArray/Unit): conservatively treat same-kind as
+        // compatible to avoid false positives.
         return true;
     };
     // The common type is whichever operand the other converts into. Prefer
@@ -12101,12 +12213,20 @@ void ExprTC::typeConditional(const ast::ConditionalExpr& cnd,
     // §20: "the expression is a compile error directing to an explicit
     // conversion or upcast" — the diagnostic names both remedies so a reader
     // sees the path forward without consulting the spec.
+    //
+    // fix #9474 (§20, §27.1.1, v0.360): two FUNCTION types get their OWN
+    // wording, naming §27.1.1 — the rule that decides whether a
+    // function-typed value converts into another function type (§5.1's
+    // reference conversions). The generic §20 wording would leave the reader
+    // hunting for what makes two function types convertible at all.
     ctx_.setExprType(&e, tt);
-    ctx_.diagnostics().report(
-        Severity::Error, cnd.span.begin,
-        "the two branches of an `if` expression have no common type: "
-        "neither branch's type is implicitly convertible to the other — "
-        "introduce an explicit conversion or upcast (§20)");
+    std::string fnMsg = functionJoinMismatchMessage(
+        "the two branches of an `if` expression", tt, et);
+    if (fnMsg.empty())
+        fnMsg = "the two branches of an `if` expression have no common type: "
+                "neither branch's type is implicitly convertible to the other "
+                "— introduce an explicit conversion or upcast (§20)";
+    ctx_.diagnostics().report(Severity::Error, cnd.span.begin, fnMsg);
 }
 
 // §19 + §20: type a `case` EXPRESSION with the COMMON type of its
@@ -12205,12 +12325,20 @@ void ExprTC::typeCase(const ast::CaseExpr& cse, const ast::Expr& e) {
         if (!merged) {
             // No common type between this arm and the arms so far. Report
             // once and keep the running type so later arms still merge.
+            //
+            // fix #9474 (§20, §27.1.1, v0.360): two FUNCTION arms get their
+            // OWN wording, naming §27.1.1 — the rule that decides whether a
+            // function-typed value converts into another function type (§5.1's
+            // reference conversions).
             if (!reported) {
-                ctx_.diagnostics().report(
-                    Severity::Error, cse.span.begin,
-                    "the arms of a `case` expression have no common type: "
-                    "an arm's type is not implicitly convertible to that of "
-                    "the other arms (§20)");
+                std::string fnMsg = functionJoinMismatchMessage(
+                    "the arms of a `case` expression", common, at);
+                if (fnMsg.empty())
+                    fnMsg = "the arms of a `case` expression have no common "
+                            "type: an arm's type is not implicitly convertible "
+                            "to that of the other arms (§20)";
+                ctx_.diagnostics().report(Severity::Error, cse.span.begin,
+                                          fnMsg);
                 reported = true;
             }
             continue;  // leave `common` unchanged
