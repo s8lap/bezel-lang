@@ -4442,10 +4442,34 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             recvTy = elementArrayTypeRef(elemRef);
             isDict = false;
         }
+        // narrow #9463 / stdlib §4.8, §5; §28.9, §28.11 (v0.360): over a
+        // `string`-keyed dictionary the entry snapshot must CO-OWN its Keys.
+        // `bz_lazy_to_array` disposes the pipeline before it returns, and that
+        // dispose releases every rebuilt Key (`bz_lazy_release_str_dict_keys`),
+        // so a selector reading `e.Key` would fold over freed strings. The
+        // co-owning drain takes each Key's reference before that dispose, and
+        // `freeLazyTemp`'s `bz_array_free` discharges it after the fold — the
+        // same pairing (and the same predicate) as the `ToArray` snapshot in
+        // `lowerToLazyEnumerator`'s callers (fix #6550).
+        bool dictEntryStrKey = false;
+        if (dictRecvTerm && elemRef &&
+            elemRef->kind == sema::TypeRef::Kind::Named &&
+            builtinTypeName(elemRef) == "DictionaryEntry" &&
+            elemRef->genericArgs.size() >= 2 && elemRef->genericArgs[0]) {
+            const sema::TypeRef* keyTy =
+                resolveTypeParamRef(elemRef->genericArgs[0]);
+            dictEntryStrKey =
+                keyTy->kind == sema::TypeRef::Kind::Primitive &&
+                keyTy->primitive == sema::PrimitiveType::String;
+        }
         int64_t esz = isStringRecvTerm ? 4 : collectionElemSize(recvTy);
-        auto* toArr = declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
+        auto* toArr = declareC(dictEntryStrKey
+                                   ? "bz_lazy_to_array_str_dict_keys"
+                                   : "bz_lazy_to_array",
+                               ptrTy(), {ptrTy(), i64()});
         recv = builder_.CreateCall(toArr, {lazy, builder_.getInt64(esz)},
                                    "linq.term.mat");
+        if (dictEntryStrKey) emitStringDeathTrackingCtor();
         lazyTempArr = recv;
         isArr = true;  // route through the concrete-array terminal lowerings
         // #1252 / §29.11: a TERMINAL op (Count/Sum/First/…) on a BOUND lazy var
