@@ -14953,6 +14953,27 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
     llvm::Value* r = lowerExpr(*bin.right);
     if (!l || !r) return nullptr;
     const auto& op = bin.op;
+    // fix #9386 (§27.6 / §27.7.1 / §28.9, v0.360): a COMPARISON operand that
+    // is a +1 closure PRODUCER owns the fresh cell it forms, and the
+    // comparison only READS the operand — so it is that cell's LAST USE and
+    // the comparison expression is what discharges it (§28.9: "Runtime
+    // management governs the *function value itself* — the heap-allocated
+    // closure object that backs it").
+    //
+    // The question is the PRODUCER question — the one every other discharge
+    // site asks (`isPlusOneClosureProducer`) — plus the CONDITIONAL operand
+    // (#9257's set), which is seen through the null-forgiving `!` (§17.8) and
+    // which `isPlusOneClosureProducer` does not peel. Both halves are asked
+    // through THIS ONE lambda, so the null-test arm below and the §27.7.1
+    // function-value arm further down cannot drift apart.
+    //
+    // A spelling that does NOT mint a cell (the bare-identifier arm's "no
+    // `this`" case lowers to null) is discharged harmlessly: every discharge
+    // (`bz_closure_release`) is null-safe.
+    const auto isProducerClosureOperand = [this](const ast::Expr* e) {
+        return isPlusOneClosureConditionalOperand(e) ||
+               isPlusOneClosureProducer(e);
+    };
     // fix #8125 (§8.4, §28.9, v0.357): `P = null` / `P <> null` where `P` is
     // a +1 string producer. The comparison only READS the operand's
     // null-ness, so the fresh string is this expression's to release (§28.9:
@@ -14987,8 +15008,18 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // fix-forward 2) is "null or +1" (a `null` arm retains nothing),
             // and the null test is its last use. `bz_closure_release` is
             // null-safe.
+            //
+            // fix #9386 (§27.6 / §27.7.1 / §28.9, v0.360): the operand set
+            // is the PRODUCER set, not the conditional-only one: a method
+            // reference (§27.6) in operand position FORMS a fresh cell, and
+            // the null test only READS it, so the null test is that cell's
+            // last use — the cell is the comparison expression's to
+            // discharge (§28.9). MEASURED on the base (r30-c1 @ 7e5482078,
+            // `bezelc --sanitize=address`, `P = null` over 200 iterations):
+            // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200
+            // allocation(s)" — one 64 B cell per comparison.
             if (pv->getType()->isPointerTy() &&
-                isPlusOneClosureConditionalOperand(pe)) {
+                isProducerClosureOperand(pe)) {
                 llvm::Value* isNull = builder_.CreateICmpEQ(
                     pv,
                     llvm::ConstantPointerNull::get(
@@ -16341,9 +16372,21 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // back once compared.
             // MEASURED before this: `(if i < 0 then P else g) = g` (the
             // borrow path only) leaked `g`'s cell.
-            if (isPlusOneClosureConditionalOperand(bin.left.get()))
+            //
+            // fix #9386 (§27.6 / §27.7.1 / §28.9, v0.360): the operand set
+            // is the PRODUCER set, not the conditional-only one. A method
+            // reference (§27.6) in operand position FORMS a fresh cell, and
+            // the comparison only READS it, so the comparison is that cell's
+            // last use — the cell is the comparison expression's to
+            // discharge (§28.9). MEASURED on the base (r30-c1 @ 7e5482078,
+            // `bezelc --sanitize=address`, the issue's own repro over 200
+            // iterations): "SUMMARY: AddressSanitizer: 12800 byte(s) leaked
+            // in 200 allocation(s)" — one 64 B cell per comparison, and
+            // 14400 B in 400 allocations for a BOUND instance-method
+            // reference (the cell plus its 8 B env).
+            if (isProducerClosureOperand(bin.left.get()))
                 emitClosureRelease(l);
-            if (isPlusOneClosureConditionalOperand(bin.right.get()))
+            if (isProducerClosureOperand(bin.right.get()))
                 emitClosureRelease(r);
             return op == "=" ? eq : builder_.CreateNot(eq);
         }
