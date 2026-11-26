@@ -1440,7 +1440,8 @@ llvm::Function* Emitter::buildRecordCompareToThunk(const sema::TypeRef* ty) {
 //     and states of the parameterless natural-order form: "for a concrete
 //     element type the natural-order comparer is that type's own `CompareTo`
 //     (for example `int.CompareTo`)".
-//   * stdlib §2.8 gives that member its meaning: "`a.CompareTo(b)` returns a
+//   * stdlib §2.8 declares `IComparable<T>`, which gives that member its
+//     meaning: "`a.CompareTo(b)` returns a
 //     negative number if `a < b`, zero if equal, a positive number if
 //     `a > b`".
 //
