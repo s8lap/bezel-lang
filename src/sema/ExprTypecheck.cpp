@@ -13862,6 +13862,28 @@ static std::string_view builtinReceiverHead(const TypeRef* rt) {
     return rt->headName();
 }
 
+// fix #9480 (stdlib §2.1 / §2.4 / §2.6 / §3.2, §23.3, v0.360): the head a
+// STATIC built-in member access names.
+//
+// A STATIC property is reached through a TYPE PATH (`Encoding.UTF8`), not
+// through a value: the receiver of such an access is a type NAME, not an
+// expression, so it carries NO expression type and the head comes from the
+// PATH itself.  This is the same shape the property-CALL check reads (the
+// static arm of `ExprTypecheck_Exprs.cpp`): an identifier names the head
+// directly, and a qualified path's last segment names it.
+//
+// The `Array<int>` spelling is NOT a path of this shape — a generic
+// instantiation is not an identifier nor a member access — so a type-
+// qualified INSTANCE property (`Array<int>.Count`) keeps the type-qualified
+// reference #7489 owns.
+static std::string_view builtinStaticReceiverHead(const ast::Expr* target) {
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(target))
+        return id->name;
+    if (auto* q = dynamic_cast<const ast::MemberAccessExpr*>(target))
+        return q->member;
+    return {};
+}
+
 // fix #9272 / #9392 (stdlib §3.3 / §4.14 / §4.15, §9.1 / §9.4, v0.360): the
 // diagnostic for a write to a positional record's auto-generated property —
 // the one a USER record's positional field already takes (fix #2309).
@@ -13902,6 +13924,17 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
         const bool isStringPrimitive =
             rt && rt->kind == sema::TypeRef::Kind::Primitive &&
             rt->primitive == PrimitiveType::String;
+        // fix #9480 (stdlib §2.1 / §2.4 / §2.6 / §3.2, §23.3, v0.360): the
+        // head a STATIC member access names.  A static property's receiver is
+        // a TYPE PATH, so it carries no expression type and `head` above is
+        // empty for it — the head comes from the path itself.  A USER class
+        // of the same name is excluded (the always-available names are
+        // shadowable, §2.3), exactly as the static arm of the property-CALL
+        // check excludes it.
+        std::string_view staticHead;
+        if (!rt && ma->target &&
+            !isUserDeclaredTypeSym(ctx_.exprSymbol(*ma->target)))
+            staticHead = builtinStaticReceiverHead(ma->target.get());
         // fix #9392 (stdlib §3.3 / §4.14 / §4.15, §9.1 / §9.4, v0.360) and
         // fix #9393 (stdlib §7.1 / §7.2, §23.3 / §17.6, v0.360): the two
         // RECEIVER-keyed rules, run BEFORE the chain below.
@@ -13991,8 +14024,9 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                                                         incOp != nullptr));
                 return;
             }
-            // fix #9393 (stdlib §7.1 / §7.2, §23.3 / §17.6, v0.360): the
-            // `Stream` family's READ-ONLY declared properties.
+            // fix #9393 + #9480 (stdlib §7.1 / §7.2 / §4.4 / §2.5 / §9.8 /
+            // §3.2 / §8.1, §23.3 / §17.6, v0.360): the built-in heads'
+            // READ-ONLY DECLARED properties.
             //
             // stdlib §7.1 (v0.360) declares, on `Stream`:
             //
@@ -14014,16 +14048,28 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
             // block form omits `set`"), and §17.6 (v0.360) adds "Read-only
             // locations cannot be incremented."
             //
-            // `Stream.Length` is `long`, not `int`, so it is NOT in
-            // `common::isBuiltinIntLengthPropertyHead` (the registry row that
-            // names §3.1 StringBuilder / §4.14 OwningBuffer<T> / §4.19
-            // FrozenArray<T>); the predicate is
-            // `common::isBuiltinStreamReadOnlyProperty` — the stdlib's own
+            // fix #9480 WIDENS #9393's rule from the `Stream` family to
+            // EVERY other built-in head's DECLARED get-only property — the
+            // ones the issue names:
+            //
+            //   stdlib §4.4  `Array<T>`      — `public pure readonly
+            //                                    property Count: int;`
+            //   stdlib §2.5  `DateTime`      — `public readonly property
+            //                                    Year: int;`
+            //   stdlib §9.8  `Range<T>`      — `public readonly property
+            //                                    Start: T?;`
+            //   stdlib §3.2  `Encoding`      — `public static readonly
+            //                                    property UTF8: Encoding;`
+            //   stdlib §8.1  `Stopwatch`     — `public readonly property
+            //                                    Elapsed: TimeSpan;`
+            //
+            // and the rest of the table's heads.  The predicate is
+            // `common::isBuiltinReadOnlyDeclaredProperty` — the stdlib's own
             // DECLARATION TABLE (which says which member the head declares)
             // plus the row's `isReadonly` bit (which says how the stdlib
             // spells it).  So `Position` — the one member the stdlib declares
             // WITHOUT `readonly` — stays WRITABLE and admitted, and every
-            // other declared member of the family is refused.
+            // other declared member of every head is refused.
             //
             // THE DEFECT. The builtin members carry NO `PropertySymbol` (they
             // are typed by a registry row, not by a property symbol), so
@@ -14031,9 +14077,10 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
             // codegen, where a builtin member has no lvalue address to store
             // into: the store was DROPPED and the program compiled with exit 0
             // and only the `internal:` #4045 backstop warning. MEASURED on
-            // the base r30-c1 (`4e63ae00e`): `st.Length := 3;` on a
-            // `FileStream` compiled with exit 0 and that single warning, and
-            // `st.Length++` produced NO diagnostic at all.
+            // the base r30-c1 (`769a686a7`): `a.Count := 5;` on an
+            // `Array<int>`, `d.Year := 2000;` on a `DateTime` and
+            // `r.Start := 1;` on a `Range<int>` each compiled with exit 0 and
+            // that single warning.
             //
             // The USER type's twin is NOT this branch: the always-available
             // names are shadowable (§2.3), so a user `class Stream` /
@@ -14042,7 +14089,57 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
             // `isUserDeclaredTypeSym` discriminator above keeps this branch
             // off it.
             if (!head.empty() &&
-                common::isBuiltinStreamReadOnlyProperty(head, ma->member)) {
+                common::isBuiltinReadOnlyDeclaredProperty(head, ma->member)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    readOnlyPropertyWriteMessage(ma->member, incOp != nullptr));
+                return;
+            }
+            // fix #9480 (stdlib §2.1 / §2.4 / §2.6 / §3.2, §23.3 / §17.6,
+            // v0.360): the same rule for a STATIC declared property, whose
+            // receiver is a TYPE PATH.
+            //
+            // stdlib §2.1 (v0.360) declares, on `Console`:
+            //
+            //   public static readonly property In: TextReader;
+            //   public static readonly property Out: TextWriter;
+            //   public static readonly property Error: TextWriter;
+            //
+            // stdlib §2.4 (v0.360) declares, on `Environment`:
+            //
+            //   public static readonly property NewLine: string;
+            //   … (and `MachineName` / `UserName` / `OSVersion` /
+            //   `ProcessorCount` / `CommandLineArgs`)
+            //
+            // stdlib §2.6 (v0.360) declares, on `Guid`:
+            //
+            //   public static readonly property Empty: Guid;
+            //
+            // stdlib §3.2 (v0.360) declares, on `Encoding`:
+            //
+            //   public static readonly property UTF8: Encoding;
+            //   … (and `UTF16` / `UTF32` / `ASCII`)
+            //
+            // Every one of those is a `readonly` property — GET-ONLY, so no
+            // setter exists and the property is NOT an assignable location
+            // (§23.3) and cannot be incremented (§17.6).
+            //
+            // MEASURED on the base r30-c1 (`769a686a7`): `Encoding.UTF8 :=
+            // Encoding.UTF16;`, `Console.Out := Console.Error;`, `Guid.Empty
+            // := default(Guid);` and `Environment.NewLine := "x";` each
+            // compiled with exit 0 and the single `internal:` #4045 backstop
+            // warning — the store was dropped and the program ran.
+            //
+            // The predicate is `common::isBuiltinStaticReadOnlyProperty`: the
+            // DECLARATION TABLE says which member the head declares, the
+            // row's `isStatic` bit says the stdlib declares it `static`, and
+            // the row's `isReadonly` bit says how it spells it.  A type path
+            // naming an INSTANCE property (`Array<int>.Count`) is NOT this
+            // branch — that is the type-qualified reference #7489 owns, and
+            // it already has its own diagnostic (§3.4).
+            if (!staticHead.empty() &&
+                common::isBuiltinStaticReadOnlyProperty(staticHead,
+                                                        ma->member)) {
                 ctx_.diagnostics().report(
                     Severity::Error, loc,
                     readOnlyPropertyWriteMessage(ma->member, incOp != nullptr));

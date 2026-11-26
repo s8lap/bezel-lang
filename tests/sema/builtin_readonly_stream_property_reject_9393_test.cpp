@@ -40,7 +40,7 @@
 //
 // THE FIX. `ExprTC::checkPropertyWriteTarget` (src/sema/ExprTypecheck.cpp)
 // now runs the same write-target check on the `Stream` family, keyed on
-// `common::isBuiltinStreamReadOnlyProperty` — the stdlib's own DECLARATION
+// `common::isBuiltinReadOnlyDeclaredProperty` — the stdlib's own DECLARATION
 // TABLE (which member the head declares) plus the row's `isReadonly` bit
 // (how the stdlib spells it).  So `Position` is admitted and every other
 // declared member of the family is refused.

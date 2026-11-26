@@ -3326,8 +3326,9 @@ const BuiltinPropertyDecl* builtinDeclaredProperty(std::string_view head,
     return nullptr;
 }  // per §26.5 rule 1 / §27.1 / §27.7, fix #7543 + #7984
 
-// fix #9393 (stdlib §7.1 / §7.2, §23.3, v0.360): the `Stream` family's
-// READ-ONLY declared properties.
+// fix #9393 + #9480 (stdlib §7.1 / §7.2 / §4.4 / §2.5 / §9.8 / §3.2 /
+// §8.1, §23.3 / §17.6, v0.360): the built-in heads' READ-ONLY DECLARED
+// properties.
 //
 // stdlib §7.1 (v0.360) declares, on `Stream`:
 //
@@ -3355,17 +3356,80 @@ const BuiltinPropertyDecl* builtinDeclaredProperty(std::string_view head,
 // member the stdlib declares WITHOUT `readonly` — is admitted, and every
 // other declared member of the family is refused.
 //
-// A USER type that shadows the stdlib's `Stream` / `FileStream` (§2.3: every
+// fix #9480 WIDENS the predicate from the `Stream` family to EVERY head the
+// table names, because the question is the STDLIB'S OWN MARKING and not the
+// head's membership.  The widened heads include stdlib §4.4's `Array<T>`
+// (`public pure readonly property Count: int;` / `Capacity: int;`), §2.5's
+// `DateTime` / `TimeSpan` / `DateOnly` / `TimeOnly` (`public readonly
+// property Year: int;` and its siblings), §9.8's `Range<T>` (`public readonly
+// property Start: T?;` / `End: T?;`), §3.2's `Encoding` (`public static
+// readonly property UTF8: Encoding;` and its siblings), §8.1's `Stopwatch`
+// (`public readonly property Elapsed: TimeSpan;`) and the rest of the table.
+//
+// MEASURED on r30-c1 (`769a686a7`): of the table's 155 (head, member) rows,
+// EVERY declaration the stdlib spells `readonly` but §7.1's `Position` — the
+// ONE writable member (which §7.2's `FileStream` inherits).  §2.15's five
+// `JsonOptions` components are positional record components, so §9.4 makes
+// them read-only too.
+//
+// A USER type that shadows a built-in head's name (§2.3: every
 // always-available name but the first row's is shadowable) is not this
 // predicate's business: the caller excludes a user-declared receiver with the
 // same `isUserDeclaredTypeSym` discriminator every other built-in surface in
 // this file carries (§2.3 / #5272).
-bool isBuiltinStreamReadOnlyProperty(std::string_view head,
-                                     std::string_view member) {
-    if (head != "Stream" && head != "FileStream") return false;
+bool isBuiltinReadOnlyDeclaredProperty(std::string_view head,
+                                       std::string_view member) {
+    if (head.empty()) return false;
     const BuiltinPropertyDecl* d = builtinDeclaredProperty(head, member);
     return d != nullptr && d->isReadonly;
-}  // per §7.1 / §7.2 / §23.3 / §17.6, fix #9393
+}  // per §23.3 / §17.6, fix #9393 + #9480
+
+// fix #9480 (stdlib §2.1 / §2.4 / §2.6 / §3.2 / §7.1, §23.3, v0.360): the
+// built-in heads' STATIC READ-ONLY declared properties.
+//
+// stdlib §2.1 (v0.360) declares, on `Console`:
+//
+//   public static readonly property In: TextReader;
+//   public static readonly property Out: TextWriter;
+//   public static readonly property Error: TextWriter;
+//
+// stdlib §2.4 (v0.360) declares, on `Environment`:
+//
+//   public static readonly property NewLine: string;
+//   public static readonly property MachineName: string;
+//   … (and `UserName` / `OSVersion` / `ProcessorCount` / `CommandLineArgs`)
+//
+// stdlib §2.6 (v0.360) declares, on `Guid`:
+//
+//   public static readonly property Empty: Guid;
+//
+// stdlib §3.2 (v0.360) declares, on `Encoding`:
+//
+//   public static readonly property UTF8: Encoding;
+//   … (and `UTF16` / `UTF32` / `ASCII`)
+//
+// Every one of those is a `readonly` property — GET-ONLY, so no setter exists
+// and the property is NOT an assignable location: language spec §23.3
+// (v0.360) makes a property with no setter read-only ("A read-only property in
+// block form omits `set`"), and §17.6 (v0.360) adds "Read-only locations
+// cannot be incremented."
+//
+// A STATIC property is reached through a TYPE PATH (`Encoding.UTF8`), not
+// through a value: the receiver carries no expression type, so the head comes
+// from the path itself.  THE AUTHORITY IS THE DECLARATION TABLE, exactly as
+// in `isBuiltinReadOnlyDeclaredProperty` above: the row's `isStatic` bit says
+// the stdlib declares the member `static`, and the row's `isReadonly` bit
+// says how it spells it.
+//
+// A USER class of the same name is NOT this predicate's business: the caller
+// excludes a user-declared receiver with the `isUserDeclaredTypeSym`
+// discriminator (§2.3 / #5272).
+bool isBuiltinStaticReadOnlyProperty(std::string_view head,
+                                     std::string_view member) {
+    if (head.empty()) return false;
+    const BuiltinPropertyDecl* d = builtinDeclaredProperty(head, member);
+    return d != nullptr && d->isStatic && d->isReadonly;
+}  // per §23.3 / §17.6, fix #9480
 
 std::string propertyCalledAsMethodMessage(std::string_view member,
                                           std::string_view owner,
