@@ -1128,9 +1128,21 @@ bool calleeBodyUsesFormalOnlyByInvocationInspectionOrFnvalFieldStore(
 // reference at its scope end). The out-param keeps the caller and the proof
 // from drifting: the caller's capture-cell discipline follows the arm that
 // actually admitted the formal.
+//
+// fix #9478 (§28.9 / §28.14, v0.360): `mixedBorrowArm` is the EMITTER's own
+// answer to "is `arm` the BORROW arm of the MIXED closure conditional
+// `cond`?" — the same predicate `lowerConditional` asks before it retains the
+// borrow arm and `isPlusOneClosureProducer` asks before it calls the merge a
+// producer. The walk admits a use of the formal as the borrow arm of a mixed
+// conditional only when the emitter says that arm IS the mixed merge's
+// borrow arm, so the walker's relief and the lowering's per-arm mint are
+// driven by ONE question and cannot drift apart. NULL (the default) admits
+// no mixed arm — fail closed (an escape, a leak, never an early release).
 bool calleeBodyUsesFormalOnlyByInvocationInspectionOrForwarding(
         const sema::SemaContext& ctx, const ast::MethodDecl& md,
-        std::string_view name, bool* viaDeferredFrame = nullptr);
+        std::string_view name, bool* viaDeferredFrame = nullptr,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm = nullptr);
 
 // fix #5611 (§28.14 / §28.9 / §8.6, v0.334): true when a PLAIN (no-modifier)
 // parameter's DECLARED type is a function type, however it is SPELLED.

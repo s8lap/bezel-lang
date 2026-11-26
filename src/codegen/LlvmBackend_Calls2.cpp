@@ -22673,7 +22673,9 @@ void Emitter::collectClosureArgBodyIdentifiers(
 // recursion runs the walk again).
 static bool forwardedArgPositionIsCallBounded(
         const sema::SemaContext& ctx, const ast::CallExpr& c, std::size_t i,
-        int depth);
+        int depth,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm);
 // fix #9222 (§22.3 / §28.3.8 / §28.9 / §28.14, v0.359): the by-ref FORWARD
 // test — may the formal be handed on to another `ref`/`out` function-typed
 // formal? (declared here and defined after the walk below, which calls it,
@@ -22691,7 +22693,10 @@ static bool forwardedArgPositionIsRefFormal(const sema::SemaContext& ctx,
 static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
                                      const ast::MethodDecl& md,
                                      std::string_view name, int depth,
-                                     bool* viaDeferredFrame);
+                                     bool* viaDeferredFrame,
+                                     const std::function<bool(
+                                         const ast::ConditionalExpr*,
+                                         const ast::Expr*)>* mixedBorrowArm);
 // fix #8953 (§27.5 / §28.14 / §28.9, v0.359): does the closure held by the
 // local `decl` ESCAPE the callee? (declared here and defined after the walk
 // below, which the scan reuses.)
@@ -22815,6 +22820,51 @@ struct FormalInvocationOnlyWalk {
     bool isFormalOrAlias(const ast::Expr* e) const {
         return isName(e) || isAliasIdentifier(e);
     }
+    // fix #9478 (§28.9 / §28.14, v0.360): is `e` a MIXED closure conditional
+    // in which the FORMAL (or an admitted ALIAS) is the BORROW arm?
+    //
+    // §28.14 (v0.360) makes a plain function-typed formal CALL-BOUNDED — "the
+    // callee receives the callback for the duration of the call only" — and
+    // this walk is the proof that the callee holds nothing of it past the
+    // call. A use of the formal as the BORROW ARM of a MIXED conditional
+    // (`var f := (if c then P else g);`) is such a use, because the MIXED
+    // merge takes a reference of its OWN: #9257 (v0.359) NORMALIZED the mixed
+    // merge to +1 — `lowerConditional` RETAINS the borrow arm IN ITS OWN
+    // BLOCK — so the merge carries one reference of its own on every path
+    // (the producer arm's fresh +1, the retained +1 on the borrow path), and
+    // the CONSUMER discharges it once. The consumer here is the callee's own
+    // local (`f`), whose scope-end release drops the merge's reference
+    // INSIDE the callee, before the call returns. So the callee keeps no
+    // reference to the CALLER's closure past the call, and the caller's local
+    // must keep its own reference and release it at ITS scope end (§28.9:
+    // the closure object is discharged exactly once, by the holder of the
+    // reference).
+    //
+    // The merge's own reference is a REFERENCE OF THE MERGE'S, not of the
+    // formal's: the per-arm retain mints the MERGE's reference and leaves the
+    // SOURCE's (the caller's) reference untouched (§28.1: a function-typed
+    // parameter is always an unmodified borrow whose single reference belongs
+    // to the caller). The caller must NOT release the callee's reference and
+    // the callee must NOT release the caller's — this admission is what keeps
+    // the two apart.
+    //
+    // The question "is this conditional MIXED?" is the EMITTER's
+    // (`isMixedArmClosureConditional`), handed in as `mixedBorrowArm`, so the
+    // walker's relief and the lowering's per-arm mint cannot drift apart.
+    bool isMixedConditionalBorrowArm(const ast::Expr* e) const {
+        auto* cd = dynamic_cast<const ast::ConditionalExpr*>(e);
+        if (!cd || !mixedBorrowArm) return false;
+        // The borrow arm must be the FORMAL (or an admitted alias): the
+        // emitter's answer says which arm the mixed merge retained, and this
+        // walk admits only the use of the callback it is proving.
+        if (isFormalOrAlias(cd->thenValue.get()) &&
+            (*mixedBorrowArm)(cd, cd->thenValue.get()))
+            return true;
+        if (isFormalOrAlias(cd->elseValue.get()) &&
+            (*mixedBorrowArm)(cd, cd->elseValue.get()))
+            return true;
+        return false;
+    }
     // fix #8953 (§27.5 / §28.14 / §28.9, v0.359): the CAPTURE admission.
     //
     // §28.14 (v0.359) forbids the callback being "captured by a closure that
@@ -22849,6 +22899,22 @@ struct FormalInvocationOnlyWalk {
     // the callee's own declaration — the ESCAPE scan of a capturing closure's
     // binding local walks the callee's body.
     const ast::MethodDecl* md = nullptr;
+    // fix #9478 (§28.9 / §28.14, v0.360): the EMITTER's own answer to "is
+    // `arm` the BORROW arm of the MIXED closure conditional `cond`?" — the
+    // SAME predicate `lowerConditional` asks before it RETAINS the borrow arm
+    // in its own block, and the same predicate `isPlusOneClosureProducer`
+    // asks before it calls the merge a producer (the Emitter's
+    // `isMixedArmClosureConditional`). It is handed to this walk by the
+    // ESCAPE walk through the closure slot policy
+    // (`ClosureSlotPolicy::mixedBorrowArm`, LlvmBackend_Setup.cpp), so the
+    // walker's relief and the lowering's per-arm mint are driven by ONE
+    // question and cannot drift apart: a relief the mint does not honour
+    // would release a reference the merge still owns.
+    //
+    // NULL when the caller supplied none — then no mixed arm is admitted
+    // (fail closed: an escape, a leak, never an early release).
+    const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+        mixedBorrowArm = nullptr;
     // fix #8953: the ESCAPE SCAN's target — the local that HOLDS the closure
     // under scan. Its own declaration is not a use of itself; every other
     // binding of the name is (a re-binding makes the scan ambiguous) and
@@ -22927,7 +22993,8 @@ struct FormalInvocationOnlyWalk {
                 (lambdaDepth == 0 || captureRelaxed) &&
                 (isFormalArg ||
                  (lambdaDepth == 0 && isAliasIdentifier(a.value.get()))) &&
-                (forwardedArgPositionIsCallBounded(*ctx, c, i, forwardDepth) ||
+                (forwardedArgPositionIsCallBounded(*ctx, c, i, forwardDepth,
+                                                    mixedBorrowArm) ||
                  // fix #9222 (§22.3 / §28.3.8, v0.359): the by-ref forward —
                  // a `ref`/`out` function-typed formal handed to another
                  // `ref`/`out` function-typed formal. §28.3.8: the location
@@ -22998,6 +23065,32 @@ struct FormalInvocationOnlyWalk {
             //     #8972.)
             if (allowForwarding && lambdaDepth == 0 &&
                 isFormalOrAlias(ld->initializer.get())) {
+                aliasNames.push_back(ld->name);
+                return;
+            }
+            // fix #9478 (§28.9 / §28.14, v0.360): a binding from a MIXED
+            // closure conditional whose BORROW arm is the formal (or an
+            // admitted alias) — `var f := (if c then P else g);`.
+            //
+            // The mixed merge takes a reference of its OWN (the #9257 per-arm
+            // retain of the borrow arm, v0.359) and this local is its
+            // CONSUMER, so the local's scope-end release drops the merge's
+            // reference INSIDE the callee, before the call returns: the
+            // callee holds no reference to the caller's closure past the
+            // call, and the caller's own reference stays the caller's to
+            // release at its own scope end (§28.14's call-bounded default,
+            // §28.9's exactly-once discharge).
+            //
+            // The local is admitted as an ALIAS, which is what makes the
+            // admission safe: an alias may only be INVOKED or FORWARDED to
+            // another call-bounded position (the arms below), so the merge's
+            // value cannot be stored into a collection or a field that
+            // outlives the call — the one shape in which the callee could
+            // keep a pointer the caller's own reference is the last to hold.
+            // Admitting the local as an ordinary (non-alias) local instead
+            // would leave that store unexamined.
+            if (allowForwarding && lambdaDepth == 0 &&
+                isMixedConditionalBorrowArm(ld->initializer.get())) {
                 aliasNames.push_back(ld->name);
                 return;
             }
@@ -23272,10 +23365,28 @@ struct FormalInvocationOnlyWalk {
             // the reference is counted as a capture the closure holds — for
             // the FORMAL and for an ADMITTED ALIAS alike, since an alias
             // names the same callback.
+            // fix #9478 (§28.9 / §28.14, v0.360): the DIRECT-INVOCATION
+            // spelling of the mixed-conditional borrow arm — `return (if c
+            // then P else g)(5);`. The merge is the CALLEE here, so nothing
+            // binds it to a local: the merge's own reference is given back by
+            // the DIRECT-CALL discharge (the `isPlusOneClosureConditionalOper-
+            // and` gate of the chain-call release, LlvmBackend_Calls2.cpp),
+            // which fires for a mixed merge because `isPlusOneClosureProducer`
+            // calls it a producer — so the callee holds no reference to the
+            // caller's closure past its return, and the caller's own
+            // reference is the caller's to release at its scope end (§28.14's
+            // call-bounded default, §28.9's exactly-once discharge).
+            //
+            // The admission is at DEPTH 0 only: inside a lambda body the
+            // merge would outlive the callee's call (the closure runs later),
+            // and the #8482 rule already fails every occurrence of the formal
+            // inside a lambda body closed.
+            const bool mixedMergeCallee =
+                lambdaDepth == 0 && isMixedConditionalBorrowArm(c->callee.get());
             if (isFormalOrAlias(c->callee.get())) {
                 if (captureRelaxed) ++formalAdmitCount;
                 else if (lambdaDepth > 0) expr(c->callee.get());
-            } else {
+            } else if (!mixedMergeCallee) {
                 expr(c->callee.get());
             }
             // fix #8933: a call's arguments may carry the formal FORWARDED to
@@ -23750,9 +23861,11 @@ bool calleeBodyUsesFormalOnlyByInvocationInspectionOrTakingFieldStore(
 //     leak, never an early release.
 bool calleeBodyUsesFormalOnlyByInvocationInspectionOrForwarding(
         const sema::SemaContext& ctx, const ast::MethodDecl& md,
-        std::string_view name, bool* viaDeferredFrame) {
+        std::string_view name, bool* viaDeferredFrame,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm) {
     return bodyWalkAllowsForwarding(ctx, md, name, /*depth=*/0,
-                                    viaDeferredFrame);
+                                    viaDeferredFrame, mixedBorrowArm);
 }
 
 // fix #9150 (§28.14 / §28.9 / §12.1 / §12.5 / §11.2 / §11.8, v0.359): the
@@ -23867,7 +23980,10 @@ static bool noBodyCalleeFormalIsCallBounded(const sema::SemaContext& ctx,
 static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
                                      const ast::MethodDecl& md,
                                      std::string_view name, int depth,
-                                     bool* viaDeferredFrame) {
+                                     bool* viaDeferredFrame,
+                                     const std::function<bool(
+                                         const ast::ConditionalExpr*,
+                                         const ast::Expr*)>* mixedBorrowArm) {
     if (name.empty()) return false;
     // fix #9150 (§28.14 / §28.9 / §12.1 / §12.5 / §11.2 / §11.8, v0.359): a
     // callee with NO BODY — an ABSTRACT member or an INTERFACE member — is
@@ -23895,6 +24011,11 @@ static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
     // needed by the ESCAPE scan of the capturing closure's binding local.
     w.allowCaptureClosure = true;
     w.md = &md;
+    // fix #9478 (§28.9 / §28.14, v0.360): the EMITTER's mixed-conditional
+    // answer (see `FormalInvocationOnlyWalk::mixedBorrowArm`), threaded
+    // through the forwarding chain so a FORWARDED callee's body may use its
+    // own formal as a mixed conditional's borrow arm on the same terms.
+    w.mixedBorrowArm = mixedBorrowArm;
     if (md.bodyKind == ast::MethodBodyKind::Expression) {
         if (!md.exprBody) return false;
         w.expr(md.exprBody.get());
@@ -23928,7 +24049,9 @@ static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
 // leaves the argument an escape — a leak, never an early release.
 static bool forwardedArgPositionIsCallBounded(
         const sema::SemaContext& ctx, const ast::CallExpr& c, std::size_t i,
-        int depth) {
+        int depth,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm) {
     // A cycle in the call graph must not recurse forever; the limit fails
     // closed (a leak, never an early release).
     if (depth > 8) return false;
@@ -24000,7 +24123,8 @@ static bool forwardedArgPositionIsCallBounded(
         // report the frame-resident arm, and the flag stays as the caller
         // set it.
         return bodyWalkAllowsForwarding(ctx, *md, p.name, depth + 1,
-                                        /*viaDeferredFrame=*/nullptr);
+                                        /*viaDeferredFrame=*/nullptr,
+                                        mixedBorrowArm);
     }
     // The FUNCTION-VALUE branch.
     const sema::TypeRef* ft = ctx.exprType(*c.callee);

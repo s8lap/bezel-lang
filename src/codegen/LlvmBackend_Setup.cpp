@@ -43721,7 +43721,9 @@ static bool importedCalleeFormalIsCallBounded(const sema::SemaContext& ctx,
 inline bool closureArgBindsMethodOwnTypeParamBorrow(
         const sema::SemaContext& ctx, const ast::CallExpr& call,
         std::size_t ai, bool* viaFnvalFieldStore = nullptr,
-        bool* viaDeferredFrame = nullptr) {
+        bool* viaDeferredFrame = nullptr,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm = nullptr) {
     if (ai >= call.args.size() || !call.args[ai].value) return false;
     if (!call.args[ai].modifier.empty()) return false;
     auto* ms = dynamic_cast<sema::MethodSymbol*>(
@@ -43877,7 +43879,7 @@ inline bool closureArgBindsMethodOwnTypeParamBorrow(
         const sema::TypeRef* at0 = ctx.exprType(*a.value);
         if (at0 && at0->kind == sema::TypeRef::Kind::Function &&
             calleeBodyUsesFormalOnlyByInvocationInspectionOrForwarding(
-                ctx, *md, p.name, viaDeferredFrame))
+                ctx, *md, p.name, viaDeferredFrame, mixedBorrowArm))
             return true;
         return false;
     }
@@ -45549,7 +45551,21 @@ struct ClosureEscapeWalker {
                 bool viaDeferredFrame = false;  // fix #9309
                 if (!safeArg && argIsTarget(c->args[ai].value.get()) &&
                     closureArgBindsMethodOwnTypeParamBorrow(
-                        ctx, *c, ai, &viaFnvalFieldStore, &viaDeferredFrame)) {
+                        ctx, *c, ai, &viaFnvalFieldStore, &viaDeferredFrame,
+                        // fix #9478 (§28.9 / §28.14, v0.360): the EMITTER's
+                        // own mixed-conditional answer, handed to the
+                        // callee-body walk so a callee that uses its formal
+                        // as the BORROW arm of a MIXED closure conditional is
+                        // proved to hold nothing of it past the call (the
+                        // merge takes a reference of its OWN and the
+                        // callee's own scope-end release drops it, inside the
+                        // callee). The same slot fact the walker's own
+                        // ConditionalExpr relief uses (fix #9458), so the
+                        // walker's relief and the lowering's per-arm mint
+                        // are driven by ONE question.
+                        (slotPolicy && slotPolicy->mixedBorrowArm)
+                            ? &slotPolicy->mixedBorrowArm
+                            : nullptr)) {
                     safeArg = true;
                     if (viaFnvalFieldStore) {
                         mayOutliveScope_ = true;
