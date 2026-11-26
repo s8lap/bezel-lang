@@ -9,9 +9,10 @@
 //   spelling does — so the two spellings of ONE member may not disagree (the
 //   rule #8582 and #8583 record, and #7557 applied it to `Count` / `Contains`).
 //   stdlib §4.1 (v0.357) `ICollection<T>` declares `readonly property
-//   IsReadOnly: bool;` (which `IList<T>` inherits); stdlib §4.2 (v0.357)
-//   `IOwningCollection<T>` declares the same member (which `IOwningList<T>`
-//   inherits). stdlib §4.1 fixes the VALUE: "`IsReadOnly` is `false` for every
+//   IsReadOnly: bool;`, and `IList<T>` inherits it.
+//   stdlib §4.2 (v0.357) `IOwningCollection<T>` declares the same member,
+//   and `IOwningList<T>` inherits it.
+//   stdlib §4.1 fixes the VALUE: "`IsReadOnly` is `false` for every
 //   standard collection implementing `ICollection<T>` … The standard library
 //   currently ships no read-only `ICollection<T>` implementation" — so the
 //   read answers `false` on every standard collection.
