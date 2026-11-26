@@ -41,6 +41,7 @@
 
 using bezel::test::JitResult;
 using bezel::test::runAotChecked;
+using bezel::test::runAotCheckedLenient;
 
 namespace {
 
@@ -415,4 +416,225 @@ public class Program
   end Main;
 end Program;
 )", "a\nbb\n");
+}
+
+// ---------------------------------------------------------------------------
+// fix-forward #9376 (review r43-rev-c100-9376). A view read by a
+// sub-enumerator that its parent disposes EARLY lost its last non-table
+// reference while the parent, or a materialising consumer downstream, still
+// held borrowed copies of its slots:
+//   * SELECTMANY disposes each exhausted inner enumerator, while OrderBy's
+//     buffer and GroupBy's groupings keep the elements (and bz_groupby_to_array
+//     collected its pins BEFORE the drain, so it missed views read by inner
+//     enumerators created during it);
+//   * UNION / INTERSECT / EXCEPT drain and dispose their second source when
+//     the operator is built, and keep its elements in their `other` dict.
+// When that table then died inside the `for` (`outer.Clear()`, `Remove`, a
+// reassigned captured binding), bz_dict_free_keys_views released the strings
+// under those copies: a SEGV in bz_string_to_utf8z, where the base only
+// leaked. The parent now keeps a reference on each such view until its own
+// dispose (bz_lazy_dispose_keeping_views) and groupings pin after the drain.
+//
+// THE ORACLE. These rows use runAotCheckedLenient: the generated-code ASan is
+// on (a use-after-free or SEGV fails the row) and LeakSanitizer is off,
+// because the table these programs free mid-iteration leaves an ORPHANED view
+// whose strings are deliberately kept (a bounded leak, never a UAF). The
+// expected stdout is the base compiler's, which ran these programs correctly.
+// Each row fails on cb65b66ee (the narrow commit).
+
+namespace {
+
+void expectOutNoUaf(const std::string& src, const std::string& want) {
+    JitResult r = runAotCheckedLenient(src);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, want);
+}
+
+}  // namespace
+
+
+// Review probe n20: a GroupBy over a SelectMany whose inner enumerator reads a
+// captured table's `Keys`; the captured binding is reassigned in the body, so
+// that table dies while the groupings still hold copies of its Keys.
+BEZEL_TEST(dict_keys_view_lazy_operator_9376,
+           stdlib_5_groupby_over_selectmany_inner_keys_view_captured_table_reassigned_9376) {
+    expectOutNoUaf(R"(module Conf;
+public class Program
+  public static method Main()
+    for var j in 0..<200 do
+      var e := new Dictionary<string, int>();
+      e["x1"] := 1; e["y22"] := 2;
+      using var d := new Dictionary<string, int>();
+      d["alpha"] := 1; d["beta"] := 2;
+      for var g in d.Keys.SelectMany(lambda(k) => e.Keys.Where(lambda(x) => x.Length > 1)).GroupBy(lambda(x) => x.Length) do
+        e := new Dictionary<string, int>();
+        e["zz"] := 3;
+        if j = 199 then Console.WriteLine(g.Key); end;
+        for var s in g do if j = 199 then Console.WriteLine(s); end; end;
+      end;
+    end;
+  end Main;
+end Program;
+)", "2\nx1\nx1\n3\ny22\ny22\n");
+}
+
+// Review probe n22: the same with OrderBy, whose sorted buffer holds the copies.
+BEZEL_TEST(dict_keys_view_lazy_operator_9376,
+           stdlib_5_orderby_over_selectmany_inner_keys_view_captured_table_reassigned_9376) {
+    expectOutNoUaf(R"(module Conf;
+public class Program
+  public static method Main()
+    for var j in 0..<200 do
+      var e := new Dictionary<string, int>();
+      e["x1"] := 1; e["y22"] := 2;
+      using var d := new Dictionary<string, int>();
+      d["alpha"] := 1; d["beta"] := 2;
+      for var s in d.Keys.SelectMany(lambda(k) => e.Keys.Where(lambda(x) => x.Length > 1)).OrderBy(lambda(x) => x) do
+        e := new Dictionary<string, int>();
+        e["zz"] := 3;
+        if j = 199 then Console.WriteLine(s); end;
+      end;
+    end;
+  end Main;
+end Program;
+)", "x1\nx1\ny22\ny22\n");
+}
+
+// Review probe n23: inner tables owned by an OwningDictionary; `outer.Clear()`
+// inside the `for` frees every inner table while OrderBy's buffer holds their
+// Keys.
+BEZEL_TEST(dict_keys_view_lazy_operator_9376,
+           stdlib_5_orderby_over_selectmany_inner_keys_views_outer_cleared_9376) {
+    expectOutNoUaf(R"(module Conf;
+public class Program
+  public static method Main()
+    for var j in 0..<200 do
+      using var outer := new OwningDictionary<string, Dictionary<string, int>>();
+      var a := new Dictionary<string, int>();
+      a["x1"] := 1; a["x22"] := 2;
+      outer["a"] := a;
+      var b := new Dictionary<string, int>();
+      b["y1"] := 1; b["y333"] := 3;
+      outer["b"] := b;
+      for var s in outer.Values.SelectMany(lambda(inner) => inner.Keys.Where(lambda(x) => x.Length > 1)).OrderBy(lambda(x) => x) do
+        outer.Clear();
+        if j = 199 then Console.WriteLine(s); end;
+      end;
+    end;
+  end Main;
+end Program;
+)", "x1\nx22\ny1\ny333\n");
+}
+
+// Review probe n29 (the review's minimal repro): one inner table, Skip(0).
+BEZEL_TEST(dict_keys_view_lazy_operator_9376,
+           stdlib_5_orderby_over_selectmany_inner_keys_view_outer_cleared_minimal_9376) {
+    expectOutNoUaf(R"(module Conf;
+public class Program
+  public static method Main()
+    using var outer := new OwningDictionary<string, Dictionary<string, int>>();
+    var a := new Dictionary<string, int>();
+    a["x1"] := 1; a["x22"] := 2;
+    outer["a"] := a;
+    for var s in outer.Values.SelectMany(lambda(inner) => inner.Keys.Skip(0)).OrderBy(lambda(x) => x) do
+      outer.Clear();
+      Console.WriteLine(s);
+    end;
+  end Main;
+end Program;
+)", "x1\nx22\n");
+}
+
+// Review probe n24: GroupBy, with the inner tables freed by `outer.Remove`.
+BEZEL_TEST(dict_keys_view_lazy_operator_9376,
+           stdlib_5_groupby_over_selectmany_inner_keys_views_outer_removed_9376) {
+    expectOutNoUaf(R"(module Conf;
+public class Program
+  public static method Main()
+    for var j in 0..<200 do
+      using var outer := new OwningDictionary<string, Dictionary<string, int>>();
+      var a := new Dictionary<string, int>();
+      a["x1"] := 1; a["x22"] := 2;
+      outer["a"] := a;
+      var b := new Dictionary<string, int>();
+      b["y1"] := 1; b["y333"] := 3;
+      outer["b"] := b;
+      for var g in outer.Values.SelectMany(lambda(inner) => inner.Keys.Skip(0)).GroupBy(lambda(x) => x.Length) do
+        outer.Remove("a");
+        outer.Remove("b");
+        for var s in g do if j = 199 then Console.WriteLine(s); end; end;
+      end;
+    end;
+  end Main;
+end Program;
+)", "x1\ny1\nx22\ny333\n");
+}
+
+// `Union`'s second source is drained and disposed when the operator is built;
+// its elements are yielded later from the operator's own copy, after the
+// second table has been reassigned (stdlib §5: first occurrences, `beta` once).
+BEZEL_TEST(dict_keys_view_lazy_operator_9376,
+           stdlib_5_union_other_keys_view_table_reassigned_mid_iteration_9376) {
+    expectOutNoUaf(R"(module Conf;
+public class Program
+  public static method Main()
+    for var j in 0..<200 do
+      var e := new Dictionary<string, int>();
+      e["x1"] := 1; e["beta"] := 2; e["y22"] := 3;
+      using var d := new Dictionary<string, int>();
+      d["alpha"] := 1; d["beta"] := 2;
+      for var s in d.Keys.Union(e.Keys) do
+        e := new Dictionary<string, int>();
+        e["zz"] := 3;
+        if j = 199 then Console.WriteLine(s); end;
+      end;
+    end;
+  end Main;
+end Program;
+)", "alpha\nbeta\nx1\ny22\n");
+}
+
+// The same Union feeding OrderBy.
+BEZEL_TEST(dict_keys_view_lazy_operator_9376,
+           stdlib_5_orderby_over_union_other_keys_view_table_reassigned_9376) {
+    expectOutNoUaf(R"(module Conf;
+public class Program
+  public static method Main()
+    for var j in 0..<200 do
+      var e := new Dictionary<string, int>();
+      e["x1"] := 1; e["beta"] := 2; e["y22"] := 3;
+      using var d := new Dictionary<string, int>();
+      d["alpha"] := 1; d["beta"] := 2;
+      for var s in d.Keys.Union(e.Keys).OrderBy(lambda(x) => x) do
+        e := new Dictionary<string, int>();
+        e["zz"] := 3;
+        if j = 199 then Console.WriteLine(s); end;
+      end;
+    end;
+  end Main;
+end Program;
+)", "alpha\nbeta\nx1\ny22\n");
+}
+
+// `Except` compares each later element against the second source's copied Keys.
+BEZEL_TEST(dict_keys_view_lazy_operator_9376,
+           stdlib_5_except_other_keys_view_table_reassigned_mid_iteration_9376) {
+    expectOutNoUaf(R"(module Conf;
+public class Program
+  public static method Main()
+    for var j in 0..<200 do
+      var e := new Dictionary<string, int>();
+      e["x1"] := 1; e["beta"] := 2; e["y22"] := 3;
+      using var d := new Dictionary<string, int>();
+      d["alpha"] := 1; d["beta"] := 2;
+      for var s in d.Keys.Except(e.Keys) do
+        e := new Dictionary<string, int>();
+        e["zz"] := 3;
+        if j = 199 then Console.WriteLine(s); end;
+      end;
+    end;
+  end Main;
+end Program;
+)", "alpha\n");
 }

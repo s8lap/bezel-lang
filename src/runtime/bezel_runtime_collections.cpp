@@ -3701,6 +3701,17 @@ struct bz_lazy_t {
     // (bz_dict_keys_view_t, released by bz_dict_keys_view_release).
     int32_t own_src_kind;
     void*   owned_src;
+    // fix-forward #9376 (stdlib §4.9, spec §28.9, v0.360): the `Keys` views
+    // of the sub-enumerators this node disposed BEFORE its own dispose (a
+    // SELECTMANY's exhausted inner enumerators; a UNION/INTERSECT/EXCEPT's
+    // `down`, drained at construction), one reference each, released by
+    // bz_lazy_release_parts. Those nodes keep borrowed copies of the
+    // sub-enumerator's slots (the `other` dict, Union's `other_keys`), and
+    // so does any materialising consumer downstream (an OrderBy buffer, a
+    // GroupBy grouping), so the view must outlive the sub-enumerator: if its
+    // table dies first, the view is orphaned and its strings are kept.
+    // Null until the first such disposal (see bz_lazy_dispose_keeping_views).
+    std::vector<void*>* held_views;
 };
 
 // Advance the upstream enumerator and return a pointer to its current element,
@@ -3803,6 +3814,14 @@ static void    bz_lazy_release_parts(bz_lazy_t* e) {
         else                           bz_array_free(e->owned_src, nullptr);
         e->owned_src = nullptr;
         e->own_src_kind = 0;
+    }
+    // fix-forward #9376: the references bz_lazy_dispose_keeping_views took,
+    // dropped AFTER every sub-enumerator above, so the slots this node and its
+    // consumers copied stay valid for this node's whole life.
+    if (e->held_views) {
+        for (void* v : *e->held_views) bz_dict_keys_view_release(v);
+        delete e->held_views;
+        e->held_views = nullptr;
     }
     // #422 / §28.9 / §28.3: release the operator's closure ONLY when it was an
     // inline lambda we own (own_closure set by codegen). The closure BORROWS its
@@ -4149,13 +4168,44 @@ extern "C" void bz_grouping_free(void* grp) {
 }
 
 // fix #9376: collect the `Keys` views (bz_lazy_own_source kind 4) an
-// enumerator tree reads, through its `up` / `down` sources.
+// enumerator tree reads: through its `up` / `down` sources, a SELECTMANY's
+// current inner enumerator, and the views a node kept from the
+// sub-enumerators it already disposed (held_views, fix-forward #9376).
 static void bz_lazy_collect_keys_views(bz_lazy_t* e,
                                        std::vector<void*>& out) {
     for (; e; e = e->up) {
         if (e->own_src_kind == 4 && e->owned_src) out.push_back(e->owned_src);
+        if (e->held_views)
+            out.insert(out.end(), e->held_views->begin(), e->held_views->end());
         if (e->down) bz_lazy_collect_keys_views(e->down, out);
+        if (e->inner && e->kind == BZ_LAZY_SELECTMANY)
+            bz_lazy_collect_keys_views(e->inner, out);
     }
+}
+
+// fix-forward #9376 (stdlib §4.9, spec §28.9, v0.360): dispose a
+// sub-enumerator `child` that `parent` has finished with while `parent`
+// itself stays live, moving every `Keys` view the child read onto `parent`
+// (one reference each, released by `parent`'s own dispose). The disposal
+// drops the child's reference, but `parent` (and whatever it feeds) may
+// still hold borrowed copies of the child's slots: SELECTMANY's consumer
+// buffered them (OrderBy, GroupBy, Distinct), and UNION/INTERSECT/EXCEPT
+// keep `down`'s elements in their `other` dict. Without this, a table freed
+// while those copies are live (`outer.Clear()` inside the `for`) released the
+// strings underneath them. A repeat of the newest held view (the same table
+// read once per outer element) is not retained twice.
+static void bz_lazy_dispose_keeping_views(bz_lazy_t* parent, bz_lazy_t* child) {
+    if (!child) return;
+    std::vector<void*> views;
+    bz_lazy_collect_keys_views(child, views);
+    for (void* v : views) {
+        if (!parent->held_views) parent->held_views = new std::vector<void*>();
+        if (!parent->held_views->empty() && parent->held_views->back() == v)
+            continue;
+        bz_dict_keys_view_retain(v);
+        parent->held_views->push_back(v);
+    }
+    bz_lazy_dispose(child);
 }
 
 // bz_groupby_to_array: materialize a lazy source, group by key, return an
@@ -4173,9 +4223,6 @@ extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
     auto  key_eq = (bz_eq_fn)key_eq_ptr;
     auto  key_fn = (key_fn_t)key_fn_ptr;
     auto* e = (bz_lazy_t*)lazy;
-    // fix #9376: the Keys views the source reads; each grouping pins them.
-    std::vector<void*> kviews;
-    bz_lazy_collect_keys_views(e, kviews);
     // Outer array holds bz_grouping_t* pointers.
     void* groups = bz_array_alloc(sizeof(void*), 4);
     void* key_buf = malloc((size_t)key_esz);
@@ -4189,14 +4236,6 @@ extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
                        : memcmp(g->key_data, key, (size_t)key_esz) == 0) return g;
         }
         auto* g = bz_grouping_alloc(val_esz, key_esz, key);
-        if (!kviews.empty()) {
-            g->pins = (void**)malloc(kviews.size() * sizeof(void*));
-            if (!g->pins) bz_alloc_fail("IGrouping view pins");
-            for (void* v : kviews) {
-                bz_dict_keys_view_retain(v);
-                g->pins[g->npins++] = v;
-            }
-        }
         bz_array_add(groups, &g, sizeof(void*));
         return g;
     };
@@ -4208,6 +4247,25 @@ extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
         key_fn(closure, elem, key_buf);
         bz_grouping_t* g = find_or_create(key_buf);
         bz_array_add(g->elements, elem, val_esz);
+    }
+    // fix #9376: every grouping pins the Keys views its elements were copied
+    // out of. Collected AFTER the drain (fix-forward #9376), so a view read by
+    // a SELECTMANY inner enumerator the drain created and disposed (now held
+    // on that SELECTMANY node) is pinned too, then the drain's dispose below
+    // drops the enumerator's references.
+    std::vector<void*> kviews;
+    bz_lazy_collect_keys_views(e, kviews);
+    if (!kviews.empty()) {
+        auto* garr = (bz_array_t*)groups;
+        for (int64_t i = 0; i < garr->count; ++i) {
+            auto* g = *(bz_grouping_t**)((char*)garr->data + i * sizeof(void*));
+            g->pins = (void**)malloc(kviews.size() * sizeof(void*));
+            if (!g->pins) bz_alloc_fail("IGrouping view pins");
+            for (void* v : kviews) {
+                bz_dict_keys_view_retain(v);
+                g->pins[g->npins++] = v;
+            }
+        }
     }
     bz_lazy_dispose(e);
     free(key_buf);
@@ -4399,7 +4457,8 @@ static void bz_lazy_setop_build_other(bz_lazy_t* e, bz_lazy_t* down) {
     const void* p;
     while ((p = bz_lazy_up_next(down)) != nullptr)
         bz_dict_set_gen(e->sorted, p, (void*)1);
-    bz_lazy_dispose(down);
+    // fix-forward #9376: the `other` dict keeps `down`'s slots; keep its views.
+    bz_lazy_dispose_keeping_views(e, down);
     // Build the `seen` dedup dict (same hash/eq).
     e->seen = bz_dict_alloc_generic(e->esz,
         (uint64_t(*)(const void*))e->hashfn,
@@ -4917,7 +4976,9 @@ static int32_t bz_lazy_movenext(bz_lazy_t* e) {
             if (e->inner) {
                 const void* p = bz_lazy_up_next(e->inner);
                 if (p) { memcpy(e->cur, p, (size_t)e->esz); return 1; }
-                bz_lazy_dispose(e->inner);  // inner drained — release it
+                // inner drained — release it, keeping the Keys views its
+                // already-yielded slots came from (fix-forward #9376).
+                bz_lazy_dispose_keeping_views(e, e->inner);
                 e->inner = nullptr;
             }
             const void* up_elem = bz_lazy_up_next(e->up);
