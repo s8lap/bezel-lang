@@ -35381,6 +35381,28 @@ bool isSequenceEqualSpanNonRetainingArg(const ast::Expr* callee, size_t i,
            n == "Span" || n == "ReadOnlySpan";
 }
 
+// fix #9361 (§28.11 / §28.9, v0.360): the two facts the string walker's
+// COLLECTION-LITERAL arm needs, which the walker (a namespace-scope struct
+// holding only a `sema::SemaContext&`, no `Emitter`) cannot reach for itself:
+//
+//   * `slotTakesOwnRef` — the Emitter's own answer to "does this collection's
+//     ELEMENT slot take a reference of its OWN when a literal stores into
+//     it?". §28.11's element-slot policy puts a `string` in the
+//     *runtime-managed reference* row, whose borrowing-family column reads
+//     "shared references": the store "stores the reference" — the collection
+//     holds a reference of its OWN — and the slot's own release gives that
+//     reference back. So the SOURCE local keeps its OWN reference and must
+//     release it at its scope end. The second argument says which slot of
+//     the literal is meant: a DICTIONARY literal has two per entry (the KEY
+//     slot and the VALUE slot), and the two differ (the key is COPIED by
+//     the runtime, the value is retained).
+//   * `returnTy` — the enclosing method's RETURN type: the slot a
+//     `return [s];` stores its literal into.
+struct StringSlotPolicy {
+    std::function<bool(const sema::TypeRef*, bool)> slotTakesOwnRef;
+    const sema::TypeRef* returnTy = nullptr;
+};
+
 struct StringEscapeWalker {
     // fix-forward #3862 (review r42-rev-m10-3862, FINDING 1): NOT const —
     // `compilerProvidedEnumMemberKind` resolves a `type`-ALIAS of the enum
@@ -35416,6 +35438,12 @@ struct StringEscapeWalker {
     // so a nested receiver chain (`a.b.c()`) reads the OUTERMOST access as
     // the call and the inner ones as value positions.
     bool inCallCallee = false;
+    // fix #9361 (§28.11 / §28.9, v0.360): the slot facts the
+    // COLLECTION-LITERAL arm needs (see `StringSlotPolicy`). Null on every
+    // walk that does not consult them — the dict-materializer, grouping,
+    // borrowing-`Array`, record-call-result and value-like-choice walks
+    // reuse this walker and leave it null, so their verdicts are unchanged.
+    const StringSlotPolicy* slotPolicy = nullptr;
 
     // #1871 / §28.9 / §28.11: enable the borrowing-`Array<T>`-ONLY safe-read
     // relaxations below (a for-in over the target array, and a binding of the
@@ -37501,7 +37529,141 @@ struct StringEscapeWalker {
                 a.modifier.empty() && a.name.empty() && !a.isDiscard &&
                 isTargetIdent(a.value.get()))
                 safeArg = true;
+            // fix #9361 (§28.11 / §28.9, §15.4, v0.360): a COLLECTION
+            // LITERAL passed as a CALL ARGUMENT — §15.4's SECOND target-type
+            // context ("the parameter type of a method call"; resolution 1:
+            // "Literal as a call argument"). The literal is materialized
+            // against the FORMAL's type (`buildOrderedArgs`' `pt` →
+            // `materializeCollectionLiteralForArg`), so the element store's
+            // reference-taking verdict is read from that same type — the
+            // take half and this release half read ONE type, as they do in
+            // the local-declaration arm. See `exprCollectionLiteral`.
+            //
+            // INERT outside the string-release walk: the shared walks (the
+            // dict-materializer, grouping, borrowing-`Array`,
+            // record-call-result and value-like-choice ones) leave
+            // `slotPolicy` null, so `exprCollectionLiteral` reads every
+            // element as an ESCAPE — exactly what the walker's own
+            // COLLECTION-LITERAL arm did for them before this change — and
+            // their verdicts are unchanged.
+            if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                    a.value.get())) {
+                exprCollectionLiteral(cl, callFormalType(ms, i));
+                continue;
+            }
             expr(a.value.get(), safeArg);
+        }
+    }
+
+    // fix #9361 (§28.11 / §28.9, §15.4, v0.360): the FORMAL's type at
+    // argument index `i` of a resolved callee — §15.4's second target-type
+    // context ("the parameter type of a method call"). `resolvedDeclType` is
+    // the symbol-side spelling; the AST fallback reads the declaration's own
+    // parameter type when the symbol did not carry one (the SEAM-ACCESSOR
+    // pattern the `out`-formal arm in `walkCallArgs` uses, same shape, same
+    // marker).
+    //
+    // A GENERIC callee's formal keeps its type PARAMETER (`Array<T>`), so the
+    // slot-type test below reads a placeholder rather than a `string` and the
+    // collection-literal element keeps the conservative ESCAPE — the
+    // declaration-site spelling is not the instantiation's, and §14.1's
+    // monomorphization is not visible to this AST-only walk. That is the
+    // leak-over-UAF safe direction, and it matches the un-substituted
+    // readings the sibling arms in this walker already use.
+    const sema::TypeRef* callFormalType(const sema::MethodSymbol* ms,
+                                         size_t i) {
+        if (!ms || i >= ms->params.size()) return nullptr;
+        auto* ps = dynamic_cast<sema::ParameterSymbol*>(ms->params[i]);
+        if (!ps) return nullptr;
+        const sema::TypeRef* fty = ps->resolvedDeclType;
+        if (!fty && ms->decl) {
+            if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl))
+                if (i < md->params.size() && md->params[i].type)
+                    fty = ctx.resolvedType(*md->params[i].type);
+        }
+        return fty;
+    }
+
+    // fix #9361 (§28.11 / §28.9, v0.360): walk a COLLECTION LITERAL whose
+    // TARGET type is `targetTy` — the type of the SLOT the literal is stored
+    // into (the local's declared type, the assignment target's type, the
+    // method's return type, the formal's parameter type).
+    //
+    // §28.11's element-slot policy puts a `string` in the *runtime-managed
+    // reference* row, whose borrowing-family column reads "shared
+    // references": the store "stores the reference" — the collection holds a
+    // reference of its OWN on the element — and the slot's own release gives
+    // that reference back when the slot goes away. So the SOURCE local keeps
+    // its OWN reference and releases it at its scope end, exactly as the
+    // local-to-local copy (`var other := built;`, #2764) does: the two
+    // references have one owner each.
+    //
+    // Read as a plain ESCAPE — which is what the walker's
+    // COLLECTION-LITERAL arm did before #9361 — the source local's scope-end
+    // release was never armed, so the source's own reference was stranded
+    // and the collection's reference was never given back: the string leaked
+    // once per store (issue #9361: 8090 B in 400 allocations over 200
+    // iterations of `using var arr: Array<string> := [s];`).
+    //
+    // The verdict is the Emitter's OWN slot policy (`StringSlotPolicy`), so
+    // the store's TAKE half (the literal materializer's per-element retain)
+    // and this RELEASE half read one predicate and cannot drift apart: a
+    // release without the retain would free a value the collection still
+    // holds.
+    void exprCollectionLiteral(const ast::CollectionLiteralExpr* cl,
+                               const sema::TypeRef* targetTy) {
+        if (!cl) return;
+        const bool hasPolicy =
+            stringReleaseMode && slotPolicy && slotPolicy->slotTakesOwnRef;
+        // The slot types of the literal: a DICTIONARY literal has two per
+        // entry (the KEY slot and the VALUE slot); every other literal has
+        // one (the ELEMENT slot).
+        const sema::TypeRef* elemSlotTy = nullptr;
+        if (targetTy) {
+            if (targetTy->kind == sema::TypeRef::Kind::InlineArray) {
+                // §15.1: an inline array's element type is `arrayElement`.
+                elemSlotTy = targetTy->arrayElement;
+            } else if (cl->isDict) {
+                elemSlotTy = (targetTy->genericArgs.size() > 1)
+                                 ? targetTy->genericArgs[1] : nullptr;
+            } else {
+                elemSlotTy = (!targetTy->genericArgs.empty())
+                                 ? targetTy->genericArgs[0] : nullptr;
+            }
+        }
+        const bool elemTakesRef =
+            hasPolicy && targetTy &&
+            slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/false);
+        const bool keyTakesRef =
+            hasPolicy && targetTy &&
+            slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/true);
+        for (auto& el : cl->elements) {
+            if (!el) continue;
+            // A NESTED literal's target is THIS literal's element slot type
+            // (`Array<Array<string>> := [[s]]` — the INNER literal's slots
+            // are the ones that take the references).
+            if (auto* nested =
+                    dynamic_cast<const ast::CollectionLiteralExpr*>(el.get())) {
+                exprCollectionLiteral(nested, elemSlotTy);
+                continue;
+            }
+            // The relief applies to the TARGET's own read: a value that is
+            // not the target says nothing about the target's reference (the
+            // `arr.Add(s)` and dictionary-key relaxations are keyed on the
+            // argument being the target, the same way).
+            if (elemTakesRef && isTargetIdent(el.get())) {
+                expr(el.get(), /*safeRead=*/true);
+                continue;
+            }
+            expr(el.get(), /*safeRead=*/false);
+        }
+        for (auto& k : cl->keys) {
+            if (!k) continue;
+            if (keyTakesRef && isTargetIdent(k.get())) {
+                expr(k.get(), /*safeRead=*/true);
+                continue;
+            }
+            expr(k.get(), /*safeRead=*/false);
         }
     }
 
@@ -38592,6 +38754,14 @@ struct StringEscapeWalker {
             return;
         }
         if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+            // fix #9361 (§28.11 / §28.9, v0.360): a COLLECTION LITERAL with
+            // no TARGET type context (this arm is reached from a position
+            // that does not supply one) keeps the conservative reading: every
+            // element is an ESCAPE. The positions that DO supply a target
+            // type — a local declaration, a `const` declaration, an
+            // assignment, a `return` — route through `exprCollectionLiteral`
+            // instead, which asks the Emitter's own slot policy whether the
+            // store takes a reference of its own.
             for (auto& el : cl->elements) expr(el.get(), /*safeRead=*/false);
             for (auto& k : cl->keys) expr(k.get(), /*safeRead=*/false);
             return;
@@ -38964,6 +39134,17 @@ struct StringEscapeWalker {
                     return;
                 }
             }
+            // fix #9361 (§28.11 / §28.9, v0.360): a COLLECTION LITERAL bound
+            // to this local — the literal's TARGET is the local's DECLARED
+            // type (the very type the literal materializer is handed,
+            // `lowerLocalDecl`), so the element store's reference-taking
+            // verdict is read from it. See `exprCollectionLiteral`.
+            if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                    ld->initializer.get())) {
+                exprCollectionLiteral(
+                    cl, ld->type ? ctx.resolvedType(*ld->type) : nullptr);
+                return;
+            }
             expr(ld->initializer.get(), /*safeRead=*/false);
             return;
         }
@@ -39106,9 +39287,28 @@ struct StringEscapeWalker {
                     return;
                 }
             }
+            // fix #9361 (§28.11 / §28.9, v0.360): the `const` twin of the
+            // `var` declaration arm above — a COLLECTION LITERAL bound to
+            // this local, whose TARGET is the local's declared type.
+            if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                    lc->value.get())) {
+                exprCollectionLiteral(
+                    cl, lc->type ? ctx.resolvedType(*lc->type) : nullptr);
+                return;
+            }
             expr(lc->value.get(), /*safeRead=*/false); return;
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            // fix #9361 (§28.11 / §28.9, v0.360): a COLLECTION LITERAL
+            // returned — its TARGET is the enclosing method's RETURN type
+            // (§15.4: "a `return` whose enclosing method's return type
+            // supplies it").
+            if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                    r->value.get())) {
+                exprCollectionLiteral(
+                    cl, slotPolicy ? slotPolicy->returnTy : nullptr);
+                return;
+            }
             expr(r->value.get(), /*safeRead=*/false); return;
         }
         if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
@@ -39790,6 +39990,17 @@ struct StringEscapeWalker {
                         return;
                     }
                 }
+            }
+            // fix #9361 (§28.11 / §28.9, v0.360): a COLLECTION LITERAL
+            // assigned to an already-declared local — the literal's TARGET is
+            // the assignment TARGET's type (§15.4: "an assignment to any
+            // such location" is a target-type context). See
+            // `exprCollectionLiteral`.
+            if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                    as->value.get())) {
+                expr(as->target.get(), /*safeRead=*/false);
+                exprCollectionLiteral(cl, ctx.exprType(*as->target));
+                return;
             }
             expr(as->target.get(), /*safeRead=*/false);
             expr(as->value.get(), /*safeRead=*/false);
@@ -50585,9 +50796,122 @@ void Emitter::collectStringReleaseEligible(
             [this](const sema::Symbol* callee, size_t i) {
                 return objectFormalArgNonEscaping(callee, i);
             };
+    // fix #9361 (§28.11 / §28.9, v0.360): the slot facts the string walker's
+    // COLLECTION-LITERAL arm needs (see `StringSlotPolicy`).
+    //
+    // `slotTakesOwnRef` — the Emitter's OWN answer to "does this
+    // collection's element slot take a reference of its OWN when a literal
+    // stores into it?". It is the materializer's own per-kind retain
+    // decision, read from the SAME predicates the materializer reads, so the
+    // store's TAKE half and the local's scope-end RELEASE half cannot drift
+    // apart: a release without the retain would free a value the collection
+    // still holds (a use-after-free), and a retain without the release
+    // strands the source's own reference (the leak this fixes).
+    //
+    // The per-kind answers, each the materializer's own:
+    //   * Array / Stack / Queue — `litIsStrArr`: the literal's element store
+    //     retains the element (`materializeHeapCollectionLiteral`).
+    //   * LinkedList — `llitIsStrElem`: the literal's element store retains
+    //     the element (the same materializer, linked-list arm).
+    //   * Set — `isStrSet`: the literal's element store retains the element
+    //     (`materializeHeapSetLiteral`) — but only for a NON-NULLABLE string
+    //     element; a `string?` element is not retained, so the source's
+    //     reference is TRANSFERRED into the slot and the source must NOT
+    //     release it (that is #8453's separate defect, and the conservative
+    //     escape is the safe direction here).
+    //   * Dictionary — the KEY slot is COPIED by the runtime (`bz_dict_set_str`
+    //     strndup's the bytes, #3703) and the VALUE slot is retained
+    //     (`dictIsStringValue`), so in BOTH positions the source local keeps
+    //     its own reference and must release it. An OWNING dictionary's value
+    //     parameter is `owned` (a transfer), so the value slot of an owning
+    //     dictionary is excluded.
+    //   * Inline array — §15.4's FIRST target type, and a VALUE type rather
+    //     than a §28.11 borrowing-family slot, but its `string` element slot
+    //     takes a reference of its OWN by the same rule: the literal store
+    //     RETAINS a borrowed element (fix #4296's follow-on — "Retain at the
+    //     store for borrowed sources so the array slot owns its own +1") and
+    //     the array's scope-end `inlineArrayStringFields` release gives that
+    //     reference back (fix #5357's registration). So the SOURCE local
+    //     keeps its own reference and releases it at its scope end.
+    StringSlotPolicy slotPolicy{
+        [this](const sema::TypeRef* collTy, bool isKeySlot) -> bool {
+            if (!collTy) return false;
+            // The INLINE ARRAY (§15.1) — a VALUE type, so its element type
+            // is `arrayElement`, not a generic argument. Checked FIRST: the
+            // shape has no `genericArgs` at all.
+            if (collTy->kind == sema::TypeRef::Kind::InlineArray) {
+                // An OWNED element (`[N owned]string`) is a TRANSFER, not a
+                // retained copy, so it is excluded.
+                if (collTy->arrayOwned) return false;
+                const sema::TypeRef* el = collTy->arrayElement;
+                return el && el->kind == sema::TypeRef::Kind::Primitive &&
+                       el->primitive == sema::PrimitiveType::String &&
+                       !el->nullable &&
+                       elementPolicyFor(el, /*owning=*/false).cat ==
+                           ElementPolicy::Category::RuntimeManaged;
+            }
+            // The slot type of the position: a DICTIONARY literal has two per
+            // entry (the KEY slot and the VALUE slot), every other literal
+            // has one (the ELEMENT slot).
+            const sema::TypeRef* slotTy = nullptr;
+            if (isDictTypeName(collTy)) {
+                if (isKeySlot) {
+                    slotTy = (!collTy->genericArgs.empty())
+                                 ? collTy->genericArgs[0] : nullptr;
+                } else {
+                    slotTy = (collTy->genericArgs.size() > 1)
+                                 ? collTy->genericArgs[1] : nullptr;
+                }
+            } else {
+                slotTy = (!collTy->genericArgs.empty())
+                             ? collTy->genericArgs[0] : nullptr;
+            }
+            if (!slotTy) return false;
+            // The STRING row of §28.11's element-slot policy only (the
+            // FUNCTION row is #9333's, and it has its own retain).
+            if (slotTy->kind != sema::TypeRef::Kind::Primitive ||
+                slotTy->primitive != sema::PrimitiveType::String)
+                return false;
+            // The runtime-managed-reference row (the owning family has no
+            // string elements — §14.4 rejects the instantiation).
+            if (elementPolicyFor(slotTy, /*owning=*/false).cat !=
+                ElementPolicy::Category::RuntimeManaged)
+                return false;
+            if (isDictTypeName(collTy)) {
+                // The KEY slot is COPIED by the runtime; the VALUE slot is
+                // retained, but only in a BORROWING dictionary (an owning
+                // dictionary's value parameter is `owned` — a transfer).
+                if (isKeySlot) return true;
+                return !common::isOwningPrefixedName(collTy->headName());
+            }
+            const std::string_view name = builtinTypeName(collTy);
+            // The ARRAY family — the materializer's `litIsStrArr`.
+            if (name == "Array" || name == "Stack" || name == "Queue")
+                return isStringElementSlotPaired(name, slotTy);
+            // The LINKED LIST — the materializer's `llitIsStrElem`.
+            if (isLinkedListTypeName(collTy)) {
+                const sema::TypeRef* er =
+                    slotStringTestElementType(collTy, slotTy);
+                return er && er->kind == sema::TypeRef::Kind::Primitive &&
+                       er->primitive == sema::PrimitiveType::String &&
+                       !common::isOwningPrefixedName(collTy->headName());
+            }
+            // The SET — the materializer's `isStrSet`.
+            if (name == "Set") return !slotTy->nullable;
+            return false;
+        },
+        nullptr};
+    {
+        const ast::Type* rtn = returnReprTypeNode();
+        slotPolicy.returnTy = rtn ? ctx_.resolvedType(*rtn) : nullptr;
+    }
     for (const ast::Node* ld : producerCandidates) {
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
         w.stringReleaseMode = true;  // #1997: OPT-IN the plain-`:=` relaxation
+        // fix #9361 (§28.11 / §28.9, v0.360): the collection-literal slot
+        // policy — the element of a literal whose slot takes a reference of
+        // its own is a BORROW of the source local, not an escape.
+        w.slotPolicy = &slotPolicy;
         // fix #2481 (consumer 1/3): OPT-IN the case-scrutinee relaxation — see
         // the scrutineeBorrowMode flag comment (struct StringEscapeWalker,
         // above) for the full soundness argument. A plain `string` producer
@@ -50640,6 +50964,12 @@ void Emitter::collectStringReleaseEligible(
     for (const ast::Node* ld : borrowCandidates) {
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
         w.stringReleaseMode = true;  // #1997: OPT-IN the plain-`:=` relaxation
+        // fix #9361 (§28.11 / §28.9, v0.360): mirrors the producer loop above
+        // — the collection-literal slot policy. A BORROW-initialized string
+        // local that a literal's element slot stores takes the slot's OWN +1
+        // (the retain), so the local keeps its own retained +1 and must
+        // release it at its scope end, exactly as in the producer case.
+        w.slotPolicy = &slotPolicy;
         // fix #2481 (consumer 1/3): mirrors the producer-candidates loop
         // above — same scrutineeBorrowMode opt-in, same soundness argument
         // (independent of whether the slot's +1 came from a producer or a
