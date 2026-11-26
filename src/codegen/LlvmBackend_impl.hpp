@@ -23543,6 +23543,14 @@ private:
     // borrow-with-leak handling. Operators / constructors are excluded too.
     bool isUserMethodStringReturnCall(const ast::Expr* init) const;
 
+    // fix #3302 (§31.4, v0.360): is `e` the call `base.ToString()` (no
+    // arguments) inside a class that derives from a built-in exception while
+    // NO user ancestor overrides `ToString`? That call lowers (lowerCallDispatch,
+    // the §12.3 `base.ToString()` arm) to the runtime's `bz_exc_tostring`, which
+    // returns a FRESH +1 `string` (§31.4's rendering) — so it is a +1 producer,
+    // and `isPlusOneStringProducer` classifies it through this predicate.
+    bool isBaseExceptionToStringCall(const ast::Expr* e) const;
+
     // #429 (RETURN-escape category) / §4.6 / §28.9: is `e` an IDENTIFIER naming a
     // non-nullable string LOCAL that already OWNS a +1 reference in its slot?
     // True for a producer-initialized local (the producer's +1 was transferred

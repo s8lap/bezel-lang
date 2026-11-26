@@ -31834,6 +31834,10 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // and a string-field store TRANSFERS it into the field. Builtin stdlib string
     // methods and cross-module imported methods are EXCLUDED (see the helper).
     if (isUserMethodStringReturnCall(init)) return true;
+    // fix #3302 (§31.4, v0.360): `base.ToString()` that reaches the built-in
+    // exception's own rendering mints a fresh +1 (bz_exc_tostring), unlike the
+    // §8.5 literal default it replaced. See isBaseExceptionToStringCall.
+    if (isBaseExceptionToStringCall(init)) return true;
     // #429 (closure CALL-RETURN category) / §28.9 / §27.5: a CALL to a
     // function-typed LOCAL or PARAMETER whose declared funcReturn is non-nullable
     // `string`. After the lambda expr-body minting fix (lowerLambda Part 1) ALL
@@ -32719,6 +32723,52 @@ bool Emitter::isUserMethodStringReturnCall(const ast::Expr* init) const {
     return rt &&
            rt->kind == sema::TypeRef::Kind::Primitive &&
            rt->primitive == sema::PrimitiveType::String;
+}
+
+
+// fix #3302 (§31.4, v0.360): see the declaration in LlvmBackend_impl.hpp. The
+// receiver's class is recovered exactly as the §12.3 `base.ToString()` arm in
+// lowerCallDispatch does (the enclosing method's owner, else `base`'s type),
+// and the chain walk mirrors that arm's search for a user ancestor override.
+bool Emitter::isBaseExceptionToStringCall(const ast::Expr* e) const {
+    auto* call = dynamic_cast<const ast::CallExpr*>(e);
+    if (!call || !call->args.empty() || !call->callee) return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+    if (!ma || ma->member != "ToString" || !ma->target) return false;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+    if (!id || id->name != "base") return false;
+    const sema::TypeSymbol* cls = nullptr;
+    for (const auto& kv : methodFns_)
+        if (kv.second == currentFn_ && kv.first) {
+            cls = kv.first->parent;
+            break;
+        }
+    if (!cls) {
+        const sema::TypeRef* rt = ctx_.exprType(*ma->target);
+        if (rt && rt->kind == sema::TypeRef::Kind::Named)
+            cls = rt->declaration;
+    }
+    if (!cls || !hasBuiltinExceptionBase(cls)) return false;
+    const sema::TypeSymbol* startBase = nullptr;
+    for (const sema::TypeSymbol* b : cls->baseTypes)
+        if (b && b->kind == ast::TypeDeclKind::Class) { startBase = b; break; }
+    for (const sema::TypeSymbol* cur = startBase; cur;) {
+        for (sema::Symbol* sym : cur->members) {
+            auto* m = dynamic_cast<sema::MethodSymbol*>(sym);
+            if (m && !isStaticMethod(m) && m->name == "ToString" &&
+                m->params.empty()) {
+                // A user ancestor override: the arm calls it directly when it
+                // has a compiled body, which isUserMethodStringReturnCall
+                // classifies; only a body-less one falls to the rendering.
+                return methodFns_.find(m) == methodFns_.end();
+            }
+        }
+        const sema::TypeSymbol* nxt = nullptr;
+        for (const sema::TypeSymbol* b : cur->baseTypes)
+            if (b && b->kind == ast::TypeDeclKind::Class) { nxt = b; break; }
+        cur = nxt;
+    }
+    return true;
 }
 
 
