@@ -16,7 +16,7 @@
 # -- and NO line number, because a line-numbered key would fail the
 # gate on every unrelated commit that moved a comment.
 #
-count: 481
+count: 492
 site:	src/codegen/LlvmBackend_Assign.cpp	wrong-section	IOwningEnumerable	4.5
 site:	src/codegen/LlvmBackend_Assign.cpp	wrong-section	Range	4.4
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Array	2.6
@@ -258,6 +258,7 @@ site:	tests/codegen/linq_icomparable_applicability_builtin_class_8199_test.cpp	w
 site:	tests/codegen/linq_iface_chain_icomparable_8186_test.cpp	wrong-section	CompareTo	2.8
 site:	tests/codegen/linq_iface_chain_icomparable_8186_test.cpp	wrong-section	IComparable	5.1
 site:	tests/codegen/linq_last_single_predicate_789_test.cpp	wrong-section	Range	5
+site:	tests/codegen/linq_minmax_selector_enum_u_9459_test.cpp	wrong-section	IComparable	5
 site:	tests/codegen/linq_minmax_selector_wide_value_8048_test.cpp	wrong-section	Guid	9.6
 site:	tests/codegen/linq_selector_record_sum_8691_test.cpp	wrong-section	Zero	5.1
 site:	tests/codegen/linq_test.cpp	wrong-section	IEnumerable	9.6
@@ -267,6 +268,7 @@ site:	tests/codegen/math_datetime_narrowed_7902_test.cpp	wrong-section	IComparab
 site:	tests/codegen/math_guid_min_max_clamp_7935_test.cpp	wrong-section	CompareTo	2.8
 site:	tests/codegen/math_guid_min_max_clamp_7935_test.cpp	wrong-section	IComparable	2.2
 site:	tests/codegen/math_method_ref_datetime_7911_test.cpp	wrong-section	IComparable	2.2
+site:	tests/codegen/math_minmax_clamp_enum_compareto_9443_test.cpp	wrong-section	IComparable	5.1
 site:	tests/codegen/math_minmax_clamp_mixed_value_type_7947_test.cpp	wrong-section	DateTime	2.2
 site:	tests/codegen/math_minmax_generic_unsigned_6908_test.cpp	wrong-section	IComparable	2.2
 site:	tests/codegen/math_minmax_iface_arg_2782_test.cpp	wrong-section	IComparable	2.2
@@ -402,6 +404,8 @@ site:	tests/sema/lone_candidate_unrelated_argument_6334_test.cpp	wrong-section	I
 site:	tests/sema/math_minmax_nullable_7660_test.cpp	wrong-section	IComparable	2.2
 site:	tests/sema/math_minmax_nullable_7660_test.cpp	wrong-section	IComparable	9.6
 site:	tests/sema/math_sign_constraint_7227_test.cpp	wrong-section	INumber	2.2
+site:	tests/sema/minmax_enum_icomparable_9471_test.cpp	wrong-section	IComparable	5
+site:	tests/sema/minmax_enum_icomparable_9471_test.cpp	wrong-section	IComparable	5.1
 site:	tests/sema/names_compared_with_arity_5172_test.cpp	wrong-section	Set	3
 site:	tests/sema/owning_dictionary_lazy_linq_tier_9285_test.cpp	wrong-section	OwningDictionary	5
 site:	tests/sema/owning_dictionary_or_null_tier_9262_test.cpp	wrong-section	OwningDictionary	5
