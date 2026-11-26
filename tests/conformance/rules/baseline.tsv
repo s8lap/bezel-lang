@@ -3598,14 +3598,14 @@ s29_11_0003	pass
 s29_11_0004	pass	
 s29_11_0005	pass	
 s29_11_0006	pass	
-s29_11_0007	fail	divergence
-s29_11_0008	fail	divergence
+s29_11_0007	pass	
+s29_11_0008	pass	
 s29_11_0009	pass	
 s29_11_0031	pass	divergence
 s29_11_0032	pass	
 s29_11_0033	pass	
 s29_11_0034	pass	
-s29_11_0035	fail	divergence
+s29_11_0035	pass	
 s29_12_0001	pass	#4603
 s29_12_0002	pass	
 s29_12_0003	pass	

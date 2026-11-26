@@ -20,6 +20,7 @@
 #include "module/ModuleMetadataBuilder.hpp"
 #include "ownership/Ownership.hpp"
 #include "ownership/OwnershipChecker.hpp"
+#include "ownership/TerminalAccessorProvenance.hpp"
 #include "parser/Parser.hpp"
 #include "sema/DefiniteAssignment.hpp"
 #include "sema/EntryPoint.hpp"
@@ -931,6 +932,9 @@ CompileResult Driver::compileExecutableObject(
         // Ownership milestone — runs after sema since it needs
         // resolved local symbols + producer info.
         ownership::checkOwnership(*unit, semaCtx);
+        // fix #3302 / #8496 (§29.11, v0.360): the terminal-accessor
+        // provenance warning — a Warning only, so it changes no acceptance.
+        ownership::checkTerminalAccessorProvenance(*unit, semaCtx);
 
         // Stub passes kept around so the milestone scaffolding doesn't
         // bit-rot — they no-op until their own sub-milestones land.
@@ -1095,6 +1099,8 @@ CompileResult Driver::compileObject(const std::string& path,
         // cycle (SIGSEGV), so the rejection must happen in sema.
         sema::checkConstInitCycles(*unit, semaCtx);
         ownership::checkOwnership(*unit, semaCtx);
+        // fix #3302 / #8496 (§29.11, v0.360): see compileExecutableObject.
+        ownership::checkTerminalAccessorProvenance(*unit, semaCtx);
 
         TypeChecker typeChecker(diagnostics);
         typeChecker.check(*unit);

@@ -486,6 +486,7 @@ add_library(bezel_core STATIC
     src/ownership/Ownership_Extension.cpp
     src/ownership/Ownership_FieldWriteUse.cpp
     src/ownership/Ownership_GetterConfinement.cpp
+    src/ownership/TerminalAccessorProvenance.cpp
     src/codegen/CodeGen.cpp
     src/codegen/LlvmBackend.cpp
     src/codegen/LlvmBackend_Setup.cpp
