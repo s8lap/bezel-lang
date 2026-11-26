@@ -55186,6 +55186,16 @@ llvm::AllocaInst* Emitter::pinBoxBorrowArgument(llvm::Value* v) {
 // heap-use-after-free, #8598). The `string`-typed local's own shape (#2900)
 // and the `!` / `as` wrapper runs (fix #8514, at the LocalDecl level) are
 // unchanged.
+//
+// fix #8695 (§28.9 / §21.4 / §29.2 / §28.3, v0.360): a FOR-LOOP VARIABLE
+// (`for var s in arr`) is admitted as a string source. Sema anchors the loop
+// variable's symbol on the `ForStmt` (§21.4 / §29.2: `lsym->decl = fs`), so
+// the shared `localDeclInitView` yields an all-null view for it, and the old
+// code read that all-null view as "not a string source". The variable's type
+// IS the element type, and the ARRAY owns the element (§28.3: a storage read
+// LENDS), so the variable is a LENT source: the slot must retain the
+// element's string, or the array's own release (its `Clear()`, its disposal)
+// frees it under the slot (measured heap-use-after-free, #8695).
 int Emitter::isObjectStringSource(const ast::Expr* valueExpr) {
     if (!valueExpr) return -1;
     // fix #8598: a +1 producer is not a borrow — its `+1` is in the
@@ -55203,6 +55213,17 @@ int Emitter::isObjectStringSource(const ast::Expr* valueExpr) {
         auto* loc =
             dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
         if (loc && loc->decl) {
+            // fix #8695 (§21.4 / §29.2 / §28.3 / §28.9, v0.360): a FOR-LOOP
+            // VARIABLE. Sema anchors the loop variable's symbol on the
+            // `ForStmt` (§21.4 / §29.2: `lsym->decl = fs`), so the shared
+            // `localDeclInitView` below yields an all-null view for it — and
+            // the old code read that all-null view as "not a string source".
+            // The variable's type IS the element type and the ARRAY owns the
+            // element (§28.3: a storage read LENDS), so the variable LENTS the
+            // element's string: the slot must retain it, or the array's own
+            // release (its `Clear`, its disposal) frees the string under the
+            // slot (measured heap-use-after-free, #8695).
+            if (dynamic_cast<const ast::ForStmt*>(loc->decl)) return 1;
             // fix #3591 (§21.1 / §28.9 / §28.3, v0.286): read through the
             // shared `localDeclInitView` (the #3417 pattern this file's
             // bind-time collector already applies to the same SOURCE
