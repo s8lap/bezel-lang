@@ -137,18 +137,63 @@ inline bool isBuiltinClassName(std::string_view n) {
 }
 
 // The DECLARED kind of a `with` source (§9.5).
+//
+// §3.1's taxonomy is the authority for WHICH kinds §9.5 admits: §9.5 admits
+// the RECORD kinds only ("The source expression must be **record-typed**"),
+// so every OTHER kind §3.1 lists — a primitive value type, `string`, an
+// enum, a choice, a class, an interface, an array, a function type, the unit
+// type — is a compile error naming §9.5.
 enum class WithSourceKind {
     Record,     // a record → the §9.5 copy is admitted
     Class,      // a class → a compile error naming §9.5
     Interface,  // an interface → a compile error naming §9.5
     Enum,       // an enum → a compile error naming §10.5
+    Primitive,  // a primitive value type (§3.1) → a compile error naming §9.5
+    String,     // the `string` reference type (§3.1 / §4.6) → §9.5
+    Array,      // an inline array (§15) → a compile error naming §9.5
+    Function,   // a function type (§27) → a compile error naming §9.5
+    Unit,       // the unit type `()` (§3.1) → a compile error naming §9.5
     Unknown,    // not classifiable (a type parameter, an unresolved type)
 };
 
 // The DECLARED kind of `rt`, per the spec / stdlib — never per the compiler's
 // representation of it.
 inline WithSourceKind withSourceKind(const TypeRef* rt) {
-    if (!rt || rt->kind != TypeRef::Kind::Named) return WithSourceKind::Unknown;
+    if (!rt) return WithSourceKind::Unknown;
+    // A source that is NOT a Named type reference carries NO user TypeDecl,
+    // so the declaration-based table below cannot see it: the compiler models
+    // a PRIMITIVE (and `string`, which is a Primitive TypeRef with
+    // `PrimitiveType::String`), an inline array, a function type and the unit
+    // type without any declaration at all.  §3.1's taxonomy decides those
+    // kinds here (fix #9466: a primitive / `string` source was admitted, and
+    // its init-assignment silently dropped).
+    switch (rt->kind) {
+        case TypeRef::Kind::Primitive:
+            // §8.1 — `Object` is the root CLASS ("public class Object"), not
+            // a primitive: §9.5's class-source rejection covers it.
+            if (rt->primitive == PrimitiveType::Object)
+                return WithSourceKind::Class;
+            // §3.1 — "`string` — a reference type with content equality and
+            // runtime-managed lifetime" (§4.6): neither a record nor a class.
+            if (rt->primitive == PrimitiveType::String)
+                return WithSourceKind::String;
+            // An unresolved primitive: no verdict.
+            if (rt->primitive == PrimitiveType::None)
+                return WithSourceKind::Unknown;
+            // §3.1 — "Primitive value types — `bool`, the integer types,
+            // `float`, `double`, `decimal`, `char`".
+            return WithSourceKind::Primitive;
+        // §15 — an inline array `[N]T` is a VALUE type of its own kind, with
+        // no named fields to replace.
+        case TypeRef::Kind::InlineArray: return WithSourceKind::Array;
+        // §27 — a function type is a REFERENCE type of its own kind.
+        case TypeRef::Kind::Function: return WithSourceKind::Function;
+        // §3.1 — "The unit type `()` — exactly one value, also written `()`".
+        case TypeRef::Kind::Unit: return WithSourceKind::Unit;
+        // A failed resolution: the error is already reported; add no verdict.
+        case TypeRef::Kind::Error: return WithSourceKind::Unknown;
+        case TypeRef::Kind::Named: break;
+    }
     if (const TypeSymbol* ts = rt->declaration) {
         // A compiler-SYNTHETIC built-in symbol (`SemaContext::builtinClassSym`)
         // carries a hard-wired `kind` bit that does NOT always match the

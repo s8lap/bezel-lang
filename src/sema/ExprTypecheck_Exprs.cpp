@@ -15,6 +15,8 @@
                                     // the §27.1 function-type identity the indexer
                                     // overload matcher compares a function-typed
                                     // index parameter with (see allParamsMatch)
+#include "sema/TypeSpelling.hpp"  // spellTypeRefWithArgs — §9.5 the `with` source's
+                                   // DECLARED type name (fix #9466)
 #include "sema/WithFamily.hpp"      // withSourceKind — §9.5 the `with` source's DECLARED kind (fix #9446)
 
 #include <cmath>
@@ -20578,7 +20580,12 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 //  * `Range<T>` — `public record Range<T>: IEnumerable<T>` per
                 //    spec §16.3 / stdlib §9.8 — was read as a CLASS, because
                 //    the compiler's SYNTHETIC symbol for it hard-wires
-                //    `kind = Class` (#9447).
+                //    `kind = Class` (#9447);
+                //  * a PRIMITIVE source (and a `string` source, which the
+                //    compiler models as a Primitive TypeRef) has NO user
+                //    TypeDecl at all, so the table could not classify it and
+                //    the gate never fired — the `with` was admitted and its
+                //    init-assignment SILENTLY DROPPED (#9466).
                 const WithSourceKind srcKind = withSourceKind(st);
                 if (srcKind == WithSourceKind::Enum) {
                     ctx_.diagnostics().report(
@@ -20602,6 +20609,67 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         "(§22.5), which run the constructor and respect its "
                         "invariants, or bind the instance to a named local "
                         "and assign its members as statements");
+                } else if (srcKind == WithSourceKind::Primitive) {
+                    // fix #9466 (§9.5, v0.360): "The source expression must
+                    // be **record-typed**."  A PRIMITIVE is not a record
+                    // (§3.1's kinds: "Primitive value types"), and it has no
+                    // field to replace — so the `with` was admitted and its
+                    // init-assignment silently dropped.  The diagnostic
+                    // states the source's REAL kind and names its type.
+                    ctx_.diagnostics().report(
+                        Severity::Error, we->source->span.begin,
+                        "`with` requires a record-typed source; this source "
+                        "is primitive-typed (`" +
+                            spellTypeRefWithArgs(st) +
+                            "`) (§9.5) — a primitive value type has no "
+                            "fields, so it has no possible `with` target; "
+                            "construct the desired value directly instead");
+                } else if (srcKind == WithSourceKind::String) {
+                    // fix #9466 (§9.5, v0.360): a `string` source is a
+                    // REFERENCE type (§3.1 / §4.6) that is neither a record
+                    // nor a class, so §9.5 admits it not at all.
+                    ctx_.diagnostics().report(
+                        Severity::Error, we->source->span.begin,
+                        "`with` requires a record-typed source; this source "
+                        "is a `" +
+                            spellTypeRefWithArgs(st) +
+                            "` — a reference type that is neither a record "
+                            "nor a class (§9.5) — so it has no possible "
+                            "`with` target; construct the desired value "
+                            "directly instead");
+                } else if (srcKind == WithSourceKind::Array) {
+                    // fix #9466 (§9.5, v0.360): an inline array `[N]T` is a
+                    // value type of its own kind (§15), with no named field
+                    // to replace.
+                    ctx_.diagnostics().report(
+                        Severity::Error, we->source->span.begin,
+                        "`with` requires a record-typed source; this source "
+                        "is an inline array (`" +
+                            spellTypeRefWithArgs(st) +
+                            "`) (§9.5) — an array value type has no named "
+                            "fields to replace, so it has no possible `with` "
+                            "target; construct the desired value directly "
+                            "instead");
+                } else if (srcKind == WithSourceKind::Function) {
+                    // fix #9466 (§9.5, v0.360): a function type (§27) is a
+                    // reference type of its own kind, with no named field to
+                    // replace.
+                    ctx_.diagnostics().report(
+                        Severity::Error, we->source->span.begin,
+                        "`with` requires a record-typed source; this source "
+                        "is a function type (§9.5) — a function value has no "
+                        "named fields to replace, so it has no possible "
+                        "`with` target; construct the desired value directly "
+                        "instead");
+                } else if (srcKind == WithSourceKind::Unit) {
+                    // fix #9466 (§9.5, v0.360): the unit type `()` (§3.1) has
+                    // exactly one value and no field to replace.
+                    ctx_.diagnostics().report(
+                        Severity::Error, we->source->span.begin,
+                        "`with` requires a record-typed source; this source "
+                        "is the unit type (§9.5) — it has no named fields to "
+                        "replace, so it has no possible `with` target; "
+                        "construct the desired value directly instead");
                 } else if (srcKind == WithSourceKind::Record &&
                            isBuiltinRecordTypeRef(st) &&
                            !builtinRecordCopyMinted(st)) {
