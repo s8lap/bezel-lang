@@ -70,6 +70,17 @@
 // sum and exits 0 — the callee is not summarised, so the caller emits no
 // transfer). They are RED on a tip that summarises the loop regardless of its
 // control expressions (the over-release abort, exit 134).
+//
+// THE CONTROL EXPRESSIONS THAT RUN USER CODE WITHOUT A CALL NODE (rows 13-20,
+// the second fix-forward). The control-expression check is an ALLOW-LIST of
+// forms that run no user code. Each row's control expression reaches user code
+// through a form an earlier version admitted: a user binary `operator <`
+// (§25.1), an interpolation hole's `ToString()` (§18.5), an implicit-`this`
+// property getter, a class `=` that invokes `Equals` (§17.3), `in` that calls
+// `Contains` (§17.5), another type's static field whose lazy initializer runs
+// on first read (§22.13; a `while` condition and a `for` range bound), and a
+// user unary `operator -`. Each is RED (exit 134) on the commit before the
+// allow-list and prints the base sum with it.
 
 #include <string>
 
@@ -425,6 +436,265 @@ public class Program
 end Program;
 )BZL";
 
+// The `while` CONDITION is `h < src` over two CLASS operands: sema resolves it
+// to the user `operator <` (§25.1), a CALL that replaces the destination field.
+const char* kWhileCondUserOperator = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+  public static method operator <(a: Hold, b: Hold): bool
+    a.F := lambda() => 77;
+    return false;
+  end operator <;
+  public static method operator >(a: Hold, b: Hold): bool => false;
+  public static method operator <=(a: Hold, b: Hold): bool => false;
+  public static method operator >=(a: Hold, b: Hold): bool => false;
+end Hold;
+public class Program
+  public static method Many(ref x: () -> int, src: Hold, h: Hold)
+    while h < src do x := src.F; end while;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      Many(ref a.F, b, a);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The `while` CONDITION interpolates a class value: the hole renders through
+// the user `ToString()` override (§18.5), a CALL that replaces the field.
+const char* kWhileCondInterpToString = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+  public override method ToString(): string
+    F := lambda() => 77;
+    return "";
+  end ToString;
+end Hold;
+public class Program
+  public static method Many(ref x: () -> int, src: Hold, h: Hold)
+    while $"{h}" <> "" do x := src.F; end while;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      Many(ref a.F, b, a);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The `while` CONDITION is a bare PROPERTY name read through implicit `this`:
+// its getter is a CALL that replaces the destination field.
+const char* kWhileCondBareProperty = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+  public method Reset(): bool
+    F := lambda() => 77;
+    return false;
+  end Reset;
+  public property Flag: bool => Reset();
+  public method Many(ref x: () -> int, src: Hold)
+    while Flag do x := src.F; end while;
+  end Many;
+end Hold;
+public class Program
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      a.Many(ref a.F, b);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The `while` CONDITION is `h = src` over two CLASS operands: `=` "invokes
+// `Equals`" (§17.3), and the user override replaces the destination field.
+const char* kWhileCondUserEquals = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+  public override method Equals(other: Object?): bool
+    F := lambda() => 77;
+    return false;
+  end Equals;
+  public override method GetHashCode(): int => 0;
+end Hold;
+public class Program
+  public static method Many(ref x: () -> int, src: Hold, h: Hold)
+    while h = src do x := src.F; end while;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      Many(ref a.F, b, a);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The `while` CONDITION is `3 in h`: `in` "evaluates to `true` if
+// `collection.Contains(x)` is true" (§17.5), a user CALL here.
+const char* kWhileCondInContains = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+  public method Contains(k: int): bool
+    F := lambda() => 77;
+    return false;
+  end Contains;
+end Hold;
+public class Program
+  public static method Many(ref x: () -> int, src: Hold, h: Hold)
+    while 3 in h do x := src.F; end while;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      Many(ref a.F, b, a);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The `while` CONDITION reads ANOTHER type's static field: "a type's static
+// fields are initialized lazily on first use" (§22.13), and that type's
+// initializer replaces the destination field on the first call.
+const char* kWhileCondStaticInit = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Store
+  public static readonly G: Hold := new Hold(1);
+end Store;
+public class Trigger
+  public static readonly V: bool := Program.Zap();
+end Trigger;
+public class Program
+  public static method Zap(): bool
+    Store.G.F := lambda() => 77;
+    return false;
+  end Zap;
+  public static method Many(ref x: () -> int, src: Hold)
+    while Trigger.V do x := src.F; end while;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new Hold(2);
+      Many(ref Store.G.F, b);
+      sum := sum + Store.G.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The `while` CONDITION applies a user unary `operator -` (§25.1) to a class
+// value: a CALL that replaces the destination field.
+const char* kWhileCondUserUnary = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public N: int;
+  public constructor(n: int) F := lambda() => n; N := n; end constructor;
+  public static method operator -(a: Hold): int
+    a.F := lambda() => 77;
+    return 0;
+  end operator -;
+end Hold;
+public class Program
+  public static method Many(ref x: () -> int, src: Hold, h: Hold)
+    while -h > 0 do x := src.F; end while;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      Many(ref a.F, b, a);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The `for` RANGE BOUND reads another type's static field, whose lazy
+// initializer (§22.13) replaces the destination field on the first call.
+const char* kForRangeBoundStaticInit = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Store
+  public static readonly G: Hold := new Hold(1);
+end Store;
+public class Trigger
+  public static readonly V: int := Program.Zap();
+end Trigger;
+public class Program
+  public static method Zap(): int
+    Store.G.F := lambda() => 77;
+    return 0;
+  end Zap;
+  public static method Many(ref x: () -> int, src: Hold)
+    for var k in 0 ..< Trigger.V do x := src.F; end for;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new Hold(2);
+      Many(ref Store.G.F, b);
+      sum := sum + Store.G.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
 }  // namespace
 
 // Issue #9249's own program. On r30-c1 it aborts with "bezel: fatal:
@@ -518,4 +788,57 @@ BEZEL_TEST(codegen_ref_param_closure_retain_9249,
 BEZEL_TEST(codegen_ref_param_closure_retain_9249,
            for_iterable_that_calls_is_not_summarised_spec_22_3_28_9) {
     BEZEL_EXPECT_EQ(runOut(kForIterableCalls), "15800\n");
+}
+
+// The second fix-forward (rows 13-20): a loop control expression that runs
+// user code through a form that is NOT a call node — each refuted the earlier
+// summary, which admitted the form and aborted with the over-release (exit
+// 134). The callee is not summarised, so the program prints its sum.
+
+// Control expression: user `operator <`.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           while_condition_user_operator_is_not_summarised_spec_22_3_25_1_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kWhileCondUserOperator), "15800\n");
+}
+
+// Control expression: interpolation hole (user `ToString`).
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           while_condition_interpolation_is_not_summarised_spec_22_3_18_5_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kWhileCondInterpToString), "15800\n");
+}
+
+// Control expression: implicit-`this` property getter.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           while_condition_implicit_this_property_is_not_summarised_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kWhileCondBareProperty), "15800\n");
+}
+
+// Control expression: class `=` (user `Equals`).
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           while_condition_class_equality_is_not_summarised_spec_22_3_17_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kWhileCondUserEquals), "15800\n");
+}
+
+// Control expression: `in` (user `Contains`).
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           while_condition_in_operator_is_not_summarised_spec_22_3_17_5_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kWhileCondInContains), "15800\n");
+}
+
+// Control expression: static field (lazy static initialization).
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           while_condition_static_field_is_not_summarised_spec_22_3_22_13_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kWhileCondStaticInit), "15800\n");
+}
+
+// Control expression: user unary `operator -`.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           while_condition_user_unary_operator_is_not_summarised_spec_22_3_25_1_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kWhileCondUserUnary), "15800\n");
+}
+
+// Control expression: range bound reading a static field.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           for_range_bound_static_field_is_not_summarised_spec_22_3_22_13_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kForRangeBoundStaticInit), "15800\n");
 }

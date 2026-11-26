@@ -18754,9 +18754,13 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
 // value the caller's transfer releases again (§28.9: one reference, one
 // release). So a loop is summarised only when its control expressions can run
 // NO USER CODE: the `while` condition must be built from literals,
-// parameter/local reads and plain FIELD reads (`callFree` below — a property
-// read is a getter CALL and an index is an indexer CALL, so neither is
-// admitted), and the `for` iterable must be a RANGE — the compiler's own
+// parameter/local reads, INSTANCE field reads, constants and BUILT-IN
+// operators over built-in scalars (`callFree` below, an allow-list: a
+// property read is a getter CALL, an index an indexer CALL, a user operator,
+// `=` over a class (`Equals`, §17.3) and `in` (`Contains`, §17.5) are calls,
+// an interpolation hole calls `ToString` (§18.5), and a static field read can
+// run lazy static initialization (§22.13), so none of them is admitted), and
+// the `for` iterable must be a RANGE — the compiler's own
 // counted loop (`lowerRangeFor`) — because a COLLECTION iteration runs the
 // collection's ITERATION PROTOCOL, which for a user class is a user
 // `GetEnumerator` call. The `await for` form is refused (it can suspend and
@@ -18806,77 +18810,124 @@ bool Emitter::refClosureParamStoresOnlyArgFieldBorrows(
         return t && t->kind == sema::TypeRef::Kind::Function;
     };
     std::unordered_set<size_t> stored;
-    // fix #9249 (r5): an expression that can run NO USER CODE — it cannot
-    // CALL anything, cannot mint a closure, and cannot read through a
-    // property (whose getter is a call). Fail closed: an expression node form
-    // not named here is refused. The recursive lambda takes itself as an
-    // argument; the depth is bounded so a pathological AST cannot recurse
-    // without end (the parser's own nesting limit is far below it).
+    // fix #9249 (r5, second fix-forward): an expression that can run NO USER
+    // CODE. It is an ALLOW-LIST, resolved through sema's symbols and types, not
+    // through names: each admitted form is a load, a constant, or a built-in
+    // operation over built-in SCALAR operands. Everything else is refused —
+    // in particular every form the refuted versions admitted although it runs
+    // user code:
+    //   * an operator that sema resolved to a user `operator` (§25.1), and any
+    //     operator over a non-scalar operand: `=` / `<>` "invoke `Equals`"
+    //     (§17.3), which a class overrides, and `in` "evaluates to `true` if
+    //     `collection.Contains(x)` is true" (§17.5) — a user call;
+    //   * an interpolated string: a hole renders its value's `ToString()`
+    //     (§18.5), which a class overrides;
+    //   * a PROPERTY read, bare (implicit `this`) or through a member access:
+    //     the getter is a call; an INDEX is an indexer call;
+    //   * a STATIC field read: "a type's static fields are initialized lazily
+    //     on first use" (§22.13), so the first read runs the type's static
+    //     initializers — user code;
+    //   * every call, `new`, lambda, `?.`, `!`, `as`, `case`, `with`, `bind`,
+    //     `move`, `await`, `throw`, `default` and collection literal.
+    // The recursive lambda takes itself as an argument; the depth is bounded
+    // so a pathological AST cannot recurse without end (the parser's own
+    // nesting limit is far below it).
+    // A built-in SCALAR: a primitive other than `Object` (whose `=` reaches
+    // the dynamic type's `Equals`, a user override). Nullable is admitted:
+    // `int?` comparison and `??` over such operands are built in (§7.11).
+    auto isBuiltinScalar = [](const sema::TypeRef* t) {
+        if (!t || t->kind != sema::TypeRef::Kind::Primitive) return false;
+        return t->primitive != sema::PrimitiveType::None &&
+               t->primitive != sema::PrimitiveType::Object;
+    };
+    auto isStaticMember = [](const sema::MemberSymbol* m) {
+        for (auto mod : m->modifiers)
+            if (mod == "static") return true;
+        return false;
+    };
     auto callFree = [&](auto&& self, const ast::Expr* e, int depth) -> bool {
         if (!e || depth > 16) return false;
-        // Literals and the unit value: no code at all.
+        // Literals: constants, no code at all. (An INTERPOLATED string is not
+        // a literal: see above.)
         if (dynamic_cast<const ast::IntLiteralExpr*>(e) ||
             dynamic_cast<const ast::FloatLiteralExpr*>(e) ||
             dynamic_cast<const ast::CharLiteralExpr*>(e) ||
             dynamic_cast<const ast::StringLiteralExpr*>(e) ||
             dynamic_cast<const ast::VerbatimStringExpr*>(e) ||
             dynamic_cast<const ast::BoolLiteralExpr*>(e) ||
-            dynamic_cast<const ast::NullLiteralExpr*>(e) ||
-            dynamic_cast<const ast::UnitExpr*>(e))
+            dynamic_cast<const ast::NullLiteralExpr*>(e))
             return true;
-        // A local, a parameter, a constant or an enum member: a read. A METHOD
-        // name in value position is a method reference (it mints a bound
-        // method value), so it is refused.
+        // A bare name: `this`, a local, a parameter, an INSTANCE field read
+        // through implicit `this`, a `const`, or an enum constant — each a
+        // load or a compile-time value. A property (getter call), a method
+        // name (a bound method value), a static field (lazy static
+        // initialization), a type name and any other symbol are refused.
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+            if (!id->typeArgs.empty() || id->aliasQualifiedBuiltin) return false;
+            if (id->name == "this") return true;
             sema::Symbol* s = ctx_.exprSymbol(*id);
-            return s && !dynamic_cast<sema::MethodSymbol*>(s);
+            if (dynamic_cast<sema::LocalSymbol*>(s) ||
+                dynamic_cast<sema::ParameterSymbol*>(s) ||
+                dynamic_cast<sema::ConstMemberSymbol*>(s) ||
+                dynamic_cast<sema::EnumConstantSymbol*>(s))
+                return true;
+            if (auto* f = dynamic_cast<sema::FieldSymbol*>(s))
+                return !isStaticMember(f);
+            return false;
         }
-        // A FIELD read is a load. A PROPERTY read calls its getter and a
-        // method name in value position is a method reference: both refused.
+        // `T.C` naming a `const` or an enum constant: a compile-time value
+        // (§22.13: "Enum constants are compile-time values and may be
+        // referenced freely from static initializers without triggering
+        // initialization"; a `const` "has no temporal initialization").
+        // `t.G` naming an INSTANCE field: a load of the target's value.
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
             if (!ma->target || !ma->typeArgs.empty()) return false;
-            if (!dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*ma)))
-                return false;
+            sema::Symbol* s = ctx_.exprSymbol(*ma);
+            if (dynamic_cast<sema::ConstMemberSymbol*>(s) ||
+                dynamic_cast<sema::EnumConstantSymbol*>(s))
+                return true;
+            auto* f = dynamic_cast<sema::FieldSymbol*>(s);
+            if (!f || isStaticMember(f)) return false;
             return self(self, ma->target.get(), depth + 1);
         }
-        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e))
+        // A binary operator is built in only when sema resolved it to no
+        // `operator` method and BOTH operands are built-in scalars; `in` is a
+        // `Contains` call whatever its operands (§17.5).
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            if (b->op == "in" || ctx_.exprSymbol(*b)) return false;
+            if (!b->left || !b->right ||
+                !isBuiltinScalar(ctx_.exprType(*b->left)) ||
+                !isBuiltinScalar(ctx_.exprType(*b->right)))
+                return false;
             return self(self, b->left.get(), depth + 1) &&
                    self(self, b->right.get(), depth + 1);
+        }
+        // A unary operator, likewise: `+ - ~ not` over a built-in scalar with
+        // no user `operator` (`await` suspends and `move` transfers ownership:
+        // both refused).
         if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
-            // `await` suspends and `move` transfers ownership: both refused.
             if (u->op != "+" && u->op != "-" && u->op != "~" && u->op != "not")
+                return false;
+            if (ctx_.exprSymbol(*u) || !u->operand ||
+                !isBuiltinScalar(ctx_.exprType(*u->operand)))
                 return false;
             return self(self, u->operand.get(), depth + 1);
         }
-        if (auto* r = dynamic_cast<const ast::RangeExpr*>(e)) {
-            // `lo`, `hi` and `step` are OPTIONAL (an open-ended range has no
-            // `lo`; a range without a `step` clause has no `step`): an absent
-            // bound is not code.
-            if (r->lo && !self(self, r->lo.get(), depth + 1)) return false;
-            if (r->hi && !self(self, r->hi.get(), depth + 1)) return false;
-            if (r->step && !self(self, r->step.get(), depth + 1)) return false;
-            return true;
-        }
-        if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e))
+        // `x is T` / `x is not T`: a run-time type test over the operand's
+        // value. (`as` is refused: its result is a new nullable view.)
+        if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e)) {
+            if (t->op != "is" && t->op != "is not") return false;
             return self(self, t->operand.get(), depth + 1);
-        if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e))
+        }
+        // `(if c then X else Y)` over built-in scalars: only a branch.
+        if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+            if (!isBuiltinScalar(ctx_.exprType(*c))) return false;
             return self(self, c->condition.get(), depth + 1) &&
                    self(self, c->thenValue.get(), depth + 1) &&
                    self(self, c->elseValue.get(), depth + 1);
-        if (auto* i = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
-            for (const auto& part : i->parts)
-                if (!self(self, part.expr.get(), depth + 1)) return false;
-            return true;
         }
-        if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(e))
-            return self(self, p->operand.get(), depth + 1);
-        // `typeof` / `nameof` / `default` are compile-time.
-        if (dynamic_cast<const ast::TypeOfExpr*>(e) ||
-            dynamic_cast<const ast::NameOfExpr*>(e) ||
-            dynamic_cast<const ast::DefaultExpr*>(e))
-            return true;
-        // A CALL, a `new`, a lambda, an INDEX (an indexer getter is a call), a
-        // `case`, a `with`, a `bind`: every other form is refused.
+        // `nameof` is a compile-time string.
+        if (dynamic_cast<const ast::NameOfExpr*>(e)) return true;
         return false;
     };
     // fix #9249 (r5): the `for` ITERABLE. Only a RANGE is admitted: the
@@ -18884,14 +18935,18 @@ bool Emitter::refClosureParamStoresOnlyArgFieldBorrows(
     // code it runs. A COLLECTION iteration runs the collection's ITERATION
     // PROTOCOL, which for a user class is a user `GetEnumerator` call — user
     // code that may replace the destination field, exactly as a call in the
-    // `while` condition may.
+    // `while` condition may. Every present bound must be a built-in scalar
+    // the allow-list above admits.
     auto forIterableIsSafe = [&](const ast::Expr* it) -> bool {
         auto* r = dynamic_cast<const ast::RangeExpr*>(it);
         if (!r) return false;
-        // A bound that is absent (an open-ended range) is not code.
-        if (r->lo && !callFree(callFree, r->lo.get(), 0)) return false;
-        if (r->hi && !callFree(callFree, r->hi.get(), 0)) return false;
-        if (r->step && !callFree(callFree, r->step.get(), 0)) return false;
+        for (const ast::Expr* bnd : {r->lo.get(), r->hi.get(), r->step.get()}) {
+            // A bound that is absent (an open-ended range) is not code.
+            if (!bnd) continue;
+            if (!isBuiltinScalar(ctx_.exprType(*bnd)) ||
+                !callFree(callFree, bnd, 0))
+                return false;
+        }
         return true;
     };
     // fix #9249 (r5): a statement is accepted when it is one of the stores
