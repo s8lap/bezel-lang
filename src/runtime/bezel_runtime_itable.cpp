@@ -161,8 +161,9 @@ extern "C" void* bz_exc_causechain_link(void* causeTypeName, void* causeMessage,
 // multi-awaited task re-raises one fault to awaiters on different workers
 // (§30.4). Without the lock two concurrent clears of an unlent head free it
 // twice. Supersession is a rare, diagnostic event, so one lock is enough. No
-// user code runs under it: the virtual `ToString` the append calls runs first.
+// user code runs under it.
 extern "C" int8_t bz_exc_is_runtime_owned(void* obj);   // bezel_runtime_concurrency.cpp
+extern "C" void* bz_exc_type_name(void* obj);           // defined below (§31.4)
 
 struct bz_exc_supchain_t {
     bz_array_t arr;               // MUST stay first: `&arr` is what is lent
@@ -235,18 +236,16 @@ extern "C" void* bz_exc_superseded_borrow(void* exc) {
 // earliest-first at every depth: E3 supersedes E2 supersedes E1 gives
 // E3 = [snap(E1), snap(E2)].
 //
-// THE TYPE NAME. Read through the exception's virtual `ToString` (vtable slot
-// 3) — the SAME channel the `(message, cause)` snapshot uses
-// (`bz_exc_causechain_link`'s `causeTypeName`, fed by `emitExcCauseSnapshot`).
-// The supersession site does not know the superseded exception's STATIC type (a
-// call-propagated exception has no static type at all), so the descriptor
-// channel is not available there; the virtual default is the §8.5 class
-// default — the type's qualified name — for every built-in exception and every
-// user subclass that does not override `ToString`. A user override is CALLED
-// here, and its rendering becomes the `TypeName` — a known §31.2 deviation
-// ("its type name") shared with the CauseChain snapshot, because r30-c1 has no
-// runtime type-name source other than this slot (the type descriptor carries
-// no name, and `GetType()` is refused); tracked by #8634 for both chains.
+// THE TYPE NAME. Read from the superseded exception's own type descriptor
+// (bz_exc_type_name: the qualified name every compiler-generated descriptor
+// carries one past its null terminator) — the SAME channel the `(message,
+// cause)` snapshot uses (`emitExcCauseSnapshot`). The supersession site does
+// not know the superseded exception's STATIC type (a call-propagated exception
+// has no static type at all), and the descriptor is reached through the
+// object alone. fix #3302: it used to be read through the virtual `ToString`
+// (vtable slot 3), which §31.4 now makes the full RENDERING; a user override
+// was CALLED here and its rendering became the `TypeName` (#8634's deviation,
+// which the descriptor channel ends for both chains).
 //
 // THE APPEND IS BEST-EFFORT (§31.2's explicit exception to §17.7's fatal
 // allocation rule): "the recording is diagnostic machinery, and a failed
@@ -264,20 +263,14 @@ extern "C" void bz_exc_superseded_append(void* superseding, void* superseded) {
     if (!superseding || !superseded) return;
     // §31.2 "Self-supersession records nothing".
     if (superseding == superseded) return;
-    // The snapshot of the superseded exception itself is taken FIRST, before
-    // the lock: the virtual `ToString` may be a user override, and no user
-    // code runs under the chain lock.
-    void* typeName = nullptr;
-    void* vtable = nullptr;
-    memcpy(&vtable, superseded, sizeof(void*));
-    if (vtable) {
-        void* toStrFnP = nullptr;
-        memcpy(&toStrFnP, (uint8_t*)vtable + 3 * sizeof(void*), sizeof(void*));
-        if (toStrFnP) {
-            typedef void* (*bz_tostr_fn)(void*);
-            typeName = ((bz_tostr_fn)toStrFnP)(superseded);
-        }
-    }
+    // fix #3302 (§31.2 / §31.4, v0.360): the snapshot's TYPE NAME is the
+    // superseded exception's qualified type name, read from its own type
+    // descriptor (bz_exc_type_name) — no longer through the virtual
+    // `ToString` (vtable slot 3), which is now §31.4's RENDERING (the type
+    // name, the message and both chains) or a user override. §31.2 records
+    // "its type name", not its rendering. The name is a descriptor literal
+    // (sentinel refcount), so adopting it below is the no-op it always was.
+    void* typeName = bz_exc_type_name(superseded);
     void* message = nullptr;
     memcpy(&message, (uint8_t*)superseded + BZ_EXC_MSG_OFFSET, sizeof(void*));
     void* empty = bz_rt_empty_string();
@@ -570,6 +563,166 @@ static int64_t bz_rt_strlen(void* s) {
     return len;
 }
 
+// ── §31.4 (v0.357): the exception's QUALIFIED TYPE NAME ─────────────────────
+//
+// The TYPE DESCRIPTOR an object's vtable carries (vtable[0] = td$<C>) is a
+// null-terminated array of the type and its ancestors:
+//
+//     [ td$C, td$Base…, null ]
+//
+// and, appended AFTER that terminator, the type's OWN qualified name — the
+// stdlib §2.13 `Type.FullName` rendering ("System.FormatException",
+// "MyModule.MyError"):
+//
+//     [ td$C, td$Base…, null, "<qualified name>" ]
+//
+// WHY IT LIVES HERE. §31.4's `ToString()` rendering must contain "the
+// receiver's qualified type name", and §33.3's uncaught report must print the
+// exception's type — and §33.3's report is explicitly NOT "defined as a call
+// to `ToString()`" (§31.4 says so of §33.3, §32.8 and §22.13 alike). So the
+// name has to be readable from the OBJECT ALONE, independently of the virtual
+// ToString slot: the descriptor is the one per-type structure every object
+// reaches through its own vtable, in the object's own module, so the lookup
+// below is correct across a module boundary (a library module's exception
+// class keeps its own descriptor and its own name).
+//
+// The walks that answer `o is T` (the codegen's emitIsA) and the runtime's own
+// header-bearing test (bz_exc_reclaim_causechain) stop AT the null, so the
+// appended name is invisible to them.
+//
+// The one caller discipline: this reads ONE PAST the descriptor's null
+// terminator, so it is only sound for a COMPILER-GENERATED descriptor (every
+// class and interface the compiler emits). The runtime-owned descriptors
+// (bz_cts_desc, bz_sb_desc, bz_mutex_desc) are two-element
+// [self, null] arrays with no name — but no EXCEPTION object ever carries one
+// (an exception is always a class instance), and both callers below are
+// reached only with an exception.
+extern "C" void* bz_exc_type_name(void* obj) {
+    if (!obj) return nullptr;
+    void* vtable; memcpy(&vtable, obj, sizeof(void*));
+    if (!vtable) return nullptr;
+    void* desc; memcpy(&desc, vtable, sizeof(void*));
+    if (!desc) return nullptr;
+    void** d = (void**)desc;
+    size_t i = 0;
+    while (d[i]) i++;          // the null terminator ends the ancestor chain
+    return d[i + 1];           // the name, one past it
+}
+
+// ── §31.4 (v0.357): the exception's ToString() RENDERING ────────────────────
+//
+// A conforming rendering contains (§31.4):
+//   * the receiver's QUALIFIED TYPE NAME — always;
+//   * the receiver's `Message`, when it is non-empty;
+//   * every entry of the receiver's `CauseChain`, in that chain's order
+//     (outermost cause first), each entry rendering its `ExceptionInfo`'s
+//     `TypeName` and its `Message` when that is non-empty;
+//   * every entry of the receiver's `SupersededChain`, in that chain's order
+//     (earliest-superseded first), rendered BESIDE the causes rather than
+//     merged with them.
+// Nothing else is rendered: neither the receiver's `StackTrace` nor an
+// entry's, and not `TypeInitializationException.InnerException`.
+//
+// The ARRANGEMENT is implementation-defined, subject to exactly two
+// requirements: the qualified type name appears in every rendering, and a
+// non-empty `CauseChain` is distinguishable from a non-empty
+// `SupersededChain`. This one renders
+//
+//     <QualifiedTypeName>[: <Message>]
+//     [\nCaused by: <CauseTypeName>[: <CauseMessage>]]*
+//     [\nSuperseded by: <SupersededTypeName>[: <SupersededMessage>]]*
+//
+// — one line for the receiver, then a line per chain entry, each chain's
+// prefix naming the chain it belongs to (so the two chains are never
+// confusable).
+//
+// The `SupersededChain` is the receiver's CURRENT chain (the carrier in the
+// slot at byte 40, read as bz_exc_superseded_borrow reads it, see the
+// carrier's comment above), so the rendering of a superseding exception names
+// what it superseded (§31.2's record-before-drop append). The chain lock is
+// held for the whole rendering: the entries' strings belong to the carrier,
+// and another thread's clear must not retire-and-free it under the copy. No
+// user code runs under the lock (the rendering only copies code points).
+extern "C" void* bz_exc_tostring(void* exc) {
+    if (!exc) return bz_rt_empty_string();
+    std::lock_guard<std::mutex> lk(g_bz_exc_supchain_mtx);
+    bz_exc_supchain_t* supCarrier = bz_exc_supchain_live(exc);
+    void* superseded = supCarrier ? (void*)&supCarrier->arr : nullptr;
+    void* name = bz_exc_type_name(exc);
+    if (!name) name = bz_rt_empty_string();
+    void* message; memcpy(&message, (uint8_t*)exc + BZ_EXC_MSG_OFFSET,
+                           sizeof(void*));
+    void* chain; memcpy(&chain, (uint8_t*)exc + BZ_EXC_CAUSE_OFFSET,
+                        sizeof(void*));
+
+    // The two separators are process-lifetime sentinels: they are never
+    // released (the rendering copies their code points into a fresh string).
+    static void* kColon = nullptr;
+    static void* kCausedBy = nullptr;
+    static void* kSupersededBy = nullptr;
+    if (!kColon) kColon = bz_string_from_utf8z(": ");
+    if (!kCausedBy) kCausedBy = bz_string_from_utf8z("\nCaused by: ");
+    if (!kSupersededBy) kSupersededBy = bz_string_from_utf8z("\nSuperseded by: ");
+
+    // Count the parts first: the receiver's name, the message pair, and four
+    // per chain entry (the prefix, the type name, and — when the entry's
+    // message is non-empty — the separator and the message).
+    int64_t nparts = 1;
+    if (bz_rt_strlen(message) > 0) nparts += 2;
+    int64_t nchain = 0;
+    if (chain) nchain = ((bz_array_t*)chain)->count;
+    int64_t nsuper = 0;
+    if (superseded) nsuper = ((bz_array_t*)superseded)->count;
+    for (int64_t i = 0; i < nchain + nsuper; i++) nparts += 4;
+
+    void* partsArr = bz_array_alloc_count_n(sizeof(void*), nparts);
+    void** parts = (void**)((bz_array_t*)partsArr)->data;
+    int64_t k = 0;
+    parts[k++] = name;
+    if (bz_rt_strlen(message) > 0) {
+        parts[k++] = kColon;
+        parts[k++] = message;
+    }
+    if (chain) {
+        auto* arr = (bz_array_t*)chain;
+        auto* elems = (bz_excinfo_t*)arr->data;
+        for (int64_t i = 0; i < arr->count; i++) {
+            parts[k++] = kCausedBy;
+            parts[k++] = elems[i].typeName ? elems[i].typeName : bz_rt_empty_string();
+            if (bz_rt_strlen(elems[i].message) > 0) {
+                parts[k++] = kColon;
+                parts[k++] = elems[i].message;
+            }
+        }
+    }
+    if (superseded) {
+        auto* arr = (bz_array_t*)superseded;
+        auto* elems = (bz_excinfo_t*)arr->data;
+        for (int64_t i = 0; i < arr->count; i++) {
+            parts[k++] = kSupersededBy;
+            parts[k++] = elems[i].typeName ? elems[i].typeName : bz_rt_empty_string();
+            if (bz_rt_strlen(elems[i].message) > 0) {
+                parts[k++] = kColon;
+                parts[k++] = elems[i].message;
+            }
+        }
+    }
+    // The parts array is this function's own scratch: the rendering copies the
+    // parts' CODE POINTS into a fresh string (§4.6's width rule), so the
+    // array and its storage are released here.
+    //
+    // The array's COUNT is the number of parts actually filled (`k`), not the
+    // capacity the allocation reserved: a chain entry with an EMPTY message
+    // contributes two parts (the prefix and its type name) and not four, so
+    // the reserved capacity can exceed the fill — and a count that overstates
+    // the fill would make the flattener read the unfilled (null) tail slots.
+    ((bz_array_t*)partsArr)->count = k;
+    void* rendered = bz_strbuilder_to_string_obj(partsArr);
+    free(((bz_array_t*)partsArr)->data);
+    free(partsArr);
+    return rendered;
+}
+
 // per §33.3 / §22.13 (line 3845) / #1366: the runtime's interception point for
 // an exception that escapes Main with no enclosing handler. Codegen emits a call
 // to this from Main's top-level no-handler propagation block (in place of the
@@ -578,8 +731,17 @@ static int64_t bz_rt_strlen(void* s) {
 // the runtime to print the exception's type, message, stack trace, and
 // CauseChain (§31.4) to stderr, then exit 70 (EX_SOFTWARE, BSD sysexits.h). The
 // exact format string is implementation-defined; type/message/chain content is
-// normative. The type name is the exception's virtual ToString (vtable slot 3),
-// which for a built-in exception is the §8.5 default — its type name.
+// normative.
+//
+// fix #3302 (§33.3 / §31.4, v0.357): the report's TYPE is read from the
+// object's own type descriptor (bz_exc_type_name), NOT from the virtual
+// ToString (vtable slot 3). §31.4 says of this report, §32.8's FFI-boundary
+// abort and §22.13's exit-time report: "each fix their own content and none is
+// defined as a call to `ToString()`" — and §31.4's `ToString()` now renders
+// the type name, the message AND the chains, so routing the report through it
+// would print the message and the chain twice. The descriptor's own name keeps
+// the report's content its own (§33.3's enumerated list) while the rendering
+// lives in the member.
 extern "C" void bz_unhandled_exception(void* exc, void** excVtableTable) {
     FILE* f = stderr;
     if (!exc) {  // defensive: no in-flight object (should not happen)
@@ -591,22 +753,18 @@ extern "C" void bz_unhandled_exception(void* exc, void** excVtableTable) {
         fflush(f);
         _exit(70);
     }
-    // Virtual ToString (vtable slot 3) is safe for any class instance — the type
-    // name (§8.5 default for a built-in exception). The Message@8 / CauseChain@24
-    // reads have the §31.4 built-in layout only; gate them on the object's vtable
-    // being one of the built-in exception vtables so a user class thrown uncaught
-    // (arbitrary layout / size) is reported by type name alone, never by an
-    // out-of-bounds field read.
+    // The Message@8 / CauseChain@24 reads have the §31.4 built-in layout only;
+    // gate them on the object's vtable being one of the built-in exception
+    // vtables so a user class thrown uncaught (arbitrary layout / size) is
+    // reported by type name alone, never by an out-of-bounds field read.
     void* vtable; memcpy(&vtable, exc, sizeof(void*));
     bool builtinExc = false;
     if (excVtableTable) {
         for (void** p = excVtableTable; *p; ++p)
             if (*p == vtable) { builtinExc = true; break; }
     }
-    void* toStrFnP; memcpy(&toStrFnP, (uint8_t*)vtable + 3 * sizeof(void*),
-                           sizeof(void*));
-    typedef void* (*bz_tostr_fn)(void*);
-    void* typeName = toStrFnP ? ((bz_tostr_fn)toStrFnP)(exc) : nullptr;
+    // The type name — every class instance carries it in its own descriptor.
+    void* typeName = bz_exc_type_name(exc);
 
     fputs("Unhandled exception", f);
     if (bz_rt_strlen(typeName) > 0) { fputs(": ", f); bz_rt_fput_bzstring(typeName, f); }

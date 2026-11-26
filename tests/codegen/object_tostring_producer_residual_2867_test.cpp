@@ -462,7 +462,13 @@ BEZEL_TEST(codegen_object_tostring_producer_residual_2867,
     // on its synthetic TypeSymbol (the residual filed as #3119). All
     // three remain pooled immortal literals, which is the lifetime
     // property this test exists to pin.
-    BEZEL_EXPECT_TRUE(out(r).find("Exception|App.Plain|App.NoOv") !=
+    // fix #3302 (§31.4, v0.360): `Exception.ToString()` replaces §8.5's
+    // class default for `Exception` and every type deriving from it, and
+    // renders `<qualified type>: <Message>` (the built-in now qualified,
+    // #3119); the exception arms' result is a fresh string the caller
+    // owns, so the 20-iteration loop also pins that it is not
+    // over-released. The NoOv arm is §8.5's default, unchanged.
+    BEZEL_EXPECT_TRUE(out(r).find("System.Exception: m|App.Plain: m|App.NoOv") !=
                       std::string::npos);
 }
 

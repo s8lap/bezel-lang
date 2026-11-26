@@ -81,12 +81,15 @@ BEZEL_TEST(builtin_qualified_tostring_3119, stringbuilder_renders_system_text) {
 }
 
 // stdlib §2.17: `Exception` (and the whole hierarchy) lives in `System`.
+// fix #3302 (§31.4, v0.360): `Exception.ToString()` now renders the qualified
+// name AND the non-empty `Message` (`<Type>: <Message>`), replacing §8.5's
+// class default; the qualified-name half this row pins is unchanged.
 BEZEL_TEST(builtin_qualified_tostring_3119, exception_renders_system) {
     BEZEL_EXPECT_EQ(
         out(prog("using var e := new Exception(\"x\"); "
                  "Console.WriteLine($\"v={e}\");",
                  "import System; ")),
-        std::string("v=System.Exception"));
+        std::string("v=System.Exception: x"));
 }
 
 // stdlib §7.2: `FileStream` lives in `System.IO`.
@@ -110,12 +113,13 @@ BEZEL_TEST(builtin_qualified_tostring_3119, stopwatch_renders_system_diagnostics
 // stdlib §2.17: an Exception SUBCLASS — `ArgumentException` — also lives
 // in `System`. (Pins that the whole exception hierarchy, not just the
 // root, gets the qualified module path.)
+// fix #3302 (§31.4, v0.360): the rendering carries the `Message` too.
 BEZEL_TEST(builtin_qualified_tostring_3119, argumentexception_renders_system) {
     BEZEL_EXPECT_EQ(
         out(prog("using var e := new ArgumentException(\"x\", \"p\"); "
                  "Console.WriteLine($\"v={e}\");",
                  "import System; ")),
-        std::string("v=System.ArgumentException"));
+        std::string("v=System.ArgumentException: x"));
 }
 
 // stdlib §6.4: an atomic — `Atomic<int>` — lives in `System.Threading`.

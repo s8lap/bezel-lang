@@ -8200,15 +8200,21 @@ void Emitter::prePopulateBasePositionalFields(
 llvm::Value* Emitter::emitExcCauseSnapshot(llvm::Value* cause,
                                            bool causeIsBuiltin) {
     auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
-    // Virtual ToString (vtable slot 3): vtable = cause[0]; ToString = vtable[3].
-    // For a built-in exception this is the §8.5 default — its type name.
-    llvm::Value* vtable = builder_.CreateLoad(ptrTy(), cause, "cause.vt");
-    llvm::Value* tsSlot = builder_.CreateGEP(
-        ptrTy(), vtable, builder_.getInt64(3), "cause.ts.slot");
-    llvm::Value* tsFn = builder_.CreateLoad(ptrTy(), tsSlot, "cause.ts.fn");
-    auto* tsFnTy = llvm::FunctionType::get(ptrTy(), {ptrTy()}, false);
+    // fix #3302 (§31.4, v0.357): the snapshot's TypeName is the cause's own
+    // QUALIFIED TYPE NAME, read from the cause's type descriptor (the name the
+    // descriptor carries one past its null terminator — see
+    // builtinInstanceDescriptorFor's `btd$builtin$<name>` layout). It used to
+    // be read from the cause's virtual ToString (vtable slot 3), which is now
+    // §31.4's RENDERING (the type name, the message and the whole chain) — so
+    // reading slot 3 would have captured the whole rendering as the
+    // ExceptionInfo's TypeName.
+    //
+    // §31.4: the (message, cause) constructor "copies its type name, message,
+    // stack-trace text, and its own CauseChain into the new exception's
+    // CauseChain" — the TYPE NAME, not the rendering.
+    auto* typeNameFn = declareC("bz_exc_type_name", ptrTy(), {ptrTy()});
     llvm::Value* typeName =
-        builder_.CreateCall(tsFnTy, tsFn, {cause}, "cause.tn");
+        builder_.CreateCall(typeNameFn, {cause}, "cause.tn");
     // Message @ kExcMsgOffset.
     llvm::Value* msg = builder_.CreateLoad(ptrTy(),
         builder_.CreateGEP(i8Ty, cause, builder_.getInt64(kExcMsgOffset)),

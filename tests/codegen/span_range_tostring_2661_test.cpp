@@ -454,8 +454,9 @@ BEZEL_TEST(span_range_tostring_2661, control_builtin_exception_tostring_works) {
         "end Main; end C;");
     // fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1): the rendered name
     // is the QUALIFIED module path "System.ArgumentException", not the bare
-    // identifier "ArgumentException".
-    BEZEL_EXPECT_TRUE(out.find("EXN[System.ArgumentException]") != std::string::npos);
+    // identifier "ArgumentException". fix #3302 (§31.4, v0.360): the
+    // rendering now also carries the non-empty `Message`.
+    BEZEL_EXPECT_TRUE(out.find("EXN[System.ArgumentException: boom]") != std::string::npos);
 }
 
 // §8.5: a user positional record's default `ToString` — the shape the deferral

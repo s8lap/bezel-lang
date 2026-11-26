@@ -2623,6 +2623,23 @@ void bz_exc_superseded_clear(void* exc);
 // (built-in or a user subclass of one), or null.
 void* bz_exc_superseded_borrow(void* exc);
 
+// fix #3302 (§31.4, v0.357): the exception's QUALIFIED TYPE NAME, read from
+// the type descriptor the object's own vtable carries (vtable[0] = td$<C>).
+// The §31.4 `ToString()` rendering must contain "the receiver's qualified type
+// name", and §33.3's uncaught report must print the exception's type without
+// being "defined as a call to `ToString()`" — so the name has to be readable
+// from the object alone. Returns the descriptor's name (a borrowed bz_string*),
+// or null when the object carries no compiler-generated descriptor.
+void* bz_exc_type_name(void* obj);
+
+// fix #3302 (§31.4, v0.357): the §31.4 `ToString()` RENDERING of an exception
+// — the qualified type name, the `Message` when it is non-empty, every
+// `CauseChain` entry (outermost cause first) and every `SupersededChain`
+// entry (earliest-superseded first; the chain is read from the receiver's own
+// §31.2 slot). Returns a fresh +1 bz_string the caller releases
+// (bz_string_release).
+void* bz_exc_tostring(void* exc);
+
 // OwningBuffer<byte> helpers used by BinarySerializer/BinaryDeserializer.
 // bz_owned_buffer_alloc: allocate an OwningBuffer<byte> with the given bytes,
 // returning the opaque handle (an owned bz_array_t* wrapper). Caller owns it.

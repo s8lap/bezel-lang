@@ -5713,10 +5713,26 @@ void Emitter::declareVtables() {
         // fix #8256: the compiler-known I/O class ancestors (§7.1 / §7.4).
         builtinIoChainOf[ts] = builtinIoAncestorsOf(ts);
         extraInstOf[ts] = collectConcreteGenericBaseInsts(ts);
+        // fix #3302 (§31.4, v0.357): the descriptor carries the type's OWN
+        // QUALIFIED NAME one past its null terminator — the layout the box
+        // instantiation descriptor already uses (`btd$builtin$<name>` =
+        // {self, null, name}; see builtinInstanceDescriptorFor in
+        // LlvmBackend_Layout.cpp, and the runtime's read of it in
+        // bz_array_obj_tostring). §31.4's `ToString()` rendering must contain
+        // "the receiver's qualified type name", and §33.3's uncaught report
+        // must print the exception's type without being "defined as a call to
+        // `ToString()`" — so the name has to be readable from the object
+        // alone, and the descriptor is the one per-type structure every object
+        // reaches through its own vtable (vtable[0]). Hence the +1: the null
+        // terminator plus the name.
+        //
+        // The walks that answer `o is T` (emitIsA) and the runtime's own
+        // header-bearing test stop AT the null, so the appended name is
+        // invisible to them.
         auto* arrTy = llvm::ArrayType::get(
             ptrTy(), supers.size() + builtinChain.size() +
                          builtinIoChainOf[ts].size() +
-                         extraInstOf[ts].size() + 1);
+                         extraInstOf[ts].size() + 2);
         // §2.5 / §2.6 / §12 (issue #328 / #103): a PUBLIC, non-generic class or
         // interface's type DESCRIPTOR (`td$<Type>`) is part of its cross-module
         // surface. A LOCAL class deriving from an IMPORTED base must embed the
@@ -5840,7 +5856,13 @@ void Emitter::declareVtables() {
                 continue;
             std::vector<const sema::TypeSymbol*> supers;
             collectTypeAndBases(ts, supers);
-            auto* arrTy = llvm::ArrayType::get(ptrTy(), supers.size() + 1);
+            // fix #3302 (§31.4, v0.357): the declared size must match the
+            // EXPORTER's descriptor exactly — and the exporter's carries the
+            // type's qualified name one past its null terminator (the class
+            // descriptor's +1 above). So the importer declares the same +1.
+            // (The exporter's body, with the name, lives in the dependency
+            // object; this is a declaration only.)
+            auto* arrTy = llvm::ArrayType::get(ptrTy(), supers.size() + 2);
             descArray_[ts] = new llvm::GlobalVariable(
                 *module_, arrTy, /*isConstant=*/true,
                 llvm::GlobalValue::ExternalLinkage, /*init=*/nullptr,
@@ -5956,6 +5978,17 @@ void Emitter::declareVtables() {
             elems.push_back(el);
         }
         elems.push_back(llvm::ConstantPointerNull::get(ptrTy()));
+        // fix #3302 (§31.4, v0.357): the type's OWN QUALIFIED NAME, one past
+        // the null terminator — the layout the box instantiation descriptor
+        // already uses (`btd$builtin$<name>` = {self, null, name}). §31.4's
+        // `ToString()` rendering must contain "the receiver's qualified type
+        // name" and §33.3's report must print the exception's type without
+        // being "defined as a call to `ToString()`", so the name lives in the
+        // descriptor every object reaches through its own vtable (vtable[0]).
+        // The `is`/`as` walks stop at the null, so it is invisible to them.
+        elems.push_back(llvm::cast<llvm::Constant>(
+            lowerStringLiteral(
+                std::string("\"") + spec85QualifiedTypeName(ts) + "\"", false)));
         auto* arrTy = llvm::cast<llvm::ArrayType>(
             descArray_[ts]->getValueType());
         descArray_[ts]->setInitializer(
@@ -6755,7 +6788,17 @@ void Emitter::setupBuiltinExceptions() {
         if (common::isBuiltinFailureMarkedException(name))
             chain.push_back("IFailure");
         chainOf[name] = chain;
-        auto* arrTy = llvm::ArrayType::get(ptrTy(), chain.size() + 1);
+        // fix #3302 (§31.4, v0.357): the descriptor carries the type's OWN
+        // QUALIFIED NAME one past its null terminator (the layout the box
+        // instantiation descriptor already uses — `btd$builtin$<name>` =
+        // {self, null, name}). §31.4's `ToString()` rendering must contain
+        // "the receiver's qualified type name", and §33.3's uncaught report
+        // must print the exception's type without being "defined as a call to
+        // `ToString()`" — so the name has to be readable from the object
+        // alone, and the descriptor is the one per-type structure every object
+        // reaches through its own vtable (vtable[0]). Hence the +1: the null
+        // terminator plus the name.
+        auto* arrTy = llvm::ArrayType::get(ptrTy(), chain.size() + 2);
         // #805 / §2.5 / §31: the built-in exception type descriptor is emitted
         // with LinkOnceODR (not Internal) linkage so all modules share ONE
         // descriptor symbol per built-in exception type. emitIsA matches by
@@ -6770,11 +6813,22 @@ void Emitter::setupBuiltinExceptions() {
             llvm::GlobalValue::LinkOnceODRLinkage, nullptr,
             std::string("btd$") + name);
     }
-    // Pass 2: fill descriptors [self..Exception, null].
+    // Pass 2: fill descriptors [self..Exception, null, name].
     for (const auto& [name, chain] : chainOf) {
         std::vector<llvm::Constant*> elems;
         for (const std::string& c : chain) elems.push_back(builtinDesc_[c]);
         elems.push_back(llvm::ConstantPointerNull::get(ptrTy()));
+        // fix #3302 (§31.4, v0.357): the type's QUALIFIED NAME, one past the
+        // null terminator. Every built-in exception type is in `System`
+        // (stdlib §2.17's cross-reference), so `builtinClassModulePathOf` is
+        // the one authority for the module path — the same rendering the
+        // §8.5 class default uses (see the ToString thunk below).
+        std::string_view mod = common::builtinClassModulePathOf(name);
+        std::string rendered = mod.empty()
+                                   ? std::string(name)
+                                   : (std::string(mod) + "." + std::string(name));
+        elems.push_back(llvm::cast<llvm::Constant>(
+            lowerStringLiteral(std::string("\"") + rendered + "\"", false)));
         auto* arrTy = llvm::cast<llvm::ArrayType>(
             builtinDesc_[name]->getValueType());
         builtinDesc_[name]->setInitializer(
@@ -6794,21 +6848,29 @@ void Emitter::setupBuiltinExceptions() {
     // reached the #8000 bail, the test was DROPPED, and the statement that
     // held it emitted nothing at all (issue #8256's rows 5 and 8).
     //
-    // The descriptor is [self, null] — none of the three heads derives from
-    // another — and it is LinkOnceODR for the same reason the exception
-    // descriptors are (§2.8.4 rule 5: ONE runtime identity per type, across
-    // modules). `declareVtables` appends it to the chain of every user class
-    // that derives from the head (see `builtinIoAncestorsOf`).
+    // The descriptor is [self, null, name] — none of the three heads derives
+    // from another, and the trailing name is the §31.4/#3302 layout (the
+    // type's QUALIFIED NAME one past the null terminator) — and it is
+    // LinkOnceODR for the same reason the exception descriptors are (§2.8.4
+    // rule 5: ONE runtime identity per type, across modules).
+    // `declareVtables` appends it to the chain of every user class that
+    // derives from the head (see `builtinIoAncestorsOf`).
     for (const char* ioHead : {"TextWriter", "TextReader", "Stream"}) {
         if (builtinDesc_.find(ioHead) != builtinDesc_.end()) continue;
-        auto* arrTy = llvm::ArrayType::get(ptrTy(), 2);
+        auto* arrTy = llvm::ArrayType::get(ptrTy(), 3);
         auto* desc = new llvm::GlobalVariable(
             *module_, arrTy, /*isConstant=*/true,
             llvm::GlobalValue::LinkOnceODRLinkage, nullptr,
             std::string("btd$") + ioHead);
+        std::string_view ioMod = common::builtinClassModulePathOf(ioHead);
+        std::string ioRendered =
+            ioMod.empty() ? std::string(ioHead)
+                           : (std::string(ioMod) + "." + std::string(ioHead));
         desc->setInitializer(llvm::ConstantArray::get(arrTy, {
             llvm::ConstantExpr::getPointerCast(desc, ptrTy()),
             llvm::ConstantPointerNull::get(ptrTy()),
+            llvm::cast<llvm::Constant>(lowerStringLiteral(
+                std::string("\"") + ioRendered + "\"", false)),
         }));
         builtinDesc_[ioHead] = desc;
     }
@@ -6828,10 +6890,22 @@ void Emitter::setupBuiltinExceptions() {
                                  {llvm::ConstantPointerNull::get(ptrTy())}),
         "itmap$bz$empty");
     for (const auto& [name, par] : hier) {
-        // §8.5 / §8.6 (#417): a per-exception ToString thunk `ptr(ptr this)`
-        // returning the type-name literal (the §8.5 class default). Emitted at
-        // setup time; lowerStringLiteral only allocates module globals, so it is
-        // safe before declareFunctions runs.
+        // §31.4 (v0.357): a per-exception ToString thunk `ptr(ptr this)`
+        // returning the §31.4 RENDERING — the receiver's qualified type name,
+        // its `Message` when it is non-empty, and every `CauseChain` entry
+        // (outermost cause first). Emitted at setup time; the rendering is
+        // built by the runtime helper (bz_exc_tostring), which reads the
+        // §31.4 header (Message@8, CauseChain@24) and the type's qualified
+        // name out of the object's own type descriptor.
+        //
+        // fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1) still holds for
+        // the NAME the rendering leads with: the qualified module path
+        // ("System.<Name>") rather than the bare identifier. Every exception
+        // in the stdlib hierarchy table is in `System` (stdlib §2.17
+        // cross-reference), so the `common::builtinClassModulePathOf` lookup
+        // is the single authority for it — and it is the SAME rendering the
+        // descriptor's name carries (the Pass 2 fill above), so the report's
+        // type and the rendering's type name cannot drift apart.
         auto* tsFnTy = llvm::FunctionType::get(ptrTy(), {ptrTy()}, false);
         auto* tsThunk = llvm::Function::Create(
             tsFnTy, llvm::Function::InternalLinkage,
@@ -6839,25 +6913,13 @@ void Emitter::setupBuiltinExceptions() {
         {
             auto* bb = llvm::BasicBlock::Create(llvm_, "entry", tsThunk);
             llvm::IRBuilder<> tb(bb);
-            // lowerStringLiteral returns a constant global pointer (no builder
-            // use), so we can return it directly.
-            //
-            // fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1): render the
-            // exception's QUALIFIED module path ("System.<Name>") rather than
-            // the bare identifier. Every exception in the stdlib hierarchy
-            // table is in `System` (stdlib §2.17 cross-reference), so the
-            // `common::builtinClassModulePathOf` lookup is the single
-            // authority for it. The exception class names do not pass through
-            // any kind-parametrised spelling here — exception types carry no
-            // generic parameters in the current stdlib — so the rule-3 (b)
-            // generic-args rendering is not in scope at this site.
-            std::string_view mod = common::builtinClassModulePathOf(name);
-            std::string rendered = mod.empty()
-                                       ? std::string(name)
-                                       : (std::string(mod) + "." + std::string(name));
-            llvm::Value* nameStr = lowerStringLiteral(
-                std::string("\"") + rendered + "\"", false);
-            tb.CreateRet(nameStr);
+            // bz_exc_tostring(this) returns a FRESH +1 bz_string, which is
+            // exactly what this slot's contract is (§8.5's
+            // `lowerObjectToString` contract: the value the slot hands back is
+            // a fresh +1 the consumer discharges once). The runtime reads the
+            // receiver's `SupersededChain` from its own §31.2 slot.
+            auto* renderFn = declareC("bz_exc_tostring", ptrTy(), {ptrTy()});
+            tb.CreateRet(tb.CreateCall(renderFn, {tsThunk->getArg(0)}));
         }
         std::vector<llvm::Constant*> v = {
             builtinDesc_[name],
@@ -9070,15 +9132,21 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     // `GRe14<int>` test (the #1843/#2001 type-confusion class).
     llvm::GlobalVariable* descGV = instDesc;  // resolved at the top (cache key)
     if (!descGV) {
-        auto* descArrTy = llvm::ArrayType::get(ptrTy(), 2);
+        // fix #3302 (§31.4, v0.357): the private fallback carries the
+        // instantiation's QUALIFIED NAME one past its null terminator too —
+        // the §31.4 descriptor layout, so a name lookup never reads past a
+        // descriptor that has no name.
+        auto* descArrTy = llvm::ArrayType::get(ptrTy(), 3);
         auto* privDesc = new llvm::GlobalVariable(
             *module_, descArrTy, /*isConstant=*/true,
             llvm::GlobalValue::InternalLinkage, /*init=*/nullptr,
             "td$" + tsName + suffix);
-        // Self-referential initializer: [self, null].
+        // Self-referential initializer: [self, null, name].
         std::vector<llvm::Constant*> descElems = {
             llvm::cast<llvm::Constant>(privDesc),
             llvm::ConstantPointerNull::get(ptrTy()),
+            llvm::cast<llvm::Constant>(lowerStringLiteral(
+                std::string("\"") + spec85QualifiedTypeName(ts) + "\"", false)),
         };
         privDesc->setInitializer(
             llvm::ConstantArray::get(descArrTy, descElems));
@@ -11012,10 +11080,15 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
         }
     }
 
-    // Compute the array size (nodes + built-in exception chain + null) and mint
-    // the global with NO initializer, then CACHE it — so the recursive
-    // instanceDescriptorFor calls in phase 2 resolve a self/diamond reference to
-    // this same global instead of re-minting or looping.
+    // Compute the array size (nodes + built-in exception chain + null + the
+    // type's own qualified NAME) and mint the global with NO initializer, then
+    // CACHE it — so the recursive instanceDescriptorFor calls in phase 2
+    // resolve a self/diamond reference to this same global instead of
+    // re-minting or looping.
+    //
+    // fix #3302 (§31.4, v0.357): the trailing name is the §31.4 layout — the
+    // type's QUALIFIED NAME one past the null terminator (the same shape the
+    // class descriptor and the box instantiation descriptor carry).
     std::vector<std::string> builtinNames;
     {
         std::string bn = directBuiltinExceptionBase(ts);
@@ -11032,7 +11105,7 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
             common::isBuiltinFailureMarkedException(builtinNames.front()))
             builtinNames.push_back("IFailure");
     }
-    std::size_t size = nodes.size() + builtinNames.size() + 1;
+    std::size_t size = nodes.size() + builtinNames.size() + 2;
     auto* arrTy = llvm::ArrayType::get(ptrTy(), size);
     // Readable (cosmetic) global name from ts + args.
     std::string readable;
@@ -11088,6 +11161,21 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
                             : llvm::ConstantPointerNull::get(ptrTy()));
     }
     elems.push_back(llvm::ConstantPointerNull::get(ptrTy()));
+    // fix #3302 (§31.4, v0.357): the instantiation's QUALIFIED NAME, one past
+    // the null terminator. The instantiation's own rendering — the §8.5 /
+    // stdlib §2.13 `Type.FullName` form, generic arguments included.
+    {
+        auto tmp = std::make_unique<sema::TypeRef>();
+        tmp->kind = sema::TypeRef::Kind::Named;
+        tmp->declaration = const_cast<sema::TypeSymbol*>(ts);
+        for (const sema::TypeRef* a : args)
+            tmp->genericArgs.push_back(const_cast<sema::TypeRef*>(a));
+        elems.push_back(llvm::cast<llvm::Constant>(
+            lowerStringLiteral(
+                std::string("\"") + spec85TypeRefQualifiedName(tmp.get()) + "\"",
+                false)));
+        descArena_.push_back(std::move(tmp));
+    }
     gv->setInitializer(llvm::ConstantArray::get(arrTy, elems));
     return gv;
 }
@@ -64737,8 +64825,14 @@ void Emitter::setupBoxDescriptors() {
         collectTypeAndBases(ts, supers);
         supersOf[ts] = supers;
         extraInstOf[ts] = collectConcreteGenericBaseInsts(ts);
+        // fix #3302 (§31.4, v0.357): the descriptor carries the type's OWN
+        // QUALIFIED NAME one past its null terminator — the layout the class
+        // descriptor and the box instantiation descriptor already use. It
+        // keeps the descriptor layout uniform across every compiler-generated
+        // descriptor (so a name lookup can never read past one that has no
+        // name).
         auto* arrTy = llvm::ArrayType::get(
-            ptrTy(), supers.size() + extraInstOf[ts].size() + 1);
+            ptrTy(), supers.size() + extraInstOf[ts].size() + 2);
         // fix #2797 (§2.8.3 rule 4, v0.240): record/enum type descriptors
         // `btd$<R>` need program-wide one-address identity for the same
         // reason #2797 already promotes the box vtable to ExternalLinkage.
@@ -64828,6 +64922,12 @@ void Emitter::setupBoxDescriptors() {
             elems.push_back(el);
         }
         elems.push_back(llvm::ConstantPointerNull::get(ptrTy()));
+        // fix #3302 (§31.4, v0.357): the type's OWN QUALIFIED NAME, one past
+        // the null terminator (the descriptor layout the class descriptor and
+        // the box instantiation descriptor use).
+        elems.push_back(llvm::cast<llvm::Constant>(
+            lowerStringLiteral(
+                std::string("\"") + spec85QualifiedTypeName(ts) + "\"", false)));
         auto* arrTy = llvm::cast<llvm::ArrayType>(
             descArray_[ts]->getValueType());
         descArray_[ts]->setInitializer(
@@ -66205,6 +66305,26 @@ void Emitter::emitClassToStringThunkBody(const sema::TypeSymbol* ts,
         // dispatch target; calling it directly avoids re-entry).
         result = builder_.CreateCall(target->getFunctionType(), target,
                                      {thunk->getArg(0)});
+    if (!result && hasBuiltinExceptionBase(ts)) {
+        // fix #3302 (§31.4, v0.357): a class deriving from a built-in
+        // exception INHERITS `Exception`'s `ToString()` — §31.4: "`Exception`
+        // overrides §8.1's virtual `Object.ToString`, replacing §8.5's
+        // compiler-generated class default for `Exception` and for every type
+        // deriving from it". So the inherited slot-3 thunk is the §31.4
+        // RENDERING, not the §8.5 class default: the receiver's qualified type
+        // name (this class's own — the rendering's name is the RECEIVER's),
+        // its `Message` when non-empty, and every `CauseChain` entry.
+        //
+        // The user's own `ToString` override (the `target` above) still wins —
+        // §31.4: "a derived class may override further, as any class may".
+        //
+        // The rendering is built by the runtime helper (bz_exc_tostring), which
+        // reads the §31.4 header (Message@8, CauseChain@24) and the type's
+        // qualified name out of the object's own type descriptor — the same
+        // name `spec85QualifiedTypeName` renders here (§8.5's class default).
+        auto* renderFn = declareC("bz_exc_tostring", ptrTy(), {ptrTy()});
+        result = builder_.CreateCall(renderFn, {thunk->getArg(0)});
+    }
     if (!result)
         // fix #2934 (§8.5, v0.252): the class default is the MODULE-PATH-
         // QUALIFIED name (stdlib §2.13's `Type.FullName` rendering), not the

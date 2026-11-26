@@ -217,7 +217,11 @@ BEZEL_TEST(xmod_object_tostring_producer_residual_2867,
         // ModuleLoader restores from the dependency's metadata). Still a
         // pooled immortal literal, so the lifetime property this test
         // exists to pin is unchanged — only the text.
-        "    if acc <> \"TsLib2867T2.PlainEx2867|TsLib2867T2.PlainK2867\" then return 3; end if; "
+        // fix #3302 (§31.4, v0.360): `Exception.ToString()` replaces §8.5's
+        // class default for every type deriving from `Exception` and
+        // renders `<qualified type>: <Message>` — a fresh string, so the
+        // 20-iteration ASan loop now also pins that it is released once.
+        "    if acc <> \"TsLib2867T2.PlainEx2867: m|TsLib2867T2.PlainK2867\" then return 3; end if; "
         "    return 0; "
         "  end Main; "
         "end C2867T2;");

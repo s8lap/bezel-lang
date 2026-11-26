@@ -14281,6 +14281,21 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 fit->second->getFunctionType(),
                                 fit->second, {brecv});
                     }
+                    // fix #3302 (§31.4, v0.360): no user ancestor overrides
+                    // ToString but the chain reaches a built-in exception, so
+                    // the base implementation is `Exception`'s own override —
+                    // §31.4: it replaces "§8.5's compiler-generated class
+                    // default for `Exception` and for every type deriving from
+                    // it", and "a derived class may override further". The
+                    // rendering (type name, Message, both chains) is the one
+                    // the slot-3 thunk returns (emitClassToStringThunkBody).
+                    if (hasBuiltinExceptionBase(cg_cls)) {
+                        if (llvm::Value* brecv = lowerExpr(*cg_ma->target)) {
+                            auto* renderFn = declareC(
+                                "bz_exc_tostring", ptrTy(), {ptrTy()});
+                            return builder_.CreateCall(renderFn, {brecv});
+                        }
+                    }
                     // No base override → §8.5 type-name default (the enclosing
                     // class's name; Object.ToString returns the runtime type).
                     // fix #2934 (§8.5, v0.252): module-path-qualified, so that
