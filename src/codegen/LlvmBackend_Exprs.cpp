@@ -7056,8 +7056,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // `bz_string_is_ascii` — the SAME helper the `.` spelling's `IsAscii`
         // arm calls (LlvmBackend_Exprs.cpp's CG27a block), so the two
         // spellings cannot disagree about the answer. The `.` spelling's
-        // `IsEmpty` is #2348's open item and is NOT changed here; this arm is
-        // the `?.` spelling only.
+        // `IsEmpty` (CG27a block, #2348) is the same
+        // `Length = 0` read.
         bool stringIsEmpty = nm->member == "IsEmpty" && stringReceiver;
         bool stringIsAscii = nm->member == "IsAscii" && stringReceiver;
         auto* ms = storageMemberOf(ctx_.exprSymbol(e));
@@ -7573,7 +7573,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     // A §27.6 method reference over a `string` receiver: fall
                     // through to the method-reference lowering (CG60), which
                     // builds the closure cell that captures the receiver.
-                } else if (ma->member != "Length" && ma->member != "IsAscii") {
+                } else if (ma->member != "Length" && ma->member != "IsAscii" &&
+                           ma->member != "IsEmpty") {
                     if (!computedGetterOf(ctx_.exprSymbol(e)) &&
                         !blockGetterOf(ctx_.exprSymbol(e)))
                         return nullptr;
@@ -7594,6 +7595,17 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         if (isPlusOneStringProducer(ma->target.get()))
                             emitStringRelease(strPtr);
                         return builder_.CreateTrunc(len64, i32(), "str.len.i32");
+                    }
+                    // stdlib §9.6 (v0.231, #2348): IsEmpty — `Length = 0`, the
+                    // same code-point-count read the `Length` arm performs,
+                    // compared with zero (no runtime helper, O(1)).
+                    if (ma->member == "IsEmpty") {
+                        llvm::Value* len64 = loadStringLen(strPtr);
+                        if (isPlusOneStringProducer(ma->target.get()))
+                            emitStringRelease(strPtr);
+                        return builder_.CreateICmpEQ(
+                            len64, llvm::ConstantInt::get(len64->getType(), 0),
+                            "str.isempty");
                     }
                     // stdlib §9.6 (#741): IsAscii — true iff every code point < 128.
                     // No codegen case existed, so the read returned an uninitialized

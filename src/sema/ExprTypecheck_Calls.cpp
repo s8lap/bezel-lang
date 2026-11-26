@@ -44618,7 +44618,9 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                             &ma, ctx_.primitiveTypeRef(PrimitiveType::Int));
                         return;
                     }
-                    if (ma.member == "IsAscii") {
+                    if (ma.member == "IsAscii" || ma.member == "IsEmpty") {
+                        // stdlib §9.6: IsAscii: bool; IsEmpty: bool (`Length
+                        // = 0`, v0.231, #2348)
                         ctx_.setExprType(
                             &ma, ctx_.primitiveTypeRef(PrimitiveType::Bool));
                         return;
@@ -49681,12 +49683,10 @@ TypeRef* ExprTC::builtinValueMemberType(const TypeRef* recvTy,
         // returned here is the NON-nullable declared one (`bool`), and the
         // `?.` result is `bool?`.
         //
-        // The `.` spelling of `IsAscii` types at resolveMemberAccess's own
-        // inlined intrinsic block (and lowers there, via `bz_string_is_ascii`);
-        // `IsEmpty`'s `.` spelling is #2348's open "String.IsEmpty" item, and
-        // this arm does NOT change it — the `.` spelling's admission is a
-        // SEPARATE question, owned by #2348. What this arm adds is the `?.`
-        // spelling only.
+        // The `.` spelling of `IsAscii` and `IsEmpty` types at
+        // resolveMemberAccess's own inlined intrinsic block (and lowers
+        // there: `bz_string_is_ascii` / a `Length = 0` test, #2348); this arm
+        // serves the `?.` spelling only.
         if (member == "IsEmpty" || member == "IsAscii")
             return ctx_.primitiveTypeRef(PrimitiveType::Bool);
     }

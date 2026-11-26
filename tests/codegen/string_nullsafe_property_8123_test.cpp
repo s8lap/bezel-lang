@@ -31,11 +31,11 @@
 // "it compiled". A silent wrong value (the #2434/#3079 degraded-slot shape)
 // exits 0, so "it ran" is not an oracle; the exact stdout is.
 //
-// SCOPE. The `.` spelling of `s.IsEmpty` is a SEPARATE, still-open gap
-// (#2348's "String.IsEmpty" item; the compiler refuses it with "string member
-// `.IsEmpty` is not yet supported in codegen" independently of nullability).
-// This file does NOT pin that refusal and does NOT change it: the `?.`
-// spelling is the whole of #8123.
+// SCOPE. The `.` spelling of `s.IsEmpty` is #2348's (it was refused with
+// "string member `.IsEmpty` is not yet supported in codegen" when this file
+// was written; its rows live in
+// environment_rename_string_isempty_spec_2_4_9_6_test.cpp). This file pins
+// the `?.` spelling only, which is the whole of #8123.
 //
 // The leak row is on `runAotChecked` (ASan/LSan) and loops 100×: the `?.`
 // receiver may be a +1 string producer (§28.3 / §28.9), and the `?.` lowering
@@ -248,8 +248,9 @@ BEZEL_TEST(codegen_string_nullsafe_property_8123,
 }
 
 // The `.` spelling is untouched: `s.IsAscii` still gives the §9.6 answer, and
-// `s.IsEmpty` still draws #2348's own refusal — this fix changes the `?.`
-// spelling only, and does not silently widen the `.` one.
+// `s.IsEmpty` is #2348's (its rows live in
+// environment_rename_string_isempty_spec_2_4_9_6_test.cpp) — this fix
+// changes the `?.` spelling only.
 BEZEL_TEST(codegen_string_nullsafe_property_8123,
            stdlib_9_6_dot_spelling_is_untouched) {
     auto r = runAot(prog(
