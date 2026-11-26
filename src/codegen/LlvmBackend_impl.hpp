@@ -25895,6 +25895,21 @@ private:
     // (a `class MyC: IReadOnlyList<T>` does NOT go through this path).
     const sema::TypeRef* listInterfaceTypeOfLocal(const ast::LocalDecl* ld);
 
+    // fix-forward #9461 / §28.3 / §28.10 / §28.11 (v0.360): does this binding
+    // register a COLLECTION disposal of its own? The four questions
+    // `registerUsingDisposal` asks for a collection binding — the concrete
+    // array-backed names, the LIST interface heads, the LINKED LIST family and
+    // the DICTIONARY family.
+    //
+    // The three COLLECTION-INTERFACE heads (ICollection / IReadOnlyCollection /
+    // IOwningCollection) answer NO: they are the one collection family with no
+    // disposal of their own (the collection arms do not reach them and the
+    // value's runtime backing is erased), so a value held by such a binding is
+    // disposed by the SOURCE's §28.3.10 cover alone. That is the question the
+    // binding-position `move` transfer asks before it disarms the source's
+    // cover — see `lowerLocalDecl`.
+    bool bindingTakesCollectionDisposal(const ast::LocalDecl* ld);
+
     // fix #6325 (§15.4 *Collection literals*, v0.338): lower the collection
     // literal `cl` against the RETURN-target type `targetTy`, the way the
     // `return [e1, …]` statement path does. §15.4: "`return [1, 2, 3]` is

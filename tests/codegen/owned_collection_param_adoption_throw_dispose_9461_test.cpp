@@ -74,6 +74,26 @@
 // gate is what saves it. That is the differential control that pins the
 // defect on the COLLECTION arm.
 //
+// ── WHY THE COVER STAYS, AND WHERE THE NULL IS WRITTEN ─────────────────────
+// The obvious "fix" — dropping the cover whenever the walker says the slot
+// was consumed — is what the first attempt at this fix did (commit
+// a131957ec), and the non-author review REJECTED it: `UnwindIneligibleWalker`
+// is FLOW-INSENSITIVE, so a throw BEFORE the adoption (or on a path that
+// never reaches it) found no cover at all and the container LEAKED. The
+// cover is the §28.3.10 discharge and must exist for the whole body.
+//
+// The right place to answer "is it still owned?" is the TRANSFER: the
+// binding-position transfer `using var hold := move x;` / `var y := move x;`
+// now NULLS the source slot, so the parameter's cover reads null on the
+// throwing edge AFTER the transfer and skips, while a throw BEFORE the
+// transfer still finds the parameter live and disposes it. Both edges are
+// exactly-once.
+//
+// The transfer is ONE verb spelled TWO ways — the #1962 `owned` binding
+// marker (`var y := owned x;`) and its §28.3.7 `move` spelling
+// (`var y := move x;`) — and only the marker nulled the source. THAT
+// asymmetry was the defect.
+//
 // ── ORACLE ─────────────────────────────────────────────────────────────────
 // Every accept case uses `runAotChecked` (per-program ASan/LSan, per
 // tests/README.md): a double free / double dispose is an ASan abort and a
@@ -81,11 +101,11 @@
 // false. The exit code additionally pins that the program computed the right
 // answer, so a vacuous "it exited 0" cannot certify the path.
 //
-// The rows that CANNOT be expressed by the conformance corpus are the two
-// runtime-memory controls at the end: a corpus case decides a COMPILE
-// verdict, not an ASan outcome, so the non-throwing path and the class twin
-// stay here as this suite's boundary controls. Each is red under the
-// plausible wrong fix the commit body names.
+// The rows that CANNOT be expressed by the conformance corpus are the
+// runtime-memory controls: a corpus case decides a COMPILE verdict, not an
+// ASan outcome, so the non-throwing path, the class twin and the five
+// review probes stay here as this suite's boundary controls. Each is red
+// under the plausible wrong fix the commit body names.
 
 #include <cstddef>
 #include <string>
@@ -394,5 +414,182 @@ BEZEL_TEST(codegen_owned_collection_param_adoption_throw_dispose_9461,
     expectClean(r, 0, "acc=200");
     // The class was destroyed exactly once per iteration (not zero — a leak;
     // not twice — the double dispose).
+    BEZEL_EXPECT_EQ(countOccurrences(r.stdoutText, "D3"), 200);
+}
+
+// ===========================================================================
+// (6)-(10) THE NON-AUTHOR REVIEW'S OWN PROBES (review r43-rev-m184-9461).
+//
+//     The review REJECTED the first attempt at this fix (commit a131957ec)
+//     with this finding: the fix suppressed the §28.3.10 cover of a DISCHARGED
+//     `owned` collection parameter whenever `UnwindIneligibleWalker` had
+//     marked the slot CONSUMED — a FLOW-INSENSITIVE verdict. A throw BEFORE
+//     the adoption (or on a path that never reaches it) then found NO cover
+//     at all and the container LEAKED, regressing #3036.
+//
+//     The five rows below are the reviewer's five leak probes, kept verbatim
+//     in shape (`q01` / `q03` / `q08` / `q09` / `q14`):
+//
+//       (6) q01 — a throw BEFORE the `using var hold := move x;` adoption.
+//       (7) q03 — the adoption on one branch, the throw on the other.
+//       (8) q08 — the call-argument consume `Sink(move x)` on one branch,
+//                  the throw on the other.
+//       (9) q09 — the plain-`var` sibling `var y := move x;`, throw BEFORE.
+//      (10) q14 — the OWNING family (`owned OwningArray<Cell>`), throw BEFORE.
+//
+//     Each is GREEN on the base and RED on the rejected commit a131957ec (the
+//     container leaks: LSan "detected memory leaks", 200 iterations). They are
+//     the regression fence for the review's finding, and each is a §28.3.10
+//     "disposes the value if it is still owned" row: the parameter is still
+//     OWNED on the throwing edge, so the implicit `try`/`finally` must
+//     dispose it — exactly once.
+//
+//     The oracle is the same pair the rest of this file uses: no ASan report
+//     (a double free is an abort) and no LSan summary (a missing disposal is
+//     a direct leak).
+// ===========================================================================
+
+// (6) q01 — the throw PRECEDES the adoption, so the adoption never runs and
+//     the parameter is still owned when the exception propagates.
+BEZEL_TEST(codegen_owned_collection_param_adoption_throw_dispose_9461,
+           throw_before_the_adoption_disposes_the_parameter_once_spec_28_3) {
+    JitResult r = runAotChecked(
+        std::string("module M; import System; ") +
+        "public class Program "
+        "  public static method Take(x: owned Array<int>, c: bool): int "
+        "    if c then throw new ArgumentException(\"x\"); end if; "
+        "    using var hold := move x; "
+        "    return hold.Count; "
+        "  end Take; "
+        "  public static method Main(): int "
+        "    var i := 0; var acc := 0; "
+        "    while i < 200 do "
+        "      var arr := new Array<int>(); arr.Add(3); "
+        "      try acc := acc + Take(move arr, true); "
+        "      catch ArgumentException => acc := acc + 1; end try; "
+        "      i := i + 1; "
+        "    end while; "
+        "    Console.WriteLine($\"acc={acc}\"); "
+        "    return 0; "
+        "  end Main; "
+        "end Program; ");
+    expectClean(r, 0, "acc=200");
+}
+
+// (7) q03 — the adoption is on ONE branch and the throw on the OTHER: the
+//     path that throws never reaches the transfer, so the cover must still be
+//     there on that path.
+BEZEL_TEST(codegen_owned_collection_param_adoption_throw_dispose_9461,
+           throw_on_the_branch_that_never_adopts_disposes_once_spec_28_3) {
+    JitResult r = runAotChecked(
+        std::string("module M; import System; ") +
+        "public class Program "
+        "  public static method Take(x: owned Array<int>, c: bool): int "
+        "    if c then "
+        "      using var hold := move x; "
+        "      return hold.Count; "
+        "    else "
+        "      throw new ArgumentException(\"x\"); "
+        "    end if; "
+        "  end Take; "
+        "  public static method Main(): int "
+        "    var i := 0; var acc := 0; "
+        "    while i < 200 do "
+        "      var arr := new Array<int>(); arr.Add(3); "
+        "      try acc := acc + Take(move arr, false); "
+        "      catch ArgumentException => acc := acc + 1; end try; "
+        "      i := i + 1; "
+        "    end while; "
+        "    Console.WriteLine($\"acc={acc}\"); "
+        "    return 0; "
+        "  end Main; "
+        "end Program; ");
+    expectClean(r, 0, "acc=200");
+}
+
+// (8) q08 — the CONSUME is the call-argument spelling (`Sink(move x)`), on
+//     one branch, with the throw on the other: the callee's own §28.3.10
+//     cover is the only disposer on the throwing path.
+BEZEL_TEST(codegen_owned_collection_param_adoption_throw_dispose_9461,
+           throw_on_the_branch_that_never_consumes_disposes_once_spec_28_3) {
+    JitResult r = runAotChecked(
+        std::string("module M; import System; ") +
+        "public class Program "
+        "  public static method Sink(y: owned Array<int>): int "
+        "    return y.Count; "
+        "  end Sink; "
+        "  public static method Take(x: owned Array<int>, c: bool): int "
+        "    if c then return Sink(move x); end if; "
+        "    throw new ArgumentException(\"x\"); "
+        "  end Take; "
+        "  public static method Main(): int "
+        "    var i := 0; var acc := 0; "
+        "    while i < 200 do "
+        "      var arr := new Array<int>(); arr.Add(3); "
+        "      try acc := acc + Take(move arr, false); "
+        "      catch ArgumentException => acc := acc + 1; end try; "
+        "      i := i + 1; "
+        "    end while; "
+        "    Console.WriteLine($\"acc={acc}\"); "
+        "    return 0; "
+        "  end Main; "
+        "end Program; ");
+    expectClean(r, 0, "acc=200");
+}
+
+// (9) q09 — the plain-`var` sibling of the adoption (`var y := move x;`),
+//     with the throw BEFORE it.
+BEZEL_TEST(codegen_owned_collection_param_adoption_throw_dispose_9461,
+           throw_before_the_plain_var_move_disposes_the_parameter_once_spec_28_3) {
+    JitResult r = runAotChecked(
+        std::string("module M; import System; ") +
+        "public class Program "
+        "  public static method Take(x: owned Array<int>, c: bool): int "
+        "    if c then throw new ArgumentException(\"x\"); end if; "
+        "    var y := move x; "
+        "    return y.Count; "
+        "  end Take; "
+        "  public static method Main(): int "
+        "    var i := 0; var acc := 0; "
+        "    while i < 200 do "
+        "      var arr := new Array<int>(); arr.Add(3); "
+        "      try acc := acc + Take(move arr, true); "
+        "      catch ArgumentException => acc := acc + 1; end try; "
+        "      i := i + 1; "
+        "    end while; "
+        "    Console.WriteLine($\"acc={acc}\"); "
+        "    return 0; "
+        "  end Main; "
+        "end Program; ");
+    expectClean(r, 0, "acc=200");
+}
+
+// (10) q14 — the OWNING family (`owned OwningArray<Cell>`) with the throw
+//      BEFORE the adoption. The §28.11 cascade is observable through the
+//      destructor marker: exactly one cascade per element per iteration
+//      (200), never zero (a leak) and never two (the double dispose).
+BEZEL_TEST(codegen_owned_collection_param_adoption_throw_dispose_9461,
+           throw_before_the_owning_array_adoption_cascades_once_spec_28_11) {
+    JitResult r = runAotChecked(
+        std::string(kCellDecls) +
+        "public class Program "
+        "  public static method Take(x: owned OwningArray<Cell>, c: bool): int "
+        "    if c then throw new ArgumentException(\"x\"); end if; "
+        "    using var hold := move x; "
+        "    return hold.Count; "
+        "  end Take; "
+        "  public static method Main(): int "
+        "    var i := 0; var acc := 0; "
+        "    while i < 200 do "
+        "      var arr := new OwningArray<Cell>(); arr.Add(new Cell(3)); "
+        "      try acc := acc + Take(move arr, true); "
+        "      catch ArgumentException => acc := acc + 1; end try; "
+        "      i := i + 1; "
+        "    end while; "
+        "    Console.WriteLine($\"acc={acc}\"); "
+        "    return 0; "
+        "  end Main; "
+        "end Program; ");
+    expectClean(r, 0, "acc=200");
     BEZEL_EXPECT_EQ(countOccurrences(r.stdoutText, "D3"), 200);
 }

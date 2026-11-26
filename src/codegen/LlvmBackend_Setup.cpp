@@ -21034,13 +21034,60 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // keeps eligible (a plain `var` owned local or an `owned` parameter), so the
     // `eligible ⟹ nulled` invariant stays EXACT; every other initializer is a
     // no-op here. // per §28.3 v0.180 #1978
+    //
+    // fix-forward #9461 / §28.3 / §28.8 / §28.10 (v0.360): the binding-position
+    // TRANSFER of a named owned source is ONE transfer spelled TWO ways — the
+    // #1962 `owned` binding marker (`var y := owned x;` / `using var y := owned
+    // x;`) and its §28.3.7 `move` spelling (`var y := move x;` / `using var y
+    // := move x;`). §28.8.1 (v0.360) on the identifier-operand form: "`move
+    // x` — `x` a named local binding, an `owned` parameter … — is the same verb
+    // at a named operand: [K3.4]'s marked transfer", and the ownership pass
+    // treats the `move` initializer as "a genuine ownership adoption: `b`
+    // becomes the sole owner". So the `move` spelling needs the SAME null the
+    // marker spelling got.
+    //
+    // THAT ASYMMETRY WAS THE #9461 DEFECT. The marker form nulled the source
+    // here; the `move` form did not, so an `owned` COLLECTION parameter
+    // adopted by `using var hold := move x;` kept its §28.3.10 exception-path
+    // cover AND still held the container in its slot: on the throw edge the
+    // adopting local's scope-end disposal freed the container and the
+    // parameter's cover freed it AGAIN (ASan double-free in `bz_array_free`).
+    // With the null written here, the cover is null-guarded and the two edges
+    // are each exactly-once: a throw BEFORE the transfer finds the parameter
+    // live and disposes it (the #3036 property), a throw AFTER it finds the
+    // null slot and skips it (the #9461 property). The cover must NOT be
+    // dropped instead — `UnwindIneligibleWalker`'s verdict that the slot was
+    // consumed is FLOW-INSENSITIVE (it cannot tell that the throw precedes
+    // the transfer, or is on a path that never reaches it), so dropping the
+    // cover leaks the container on those edges.
+    //
+    // THE ONE EXCEPTION, measured rather than assumed: the null may only be
+    // written when the DESTINATION binding takes the obligation over (a
+    // COLLECTION binding — see `bindingTakesCollectionDisposal`). The three
+    // COLLECTION-INTERFACE heads (ICollection / IReadOnlyCollection /
+    // IOwningCollection) are the one collection family whose binding has NO
+    // disposal of its own, so for those the SOURCE's cover is the sole
+    // disposer and the null would leak the container. Every other family keeps
+    // the base behaviour of the `move` spelling (no null at all), so the gate
+    // can only ever RESTORE base behaviour — it can never introduce a new
+    // double free.
+    //
+    // The source is passed UNWRAPPED (the `move` operand) because
+    // `nullStateMachineOwnedParamCapture` reads an IdentifierExpr — a
+    // state-machine parameter's real home is its FRAME capture slot, and the
+    // frame's terminal-state disposal must skip the transferred value too.
     if (v && init)
         // LOCALDECL-ONLY: a §21.1 `const`'s `owned` marker (`const y := owned
         // x;`) is rejected by sema before codegen (verified: "a const local
         // ... must not take an owned production"; LocalConstDecl also has no
         // initializerHasOwnedMarker field) — null here is correct, #3591.
-        if (auto* ldNode = dynamic_cast<const ast::LocalDecl*>(declNode))
+        if (auto* ldNode = dynamic_cast<const ast::LocalDecl*>(declNode)) {
             if (ldNode->initializerHasOwnedMarker) {
+                // The #1962 `owned` BINDING MARKER — unchanged (#1978). It
+                // nulls the source unconditionally: the marker is NOT the
+                // `move` expression, so `UnwindIneligibleWalker` does not
+                // recognise it as a consume and leaves the source ELIGIBLE,
+                // and the source's cover is live for the whole body.
                 nullTransferredOwnedLocalSlot(init);
                 // §29.8 / §30.1 (#973a): inside a state-machine body the
                 // parameter's real home is the FRAME capture slot — the alloca
@@ -21056,7 +21103,58 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                 // parameter — sema never flags it) — so this store only ever
                 // removes a double-free, never creates a leak.
                 nullStateMachineOwnedParamCapture(init);
+            } else if (const auto* moveInit =
+                           dynamic_cast<const ast::UnaryExpr*>(init)) {
+                // The §28.3.7 `move` spelling — fix-forward #9461.
+                // `move x.f` / `move coll[i]` are the FIELD / SLOT forms
+                // (§28.8.1's replacing move) — their operand is not a named
+                // binding, and `nullTransferredOwnedLocalSlot` no-ops on them.
+                if (moveInit->op != "move" || !moveInit->operand) { /* no-op */ }
+                else if (!bindingTakesCollectionDisposal(ldNode)) {
+                    // THE DESTINATION MUST TAKE OVER THE OBLIGATION. The null
+                    // disarms the SOURCE's §28.3.10 cover, so it is only sound
+                    // when the DESTINATION disposes the value itself. The
+                    // question is `registerUsingDisposal`'s own: a COLLECTION
+                    // binding registers a collection disposal (the concrete
+                    // names, the LIST heads, the LINKED LIST / DICTIONARY
+                    // families).
+                    //
+                    // The three COLLECTION-INTERFACE heads (ICollection /
+                    // IReadOnlyCollection / IOwningCollection) are the ONE
+                    // collection family with NO disposal of their own — the
+                    // collection arms do not answer for them and the value's
+                    // runtime backing is erased — so for those the SOURCE's
+                    // cover is the SOLE disposer and must stay live. MEASURED
+                    // (ASan/LSan, 200 iterations, `bezelc --sanitize=address`):
+                    // `Take(x: owned ICollection<int>)` + `var y := move x;` +
+                    // throw is CLEAN with the cover and LEAKS with the null
+                    // (the container is freed by nobody) — the same shape
+                    // through `using var` (the p04b probe).
+                    //
+                    // Every OTHER family keeps the BASE behaviour of the `move`
+                    // spelling (no null at all): the CLASS arm's cover is
+                    // already gated by the walker's verdict (the class twin is
+                    // clean on the base), and the vtable-less builtins
+                    // (Channel / Shared / Mutex / …) never nulled here either.
+                    // A gate that only ever TURNS THE NULL OFF can therefore
+                    // only restore base behaviour — never introduce a new
+                    // double free.
+                    //
+                    // So the `move` spelling nulls the source exactly where
+                    // the base DOUBLE-FREED (#9461): a COLLECTION binding
+                    // adopting an `owned` collection parameter.
+                } else {
+                    // The source is passed UNWRAPPED (the `move` operand)
+                    // because `nullStateMachineOwnedParamCapture` reads an
+                    // IdentifierExpr — a state-machine parameter's real home is
+                    // its FRAME capture slot, and the frame's terminal-state
+                    // disposal must skip the transferred value too.
+                    const ast::Expr* transferSrc = moveInit->operand.get();
+                    nullTransferredOwnedLocalSlot(transferSrc);
+                    nullStateMachineOwnedParamCapture(transferSrc);
+                }
             }
+        }
     // #422 / #429 / §4.6 / §28.9: reference-count this `var` string local. A +1
     // PRODUCER (string `+` / interpolation / range-slice) transfers its single
     // reference into the slot; a BORROW (any other string initializer) is
@@ -28836,68 +28934,44 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
     }
     if (isLinkedListTypeName(rt) || isDictTypeName(rt) ||
         isCollectionTypeName(rt)) {
-        // fix #9461 / §28.3 / §28.11 (v0.360): the §28.3 "exception-path
-        // discharge" of a DISCHARGED `owned` collection parameter is the
-        // collection sibling of the CLASS branch's `unwindOnly` entry — the
-        // same edge, the same obligation, reached through the collection
-        // arm of `emitDisposals` (the `releaseOnUnwindOnly` gate skips it on
-        // the normal exit, so the discharge site owns that edge). So it must
-        // be gated exactly as the class branch gates its own: on the
-        // parameter's slot the walker (`UnwindIneligibleWalker`) proved the
-        // value was CONSUMED, the discharge site owns BOTH edges and this
-        // registration must not exist.
+        // fix-forward #9461 / §28.3 / §28.11 (v0.360): the §28.3.10
+        // "Exception-path discharge" cover of a DISCHARGED `owned` collection
+        // parameter — the collection sibling of the CLASS branch's `unwindOnly`
+        // entry (the collection arm of `emitDisposals` skips it on the normal
+        // exit, so it is the unwind-edge disposal and nothing else).
         //
-        // THE DEFECT. The ADOPTION spelling — `using var hold := move x;`
-        // (and its plain-`var` sibling `var y := move x;`) — moves the
-        // parameter's value into a local that owns it, and that local's own
-        // scope-end disposal fires on BOTH edges (§28.3's implicit
-        // `try`/`finally` over the `using var`'s scope). The move does NOT
-        // null the parameter's slot: `nullTransferredOwnedLocalSlot` is
-        // reached only from the CALL-argument and ASSIGNMENT paths, never
-        // from a local-declaration initializer. So on the throw edge the
-        // parameter's entry freed the container a SECOND time (the
-        // collection arm's null-after-free nulls the DISPOSING slot, not the
-        // parameter's).
+        // It is registered UNCONDITIONALLY — there is deliberately NO
+        // `unwindIneligible_` gate here. §28.3.10's discharge disposes the
+        // value "if it is still owned (not already moved-from and not already
+        // explicitly disposed)", and the moved-from state is REPRESENTED by
+        // the NULL SLOT the transfer lowering writes. So the entry must
+        // EXIST — a throw BEFORE the transfer (or on a path that never
+        // reaches it) finds the parameter live and must dispose it, which is
+        // the #3036 property — and it must be NULL-GUARDED — a throw AFTER
+        // the transfer finds a null slot and skips it, which is the #9461
+        // double-free.
         //
-        // MEASURED on the base (r30-c1): `bezelc --sanitize=address`,
-        // 200 iterations — "attempting double-free" in `bz_array_free`
-        // (`src/runtime/bezel_runtime_collections.cpp:1110`) for the
-        // `new Array` twin, the collection-literal spelling, and the plain
-        // `var y := move x;` sibling; the OWNING family
-        // (`owned OwningArray<Cell>`) shows the same double dispose as a
-        // SEGV in the element cascade (`bz$elemDispose`), because the
-        // second cascade re-disposes the already-disposed elements.
+        // The null is written by the TRANSFER lowering itself, at the
+        // transfer site: the binding-position transfer `using var hold := move
+        // x;` / `var y := move x;` NULLS the source slot (`lowerLocalDecl` —
+        // the #1962 `owned` binding marker already did; its §28.3.7 `move`
+        // spelling did not, and that asymmetry WAS #9461), and the call-site
+        // transfer `Sink(move x)` nulls it the same way (#1918's
+        // `transferredOwnedArgSlots`).
         //
-        // THE CLASS BRANCH ALREADY HAD THE GATE (the `unwindIneligible_`
-        // check one family below), which is why the same shape over an
-        // `owned` CLASS parameter is clean (MEASURED: `owned Pt` + `using
-        // var hold := move x;` + throw → exit 0, no ASan report). #3035 /
-        // #3039 / #3253 fixed the ALIAS spellings for the same reason; the
-        // ADOPTION spelling was the residual, and only for the collection
-        // family.
-        //
-        // WHY THE GATE IS SAFE HERE. `releaseOnUnwindOnly` is true exactly
-        // when `!ps->autoDropAtScopeEnd` — i.e. only for a DISCHARGED
-        // parameter, whose NORMAL exit is owned by its discharge site — so
-        // suppressing the whole registration changes the UNWIND edge only
-        // (the class branch's `unwindOnly` entry behaves the same way). And
-        // `unwindIneligible_` is the walker's `eligible ⟹ nulled`-shaped
-        // verdict: a tainted slot is one the walker saw CONSUMED, so the
-        // value now belongs to the consumer, whose own disposal covers the
-        // unwind edge. The walker stays over-conservative (it cannot tell a
-        // real consume from a borrow position), so the residual is a bounded
-        // LEAK on an edge where the consumer does not discharge — never a
-        // double free.
-        //
-        // NOT the collection-INTERFACE branch above: MEASURED, an `owned
-        // ICollection<int>` parameter adopted by a `using var` is CLEAN
-        // (exit 0, no ASan report) — a `using var` over an INTERFACE-typed
-        // collection local registers no collection disposal of its own, so
-        // the parameter's entry is the SOLE disposer there and the gate
-        // would leak it.
-        if (!ps->autoDropAtScopeEnd &&
-            unwindIneligible_.count(static_cast<const void*>(psym)))
-            return;
+        // WHY NOT THE CLASS BRANCH'S GATE. `unwindIneligible_` is the
+        // walker's FLOW-INSENSITIVE verdict that the slot was consumed
+        // SOMEWHERE in the body; it cannot tell that a throw BEFORE the
+        // transfer, or on a path that never reaches it, still finds the
+        // parameter live. Gating on it drops the discharge for exactly those
+        // paths and LEAKS the container — MEASURED, `q01`/`q03`/`q08`/`q09`/
+        // `q14` (a throw before the adoption, an adoption on one branch and a
+        // throw on the other, a plain call-argument consume on one branch and
+        // a throw on the other) leak with the gate and are clean without it.
+        // The class arm carries that gate as a documented residual leak; the
+        // collection arm must not, because §28.3.10's discharge is
+        // unconditional on the "still owned" qualifier and the null slot
+        // answers that qualifier exactly.
         Disposal d = buildCollectionTempDisposal(slot, rt);
         d.releaseOnUnwindOnly = !ps->autoDropAtScopeEnd;
         disposeStack_.front().push_back(d);
@@ -63390,6 +63464,29 @@ const sema::TypeRef* Emitter::listInterfaceTypeOfLocal(const ast::LocalDecl* ld)
             if (isListInterfaceName(rt)) return rt;
     }
     return nullptr;
+}
+
+
+// fix-forward #9461 / §28.3 / §28.10 / §28.11 (v0.360): the four questions
+// `registerUsingDisposal` asks for a COLLECTION binding — the concrete
+// array-backed names (`collectionTypeOfLocal`), the LIST interface heads
+// (`listInterfaceTypeOfLocal`), the LINKED LIST family (`linkedListTypeOfLocal`)
+// and the DICTIONARY family (`dictTypeOfLocal`). A binding that answers one of
+// them registers a collection disposal of its own.
+//
+// The three COLLECTION-INTERFACE heads (ICollection / IReadOnlyCollection /
+// IOwningCollection) answer NONE of them: they are the one collection family
+// with no disposal of its own — the collection arms do not reach them and the
+// value's runtime backing is erased behind the head — so a value held by such
+// a binding is disposed by the SOURCE's §28.3.10 cover alone.
+//
+// The binding-position `move` transfer asks this before it disarms the source's
+// cover (see `lowerLocalDecl`): the null is only sound when the destination
+// takes the obligation over. per §28.3, §28.11
+bool Emitter::bindingTakesCollectionDisposal(const ast::LocalDecl* ld) {
+    if (!ld) return false;
+    return collectionTypeOfLocal(ld) || listInterfaceTypeOfLocal(ld) ||
+           linkedListTypeOfLocal(ld) || dictTypeOfLocal(ld);
 }
 
 
