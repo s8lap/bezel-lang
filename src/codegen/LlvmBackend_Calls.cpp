@@ -7703,6 +7703,145 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
                     return builder_.CreateLoad(elemTy, accSlot, "mmr.r");
                 }
+                // fix #9443 (stdlib §5.1 / §2.8, spec §10.5 *Ordering* /
+                // §14.2 *Interface conformance* rule 4, v0.360): an ENUM
+                // element that declares its OWN `CompareTo`.
+                //
+                // WHAT THE DOCUMENTS REQUIRE. stdlib §5.1 declares the
+                // no-selector form as
+                //     public extension IEnumerable<T> where T: IComparable<T>
+                //       public method Min(): T;              // InvalidOperationException if empty
+                //       public method Max(): T;              // InvalidOperationException if empty
+                // so the ORDER is the ELEMENT's own `IComparable<T>.CompareTo`
+                // (stdlib §2.8 fixes what the ORDER means):
+                // "`a.CompareTo(b)` returns a negative number if `a < b`, zero
+                // if equal, a positive number if `a > b`", and
+                // an ENUM satisfies that constraint (spec §14.2 *Interface
+                // conformance* rule 4: "T is an enum that lists I (or any
+                // interface extending I) in its inheritance clause and
+                // declares the matching public members"). spec §10.5
+                // *Ordering* says the same of an enum: "An enum has no
+                // intrinsic ordering. […] An enum that wants an order states
+                // it: […] or, for interface-constrained generics such as
+                // `Sort` and `OrderBy`, by implementing `IComparable<E>` as
+                // above."
+                //
+                // THE DEFECT. The comparator probes above resolve nothing for
+                // an ENUM: the class/interface probe requires a `Class` /
+                // `Interface` declaration, the INTERFACE substitution
+                // requires an `Interface` declaration (spec §14.2 rule 3
+                // reads "T is an interface"), the RECORD arm requires a
+                // `Record` declaration, and the NUMERIC arm below keys its
+                // accumulator off the element's own LLVM type — an enum's
+                // UNDERLYING INTEGER (§10.3, CG24/CG30). An ENUM element
+                // therefore reached the NUMERIC arm and was compared as an
+                // `int`: the ORDINAL. The enum's own `CompareTo` was NEVER
+                // called.
+                //
+                // MEASURED on the base (r30-c1 @ 515a07446) with the issue's
+                // own repro — an enum whose `CompareTo` REVERSES the
+                // declaration order — the program printed `Enumerable.Min 0
+                // Max 2` where the `CompareTo` order answers `Enumerable.Min
+                // 2 Max 0`.
+                //
+                // THE FIX is the ENUM FOLD — the shape the `Array<T>.Sort()` /
+                // `Array<T>.Sorted()` family already has (fix #8652) and the
+                // SELECTOR `Min`/`Max` gained in fix #9459: the accumulator
+                // holds the enum's OWN value and the order is the enum's OWN
+                // `CompareTo`, dispatched through `buildEnumCompareToThunk` —
+                // the ONE thunk builder that already serves an enum's
+                // `CompareTo` — with its ABI `int cmp(const void* a, const
+                // void* b)`: `a` is the element's address, `b` the
+                // accumulator's, and both are read through a slot, because an
+                // enum is a VALUE type stored inline.
+                //
+                // An enum that declares NO dispatchable `CompareTo` is NOT
+                // intercepted: `buildEnumCompareToThunk` declines it (an enum
+                // with no `CompareTo` member, or one whose member does not
+                // take the enum itself — the #9444 shape) and the element
+                // keeps the NUMERIC arm — the ORDINAL — exactly as before.
+                // That is the same discipline the #8652 `Array<T>.Sort()`
+                // enum arm and the #9459 selector arm follow, so the paths
+                // cannot disagree about an enum with no `CompareTo`.
+                llvm::Function* enumCmpThunk = nullptr;
+                if (!isStrElem && elemResolved && !elemResolved->nullable &&
+                    elemResolved->kind == sema::TypeRef::Kind::Named) {
+                    enumCmpThunk = buildEnumCompareToThunk(elemResolved);
+                    if (enumCmpThunk &&
+                        elemTy != enumLlvmType(elemResolved->declaration)) {
+                        // The element slot must carry the enum's OWN layout —
+                        // the word the thunk loads — so a shape that does not
+                        // (an element whose substituted layout differs from
+                        // the placeholder the element type lowers to) keeps
+                        // the NUMERIC arm below. The fix must never read the
+                        // wrong bytes.
+                        enumCmpThunk = nullptr;
+                    }
+                }
+                if (enumCmpThunk) {
+                    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                    llvm::Value* len = builder_.CreateCall(lenFn, {recv});
+                    // stdlib §5.1: Min()/Max() throw on an empty source.
+                    llvm::Value* isEmpty =
+                        builder_.CreateICmpEQ(len, builder_.getInt64(0));
+                    emitGuardThrow(isEmpty, "InvalidOperationException");
+                    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
+                    auto* idxSlot  = entryAlloca(i64());
+                    auto* accSlot  = entryAlloca(elemTy);
+                    auto* initSlot = entryAlloca(i1());
+                    builder_.CreateStore(builder_.getInt64(0), idxSlot);
+                    builder_.CreateStore(
+                        llvm::Constant::getNullValue(elemTy), accSlot);
+                    builder_.CreateStore(builder_.getFalse(), initSlot);
+                    auto* condBB = llvm::BasicBlock::Create(llvm_, "mme.c", currentFn_);
+                    auto* bodyBB = llvm::BasicBlock::Create(llvm_, "mme.b", currentFn_);
+                    auto* updBB  = llvm::BasicBlock::Create(llvm_, "mme.u", currentFn_);
+                    auto* nextBB = llvm::BasicBlock::Create(llvm_, "mme.n", currentFn_);
+                    auto* endBB  = llvm::BasicBlock::Create(llvm_, "mme.e", currentFn_);
+                    builder_.CreateBr(condBB);
+                    builder_.SetInsertPoint(condBB);
+                    llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
+                    builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len),
+                                          bodyBB, endBB);
+                    builder_.SetInsertPoint(bodyBB);
+                    llvm::Value* ep = builder_.CreateCall(
+                        ptrFn, {recv, idx, builder_.getInt64(esz)});
+                    llvm::Value* el = builder_.CreateLoad(elemTy, ep);
+                    // The thunk reads BOTH operands through POINTERS (its ABI
+                    // is `int cmp(const void* a, const void* b)`), so the
+                    // element value is spilled to its own slot; the
+                    // accumulator already lives in `accSlot`.
+                    auto* elSlot = entryAlloca(elemTy);
+                    builder_.CreateStore(el, elSlot);
+                    llvm::Value* cmp = builder_.CreateCall(
+                        enumCmpThunk,
+                        {builder_.CreateBitCast(elSlot, ptrTy()),
+                         builder_.CreateBitCast(accSlot, ptrTy())},
+                        "mme.cmp");
+                    llvm::Value* inited = builder_.CreateLoad(i1(), initSlot);
+                    // The enum's own `CompareTo`: negative when the element
+                    // orders BEFORE the accumulator, positive when after
+                    // (stdlib §2.8).
+                    llvm::Value* ordered = isMax
+                        ? builder_.CreateICmpSGT(cmp, builder_.getInt32(0))
+                        : builder_.CreateICmpSLT(cmp, builder_.getInt32(0));
+                    builder_.CreateCondBr(
+                        builder_.CreateOr(builder_.CreateNot(inited), ordered),
+                        updBB, nextBB);
+                    builder_.SetInsertPoint(updBB);
+                    builder_.CreateStore(el, accSlot);
+                    builder_.CreateStore(builder_.getTrue(), initSlot);
+                    builder_.CreateBr(nextBB);
+                    builder_.SetInsertPoint(nextBB);
+                    builder_.CreateStore(
+                        builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
+                    builder_.CreateBr(condBB);
+                    builder_.SetInsertPoint(endBB);
+                    freeLazyTemp();
+                    freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                    return builder_.CreateLoad(elemTy, accSlot, "mme.r");
+                }
                 // fix #2770: a REFERENCE element (class or interface — both
                 // lower to a pointer) for which no comparator could be
                 // resolved must not fall through to the numeric path below.
@@ -19897,6 +20036,88 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             return builder_.CreateCall(cmpCpFn, {a, b, builder_.getInt32(0)},
                                        "mm.strcmp");
         };
+        // fix #9443 (stdlib §2.2 / §2.8, spec §10.5 *Ordering* / §14.2
+        // *Interface conformance* rule 4, v0.360): an ENUM operand of
+        // `Math.Min` / `Math.Max` / `Math.Clamp`.
+        //
+        // WHAT THE DOCUMENTS REQUIRE. stdlib §2.2 declares
+        //     public static method Min<T>(a: T, b: T): T
+        //                                     where T: IComparable<T>;
+        //     public static method Max<T>(a: T, b: T): T
+        //                                     where T: IComparable<T>;
+        //     public static method Clamp<T>(value: T, low: T, high: T): T
+        //                                     where T: IComparable<T>;
+        // and fixes what they compute: "Ordering throughout is `T`'s
+        // `CompareTo` (§2.8)." An ENUM satisfies that constraint (spec §14.2
+        // *Interface conformance* rule 4: "T is an enum that lists I (or any
+        // interface extending I) in its inheritance clause and declares the
+        // matching public members"), and spec §10.5 *Ordering* says an enum
+        // that wants an order states it "on the type, by declaring the
+        // four-operator group, whose bodies are the order; or, for
+        // interface-constrained generics such as `Sort` and `OrderBy`, by
+        // implementing `IComparable<E>` as above" — so the order is the
+        // enum's OWN `CompareTo`, never its ORDINAL.
+        //
+        // THE DEFECT. An enum lowers to its UNDERLYING INTEGER (§10.3,
+        // CG24/CG30), so the operand is an LLVM integer and the INTEGER arm
+        // below — `icmp slt a, b` — fired FIRST, ahead of the `CompareTo`
+        // arm: the comparison was the enum's ORDINAL and the enum's own
+        // `CompareTo` was NEVER called. MEASURED on the base (r30-c1 @
+        // 515a07446) with the issue's own repro — an enum whose `CompareTo`
+        // REVERSES the declaration order — the program printed
+        // `Math.Min 0 Math.Max 2` where the `CompareTo` order answers
+        // `Math.Min 2 Math.Max 0`.
+        //
+        // THE ORDER is the enum's own `CompareTo`, dispatched through
+        // `buildEnumCompareToThunk` — the ONE thunk builder that already
+        // serves an enum's `CompareTo` for the sorted collections (fix
+        // #8652) and for the SELECTOR `Min`/`Max` (fix #9459) — with its ABI
+        // `int cmp(const void* a, const void* b)`: both operands are read
+        // through a slot, because an enum is a VALUE type whose
+        // representation IS its underlying integer (§10.3, CG24/CG30).
+        //
+        // An enum that declares NO dispatchable `CompareTo` is NOT
+        // intercepted: `buildEnumCompareToThunk` declines it (an enum with no
+        // `CompareTo` member, or one whose member does not take the enum
+        // itself — the #9444 shape) and the operand keeps the integer arm —
+        // the ORDINAL — exactly as before. That is the same discipline the
+        // #8652 `Array<T>.Sort()` enum arm and the #9459 selector arm
+        // follow, so the paths cannot disagree about an enum with no
+        // `CompareTo`.
+        auto mathEnumTypeRef = [&](const ast::Expr* e) -> const sema::TypeRef* {
+            const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
+            // fix #8312 (spec §14.1, v0.355): the operand is read through the
+            // ACTIVE MONOMORPHIZATION, so inside a generic body the ORDER is
+            // the CONCRETE type's own (spec §3.6 rule 2).
+            if (t) t = resolveTypeParamRef(t);
+            if (!t || t->nullable ||
+                t->kind != sema::TypeRef::Kind::Named || !t->declaration ||
+                t->declaration->kind != ast::TypeDeclKind::Enum)
+                return nullptr;
+            return t;
+        };
+        // The thunk reads BOTH operands through POINTERS, so each value is
+        // spilled to its own slot. The slot's type is the enum's OWN layout
+        // — its underlying integer (§10.3, CG24/CG30) — which is what the
+        // thunk loads. A shape that does not carry that layout (an operand
+        // that did not lower to the enum's own word) is DECLINED here and
+        // falls through to the pre-fix arm below: the fix must never make a
+        // program fail to compile.
+        auto emitEnumCmp = [&](llvm::Value* a, llvm::Value* b,
+                               const sema::TypeRef* et,
+                               llvm::Function* thunk) -> llvm::Value* {
+            if (!a || !b || !et || !thunk) return nullptr;
+            llvm::Type* etLL = enumLlvmType(et->declaration);
+            if (!etLL || a->getType() != etLL || b->getType() != etLL)
+                return nullptr;
+            auto* aSlot = entryAlloca(etLL);
+            auto* bSlot = entryAlloca(etLL);
+            builder_.CreateStore(a, aSlot);
+            builder_.CreateStore(b, bSlot);
+            return builder_.CreateCall(
+                thunk, {builder_.CreateBitCast(aSlot, ptrTy()),
+                        builder_.CreateBitCast(bSlot, ptrTy())}, "mm.ecmp");
+        };
         // fix #2786 (stdlib §2.2, spec §14.2, v0.240): the float fallback below
         // is reached by anything the integer, CompareTo (#1141/#1148/#2782) and
         // string (#2785) arms all declined. It immediately does
@@ -20739,6 +20960,25 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     return builder_.CreateSelect(le, a, b, "min.guid.result");
                 }
+                // fix #9443 (stdlib §2.2 / §2.8, spec §10.5 *Ordering* /
+                // §14.2, v0.360): an ENUM operand orders by the enum's OWN
+                // `CompareTo` — "Ordering throughout is `T`'s `CompareTo`"
+                // (stdlib §2.2) — and NOT by its ORDINAL, which is what the
+                // integer arm below computes (an enum lowers to its
+                // underlying integer, §10.3). stdlib §2.2's own rule — "`Min(a,
+                // b)` returns `a` when `a.CompareTo(b) <= 0` and `b`
+                // otherwise" — decides the tie too: a tie returns `a`.
+                if (const sema::TypeRef* et =
+                        mathEnumTypeRef(call.args[aSrc].value.get())) {
+                    if (llvm::Function* thunk = buildEnumCompareToThunk(et)) {
+                        if (llvm::Value* cmp = emitEnumCmp(a, b, et, thunk)) {
+                            llvm::Value* le = builder_.CreateICmpSLE(
+                                cmp, llvm::ConstantInt::get(cmp->getType(), 0));
+                            return builder_.CreateSelect(le, a, b,
+                                                         "min.enum.result");
+                        }
+                    }
+                }
                 // Handle int or double operands.
                 if (a->getType()->isIntegerTy()) {
                     // per stdlib §2.2 (v0.340): ordering is T's own CompareTo,
@@ -20801,6 +21041,22 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     llvm::Value* ge = builder_.CreateICmpSGE(
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     return builder_.CreateSelect(ge, a, b, "max.guid.result");
+                }
+                // fix #9443 (stdlib §2.2 / §2.8, spec §10.5 *Ordering* /
+                // §14.2, v0.360): the `Max` twin of the `Min` enum arm
+                // above — stdlib §2.2's rule is "`Max(a, b)` returns `a` when
+                // `a.CompareTo(b) >= 0` and `b` otherwise", so a tie returns
+                // `a` here too.
+                if (const sema::TypeRef* et =
+                        mathEnumTypeRef(call.args[aSrc].value.get())) {
+                    if (llvm::Function* thunk = buildEnumCompareToThunk(et)) {
+                        if (llvm::Value* cmp = emitEnumCmp(a, b, et, thunk)) {
+                            llvm::Value* ge = builder_.CreateICmpSGE(
+                                cmp, llvm::ConstantInt::get(cmp->getType(), 0));
+                            return builder_.CreateSelect(ge, a, b,
+                                                         "max.enum.result");
+                        }
+                    }
                 }
                 if (a->getType()->isIntegerTy()) {
                     if (mathTIsDateTime)   // #7716: `a` when ticks(a) >= ticks(b)
@@ -20967,6 +21223,32 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 llvm::Value* inner = builder_.CreateSelect(gtHi, hi, val);
                 return builder_.CreateSelect(ltLo, lo, inner,
                                              "clamp.guid.result");
+            }
+            // fix #9443 (stdlib §2.2 / §2.8, spec §10.5 *Ordering* / §14.2,
+            // v0.360): an ENUM operand of `Math.Clamp` orders by the enum's
+            // OWN `CompareTo` — "Ordering throughout is `T`'s `CompareTo`"
+            // (stdlib §2.2) — and NOT by its ORDINAL, which is what the
+            // integer arm below computes (an enum lowers to its underlying
+            // integer, §10.3). stdlib §2.2's own rule — "`Clamp(value, low,
+            // high)` returns `low` when `value` compares less than `low`,
+            // `high` when it compares greater than `high`, and `value`
+            // otherwise" — is the SAME order the `string`, `decimal`,
+            // `IComparable` and `DateTime` arms of this very call implement.
+            if (const sema::TypeRef* et =
+                    mathEnumTypeRef(call.args[valSrc].value.get())) {
+                if (llvm::Function* thunk = buildEnumCompareToThunk(et)) {
+                    llvm::Value* cmpLo = emitEnumCmp(val, lo, et, thunk);
+                    llvm::Value* cmpHi = emitEnumCmp(val, hi, et, thunk);
+                    if (cmpLo && cmpHi) {
+                        llvm::Value* ltLo = builder_.CreateICmpSLT(
+                            cmpLo, llvm::ConstantInt::get(cmpLo->getType(), 0));
+                        llvm::Value* gtHi = builder_.CreateICmpSGT(
+                            cmpHi, llvm::ConstantInt::get(cmpHi->getType(), 0));
+                        llvm::Value* inner = builder_.CreateSelect(gtHi, hi, val);
+                        return builder_.CreateSelect(ltLo, lo, inner,
+                                                     "clamp.enum.result");
+                    }
+                }
             }
             if (val->getType()->isIntegerTy()) {
                 if (mathTIsDateTime) {
