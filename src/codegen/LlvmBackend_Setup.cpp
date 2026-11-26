@@ -28836,6 +28836,68 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
     }
     if (isLinkedListTypeName(rt) || isDictTypeName(rt) ||
         isCollectionTypeName(rt)) {
+        // fix #9461 / §28.3 / §28.11 (v0.360): the §28.3 "exception-path
+        // discharge" of a DISCHARGED `owned` collection parameter is the
+        // collection sibling of the CLASS branch's `unwindOnly` entry — the
+        // same edge, the same obligation, reached through the collection
+        // arm of `emitDisposals` (the `releaseOnUnwindOnly` gate skips it on
+        // the normal exit, so the discharge site owns that edge). So it must
+        // be gated exactly as the class branch gates its own: on the
+        // parameter's slot the walker (`UnwindIneligibleWalker`) proved the
+        // value was CONSUMED, the discharge site owns BOTH edges and this
+        // registration must not exist.
+        //
+        // THE DEFECT. The ADOPTION spelling — `using var hold := move x;`
+        // (and its plain-`var` sibling `var y := move x;`) — moves the
+        // parameter's value into a local that owns it, and that local's own
+        // scope-end disposal fires on BOTH edges (§28.3's implicit
+        // `try`/`finally` over the `using var`'s scope). The move does NOT
+        // null the parameter's slot: `nullTransferredOwnedLocalSlot` is
+        // reached only from the CALL-argument and ASSIGNMENT paths, never
+        // from a local-declaration initializer. So on the throw edge the
+        // parameter's entry freed the container a SECOND time (the
+        // collection arm's null-after-free nulls the DISPOSING slot, not the
+        // parameter's).
+        //
+        // MEASURED on the base (r30-c1): `bezelc --sanitize=address`,
+        // 200 iterations — "attempting double-free" in `bz_array_free`
+        // (`src/runtime/bezel_runtime_collections.cpp:1110`) for the
+        // `new Array` twin, the collection-literal spelling, and the plain
+        // `var y := move x;` sibling; the OWNING family
+        // (`owned OwningArray<Cell>`) shows the same double dispose as a
+        // SEGV in the element cascade (`bz$elemDispose`), because the
+        // second cascade re-disposes the already-disposed elements.
+        //
+        // THE CLASS BRANCH ALREADY HAD THE GATE (the `unwindIneligible_`
+        // check one family below), which is why the same shape over an
+        // `owned` CLASS parameter is clean (MEASURED: `owned Pt` + `using
+        // var hold := move x;` + throw → exit 0, no ASan report). #3035 /
+        // #3039 / #3253 fixed the ALIAS spellings for the same reason; the
+        // ADOPTION spelling was the residual, and only for the collection
+        // family.
+        //
+        // WHY THE GATE IS SAFE HERE. `releaseOnUnwindOnly` is true exactly
+        // when `!ps->autoDropAtScopeEnd` — i.e. only for a DISCHARGED
+        // parameter, whose NORMAL exit is owned by its discharge site — so
+        // suppressing the whole registration changes the UNWIND edge only
+        // (the class branch's `unwindOnly` entry behaves the same way). And
+        // `unwindIneligible_` is the walker's `eligible ⟹ nulled`-shaped
+        // verdict: a tainted slot is one the walker saw CONSUMED, so the
+        // value now belongs to the consumer, whose own disposal covers the
+        // unwind edge. The walker stays over-conservative (it cannot tell a
+        // real consume from a borrow position), so the residual is a bounded
+        // LEAK on an edge where the consumer does not discharge — never a
+        // double free.
+        //
+        // NOT the collection-INTERFACE branch above: MEASURED, an `owned
+        // ICollection<int>` parameter adopted by a `using var` is CLEAN
+        // (exit 0, no ASan report) — a `using var` over an INTERFACE-typed
+        // collection local registers no collection disposal of its own, so
+        // the parameter's entry is the SOLE disposer there and the gate
+        // would leak it.
+        if (!ps->autoDropAtScopeEnd &&
+            unwindIneligible_.count(static_cast<const void*>(psym)))
+            return;
         Disposal d = buildCollectionTempDisposal(slot, rt);
         d.releaseOnUnwindOnly = !ps->autoDropAtScopeEnd;
         disposeStack_.front().push_back(d);
