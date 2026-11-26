@@ -16995,9 +16995,6 @@ llvm::Function* Emitter::instCtorFnFor(sema::ConstructorSymbol* cs,
         if (e.cs == cs && e.sig == sig && e.paramTys == paramTys)
             return e.fn;
 
-    auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl);
-    if (!cd) return nullptr;
-
     std::vector<llvm::Type*> argTys;
     argTys.push_back(ptrTy());  // this
     for (llvm::Type* t : paramTys) argTys.push_back(t);
