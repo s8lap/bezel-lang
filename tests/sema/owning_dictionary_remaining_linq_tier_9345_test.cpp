@@ -5,8 +5,8 @@
 // `IOwningCollection<DictionaryEntry<K, V>>` … a borrowing entry view over an
 // owning dictionary is a separate decision deliberately not taken here …
 // Default `for var entry in ownedDict do` iteration is not provided on
-// `OwningDictionary<K, V>`" — so NO member of stdlib §5's
-// `public extension IEnumerable<T>` block (nor of its `where T: hashable` /
+// `OwningDictionary<K, V>`".
+// So NO member of stdlib §5's `public extension IEnumerable<T>` block (nor of its `where T: hashable` /
 // `where T: IComparable<T>` / `where T: INumber<T>` siblings) has an
 // applicable stdlib member on an `OwningDictionary<K, V>`: the receiver
 // conforms to neither `IEnumerable<T>` nor any of its supertypes.
