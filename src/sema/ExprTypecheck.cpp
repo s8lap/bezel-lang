@@ -23,6 +23,7 @@
 #include "common/OwnershipFacts.hpp"  // §35.4/§35.5 (#2208): substitutedChoicePayloadType
 #include "sema/ConstFold.hpp"
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
+#include "sema/SpanFamily.hpp"      // fix #9272: isSpanFamilyHead — the §3.3 / §4.14 / §4.15 span-view heads (§9.1 / §9.4)
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
 #include "sema/TypeResolution.hpp"
@@ -13238,6 +13239,17 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
         // the §9.6 primitive, so its receiver TypeRef is `Kind::Primitive`
         // with `primitive == PrimitiveType::String`.
         //
+        // fix #9272 (stdlib §10.1 / §10.2 / §10.3, v0.360) adds the
+        // FFI-boundary trio — §10.1 `CString`, §10.2 `WString`, §10.3
+        // `RawBytes`, each declaring `public readonly property Length: int;`
+        // — through `common::isFfiBufferBuiltinName`, the registry row that
+        // names EXACTLY those three heads (the FFI-boundary BUFFER classes of
+        // stdlib §10.1–§10.3). It is a SECOND registry read rather than a
+        // widening of `kBuiltinIntLengthPropertyHeads` because that set's
+        // readers are the property-READ typing arms (§9.6's read arm and the
+        // #9185 stub arm in `ExprTypecheck_Calls.cpp`), and widening it would
+        // change what those arms type — a different question from this one.
+        //
         // THE DIAGNOSTIC is the compiler's ORDINARY read-only-property one,
         // byte-identical in shape to the one a user get-only property gets
         // ("cannot assign to read-only property `P` — it has no setter
@@ -13273,7 +13285,10 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
         // the same `isUserDeclaredTypeSym` discriminator.)
         else if (ma->member == "Length" && ma->target) {
             const sema::TypeRef* rt = ctx_.exprType(*ma->target);
-            bool isBuiltinReadonlyLength = false;
+            // The receiver's BUILT-IN head — "" when the receiver is a USER
+            // type (§2.3's shadowing discriminator, #5272) — and the §9.6
+            // primitive spelling.
+            //
             // fix #9271 (§23.3 / §17.6, v0.360): the receiver's NULLABILITY
             // is NOT part of this question, so #9214 / #9250's `!rt->nullable`
             // exclusion is GONE. The question is about the WRITE TARGET: a
@@ -13290,28 +13305,91 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
             // then … end;`) was accepted too — the TypeRef still carries the
             // `nullable` flag after the narrowing. The diagnostic is
             // byte-identical to #9250's.
+            std::string_view head;
+            bool isStringPrimitive = false;
             if (rt) {
                 if (rt->kind == sema::TypeRef::Kind::Primitive) {
                     // stdlib §9.6: `String`'s `Length` — the `string`
                     // primitive carries NO TypeSymbol at all, so it is
                     // recognised by its PrimitiveType (the same test the
                     // §9.6 property-read arm makes).
-                    isBuiltinReadonlyLength =
+                    isStringPrimitive =
                         rt->primitive == PrimitiveType::String;
                 } else if (rt->kind == sema::TypeRef::Kind::Named) {
-                    std::string_view head;
                     if (rt->declaration) {
                         if (!isUserDeclaredTypeSym(rt->declaration))
                             head = rt->declaration->name;
                     } else {
                         head = rt->headName();
                     }
-                    isBuiltinReadonlyLength =
-                        !head.empty() &&
-                        common::isBuiltinIntLengthPropertyHead(head);
                 }
             }
-            if (isBuiltinReadonlyLength) {
+            // fix #9272 (stdlib §3.3 / §4.14 / §4.15, §9.1 / §9.4, v0.360):
+            // the SPAN family's `Length` is a POSITIONAL FIELD of a record, so
+            // its auto-generated property is read-only — §9.4: "Properties
+            // auto-generated from positional fields are read-only", §9.1:
+            // "Public read-only properties, one per positional field, with
+            // the same names". The compiler-INTRINSIC span records (stdlib
+            // §3.3 `ReadOnlyStringSpan`, §4.14 `Span<T>` / `ReadOnlySpan<T>`,
+            // §4.15 `ArraySpan<T>` / `ReadOnlyArraySpan<T>` — the five heads
+            // `sema::isSpanFamilyHead` names) are RECORDS, and §9.1's rule
+            // applies to them exactly as it applies to a user record — whose
+            // positional-field property the compiler already refuses with the
+            // §9.1 / §9.4 diagnostic (fix #2309). The intrinsic span did not
+            // get that refusal: its `Length` resolves to no PropertySymbol and
+            // no FieldSymbol, so every rule keyed on a symbol was skipped and
+            // the write reached codegen, where a span member has no lvalue
+            // address to store into — the store was DROPPED and the program
+            // compiled with exit 0 and only the `internal:` #4045 backstop
+            // warning. MEASURED on the base r30-c1 (`bc729a887`): `s.Length :=
+            // 3;` on a `Span<T>` compiled with exit 0 and that single warning;
+            // `s.Length++` produced NO diagnostic at all.
+            //
+            // The USER record's twin is NOT this branch: a user's own
+            // `record Span<T>(…)` shadows the stdlib's (§2.3), and its
+            // positional-field property is refused by the existing
+            // `checkReadonlyAssignment` branch — so the `isUserDeclaredTypeSym`
+            // discriminator above keeps this branch off it (and keeps that
+            // program to ONE diagnostic).
+            //
+            // The `with` remedy the user-record diagnostic offers is NOT
+            // repeated here: MEASURED on the base, `s with(Length := 2)` on an
+            // intrinsic `Span<T>` compiles and RUNS but silently keeps the
+            // OLD length (it prints the source's 4, not the 2) — the
+            // intrinsic span's `with` does not carry the init-assignment.
+            // §9.5 requires it to ("The named fields must be auto-generated
+            // positional-field properties (regardless of their read-only
+            // status)"), so that is a SEPARATE defect (filed), and pointing
+            // the reader at a spelling that silently does the wrong thing
+            // would be worse than naming no remedy.
+            if (!head.empty() && sema::isSpanFamilyHead(head)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    std::string("cannot ") +
+                        (incOp ? "increment/decrement "
+                               : "assign to ") +
+                        "the auto-generated property `Length` of a positional "
+                        "record — a record's positional-field properties are "
+                        "read-only (§9.1 / §9.4" +
+                        (incOp ? " / §17.6" : "") + ")");
+                return;
+            }
+            // fix #9272 (stdlib §10.1 / §10.2 / §10.3, §23.3, v0.360): the
+            // FFI-boundary trio's `Length` is a `readonly` property too —
+            // §10.1 `CString`, §10.2 `WString` and §10.3 `RawBytes` each
+            // declare `public readonly property Length: int;`. They are not
+            // in `common::isBuiltinIntLengthPropertyHead` (the registry row
+            // that names §3.1 StringBuilder / §4.14 OwningBuffer<T> / §4.19
+            // FrozenArray<T>), so they need a row of their own — and
+            // `common::isFfiBufferBuiltinName` IS that row: it names exactly
+            // these three heads, the FFI-boundary BUFFER classes of stdlib
+            // §10.1–§10.3, which are the very sections that declare their
+            // read-only `Length`. The diagnostic is the ordinary
+            // read-only-property one, byte-identical to #9250's.
+            if (isStringPrimitive ||
+                (!head.empty() &&
+                 (common::isBuiltinIntLengthPropertyHead(head) ||
+                  common::isFfiBufferBuiltinName(head)))) {
                 ctx_.diagnostics().report(
                     Severity::Error, loc,
                     std::string("cannot ") +
