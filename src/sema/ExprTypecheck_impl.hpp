@@ -3161,6 +3161,19 @@ private:
     // `Object` operand is the universal common supertype.
     TypeRef* commonTypeOf(TypeRef* a, TypeRef* b);
 
+    // §20 *Bare `null`* (v0.360): the join a bare-`null` branch/arm takes
+    // part in. A bare `null` "imposes no constraint of its own: it
+    // target-types to the **nullable form** of the other branches' common
+    // type" — so the result of the construct is the NULLABLE FORM of the
+    // common type of the branches that are not a bare `null`. `otherCommon`
+    // is that common type: the `if` expression's other branch
+    // (typeConditional) or the `case` expression's fold over its non-`null`
+    // arms (typeCase). Returns the nullable form of `otherCommon`, or null
+    // when there is no other branch (an all-`null` arm set has no type and
+    // is a compile error — §20). Shared by the two spellings so the
+    // `if`-expression and `case`-expression joins apply ONE rule.
+    TypeRef* nullableFormOf(TypeRef* otherCommon);
+
     // §31.2.1: nearest common base of the types listed in a multi-type catch
     // arm binding (`var e: T1, T2, ...`). Returns the TypeRef to use as the
     // binding's static type: the most specific Named type that is a base of

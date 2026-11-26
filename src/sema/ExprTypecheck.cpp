@@ -11905,6 +11905,27 @@ TypeRef* ExprTC::commonTypeOf(TypeRef* a, TypeRef* b) {
     return nullptr;  // no common type
 }
 
+// §20 *Bare `null`* (v0.360): the NULLABLE FORM of a type — the form a
+// bare `null` branch/arm target-types to ("it target-types to the **nullable
+// form** of the other branches' common type"). `otherCommon` is the common
+// type of the branches that are NOT a bare `null`: the `if` expression's
+// other branch (typeConditional) or the `case` expression's fold over its
+// non-`null` arms (typeCase). Null when there is no other branch (an
+// all-`null` arm set has no type — §20).
+//
+// ONE implementation for both spellings: the `if` expression has applied the
+// rule since #1089 and the `case` expression follows it arm-kind by arm-kind
+// (typeCase), and a second copy of "copy the type and mark it nullable" is
+// how the two drifted apart in the first place (#9430: the `case` spelling
+// missed the FUNCTION-typed arm, the `if` spelling admitted it).
+TypeRef* ExprTC::nullableFormOf(TypeRef* otherCommon) {
+    if (!otherCommon) return nullptr;
+    if (otherCommon->nullable) return otherCommon;
+    TypeRef* nn = ctx_.makeTypeRef(*otherCommon);
+    nn->nullable = true;
+    return nn;
+}
+
 // §31.2.1: nearest common base (NCB) of the types listed in a multi-type
 // catch-arm binding (`var e: T1, T2, ...`). The binding's static type is the
 // most specific type that is a base of ALL listed types.
@@ -12035,12 +12056,9 @@ void ExprTC::typeConditional(const ast::ConditionalExpr& cnd,
         dynamic_cast<const ast::NullLiteralExpr*>(cnd.thenValue.get());
     bool elseNull = cnd.elseValue &&
         dynamic_cast<const ast::NullLiteralExpr*>(cnd.elseValue.get());
-    auto nullableOf = [&](TypeRef* ty) -> TypeRef* {
-        if (!ty || ty->nullable) return ty;
-        TypeRef* nn = ctx_.makeTypeRef(*ty);
-        nn->nullable = true;
-        return nn;
-    };
+    // §20's bare-`null` join — the nullable form of the OTHER branch's type.
+    // Shared with the `case` expression's join (nullableFormOf), so the two
+    // spellings of the same rule cannot drift apart (#9430).
     // §20: an all-`null` arm set has no type and is a compile error. A bare
     // `null` branch target-types to the nullable form of the OTHER branches'
     // common type — if every arm is bare `null` there is no other branch and
@@ -12057,11 +12075,11 @@ void ExprTC::typeConditional(const ast::ConditionalExpr& cnd,
         return;
     }
     if (elseNull && !thenNull && tt) {
-        ctx_.setExprType(&e, nullableOf(tt));
+        ctx_.setExprType(&e, nullableFormOf(tt));
         return;
     }
     if (thenNull && !elseNull && et) {
-        ctx_.setExprType(&e, nullableOf(et));
+        ctx_.setExprType(&e, nullableFormOf(et));
         return;
     }
     // A bottom-typed branch leaves its type null: the result is the other
@@ -12221,11 +12239,11 @@ void ExprTC::typeCase(const ast::CaseExpr& cse, const ast::Expr& e) {
     // through the unchecked `Object` downcast #6023 removes. typeConditional
     // has applied the nullable-form rule to every type since #1089; this
     // brings the `case` atom into line for the arm kinds whose value is one
-    // pointer at every static type — a user class or interface, and a built-in
-    // exception class (§31.4) — so the result PHI lowerCaseExpr builds is the
-    // same `ptr` meet it built for the `Object?` typing. The value-type
-    // null-arm results stay on the pre-#1952 fold, for the reason recorded
-    // above (#573).
+    // pointer at every static type — a user class or interface, a built-in
+    // exception class (§31.4) and, since #9430, a FUNCTION type (§27.1) — so
+    // the result PHI lowerCaseExpr builds is the same `ptr` meet it built for
+    // the `Object?` typing. The value-type null-arm results stay on the
+    // pre-#1952 fold, for the reason recorded above (#573).
     //
     // pending #6112: two arms that are DIFFERENT instantiations of one generic
     // type (`Bx<B>` and `Bx<A>`) have a "common type" here only because
@@ -12259,25 +12277,38 @@ void ExprTC::typeCase(const ast::CaseExpr& cse, const ast::Expr& e) {
     if (sawNullArm && haveNonNullValueArm && nonNullCommon && !reported &&
         !mixedInstantiations) {
         TypeRef* nn = nonNullCommon;
-        bool isRefClass = false;
+        // fix #9430 (§20 *Bare `null`*, §19 *Expression-position type*,
+        // v0.360): a FUNCTION-typed arm is a REFERENCE arm too. §27.1/§27.2:
+        // a function value is a reference to a closure / method-reference
+        // object, and its nullable form is `((T1, …) -> R)?` — one pointer at
+        // every static type, like the class/interface arms above. The pre-fix
+        // test admitted only the Named kinds, so a function-typed arm missed
+        // §20's bare-`null` join: it met the `null` arm's `Object?`
+        // placeholder, the case result was recorded `Object?`, and a call on
+        // it was rejected ("cannot call a value of type `?Object`", §27.7)
+        // although the `if` spelling of the SAME join (typeConditional, via
+        // the shared nullableFormOf) admitted it. The arm kinds that take the
+        // join are those whose value is ONE POINTER at every static type, so
+        // the result PHI lowerCaseExpr builds is the same `ptr` meet it built
+        // for the `Object?` typing.
+        bool isRefArm = nn->kind == TypeRef::Kind::Function;
         if (nn->kind == TypeRef::Kind::Named) {
             if (nn->declaration) {
-                isRefClass =
+                isRefArm =
                     nn->declaration->kind == ast::TypeDeclKind::Class ||
                     nn->declaration->kind == ast::TypeDeclKind::Interface;
             } else {
-                isRefClass = nn->genericArgs.empty() &&
-                             common::isBuiltinExceptionName(nn->headName()) &&
-                             currentScopeGenericParamNames().count(
-                                 nn->headName()) == 0;
+                isRefArm = nn->genericArgs.empty() &&
+                           common::isBuiltinExceptionName(nn->headName()) &&
+                           currentScopeGenericParamNames().count(
+                               nn->headName()) == 0;
             }
         }
-        if (isRefClass) {
-            if (!nn->nullable) {
-                nn = ctx_.makeTypeRef(*nn);
-                nn->nullable = true;
-            }
-            ctx_.setExprType(&e, nn);
+        if (isRefArm) {
+            // §20's bare-`null` join: the result is the nullable form of the
+            // other arms' common type (the shared helper the `if` expression
+            // uses, so the two spellings apply ONE rule).
+            ctx_.setExprType(&e, nullableFormOf(nn));
             return;
         }
     }
