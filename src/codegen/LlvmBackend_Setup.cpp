@@ -11735,6 +11735,10 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // same pass (mirrors groupingFreeEligible_ just above).
     dictEntryKeyReleaseEligible_.clear();
     dictEntryKeyReleaseEligibleFn_ = fn;
+    // fix #9372 (§28.9 / §28.11, v0.359): the DISPLACED-Key release set —
+    // populated by the same pass (mirrors the Key set just above).
+    dictEntryKeyReassignReleaseEligible_.clear();
+    dictEntryKeyReassignReleaseEligibleFn_ = fn;
     // fix #6470: DictionaryEntry-VALUE-release eligibility, populated by the
     // same pass (mirrors the Key sibling just above).
     dictEntryValueReleaseEligible_.clear();
@@ -33015,6 +33019,80 @@ bool Emitter::lowerStringLocalReassign(const ast::Expr& target,
 }
 
 
+// fix #9372 (§28.9 / §28.11, v0.359): the DictionaryEntry-KEY twin of
+// lowerStringLocalReassign — release the DISPLACED rebuilt Key at a
+// reassignment of a string-keyed `DictionaryEntry<string,V>` local.
+//
+// THE DEFECT. §28.11's element slot policy gives the copy-out of a
+// `DictionaryEntry<string,V>`'s Key the runtime-managed-reference treatment
+// ("copy out (a runtime-managed reference the copy holds — a
+// `DictionaryEntry<string, V>`'s `Key` — keeps §28.9's unbounded lifetime
+// through every later mutation or disposal of the collection)"), and §28.9
+// makes `string` runtime-managed: the local holds ONE +1 on the rebuilt Key
+// (a fresh `bz.string` header plus a fresh payload, `bz_string_born`,
+// refcount 1) which the compiler must discharge exactly once.
+//
+// A REASSIGNMENT of that local (`fe := d.Last();`) OVERWRITES the Key in TWO
+// places — the local's own slot AND the capture cell's by-value copy of the
+// entry (§27.5's shared storage) — so the DISPLACED Key loses its only owner
+// and nothing releases it. MEASURED on the issue's own repro (r30-c1 @
+// bc729a887, `agent_check.sh --probe --asan`): 35 B per iteration (the 32 B
+// `bz.string` header plus the 3 B "xy" payload), 7000 B in 400 allocations
+// over 200 iterations.
+//
+// THE ORDER (the string twin's): load-old → (the caller stores) → release-old.
+// The old Key is loaded BEFORE the store overwrites it, and the release fires
+// after the load, so the value released is exactly the one the slot held.
+//
+// THE GATE. `dictEntryKeyReassignReleaseEligible_` — the escape walk proves
+// that no OTHER use of the local aliases the Key (a copy `var fe2 := fe;`, a
+// call argument, a field store, a return — all still taint it), so the local
+// holds the SOLE +1 on the Key it displaces and the release is exactly-once
+// (no UAF, no double-free). The walk also requires every reassignment's RHS
+// to be a +1 PRODUCER (a terminal call that rebuilds the Key), so the slot
+// always holds exactly one +1 on its current Key.
+//
+// NOT a scope-end release: for a CAPTURED local the scope-end
+// `dictEntryKeyRelease` is declined (#3720's documented trade-off — the
+// StringEscapeWalker treats ANY capture as an escape) and the capture CELL's
+// own free discharges the Key the slot holds (#4165's
+// `dictEntryKeyReleaseDeferred`, #9252's owner-scope arm). This helper
+// therefore discharges the DISPLACED Key only, and the cell's free discharges
+// the current one — one release each, exactly once.
+void Emitter::lowerDictEntryKeyReassign(const ast::Expr& target,
+                                         llvm::Value* slotAddr,
+                                         llvm::Type* elemTy,
+                                         llvm::Value* newVal) {
+    if (!slotAddr || !newVal) return;
+    // The slot must be the 2-field `{K key; V value}` entry struct, with the
+    // Key in field 0. The NULLABLE form (§5's `*OrNull` terminals) is a
+    // different layout — the Key sits in field 0 of the tagged struct's
+    // PAYLOAD — and is declined here (its own residue is #9348's family).
+    if (!elemTy || !elemTy->isStructTy()) return;
+    auto* st = llvm::cast<llvm::StructType>(elemTy);
+    if (st->getNumElements() < 2) return;
+    if (!st->getElementType(0)->isPointerTy()) return;
+    if (newVal->getType() != elemTy) return;
+    // The target must be the LOCAL the eligibility set names.
+    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&target);
+    if (!id) return;
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!loc || !loc->decl) return;
+    if (currentFn_ != dictEntryKeyReassignReleaseEligibleFn_) return;
+    if (!dictEntryKeyReassignReleaseEligible_.count(
+            static_cast<const void*>(loc->decl)))
+        return;
+    // The DISPLACED Key: field 0 of the slot's current contents.
+    llvm::Value* keyAddr =
+        builder_.CreateStructGEP(elemTy, slotAddr, 0, "dentry.key.addr");
+    llvm::Value* oldKey = builder_.CreateLoad(ptrTy(), keyAddr,
+                                              "dentry.key.old");
+    // Release it. `bz_string_release` is null-safe, so a slot that holds no
+    // Key yet is a no-op rather than a crash.
+    emitStringRelease(oldKey);
+}
+
+
 // #2321 / §22.3 / §28.9: REASSIGNMENT through a string-typed `ref`/`out` PARAMETER.
 // The store through the alias is an ordinary assignment to the caller's slot
 // (per §22.3's "`ref` argument naming a mutable local or writable field is a
@@ -34729,6 +34807,30 @@ struct StringEscapeWalker {
     // reassigned alias ⇒ reachable double-free). They leave this false; only the two
     // string call sites in collectStringReleaseEligible set it true.
     bool stringReleaseMode = false;
+    // fix #9372 / §28.9 / §28.11 (v0.359): OPT-IN gate for the
+    // DictionaryEntry-KEY walk's TWO relaxations. Each relaxation corresponds
+    // to a place where the rebuilt Key's single producer +1 is NOT orphaned
+    // by the local's own overwrite:
+    //
+    //   (a) a plain `:=` reassignment of the tracked local — the reassignment
+    //       site releases the DISPLACED rebuilt Key (lowerDictEntryKeyReassign),
+    //       so the slot keeps exactly one +1 on its FINAL value, exactly as
+    //       lowerStringLocalReassign keeps a string slot at +1;
+    //   (b) a SAFE READ of the tracked local inside a lambda body — the
+    //       capture CELL holds the entry BY VALUE and the cell's own free
+    //       discharges the Key (#4165's `dictEntryKeyReleaseDeferred`, #9252's
+    //       owner-scope arm), so the cell is a DISCIPLINED alias of the slot,
+    //       not an escape. Gated on `captureNonEscaping(target)` — the local
+    //       is captured ONLY by non-escaping closures — so the cell's free is
+    //       the discharge point that exists.
+    //
+    // Sound ONLY for the DictionaryEntry-KEY analysis, whose release sites
+    // are the scope-end `dictEntryKeyRelease` (the local's own slot) and the
+    // capture cell's `dictEntryKeyReleaseDeferred` free. Every other reuse of
+    // this shared walker (string / dict-materializer / grouping /
+    // borrowing-`Array` / record-call-result) leaves it false and keeps its
+    // conservative ESCAPE for both shapes.
+    bool dictEntryKeyReassignMode = false;
     // fix #1747 / §28.9 / §9.7 / §28.3: OPT-IN gate for the record-call-result
     // receiver-taint below. A bare member access on the tracked RECORD local
     // whose member RUNS USER CODE — a METHOD, a COMPUTED property, an indexer,
@@ -34809,9 +34911,22 @@ struct StringEscapeWalker {
     //     caller's scope-end release of the fields stays sound.
     const std::function<bool(const ast::CallExpr&)>* synthesizedRecordValueCall =
         nullptr;
-    const std::function<bool(const ast::Expr*,
+    const std::function<bool(const ast::Expr*, 
                              const std::vector<ast::CallArgument>&,
                              std::size_t)>* recordArgNonEscaping = nullptr;
+    // fix #9372 (§28.9 / §28.11, v0.359): the DictionaryEntry-KEY walk's
+    // hook — the Emitter's `isFreshDictEntryKeyReleaseTerminalLocal` applied
+    // to an ARBITRARY expression (a reassignment's RHS) rather than to a
+    // local declaration's initializer. It answers "is this expression a
+    // terminal call that REBUILDS a fresh, independently-owned Key?" — the
+    // +1 PRODUCER shape. Only such an RHS keeps the reassignment relaxation:
+    // the new value's +1 is TRANSFERRED into the slot, so the slot keeps
+    // exactly one +1 on its current Key (the invariant the displaced release
+    // balances). Any other RHS is a BORROW of somebody else's Key — the slot
+    // would not own it — so the conservative escape is the safe direction.
+    // Null for every other walk.
+    const std::function<bool(const ast::Expr*)>* dictEntryKeyTerminalRhs =
+        nullptr;
     // fix #5855 (§9.1 / §9.7 / §28.9, v0.357): the string walk's view of
     // `Emitter::ctorRecordBorrowDecl_` — a bare positional argument of a
     // record construction in the map BORROWS the tracked string local (see
@@ -37105,10 +37220,30 @@ struct StringEscapeWalker {
             // fix #7558: unless the capture is proven non-escaping, the read
             // is a safe read (see `captureNonEscaping`), and its value is a
             // copy (fix-forward: see `lambdaValueReads`).
+            //
+            // fix #9372 (§28.9 / §28.11, v0.359): the DictionaryEntry-KEY
+            // walk's THIRD relaxation — the capture itself is not an escape
+            // for that walk. The capture CELL holds the entry BY VALUE and
+            // the cell's own free discharges the rebuilt Key (#4165's
+            // `dictEntryKeyReleaseDeferred`, #9252's owner-scope arm), so
+            // the cell is a DISCIPLINED alias of the local's slot rather
+            // than an unowned one: the Key's single +1 has exactly one
+            // discharge point, and the local's own scope-end release is
+            // declined for a captured local (#3720's documented trade-off).
+            // WITHOUT this relaxation the capture taints the local and the
+            // reassignment's DISPLACED Key — the one the reassignment
+            // overwrites in BOTH the slot and the cell — has no discharge
+            // point at all (MEASURED: 35 B per iteration on the issue's own
+            // repro). Gated on `captureNonEscaping(target)` — the local is
+            // captured ONLY by non-escaping closures — so the cell's free
+            // really is the discharge point, and on `dictEntryKeyReassignMode`
+            // so every other reuse of this walker keeps FINDING [1].
             if (isTargetIdent(id) &&
                 (!safeRead ||
                  (inLambda && !(lambdaReadLiftArmed() &&
-                                lambdaValueReads.count(id) != 0))))
+                                lambdaValueReads.count(id) != 0) &&
+                  !(dictEntryKeyReassignMode && captureNonEscaping &&
+                    (*captureNonEscaping)(target)))))
                 escaped = true;
             return;
         }
@@ -38151,6 +38286,49 @@ struct StringEscapeWalker {
                 // locals). Those walks leave stringReleaseMode false and fall to the
                 // `escaped = true` below.
                 if (stringReleaseMode) {
+                    expr(as->value.get(), /*safeRead=*/true);
+                    return;
+                }
+                // fix #9372 (§28.9 / §28.11, v0.359): the DictionaryEntry-KEY
+                // twin of the string-release relaxation just above. A plain
+                // `:=` reassignment of a string-keyed `DictionaryEntry<string,V>`
+                // local is NOT an escape for that walk either: the
+                // reassignment site releases the DISPLACED rebuilt Key
+                // (lowerDictEntryKeyReassign), so the slot keeps exactly one
+                // +1 on its FINAL value — the same invariant
+                // lowerStringLocalReassign maintains for a string slot, and the
+                // same one the scope-end `dictEntryKeyRelease` (the local's own
+                // slot) or the capture cell's `dictEntryKeyReleaseDeferred` free
+                // (a captured local, whose own scope-end release #3720
+                // declines) balances exactly once.
+                //
+                // WITHOUT this relaxation the reassignment taints the local
+                // and the DISPLACED Key — the one the reassignment overwrites
+                // in BOTH the slot and the capture cell — has no discharge
+                // point at all (MEASURED on the issue's own repro: 35 B per
+                // iteration, 7000 B over 200 iterations).
+                //
+                // OPT-IN via dictEntryKeyReassignMode: sound ONLY for the
+                // DictionaryEntry-KEY walk, whose reassignment site has the
+                // release-old step. Every other reuse of this walker leaves it
+                // false and falls to the `escaped = true` below.
+                if (dictEntryKeyReassignMode) {
+                    // ONLY a +1 PRODUCER RHS keeps the relaxation. The
+                    // terminal call REBUILDS the Key (a fresh `bz.string`,
+                    // refcount 1), so the new value's +1 is TRANSFERRED into
+                    // the slot and the slot keeps exactly one +1 on its
+                    // current Key — the invariant the displaced release
+                    // balances. A non-terminal RHS is a BORROW of somebody
+                    // else's Key: the slot would not own it, so releasing
+                    // the displaced value would drop a reference this frame
+                    // never took (an over-release). The conservative escape
+                    // is the safe direction there (the rebuilt Key leaks,
+                    // never a double-free).
+                    if (!dictEntryKeyTerminalRhs ||
+                        !(*dictEntryKeyTerminalRhs)(as->value.get())) {
+                        escaped = true;
+                        return;
+                    }
                     expr(as->value.get(), /*safeRead=*/true);
                     return;
                 }
@@ -52978,6 +53156,9 @@ void Emitter::collectBorrowingArrayFreeEligible(
     dictMaterializerFreeEligible_.clear();  // #1028
     groupingFreeEligible_.clear();          // #1930
     dictEntryKeyReleaseEligible_.clear();    // #3720
+    // fix #9372 (§28.9 / §28.11, v0.359): the DISPLACED-Key release set —
+    // cleared with the Key set above (same producer, same pass).
+    dictEntryKeyReassignReleaseEligible_.clear();
     dictEntryValueReleaseEligible_.clear();  // fix #6470
     setLiteralFreeEligible_.clear();        // #2142
     dictLiteralFreeEligible_.clear();       // #2143
@@ -52990,6 +53171,19 @@ void Emitter::collectBorrowingArrayFreeEligible(
     // its safe-view alias walk are handed it.
     const std::function<bool(const void*)> captureNonEscaping =
         [this](const void* d) { return captureCellFreeNonEscaping(d); };
+    // fix #9372 (§28.9 / §28.11, v0.359): the walker's +1-PRODUCER oracle —
+    // the Emitter's own `isFreshDictEntryKeyReleaseTerminalLocal` applied to an
+    // ARBITRARY expression (a reassignment's RHS) instead of to a local
+    // declaration's initializer. ONE predicate, so the answer cannot drift
+    // from the shape the scope-end `dictEntryKeyRelease` disposal is
+    // registered for.
+    const std::function<bool(const ast::Expr*)> dictEntryKeyTerminalRhs =
+        [this](const ast::Expr* e) {
+            if (!e) return false;
+            LocalDeclInitView v;
+            v.init = e;
+            return isFreshDictEntryKeyReleaseTerminalLocal(v);
+        };
     std::vector<const ast::Node*> candidates;
     std::vector<const ast::Node*> dictCandidates;  // #1028
     std::vector<const ast::Node*> groupingCandidates;  // #1930
@@ -53331,6 +53525,57 @@ void Emitter::collectBorrowingArrayFreeEligible(
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
         if (!w.escaped)
             dictEntryKeyReleaseEligible_.insert(static_cast<const void*>(ld));
+    }
+    // fix #9372 (§28.9 / §28.11, v0.359): the DISPLACED-Key release set — the
+    // locals whose rebuilt Key must be released AT THE REASSIGNMENT that
+    // overwrites it.
+    //
+    // THE DEFECT THIS SET SERVES. A string-keyed `DictionaryEntry<string,V>`
+    // local holds ONE +1 on the rebuilt Key the terminal minted (§28.11's
+    // element slot policy: the copy-out of the Key "keeps §28.9's unbounded
+    // lifetime"; §28.9: `string` is runtime-managed). A REASSIGNMENT of that
+    // local (`fe := d.Last();`) overwrites BOTH the local's storage AND the
+    // capture cell's by-value copy of the entry, so the DISPLACED Key loses
+    // its only owner: nothing releases it, and it leaks (MEASURED on the
+    // issue's own repro: 35 B — the 32 B `bz.string` header plus the 3 B
+    // "xy" payload — per iteration, 7000 B over 200 iterations).
+    //
+    // THE WALK. The SAME conservative escape walk, with the two
+    // `dictEntryKeyReassignMode` relaxations (the plain `:=` reassignment and
+    // the capture by a NON-ESCAPING closure): each of them names a place
+    // where the Key's single +1 IS discharged, so neither is an escape for
+    // this walk. The walk therefore proves what the release needs: no OTHER
+    // use of the local aliases the Key (a copy `var fe2 := fe;`, a call
+    // argument, a field store, a return — all still taint it), so the local
+    // holds the SOLE +1 on the Key it is about to displace, and releasing
+    // that Key at the reassignment is exactly-once.
+    //
+    // The `captureNonEscaping` predicate is the walker's own (#7558) non-
+    // escaping-capture oracle: `captureCellFreeNonEscaping` reads
+    // `cellFreeEligible_`, which `collectCellFreeEligible` populated
+    // immediately above this pass — so a local captured ONLY by non-escaping
+    // closures qualifies, and the capture cell's free (#4165's
+    // `dictEntryKeyReleaseDeferred`, #9252's owner-scope arm) is the
+    // discharge point for the Key the cell holds.
+    for (const ast::Node* ld : dictEntryKeyCandidates) {
+        StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
+        w.dictEntryKeyReassignMode = true;
+        w.captureNonEscaping = &captureNonEscaping;
+        w.dictEntryKeyTerminalRhs = &dictEntryKeyTerminalRhs;
+        for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
+        // The local must be CAPTURED (by non-escaping closures only — the
+        // `captureNonEscaping` oracle the walker's capture relaxation reads).
+        // That is the shape #9372 is about: the reassignment overwrites the
+        // capture CELL's copy of the entry as well as the local's, and the
+        // CELL's free is the discharge point for the Key the slot holds. A
+        // local that is NOT captured is a different defect — its scope-end
+        // release is declined for a reassigned local (#8277's shape, a
+        // different campaign), so the displaced Key there is not this lane's
+        // to discharge.
+        if (!w.escaped && captureCellFreeNonEscaping(
+                              static_cast<const void*>(ld)))
+            dictEntryKeyReassignReleaseEligible_.insert(
+                static_cast<const void*>(ld));
     }
     // fix #6470 / §28.11 (v0.338): the SAME walk, over the STRING-V candidates,
     // into the VALUE-column set. A local proven never to escape holds the

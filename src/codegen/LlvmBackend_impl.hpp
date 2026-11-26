@@ -20428,6 +20428,15 @@ private:
               // member's own declaration comment.
               dictEntryKeyReleaseEligible_(e.dictEntryKeyReleaseEligible_),
               dictEntryKeyReleaseEligibleFn_(e.dictEntryKeyReleaseEligibleFn_),
+              // fix #9372: dictEntryKeyReassignReleaseEligible_ is populated by
+              // the SAME collectBorrowingArrayFreeEligible call this scope
+              // guards, so it needs the identical save/restore protection
+              // (LANE_RULES §8's two-halves-of-one-contract rule) — see the
+              // member's own declaration comment.
+              dictEntryKeyReassignReleaseEligible_(
+                  e.dictEntryKeyReassignReleaseEligible_),
+              dictEntryKeyReassignReleaseEligibleFn_(
+                  e.dictEntryKeyReassignReleaseEligibleFn_),
               // fix #6470: dictEntryValueReleaseEligible_ is populated by the
               // SAME collectBorrowingArrayFreeEligible call this scope
               // guards, so it needs the identical save/restore protection
@@ -20467,6 +20476,10 @@ private:
                 std::move(dictEntryKeyReleaseEligible_);           // fix #3720
             e_.dictEntryKeyReleaseEligibleFn_ =
                 dictEntryKeyReleaseEligibleFn_;                    // fix #3720
+            e_.dictEntryKeyReassignReleaseEligible_ =
+                std::move(dictEntryKeyReassignReleaseEligible_);   // fix #9372
+            e_.dictEntryKeyReassignReleaseEligibleFn_ =
+                dictEntryKeyReassignReleaseEligibleFn_;            // fix #9372
             e_.dictEntryValueReleaseEligible_ =
                 std::move(dictEntryValueReleaseEligible_);          // fix #6470
             e_.dictEntryValueReleaseEligibleFn_ =
@@ -20500,6 +20513,21 @@ private:
         llvm::Function* groupingFreeEligibleFn_;
         std::unordered_set<const void*> dictEntryKeyReleaseEligible_;  // #3720
         llvm::Function* dictEntryKeyReleaseEligibleFn_;                // #3720
+        // fix #9372 (§28.9 / §28.11, v0.359): the DISPLACED-Key release set —
+        // the string-keyed `DictionaryEntry<string,V>` locals whose rebuilt
+        // Key must be released AT THE REASSIGNMENT that overwrites it (the
+        // reassignment displaces the Key in BOTH the local's slot and the
+        // capture cell's by-value copy, so the displaced Key loses its only
+        // owner). Populated by the SAME conservative escape walk
+        // `dictEntryKeyReleaseEligible_` uses, with the two
+        // `dictEntryKeyReassignMode` relaxations (the plain `:=` reassignment
+        // and the capture by a non-escaping closure — each a place where the
+        // Key's +1 IS discharged), so the walk still proves that no OTHER use
+        // aliases the Key and that the local holds the SOLE +1 on the Key it
+        // displaces. Consulted by `lowerDictEntryKeyReassign` at the
+        // reassignment site.
+        std::unordered_set<const void*> dictEntryKeyReassignReleaseEligible_;
+        llvm::Function* dictEntryKeyReassignReleaseEligibleFn_;
         std::unordered_set<const void*> dictEntryValueReleaseEligible_;    // #6470
         llvm::Function* dictEntryValueReleaseEligibleFn_;                  // #6470
         std::unordered_set<const void*> setLiteralFreeEligible_;
@@ -22886,6 +22914,28 @@ private:
     // struct field via bz_string_release, not a whole-object free).
     std::unordered_set<const void*> dictEntryKeyReleaseEligible_;
     llvm::Function* dictEntryKeyReleaseEligibleFn_ = nullptr;
+    // fix #9372 (§28.9 / §28.11, v0.359): the DISPLACED-Key release set — the
+    // string-keyed `DictionaryEntry<string,V>` locals whose rebuilt Key must
+    // be released AT THE REASSIGNMENT that overwrites it (the reassignment
+    // displaces the Key in BOTH the local's slot and the capture cell's
+    // by-value copy, so the displaced Key loses its only owner).
+    //
+    // Populated by the SAME conservative escape walk `dictEntryKeyReleaseEligible_`
+    // uses, with the two `dictEntryKeyReassignMode` relaxations (the plain
+    // `:=` reassignment and the capture by a non-escaping closure — each a
+    // place where the Key's +1 IS discharged), so the walk still proves that
+    // no OTHER use aliases the Key and that the local holds the SOLE +1 on
+    // the Key it displaces. Consulted by `lowerDictEntryKeyReassign` at the
+    // reassignment site.
+    //
+    // The scope-end `dictEntryKeyRelease` (the local's own slot) is NOT the
+    // discharge point for a CAPTURED local (#3720's documented trade-off: the
+    // StringEscapeWalker treats ANY capture as an escape), so the two sets are
+    // disjoint in practice — the cell's own free
+    // (`dictEntryKeyReleaseDeferred`, #4165 / #9252) discharges the Key the
+    // slot holds, and this set discharges the DISPLACED one.
+    std::unordered_set<const void*> dictEntryKeyReassignReleaseEligible_;
+    llvm::Function* dictEntryKeyReassignReleaseEligibleFn_ = nullptr;
     // fix #6470 / §28.11 *Collection element ownership*, stdlib §4.8 (v0.338):
     // the VALUE-column analog of dictEntryKeyReleaseEligible_ just above — the
     // same First/Last/Single/ElementAt terminal-local shape but a STRING-V
@@ -23543,6 +23593,17 @@ private:
     bool lowerStringLocalReassign(const ast::Expr& target, llvm::Value* slotAddr,
                                   llvm::Type* elemTy, llvm::Value* newVal,
                                   const ast::Expr* valueExpr);
+    // fix #9372 (§28.9 / §28.11, v0.359): the DictionaryEntry-KEY twin of
+    // lowerStringLocalReassign — release the DISPLACED rebuilt Key at a
+    // reassignment of a string-keyed `DictionaryEntry<string,V>` local, whose
+    // Key the reassignment overwrites in BOTH the local's slot and the capture
+    // cell's by-value copy. The caller keeps its own store (this helper only
+    // emits the release, which must come after the old Key is loaded and
+    // before the store overwrites it). Gated on
+    // `dictEntryKeyReassignReleaseEligible_` — the escape walk's proof that
+    // the local holds the SOLE +1 on the Key it displaces.
+    void lowerDictEntryKeyReassign(const ast::Expr& target, llvm::Value* slotAddr,
+                                   llvm::Type* elemTy, llvm::Value* newVal);
     // #2321 / §22.3 / §28.9: REASSIGNMENT through a string-typed `ref`/`out`
     // PARAMETER (the assignment is an ordinary store through the alias, not a
     // local-slot reassignment). The caller's slot owns an INDEPENDENT +1 that

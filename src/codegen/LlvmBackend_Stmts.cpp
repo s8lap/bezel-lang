@@ -2560,6 +2560,30 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 if (!handled && as->op == ":=")
                     handled = lowerValueLikeChoiceFieldStore(
                         *as->target, addr, rhs, as->value.get());
+                // fix #9372 (§28.9 / §28.11, v0.359): release the DISPLACED
+                // rebuilt Key at a reassignment of a string-keyed
+                // `DictionaryEntry<string,V>` local.
+                //
+                // A reassignment overwrites the Key in TWO places — the
+                // local's own slot AND the capture cell's by-value copy of
+                // the entry (§27.5's shared storage) — so the displaced Key
+                // loses its only owner and, without this release, leaks
+                // (MEASURED on the issue's own repro: 35 B per iteration,
+                // 7000 B over 200). The scope-end `dictEntryKeyRelease` is
+                // NOT the discharge point for a CAPTURED local (#3720's
+                // documented trade-off: the StringEscapeWalker treats ANY
+                // capture as an escape) — the capture CELL's own free
+                // discharges the Key the slot holds (#4165's
+                // `dictEntryKeyReleaseDeferred`, #9252's owner-scope arm) —
+                // so the DISPLACED Key needs its own release, here.
+                //
+                // The helper LOADS the old Key before the store overwrites it
+                // and releases it; the store itself stays the general path's
+                // (the helper does not take it over), so the guarded-boxed
+                // local's write-back to its pre-boxing slot
+                // (`syncCellToOrigSlot`) still runs.
+                if (!handled && as->op == ":=")
+                    lowerDictEntryKeyReassign(*as->target, addr, elemTy, rhs);
                 if (!handled) {
                     // fix #2960 / §8.6 / §28.9 (v0.240): drop-on-overwrite
                     // for a managed Object/interface LOCAL. The pre-pass admits
