@@ -22,13 +22,9 @@
 //   fence diagnostic TWICE — the same text, at the same line:col:
 //
 //     fence_icol_add.bzl:6:5: `.Add` through a polymorphic collection
-//     interface (IReadOnlyCollection<T> / ICollection<T> / IOwningCollection<T>
-//     / IOwningList<T>) is not yet supported in codegen (stdlib §4.1–§4.3,
-//     #853): ...
+//     interface (...) is not yet supported in codegen (... #853): ...
 //     fence_icol_add.bzl:6:5: `.Add` through a polymorphic collection
-//     interface (IReadOnlyCollection<T> / ICollection<T> / IOwningCollection<T>
-//     / IOwningList<T>) is not yet supported in codegen (stdlib §4.1–§4.3,
-//     #853): ...
+//     interface (...) is not yet supported in codegen (... #853): ...
 //
 //   The `.` spelling and `c?.Remove(8)` printed it ONCE. The program stayed
 //   REFUSED on both arms (no binary, rc != 0) — only the DUPLICATE is the
@@ -72,6 +68,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
+using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::runAot;
 
 namespace {
@@ -170,11 +167,13 @@ BEZEL_TEST(null_cond_collection_iface_fence_once_8679,
         JitResult r = runAot(kIssueReproAdd);
         const int occurrences =
             bezel::test::diagnosticMessageCount(r, needle.c_str());
-        if (!r.ran && r.stdoutText.empty() && occurrences == 1) continue;
+        if (failedAtCompileTimeWithRealLocation(r) && r.stdoutText.empty() &&
+            occurrences == 1)
+            continue;
         // Report the first iteration that is not the expected verdict, with
         // the numbers, and stop: the loop's value is the verdict's
         // STABILITY, not a count of failures.
-        BEZEL_EXPECT_FALSE(r.ran);
+        BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
         BEZEL_EXPECT_TRUE(r.stdoutText.empty());
         BEZEL_EXPECT_EQ(occurrences, 1);
         return;
