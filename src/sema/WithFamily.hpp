@@ -1,0 +1,186 @@
+#pragma once
+
+// The `with`-SOURCE family (§9.5) — the DECLARED kind of a `with` source.
+//
+// §9.5 (v0.360), verbatim: "The source expression must be **record-typed**;
+// `with` produces a copy with the named fields replaced — the original record
+// value is unchanged. A `with` expression whose source is class-typed is a
+// **compile error naming this rule** ... The discriminator is the source
+// expression's **type kind**, never the presence of `new`."
+//
+// WHY THIS TABLE EXISTS.  The `with` machinery reads the source's kind from
+// the COMPILER's own representation — the user `ast::TypeDecl` behind a
+// `TypeRef` (`TypeRef::declaration->kind`).  That answers only for a
+// USER-declared type.  The compiler models the built-in types WITHOUT a user
+// TypeDecl: each resolves to a declaration-less Named TypeRef, or to a
+// SYNTHETIC `TypeSymbol` whose `kind` bit the compiler hard-wires.  So a
+// built-in source's kind is never read from its DECLARATION — and the
+// built-in RECORDS (the spec / stdlib declare them `public record`) are
+// therefore invisible to the §9.5 machinery.
+//
+// So the kind is decided HERE, from the spec / stdlib DECLARATION, and the
+// compiler's representation never decides it.
+//
+// MAINTENANCE.  A built-in type is classified by exactly ONE of the tables
+// below — the RECORDS (§9.5 admits a record-typed source) and the CLASSES
+// (§9.5 rejects a class-typed source).  A built-in type in NEITHER table is
+// one this compiler does not model as a `with` source at all; adding one to
+// the spec means adding it here.
+
+#include <array>
+#include <span>
+#include <string_view>
+
+#include "common/BuiltinRegistry.hpp"  // isBuiltinExceptionName
+#include "sema/SpanFamily.hpp"          // isIntrinsicSpanRecord — §3.3 / §4.14 / §4.15
+#include "sema/Symbol.hpp"              // TypeSymbol
+#include "sema/TypeRef.hpp"             // TypeRef
+
+namespace bezel::sema {
+
+// The built-in names the spec / stdlib declare as `public record`.  Each name
+// below carries its declaration:
+//
+//   stdlib §4.8   `public record DictionaryEntry<K, V>(Key: K, Value: V);`
+//   spec  §31.4   `public record ExceptionInfo(TypeName: string, Message: string, StackTrace: string);`
+//   stdlib §2.15  `public record JsonOptions(Indented: bool, IndentWidth: int, AllowTrailingCommas: bool, IgnoreUnknownFields: bool, MaxDepth: int);`
+//   spec  §16.3   `public record Range<T>: IEnumerable<T>`   (stdlib §9.8)
+//   stdlib §3.3   `public record ReadOnlyStringSpan(Source: string, Start: int, Length: int);`
+//   stdlib §4.14  `public record Span<T>(Buffer: OwningBuffer<T>, Start: int, Length: int);` (+ ReadOnlySpan)
+//   stdlib §4.15  `public record ArraySpan<T>(Source: Array<T>, Start: int, Length: int);` (+ ReadOnlyArraySpan)
+//   stdlib §2.5   `public record DateTime` / `TimeSpan` / `DateOnly` / `TimeOnly`
+//   stdlib §2.6   `public record Guid`
+//   stdlib §6.1   `public record CancellationToken`
+//   stdlib §10.0  `public record IntPtr` / `UIntPtr`
+//   stdlib §10.5  `public record Ptr<T>`
+//
+// §9.5 admits a record-typed source, so EVERY name here is a source the `with`
+// copy applies to — whether or not this compiler mints that copy yet.
+inline bool isBuiltinRecordName(std::string_view n) {
+    return n == "DictionaryEntry" ||  // stdlib §4.8
+           n == "ExceptionInfo" ||     // spec §31.4
+           n == "JsonOptions" ||       // stdlib §2.15
+           n == "Range" ||             // spec §16.3 / stdlib §9.8
+           n == "Span" ||              // stdlib §4.14
+           n == "ReadOnlySpan" ||      // stdlib §4.14
+           n == "ArraySpan" ||         // stdlib §4.15
+           n == "ReadOnlyArraySpan" || // stdlib §4.15
+           n == "ReadOnlyStringSpan" ||// stdlib §3.3
+           n == "DateTime" ||          // stdlib §2.5
+           n == "TimeSpan" ||          // stdlib §2.5
+           n == "DateOnly" ||          // stdlib §2.5
+           n == "TimeOnly" ||          // stdlib §2.5
+           n == "Guid" ||              // stdlib §2.6
+           n == "CancellationToken" || // stdlib §6.1
+           n == "Ptr" ||               // stdlib §10.5
+           n == "IntPtr" ||            // stdlib §10.0
+           n == "UIntPtr";             // stdlib §10.0
+}
+
+// Is `rt` a BUILT-IN record — a record the spec / stdlib declares and the
+// compiler models WITHOUT a user TypeDecl (a declaration-less Named TypeRef, or
+// the synthetic `TypeSymbol`)?  A USER's own `record Range(...)` is a
+// DIFFERENT record: it carries a TypeDecl (or, when imported, a declaring
+// module), so it keeps the ordinary record path.
+inline bool isBuiltinRecordTypeRef(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    if (const TypeSymbol* ts = rt->declaration) {
+        // A compiler-SYNTHETIC built-in symbol: no AST, no declaring module.
+        if (ts->decl || !ts->moduleName.empty()) return false;
+        return isBuiltinRecordName(ts->name);
+    }
+    return isBuiltinRecordName(rt->headName());
+}
+
+// The built-in record's NAME — the synthetic symbol's name, or the head name
+// of a declaration-less Named TypeRef.
+inline std::string_view builtinRecordName(const TypeRef* rt) {
+    if (!rt) return {};
+    if (const TypeSymbol* ts = rt->declaration)
+        if (!ts->decl && ts->moduleName.empty()) return ts->name;
+    return rt->headName();
+}
+
+// ── The DECLARED components of the built-in records whose `with` copy the
+//    compiler mints ─────────────────────────────────────────────────────────
+
+// How a component's DECLARED type is read — §5.1's replacement-value rule
+// ("the replacement value must be assignable to the component's DECLARED
+// type") is checked against it.
+enum class BuiltinRecordComponentType {
+    String,  // `string`
+    Bool,    // `bool`
+    Int,     // `int`
+    Arg0,    // the record's FIRST type argument (`DictionaryEntry<K, V>`'s K)
+    Arg1,    // the record's SECOND type argument (`DictionaryEntry<K, V>`'s V)
+};
+
+// One DECLARED component of a built-in record: its name, the SLOT it occupies
+// in the record's runtime layout (the slot order IS the declaration order),
+// and how its declared type is read.
+struct BuiltinRecordComponent {
+    std::string_view name;
+    int slot;
+    BuiltinRecordComponentType type;
+};
+
+// stdlib §4.8 — `public record DictionaryEntry<K, V>(Key: K, Value: V);`
+// The runtime layout is `{K, V}` (LlvmBackend_Layout.cpp's Named case).
+inline constexpr std::array<BuiltinRecordComponent, 2> kDictionaryEntryComponents = {{
+    {"Key", 0, BuiltinRecordComponentType::Arg0},
+    {"Value", 1, BuiltinRecordComponentType::Arg1},
+}};
+
+// spec §31.4 — `public record ExceptionInfo(TypeName: string, Message: string,
+// StackTrace: string);`  The runtime layout is `{ptr,ptr,ptr}` — three
+// consecutive `bz_string*` (the cause-chain element the runtime writes).
+inline constexpr std::array<BuiltinRecordComponent, 3> kExceptionInfoComponents = {{
+    {"TypeName", 0, BuiltinRecordComponentType::String},
+    {"Message", 1, BuiltinRecordComponentType::String},
+    {"StackTrace", 2, BuiltinRecordComponentType::String},
+}};
+
+// stdlib §2.15 — `public record JsonOptions(Indented: bool, IndentWidth: int,
+// AllowTrailingCommas: bool, IgnoreUnknownFields: bool, MaxDepth: int);`
+// The runtime layout is `{i1,i32,i1,i1,i32}` (jsonOptionsStructType).
+inline constexpr std::array<BuiltinRecordComponent, 5> kJsonOptionsComponents = {{
+    {"Indented", 0, BuiltinRecordComponentType::Bool},
+    {"IndentWidth", 1, BuiltinRecordComponentType::Int},
+    {"AllowTrailingCommas", 2, BuiltinRecordComponentType::Bool},
+    {"IgnoreUnknownFields", 3, BuiltinRecordComponentType::Bool},
+    {"MaxDepth", 4, BuiltinRecordComponentType::Int},
+}};
+
+// The DECLARED components of the built-in record `head`; empty when `head` is
+// not a built-in record whose copy the compiler mints.
+inline std::span<const BuiltinRecordComponent> builtinRecordComponents(
+    std::string_view head) {
+    if (head == "DictionaryEntry") return kDictionaryEntryComponents;
+    if (head == "ExceptionInfo") return kExceptionInfoComponents;
+    if (head == "JsonOptions") return kJsonOptionsComponents;
+    return {};
+}
+
+// The DECLARED component `name` of the built-in record `head`; null when the
+// record declares no such component.
+inline const BuiltinRecordComponent* builtinRecordComponent(
+    std::string_view head, std::string_view name) {
+    for (const auto& c : builtinRecordComponents(head))
+        if (c.name == name) return &c;
+    return nullptr;
+}
+
+// Does the compiler mint the §9.5 copy of this built-in record's storage?
+// The intrinsic span records (stdlib §3.3 / §4.14 / §4.15 — their copy is
+// minted from the shared `{ptr source, i32 start, i32 length}` struct, see
+// sema/SpanFamily.hpp) and the three families whose runtime layout is a plain
+// struct (the components table above).  A built-in record outside those — the
+// §2.5 / §2.6 / §7.4 / §10.0 value family — has no copy yet, so a `with` over
+// it cannot be made.
+inline bool builtinRecordCopyMinted(const TypeRef* rt) {
+    if (!isBuiltinRecordTypeRef(rt)) return false;
+    return isIntrinsicSpanRecord(rt) ||
+           !builtinRecordComponents(rt->headName()).empty();
+}
+
+}  // namespace bezel::sema

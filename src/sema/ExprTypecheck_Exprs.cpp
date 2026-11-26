@@ -15,6 +15,7 @@
                                     // the §27.1 function-type identity the indexer
                                     // overload matcher compares a function-typed
                                     // index parameter with (see allParamsMatch)
+#include "sema/WithFamily.hpp"      // builtinRecordComponents — §9.5 the built-in records' DECLARED components (fix #9445)
 
 #include <cmath>
 #include <cstdlib>   // std::strtof — fix #5194 (§4.3, v0.312)
@@ -20483,6 +20484,38 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // table), so §9.5's target rule and §5.1's replacement-value rule
         // apply to them exactly as they apply to a user record's.
         const bool intrinsicSpanSrc = !srcTs && isIntrinsicSpanRecord(srcTy);
+        // fix #9445 (§9.5, v0.360): a BUILT-IN record source — a record the
+        // spec / stdlib declares and the compiler models WITHOUT a user
+        // TypeDecl — whose §9.5 copy this compiler mints.  Its DECLARED
+        // components are the table's (sema/WithFamily.hpp), so §9.5's target
+        // rule and §5.1's replacement-value rule apply to it exactly as they
+        // apply to a user record's.  The intrinsic span records are EXCLUDED
+        // here: they have their own path below (fix #9394).
+        const bool builtinRecordSrc =
+            builtinRecordCopyMinted(srcTy) && !intrinsicSpanSrc;
+        // The DECLARED type of a built-in record's component — §5.1's
+        // replacement-value rule is checked against it.
+        auto builtinRecordComponentType =
+            [&](const sema::BuiltinRecordComponent& c,
+                const TypeRef* rt) -> TypeRef* {
+            switch (c.type) {
+                case sema::BuiltinRecordComponentType::String:
+                    return ctx_.primitiveTypeRef(PrimitiveType::String);
+                case sema::BuiltinRecordComponentType::Bool:
+                    return ctx_.primitiveTypeRef(PrimitiveType::Bool);
+                case sema::BuiltinRecordComponentType::Int:
+                    return ctx_.primitiveTypeRef(PrimitiveType::Int);
+                case sema::BuiltinRecordComponentType::Arg0:
+                    return (rt && rt->genericArgs.size() > 0)
+                               ? rt->genericArgs[0]
+                               : nullptr;
+                case sema::BuiltinRecordComponentType::Arg1:
+                    return (rt && rt->genericArgs.size() > 1)
+                               ? rt->genericArgs[1]
+                               : nullptr;
+            }
+            return nullptr;
+        };
         // fix #9394 (§5.1, v0.360): the §5.1 admissibility check for an
         // intrinsic span record's `with` replacement value.  The DECLARED
         // component types (stdlib §3.3 / §4.14 / §4.15) are:
@@ -20597,6 +20630,44 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     if (ia.value) {
                         checkIntrinsicSpanWithValue(srcTy, head, slot,
                                                     ia.value.get(), valLoc);
+                    }
+                }
+                // fix #9445 (§9.5 / §5.1, v0.360): the other BUILT-IN records
+                // the compiler models without a user TypeDecl — the ones whose
+                // runtime layout is a plain struct, so the §9.5 copy is minted
+                // from the source's own slots (codegen's `lowerWith`).  Their
+                // DECLARED components are the table's, so §9.5's target rule
+                // and §5.1's replacement-value rule apply to them exactly as
+                // they apply to a user record's.
+                if (builtinRecordSrc) {
+                    const std::string_view head = srcTy->headName();
+                    const sema::BuiltinRecordComponent* comp =
+                        sema::builtinRecordComponent(head, ia.name);
+                    if (!comp) {
+                        // §9.5 / #876: the record declares no such component.
+                        ctx_.diagnostics().report(
+                            Severity::Error, valLoc,
+                            "field `" + std::string(ia.name) +
+                            "` does not exist in record `" +
+                            std::string(head) +
+                            "` — `with` targets must be positional-field "
+                            "properties, auto-properties, or public fields "
+                            "(§9.5, #876)");
+                        continue;
+                    }
+                    // §5.1 / #875: the replacement value must be assignable to
+                    // the component's DECLARED type.
+                    if (ia.value) {
+                        TypeRef* valTy = ctx_.exprType(*ia.value);
+                        TypeRef* compTy =
+                            builtinRecordComponentType(*comp, srcTy);
+                        if (valTy && compTy) {
+                            checkAssignable(
+                                valTy, compTy, valLoc,
+                                "replacement value for `" +
+                                    std::string(ia.name) + "`",
+                                ia.value.get());
+                        }
                     }
                 }
                 continue;

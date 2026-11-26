@@ -6,6 +6,7 @@
 #include "sema/EnumValues.hpp"  // enumDeclaredValues — §5.4 checked cast (#3044)
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 #include "sema/SpanFamily.hpp"  // isIntrinsicSpanRecord — §3.3 / §4.14 / §4.15 intrinsic span records (fix #9394)
+#include "sema/WithFamily.hpp"   // builtinRecordComponents — §9.5 the built-in records' DECLARED components (fix #9445)
 
 // This translation unit continues the definitions of Emitter's expression-lowering
 // member functions begun in LlvmBackend_Exprs.cpp.  It was split off mechanically
@@ -6451,6 +6452,107 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
             return wrapped;
         }
         return spanCopy;
+    }
+    // fix #9445 (§9.5, v0.360): the BUILT-IN records the compiler models
+    // WITHOUT a user TypeDecl — `DictionaryEntry<K, V>` (stdlib §4.8),
+    // `ExceptionInfo` (spec §31.4) and `JsonOptions` (stdlib §2.15).  They
+    // are RECORDS (the spec / stdlib declare them `public record`), so §9.5's
+    // copy applies to them exactly as it applies to a user record's — but the
+    // record path below keys on the user's `ast::TypeDecl`, which these have
+    // none of, so for them it never ran: the source value was returned
+    // unchanged and every init-assignment was DROPPED (the wrong-value
+    // defect #9445 reports).
+    //
+    // THE COPY. §9.5: "`with` copies field values directly; it does not
+    // invoke the record's constructor … The result has the same static type
+    // as the source."  Each of these records lowers to a plain struct whose
+    // slots ARE its DECLARED components (the slot order is the declaration
+    // order), so the copy is the source's slots with the NAMED ones
+    // replaced — no constructor is invoked.
+    if (!sema::isIntrinsicSpanRecord(rt) && sema::builtinRecordCopyMinted(rt)) {
+        llvm::Type* rtTy = lowerTypeRef(rt);
+        auto* bst = llvm::dyn_cast<llvm::StructType>(rtTy);
+        if (!bst) {
+            ctx_.diagnostics().report(
+                Severity::Error, we.source->span.begin,
+                "internal: the `with` source's built-in record type does not "
+                "lower to a struct — #9445");
+            return nullptr;
+        }
+        // A §7.4-nullable record source lowers to the tagged
+        // `{i8 hasValue, T}` carrier; the copy is built from the PAYLOAD and
+        // re-wrapped with the source's own tag (the same shape the
+        // nullable-record `with` path uses, #1273) so a null source stays
+        // null.
+        const bool nullableBuiltinRecord =
+            rt->nullable && !src->getType()->isPointerTy() &&
+            src->getType()->isStructTy() &&
+            src->getType()->getStructNumElements() == 2;
+        llvm::Value* nullableTag = nullptr;
+        llvm::Value* payload = src;
+        if (nullableBuiltinRecord) {
+            nullableTag = builder_.CreateExtractValue(src, {0u}, "with.tag");
+            payload = builder_.CreateExtractValue(src, {1u}, "with.payload");
+        }
+        // The copy: the source's own slots, with the named ones replaced.
+        llvm::Value* base = entryAlloca(bst);
+        builder_.CreateStore(payload, base);
+        for (const auto& a : we.assigns) {
+            if (!a.value) continue;
+            const sema::BuiltinRecordComponent* comp =
+                sema::builtinRecordComponent(rt->headName(), a.name);
+            // §9.5 / #876: a name the record does not declare is rejected at
+            // sema; there is no slot to store it into, so it is skipped here.
+            if (!comp) continue;
+            llvm::Value* v = lowerExpr(*a.value);
+            if (!v) {
+                // #1386: ICE — lowerExpr returned null for a with-expression
+                // field replacement value; the expression kind is not yet
+                // handled.
+                ctx_.diagnostics().report(
+                    Severity::Error, a.value->span.begin,
+                    "internal: lowerExpr returned null for with-expression "
+                    "field/property replacement value — #1386");
+                continue;
+            }
+            llvm::Value* slot =
+                builder_.CreateStructGEP(bst, base, comp->slot);
+            llvm::Type* slotTy = bst->getElementType(comp->slot);
+            // The replacement value's DECLARED type is checked at sema
+            // (§5.1), so only the WIDTH can differ here — an integer value
+            // landing in an integer slot of another width.
+            if (v->getType() != slotTy && v->getType()->isIntegerTy() &&
+                slotTy->isIntegerTy()) {
+                const unsigned vb = v->getType()->getIntegerBitWidth();
+                const unsigned sb = slotTy->getIntegerBitWidth();
+                v = sb > vb ? builder_.CreateSExt(v, slotTy)
+                            : builder_.CreateTrunc(v, slotTy);
+            } else if (v->getType() != slotTy) {
+                ctx_.diagnostics().report(
+                    Severity::Error, a.value->span.begin,
+                    "internal: the `with` replacement value for `" +
+                        std::string(comp->name) +
+                        "` does not lower to the component's declared type — "
+                        "#9445");
+                continue;
+            }
+            // A RECORD `with`-copy is a value type whose reference-typed
+            // components are borrows (§9.7: "Reference-typed fields in
+            // records are always borrows") and has no disposer — a plain
+            // store, no retain (the same treatment the user-record path
+            // gives).
+            builder_.CreateStore(v, slot);
+        }
+        llvm::Value* recCopy = builder_.CreateLoad(bst, base, "with.copy");
+        if (nullableBuiltinRecord && nullableTag) {
+            llvm::StructType* nst =
+                llvm::StructType::get(llvm_, {nullablePrimHasValTy(), bst});
+            llvm::Value* wrapped = llvm::UndefValue::get(nst);
+            wrapped = builder_.CreateInsertValue(wrapped, nullableTag, {0u});
+            wrapped = builder_.CreateInsertValue(wrapped, recCopy, {1u});
+            return wrapped;
+        }
+        return recCopy;
     }
     const sema::TypeSymbol* t = nullptr;
     if (rt && rt->kind == sema::TypeRef::Kind::Named && rt->declaration) {
