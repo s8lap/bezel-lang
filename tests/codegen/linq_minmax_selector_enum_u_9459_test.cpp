@@ -250,6 +250,9 @@ BEZEL_TEST(linq_minmax_selector_enum_u_9459,
 // The SAME shape — a SELECTOR `Min`/`Max` whose result type `U` is an ENUM —
 // but the enum declares NO `CompareTo` at all. There is then no order to
 // dispatch, and the compiler keeps the pre-fix numeric arm: the ORDINAL.
+// The enum lists NO interface: since #9398 an enum that lists
+// `IComparable<Lvl>` without declaring `CompareTo` is rejected (§10.5 /
+// §14.2 rule 4, v0.360), so the control cannot list it.
 //
 // MEASURED on the base: the program printed `True` / `False` (the ORDINAL),
 // and it prints the same with the fix.
@@ -271,7 +274,7 @@ BEZEL_TEST(linq_minmax_selector_enum_u_9459,
            enum_u_without_a_compare_to_control_keeps_the_ordinal_order) {
     const char* kNoCompareTo =
         "module M;\n"
-        "public enum Lvl: IComparable<Lvl>\n"
+        "public enum Lvl\n"
         "  Lo, Mid, Hi;\n"
         "end Lvl;\n";
     auto r = runAot(std::string(kNoCompareTo) +
