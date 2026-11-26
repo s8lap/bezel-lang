@@ -2388,6 +2388,37 @@ public:
         if (names_) return i >= required_;
         return false;
     }
+    // fix #9519 (§22.5 / §26.5 / §26.5.1, v0.360): the count of REQUIRED
+    // (non-default) formals — the index of the FIRST defaulted one, because
+    // §22.5 requires every parameter after the first defaulted parameter to
+    // have a default too ("Every parameter after the first defaulted parameter
+    // must itself have a default"), so the required formals are exactly the
+    // LEADING ones. §22.5's rule is the binding rule ("Every parameter that
+    // declares no default must be bound"); this count is that rule's arity
+    // shadow, and it reads the SAME `hasDefault` predicate the §22.5 binder
+    // (`bindArgsToParams`) runs on, so the two cannot disagree about which
+    // parameters are optional.
+    std::size_t requiredCount() const {
+        const std::size_t n = size();
+        for (std::size_t i = 0; i < n; ++i)
+            if (hasDefault(i)) return i;
+        return n;
+    }
+    // fix #9519 (§22.5, v0.360): does this formal list ADMIT a call that
+    // supplies `supplied` positional arguments? §22.5's binding admits it iff
+    // every required formal is bound and no formal is over-supplied — which,
+    // for a positional call, is exactly `requiredCount() <= supplied` (the
+    // required formals are the leading ones) and `supplied <= size()` (no
+    // argument beyond the last formal). A formal left unbound takes its
+    // declared default, so a call that omits a trailing defaulted parameter
+    // is a legal call — the same answer the ordinary member path's §22.5
+    // binder gives, and the answer the extension lookup needs (#9519: the
+    // extension path compared the FORMAL count with the SUPPLIED count, so a
+    // member declaring a default was never found when the caller omitted the
+    // argument).
+    bool admitsArity(std::size_t supplied) const {
+        return requiredCount() <= supplied && supplied <= size();
+    }
 
 private:
     const std::vector<ast::Param>* params_ = nullptr;

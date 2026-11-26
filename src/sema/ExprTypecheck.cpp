@@ -18878,6 +18878,60 @@ Symbol* ExprTC::lookupExtensionMember(
         // constraint case), matching that fix's original, unwidened scope.
         bool targetIsBuiltin =
             target && target->kind == TypeRef::Kind::Named && !target->declaration;
+        // fix #9519 (§22.6 *Defaulted-arity tie-break* / §22.5 / §26.5.1,
+        // v0.360): the block's member for THIS call.
+        //
+        // §22.6's defaulted-arity tie-break prefers "a candidate applicable
+        // WITHOUT filling any default … over a candidate that fills one or
+        // more", for the reason §22.6 states: "adding an optional parameter
+        // to an overload set must not break existing calls that were exact
+        // against the shorter signature". A block's same-name members are
+        // such an overload set. The ordinary member path resolves it with
+        // the full §22.6 pipeline (`resolveMethodOverload`'s `fillsDefault`
+        // column), but a GENERIC block's set is only FILTERED, never ranked
+        // (§26.5 step 2 defers per-block argument-type disambiguation) — so
+        // the member THIS lookup picks is the member that generic block's
+        // call resolves to. The pick therefore prefers the member that takes
+        // the call's arguments EXACTLY, so a defaulted sibling declared first
+        // cannot capture a call that was exact against the shorter signature
+        // (which is what the pre-#9519 arity filter selected, always).
+        //
+        // The two passes mirror the loop's own two filters exactly — the
+        // arity test and the free-var-constraint filter — so the picked
+        // member is always one the loop below admits, and the pick is
+        // IDENTICAL to the pre-#9519 pick wherever the pre-#9519 filter
+        // admitted a member at all: this change only ADDS the members the
+        // old filter dropped (a member that admits the call's arity only by
+        // leaving a DEFAULTED formal unbound).
+        Symbol* blockPick = nullptr;
+        if (arity >= 0) {
+            // ONE scan of the block's members: the first member that takes
+            // the call's arguments EXACTLY, else the first that admits the
+            // arity by leaving a DEFAULTED formal unbound.
+            Symbol* defaultPick = nullptr;
+            for (Symbol* m : ext->members) {
+                if (!m || m->name != name) continue;
+                auto* ms = dynamic_cast<MethodSymbol*>(m);
+                if (!ms) continue;
+                const bool exact =
+                    sema::formalParamCount(*ms) ==
+                    static_cast<std::size_t>(arity);
+                if (!exact &&
+                    !sema::FormalsView::of(*ms).admitsArity(
+                        static_cast<std::size_t>(arity)))
+                    continue;
+                if (!freeVars.empty() && !targetIsBuiltin) {
+                    if (auto* md = dynamic_cast<const ast::MethodDecl*>(
+                            ms->decl)) {
+                        if (extMethodOwnConstraintUsesFreeVar(md, freeVars))
+                            continue;
+                    }
+                }
+                if (exact) { blockPick = m; break; }
+                if (!defaultPick) defaultPick = m;
+            }
+            if (!blockPick) blockPick = defaultPick;
+        }
         for (Symbol* m : ext->members) {
             if (!m || m->name != name) continue;
             // fix #2328 (§26.5, v0.236): per-call arity filter on extension
@@ -18885,10 +18939,36 @@ Symbol* ExprTC::lookupExtensionMember(
             // PROPERTYs are bare references and exempt). Skipping a non-matching
             // member drops it from the candidate set; the per-block scan
             // continues to the next name match.
+            //
+            // fix #9519 (§22.5 / §26.5 / §26.5.1, v0.360): the filter is
+            // DEFAULT-AWARE. It used to compare the member's FORMAL count with
+            // the call's SUPPLIED count, so a member that declares a default
+            // (`method M(a: int := 0)`) was dropped from the candidate set
+            // whenever the caller OMITTED the argument — and the call was
+            // refused with a false arity diagnostic ("no extension method `M`
+            // on type `K` takes 0 argument(s)") for a member declared exactly
+            // as written. §22.5 says what the omitted argument takes: "Every
+            // parameter that declares no default must be bound" — a formal
+            // left unbound takes its declared default, so the member IS
+            // applicable. The test is therefore the §22.5 arity shadow over
+            // the SAME `FormalsView` facts the ordinary member path's binder
+            // (`bindArgsToParams`) reads — `FormalsView::admitsArity`, ONE
+            // spelling of "this formal list admits a call of this arity", so
+            // the two paths cannot drift. A call with TOO FEW arguments for a
+            // member that declares no default is still refused, exactly as
+            // before: its required formals are unbound (§22.5).
+            //
+            // `blockPick` (above) is the block's member for this call; a
+            // sibling that only fills a default never captures a call the
+            // exact-arity member takes (§22.6's defaulted-arity tie-break).
             if (arity >= 0) {
                 auto* ms = dynamic_cast<MethodSymbol*>(m);
-                if (ms && ms->params.size() != static_cast<std::size_t>(arity))
-                    continue;
+                if (ms) {
+                    if (!sema::FormalsView::of(*ms).admitsArity(
+                              static_cast<std::size_t>(arity)))
+                        continue;
+                    if (blockPick && m != blockPick) continue;
+                }
             }
             if (!freeVars.empty() && !targetIsBuiltin) {
                 // fix #3672 (§26.4/§26.5, v0.286, UNCHANGED by #4233): a
@@ -19224,6 +19304,50 @@ Symbol* ExprTC::lookupExtensionMember(
             if (i != j && moreSpecific(j, i)) { dominated = true; break; }
         }
         if (!dominated) maximal.push_back(i);
+    }
+    // fix #9519 (§22.6 *Defaulted-arity tie-break* / §26.5 rule 4, v0.360):
+    // among EQUALLY SPECIFIC candidates, a candidate that fills NO default is
+    // preferred over one that fills one or more. §22.6 states the rule and
+    // its reason: "When the applicable candidates differ in whether defaults
+    // must be filled for omitted optional parameters (§22.5), one further
+    // comparison applies before declaring ambiguity: a candidate applicable
+    // **without filling any default** is preferred over a candidate that
+    // fills one or more … This is C#'s rule, adopted with C#'s reasoning:
+    // adding an optional parameter to an overload set must not break existing
+    // calls that were exact against the shorter signature."
+    //
+    // WHY IT IS NEEDED HERE. The default-aware arity filter above admits a
+    // member whose trailing defaulted parameter the call omits — so a
+    // call can now match TWO equally-specific blocks: one that takes the
+    // argument exactly and one that fills a default for it. Without this
+    // comparison the widened filter would turn a call that resolved cleanly
+    // before into a §26.5 rule-4 ambiguity, which is a false rejection of a
+    // legal program. With it, the call keeps the member it resolved to
+    // before (the one that fills no default) — the same answer the ordinary
+    // member path's §22.6 pipeline gives (`resolveOverload`'s `fillsDefault`
+    // column), so the instance/extension paths agree.
+    //
+    // The comparison applies ONLY within the top specificity tier (§26.5 rule
+    // 3 already chose the most specific head) and ONLY at a known arity: a
+    // bare reference (`arity < 0`) has no arity to read the defaults against
+    // (§27.6 chooses it later, at the use site).
+    if (arity >= 0 && maximal.size() >= 2) {
+        std::vector<std::size_t> noDefault;
+        std::vector<std::size_t> fillsDefault;
+        for (std::size_t i : maximal) {
+            // The compiler-known stdlib §5 candidate matched the call's arity
+            // by construction (`stdlibLinqMemberMatches(name, arity)`), so it
+            // fills no default; it carries no member symbol of its own.
+            bool fills = false;
+            if (!found[i].isStandardLibraryLinq) {
+                if (auto* ms = dynamic_cast<MethodSymbol*>(found[i].member))
+                    fills = sema::formalParamCount(*ms) !=
+                            static_cast<std::size_t>(arity);
+            }
+            (fills ? fillsDefault : noDefault).push_back(i);
+        }
+        if (!noDefault.empty() && !fillsDefault.empty())
+            maximal = noDefault;
     }
     // fix #8294 (§26.5 rule 4 / §26.5.1 / §27.6, v0.355): the rule-4 tie is
     // a PER-ARITY fact — §26.5.1 ranks "the APPLICABLE candidates", and an
