@@ -101,6 +101,82 @@ inline std::string_view builtinRecordName(const TypeRef* rt) {
     return rt->headName();
 }
 
+// The built-in names the spec / stdlib declare as a CLASS (or an interface) —
+// the sources §9.5's class-source rejection covers.
+//
+// The heap-pointer built-ins (the collections, the task family, the sync
+// primitives, the serializer handles, ...) are `public class` in the stdlib,
+// and the collection / task / event / serializer faces beside them are
+// `public interface` — §9.5 rejects BOTH, since it requires a RECORD-typed
+// source.
+//
+// The built-in EXCEPTION types are `public class` (spec §31.4).
+inline bool isBuiltinClassName(std::string_view n) {
+    if (isBuiltinRecordName(n)) return false;
+    // stdlib §7.4 — `public abstract class TextWriter`.
+    if (n == "TextWriter") return true;
+    // stdlib §4.9 — `public class DrainedEntry<K, V>: IDisposable where V: class`.
+    if (n == "DrainedEntry") return true;
+    // stdlib §10.1 — `public class CString`.
+    if (n == "CString") return true;
+    // stdlib §10.2 — `public class WString`.
+    if (n == "WString") return true;
+    // stdlib §10.3 — `public class RawBytes`.
+    if (n == "RawBytes") return true;
+    // stdlib §2.13 — `public sealed class Type`.
+    if (n == "Type") return true;
+    // stdlib §3.2 — `public abstract class Encoding`.
+    if (n == "Encoding") return true;
+    // spec §31.4 — the built-in EXCEPTION types are classes.
+    if (common::isBuiltinExceptionName(n)) return true;
+    // The heap-pointer built-ins: the collections, the task family, the sync
+    // primitives, the serializer handles — `public class` in the stdlib, or
+    // the `public interface` faces beside them.
+    return common::isReservedBuiltinTypeName(n) &&
+           common::isHeapPointerReferenceBuiltin(n);
+}
+
+// The DECLARED kind of a `with` source (§9.5).
+enum class WithSourceKind {
+    Record,     // a record → the §9.5 copy is admitted
+    Class,      // a class → a compile error naming §9.5
+    Interface,  // an interface → a compile error naming §9.5
+    Enum,       // an enum → a compile error naming §10.5
+    Unknown,    // not classifiable (a type parameter, an unresolved type)
+};
+
+// The DECLARED kind of `rt`, per the spec / stdlib — never per the compiler's
+// representation of it.
+inline WithSourceKind withSourceKind(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return WithSourceKind::Unknown;
+    if (const TypeSymbol* ts = rt->declaration) {
+        // A compiler-SYNTHETIC built-in symbol (`SemaContext::builtinClassSym`)
+        // carries a hard-wired `kind` bit that does NOT always match the
+        // declaration: `Range<T>` is a record per spec §16.3, but the symbol
+        // says Class (#9447).  So the DECLARATION decides — by NAME.
+        if (!ts->decl && ts->moduleName.empty()) {
+            if (isBuiltinRecordName(ts->name)) return WithSourceKind::Record;
+            if (isBuiltinClassName(ts->name)) return WithSourceKind::Class;
+            return WithSourceKind::Unknown;
+        }
+        switch (ts->kind) {
+            case ast::TypeDeclKind::Record: return WithSourceKind::Record;
+            case ast::TypeDeclKind::Interface: return WithSourceKind::Interface;
+            case ast::TypeDeclKind::Enum: return WithSourceKind::Enum;
+            // A class, and a choice (which is not a record either, §35).
+            case ast::TypeDeclKind::Class:
+            case ast::TypeDeclKind::Choice:
+            default: return WithSourceKind::Class;
+        }
+    }
+    // A declaration-less Named TypeRef: a built-in (no user TypeDecl) or a
+    // type PARAMETER (§2.3's bare-name rule).  The NAME tells them apart.
+    const std::string_view n = rt->headName();
+    if (isBuiltinRecordName(n)) return WithSourceKind::Record;
+    if (isBuiltinClassName(n)) return WithSourceKind::Class;
+    return WithSourceKind::Unknown;
+}
+
 // ── The DECLARED components of the built-in records whose `with` copy the
 //    compiler mints ─────────────────────────────────────────────────────────
 

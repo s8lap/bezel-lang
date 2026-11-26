@@ -15,7 +15,7 @@
                                     // the §27.1 function-type identity the indexer
                                     // overload matcher compares a function-typed
                                     // index parameter with (see allParamsMatch)
-#include "sema/WithFamily.hpp"      // builtinRecordComponents — §9.5 the built-in records' DECLARED components (fix #9445)
+#include "sema/WithFamily.hpp"      // withSourceKind — §9.5 the `with` source's DECLARED kind (fix #9446)
 
 #include <cmath>
 #include <cstdlib>   // std::strtof — fix #5194 (§4.3, v0.312)
@@ -20432,8 +20432,26 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // message naming §10.5 instead of reusing the class wording.
         if (we->source) {
             if (auto* st = ctx_.exprType(*we->source)) {
-                if (st->kind == TypeRef::Kind::Named && st->declaration &&
-                    st->declaration->kind == ast::TypeDeclKind::Enum) {
+                // fix #9446 (§9.5, v0.360): the source's kind comes from the
+                // DECLARATION — the spec / stdlib — and never from the
+                // compiler's representation of the type.  A built-in CLASS
+                // source (stdlib §4's `Array<T>`, §4.14's `OwningBuffer<T>`,
+                // stdlib §3.1's `StringBuilder`, ...) has NO user TypeDecl: it
+                // resolves to a declaration-less Named TypeRef, so the gate's
+                // `declaration->kind` test never saw it and the §9.5
+                // class-source rejection never fired for ANY built-in class.
+                // `withSourceKind` (sema/WithFamily.hpp) reads the kind from
+                // the declaration instead.
+                const WithSourceKind srcKind = withSourceKind(st);
+                const bool enumSource =
+                    st->kind == TypeRef::Kind::Named && st->declaration &&
+                    st->declaration->kind == ast::TypeDeclKind::Enum;
+                const bool classSource =
+                    (st->kind == TypeRef::Kind::Named && st->declaration &&
+                     st->declaration->kind != ast::TypeDeclKind::Record) ||
+                    (st->kind == TypeRef::Kind::Named && !st->declaration &&
+                     srcKind == WithSourceKind::Class);
+                if (enumSource) {
                     ctx_.diagnostics().report(
                         Severity::Error, we->source->span.begin,
                         "`with` requires a record-typed source; this source "
@@ -20443,8 +20461,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         "properties (§10.5), so it has no possible `with` "
                         "target; construct the desired enum constant "
                         "directly instead");
-                } else if (st->kind == TypeRef::Kind::Named && st->declaration &&
-                           st->declaration->kind != ast::TypeDeclKind::Record) {
+                } else if (classSource) {
                     ctx_.diagnostics().report(
                         Severity::Error, we->source->span.begin,
                         "`with` requires a record-typed source; this source "
