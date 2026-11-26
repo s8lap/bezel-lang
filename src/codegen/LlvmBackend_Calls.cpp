@@ -6676,6 +6676,55 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             const bool relCl = argIsInlineLambda(0);
             llvm::Type* elemTy = getElemTy();
 
+            // fix #9375 (stdlib §5, spec §28.9 / §27.6, v0.360): the
+            // empty-source guard must DISCHARGE the selector's closure cell.
+            //
+            // stdlib §5: "On an **empty source**: `Sum` (both forms, §5.1's
+            // no-selector included) returns the zero of its result type …;
+            // `Min`/`Max` — selector and no-selector forms alike — and
+            // `Average` raise `InvalidOperationException` …". That guard is a
+            // THROW, and a throw LEAVES the function — so the scope-end
+            // release of the closure cell (the `emitClosureRelease` each
+            // selector arm emits at its LOOP-END) is UNREACHABLE, and the
+            // cell the call site minted — a +1 transient it SOLELY owns (fix
+            // #9012's producer discipline: the eager operators "invoke the
+            // callback during the call and retain nothing") — LEAKS.
+            //
+            // MEASURED on the base (r30-c1 @ bc729a887), with the issue's own
+            // repro (an `Array<double>` receiver and the selector
+            // `lambda(x) => x`): 64 B per throw — one `calloc`'d closure
+            // cell — and 12 864 B over 201 throws. The no-selector form
+            // (`a.Max()`), a MANUAL `throw`, and the `First` / `Single`
+            // selector forms are all leak-free on the base, so the leak is
+            // this arm's own mint/release pair.
+            //
+            // THE RELEASE IS EMITTED ON THE THROW EDGE, next to
+            // `emitGuardThrowReleasingString`'s string counterpart (§28.9 /
+            // §31.4): the guard's own block discharges the cell and THEN
+            // raises. The EVALUATION ORDER is unchanged — the selector
+            // expression is still evaluated before the empty test — so a
+            // side-effecting selector observes exactly the order it did
+            // before; only the missing discharge is added.
+            //
+            // `argIsInlineLambda(0)` is the SHARED producer predicate (fix
+            // #9012's `isPlusOneClosureProducer`): a closure arriving via a
+            // variable / field / parameter is a BORROW (its own scope-end
+            // discharge owns it) and must NOT be released here. A null
+            // closure is the no-selector form, which mints none.
+            auto emitEmptySourceThrow = [&](llvm::Value* isEmpty,
+                                            llvm::Value* closureP) {
+                auto* errBB = llvm::BasicBlock::Create(llvm_, "mm.empty",
+                                                       currentFn_);
+                auto* cont = llvm::BasicBlock::Create(llvm_, "mm.cont",
+                                                      currentFn_);
+                builder_.CreateCondBr(isEmpty, errBB, cont);
+                builder_.SetInsertPoint(errBB);
+                if (closureP && argIsInlineLambda(0))
+                    emitClosureRelease(closureP);
+                emitThrowBuiltin("InvalidOperationException");
+                builder_.SetInsertPoint(cont);
+            };
+
             // Detect decimal element type (no selector case: stdlib §5.1 T: IComparable<T>).
             llvm::StructType* decTy = decimalStructType();
             // fix #686: also handle decimal selector with nullable-decimal elements.
@@ -6791,7 +6840,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
                 llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                 llvm::Value* isEmpty = builder_.CreateICmpEQ(len, builder_.getInt64(0));
-                emitGuardThrow(isEmpty, "InvalidOperationException");
+                // fix #9375: the throw edge discharges the selector's closure
+                // cell — the loop-end release is unreachable from a throw.
+                emitEmptySourceThrow(isEmpty, closure);
                 auto* idxSlot  = entryAlloca(i64());
                 auto* accSlot  = entryAlloca(decTy);
                 auto* initSlot = entryAlloca(i1());
@@ -7710,7 +7761,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                     llvm::Value* isEmpty =
                         builder_.CreateICmpEQ(len, builder_.getInt64(0));
-                    emitGuardThrow(isEmpty, "InvalidOperationException");
+                    // fix #9375: the throw edge discharges the selector's
+                    // closure cell — the loop-end release is unreachable from
+                    // a throw.
+                    emitEmptySourceThrow(isEmpty, closureP);
                     auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
                                            {ptrTy(), i64(), i64()});
                     auto* idxSlot = entryAlloca(i64());
@@ -7902,8 +7956,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* isEmpty =
                         builder_.CreateICmpEQ(len, builder_.getInt64(0));
                     // stdlib §5's empty-source rule: `Min`/`Max` raise
-                    // `InvalidOperationException` on an empty source.
-                    emitGuardThrow(isEmpty, "InvalidOperationException");
+                    // `InvalidOperationException` on an empty source — and
+                    // fix #9375: that throw edge discharges the selector's
+                    // closure cell (the loop-end release is unreachable from
+                    // a throw).
+                    emitEmptySourceThrow(isEmpty, closureP);
                     auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
                                            {ptrTy(), i64(), i64()});
                     auto* idxSlot = entryAlloca(i64());
@@ -8114,7 +8171,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // per stdlib §5.1 (`Min`/`Max` without a selector): Min()/Max() throw
             // InvalidOperationException if the source is empty.
             llvm::Value* isEmpty = builder_.CreateICmpEQ(len, builder_.getInt64(0));
-            emitGuardThrow(isEmpty, "InvalidOperationException");
+            // fix #9375: the throw edge discharges the selector's closure
+            // cell — the loop-end release is unreachable from a throw. The
+            // no-selector form mints no closure (the value is null here).
+            emitEmptySourceThrow(isEmpty, closure);
             auto* idxSlot  = entryAlloca(i64());
             auto* accSlot  = entryAlloca(accLLTy);
             auto* initSlot = entryAlloca(i1());
