@@ -2927,6 +2927,96 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
     return arr;
 }
 
+// fix #9376 (stdlib §4.8 / §4.9, spec §28.9, v0.360): is `e` a storage place
+// — a local, a parameter, `this`, a static or a field reached only through
+// other places — so that the table it names outlives the full expression it is
+// read in, and does not die as an unbound temporary at its end? A call, a
+// `new`, a computed property or anything else that may yield a FRESH table is
+// not: a view that table owned would be freed with it at the statement's end,
+// under a query stored past it.
+bool Emitter::isDictKeysViewPlace(const ast::Expr& e) {
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
+        if (id->name == "this") return true;
+        if (localSlot(e)) return true;
+        llvm::Type* dummy = nullptr;
+        if (refParamAddr(e, dummy)) return true;
+        if (staticFieldGlobal(e)) return true;
+        sema::Symbol* sym = ctx_.exprSymbol(e);
+        return sym && (dynamic_cast<sema::FieldSymbol*>(sym) ||
+                       sema::isAutoPropertyStorageSymbol(sym, ctx_));
+    }
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        if (!ma->target) return false;
+        if (staticFieldGlobal(e)) return true;
+        sema::Symbol* sym = ctx_.exprSymbol(e);
+        if (!sym || !(dynamic_cast<sema::FieldSymbol*>(sym) ||
+                      sema::isAutoPropertyStorageSymbol(sym, ctx_)))
+            return false;
+        return isDictKeysViewPlace(*ma->target);
+    }
+    return false;
+}
+
+// fix #9376 (stdlib §4.8 / §4.9, spec §28.9, v0.360): the source of a lazy LINQ
+// chain over `d.Keys`. Returns null (and lowers nothing) unless `recvExpr` is
+// `<place>.Keys` on a `Dictionary<K,V>` (isDictKeysViewPlace); else the
+// `Array<K>` snapshot to wrap, with `*outView` the reference-counted view
+// (runtime bz_dict_keys_view_t) holding it, one reference taken for the
+// enumerator the caller builds (bz_lazy_own_source kind 4 drops it at the
+// enumerator's dispose).
+//
+// stdlib §4.9: the `Keys` view is "owned by the collection and handed out as a
+// receiver-sourced borrow ... valid while the collection lives". Pre-fix the
+// chain built a fresh snapshot and wrapped it BORROWING (bz_lazy_from_array),
+// so nothing ever freed it: the leak. Making the LAZY its only owner (the two
+// refuted attempts) released the snapshot's strings at the pipeline's dispose,
+// before a ToArray retained them and under every consumer that passes a source
+// string through (Select identity, SelectMany, Concat, Union, GroupBy's
+// groupings) — use-after-frees. The TABLE holds the snapshot instead, for its
+// whole life, and the enumerator holds it too, so a table that dies first (a
+// binding reassigned under a stored query) cannot free it under the
+// enumeration; the last holder frees it once. An unchanged table hands its
+// newest view back rather than growing a new one.
+llvm::Value* Emitter::lowerDictOwnedKeysView(const ast::Expr& recvExpr,
+                                             llvm::Value*& outView) {
+    outView = nullptr;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&recvExpr);
+    if (!ma || !ma->target || ma->member != "Keys") return nullptr;
+    const sema::TypeRef* dictTy = ctx_.exprType(*ma->target);
+    if (!isDictTypeName(dictTy)) return nullptr;
+    if (!isDictKeysViewPlace(*ma->target)) return nullptr;
+    llvm::Value* dictObj = lowerExpr(*ma->target);
+    if (!dictObj) return nullptr;
+    const bool strKeys =
+        genericBackingType(dictTy, 0, /*isSet=*/false, nullptr) == nullptr;
+    auto* acquireFn =
+        declareC("bz_dict_keys_view_acquire", ptrTy(), {ptrTy()});
+    llvm::Value* cached =
+        builder_.CreateCall(acquireFn, {dictObj}, "dkv.cached");
+    llvm::BasicBlock* hitFrom = builder_.GetInsertBlock();
+    auto* buildBB = llvm::BasicBlock::Create(llvm_, "dkv.build", currentFn_);
+    auto* joinBB  = llvm::BasicBlock::Create(llvm_, "dkv.join", currentFn_);
+    builder_.CreateCondBr(builder_.CreateIsNull(cached), buildBB, joinBB);
+    builder_.SetInsertPoint(buildBB);
+    llvm::Value* snap =
+        emitDictKeysSnapshot(dictObj, dictTy, ctx_.exprType(recvExpr));
+    if (!snap) return nullptr;
+    auto* adoptFn = declareC("bz_dict_keys_view_adopt", ptrTy(),
+                             {ptrTy(), ptrTy(), i32()});
+    llvm::Value* adopted = builder_.CreateCall(
+        adoptFn, {dictObj, snap, builder_.getInt32(strKeys ? 1 : 0)},
+        "dkv.adopt");
+    llvm::BasicBlock* buildEnd = builder_.GetInsertBlock();
+    builder_.CreateBr(joinBB);
+    builder_.SetInsertPoint(joinBB);
+    auto* phi = builder_.CreatePHI(ptrTy(), 2, "dkv.view");
+    phi->addIncoming(cached, hitFrom);
+    phi->addIncoming(adopted, buildEnd);
+    outView = phi;
+    auto* arrayFn = declareC("bz_dict_keys_view_array", ptrTy(), {ptrTy()});
+    return builder_.CreateCall(arrayFn, {phi}, "dkv.arr");
+}
+
 llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
                                             sema::TypeRef*& elemRef,
                                             bool ownFreshGroupings,
@@ -3067,7 +3157,13 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
                                 {node});
         return node;
     }
-    llvm::Value* recv = lowerExpr(recvExpr);
+    // fix #9376: a `<place>.Keys` source is the table's own view (see
+    // lowerDictOwnedKeysView); it is borrowed like any named collection, so it
+    // is never surfaced through `outRecvArr` for a caller to reclaim.
+    llvm::Value* keysView = nullptr;
+    llvm::Value* recv = lowerDictOwnedKeysView(recvExpr, keysView);
+    const bool recvIsTableOwnedView = recv != nullptr;
+    if (!recv) recv = lowerExpr(recvExpr);
     if (!recv) return nullptr;
     // stdlib §5 (#755): an `IGrouping<TKey, T>` source. `IGrouping : IEnumerable<T>`
     // (stdlib §5's `IGrouping<TKey, T>`), so a grouping is a legal LINQ
@@ -3561,7 +3657,8 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
     // temporary. `ownSourceTemp=false` is how a caller that reclaims explicitly
     // (ToDictionary, the one site that passes this out-param) opts out; with it,
     // the out-param below is null and the runtime reclaims instead.
-    if (outRecvArr && !srcIsUnboundOwnedTemp) *outRecvArr = recv;
+    if (outRecvArr && !srcIsUnboundOwnedTemp && !recvIsTableOwnedView)
+        *outRecvArr = recv;
     llvm::Value* lazy =
         builder_.CreateCall(wrapFn, {recv, builder_.getInt64(esz)}, "lazy.src");
     // fix #8370 (stdlib §4.11 / §5, v0.355): the STACK family's lazy source
@@ -3609,6 +3706,14 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
                    recvTy->headName() == "OwningStack")) {
         auto* revFn = declareC("bz_lazy_reverse", ptrTy(), {ptrTy()});
         lazy = builder_.CreateCall(revFn, {lazy}, "lazy.src.take");
+    }
+    // fix #9376: the enumerator holds its reference on the table's Keys view
+    // until its dispose (see lowerDictOwnedKeysView).
+    if (recvIsTableOwnedView && keysView) {
+        auto* fn = declareC("bz_lazy_own_source", ptrTy(),
+                            {ptrTy(), ptrTy(), i32()});
+        return builder_.CreateCall(fn, {lazy, keysView, builder_.getInt32(4)},
+                                   "lazy.kview");
     }
     return ownWrappedSource(lazy, recv);
 }

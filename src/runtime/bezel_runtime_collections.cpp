@@ -1460,7 +1460,53 @@ struct bz_dict_t {
     // string LITERAL codegen emitted (rc sentinel, never freed); null for a
     // runtime-produced table.
     void*       type_name;
+    // fix #9376 (stdlib §4.8 / §4.9, spec §28.9, v0.360): the `Keys` view
+    // snapshots this table holds a reference on (bz_dict_keys_view_t, newest
+    // first). stdlib §4.9: "The view objects are owned by the collection and
+    // handed out as receiver-sourced borrows ... they stay valid while the
+    // collection lives". `keys_view_mod/count/order` record the table state
+    // the newest snapshot was taken from, so an unmutated table hands it back
+    // instead of growing a new one per read. Null/zero (calloc) for a table
+    // no view was ever taken of.
+    void*       keys_views;
+    int64_t     keys_view_mod;
+    int64_t     keys_view_count;
+    int64_t     keys_view_order;
 };
+
+// fix #9376: one `Keys` view snapshot (see bz_dict_t::keys_views). `arr` is
+// the `Array<K>` snapshot codegen built (the same snapshot the `d.Keys`
+// expression produces); `str_elems` is non-zero when K is `string`, whose
+// slots each hold the +1 reference the decode minted. `refs` counts its
+// holders: the table (until the table is freed) and each lazy enumerator
+// whose source it is (until that enumerator is disposed). The last holder to
+// let go frees it, so neither can strand the other.
+//
+// `orphaned` is set when the TABLE lets go while another holder still has
+// the view — only reachable when the table dies under a live enumeration
+// (its binding reassigned under a stored query). §4.9 bounds the view's
+// lifetime by the table's, so an element a consumer copied out of it without
+// a reference of its own is valid exactly while the TABLE lives; once the
+// table has gone first nobody can say when the last such copy dies, so the
+// last holder then frees the snapshot but leaves its strings unreleased (the
+// bounded pre-#9376 leak, never a dangling read).
+struct bz_dict_keys_view_t {
+    bz_dict_keys_view_t* next;
+    void*                arr;
+    int64_t              refs;
+    int32_t              str_elems;
+    int32_t              orphaned;
+};
+
+// The views are read and adopted from whichever thread reads `d.Keys`; one
+// mutex keeps the list consistent (never destroyed, as bz_coown_mutex).
+static std::mutex& bz_dict_keys_view_mutex() {
+    alignas(std::mutex) static unsigned char buf[sizeof(std::mutex)];
+    static std::mutex* m = new (buf) std::mutex();
+    return *m;
+}
+
+static void bz_dict_free_keys_views(bz_dict_t* d);  // defined below
 
 // fix #4499 (spec §4.6 / §8.3, v0.306): read one code point out of a stored
 // string key's raw buffer at code-point index `i`, honouring the key's storage
@@ -1716,6 +1762,7 @@ void bz_dict_free(void* dp, void (*dispose_val)(void*)) {
     }
     free(d->buckets);
     free(d->order);  // issue #622: release the insertion-order tracking array
+    bz_dict_free_keys_views(d);  // fix #9376: the views die with the table
     free(d);
 }
 
@@ -1743,7 +1790,135 @@ void bz_dict_mark_disposed(void* dp, void (*dispose_val)(void*)) {
     d->order = nullptr;
     d->order_count = 0;
     d->disposed = 1;
+    bz_dict_free_keys_views(d);  // fix #9376: the views die with the table
     // Do NOT free(d) — header stays alive for the disposed-flag guard.
+}
+
+// fix #9376 (stdlib §4.8 / §4.9, spec §28.9 / §28.11, v0.360): the `Keys`
+// view a lazy LINQ chain reads.
+//
+// THE DEFECT. `d.Keys.Take(1)` (and Where/Select/Skip/Concat/GroupBy/...)
+// built a FRESH `Array<K>` snapshot for the source — a header, a backing
+// store and, for a string K, one +1 string per key — and wrapped it with the
+// BORROWING `bz_lazy_from_array`. Nothing owned the snapshot, so every read
+// leaked it (the 96-byte calloc is its `bz_array_t` header). Two earlier
+// attempts made the LAZY the sole owner and released the strings at the
+// pipeline's dispose, which turned the leak into use-after-frees: a drain
+// retains its elements only AFTER the dispose (ToArray), and a GroupBy's
+// groupings, a SelectMany or a Concat/Union branch pass the source's own
+// strings through without taking a reference.
+//
+// THE RULE. stdlib §4.9 (and §4.8 by reference): the views "are owned by the
+// collection and handed out as receiver-sourced borrows ... they stay valid
+// while the collection lives". So the TABLE holds the snapshot for its whole
+// life: every pointer any consumer copied out of it stays valid as long as
+// §4.9 says the view does, whatever the consumer is. The enumerator built
+// over the view ALSO holds it, until its dispose, so a table that dies first
+// (its binding reassigned under a stored query) cannot free it under a live
+// enumeration. Each holder releases exactly once, and the last frees the
+// snapshot and its `string` Keys (§28.9).
+//
+// REUSE. A table that has not changed since its newest snapshot hands the
+// same snapshot back, so reading `d.Keys` in a loop does not grow the list.
+// "Not changed" is the structural-modification epoch AND the live / ordered
+// populations, so a key-set change that some mutator failed to count as a
+// modification still forces a fresh snapshot. A snapshot superseded by a
+// mutation keeps the table's reference until the table is freed: an element
+// a consumer copied out of it (a lent grouping, a ToArray result before its
+// retain) stays valid exactly as long as §4.9 promises.
+
+static void bz_dict_keys_view_unref_locked(bz_dict_keys_view_t* v,
+                                           bz_dict_keys_view_t** dead) {
+    if (--v->refs == 0) { v->next = *dead; *dead = v; }
+}
+
+static void bz_dict_keys_view_free_dead(bz_dict_keys_view_t* v) {
+    while (v) {
+        bz_dict_keys_view_t* next = v->next;
+        bz_array_free(v->arr, (v->str_elems && !v->orphaned)
+                                  ? bz_string_release : nullptr);
+        free(v);
+        v = next;
+    }
+}
+
+// The table's newest view, with a reference taken for the caller, while the
+// table is unchanged since it was taken; else null (the caller builds one).
+extern "C" void* bz_dict_keys_view_acquire(void* dp) {
+    auto* d = (bz_dict_t*)dp;
+    if (!d) return nullptr;
+    std::lock_guard<std::mutex> lk(bz_dict_keys_view_mutex());
+    auto* v = (bz_dict_keys_view_t*)d->keys_views;
+    if (!v || d->disposed) return nullptr;
+    if (d->keys_view_mod != d->mod_count || d->keys_view_count != d->count ||
+        d->keys_view_order != d->order_count)
+        return nullptr;
+    v->refs++;
+    return v;
+}
+
+// Wrap a freshly built snapshot `arr` as a view: one reference for the
+// caller and, unless the table is null or quarantined, one for the table
+// `dp`, which also makes it the table's newest view.
+extern "C" void* bz_dict_keys_view_adopt(void* dp, void* arr,
+                                         int32_t str_elems) {
+    auto* d = (bz_dict_t*)dp;
+    auto* v = (bz_dict_keys_view_t*)calloc(1, sizeof(bz_dict_keys_view_t));
+    if (!v) bz_alloc_fail("Dictionary<K,V> Keys view");
+    v->arr = arr;
+    v->str_elems = str_elems;
+    v->refs = 1;
+    if (!d) return v;
+    std::lock_guard<std::mutex> lk(bz_dict_keys_view_mutex());
+    if (d->disposed) return v;
+    v->refs++;
+    v->next = (bz_dict_keys_view_t*)d->keys_views;
+    d->keys_views = v;
+    d->keys_view_mod = d->mod_count;
+    d->keys_view_count = d->count;
+    d->keys_view_order = d->order_count;
+    return v;
+}
+
+// The `Array<K>` snapshot a view wraps.
+extern "C" void* bz_dict_keys_view_array(void* vp) {
+    return vp ? ((bz_dict_keys_view_t*)vp)->arr : nullptr;
+}
+
+// Take one more reference on a view the caller already holds one on.
+static void bz_dict_keys_view_retain(void* vp) {
+    if (!vp) return;
+    std::lock_guard<std::mutex> lk(bz_dict_keys_view_mutex());
+    ((bz_dict_keys_view_t*)vp)->refs++;
+}
+
+// Drop the caller's reference (an enumerator's, at its dispose).
+extern "C" void bz_dict_keys_view_release(void* vp) {
+    if (!vp) return;
+    bz_dict_keys_view_t* dead = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(bz_dict_keys_view_mutex());
+        bz_dict_keys_view_unref_locked((bz_dict_keys_view_t*)vp, &dead);
+    }
+    bz_dict_keys_view_free_dead(dead);
+}
+
+// Drop the table's reference on each of its views (the table is being freed
+// or quarantined).
+static void bz_dict_free_keys_views(bz_dict_t* d) {
+    bz_dict_keys_view_t* dead = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(bz_dict_keys_view_mutex());
+        auto* v = (bz_dict_keys_view_t*)d->keys_views;
+        d->keys_views = nullptr;
+        while (v) {
+            bz_dict_keys_view_t* next = v->next;
+            if (v->refs > 1) v->orphaned = 1;  // another holder outlives us
+            bz_dict_keys_view_unref_locked(v, &dead);
+            v = next;
+        }
+    }
+    bz_dict_keys_view_free_dead(dead);
 }
 
 // §28.2 v0.135 / issue #627: return non-zero if the dict has been disposed
@@ -3521,7 +3696,9 @@ struct bz_lazy_t {
     // source built and owns, freed with a null element disposer above); a
     // `bz_lazy_t` may hold both — a Dictionary receiver owns both its own table
     // and the entry array materialized from it. Set only by bz_lazy_own_source,
-    // which codegen calls under the unbound-temporary gate.
+    // which codegen calls under the unbound-temporary gate — or, kind 4 (fix
+    // #9376), this source's reference on a Dictionary's `Keys` view
+    // (bz_dict_keys_view_t, released by bz_dict_keys_view_release).
     int32_t own_src_kind;
     void*   owned_src;
 };
@@ -3615,9 +3792,14 @@ static void    bz_lazy_release_parts(bz_lazy_t* e) {
     // its own table and the entry array materialized from it, and the entry
     // array's slots are COPIES of the table's key/value bytes, so releasing the
     // copy first cannot dangle the table (which the runtime free below owns).
+    //
+    // fix #9376: kind 4 is not a temporary but this source's reference on a
+    // table's `Keys` view (bz_dict_keys_view_t); dropping it frees the view
+    // only when the table has already let go of it.
     if (e->own_src_kind && e->owned_src) {
         if (e->own_src_kind == 2)      bz_llist_free(e->owned_src, nullptr);
         else if (e->own_src_kind == 3) bz_dict_free(e->owned_src, nullptr);
+        else if (e->own_src_kind == 4) bz_dict_keys_view_release(e->owned_src);
         else                           bz_array_free(e->owned_src, nullptr);
         e->owned_src = nullptr;
         e->own_src_kind = 0;
@@ -3808,7 +3990,7 @@ extern "C" void* bz_lazy_from_set(void* set, int64_t esz) {
 extern "C" void* bz_lazy_own_source(void* lazy, void* src, int32_t kind) {
     auto* e = (bz_lazy_t*)lazy;
     if (!e || !src) return lazy;
-    if (kind < 1 || kind > 3) return lazy;
+    if (kind < 1 || kind > 4) return lazy;  // 4: fix #9376 Keys view ref
     if (e->own_src_kind) return lazy;
     e->owned_src = src;
     e->own_src_kind = kind;
@@ -3917,6 +4099,15 @@ struct bz_grouping_t {
     void*    elements;  // bz_array_t*
     int64_t  key_esz;
     void*    key_data;  // malloc'd key_esz bytes
+    // fix #9376 (stdlib §4.9 / §5, spec §28.9, v0.360): the Dictionary `Keys`
+    // views (bz_dict_keys_view_t) this grouping's elements were copied out
+    // of, one reference each. A grouping's elements are BORROWED copies of the
+    // source's slots (no reference taken), and the grouping outlives the
+    // source enumerator its drain disposed, so it keeps those views alive
+    // itself rather than relying on the enumerator. Null for every other
+    // source.
+    void**   pins;
+    int32_t  npins;
 };
 
 static bz_grouping_t* bz_grouping_alloc(int64_t val_esz, int64_t key_esz,
@@ -3951,7 +4142,20 @@ extern "C" void bz_grouping_free(void* grp) {
     auto* g = (bz_grouping_t*)grp;
     bz_array_free(g->elements, nullptr);
     free(g->key_data);
+    for (int32_t i = 0; i < g->npins; ++i)  // fix #9376
+        bz_dict_keys_view_release(g->pins[i]);
+    free(g->pins);
     free(g);
+}
+
+// fix #9376: collect the `Keys` views (bz_lazy_own_source kind 4) an
+// enumerator tree reads, through its `up` / `down` sources.
+static void bz_lazy_collect_keys_views(bz_lazy_t* e,
+                                       std::vector<void*>& out) {
+    for (; e; e = e->up) {
+        if (e->own_src_kind == 4 && e->owned_src) out.push_back(e->owned_src);
+        if (e->down) bz_lazy_collect_keys_views(e->down, out);
+    }
 }
 
 // bz_groupby_to_array: materialize a lazy source, group by key, return an
@@ -3969,6 +4173,9 @@ extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
     auto  key_eq = (bz_eq_fn)key_eq_ptr;
     auto  key_fn = (key_fn_t)key_fn_ptr;
     auto* e = (bz_lazy_t*)lazy;
+    // fix #9376: the Keys views the source reads; each grouping pins them.
+    std::vector<void*> kviews;
+    bz_lazy_collect_keys_views(e, kviews);
     // Outer array holds bz_grouping_t* pointers.
     void* groups = bz_array_alloc(sizeof(void*), 4);
     void* key_buf = malloc((size_t)key_esz);
@@ -3982,6 +4189,14 @@ extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
                        : memcmp(g->key_data, key, (size_t)key_esz) == 0) return g;
         }
         auto* g = bz_grouping_alloc(val_esz, key_esz, key);
+        if (!kviews.empty()) {
+            g->pins = (void**)malloc(kviews.size() * sizeof(void*));
+            if (!g->pins) bz_alloc_fail("IGrouping view pins");
+            for (void* v : kviews) {
+                bz_dict_keys_view_retain(v);
+                g->pins[g->npins++] = v;
+            }
+        }
         bz_array_add(groups, &g, sizeof(void*));
         return g;
     };

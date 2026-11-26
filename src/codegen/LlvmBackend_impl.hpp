@@ -29948,6 +29948,19 @@ private:
                                        llvm::Value** outRecvArr = nullptr,
                                        bool ownSourceTemp = true);
 
+    // fix #9376 (stdlib §4.8 / §4.9, v0.360): a lazy LINQ source `<place>.Keys`
+    // on a Dictionary reads the table's reference-counted Keys view (runtime
+    // bz_dict_keys_view_acquire / _adopt; `outView` is the view, for the
+    // enumerator's own reference) instead of an unowned fresh snapshot. Null
+    // when `recvExpr` is not that shape. `emitDictKeysSnapshot` builds the
+    // `Array<K>` snapshot `d.Keys` yields (LlvmBackend_Exprs.cpp).
+    bool isDictKeysViewPlace(const ast::Expr& e);
+    llvm::Value* lowerDictOwnedKeysView(const ast::Expr& recvExpr,
+                                        llvm::Value*& outView);
+    llvm::Value* emitDictKeysSnapshot(llvm::Value* dictObj,
+                                      const sema::TypeRef* dictTy,
+                                      const sema::TypeRef* keysTy);
+
     // stdlib §5 (#651/#752): materialize a `GroupBy(keySelector)` call into an
     // owned `Array<IGrouping<TKey, T>>` (a bz_array_t* of bz_grouping_t*
     // pointers) via bz_groupby_to_array. `srcCall` is the GroupBy CallExpr

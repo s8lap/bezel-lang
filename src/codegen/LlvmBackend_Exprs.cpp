@@ -945,6 +945,142 @@ llvm::Value* Emitter::emitExcSupersededChainBorrow(llvm::Value* excObj) {
         "exc.superseded");
 }
 
+// fix #571 / §4.8: the `Dictionary<K,V>.Keys` snapshot — a fresh `Array<K>` of
+// every key, in iteration order — built from the already-lowered table
+// `dictObj` (`dictTy` its type, `keysTy` the `Keys` expression's type). Split
+// out of `lowerExprInner`'s `Keys` arm (fix #9376) so the lazy LINQ source can
+// build the SAME snapshot for a table-owned view (`lowerDictOwnedKeysView`,
+// LlvmBackend_Calls3.cpp) without lowering the table expression twice.
+llvm::Value* Emitter::emitDictKeysSnapshot(llvm::Value* dictObj,
+                                           const sema::TypeRef* dictTy,
+                                           const sema::TypeRef* keysTy) {
+
+    // Determine key type and whether it routes through the generic table.
+    const sema::TypeRef* genKeyTy =
+        genericBackingType(dictTy, 0, /*isSet=*/false, nullptr);
+
+    if (genKeyTy) {
+        // fix #571 / §4.8: non-string key — use bz_dict_keys_gen.
+        // bz_dict_keys_gen returns a malloc'd void** array of `n`
+        // pointers, each a malloc'd copy of one key's raw bytes.
+        // Load each key with genKeyTy's LLVM type, store into the
+        // result Array<K> — mirrors emitGenericKeyTableFor (Stmts.cpp)
+        // and the Values expression handler above.
+        llvm::Type* keyLlvm = lowerTypeRef(genKeyTy);
+        if (!keyLlvm) return nullptr;
+        int64_t esz = collectionElemSize(keysTy);
+
+        auto* keysOutSlot = entryAlloca(ptrTy());
+        auto* cntSlot     = entryAlloca(i64());
+        auto* keysFn = declareC("bz_dict_keys_gen",
+                                llvm::Type::getVoidTy(llvm_),
+                                {ptrTy(), ptrTy(), ptrTy()});
+        builder_.CreateCall(keysFn, {dictObj, keysOutSlot, cntSlot});
+        llvm::Value* keysArr = builder_.CreateLoad(ptrTy(), keysOutSlot);
+        llvm::Value* cnt     = builder_.CreateLoad(i64(), cntSlot);
+        auto* freeFn = declareC("free",
+                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* allocFn = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
+        llvm::Value* result =
+            builder_.CreateCall(allocFn,
+                                {builder_.getInt64(esz), cnt}, "dk.arr");
+        auto* addFn = declareC("bz_array_add",
+                               llvm::Type::getVoidTy(llvm_),
+                               {ptrTy(), ptrTy(), i64()});
+
+        auto* idxSlot = entryAlloca(i64());
+        builder_.CreateStore(builder_.getInt64(0), idxSlot);
+        auto* condBB = llvm::BasicBlock::Create(llvm_, "dk2.c", currentFn_);
+        auto* bodyBB = llvm::BasicBlock::Create(llvm_, "dk2.b", currentFn_);
+        auto* endBB  = llvm::BasicBlock::Create(llvm_, "dk2.e", currentFn_);
+        builder_.CreateBr(condBB);
+
+        builder_.SetInsertPoint(condBB);
+        llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
+        builder_.CreateCondBr(
+            builder_.CreateICmpSLT(idx, cnt), bodyBB, endBB);
+
+        builder_.SetInsertPoint(bodyBB);
+        llvm::Value* idxB    = builder_.CreateLoad(i64(), idxSlot);
+        llvm::Value* kpPtr   = builder_.CreateGEP(ptrTy(), keysArr, idxB);
+        llvm::Value* keyPtr  = builder_.CreateLoad(ptrTy(), kpPtr);
+        // Load the key value from its raw-bytes copy (mirrors
+        // emitGenericKeyTableFor: CreateLoad(elemTy, keyPtr)).
+        llvm::Value* keyVal  = builder_.CreateLoad(keyLlvm, keyPtr,
+                                                   "dk2.kv");
+        llvm::AllocaInst* keySlot = entryAlloca(keyLlvm);
+        builder_.CreateStore(keyVal, keySlot);
+        builder_.CreateCall(addFn,
+                            {result, keySlot, builder_.getInt64(esz)});
+        // Free this iteration's key-bytes copy (mirrors lowerDictKeysFor
+        // and emitGenericKeyTableFor).
+        builder_.CreateCall(freeFn, {keyPtr});
+        builder_.CreateStore(
+            builder_.CreateAdd(idxB, builder_.getInt64(1)), idxSlot);
+        builder_.CreateBr(condBB);
+
+        builder_.SetInsertPoint(endBB);
+        builder_.CreateCall(freeFn, {keysArr});
+        return result;
+    }
+
+    // String keys: existing bz_dict_keys_str path (unchanged).
+    auto* keysOutSlot = entryAlloca(ptrTy());
+    auto* lensOutSlot = entryAlloca(ptrTy());
+    auto* widsOutSlot = entryAlloca(ptrTy());   // fix #4499
+    auto* cntSlot2 = entryAlloca(i64());
+    auto* keysFn2 = declareC("bz_dict_keys_str", llvm::Type::getVoidTy(llvm_),
+        {ptrTy(), ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+    builder_.CreateCall(keysFn2, {dictObj, keysOutSlot, lensOutSlot,
+                                  widsOutSlot, cntSlot2});
+    llvm::Value* keysArr = builder_.CreateLoad(ptrTy(), keysOutSlot);
+    llvm::Value* lensArr = builder_.CreateLoad(ptrTy(), lensOutSlot);
+    llvm::Value* widsArr = builder_.CreateLoad(ptrTy(), widsOutSlot);
+    llvm::Value* cnt2 = builder_.CreateLoad(i64(), cntSlot2);
+    auto* allocFn2 = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
+    llvm::Value* result2 = builder_.CreateCall(allocFn2,
+        {builder_.getInt64(8), cnt2});
+    auto* addFn2 = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                            {ptrTy(), ptrTy(), i64()});
+    auto* idxSlot3 = entryAlloca(i64());
+    builder_.CreateStore(builder_.getInt64(0), idxSlot3);
+    auto* condBB2b = llvm::BasicBlock::Create(llvm_, "ks2.c", currentFn_);
+    auto* bodyBB2b = llvm::BasicBlock::Create(llvm_, "ks2.b", currentFn_);
+    auto* endBB2b  = llvm::BasicBlock::Create(llvm_, "ks2.e", currentFn_);
+    builder_.CreateBr(condBB2b);
+    builder_.SetInsertPoint(condBB2b);
+    llvm::Value* idx3 = builder_.CreateLoad(i64(), idxSlot3);
+    builder_.CreateCondBr(builder_.CreateICmpSLT(idx3, cnt2), bodyBB2b, endBB2b);
+    builder_.SetInsertPoint(bodyBB2b);
+    // fix #4499: this arm carried a FOURTH hand-written copy of the
+    // raw-bytes → bz_string decode, and it was the copy that
+    // hard-coded width 1 and `lens[i]` BYTES. Route it through the
+    // one shared decoder (narrow #3717's helper) so the width rule
+    // is stated once. The decode produces a fresh +1 string (a COPY of
+    // the snapshot's bytes), so the snapshot's own blob is the caller's
+    // to free (see decodeDictStringKeyAt).
+    //
+    // fix #9376 (§28.9, v0.360): and this site never freed it — nor the
+    // three snapshot spines below — so every `d.Keys` read leaked one blob
+    // per key plus the spines, whatever consumed the result. Free them as
+    // lowerDictKeysFor (the for-in over `Keys`) and the generic-key arm
+    // above do: the blob once its key is decoded, the spines at the end.
+    auto dk3 = decodeDictStringKeyAt(keysArr, lensArr, widsArr, idx3);
+    llvm::Value* strObj3 = dk3.first;
+    auto* slotK2 = entryAlloca(ptrTy());
+    builder_.CreateStore(strObj3, slotK2);
+    builder_.CreateCall(addFn2, {result2, slotK2, builder_.getInt64(8)});
+    auto* freeFn2 = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    builder_.CreateCall(freeFn2, {dk3.second});
+    builder_.CreateStore(builder_.CreateAdd(idx3, builder_.getInt64(1)), idxSlot3);
+    builder_.CreateBr(condBB2b);
+    builder_.SetInsertPoint(endBB2b);
+    builder_.CreateCall(freeFn2, {keysArr});
+    builder_.CreateCall(freeFn2, {lensArr});
+    builder_.CreateCall(freeFn2, {widsArr});
+    return result2;
+}
+
 llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     diverged_ = false;  // CG40: cleared per expression; a `throw` sets it
     // §27.6 (v0.184, #1758): inside a primitive-intrinsic thunk body, a synthetic
@@ -10153,120 +10289,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (isDictTypeName(tt)) {
                 llvm::Value* dictObj = lowerExpr(*ma->target);
                 if (!dictObj) return nullptr;
-
-                // Determine key type and whether it routes through the generic table.
-                const sema::TypeRef* genKeyTy =
-                    genericBackingType(tt, 0, /*isSet=*/false, nullptr);
-
-                if (genKeyTy) {
-                    // fix #571 / §4.8: non-string key — use bz_dict_keys_gen.
-                    // bz_dict_keys_gen returns a malloc'd void** array of `n`
-                    // pointers, each a malloc'd copy of one key's raw bytes.
-                    // Load each key with genKeyTy's LLVM type, store into the
-                    // result Array<K> — mirrors emitGenericKeyTableFor (Stmts.cpp)
-                    // and the Values expression handler above.
-                    llvm::Type* keyLlvm = lowerTypeRef(genKeyTy);
-                    if (!keyLlvm) return nullptr;
-                    int64_t esz = collectionElemSize(ctx_.exprType(e));
-
-                    auto* keysOutSlot = entryAlloca(ptrTy());
-                    auto* cntSlot     = entryAlloca(i64());
-                    auto* keysFn = declareC("bz_dict_keys_gen",
-                                            llvm::Type::getVoidTy(llvm_),
-                                            {ptrTy(), ptrTy(), ptrTy()});
-                    builder_.CreateCall(keysFn, {dictObj, keysOutSlot, cntSlot});
-                    llvm::Value* keysArr = builder_.CreateLoad(ptrTy(), keysOutSlot);
-                    llvm::Value* cnt     = builder_.CreateLoad(i64(), cntSlot);
-                    auto* freeFn = declareC("free",
-                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
-                    auto* allocFn = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
-                    llvm::Value* result =
-                        builder_.CreateCall(allocFn,
-                                            {builder_.getInt64(esz), cnt}, "dk.arr");
-                    auto* addFn = declareC("bz_array_add",
-                                           llvm::Type::getVoidTy(llvm_),
-                                           {ptrTy(), ptrTy(), i64()});
-
-                    auto* idxSlot = entryAlloca(i64());
-                    builder_.CreateStore(builder_.getInt64(0), idxSlot);
-                    auto* condBB = llvm::BasicBlock::Create(llvm_, "dk2.c", currentFn_);
-                    auto* bodyBB = llvm::BasicBlock::Create(llvm_, "dk2.b", currentFn_);
-                    auto* endBB  = llvm::BasicBlock::Create(llvm_, "dk2.e", currentFn_);
-                    builder_.CreateBr(condBB);
-
-                    builder_.SetInsertPoint(condBB);
-                    llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
-                    builder_.CreateCondBr(
-                        builder_.CreateICmpSLT(idx, cnt), bodyBB, endBB);
-
-                    builder_.SetInsertPoint(bodyBB);
-                    llvm::Value* idxB    = builder_.CreateLoad(i64(), idxSlot);
-                    llvm::Value* kpPtr   = builder_.CreateGEP(ptrTy(), keysArr, idxB);
-                    llvm::Value* keyPtr  = builder_.CreateLoad(ptrTy(), kpPtr);
-                    // Load the key value from its raw-bytes copy (mirrors
-                    // emitGenericKeyTableFor: CreateLoad(elemTy, keyPtr)).
-                    llvm::Value* keyVal  = builder_.CreateLoad(keyLlvm, keyPtr,
-                                                               "dk2.kv");
-                    llvm::AllocaInst* keySlot = entryAlloca(keyLlvm);
-                    builder_.CreateStore(keyVal, keySlot);
-                    builder_.CreateCall(addFn,
-                                        {result, keySlot, builder_.getInt64(esz)});
-                    // Free this iteration's key-bytes copy (mirrors lowerDictKeysFor
-                    // and emitGenericKeyTableFor).
-                    builder_.CreateCall(freeFn, {keyPtr});
-                    builder_.CreateStore(
-                        builder_.CreateAdd(idxB, builder_.getInt64(1)), idxSlot);
-                    builder_.CreateBr(condBB);
-
-                    builder_.SetInsertPoint(endBB);
-                    builder_.CreateCall(freeFn, {keysArr});
-                    return result;
-                }
-
-                // String keys: existing bz_dict_keys_str path (unchanged).
-                auto* keysOutSlot = entryAlloca(ptrTy());
-                auto* lensOutSlot = entryAlloca(ptrTy());
-                auto* widsOutSlot = entryAlloca(ptrTy());   // fix #4499
-                auto* cntSlot2 = entryAlloca(i64());
-                auto* keysFn2 = declareC("bz_dict_keys_str", llvm::Type::getVoidTy(llvm_),
-                    {ptrTy(), ptrTy(), ptrTy(), ptrTy(), ptrTy()});
-                builder_.CreateCall(keysFn2, {dictObj, keysOutSlot, lensOutSlot,
-                                              widsOutSlot, cntSlot2});
-                llvm::Value* keysArr = builder_.CreateLoad(ptrTy(), keysOutSlot);
-                llvm::Value* lensArr = builder_.CreateLoad(ptrTy(), lensOutSlot);
-                llvm::Value* widsArr = builder_.CreateLoad(ptrTy(), widsOutSlot);
-                llvm::Value* cnt2 = builder_.CreateLoad(i64(), cntSlot2);
-                auto* allocFn2 = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
-                llvm::Value* result2 = builder_.CreateCall(allocFn2,
-                    {builder_.getInt64(8), cnt2});
-                auto* addFn2 = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
-                                        {ptrTy(), ptrTy(), i64()});
-                auto* idxSlot3 = entryAlloca(i64());
-                builder_.CreateStore(builder_.getInt64(0), idxSlot3);
-                auto* condBB2b = llvm::BasicBlock::Create(llvm_, "ks2.c", currentFn_);
-                auto* bodyBB2b = llvm::BasicBlock::Create(llvm_, "ks2.b", currentFn_);
-                auto* endBB2b  = llvm::BasicBlock::Create(llvm_, "ks2.e", currentFn_);
-                builder_.CreateBr(condBB2b);
-                builder_.SetInsertPoint(condBB2b);
-                llvm::Value* idx3 = builder_.CreateLoad(i64(), idxSlot3);
-                builder_.CreateCondBr(builder_.CreateICmpSLT(idx3, cnt2), bodyBB2b, endBB2b);
-                builder_.SetInsertPoint(bodyBB2b);
-                // fix #4499: this arm carried a FOURTH hand-written copy of the
-                // raw-bytes → bz_string decode, and it was the copy that
-                // hard-coded width 1 and `lens[i]` BYTES. Route it through the
-                // one shared decoder (narrow #3717's helper) so the width rule
-                // is stated once. Ownership is unchanged: the decode produces a
-                // fresh +1 string and does NOT free the snapshot's own blob,
-                // exactly as the inline copy did.
-                llvm::Value* strObj3 =
-                    decodeDictStringKeyAt(keysArr, lensArr, widsArr, idx3).first;
-                auto* slotK2 = entryAlloca(ptrTy());
-                builder_.CreateStore(strObj3, slotK2);
-                builder_.CreateCall(addFn2, {result2, slotK2, builder_.getInt64(8)});
-                builder_.CreateStore(builder_.CreateAdd(idx3, builder_.getInt64(1)), idxSlot3);
-                builder_.CreateBr(condBB2b);
-                builder_.SetInsertPoint(endBB2b);
-                return result2;
+                return emitDictKeysSnapshot(dictObj, tt, ctx_.exprType(e));
             }
         }
     }

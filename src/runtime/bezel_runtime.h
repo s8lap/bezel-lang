@@ -388,6 +388,20 @@ void    bz_dict_mark_disposed(void* d, void (*dispose_val)(void*));
 // via bz_dict_mark_disposed (checked mode only).
 int8_t  bz_dict_is_disposed(void* d);
 
+// fix #9376 (stdlib §4.8 / §4.9, v0.360): reference-counted `Keys` view
+// snapshots, held by their table (until bz_dict_free / bz_dict_mark_disposed)
+// and by each lazy enumerator built over them (until its dispose; a
+// `bz_lazy_own_source` kind 4). `acquire` returns the table's newest view,
+// with a reference for the caller, while the table is unchanged since it was
+// taken (else null); `adopt` wraps a freshly built `Array<K>` snapshot as a
+// view (one reference for the caller, one for the table); `array` reads the
+// snapshot; `release` drops the caller's reference. The last reference frees
+// the snapshot, releasing its `string` Keys when `str_elems`.
+void*   bz_dict_keys_view_acquire(void* d);
+void*   bz_dict_keys_view_adopt(void* d, void* arr, int32_t str_elems);
+void*   bz_dict_keys_view_array(void* view);
+void    bz_dict_keys_view_release(void* view);
+
 // fix #8533 (§28.5 / §28.11, v0.357): record, at construction, what disposing
 // the table through an ERASED slot (an `IDisposable`) must run — the typed
 // free's three steps: `string_keys` (release a string-element Set's co-owned
