@@ -2328,6 +2328,24 @@ bool isBuiltinExceptionName(std::string_view name) {
     return false;
 }
 
+// §31.4 (v0.360, #8414): see the header. The rows are the stdlib's own
+// `: Exception, IFailure` declarations, transcribed; a subclass inherits the
+// mark through the hierarchy walk (§14.2 rule 1).
+bool isBuiltinFailureMarkedException(std::string_view name) {
+    static constexpr std::array<std::string_view, 4> kDeclaresMarker = {
+        "IOException",             // stdlib §7.5
+        "TimeoutException",        // stdlib §6.1
+        "ChannelClosedException",  // stdlib §6.9
+        "ChannelFullException",    // stdlib §6.9
+    };
+    unsigned guard = 0;
+    for (std::string_view cur = name; !cur.empty() && guard < 64u; ++guard) {
+        if (contains(kDeclaresMarker, cur)) return true;
+        cur = builtinExceptionParentOf(cur);
+    }
+    return false;
+}
+
 // fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1): the QUALIFIED module
 // path every reserved BUILT-IN TYPE renders under in §8.5's name-only default
 // and stdlib §2.13's `Type.FullName` rule 1. Each entry pairs the simple
@@ -2573,7 +2591,7 @@ struct BuiltinHomeOnlyModulePath {
     std::string_view name;
     std::string_view modulePath;
 };
-constexpr std::array<BuiltinHomeOnlyModulePath, 36> kBuiltinHomeOnlyModulePaths = {{
+constexpr std::array<BuiltinHomeOnlyModulePath, 37> kBuiltinHomeOnlyModulePaths = {{
     {"IGrouping", "System.Collections.Linq"},
     {"IOrderedEnumerable", "System.Collections.Linq"},
     // §2.3 `System.Collections.Generic` row: the iteration and collection
@@ -2613,6 +2631,10 @@ constexpr std::array<BuiltinHomeOnlyModulePath, 36> kBuiltinHomeOnlyModulePaths 
     {"UIntPtr", "System"},
     {"IDisposable", "System"},
     {"IAsyncDisposable", "System"},
+    // §2.3 standard-exception row / §31.4 (v0.360, #8414): the failure
+    // marker, "whose module is `System`", so `System.IFailure` names the
+    // built-in even where a user declaration shadows the bare name.
+    {"IFailure", "System"},
     // IEvent / IAsyncEvent / ISharedEvent are held out pending #6241: §6.5
     // places them under System.Threading, so a `System.` row would newly
     // accept a spelling the stdlib text does not give them.

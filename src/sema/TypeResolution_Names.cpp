@@ -238,7 +238,11 @@ int Resolver::builtinTypeArity(std::string_view n) {
         // interface a user type implements to accept a string-interpolation
         // format spec (`ToString(format: string): string`). Zero-arity,
         // auto-imported; resolved here so `: IFormattable` compiles.
-        n == "IFormattable") {
+        n == "IFormattable" ||
+        // §31.4 (v0.360, #8414): IFailure — the built-in failure marker.
+        // Zero-arity, auto-imported (module System); a synthesized builtin
+        // interface symbol (SemaContext::isSynthesizedBuiltinInterfaceName).
+        n == "IFailure") {
         return 0;
     }
     // Slice S25 (§31.4): language-built-in exception types, all

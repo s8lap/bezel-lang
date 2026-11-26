@@ -1396,7 +1396,9 @@ public:
     static bool isSynthesizedBuiltinInterfaceName(std::string_view n) {
         return n == "IComparable" || n == "IEquatable" ||
                n == "IEqualityComparer" || n == "IReadOnlySpan" ||
-               n == "INumber" || n == "ISteppable" || n == "IParsable";
+               n == "INumber" || n == "ISteppable" || n == "IParsable" ||
+               // §31.4 (v0.360, #8414): the built-in failure marker.
+               n == "IFailure";
     }
 
     // §26.5 (#714): store/retrieve the free-type-variable binding that was
@@ -1928,6 +1930,38 @@ inline ParameterSymbol* buildBuiltinInterfaceParamSymbol(
 }
 
 inline TypeSymbol* SemaContext::builtinInterfaceSym(std::string_view name) {
+    // §31.4 (v0.360, #8414): the built-in failure marker
+    //
+    //     public interface IFailure
+    //     end IFailure;
+    //
+    // "It declares no members and is matched by identity", in module System.
+    // A real, non-generic, memberless Interface TypeSymbol, so a class can list
+    // it (it lands in `baseTypes`), an interface can extend it, a catch arm /
+    // `is` / `as` can name it, and `where TEx: Exception, IFailure` resolves
+    // as a bound — all by identity with this one cached symbol, exactly as the
+    // other synthesized built-in interfaces below. No itable slots: it has no
+    // members.
+    if (name == "IFailure") {
+        auto key = std::string(name);
+        auto it = builtinInterfaceCache_.find(key);
+        if (it != builtinInterfaceCache_.end()) return it->second;
+        auto typeDecl = std::make_unique<ast::TypeDecl>();
+        typeDecl->kind = ast::TypeDeclKind::Interface;
+        typeDecl->visibility = ast::Visibility::Public;
+        typeDecl->name = "IFailure";
+        ast::TypeDecl* tdRaw = typeDecl.get();
+        builtinInterfaceAst_.push_back(std::move(typeDecl));
+        auto* ts = makeSymbol<TypeSymbol>();
+        ts->kind = ast::TypeDeclKind::Interface;
+        ts->name = tdRaw->name;
+        ts->visibility = ast::Visibility::Public;
+        ts->decl = tdRaw;
+        ts->isSynthesizedBuiltinInterface = true;
+        ts->moduleName = "System";
+        builtinInterfaceCache_[key] = ts;
+        return ts;
+    }
     // stdlib §2.19 / spec §11.8 (v0.176, #807): the static-abstraction
     // interfaces INumber<T> / ISteppable<T> / IParsable<T>. All members are
     // STATIC (abstract-only static methods + static operators, §11.8), so —

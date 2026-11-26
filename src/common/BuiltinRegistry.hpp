@@ -631,6 +631,25 @@ std::string_view builtinExceptionParentOf(std::string_view name);
 // and so is not caught by a `declaration`-gated class/interface test (§19.5).
 bool isBuiltinExceptionName(std::string_view name);
 
+// §31.4 (v0.360, #8414) / stdlib §1 *The failure marker* and §2.17: true when
+// the built-in exception class `name` implements the failure marker
+// `IFailure` — it is one of the library classes the stdlib DECLARES with
+// `IFailure` in its base list:
+//   `IOException` (stdlib §7.5),
+//   `TimeoutException` (stdlib §6.1),
+//   `ChannelClosedException` and `ChannelFullException` (stdlib §6.9) —
+// or derives
+// from one through `kBuiltinExceptionHierarchy` (so the §7.5 IO family —
+// `FileNotFoundException`, `DirectoryNotFoundException`,
+// `EndOfStreamException`, `PathTooLongException` — is marked through
+// `IOException`, §14.2 rule 1). Nothing else: stdlib §2.17's other rows make no
+// statement, and `OperationCanceledException`'s tree is never marked. The ONE
+// authority for which library classes carry the mark: codegen reads it to put
+// `btd$IFailure` in each marked class's runtime descriptor, and in the
+// descriptor of every user class deriving from one; a sema reader (the
+// unreachable-arm analysis, #8410) must use it too, never a second list.
+bool isBuiltinFailureMarkedException(std::string_view name);
+
 // fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1): the QUALIFIED module
 // path a reserved built-in CLASS renders under in §8.5's name-only default and
 // stdlib §2.13's `Type.FullName` rule 1. Returns the stdlib module path

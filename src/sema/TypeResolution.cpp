@@ -91,6 +91,9 @@ bool isAlwaysAvailableBareName(std::string_view n) {
         n == "FormatException" || n == "StackOverflowException" ||
         n == "SerializationException" || n == "ContractViolationException" ||
         n == "ExceptionInfo" ||
+        // Row 7 also names the failure marker `IFailure` (§31.4, v0.360,
+        // #8414), whose module is `System`.
+        n == "IFailure" ||
         // Row 8 (System auto-imports).
         n == "Console" || n == "Math" || n == "Convert" || n == "Environment" ||
         n == "DateTime" || n == "TimeSpan" || n == "DateOnly" || n == "TimeOnly" ||

@@ -5702,6 +5702,13 @@ void Emitter::declareVtables() {
             auto pit = builtinParent.find(bn);
             bn = (pit != builtinParent.end()) ? pit->second : std::string{};
         }
+        // §31.4 / §14.2 rule 1 (v0.360, #8414): a class deriving from an
+        // `IFailure`-marked library class implements the marker too ("the
+        // marker is inherited and cannot be shed"), so its descriptor lists
+        // `btd$IFailure` after its built-in ancestors.
+        if (!builtinChain.empty() &&
+            common::isBuiltinFailureMarkedException(builtinChain.front()))
+            builtinChain.push_back("IFailure");
         builtinChainOf[ts] = builtinChain;
         // fix #8256: the compiler-known I/O class ancestors (§7.1 / §7.4).
         builtinIoChainOf[ts] = builtinIoAncestorsOf(ts);
@@ -5781,6 +5788,19 @@ void Emitter::declareVtables() {
             ts->kind == ast::TypeDeclKind::Interface && !ts->name.empty() &&
             sema::SemaContext::isSynthesizedBuiltinInterfaceName(ts->name) &&
             ts == ctx_.builtinInterfaceSymIfCached(ts->name);
+        // §31.4 (v0.360, #8414): the synthesized failure marker's identity IS
+        // `btd$IFailure` (setupBuiltinExceptions), the global the marked
+        // library classes' descriptors already list — one runtime identity
+        // for a user class listing the marker and a library class declaring
+        // it. Pass C refills it with the identical [self, null].
+        if (synthesizedBuiltinIface && ts->name == "IFailure") {
+            auto bit = builtinDesc_.find("IFailure");
+            if (bit != builtinDesc_.end() &&
+                bit->second->getValueType() == arrTy) {
+                descArray_[ts] = bit->second;
+                continue;
+            }
+        }
         descArray_[ts] = new llvm::GlobalVariable(
             *module_, arrTy, /*isConstant=*/true,
             synthesizedBuiltinIface
@@ -6703,12 +6723,37 @@ void Emitter::setupBuiltinExceptions() {
         b.CreateRetVoid();
     }
 
+    // §31.4 (v0.360, #8414): the failure marker `IFailure`'s runtime type
+    // descriptor, [self, null] — it extends nothing. LinkOnceODR for the same
+    // one-runtime-identity reason as the exception descriptors below (§2.8.4
+    // rule 5). `declareVtables` binds the synthesized `IFailure` symbol to this
+    // very global (so a user class listing the marker, and an `IFailure` catch
+    // arm / `is` target, share it), and Pass 2 appends it to the chain of each
+    // library class the stdlib declares `IFailure`-marked
+    // (`common::isBuiltinFailureMarkedException`), which is how `catch
+    // IFailure` takes an `IOException` and lets an `InvalidOperationException`
+    // pass.
+    {
+        auto* arrTy = llvm::ArrayType::get(ptrTy(), 2);
+        auto* desc = new llvm::GlobalVariable(
+            *module_, arrTy, /*isConstant=*/true,
+            llvm::GlobalValue::LinkOnceODRLinkage, nullptr, "btd$IFailure");
+        desc->setInitializer(llvm::ConstantArray::get(arrTy, {
+            llvm::ConstantExpr::getPointerCast(desc, ptrTy()),
+            llvm::ConstantPointerNull::get(ptrTy()),
+        }));
+        builtinDesc_["IFailure"] = desc;
+    }
     // Pass 1: declare descriptor globals (sized by ancestor-chain len).
     std::unordered_map<std::string, std::vector<std::string>> chainOf;
     for (const auto& [name, par] : hier) {
         std::vector<std::string> chain;
         for (std::string c = name; !c.empty(); c = parent[c])
             chain.push_back(c);
+        // §31.4 / stdlib §1 (#8414): a marked class's descriptor also lists
+        // the marker, after its class ancestors.
+        if (common::isBuiltinFailureMarkedException(name))
+            chain.push_back("IFailure");
         chainOf[name] = chain;
         auto* arrTy = llvm::ArrayType::get(ptrTy(), chain.size() + 1);
         // #805 / §2.5 / §31: the built-in exception type descriptor is emitted
@@ -10982,6 +11027,10 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
             auto pit = builtinParent.find(bn);
             bn = pit != builtinParent.end() ? pit->second : std::string{};
         }
+        // §31.4 / §14.2 rule 1 (#8414): inherited marker, as in declareVtables.
+        if (!builtinNames.empty() &&
+            common::isBuiltinFailureMarkedException(builtinNames.front()))
+            builtinNames.push_back("IFailure");
     }
     std::size_t size = nodes.size() + builtinNames.size() + 1;
     auto* arrTy = llvm::ArrayType::get(ptrTy(), size);
