@@ -2438,7 +2438,49 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // with the state-dispatch `switch`, so no body statement is ever in the
         // entry block). That is the whole of the issue's "leaks only after an
         // `await`" discriminator: it is the block boundary, not the await.
-        if (!alreadyBoxed && (!wasGuardedParam || loopStack_.empty()) &&
+        //
+        // fix #8998 / #9373 (§27.5 / §28.9, v0.360): the BACKWARD EDGE no
+        // longer excludes the PARAMETER's guarded cell, because the free is no
+        // longer registered in the capture site's scope. A guarded cell is
+        // REUSED across the loop's iterations (one cell, N closures), so the
+        // free must fire ONCE and AFTER the last read through the cell — which
+        // is exactly where #8984's deferral puts it: `consumeLastLambdaCapturedCells`
+        // sees `ce.isParam` with the capture site DEEPER than the scope the
+        // parameter is declared in, and registers the free as a
+        // `boxedCellFreeDeferred` entry in THAT scope (§27.5: "Captured
+        // variables are heap-allocated in a closure object" — the cell is
+        // reclaimed with the frame that owns it; §28.9: the closure object's
+        // runtime management). A parameter is visible ONLY in the scope it is
+        // declared in (the body's ROOT scope), so every read through the cell
+        // — the #3403 hazard's read included — has happened by the time that
+        // scope ends.
+        //
+        // BEFORE THIS CHANGE the exclusion was total: with the capture site
+        // inside a loop, `loopStack_` was not empty and `wasGuardedParam` was
+        // true, so NO entry was created at all and the cell was reclaimed by
+        // NOBODY — a bounded leak of one cell per call, 4 B for an `int`
+        // capture, 8 B for a `string` capture, 16 B for a
+        // `DictionaryEntry<string,V>` capture (the `{ ptr Key, i32 Value }`
+        // struct the cell holds by value). MEASURED on the base
+        // (r30-c1 @ 1ba97aa6e), the #9373 issue's literal repro, 200 calls:
+        // "SUMMARY: AddressSanitizer: 3200 byte(s) leaked in 200
+        // allocation(s)" — 16 B per call, the cell, allocated by the
+        // null-guarded `calloc` in the method's own frame and freed by nobody.
+        //
+        // THE EDGES. A method with an `ensures` clause is DECLINED: the clause
+        // reads the parameter after the body's disposals (§22.16), so the free
+        // cannot be placed in the body's root scope — the same decline the
+        // #7611 refcount route records (`hasEnsuresClause`). The #694/#3426
+        // envdtor cell-free arms keep their own `loopStack_.empty()` proof (a
+        // backward edge above the capture site means N envs share one cell, so
+        // no single envdtor may free it) — this change touches the SCOPE-END
+        // arm only, and the scope-end free fires once, in the scope the
+        // parameter is declared in.
+        const bool paramCellDeferredFree =
+            wasGuardedParam && !loopStack_.empty() && !disposeStack_.empty() &&
+            !hasEnsuresClause(currentMethod_);
+        if (!alreadyBoxed &&
+            (!wasGuardedParam || loopStack_.empty() || paramCellDeferredFree) &&
             currentFn_ == cellFreeEligibleFn_ &&
             cellFreeEligible_.count(static_cast<const void*>(sym))) {
             LastCellEntry lce{newSlot, static_cast<const void*>(sym)};
