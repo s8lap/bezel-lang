@@ -20432,26 +20432,23 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // message naming §10.5 instead of reusing the class wording.
         if (we->source) {
             if (auto* st = ctx_.exprType(*we->source)) {
-                // fix #9446 (§9.5, v0.360): the source's kind comes from the
-                // DECLARATION — the spec / stdlib — and never from the
-                // compiler's representation of the type.  A built-in CLASS
-                // source (stdlib §4's `Array<T>`, §4.14's `OwningBuffer<T>`,
-                // stdlib §3.1's `StringBuilder`, ...) has NO user TypeDecl: it
-                // resolves to a declaration-less Named TypeRef, so the gate's
-                // `declaration->kind` test never saw it and the §9.5
-                // class-source rejection never fired for ANY built-in class.
-                // `withSourceKind` (sema/WithFamily.hpp) reads the kind from
-                // the declaration instead.
+                // fix #9446 / #9447 (§9.5, v0.360): the source's kind comes
+                // from the DECLARATION — the spec / stdlib — and never from
+                // the compiler's representation of the type.
+                // `withSourceKind` (sema/WithFamily.hpp) reads it there:
+                //
+                //  * a built-in CLASS source (stdlib §4's `Array<T>`, §4.14's
+                //    `OwningBuffer<T>`, stdlib §3.1's `StringBuilder`, ...) has
+                //    NO user TypeDecl — it resolves to a declaration-less
+                //    Named TypeRef — so the gate's `declaration->kind` test
+                //    never saw it and the §9.5 class-source rejection never
+                //    fired for ANY built-in class (#9446);
+                //  * `Range<T>` — `public record Range<T>: IEnumerable<T>` per
+                //    spec §16.3 / stdlib §9.8 — was read as a CLASS, because
+                //    the compiler's SYNTHETIC symbol for it hard-wires
+                //    `kind = Class` (#9447).
                 const WithSourceKind srcKind = withSourceKind(st);
-                const bool enumSource =
-                    st->kind == TypeRef::Kind::Named && st->declaration &&
-                    st->declaration->kind == ast::TypeDeclKind::Enum;
-                const bool classSource =
-                    (st->kind == TypeRef::Kind::Named && st->declaration &&
-                     st->declaration->kind != ast::TypeDeclKind::Record) ||
-                    (st->kind == TypeRef::Kind::Named && !st->declaration &&
-                     srcKind == WithSourceKind::Class);
-                if (enumSource) {
+                if (srcKind == WithSourceKind::Enum) {
                     ctx_.diagnostics().report(
                         Severity::Error, we->source->span.begin,
                         "`with` requires a record-typed source; this source "
@@ -20461,7 +20458,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         "properties (§10.5), so it has no possible `with` "
                         "target; construct the desired enum constant "
                         "directly instead");
-                } else if (classSource) {
+                } else if (srcKind == WithSourceKind::Class ||
+                           srcKind == WithSourceKind::Interface) {
                     ctx_.diagnostics().report(
                         Severity::Error, we->source->span.begin,
                         "`with` requires a record-typed source; this source "
@@ -20472,6 +20470,24 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         "(§22.5), which run the constructor and respect its "
                         "invariants, or bind the instance to a named local "
                         "and assign its members as statements");
+                } else if (srcKind == WithSourceKind::Record &&
+                           isBuiltinRecordTypeRef(st) &&
+                           !builtinRecordCopyMinted(st)) {
+                    // fix #9447 (§9.5, v0.360): the source IS record-typed,
+                    // so the class-source rejection above does NOT apply to
+                    // it — but this compiler does not yet copy this built-in
+                    // record's storage, so the §9.5 copy cannot be made.
+                    // The diagnostic states the source's REAL kind (never
+                    // "class-typed") and names the gap, so the reader is not
+                    // sent after a remedy for a class-typed source.
+                    ctx_.diagnostics().report(
+                        Severity::Error, we->source->span.begin,
+                        "`with` requires a record-typed source; this source "
+                        "is record-typed (`" +
+                            std::string(builtinRecordName(st)) +
+                            "`) but the compiler does not yet copy this "
+                            "built-in record's storage (§9.5) — construct "
+                            "the desired value directly instead");
                 }
             }
         }
