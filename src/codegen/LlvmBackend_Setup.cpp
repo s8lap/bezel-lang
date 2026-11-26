@@ -48088,9 +48088,60 @@ void Emitter::collectClosureReleaseEligible(
         if (dynamic_cast<const ast::IdentifierExpr*>(e) ||
             dynamic_cast<const ast::MemberAccessExpr*>(e)) {
             sema::Symbol* sym = ctx_.exprSymbol(*e);
-            return dynamic_cast<sema::LocalSymbol*>(sym) ||
-                   dynamic_cast<sema::ParameterSymbol*>(sym) ||
-                   dynamic_cast<sema::FieldSymbol*>(sym);
+            if (dynamic_cast<sema::LocalSymbol*>(sym) ||
+                dynamic_cast<sema::ParameterSymbol*>(sym) ||
+                dynamic_cast<sema::FieldSymbol*>(sym))
+                return true;
+            // fix #9317 (§28.9 / §28.3, v0.360): an AUTO-PROPERTY's storage
+            // read is the FIELD read it is. §23.1 gives the auto-property a
+            // backing field ("the compiler generates the backing field, and
+            // every assignment to an auto-property stores into it"), and
+            // §28.3's closure bullet's provenance list, item 5, says a
+            // function value read from a field OR A PROPERTY carries the
+            // empty set: the read LENDS, the holder keeps the reference.
+            // So the auto-property's read is a BORROW of the backing field's
+            // reference — exactly like a plain field's read (the
+            // `sema::FieldSymbol` arm above) — and the local that takes it
+            // must take its OWN reference at the bind (§28.9: runtime
+            // management governs the function value itself, and every holder
+            // gives back exactly the reference it took).
+            //
+            // WITHOUT THIS ARM the auto-property spelling missed the alias
+            // arm below: the `sema::FieldSymbol` test was the only member
+            // read it admitted, and an auto-property's symbol is a
+            // PropertySymbol (its own storage member — `storageMemberOf`
+            // returns the PropertySymbol itself). So the local landed in the
+            // BORROW arm instead, whose helper (`armClosureLocalRefcount`) is
+            // deliberately inert (see `lowerLocalDecl`'s comment: "kept in
+            // place for future borrow-initialized shapes … intentionally NOT
+            // invoked here") — so NO bind-time retain was emitted. The
+            // reassignment path (`lowerClosureLocalReassign`) still retains
+            // the new value and releases the displaced one, and the scope-end
+            // release still releases the final one: TWO releases for the
+            // field's single reference.
+            //
+            // MEASURED on r30-c1 (`--sanitize=address`, 200 iterations):
+            // `var f := g.S; f := g2.S;` over a function-typed auto-property
+            // of a class aborts with "bezel: fatal: refcount over-release
+            // (closure) — two releases for one reference; terminating per
+            // §28.9" (rc=134) — over the GENERIC spelling and over the
+            // NON-generic one alike, and over the imported (two-module) one.
+            // The plain-field spelling of the same program is clean (rc=0):
+            // the plain field's read IS admitted by the arm above, so its
+            // bind retains.
+            //
+            // SCOPE: the auto-property storage of a CLASS. An INTERFACE
+            // property has no storage of its own (`storageMemberOf` returns
+            // null for it — §11.2/§23.1) and its read dispatches to the
+            // implementation's getter: a virtual read, not a field borrow.
+            // A RECORD's storage is a by-value struct field, the same shape
+            // the plain-field arm above already admits, so it is left where
+            // it was.
+            if (auto* ms = dynamic_cast<sema::MemberSymbol*>(sym))
+                return sema::isAutoPropertyStorageSymbol(sym, ctx_) &&
+                       ms->parent &&
+                       ms->parent->kind == ast::TypeDeclKind::Class;
+            return false;
         }
         return false;
     };
