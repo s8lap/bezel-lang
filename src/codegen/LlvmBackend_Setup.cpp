@@ -57257,18 +57257,28 @@ bool Emitter::localProvablyUnwrittenIn(
 //
 // SCOPE (as widened by #8514, v0.357). The shapes admitted are the bare
 // string-typed identifier AND the `!` / pointer-preserving `as` runs with a
-// statically `string` layer, plus any non-nullable-`string`, non-producer
+// statically `string` layer, plus any `string`-typed, non-producer
 // initializer whose source is not a var/const local (a parameter, a field or
 // property read, an if-expression, an element read). Every admitted member is
 // retained at bind and released at scope end when it never escapes, so a
 // parameter source is balanced too (retain at bind, release at scope end; the
-// caller's reference is untouched, per §28.1). A `string?`-declared bare
-// source is still excluded (the null/sentinel handling differs). Other
-// sub-expression initializers (`var o := s + "x"`, `var o := s.ToString()`)
-// are walked as the existing escape position. A `using var` target is
-// excluded (its disposal comes from registerUsingDisposal). A reassigned target is admitted with the state-bit
-// path; an escaping target stays an conservative escape and is left to leak
-// (the safe direction, mirroring every other eligibility set's overflow).
+// caller's reference is untouched, per §28.1). Other sub-expression
+// initializers (`var o := s + "x"`, `var o := s.ToString()`) are walked as
+// the existing escape position. A `using var` target is excluded (its
+// disposal comes from registerUsingDisposal). A reassigned target is
+// admitted with the state-bit path; an escaping target stays an conservative
+// escape and is left to leak (the safe direction, mirroring every other
+// eligibility set's overflow).
+//
+// fix #9467 (§28.9 / §7.4, v0.360): a NULLABLE `string` source is admitted
+// too — the `string?`-declared bare source that this scope note used to
+// exclude. §28.9 makes `string` runtime-managed, so a slot that holds a
+// string must hold a reference of its own; the value is a string or `null`,
+// and the runtime's `bz_string_retain` / `bz_string_release` are both
+// null-safe, so the retain is sound on either value and the narrowing of a
+// flow-narrowed read is deliberately NOT relied upon. This is the BIND twin
+// of #8696, which widened the REASSIGNMENT twin's `isObjectStringSource` the
+// same way.
 void Emitter::collectObjectStringReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     objectStringBorrowAll_.clear();
@@ -57282,9 +57292,11 @@ void Emitter::collectObjectStringReleaseEligible(
     // non-null `decl` (a `string` LocalDecl) for the bare-identifier shape; a
     // parameter or field source is admitted by the #8514 widening below (the
     // bind retains and the scope end releases, so the caller's reference is
-    // untouched). The source local's declared type must be a NON-NULLABLE
-    // `string` primitive — the nullable case has different null-handling and
-    // a retain on a possibly-null slot is the wrong shape.
+    // untouched). The source local's declared type must be a `string` primitive
+    // — fix #9467 (§28.9 / §7.4, v0.360) widened it from NON-NULLABLE to
+    // nullable as well: the value is a string or `null`, and the runtime's
+    // retain / release are both null-safe, so the nullable case is the same
+    // shape.
     // (fix #8514 widens both halves — the `!`-wrapped spellings, and a source
     // that is not a `var` / `const` local; see the notes in the scan below.)
     //
@@ -57408,9 +57420,8 @@ void Emitter::collectObjectStringReleaseEligible(
                 // fix #8514: the `string` layer was established above (the
                 // source may itself be a `string?` — `!` asserted it
                 // non-null — or an `Object`-typed holder cast back through
-                // `as string`), so the non-nullable-`string` source test
-                // below, which belongs to the unwrapped spellings, does not
-                // apply.
+                // `as string`), so the source type test below, which belongs
+                // to the unwrapped spellings, does not apply.
                 candidates.push_back(s);
                 objectStringBorrowAll_.insert(static_cast<const void*>(s));
                 return;
@@ -57423,15 +57434,35 @@ void Emitter::collectObjectStringReleaseEligible(
             // the slot with NO reference, exactly as the `!` spelling did:
             // `method M(x: string) var o: Object := x; this.O := o; end`
             // dangled as soon as the caller released its argument. Any
-            // statically non-nullable-`string`, non-producer initializer is
+            // statically `string`-typed, non-producer initializer is
             // admitted, mirroring the `string`-typed borrow local (#429),
             // which retains every borrow initializer.
+            //
+            // fix #9467 (§28.9 / §7.4, v0.360): the source's NULLABILITY is
+            // NOT part of that test. A `string?` source holds a string or
+            // `null`, and §28.9 makes `string` runtime-managed — "the type's
+            // lifetime is managed by the runtime without user involvement" —
+            // so a slot that holds a string must hold a reference of its own
+            // whether or not the read was narrowed. `bz_string_retain` and
+            // `bz_string_release` are both null-safe (`if (!s) return;`), and
+            // the runtime's own comment says so: "null is a no-op for both (a
+            // nullable `string?` slot may hold null)". A literal is a
+            // sentinel and both are no-ops on it. So a nullable source is a
+            // string source, and the retain is sound on either value.
+            //
+            // The narrowing is deliberately NOT relied upon: the compiler
+            // still admits an un-narrowed `string?` at an `Object` target
+            // (the open spec-question #6225; #8475's fix deliberately
+            // excludes a boxing target), so a narrowing-only rule would miss
+            // this same defect — exactly the reasoning the #8696 fix applied
+            // to the REASSIGNMENT twin, which widened the ONE predicate that
+            // answers the same question (`Emitter::isObjectStringSource`).
             LocalDeclInitView nlv =
                 (loc && loc->decl) ? localDeclInitView(loc->decl)
                                    : LocalDeclInitView{};
             if (!nlv.init && !nlv.type) {
                 const sema::TypeRef* st = ctx_.exprType(*srcInit);
-                if (!st || st->nullable ||
+                if (!st ||
                     st->kind != sema::TypeRef::Kind::Primitive ||
                     st->primitive != sema::PrimitiveType::String)
                     return;
@@ -57448,7 +57479,15 @@ void Emitter::collectObjectStringReleaseEligible(
             const sema::TypeRef* srcTy =
                 sv.type ? ctx_.resolvedType(*sv.type)
                         : (sv.init ? ctx_.exprType(*sv.init) : nullptr);
-            if (!srcTy || srcTy->nullable) return;
+            // fix #9467 (§28.9 / §7.4, v0.360): a `string?`-declared source
+            // local is a string source, for the same reason the fallback
+            // above is: the value is a string or `null`, the runtime's retain
+            // and release are null-safe, and the source keeps its own
+            // reference and its own scope-end release (a `string?` borrow
+            // local is admitted by #5245, so the source's own +1 is discharged
+            // there). The alias's own +1 is discharged at the alias's scope
+            // end where the escape walk proves the alias never escapes.
+            if (!srcTy) return;
             if (srcTy->kind != sema::TypeRef::Kind::Primitive ||
                 srcTy->primitive != sema::PrimitiveType::String) return;
             candidates.push_back(s);
