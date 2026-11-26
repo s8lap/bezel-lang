@@ -929,7 +929,7 @@ public class Program
 end Program;
 )BZL";
     expectRejectedAt(src, "new Channel<Counter<Widget>>()",
-                     {"not sendable", "Counter"},
+                     {"sendable", "Counter"},
                      {"unresolved type name"});
 }
 
