@@ -3702,6 +3702,79 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 emitClosureRetain(cl);
             }
         }
+        // fix #9370 (§28.9 / §27.5 / §28.3.4, v0.360): the FIRST capture of a
+        // LOCAL whose slot owns NO reference of its own takes a reference of
+        // its own HERE — exactly as a captured PARAMETER does (#2689).
+        //
+        // WHY. The env destructor releases the cell's CONTENT unconditionally
+        // on the sema type (the `Function` branch of the envdtor body below),
+        // because for every ordinary captured local that release IS the
+        // local's DEFERRED SCOPE-END RELEASE: the local's own scope-end
+        // release is suppressed by the capture (the escape walk marks the
+        // local escaped) and the envdtor takes it over. That accounting needs
+        // the local to own EXACTLY ONE reference at the capture.
+        //
+        // A FORWARDED BIND owns none: §28.3.4's `a ?? b` row reads
+        // "borrowed ⊓ borrowed = borrowed", so `var d := a ?? b;` over two
+        // borrows (field / property / indexer reads) holds the SOURCE's
+        // reference, unwrapped, and takes none of its own — and the local has
+        // no scope-end release for an env to take over (the borrow-side bind
+        // retain, `armClosureLocalRefcount`, is not invoked for this shape).
+        // The envdtor released a reference this frame never took, and the
+        // source's own release dropped it a second time: the issue's
+        // "refcount over-release (closure)" (exit 134) on
+        //     var d := hn?.F ?? h.F; var k := lambda(x: int): int => d(x);
+        //
+        // WHAT THE FIX DOES. The capture retains, so the envdtor's release has
+        // a twin: the reference is the CAPTURE's, and the source's own
+        // reference is untouched. The capture retains at EVERY capture of such
+        // a local (the FIRST here, the later ones in the `alreadyBoxed` arm
+        // above), so N captures ⇒ N references ⇒ N envdtor releases.
+        //
+        // The `string` twin needs no arm: its bind ALWAYS retains
+        // (`stringBorrowAll_` admits EVERY string-typed borrow initializer), so
+        // a captured string local always owns the reference its envdtor drops.
+        //
+        // The accessor setter's implicit `value` is excluded: it is a
+        // PARAMETER of the setter (§23.3), and the arm above already retains
+        // it at every capture.
+        //
+        // "DOES THE SLOT OWN A REFERENCE OF ITS OWN?", from the facts the bind
+        // already established:
+        //   (1) an ALIAS — `closureAliasOwned_`: collectClosureReleaseEligible's
+        //       scan classified the initializer as a BORROWED READ (a local /
+        //       parameter / field / built-in element read, or an `if`-expression
+        //       over those) and `lowerLocalDecl` emitted the bind-time
+        //       `bz_closure_retain` for it, so the slot owns an independent +1.
+        //       `closureAliasOwned_` is INSERT-ONLY and keyed by the declaration
+        //       node — a fact about the AST, not about the function being
+        //       lowered — so it answers the same way here as at the bind.
+        //   (2) a PRODUCER initializer — a lambda literal / method reference, a
+        //       closure-returning call, or a merge `lowerConditional` normalized
+        //       to +1 (the mixed conditional, fix #9257): the value's OWN +1 is
+        //       the one in the slot, transferred into it.
+        // Anything else — a `??` join of borrows, an `as` cast (§17.4) — is a
+        // FORWARDED BIND: the slot holds the SOURCE's reference and owns none.
+        const bool capturedLocalOwnsRef = [&]() -> bool {
+            if (closureAliasOwned_.count(static_cast<const void*>(decl)))
+                return true;
+            LocalDeclInitView dv = localDeclInitView(decl);
+            if (dv.init &&
+                (isPlusOneClosureProducer(dv.init) ||
+                 isUserMethodClosureReturnCall(dv.init) ||
+                 isLambdaClosureReturnCall(dv.init) ||
+                 isAwaitedClosureReturnCall(dv.init)))
+                return true;
+            return false;
+        }();
+        if (!alreadyBoxed && !isAccessorValueParam &&
+            !ce.suppressContentRcInEnvdtor && ce.semaTy &&
+            ce.semaTy->kind == sema::TypeRef::Kind::Function &&
+            !capturedLocalOwnsRef) {
+            llvm::Value* cl =
+                builder_.CreateLoad(ptrTy(), ce.envValue, "cl.pcap0");
+            emitClosureRetain(cl);
+        }
         // #694: free the 8-byte capture cell in the envdtor when this local is
         // captured by exactly ONE env (singleCaptureLocals_) and THIS lambda
         // DEFINITELY escapes (definitelyEscapingLambdas_ — directly returned). The
