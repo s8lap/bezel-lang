@@ -53,5 +53,5 @@ end Program;
 
 // CHECK: :46:{{[0-9]+}}:{{ ?warning: ?}}{{.*}}§29.11
 // CHECK-NOT: :47:{{[0-9]+}}:{{ ?warning: ?}}{{.*}}§29.11
-// CHECK-NOT: :49:{{[0-9]+}}:{{ ?warning: ?}}{{.*}}§29.11
+// CHECK-NOT: :48:{{[0-9]+}}:{{ ?warning: ?}}{{.*}}§29.11
 // CERTAIN-NOT: may not survive
