@@ -2296,8 +2296,9 @@ namespace {
 // about the null check.
 //
 // This helper is hoisted ABOVE the §5 operator checks that consult it (the
-// #8450 / #8746 collection-literal refusal) — the §7.5 rule-2 answer must not
-// depend on where in this file the helper happens to sit.
+// #8450 / #8746 collection-literal refusal and the #9451 `other`-argument
+// type check) — the §7.5 rule-2 answer must not depend on where in this file
+// the helper happens to sit.
 struct LinqCallee {
     const ast::Expr* target = nullptr;
     std::string_view member;
@@ -2488,6 +2489,222 @@ static void reportLinqEnumerableLiteralArg(SemaContext& ctx,
     if (elem) iface += "<" + collectionLiteralTargetSpelling(elem) + ">";
     reportCollectionLiteralInterfaceTarget(ctx.diagnostics(),
                                            other.value->span.begin, iface);
+}
+
+// fix #9451 (stdlib §5, v0.360; §12.9): is the argument's element type `u`
+// assignable to the parameter's element type `t`?
+//
+// THE QUESTION. §12.9 (v0.360) decides the variant conversion
+// `IEnumerable<u>` → `IEnumerable<t>` that the stdlib §5 parameter
+// `IEnumerable<T>` asks for, and it decides it in terms of the two ELEMENT
+// types:
+//
+//   * "Variance applies only when the type argument is a reference type.
+//     `IEnumerable<int>` is a perfectly valid type … what is rejected is the
+//     *variant assignment* of `IEnumerable<int>` to `IEnumerable<Object>`,
+//     which would require per-element boxing at every access." — so a
+//     VALUE-typed element admits IDENTITY only, and the `Object` root admits
+//     a reference-typed element alone;
+//   * "For value-typed T, the only legal assignment of `IEnumerable<T>` is to
+//     `IEnumerable<T>` itself or to `Object`";
+//   * "Reference-typed T admits the full covariant chain — `IEnumerable<Dog>`
+//     is assignable to `IEnumerable<Animal>` and to `IEnumerable<Object>`
+//     because the underlying references compose without conversion";
+//   * "The relation a variant conversion asks of the two arguments is a
+//     reference conversion (§5.1), its lift to the nullable forms
+//     (`Dog?` to `Animal?`), or the nullable view of a reference type
+//     (`string` to `string?`), composed (`Dog` to `Animal?`)" — and "the
+//     nullable view's reverse never does — `IEnumerable<string?>` does not
+//     convert to `IEnumerable<string>`";
+//   * "Classes, records, and concrete generic types are always invariant" —
+//     so two element types of the SAME class must match EXACTLY.
+//
+// The legs below are those five. Anything the lattice cannot judge (a type
+// parameter, an unresolved element, a built-in pair with no TypeSymbol)
+// KEEPS the call — the conservative direction, the same one `checkAssignable`
+// takes: a rejection here would be a FALSE one.
+static bool linqElemAssignableTo(const TypeRef* u, const TypeRef* t) {
+    if (!u || !t) return true;             // undecidable → keep
+    if (typeRefEqual(u, t)) return true;    // identity
+    // "the nullable view's reverse never does — `IEnumerable<string?>` does
+    // not convert to `IEnumerable<string>`" (§12.9) — a NULLABLE argument
+    // element reaches no NON-NULLABLE parameter element.
+    if (u->nullable && !t->nullable) return false;
+    // `Object` is the root reference type: `IEnumerable<Dog>` → `IEnumerable<
+    // Object>` is admitted, `IEnumerable<int>` → `IEnumerable<Object>` is
+    // REJECTED ("what is rejected is the variant assignment of
+    // `IEnumerable<int>` to `IEnumerable<Object>`", §12.9).
+    if (t->kind == TypeRef::Kind::Primitive &&
+        t->primitive == PrimitiveType::Object)
+        return !isDefinitelyValueTypedElem(u);
+    // A VALUE-typed parameter element admits identity only (§12.9).
+    if (isDefinitelyValueTypedElem(t)) return false;
+    // "Variance applies only when the type argument is a reference type" — a
+    // value-typed ARGUMENT element reaches no reference-typed parameter
+    // element (§12.9).
+    if (isDefinitelyValueTypedElem(u)) return false;
+    // THE SAME TYPE IDENTITY on both sides. A class / record / concrete
+    // generic type is INVARIANT (§12.9: "Classes, records, and concrete
+    // generic types are always invariant"), so two element types of one class
+    // must match EXACTLY — and `isSubtype`, which deliberately ignores the
+    // type arguments, may not decide them. An INTERFACE is covariant in its
+    // type parameter, so a same-headed interface pair is KEPT (the
+    // conservative direction — §12.9 admits the covariant chain).
+    if (u->kind == TypeRef::Kind::Named && t->kind == TypeRef::Kind::Named) {
+        const bool sameType =
+            (u->declaration && t->declaration)
+                ? (u->declaration == t->declaration)
+                : (!u->declaration && !t->declaration &&
+                   u->headName() == t->headName());
+        if (sameType) {
+            const bool isIface =
+                (u->declaration &&
+                 u->declaration->kind == ast::TypeDeclKind::Interface) ||
+                (!u->declaration && common::isBuiltinInterfaceHead(u->headName()));
+            return isIface;   // covariant → keep; invariant → refuse
+        }
+    }
+    // "Reference-typed T admits the full covariant chain — `IEnumerable<Dog>`
+    // is assignable to `IEnumerable<Animal>`" (§12.9) — the relation is a
+    // REFERENCE CONVERSION (§5.1), so the argument's element must be a
+    // SUBTYPE of the parameter's.
+    if (u->kind == TypeRef::Kind::Named && t->kind == TypeRef::Kind::Named &&
+        u->declaration && t->declaration)
+        return ExprTC::isSubtype(u->declaration, t->declaration);
+    // Anything else the lattice cannot judge: keep (the conservative
+    // direction — a rejection here would be a false one).
+    return true;
+}
+
+// fix #9451 (stdlib §5, v0.360): the `other` argument of the five stdlib §5
+// operators must CONFORM to the DECLARED parameter type —
+//     public method Concat(other: IEnumerable<T>): IEnumerable<T>;
+//     public method Union(other: IEnumerable<T>): IEnumerable<T>;
+//     public method Intersect(other: IEnumerable<T>): IEnumerable<T>;
+//     public method Except(other: IEnumerable<T>): IEnumerable<T>;
+//     public method Zip<U, R>(other: IEnumerable<U>, combine: (T, U) -> R): IEnumerable<R>;
+// (stdlib §5, `System.Collections.Linq`).
+//
+// THE DEFECT. These operators carry NO MethodSymbol, so §22.5's
+// parameter-driven argument check (`checkArgsAgainstParams`) never runs for
+// them: the `other` argument's TYPE was never checked against the parameter's
+// declared type, at all. MEASURED on the base of this branch
+// (r30-c1 @ 09c810252), the issue's own repro compiled with rc=0 and NO
+// diagnostic — only codegen's #2434 "lowerLocalDecl's initializer expression
+// failed to lower to a value for this local's slot (degraded to a
+// zero-initialized value)" — so the query local held a zero value:
+//
+//     using var od := new OwningDictionary<string, Box>();
+//     var a := new Array<int>();
+//     var r := a.Concat(od).ToArray();   // also a.Union(od), a.Zip(od, …),
+//                                        // a.Intersect(od), a.Except(od)
+//
+// An `OwningDictionary<K, V>` is not an `IEnumerable<T>` for any T (stdlib
+// §4.9: "The interface conformance is `IDisposable` only — not
+// `IOwningCollection<DictionaryEntry<K, V>>`"), and an `Array<string>` is not
+// an `IEnumerable<int>` (§12.9: `IEnumerable<out T>` is covariant, so the
+// element types must be compatible).
+//
+// THE PARAMETER TYPE, per operator:
+//   * `Concat` / `Union` / `Intersect` / `Except` — `IEnumerable<T>` with T =
+//     the RECEIVER's element type, so the argument must be a sequence of T
+//     (or of a subtype of T — `IEnumerable<out T>` is covariant, stdlib
+//     §4.12);
+//   * `Zip` — `IEnumerable<U>` with U a METHOD type parameter inferred from
+//     the argument, so the argument must be a SEQUENCE and its element type is
+//     free.
+//
+// SCOPE — the `other` argument of the five operators, and nothing else:
+//   * `Zip`'s SECOND argument is the `combine` LAMBDA — a function-typed
+//     parameter (`combine: (T, U) -> R`), not an `IEnumerable<T>` one.
+//   * A USER-declared member of the same name binds the call to ITS OWN
+//     declared parameter type (§26.5), which §22.5's own check already
+//     covers — so the callee must carry no MethodSymbol here.
+//   * A collection LITERAL at the `other` position has no type of its own
+//     (§15.4) and is refused by the #8450 / #8746 arm above; it is not this
+//     check's business.
+void ExprTC::checkLinqEnumerableOtherArg(const ast::CallExpr& ce) {
+    const LinqCallee lc = linqCalleeOf(ce.callee.get());
+    if (!lc.target) return;
+    const std::string_view m = lc.member;
+    const bool isZip = (m == "Zip");
+    if (!isZip && m != "Concat" && m != "Union" && m != "Intersect" &&
+        m != "Except")
+        return;
+    // The `other` argument is the FIRST argument of every one of the five
+    // (stdlib §5's declared signatures, quoted above). The ARITY is the
+    // signature's: one argument for Concat/Union/Intersect/Except, two for
+    // the `Zip<U,R>(other, combine)` form.
+    if (ce.args.size() != (isZip ? 2u : 1u)) return;
+    // A USER-declared member of the same name — an extension block's method
+    // or an instance method — binds the call to ITS OWN declared parameter
+    // type, which §22.5's own argument check already covers.
+    if (dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*ce.callee))) return;
+    const ast::CallArgument& other = ce.args[0];
+    if (!other.value) return;
+    // THE RECEIVER — the shapes stdlib §5's `extension IEnumerable<T>` block
+    // reaches. A receiver outside that set is a different call surface (the
+    // user's own declared member), which the callee's MethodSymbol guard
+    // above already excludes.
+    const TypeRef* recvTy = ctx_.exprType(*lc.target);
+    if (!isLinqEnumerableReceiver(recvTy)) return;
+    // T — the receiver's element type. Null when the receiver is not a §5
+    // sequence at all: stdlib §4.9 gives `OwningDictionary<K, V>` an
+    // `IDisposable`-only conformance, so §5's block does not reach it and
+    // the §4.9 refusal owns that shape.
+    TypeRef* recvElem = linqSourceElementType(const_cast<TypeRef*>(recvTy));
+    if (!recvElem) return;
+    const TypeRef* argTy = ctx_.exprType(*other.value);
+    // A collection literal has no type of its own (§15.4) — the #8450 /
+    // #8746 arm refuses it; there is nothing to compare here.
+    if (!argTy) return;
+    // U — the argument's element type. Null when the argument is NOT a
+    // sequence at all: an `OwningDictionary<K, V>`, an `int`, a record …
+    TypeRef* argElem = linqSourceElementType(const_cast<TypeRef*>(argTy));
+    // The DECLARED parameter type: `IEnumerable<T>` with T the receiver's
+    // element type, except for `Zip`, whose parameter is `IEnumerable<U>`
+    // with U a method type parameter INFERRED from the argument.
+    const std::string paramType =
+        isZip ? "IEnumerable<U>"
+              : ("IEnumerable<" + collectionLiteralTargetSpelling(recvElem) + ">");
+    if (!argElem) {
+        // The `OwningDictionary<K, V>` case has its OWN reason (stdlib §4.9:
+        // "The interface conformance is `IDisposable` only — not
+        // `IOwningCollection<DictionaryEntry<K, V>>`"), so it gets its own
+        // clause; every other non-sequence type gets the plain one.
+        const bool owningDict =
+            argTy->kind == TypeRef::Kind::Named &&
+            argTy->headName() == "OwningDictionary";
+        ctx_.diagnostics().report(
+            Severity::Error, other.value->span.begin,
+            "the argument to `" + std::string(m) + "` has type `" +
+                typeNameForDiag(argTy) +
+                "`, which is not a sequence — stdlib §5 declares `" +
+                std::string(m) + "(other: " + paramType +
+                ")`, so the argument must be a sequence" +
+                (owningDict
+                     ? "; an `OwningDictionary<K, V>`'s interface conformance is "
+                       "`IDisposable` only (stdlib §4.9 / §2.10)"
+                     : " of `" + paramType + "`"));
+        return;
+    }
+    // `Zip`'s parameter is `IEnumerable<U>` with U a method type parameter
+    // INFERRED from the argument — so the argument's element type is free,
+    // and only "is a sequence" was decided above.
+    if (isZip) return;
+    if (linqElemAssignableTo(argElem, recvElem)) return;
+    ctx_.diagnostics().report(
+        Severity::Error, other.value->span.begin,
+        "the argument to `" + std::string(m) + "` has element type `" +
+            collectionLiteralTargetSpelling(argElem) +
+            "`, but stdlib §5 declares `" + std::string(m) + "(other: " +
+            paramType + ")` with `" + paramType +
+            "` the receiver's element type — `IEnumerable<out T>` is covariant "
+            "in T (stdlib §4.12) and a value-typed element admits identity "
+            "only, so a `" +
+            collectionLiteralTargetSpelling(argElem) +
+            "` element is not a `" +
+            collectionLiteralTargetSpelling(recvElem) + "` one (§12.9)");
 }
 
 // fix #5882 (§15.4 / §3.6 clause (c), v0.338; the #6237 limitation): see the
@@ -9240,6 +9457,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
     // degraded to a zero value (#2434). A typed binding (`var xs: Array<int>
     // := [...]`) is unaffected.
     reportLinqEnumerableLiteralArg(ctx_, ce);
+    // fix #9451 (stdlib §5, v0.360): the same five operators' `other`
+    // argument must CONFORM to the DECLARED parameter type `IEnumerable<T>`
+    // (or `IEnumerable<U>` for `Zip`). They carry no MethodSymbol, so
+    // §22.5's parameter-driven argument check never runs for them and the
+    // argument's TYPE was never checked: an `OwningDictionary<K, V>`, an
+    // `Array<string>` at `T = int`, or a plain `int` were all admitted at
+    // the `other` position, and the query local degraded to a zero value
+    // (#2434). A collection LITERAL there has no type of its own (§15.4) and
+    // is refused by the #8450 arm above; this check is about the TYPED
+    // argument.
+    checkLinqEnumerableOtherArg(ce);
     // §5.2: an explicit conversion `int(x)` — the callee is a primitive
     // type name with no symbol. The call's type is that primitive type.
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(ce.callee.get())) {

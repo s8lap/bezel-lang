@@ -1710,6 +1710,18 @@ private:
     // TypeRef is not a LINQ source.
     TypeRef* linqSourceElementType(TypeRef* recvTy);
 
+    // fix #9451 (stdlib §5, v0.360): the `other` argument of the stdlib §5
+    // operators `Concat` / `Union` / `Intersect` / `Except` / `Zip` must
+    // CONFORM to the DECLARED parameter type `IEnumerable<T>` (or
+    // `IEnumerable<U>` for `Zip`). Those operators carry NO MethodSymbol, so
+    // §22.5's parameter-driven argument check (`checkArgsAgainstParams`) never
+    // runs for them and the argument's type was never checked at all.
+    //
+    // A member (rather than a file-local helper) because it reads the two
+    // element types through `linqSourceElementType` — the ONE definition of
+    // "the element type of a LINQ source" — and that helper is private.
+    void checkLinqEnumerableOtherArg(const ast::CallExpr& ce);
+
     // stdlib §5 Combination (#1845): for a `Zip(other, (p, q) => …)` call, return
     // the combine lambda's two parameter types {T, U} — T = the receiver's source
     // element, U = the `other` argument's source element — so an untyped `(p, q)`
