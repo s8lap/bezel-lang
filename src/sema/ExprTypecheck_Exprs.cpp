@@ -20703,6 +20703,54 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 //    the gate never fired — the `with` was admitted and its
                 //    init-assignment SILENTLY DROPPED (#9466).
                 const WithSourceKind srcKind = withSourceKind(st);
+                // fix #9481 (§9.5, §3.6 rule 2, §14.1, v0.360): a TYPE-PARAMETER
+                // source.  §3.1's taxonomy of kinds has NO kind for a type
+                // parameter, so `withSourceKind` leaves the source UNCLASSIFIED
+                // (the kind is unknowable at the definition site) and the §9.5
+                // gate cannot fire here — nor can §9.5's TARGET rule, which is
+                // keyed on the source's DECLARATION (a type parameter has
+                // none), so a `with` over a type parameter admitted an
+                // UNDECLARED target name as well.
+                //
+                // §3.6 rule 2 decides where the requirement is judged: "A
+                // generic body type-checks under the weakest assumption its
+                // constraints establish", and a requirement "carried by a
+                // body's use of a type parameter … belongs to the declaration
+                // that declares the parameter and is checked at that
+                // declaration's instantiations".  So the gate DEFERS: the use
+                // is recorded here and the end-of-pass join
+                // (`checkDeferredWithSourceInstantiations`) judges every
+                // instantiation — at a RECORD substitution the §9.5 copy is
+                // minted, at any other substitution the instantiation is
+                // rejected at its site.
+                //
+                // The parameter is the enclosing METHOD's own (its list
+                // shadows the enclosing type's — the #2713 misattribution
+                // guard the `as`-target recorder uses).
+                if (st && st->kind == TypeRef::Kind::Named && !st->declaration &&
+                    st->genericArgs.empty()) {
+                    const std::string_view pname = st->headName();
+                    bool recorded = false;
+                    if (currentMethodDecl_) {
+                        for (const auto& gp : currentMethodDecl_->genericParams) {
+                            if (gp.name != pname) continue;
+                            recordWithSourceTypeParamUse(
+                                currentMethodDecl_, gp.name, we->span.begin, we);
+                            recorded = true;
+                            break;
+                        }
+                    }
+                    if (!recorded && currentType_) {
+                        for (Symbol* gp : currentType_->genericParams) {
+                            if (!gp || gp->name != pname) continue;
+                            recordWithSourceTypeParamUse(
+                                classParamOwner(currentType_), gp->name,
+                                we->span.begin, we);
+                            recorded = true;
+                            break;
+                        }
+                    }
+                }
                 if (srcKind == WithSourceKind::Enum) {
                     ctx_.diagnostics().report(
                         Severity::Error, we->source->span.begin,

@@ -27,6 +27,7 @@
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
 #include "sema/TypeResolution.hpp"
+#include "sema/WithFamily.hpp"  // fix #9481: withSourceKind — the `with` source's DECLARED kind (§9.5 / §3.6 rule 2)
 // fix #8002 (§2.2 / §2.3, v0.350): `Resolver::alwaysAvailableClaimsImportedName`
 // — the SHARED §2.2 arity predicate the TYPE position asks
 // (`src/sema/TypeResolution.cpp`'s import loop) and this pass's import loop
@@ -419,6 +420,10 @@ void ExprTC::run(const ast::SourceFile& src) {
     // of the join above — `v as ReferenceTarget` where `v`'s declared type is
     // the bare type parameter.
     checkDeferredAsOperandInstantiations();
+    // fix #9481 (§9.5, §3.6 rule 2, §14.1, v0.360): the same join for a
+    // `with` whose SOURCE is a bare type parameter — §9.5's record-typed
+    // source and §9.5's target rule, decided at each instantiation.
+    checkDeferredWithSourceInstantiations();
     // narrow #7792 fix-forward: after every body is typed, so every read of
     // such a local, and every admitted position, has been seen.
     checkTextWriterSubclassLocalReads();
@@ -1310,6 +1315,183 @@ void ExprTC::checkDeferredAsOperandInstantiations() {
             "conversion, which a type-test operand never performs (§12.7). "
             "Box explicitly and test the box, or add `where " + site.param +
             ": class` to exclude value substitutions");
+    }
+}
+
+// fix #9481 (§9.5, §3.6 rule 2, §14.1, v0.360): see the declaration in
+// ExprTypecheck_impl.hpp — the §9.5 gate's DEFERRED half, for a `with` whose
+// source is a bare type parameter.
+//
+// The §9.5 requirement ("The source expression must be **record-typed**") is
+// carried by the body's use of the parameter, so §3.6 rule 2 judges it "at
+// that declaration's instantiations" — never at the definition site, where
+// the kind is unknowable.
+void ExprTC::recordWithSourceTypeParamUse(const void* owner,
+                                          std::string_view param,
+                                          SourceLocation loc,
+                                          const ast::WithExpr* expr) {
+    if (!owner || param.empty() || !expr) return;
+    for (const auto& u : withSourceTypeParamUses_)
+        if (u.owner == owner && u.param == param) return;  // one is enough
+    withSourceTypeParamUses_.push_back(
+        {owner, std::string(param), loc, expr});
+}
+
+void ExprTC::checkDeferredWithSourceInstantiations() {
+    if (withSourceTypeParamUses_.empty() || genericInstantiationSites_.empty())
+        return;
+    // The source's REAL kind, in the words the §9.5 gate uses for it — the
+    // diagnostic must never state a kind the source does not have (the
+    // #9446 / #9447 precedent).
+    auto kindName = [](WithSourceKind k) -> const char* {
+        switch (k) {
+            case WithSourceKind::Class: return "class-typed";
+            case WithSourceKind::Interface: return "interface-typed";
+            case WithSourceKind::Enum: return "enum-typed";
+            case WithSourceKind::Primitive: return "primitive-typed";
+            case WithSourceKind::String: return "a `string`";
+            case WithSourceKind::Choice: return "choice-typed";
+            case WithSourceKind::Array: return "an inline array";
+            case WithSourceKind::Function: return "a function type";
+            case WithSourceKind::Unit: return "the unit type";
+            case WithSourceKind::Record: return "record-typed";
+            case WithSourceKind::Unknown: return "of an unknown kind";
+        }
+        return "of an unknown kind";
+    };
+    for (const auto& site : genericInstantiationSites_) {
+        const WithSourceTypeParamUse* use = nullptr;
+        for (const auto& u : withSourceTypeParamUses_)
+            if (u.owner == site.owner && u.param == site.param) {
+                use = &u;
+                break;
+            }
+        if (!use) continue;
+        TypeRef* a = site.arg;
+        if (!a || a->kind == TypeRef::Kind::Error) continue;
+        // The DECLARED kind of the SUBSTITUTED type decides (§9.5), read
+        // through the same table the §9.5 gate reads (sema/WithFamily.hpp).
+        const WithSourceKind k = withSourceKind(a);
+        // A substitution that is itself a bare type parameter cannot be
+        // judged here — its own instantiation sites will be.  Same guard as
+        // the #3044 / #2911 joins beside this one.
+        if (k == WithSourceKind::Unknown) continue;
+        if (k != WithSourceKind::Record) {
+            ctx_.diagnostics().report(
+                Severity::Error, site.loc,
+                "type parameter `" + site.param +
+                "` is used as the source of a `with` expression in the "
+                "generic body (line " + std::to_string(use->loc.line) +
+                "), so this instantiation is rejected at the instantiation "
+                "site (§9.5, §3.6 rule 2): at type substitution `" +
+                site.argName + "` the source is " + kindName(k) +
+                ", and `with` requires a record-typed source");
+            continue;
+        }
+        // §9.5's TARGET rule ("The named fields must be auto-generated
+        // positional-field properties …, auto-properties declared in the
+        // record body, or public fields") and §5.1's replacement-value rule,
+        // against the SUBSTITUTED record.
+        TypeSymbol* rec = nullptr;
+        if (a->kind == TypeRef::Kind::Named) rec = a->declaration;
+        const std::string_view recName =
+            rec ? std::string_view(rec->name) : a->headName();
+        for (const auto& ia : use->expr->assigns) {
+            const SourceLocation valLoc =
+                ia.value ? ia.value->span.begin : use->expr->span.begin;
+            if (!rec) {
+                // A BUILT-IN record (the spec / stdlib declares it, the
+                // compiler models it without a user TypeDecl): its DECLARED
+                // components are the table's (sema/WithFamily.hpp).
+                if (!builtinRecordCopyMinted(a)) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, site.loc,
+                        "`with` requires a record-typed source; this source "
+                        "is record-typed (`" + std::string(recName) +
+                        "`) but the compiler does not yet copy this built-in "
+                        "record's storage (§9.5)");
+                    continue;
+                }
+                const sema::BuiltinRecordComponent* comp =
+                    sema::builtinRecordComponent(recName, ia.name);
+                if (!comp) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, site.loc,
+                        "field `" + std::string(ia.name) +
+                        "` does not exist in record `" + std::string(recName) +
+                        "` — `with` targets must be positional-field "
+                        "properties, auto-properties, or public fields "
+                        "(§9.5, #876)");
+                    continue;
+                }
+                continue;
+            }
+            Symbol* mem = lookupMember(rec, ia.name);
+            if (!mem) {
+                ctx_.diagnostics().report(
+                    Severity::Error, site.loc,
+                    "field `" + std::string(ia.name) + "` does not exist in "
+                    "record `" + std::string(recName) +
+                    "` — `with` targets must be positional-field properties, "
+                    "auto-properties, or public fields (§9.5, #876); the "
+                    "`with` source's type parameter `" + site.param +
+                    "` is bound to `" + site.argName + "` at this "
+                    "instantiation (§3.6 rule 2)");
+                continue;
+            }
+            if (dynamic_cast<MethodSymbol*>(mem) ||
+                dynamic_cast<ConstructorSymbol*>(mem) ||
+                dynamic_cast<DestructorSymbol*>(mem)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, site.loc,
+                    "`" + std::string(ia.name) + "` is a method, not a valid "
+                    "`with` target — `with` targets must be positional-field "
+                    "properties, auto-properties, or public fields "
+                    "(§9.5, #877)");
+                continue;
+            }
+            if (auto* ps = dynamic_cast<PropertySymbol*>(mem)) {
+                if (!isAutoPropertyStorageSymbol(ps, ctx_)) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, site.loc,
+                        "`" + std::string(ia.name) + "` is a computed property "
+                        "and cannot be a `with` target — `with` requires "
+                        "backing storage (auto-property) (§9.5, #878)");
+                    continue;
+                }
+                if (ia.value) {
+                    TypeRef* valTy = ctx_.exprType(*ia.value);
+                    if (const TypeRef* fieldTy =
+                            storageComponentType(ps, ctx_)) {
+                        checkAssignable(
+                            valTy, const_cast<TypeRef*>(fieldTy), valLoc,
+                            "replacement value for `" + std::string(ia.name) +
+                                "`",
+                            ia.value.get());
+                    }
+                }
+                continue;
+            }
+            if (auto* fs = dynamic_cast<FieldSymbol*>(mem)) {
+                if (ia.value) {
+                    TypeRef* valTy = ctx_.exprType(*ia.value);
+                    if (const TypeRef* fieldTy =
+                            storageComponentType(fs, ctx_)) {
+                        checkAssignable(
+                            valTy, const_cast<TypeRef*>(fieldTy), valLoc,
+                            "replacement value for `" + std::string(ia.name) +
+                                "`",
+                            ia.value.get());
+                    }
+                }
+                continue;
+            }
+            ctx_.diagnostics().report(
+                Severity::Error, site.loc,
+                "`" + std::string(ia.name) + "` is not a valid `with` target "
+                "— `with` requires a positional-field property, "
+                "auto-property, or public field (§9.5)");
+        }
     }
 }
 

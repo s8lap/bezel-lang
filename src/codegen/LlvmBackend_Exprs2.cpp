@@ -6387,6 +6387,17 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
     llvm::Value* src = lowerThisAddrOr(*we.source);
     if (!src) return nullptr;
     auto* rt = ctx_.exprType(*we.source);
+    // fix #9481 (§9.5, §3.6 rule 2, §14.1, v0.360): a TYPE-PARAMETER source
+    // in a MONOMORPHIZED generic body resolves to its CONCRETE substituted
+    // type — the #567 mechanism (`resolveTypeParamRef`, §14.1's
+    // monomorphization) — so the §9.5 copy is minted for the substituted
+    // record.  Without this the source carried no TypeDecl, the record path
+    // below never ran, and `lowerWith` returned the SOURCE value unchanged:
+    // the init-assignment was silently DROPPED.
+    if (rt) {
+        if (const sema::TypeRef* res = resolveTypeParamRef(rt))
+            rt = const_cast<sema::TypeRef*>(res);
+    }
     // fix #9394 (§9.5, v0.360): the compiler-INTRINSIC span records (stdlib
     // §3.3 / §4.14 / §4.15) are RECORDS, but the compiler models them
     // WITHOUT a user TypeDecl — each resolves to a declaration-less Named

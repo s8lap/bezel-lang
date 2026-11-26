@@ -2076,6 +2076,50 @@ private:
                                      SourceLocation loc);
     void checkDeferredAsOperandInstantiations();
 
+    // fix #9481 (§9.5, §3.6 rule 2, §14.1, v0.360): the §9.5 requirement
+    // carried by a `with` whose SOURCE is a TYPE PARAMETER.
+    //
+    // §9.5 (v0.360), verbatim: "The source expression must be **record-typed**
+    //; `with` produces a copy with the named fields replaced — the original
+    // record value is unchanged."  §3.1's taxonomy of kinds has NO kind for a
+    // type parameter, so at the DEFINITION site the requirement cannot be
+    // judged at all: "A generic body type-checks under the weakest assumption
+    // its constraints establish" (§3.6 rule 2), and a requirement "carried by
+    // a body's use of a type parameter … belongs to the declaration that
+    // declares the parameter and is checked at that declaration's
+    // instantiations".
+    //
+    // So the §9.5 gate DEFERS for a type-parameter source: the use is
+    // recorded here and the end-of-pass join
+    // (`checkDeferredWithSourceInstantiations`) judges every instantiation —
+    // at a RECORD substitution the §9.5 copy is minted (codegen resolves the
+    // parameter to its concrete type, `resolveTypeParamRef`), at any other
+    // substitution the instantiation is rejected at its site.
+    //
+    // Same two-facts-discovered-in-either-order shape as the #2911 `as`-target
+    // join above, and it REUSES that join's `genericInstantiationSites_`
+    // recording — the call-site hook already records every binding, "the
+    // obligation comes from the BODY, not from the constraint list".
+    struct WithSourceTypeParamUse {
+        const void* owner;   // the ast::MethodDecl (a method-level T) or the
+                             // ast::TypeDecl (a class-level T) whose body
+                             // holds the `with`
+        std::string param;   // the type parameter used as the `with` source
+        SourceLocation loc;  // the `x with(...)` site (named in the diagnostic)
+        const ast::WithExpr* expr;  // the `with` expression itself — its
+                                    // TARGETS and their replacement values
+    };
+    std::vector<WithSourceTypeParamUse> withSourceTypeParamUses_;
+    // Record that `owner`'s body holds a `with` whose source's static type is
+    // the bare type parameter `param`.
+    void recordWithSourceTypeParamUse(const void* owner, std::string_view param,
+                                      SourceLocation loc,
+                                      const ast::WithExpr* expr);
+    // §3.6 rule 2 join: for every instantiation of the declaring method (or
+    // type), the substituted type argument decides — §9.5's record-typed
+    // source and §9.5's target rule / §5.1's replacement-value rule.
+    void checkDeferredWithSourceInstantiations();
+
     // Slice DR1 (§21.7): does control definitely leave this statement
     // list abruptly (return / throw / non-terminating loop) before
     // reaching its end? Conservatively returns true only when certain,
