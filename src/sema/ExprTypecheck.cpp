@@ -13274,7 +13274,23 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
         else if (ma->member == "Length" && ma->target) {
             const sema::TypeRef* rt = ctx_.exprType(*ma->target);
             bool isBuiltinReadonlyLength = false;
-            if (rt && !rt->nullable) {
+            // fix #9271 (§23.3 / §17.6, v0.360): the receiver's NULLABILITY
+            // is NOT part of this question, so #9214 / #9250's `!rt->nullable`
+            // exclusion is GONE. The question is about the WRITE TARGET: a
+            // get-only property is not an assignable location (§23.3) whatever
+            // the receiver's nullability is. The exclusion left every nullable
+            // receiver to a rule that does not exist in this family — §7.4's
+            // "member access on a nullable value" is not diagnosed here
+            // (MEASURED on the base r30-c1 (`bc729a887`): `Console.WriteLine(
+            // t.Length)` and `sb.Append("x")` over a nullable receiver compile
+            // CLEAN) — so the write reached codegen, where a builtin member has
+            // no lvalue address to store into: the store was DROPPED and the
+            // program compiled with exit 0 and only the `internal:` #4045
+            // backstop warning. The NARROWED spelling (§7.4's `if t <> null
+            // then … end;`) was accepted too — the TypeRef still carries the
+            // `nullable` flag after the narrowing. The diagnostic is
+            // byte-identical to #9250's.
+            if (rt) {
                 if (rt->kind == sema::TypeRef::Kind::Primitive) {
                     // stdlib §9.6: `String`'s `Length` — the `string`
                     // primitive carries NO TypeSymbol at all, so it is
