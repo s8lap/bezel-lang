@@ -3559,8 +3559,21 @@ private:
     // fallback), which the member-access-HEAD and pattern callers rely on so a
     // dotted head like `Color.Red` / `Data.M()` still resolves its head to the
     // top-level type.
+    //
+    // fix #9369 (§8.1 / §2.7 *Enclosing-type members*, v0.359):
+    // `rootObjectSurface` adds the root `Object`'s universal INSTANCE members
+    // (`ToString`, `GetHashCode`, `Equals`, `GetType`) to the enclosing-type
+    // rank — they are INHERITED members of every class (§8.1), and §2.7 admits
+    // the enclosing type's accessible members, "inherited included", to rule 1's
+    // bare-name lookup. The caller sets it only for the BARE CALLEE position
+    // (§2.7's table: "Bare callee ... between local scope and module
+    // declarations"), so the method-GROUP reading of the same name (a bare
+    // value read, §27.6) is untouched: forming a function value over the root's
+    // universal members needs a bound thunk the compiler has no lowering for,
+    // and that is a separate question from the CALL this arm admits.
     Symbol* lookupName(std::string_view name,
-                       bool memberBeforeModuleType = false);
+                       bool memberBeforeModuleType = false,
+                       bool rootObjectSurface = false);
 
     // §16.4 / §19.6 (issue #738): per-`case` pattern legality checks shared by
     // the expression and statement case forms — reject `step` in a range

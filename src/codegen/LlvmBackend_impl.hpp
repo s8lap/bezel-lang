@@ -7484,6 +7484,17 @@ private:
     // a call (caller falls through to ordinary method dispatch).
     llvm::Value* tryLowerValueSemanticsCall(const ast::CallExpr& call);
 
+    // fix #9369 (§8.1 / §2.7 *Enclosing-type members*, v0.359): the root
+    // `Object`'s universal INSTANCE members reached by BARE name in a class
+    // body — `ToString()`, `GetHashCode()`, `Equals(x)`. The receiver is the
+    // implicit `this` (the enclosing class's instance), so this is exactly
+    // what `this.X()` / `x.X()` lower to: the §8.5 / §8.3 defaults through
+    // the vtable's fixed slots (3 / 4 / 5), which answer a user's override
+    // where there is one and the §8.5 / §8.3 default where there is not.
+    // Returns the lowered value, or null when this is not such a call (the
+    // caller falls through to ordinary method dispatch).
+    llvm::Value* tryLowerRootObjectBareCall(const ast::CallExpr& call);
+
     // #1075: the value-semantics dispatch core, taking an ALREADY-LOWERED,
     // non-nullable receiver value + type. Factored out of
     // tryLowerValueSemanticsCall so the null-conditional path

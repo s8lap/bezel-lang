@@ -8669,6 +8669,83 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             return;
         }
     }
+    // fix #9369 (§8.1 / §2.7 *Enclosing-type members* / §8.2 / §8.3 / §8.5,
+    // v0.359): the root `Object`'s universal INSTANCE members reached by BARE
+    // name in a class body — `ToString()`, `GetHashCode()`, `Equals(x)`,
+    // `GetType()`.
+    //
+    // §8.1 declares the root `Object` and makes it the universal root ("Every
+    // type derives from it: classes ... directly through the inheritance
+    // chain"), so those four are INHERITED members of every class; §2.7's
+    // *Enclosing-type members* paragraph admits the enclosing type's
+    // accessible members — "inherited included" — to rule 1's bare-name
+    // lookup, and §2.7's table gives the bare CALLEE the same rank as a bare
+    // value read ("between local scope and module declarations"). A bare
+    // `ToString()` in a class body is therefore `this.ToString()`, and the
+    // compiler had no `Object` TypeDecl to carry it (§8.1: the root is a
+    // compiler intrinsic), so the lookup reported "unresolved identifier".
+    //
+    // The call is typed HERE, by §8.1's declaration block, rather than by the
+    // ordinary method path: the root's members have no MethodSymbol of their
+    // own in the class (a class that DECLARES one is resolved by the ordinary
+    // path and never reaches this arm), and the root's defaults are dispatched
+    // through the vtable slots (§8.3 / §8.5), not called directly.
+    if (ctx_.isRootObjectSurfaceMethod(ctx_.exprSymbol(*ce.callee))) {
+        const auto* cid =
+            dynamic_cast<const ast::IdentifierExpr*>(ce.callee.get());
+        const std::string_view umName = cid ? cid->name : std::string_view();
+        // §8.1's declared forms: `GetType()` 0, `Equals(other: Object?)` 1,
+        // `GetHashCode()` 0, `ToString()` 0.
+        int expectedArity = -1;
+        if (umName == "Equals")               expectedArity = 1;
+        else if (umName == "ToString" ||
+                 umName == "GetHashCode" ||
+                 umName == "GetType")          expectedArity = 0;
+        if (expectedArity < 0) return;
+        if (static_cast<int>(ce.args.size()) != expectedArity) {
+            ctx_.diagnostics().report(
+                Severity::Error, ce.span.begin,
+                std::string("the universal `Object.") + std::string(umName) +
+                    "` member takes " + std::to_string(expectedArity) +
+                    " argument(s) but the call supplies " +
+                    std::to_string(ce.args.size()) + " (§8.1)");
+            return;
+        }
+        if (umName == "GetType") {
+            // §8.2: `v.GetType()` returns the `Type` value for the runtime
+            // type of `v`. The reflection itself is NOT IMPLEMENTED yet
+            // (#3819 / #4630), and the deferral is reported HERE in sema (not
+            // only in codegen) so that a chained use such as
+            // `GetType().Name` fires the error unconditionally. The
+            // expression is still TYPED as `Type`, exactly as the qualified
+            // `v.GetType()` spelling types it, so no secondary "untyped
+            // expression" cascades follow and the future-implementation path
+            // (§8.2 / stdlib §2.13) is preserved.
+            auto* typeTy = ctx_.makeTypeRef();
+            typeTy->kind = TypeRef::Kind::Named;
+            typeTy->declaration = builtinClassSym("Type");
+            ctx_.setExprType(&ce, typeTy);
+            ctx_.diagnostics().report(
+                Severity::Error, ce.span.begin,
+                "reflection is not yet implemented: 'GetType()' "
+                "(\xC2\xA7""8.2, #3819, #4630); deferred pending "
+                "System.Reflection \xC2\xA7""11");
+            return;
+        }
+        // §8.5 / §8.3: the defaults are `string` and `int`; `Equals` is
+        // `bool`. Typed here so the CallExpr itself carries the type, which is
+        // what a `var` local, a return-type check and an assignability check
+        // all read.
+        if (umName == "ToString")
+            ctx_.setExprType(&ce,
+                             ctx_.primitiveTypeRef(PrimitiveType::String));
+        else if (umName == "GetHashCode")
+            ctx_.setExprType(&ce,
+                             ctx_.primitiveTypeRef(PrimitiveType::Int));
+        else
+            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(PrimitiveType::Bool));
+        return;
+    }
     // fix #6070 (§7.5, v0.357): the §7.5 CHAIN CONTINUATION — a plain `.`
     // suffix to the right of a `?.` segment, in the CALL spelling
     // (`x?.Y.Z(..)`).

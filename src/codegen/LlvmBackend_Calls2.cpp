@@ -5580,6 +5580,58 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
 }
 
 
+// fix #9369 (§8.1 / §2.7 *Enclosing-type members* / §8.3 / §8.5, v0.359): the
+// root `Object`'s universal INSTANCE members reached by BARE name in a class
+// body — `ToString()`, `GetHashCode()`, `Equals(x)`.
+//
+// §8.1 makes the root `Object` the universal root ("Every type derives from it:
+// classes ... directly through the inheritance chain"), so those members are
+// INHERITED members of every class, and §2.7's *Enclosing-type members*
+// paragraph admits the enclosing type's accessible members — "inherited
+// included" — to rule 1's bare-name lookup. A bare `ToString()` in a class
+// body is therefore `this.ToString()`, and the compiler had no `Object`
+// TypeDecl to carry the member (§8.1: the root is a compiler intrinsic), so
+// the lookup reported "unresolved identifier" and the call never reached this
+// backend.
+//
+// The receiver is the implicit `this`, so this lowers EXACTLY as `this.X()`
+// and `x.X()` do: the §8.5 / §8.3 defaults through the vtable's fixed slots
+// (3 / 4 / 5), which answer the user's override where the class declares one
+// and the default where it does not.
+//
+// ⚠ A CLASS THAT DECLARES the member never reaches here: sema resolves the
+// bare name to the class's own (or its base's) MethodSymbol, and the ordinary
+// dispatch calls it — so this arm is the DEFAULT path only.
+//
+// ⚠ THE RECEIVER IS `currentThis_`, so this arm is only correct in an
+// INSTANCE member body. Sema admits the bare spelling only there (§2.7's
+// static-context restriction: a static body has no `this`), so the two
+// agree; the null guard below is the backstop.
+llvm::Value* Emitter::tryLowerRootObjectBareCall(const ast::CallExpr& call) {
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(call.callee.get());
+    if (!id) return nullptr;
+    const auto* ms =
+        dynamic_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee));
+    if (!ms || !ctx_.isRootObjectSurfaceMethod(ms)) return nullptr;
+    llvm::Value* recv = currentThis_;
+    if (!recv) return nullptr;
+    if (id->name == "ToString" && call.args.empty())
+        return lowerObjectToString(recv);
+    if (id->name == "GetHashCode" && call.args.empty())
+        return lowerObjectGetHashCode(recv);
+    if (id->name == "Equals" && call.args.size() == 1 && call.args[0].value)
+        // §8.6: the argument is an `Object?` LOCATION, so a value-typed
+        // argument is BOXED before the comparison. `recvIsKnownBox` is false:
+        // the receiver is a CLASS instance whose vtable slot 4 may hold a
+        // user `Equals` override, and that override may store the borrowed
+        // argument — so the fresh box is left to leak, which is #3480's own
+        // measured conservative direction (a bounded leak, never a UAF).
+        return lowerUniversalEqualsDispatch(recv, *call.args[0].value,
+                                            /*recvIsKnownBox=*/false);
+    return nullptr;
+}
+
+
 // §8 / §9 / §10: intercept the compiler-synthesized value-semantics members
 // — `ToString`, `GetHashCode`, and (for records) `Equals` — on a record- or
 // enum-typed receiver when the type declares no user member of that name.
@@ -11322,6 +11374,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // ordinary dispatch so a record with no user ToString gets the §9.1 form
     // rather than falling through to the no-method path.
     if (auto* v = tryLowerValueSemanticsCall(call)) return v;
+    // fix #9369 (§8.1 / §2.7 *Enclosing-type members*, v0.359): the root
+    // `Object`'s universal INSTANCE members reached by BARE name in a class
+    // body (`ToString()`, `GetHashCode()`, `Equals(x)`). The receiver is the
+    // implicit `this`, and the lowering is the vtable-slot dispatch the
+    // qualified spellings use — so a class that DECLARES the member is not
+    // affected (sema resolves the bare name to the class's own MethodSymbol
+    // and the ordinary dispatch calls it).
+    if (auto* v = tryLowerRootObjectBareCall(call)) return v;
     // §9.8 / §2.14–2.15 (issue #550): BinarySerializer/Deserializer construction,
     // ToBytes, AsReadOnlySpan, and synthesized Serialize/Deserialize on record/enum
     // receivers.  tryLowerSerializationCall returns a Value* for value-returning

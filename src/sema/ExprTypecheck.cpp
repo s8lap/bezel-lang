@@ -19475,7 +19475,8 @@ MethodSymbol* ExprTC::findConstraintStaticOperator(std::string_view paramName,
     return groupWitness;
 }
 
-Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType) {
+Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType,
+                           bool rootObjectSurface) {
     for (Scope* s = currentScope_; s; s = s->parent) {
         // §2.7 rule 1 (v0.217, #2097): resolving the leftmost bare name walks
         // "local scope, then the current module's declarations". Its value
@@ -19581,6 +19582,34 @@ Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType) {
                 }
                 return m;
             }
+            // fix #9369 (§8.1 / §2.7 *Enclosing-type members*, v0.359): the
+            // root `Object`'s universal INSTANCE members are INHERITED members
+            // of every class (§8.1: "`Object` is the universal root. Every type
+            // derives from it: classes ... directly through the inheritance
+            // chain"), and §2.7 admits the enclosing type's accessible members
+            // — "inherited included" — to rule 1's bare-name lookup. The
+            // compiler has no `Object` TypeDecl (it is a compiler intrinsic,
+            // §8.1) and models the root as the PRIMITIVE `Object`, so the
+            // members are in no class's member table and in no `baseTypes`
+            // chain: `lookupMember` above cannot reach them, and a bare
+            // `ToString()` in a class body reported "unresolved identifier".
+            //
+            // The rank is the enclosing-type one, so this arm sits exactly
+            // where the class's own (and its bases') members are consulted:
+            // a class that DECLARES `ToString` keeps it (the `lookupMember`
+            // above answers first), and a module-level declaration of the same
+            // name still ranks BELOW the enclosing type's member (§2.7's
+            // table: "between local scope and module declarations").
+            //
+            // §2.7's static-context restriction applies as it does to any
+            // other instance member: a static body has no `this`, so the
+            // name is not in scope there and the lookup falls through to
+            // "unresolved identifier" — the same answer a user base's
+            // instance method gets in a static body.
+            if (rootObjectSurface && !inStaticMember_ &&
+                currentType_->kind == ast::TypeDeclKind::Class) {
+                if (Symbol* m = ctx_.rootObjectMethodSym(name)) return m;
+            }
         }
         auto it = s->names.find(name);
         if (it != s->names.end()) {
@@ -19645,6 +19674,15 @@ Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType) {
             // to avoid cascading "unresolved identifier" errors).
 
             return m;
+        }
+        // fix #9369 (§8.1 / §2.7 *Enclosing-type members*, v0.359): the root
+        // `Object`'s universal INSTANCE members — the twin of the arm in the
+        // scope loop above, for the chain that does not include `moduleScope_`.
+        // The rank is the enclosing-type one, so the arm sits where the
+        // class's own (and its bases') members are consulted.
+        if (rootObjectSurface && !inStaticMember_ &&
+            currentType_->kind == ast::TypeDeclKind::Class) {
+            if (Symbol* m = ctx_.rootObjectMethodSym(name)) return m;
         }
     }
     return nullptr;

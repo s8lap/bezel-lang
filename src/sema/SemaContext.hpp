@@ -1386,6 +1386,46 @@ public:
         return it != builtinInterfaceCache_.end() ? it->second : nullptr;
     }
 
+    // fix #9369 (§8.1 / §2.7 *Enclosing-type members*, v0.359): the root
+    // `Object`'s UNIVERSAL SURFACE as SYMBOLS.
+    //
+    // §8.1 declares the root `Object`:
+    //
+    //     public class Object
+    //       public method GetType(): Type;
+    //       public virtual method Equals(other: Object?): bool;
+    //       public virtual method GetHashCode(): int;
+    //       public virtual method ToString(): string;
+    //       public static method ReferenceEquals(a: Object?, b: Object?): bool;
+    //     end Object;
+    //
+    // and §8.1 adds: "`Object` is the universal root. Every type derives from
+    // it: classes ... directly through the inheritance chain". So those four
+    // INSTANCE members are members of EVERY CLASS, inherited — and §2.7's
+    // *Enclosing-type members* paragraph admits them to rule 1's bare-name
+    // lookup ("the enclosing type's accessible members (inherited included;
+    // instance and static, ...) participate in rule 1's bare-name lookup").
+    //
+    // The compiler has NO `Object` TypeDecl to hang them on (§8.1: "`Object` is
+    // a compiler intrinsic; method bodies are provided by the runtime"), and
+    // the root is modelled as the PRIMITIVE `PrimitiveType::Object` — so no
+    // class's member table nor its `baseTypes` chain carries them, and the
+    // enclosing-type lookup could not reach them. These two factories are the
+    // symbols that close that gap.
+    //
+    // `ReferenceEquals` — the ONE static of §8.1's block — is NOT here: §22.12
+    // reaches a static member through the TYPE (`Object.ReferenceEquals(a, b)`),
+    // and #9021 owns the BARE spelling of it.
+    TypeSymbol* rootObjectClassSym();
+    MethodSymbol* rootObjectMethodSym(std::string_view name);
+    // Is `s` one of the root `Object`'s universal members (the identity test
+    // is `parent == rootObjectClassSym()`, so it can never be confused with a
+    // user member)?
+    bool isRootObjectSurfaceMethod(const Symbol* s) const {
+        const auto* ms = dynamic_cast<const MethodSymbol*>(s);
+        return ms && rootObjectClass_ && ms->parent == rootObjectClass_;
+    }
+
     // #2776 / #2787: the CLOSED set of builtin interfaces that get a REAL
     // synthesized Interface TypeSymbol (see TypeResolution_Names.cpp's
     // name-resolution site for why each is on the list). Factored into one
@@ -1674,6 +1714,13 @@ private:
     // (TypeResolution) and the typecheck pass (ExprTypecheck) return the SAME
     // pointer for the same builtin name, enabling pointer-equality guards.
     std::unordered_map<std::string, TypeSymbol*> builtinClassCache_;
+    // fix #9369 (§8.1 / §2.7, v0.359): the synthesized root `Object` class
+    // symbol and its universal-surface member symbols (see rootObjectClassSym
+    // / rootObjectMethodSym). One instance each, cached for the lifetime of
+    // the context, so the identity test `parent == rootObjectClass_` is stable
+    // across sema and codegen.
+    TypeSymbol* rootObjectClass_ = nullptr;
+    std::unordered_map<std::string, MethodSymbol*> rootObjectMethods_;
     // #1115: cache + owning AST storage for builtinInterfaceSym. The synthesized
     // ast::TypeDecl transitively owns its MethodDecl + Type + QualifiedName
     // nodes; ms->decl and ParameterSymbol::declType point into it, so it must
@@ -1721,6 +1768,81 @@ inline TypeSymbol* SemaContext::builtinClassSym(std::string_view name) {
     }
     builtinClassCache_[key] = ts;
     return ts;
+}
+
+// fix #9369 (§8.1 / §2.7 *Enclosing-type members*, v0.359): the root
+// `Object`'s class symbol — the parent every universal-surface member carries,
+// and the identity that tells them apart from any user member.
+inline TypeSymbol* SemaContext::rootObjectClassSym() {
+    if (!rootObjectClass_) {
+        auto* ts = makeSymbol<TypeSymbol>();
+        ts->kind = ast::TypeDeclKind::Class;
+        ts->name = "Object";
+        ts->decl = nullptr;
+        rootObjectClass_ = ts;
+    }
+    return rootObjectClass_;
+}
+
+// fix #9369 (§8.1 / §2.7 *Enclosing-type members*, v0.359): one of the root
+// `Object`'s universal INSTANCE members, as a MethodSymbol. §8.1's declaration
+// block, transcribed:
+//
+//     public method GetType(): Type;
+//     public virtual method Equals(other: Object?): bool;
+//     public virtual method GetHashCode(): int;
+//     public virtual method ToString(): string;
+//
+// The ONE static of that block (`ReferenceEquals`) is deliberately absent: §22.12
+// reaches a static member through the TYPE, and #9021 owns the bare spelling.
+//
+// The symbols carry no AST (`decl` is null — the root is a compiler intrinsic,
+// §8.1), so the DECLARED return type rides the symbol-keyed side table that
+// `methodReturnResolvedType` / `buildMethodRefType` already read for an
+// imported method (the same channel, the same accessors); the declared
+// parameter rides `params` as an ordinary ParameterSymbol with its resolved
+// type. `ReferenceEquals` is not here, so no parameter list is needed but
+// `Equals`'s one.
+inline MethodSymbol* SemaContext::rootObjectMethodSym(std::string_view name) {
+    auto key = std::string(name);
+    auto it = rootObjectMethods_.find(key);
+    if (it != rootObjectMethods_.end()) return it->second;
+    const bool isGetType     = name == "GetType";
+    const bool isEquals      = name == "Equals";
+    const bool isGetHashCode = name == "GetHashCode";
+    const bool isToString    = name == "ToString";
+    if (!isGetType && !isEquals && !isGetHashCode && !isToString)
+        return nullptr;
+    auto* ms = makeSymbol<MethodSymbol>();
+    ms->name = internString(key);
+    ms->parent = rootObjectClassSym();
+    ms->visibility = ast::Visibility::Public;
+    ms->decl = nullptr;
+    if (isEquals) {
+        // `public virtual method Equals(other: Object?): bool;`
+        auto* ps = makeSymbol<ParameterSymbol>();
+        ps->name = internString("other");
+        ps->resolvedDeclType = primitiveTypeRef(PrimitiveType::Object,
+                                                /*nullable=*/true);
+        ms->params.push_back(ps);
+    }
+    TypeRef* ret = nullptr;
+    if (isToString) {
+        ret = primitiveTypeRef(PrimitiveType::String);
+    } else if (isGetHashCode) {
+        ret = primitiveTypeRef(PrimitiveType::Int);
+    } else if (isEquals) {
+        ret = primitiveTypeRef(PrimitiveType::Bool);
+    } else {
+        // `public method GetType(): Type;` — the `Type` builtin class
+        // (stdlib §2.13).
+        ret = makeTypeRef();
+        ret->kind = TypeRef::Kind::Named;
+        ret->declaration = builtinClassSym("Type");
+    }
+    setImportedReturnType(ms, ret, /*returnOwned=*/false);
+    rootObjectMethods_[key] = ms;
+    return ms;
 }
 
 // #1463 / §4.2 / §14.4: returns true when `name` is a value-builtin whose

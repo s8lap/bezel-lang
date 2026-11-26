@@ -4507,7 +4507,17 @@ void ExprTC::visitExpr(const ast::Expr& e) {
         if (reportEnclosingLocalNamedInLocalType(*id)) return;
         Symbol* sym =
             lookupName(id->name,
-                       /*memberBeforeModuleType=*/&e != maTargetHint_);
+                       /*memberBeforeModuleType=*/&e != maTargetHint_,
+                       // fix #9369 (§8.1 / §2.7 *Enclosing-type members* /
+                       // §2.7's table "Bare callee" row, v0.359): this
+                       // identifier is the CALLEE of a call, so the enclosing
+                       // type's INHERITED members — the root `Object`'s
+                       // universal ones — participate in the lookup. The
+                       // position is the bare callee's alone: a bare VALUE
+                       // read of the same name (§27.6's method-group
+                       // formation) is a different question, and the arm is
+                       // not opened for it.
+                       /*rootObjectSurface=*/&e == calleeOfCallCtx_);
         if (sym) {
             ctx_.setExprSymbol(&e, sym);
             // fix #4554 (§2.7, v0.306): the chain-head warning row — a
