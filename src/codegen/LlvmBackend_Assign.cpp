@@ -19743,6 +19743,23 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
         if (!calleeParams || calleeParams->data() != params.data())
             argBoxCallee = nullptr;
     }
+    // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the EXCEPTION-edge ARMING for
+    // the +1 closure cells the ARGUMENTS of this call have already formed. A
+    // producer argument (a method reference — §27.6) forms a fresh cell when it
+    // is EVALUATED; the call site's release of a call-bounded argument (§28.14)
+    // is what discharges it — but that release runs only if the CALL runs, and
+    // a LATER argument whose evaluation THROWS leaves the argument list before
+    // the callee is entered, so the earlier argument's cell is orphaned
+    // (§28.3's *Exception-path discharge*). The arm's cleanup block releases
+    // the cells on that throw edge; the call site's own release owns them on
+    // the normal edge — the two edges are mutually exclusive, so each cell is
+    // released EXACTLY ONCE.
+    //
+    // MEASURED on the base (r30-c1 @ 1ba97aa6e), the issue's own repro under
+    // `bezelc --sanitize=address`: "SUMMARY: AddressSanitizer: 12800 byte(s)
+    // leaked in 200 allocation(s)" — one 64 B cell per iteration, for both the
+    // method-call and the constructor-argument-list spellings.
+    ClosureCellArm closureArm(this);
     for (const auto& a : args) {
         std::size_t idx = params.size();
         if (a.name.empty()) {
@@ -20023,6 +20040,13 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
         // future arm that declines without assigning now fails loudly rather
         // than reading garbage. // per §15.1
         llvm::Value* v = nullptr;
+        // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): ARM the exception edge
+        // for the cells the EARLIER arguments have already formed, so that a
+        // throw inside THIS argument's evaluation releases them (§28.3's
+        // *Exception-path discharge*). The arm is installed BEFORE the
+        // argument is evaluated, so it covers every spelling of that
+        // evaluation (the collection-literal materialization included).
+        closureArm.arm();
         if (isByRefMod(params[idx].modifier)) {
             llvm::Type* et = nullptr;
             v = lvalueAddr(*a.value, et);
@@ -20276,7 +20300,28 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 savedAsyncCbArg ||
                 (a.value && dynamic_cast<const ast::LambdaExpr*>(a.value.get()) &&
                  isAsyncCallBoundedArgPosition(idx));
+            // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the arm is already
+            // installed above (before this argument's evaluation).
             v = lowerExpr(*a.value);
+            // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): record the fresh cell
+            // THIS producer argument has formed, so that a LATER argument's
+            // throw releases it (§28.3's *Exception-path discharge*).
+            //
+            // The formal must be FUNCTION-TYPED: only then does the argument
+            // pass the closure itself (the cell) to the callee, and only then
+            // is the cell the caller's to discharge. A `ref`/`out` formal takes
+            // the CALLER'S LOCATION (§22.3), not the cell — its `v` is an
+            // address, and releasing that would be a wild release. The
+            // producer question is the SHARED one (`isPlusOneClosureProducer`
+            // — the same predicate every other discharge site asks) plus the
+            // conditional operand (#9257's set, seen through the
+            // null-forgiving `!`).
+            if (v && v->getType()->isPointerTy() && params[idx].type &&
+                !isByRefMod(params[idx].modifier) &&
+                resolvedFormalIsFunction(*params[idx].type, ctx_) &&
+                (isPlusOneClosureProducer(a.value.get()) ||
+                 isPlusOneClosureConditionalOperand(a.value.get())))
+                closureArm.add(v);
             inAsyncCallBoundedArgLambda_ = savedAsyncCbArg;
             inArgumentLambda_ = savedInArg;
             expectedFunctionType_ = savedExpected;

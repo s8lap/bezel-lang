@@ -16014,6 +16014,68 @@ private:
     llvm::BasicBlock* closureArgUnwindCleanup(
         const std::vector<llvm::Value*>& closures);
 
+    // fix #9516 (§27.6 / §27.7.1 / §28.3 / §28.9, v0.360): the EXCEPTION-edge
+    // ARMING for a +1 closure cell that a producer OPERAND or ARGUMENT has
+    // already formed.
+    //
+    // THE DEFECT. A +1 closure producer (a method reference — §27.6 — or any
+    // other shape `isPlusOneClosureProducer` admits) forms a FRESH cell when
+    // it is EVALUATED. The cell is discharged by whoever OWNS the value: the
+    // comparison that only READS it (§27.7.1, #9386), the call site's release
+    // of a call-bounded argument (§28.14, #1073), the scope-end release of a
+    // local (§28.9). NONE of those discharge sites runs when a LATER
+    // evaluation of the SAME expression THROWS: control leaves the expression
+    // before the comparison / before the call runs, so the cell is orphaned and
+    // leaks. §28.3's *Exception-path discharge* is the rule that leak
+    // violates ("Exceptions therefore do not produce leaks").
+    //
+    //   MEASURED on the base (r30-c1 @ 1ba97aa6e), the issue's own repro
+    //   under `bezelc --sanitize=address`: "SUMMARY: AddressSanitizer: 12800
+    //   byte(s) leaked in 200 allocation(s)" — one 64 B cell per iteration.
+    //
+    // THE ARMING. The same cleanup block the call site's own exception-edge
+    // release uses (`closureArgUnwindCleanup`), installed as `unwindTarget_`
+    // for the span in which a LATER evaluation may raise. The block's only
+    // predecessors are the unwind edges emitted while it is installed, and the
+    // normal-path discharge is emitted in the pending check's `cont` block —
+    // the two are mutually exclusive, so the cell is released EXACTLY ONCE on
+    // either edge, and never twice.
+    //
+    // THE DISCIPLINE this class enforces (the #5672 sibling trap the rest of
+    // this file warns about):
+    //   * `add` records a cell that a producer has JUST formed;
+    //   * `arm` installs the cleanup for the cells recorded so far, and it
+    //     RE-ARMS against the ENCLOSING unwind target — never against the
+    //     previous arm's cleanup, which releases the SAME cells (chaining to
+    //     it would release them twice);
+    //   * `disarm` restores the enclosing target, after which the normal-path
+    //     discharge owns the cells.
+    // The destructor disarms, so a scope-exit restore cannot be forgotten.
+    class ClosureCellArm {
+    public:
+        explicit ClosureCellArm(Emitter* em) : em_(em) {}
+        ~ClosureCellArm() { disarm(); }
+        ClosureCellArm(const ClosureCellArm&) = delete;
+        ClosureCellArm& operator=(const ClosureCellArm&) = delete;
+        // Record a cell that a producer operand/argument has just formed.
+        void add(llvm::Value* cell) {
+            if (cell) cells_.push_back(cell);
+        }
+        // Install the cleanup for the cells recorded so far, so that a LATER
+        // evaluation's unwind edge releases them. A no-op while no cell has
+        // been recorded (nothing to protect).
+        void arm();
+        // Restore the enclosing unwind target: from here on the normal-path
+        // discharge owns the cells.
+        void disarm();
+
+    private:
+        Emitter* em_;
+        std::vector<llvm::Value*> cells_;
+        llvm::BasicBlock* saved_ = nullptr;
+        bool captured_ = false;
+    };
+
     // fix #8980 (§27.5 / §28.3 / §28.9, v0.359): the EXCEPTION-edge discharge of
     // a non-escaping lambda's CAPTURE CELLS. Builds a cleanup block that frees
     // the cells (`cells` — one `boxedCellFree` Disposal per cell, as

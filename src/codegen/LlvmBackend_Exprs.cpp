@@ -14972,9 +14972,6 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             "not yet implemented: codegen for this `in` expression form");
         return nullptr;
     }
-    llvm::Value* l = lowerExpr(*bin.left);
-    llvm::Value* r = lowerExpr(*bin.right);
-    if (!l || !r) return nullptr;
     const auto& op = bin.op;
     // fix #9386 (§27.6 / §27.7.1 / §28.9, v0.360): a COMPARISON operand that
     // is a +1 closure PRODUCER owns the fresh cell it forms, and the
@@ -15031,6 +15028,33 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                isUserMethodClosureReturnCall(e) ||
                isLambdaClosureReturnCall(e);
     };
+    llvm::Value* l = lowerExpr(*bin.left);
+    // fix #9516 (§27.6 / §27.7.1 / §28.3 / §28.9, v0.360): the EXCEPTION edge
+    // of a COMPARISON whose LEFT operand is a +1 closure producer. The left
+    // operand forms its fresh cell (§27.6) and the comparison is what
+    // discharges it (the release below) — but the RIGHT operand is evaluated
+    // in between, and if THAT evaluation throws, control leaves the
+    // comparison before its release runs and the cell is orphaned (§28.3's
+    // *Exception-path discharge*). So the left operand's cell is ARMED for the
+    // unwind path across the right operand's evaluation: the arm's cleanup
+    // block releases the cell on the throw edge, and the comparison's own
+    // release owns it on the normal edge — the two are mutually exclusive
+    // (the arm is disarmed before the comparison is emitted), so the cell is
+    // released EXACTLY ONCE either way.
+    //
+    // MEASURED on the base (r30-c1 @ 1ba97aa6e), the issue's own repro
+    // (`P = Boom()` over 200 iterations) under `bezelc --sanitize=address`:
+    // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s)".
+    llvm::Value* r = nullptr;
+    {
+        ClosureCellArm closureArm(this);
+        if (l && l->getType()->isPointerTy() &&
+            isProducerClosureOperand(bin.left.get()))
+            closureArm.add(l);
+        closureArm.arm();
+        r = lowerExpr(*bin.right);
+    }  // the arm is disarmed here — the comparison's own release owns `l`
+    if (!l || !r) return nullptr;
     // fix #8125 (§8.4, §28.9, v0.357): `P = null` / `P <> null` where `P` is
     // a +1 string producer. The comparison only READS the operand's
     // null-ness, so the fresh string is this expression's to release (§28.9:

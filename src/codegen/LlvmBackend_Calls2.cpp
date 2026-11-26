@@ -12533,6 +12533,23 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // class arguments that are §28.3 unbound owned temporaries are queued
         // on the K8 full-expression boundary in the argument loop below (the
         // queue itself lives in `k8RecvTemps_`).
+        // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the EXCEPTION-edge ARMING
+        // for the +1 closure cells the ARGUMENTS of this call have already
+        // formed. A producer argument (a method reference — §27.6) forms a
+        // fresh cell when it is EVALUATED; the call site's release of a
+        // call-bounded argument (§28.14, `callBoundedClosures` below) is what
+        // discharges it — but that release runs only if the CALL runs, and a
+        // LATER argument whose evaluation THROWS leaves the argument list
+        // before the callee is entered, so the earlier argument's cell is
+        // orphaned (§28.3's *Exception-path discharge*). The arm's cleanup
+        // block releases the cells on that throw edge; the call site's own
+        // release owns them on the normal edge — the two edges are mutually
+        // exclusive, so each cell is released EXACTLY ONCE.
+        //
+        // MEASURED on the base (r30-c1 @ 1ba97aa6e), the issue's own repro
+        // under `bezelc --sanitize=address`: "SUMMARY: AddressSanitizer: 12800
+        // byte(s) leaked in 200 allocation(s)" — one 64 B cell per iteration.
+        ClosureCellArm closureArm(this);
         for (std::size_t pi = 0; pi < call.args.size(); ++pi) {
             const auto& a = call.args[pi];
             if (!a.value) return nullptr;
@@ -12605,6 +12622,15 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // takes ownership (the callee disposes it), a borrow formal
             // borrows it, so the caller disposes the temp once at scope exit.
             llvm::Value* v = nullptr;
+            // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): ARM the exception edge
+            // for the cells the EARLIER arguments have already formed, so that
+            // a throw inside THIS argument's evaluation releases them — the
+            // function-VALUE invoke path's twin of `buildOrderedArgs`'s arm
+            // (this path builds its own argument list and never reaches
+            // `buildOrderedArgs`). The arm is installed BEFORE the argument is
+            // evaluated, so it covers every spelling of that evaluation (the
+            // collection-literal materialization included).
+            closureArm.arm();
             if (auto* argLit =
                         dynamic_cast<const ast::CollectionLiteralExpr*>(
                             a.value.get());
@@ -12633,7 +12659,26 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             buildCollectionTempDisposal(litSlot, formalTy));
                 }
             }
+            // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the arm is already
+            // installed above (before this argument's evaluation).
             if (!v) v = lowerExpr(*a.value);
+            // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): record the fresh cell
+            // THIS producer argument has formed, so that a LATER argument's
+            // throw releases it (§28.3's *Exception-path discharge*). The
+            // formal must be FUNCTION-TYPED: only then does the argument pass
+            // the closure itself (the cell) to the callee. A `ref`/`out` formal
+            // takes the CALLER'S LOCATION (§22.3) — its value is an address,
+            // and releasing that would be a wild release (the by-ref arm above
+            // `continue`s before this point, so it never reaches here).
+            if (v && v->getType()->isPointerTy() && pi < rt->funcParams.size() &&
+                rt->funcParams[pi].type &&
+                (isPlusOneClosureProducer(a.value.get()) ||
+                 isPlusOneClosureConditionalOperand(a.value.get()))) {
+                const sema::TypeRef* fpTy =
+                    resolveTypeParamRef(rt->funcParams[pi].type);
+                if (fpTy && fpTy->kind == sema::TypeRef::Kind::Function)
+                    closureArm.add(v);
+            }
             // fix #5347: emit the borrowed-string pin BEFORE the unit rescue
             // and boxing.  The retain must be on the value `lowerExpr` returned —
             // `boxForTarget` may replace `v` with a boxed copy; the retain is
@@ -12848,6 +12893,12 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             if (callBoundedFormal && v && v->getType()->isPointerTy())
                 callBoundedClosures.push_back(v);
         }
+        // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the arm has done its work
+        // — every argument is evaluated, so the call site's own release (the
+        // `callBoundedClosures` release below) owns the cells from here on.
+        // Restore the enclosing unwind target BEFORE the call's own exception
+        // -edge cleanup is installed, so the two cleanups are disjoint.
+        closureArm.disarm();
         // Build function type: (ptr env, user_params...) -> ret.
         // Use the actual argument LLVM types where the declared type resolves
         // to i32 (unresolved generic param T) — e.g. (T)->T with T=string
