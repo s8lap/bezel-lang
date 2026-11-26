@@ -24177,6 +24177,21 @@ private:
     // (`(if c then lambda.. else lambda..)()`, #8892) leaks its CALLEE
     // instead and is a different defect.
     bool isLambdaClosureReturnCall(const ast::Expr* init) const;
+    // fix #9525 (§27.5 / §28.9, v0.360): the CHAIN-CALL shape — a call whose
+    // CALLEE is itself a CALL (`Mk2()()`). The two predicates above both
+    // require a specific CALLEE shape (a `MethodSymbol`; a lambda literal or
+    // a lambda-typed local/parameter), so they DECLINE a `CallExpr` callee and
+    // the chain call's RESULT — a closure cell the chain's caller owns
+    // (§28.9) — was invisible to every "does this expression own a +1
+    // closure?" consumer site. The chain's callee is a closure the inner
+    // call produced, and invoking a closure whose result is a closure mints
+    // or transfers exactly +1 for the caller — the same discipline
+    // `isLambdaClosureReturnCall` relies on for the named twin — so the chain
+    // is a +1 producer of exactly the same kind. `isUserMethodClosureReturnCall`
+    // and `isLambdaClosureReturnCall` DELEGATE to this predicate for the
+    // chain shape, so every site that asks that pair — including #9513's
+    // comparison-operand discharge — covers it without a second edit.
+    bool isChainClosureReturnCall(const ast::Expr* init) const;
     // fix #3927 (§27.5 / §28.9, v0.295): awaited sibling of the two predicates
     // above. `var g := await f();` is the Task<closure>-consumer shape (#3788 /
     // #3773 mints +1 on the producer side, transferred into `g`'s slot); both

@@ -41119,6 +41119,11 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
 bool Emitter::isUserMethodClosureReturnCall(const ast::Expr* init) const {
     auto* call = dynamic_cast<const ast::CallExpr*>(init);
     if (!call || !call->callee) return false;
+    // fix #9525 (§27.5 / §28.9, v0.360): the CHAIN-CALL shape — the callee is
+    // itself a CALL (`Mk2()()`), so there is no callee symbol to classify and
+    // the chain's own rule decides (see `isChainClosureReturnCall`).
+    if (dynamic_cast<const ast::CallExpr*>(call->callee.get()))
+        return isChainClosureReturnCall(init);
     auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call->callee));
     if (!ms) return false;
     if (ms->isOperator) return false;
@@ -41263,7 +41268,15 @@ bool Emitter::isLambdaClosureReturnCall(const ast::Expr* init) const {
     // method (any MethodSymbol callee) is handled by
     // isUserMethodClosureReturnCall above.
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(call->callee.get());
-    if (!id) return false;
+    if (!id) {
+        // fix #9525 (§27.5 / §28.9, v0.360): the CHAIN-CALL shape — the callee
+        // is itself a CALL (`Mk2()()`), so the callee is the closure the inner
+        // call produced rather than a named binding. The chain's own rule
+        // decides (see `isChainClosureReturnCall`).
+        if (dynamic_cast<const ast::CallExpr*>(call->callee.get()))
+            return isChainClosureReturnCall(init);
+        return false;
+    }
     sema::Symbol* sym = ctx_.exprSymbol(*id);
     // LocalSymbol covers plain `var` / `const` locals; ParameterSymbol covers
     // method parameters. Both are lambda-bindable names with function-typed
@@ -41338,6 +41351,139 @@ bool Emitter::isAwaitedClosureReturnCall(const ast::Expr* init) const {
     // awaited element type, not the wrapping Task.
     const sema::TypeRef* t = ctx_.exprType(*un);
     return t && !t->nullable && t->kind == sema::TypeRef::Kind::Function;
+}
+
+
+// fix #9525 (§27.5 / §28.9, v0.360): the CHAIN-CALL shape — a call whose
+// CALLEE is itself a CALL (`Mk2()()`).
+//
+// THE SHAPE. `Mk2(): () -> (int) -> int` returns a closure; `Mk2()` PRODUCES
+// that closure and `Mk2()()` INVOKES it, so the chain call's RESULT is the
+// closure the invoked closure's body produced — a fresh cell the chain
+// call's CALLER owns (§28.9: "Runtime management governs the *function value
+// itself* — the heap-allocated closure object that backs it").
+//
+// MEASURED on this fix's base (r30-c1 @ a2cd4bf2e), `bezelc
+// --sanitize=address` (LeakSanitizer at exit), over 200 iterations of
+// `var f := Mk2()();`: "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in
+// 200 allocation(s)." — one 64 B cell per call, and the same 12800 B / 200
+// for the issue's literal repro (`if Mk2()() = g then …`).
+//
+// WHICH CELL LEAKS (MEASURED with `nm` + `objdump` on the ASan binary):
+// `bz$M.Program$Mk2` does the `calloc` of the OUTER cell and loads `lam$0`
+// as its `fn_ptr`, so the outer cell is the chain call's CALLEE TEMPORARY —
+// and it IS released (the chain-call lowering's own release,
+// LlvmBackend_Calls2.cpp ~L14300). The leaked allocation is in `lam$0`, the
+// invoked closure's BODY: that is the chain call's RESULT, the cell nobody
+// discharged. The named-local twin (`var g := Mk2(); var f := g();`) is
+// CLEAN on the base — the callee there is a local, so
+// `isLambdaClosureReturnCall` admits it.
+//
+// WHY NO RECOGNIZER ADMITTED IT. `isUserMethodClosureReturnCall` requires the
+// callee to be a `MethodSymbol` and `isLambdaClosureReturnCall` requires it to
+// be a lambda literal or a lambda-typed local/parameter — both DECLINE a
+// `CallExpr` callee, so the chain's result was invisible to every "does this
+// expression own a +1 closure?" consumer site (the local's scope-end
+// release, the discarded-statement discharge, the `_ :=` discard, the
+// console discharge, the index-argument release, the closure slot's producer
+// set). Both predicates DELEGATE to this one for the chain shape, so every
+// site that asks that pair covers the chain without a second edit.
+//
+// THE +1 DISCIPLINE (why the chain's result is the caller's single
+// reference). Invoking a closure whose RESULT is a closure hands the caller
+// exactly +1: a lambda body MINTS it at its ReturnStmt closure retain, or
+// TRANSFERS a producer's +1 (a lambda / method-reference body) — the two
+// outcomes `isLambdaClosureReturnCall` already relies on for the named twin.
+// The three gates below are what make that true:
+//
+//   (1) the chain's RESULT TYPE is a non-nullable function type — the chain
+//       hands back a closure cell, not an int;
+//   (2) the CALLEE is a call this compiler already knows hands back a
+//       closure with exactly +1 — the two narrow recognizers, or another
+//       chain (a chain of chains: `Mk3()()()`);
+//   (3) the invoked closure's own DECLARED result type is a CONCRETE
+//       function type, so the invoked closure's return site is the ReturnStmt
+//       closure retain (a return declared AT a function type) rather than
+//       the bare-type-parameter shape that mints NOTHING (#9112's
+//       `isTypeParamReturnCall`).
+//
+// NO OVER-RELEASE. The gate is the EXPRESSION'S SHAPE, never its value: only
+// a CALL whose callee is a CALL can match, so a NAMED LOCAL, a field, a
+// parameter or an alias — which owns its own reference and discharges it at
+// its scope end — can NEVER match, and the chain cannot double-free it.
+bool Emitter::isChainClosureReturnCall(const ast::Expr* init) const {
+    auto* call = dynamic_cast<const ast::CallExpr*>(init);
+    if (!call || !call->callee) return false;
+    // The CHAIN shape: the callee is itself a CALL.
+    auto* inner = dynamic_cast<const ast::CallExpr*>(call->callee.get());
+    if (!inner) return false;
+    // (1) The chain's RESULT must be a closure cell: a non-nullable function
+    // type. A chain that hands back an int (`Mk2()()` over a `() -> int`
+    // callee) mints no cell and is not a producer at all.
+    const sema::TypeRef* rt = ctx_.exprType(*call);
+    if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Function)
+        return false;
+    // The DECLARED type of the closure the inner call hands back — the
+    // INVOKED closure's own type, and hence its declared result type.
+    const sema::TypeRef* declared = nullptr;
+    // Whether the inner callee is a LAMBDA-typed binding (the lambda twin's
+    // gate, which admits the generic bare-`T` result — fix #9007) or a user
+    // METHOD (the method twin's gate, which does not: a method declared
+    // `: T` mints nothing, #9112).
+    bool lambdaCallee = false;
+    if (auto* ms = dynamic_cast<sema::MethodSymbol*>(
+            ctx_.exprSymbol(*inner->callee))) {
+        if (ms->isOperator) return false;
+        if (ctx_.isImported(ms)) {
+            // §28.9 / #712: the exporter's ReturnStmt closure retain already
+            // minted the closure there; the caller receives +1.
+            declared = ctx_.importedReturnType(ms);
+        } else {
+            // SEAM-ACCESSOR: local-path cast; the imported case returned
+            // above via ctx_.importedReturnType. #3152
+            auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+            if (!md || !md->returnType) return false;
+            declared = ctx_.resolvedType(*md->returnType);
+        }
+    } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                   inner->callee.get())) {
+        sema::Symbol* sym = ctx_.exprSymbol(*id);
+        if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym)) {
+            declared = ls->declType;
+            lambdaCallee = true;
+        } else if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym)) {
+            if (ps->declType) declared = ctx_.resolvedType(*ps->declType);
+            lambdaCallee = true;
+        }
+    } else {
+        // The inner call is ITSELF a chain call — a chain of chains
+        // (`Mk3()()()`). The recursion IS the whole rule: the inner chain's
+        // own result type is the invoked closure's declared result type.
+        return isChainClosureReturnCall(inner);
+    }
+    // (2) The CALLEE must hand back a closure with exactly +1 — the same
+    // discipline the two narrow recognizers establish, one level down.
+    if (lambdaCallee ? !isLambdaClosureReturnCall(inner)
+                     : !isUserMethodClosureReturnCall(inner))
+        return false;
+    // (3) The invoked closure's own DECLARED result type must be a CONCRETE
+    // function type, so its return site is the ReturnStmt closure retain.
+    if (!declared || declared->nullable ||
+        declared->kind != sema::TypeRef::Kind::Function)
+        return false;
+    const sema::TypeRef* funcRet = declared->funcReturn;
+    if (lambdaCallee) {
+        // fix #9007 / §14.1 / §27.5 / §28.9 (v0.359): inside a generic
+        // instantiation the lambda's declared result is the bare `T`; at
+        // T = a function type the lambda's body mints +1 for it (fix
+        // #8946), so the result IS a producer at the CONCRETE type. The
+        // method twin does NOT get this arm: a method declared `: T` mints
+        // nothing (#9112's `isTypeParamReturnCall`).
+        if (const sema::TypeRef* minted = mintedBareTypeParamResult(funcRet))
+            funcRet = minted;
+    }
+    return funcRet && !funcRet->nullable &&
+           funcRet->kind == sema::TypeRef::Kind::Function;
 }
 
 

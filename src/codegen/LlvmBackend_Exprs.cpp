@@ -15022,11 +15022,31 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
     // A spelling that does NOT mint a cell (the bare-identifier arm's "no
     // `this`" case lowers to null) is discharged harmlessly: every discharge
     // (`bz_closure_release`) is null-safe.
+    //
+    // fix #9525 (§27.5 / §27.7.1 / §28.9, v0.360): the CHAIN-CALL producer
+    // joins the operand set. A chain call whose CALLEE is itself a call
+    // (`Mk2()()`) produces the closure the invoked closure's body minted, and
+    // that cell is a +1 the chain's CALLER owns (§28.9) — the comparison only
+    // READS its operands, so the comparison is that cell's LAST USE and the
+    // comparison expression is what discharges it (§28.3.11: an unbound
+    // temporary "is disposed at the **end of the full expression** in which it
+    // is produced"). `isUserMethodClosureReturnCall` and
+    // `isLambdaClosureReturnCall` DELEGATE to `isChainClosureReturnCall` for
+    // the chain shape, so the SAME pair that #9513 adds to this set covers the
+    // chain with it: the two fixes compose, and this site names the chain
+    // predicate on its own so that the chain shape is discharged here even
+    // before that sibling is picked.
+    //
+    // MEASURED on this fix's base (r30-c1 @ a2cd4bf2e), `bezelc
+    // --sanitize=address`, the issue's own repro over 200 iterations
+    // (`if Mk2()() = g then …`): "SUMMARY: AddressSanitizer: 12800 byte(s)
+    // leaked in 200 allocation(s)." — one 64 B cell per comparison.
     const auto isProducerClosureOperand = [this](const ast::Expr* e) {
         return isPlusOneClosureConditionalOperand(e) ||
                isPlusOneClosureProducer(e) ||
                isUserMethodClosureReturnCall(e) ||
-               isLambdaClosureReturnCall(e);
+               isLambdaClosureReturnCall(e) ||
+               isChainClosureReturnCall(e);
     };
     llvm::Value* l = lowerExpr(*bin.left);
     // fix #9516 (§27.6 / §27.7.1 / §28.3 / §28.9, v0.360): the EXCEPTION edge
