@@ -4195,6 +4195,99 @@ void checkEnumConstantCall(SemaContext& ctx, const ast::CallExpr& ce) {
 
 }  // namespace
 
+// fix #9488 (§22.5, v0.360): the `this.`-qualified arm of the §22.5
+// default-value gate.
+//
+// §22.5 (v0.360), *Permitted default-value expressions*, says a default-value
+// expression "may not: reference instance state (`this`, instance fields,
+// instance properties) — the default belongs to the method's signature, not to
+// a particular receiver's frame".
+//
+// THE DEFECT. The gate is driven by a SIDE CHANNEL: `lookupName` records the
+// bare name it resolved in `defaultValueInstanceStateRef_`, and
+// `ExprTC::runMethodBody` reports it after the default expression is visited.
+// A `this.`-qualified read resolves through the MEMBER-ACCESS path and never
+// reaches that arm, so it recorded NOTHING. The consequence was not a missing
+// diagnostic but a MISCOMPILE: the default `this.X` read the receiver's field
+// at a point where no receiver is bound, the read degraded to "no value", and
+// the statement that consumed it emitted nothing at all (the #3079
+// "the argument of this `Console.WriteLine` failed to lower to a value"
+// warning).
+//
+// THE FIX. This writes the SAME channel the bare-name arm writes, so the two
+// spellings answer with the ONE §22.5 diagnostic, at the default expression's
+// own position (`runMethodBody` reports it there, as it does for the bare
+// spelling).
+//
+// THE MEMBER KIND IS DECIDED BY THE SAME TWO LOOKUPS the bare-name arm uses,
+// so the two spellings cannot drift apart:
+//
+//   * the enclosing type's member (`lookupMember` walks the base types, §12),
+//     for a USER member — a field, a property or a method;
+//   * the root `Object`'s universal members (§8.1: `ToString`, `Equals`,
+//     `GetHashCode`, `GetType`), which are INHERITED instance members of
+//     every class and are in no class's member table (the root is a compiler
+//     intrinsic, §8.1).
+//
+// A STATIC member is NOT instance state: §22.5 explicitly permits a default to
+// "read other static state (with the usual static-initialization rules)", so
+// `this.S` (a static reached through the receiver) is left alone — exactly as
+// the bare `S` is. §22.12's own question ("a static member must be accessed
+// through the type name, not an instance") is NOT decided here.
+//
+// A receiver that is not a member-access target is a reference to `this`
+// ITSELF, which §22.5 names first: it is recorded as `this`.
+//
+// A STATIC body is left alone: it has no `this` at all (§2.7 / §12.3, which
+// the IdentifierExpr arm reports above), and the bare-name arm does not fire
+// there either — an instance member is not in scope in a static body, so the
+// bare spelling is "unresolved identifier" rather than §22.5's refusal.
+void ExprTC::checkDefaultValueThisRef(const ast::IdentifierExpr& id) {
+    if (!inDefaultValueExpr_) return;
+    if (inStaticMember_) return;
+    // `this` / `base` as the RECEIVER of a member access: the reference is to
+    // instance state iff the member is an instance member. `maTargetHint_` is
+    // set (and `maTargetHintMember_` carries the member name) exactly while
+    // the target of a member access is visited.
+    if (&id == maTargetHint_) {
+        Symbol* m = nullptr;
+        if (currentType_)
+            m = lookupMember(currentType_, maTargetHintMember_);
+        if (!m) m = ctx_.rootObjectMethodSym(maTargetHintMember_);
+        // An EXTENSION's own member (`extension int { public method
+        // Twice(): int => ...; }`): the extension block has no TypeSymbol of
+        // its own — a primitive extension has none at all — so the member is
+        // in the block's own member list. §26.4's extension member acts ON
+        // the extended value, so it is instance state like any other.
+        if (!m && currentExtension_) {
+            for (Symbol* cand : currentExtension_->members)
+                if (cand && cand->name == maTargetHintMember_) {
+                    m = cand;
+                    break;
+                }
+        }
+        if (!m) return;
+        // §22.12 (v0.334): "A class-level `const` is implicitly static; writing
+        // `static const` is redundant but permitted for clarity — both forms
+        // declare the same constant." A `static` member is static state.
+        if (dynamic_cast<ConstMemberSymbol*>(m)) return;
+        if (const auto* mem = dynamic_cast<const MemberSymbol*>(m)) {
+            for (auto mod : mem->modifiers)
+                if (mod == "static") return;
+        }
+        // A TYPE name is not instance state (§2.7's nested types are reached
+        // by name), and an enum constant is a compile-time value (§10.1).
+        if (dynamic_cast<TypeSymbol*>(m)) return;
+        if (dynamic_cast<TypeAliasSymbol*>(m)) return;
+        if (dynamic_cast<EnumConstantSymbol*>(m)) return;
+        defaultValueInstanceStateRef_ = std::string(maTargetHintMember_);
+        return;
+    }
+    // `this` (or `base`) on its own: §22.5 names it first — "reference
+    // instance state (`this`, instance fields, instance properties)".
+    defaultValueInstanceStateRef_ = std::string(id.name);
+}
+
 void ExprTC::visitExpr(const ast::Expr& e) {
     // fix #8047 (§26.5 rule 1, §22.6, stdlib §2.5-§2.7 / §9.6, v0.350): the
     // §26.5 rule-1 COMMITMENT for the `?.` spelling.
@@ -4430,6 +4523,19 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                                 "reference `") +
                     std::string(id->name) + "` (§22.8)");
             }
+            // fix #9488 (§22.5, v0.360): a default-value expression may not
+            // reference instance state — and §22.5 names `this` FIRST
+            // ("reference instance state (`this`, instance fields, instance
+            // properties)"). The BARE-NAME spelling of an instance member is
+            // gated by `lookupName`'s side channel
+            // (`defaultValueInstanceStateRef_`), which the `this.`-qualified
+            // spelling never reaches: it resolves through the member-access
+            // path. So a default like `M(a: int := this.X)` was ADMITTED and
+            // its value SILENTLY VANISHED (the read degraded to "no value"
+            // where no receiver is bound). This writes the SAME channel, so
+            // the two spellings answer with the ONE §22.5 diagnostic at the
+            // default expression's own position.
+            checkDefaultValueThisRef(*id);
             // per §26.1 / fix #456: inside a PRIMITIVE/builtin extension body
             // (currentType_ is null — no TypeSymbol for the extended type), set
             // `this`'s exprType to the extension's target TypeRef so that

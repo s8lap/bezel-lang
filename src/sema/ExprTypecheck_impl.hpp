@@ -1005,6 +1005,15 @@ private:
     // is resolved inside a default-value expression. Checked and reported in
     // `visitMethodParams` after `visitExpr` returns.
     std::string defaultValueInstanceStateRef_;
+    // fix #9488 (§22.5, v0.360): the `this.`-qualified arm of the §22.5
+    // default-value gate. `lookupName` writes `defaultValueInstanceStateRef_`
+    // for the BARE-NAME spelling of an instance member; the `this.`-qualified
+    // spelling resolves through the member-access path and never reaches that
+    // arm, so a default like `M(a: int := this.X)` was ADMITTED and its value
+    // SILENTLY VANISHED. This writes the SAME channel, so the two spellings
+    // answer with the ONE §22.5 diagnostic, at the default expression's own
+    // position.
+    void checkDefaultValueThisRef(const ast::IdentifierExpr& id);
     // §5 / issue #184: when a LocalDecl has an explicit wider integer type
     // (long, ulong, uint) and the initializer is an unsuffixed int literal
     // that overflows int, widen it to the declared type instead of erroring.
