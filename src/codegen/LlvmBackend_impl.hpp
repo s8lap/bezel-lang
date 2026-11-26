@@ -27990,18 +27990,24 @@ private:
     // the field's holder and once by its real owner.
     //
     // The CALLER knows the slot is a field. When the callee is a locally
-    // compiled, statically dispatched method whose body consists ONLY of
-    // stores `x := p.G` into this parameter from a class field of a by-value
-    // class-typed parameter `p` (`refClosureParamStoresOnlyArgFieldBorrows`
-    // — such a callee takes and gives no reference of its own, so every
-    // reference transfer is the caller's to make), the caller records the
-    // field here, reads its value right before the call, and after a normal
-    // return gives the field the store discipline `lowerClosureFieldStore`
-    // gives a direct `a.F := b.F`: retain the new value, release the old
-    // one (`finishClosureFieldRefArgs`, right after the call instruction).
+    // compiled, statically dispatched method (an ordinary member or an
+    // EXTENSION method) whose body consists ONLY of stores `x := p.G` into
+    // this parameter from a class field of a by-value class-typed parameter
+    // `p`, or of a LOOP whose body consists only of such stores
+    // (`refClosureParamStoresOnlyArgFieldBorrows` — such a callee takes and
+    // gives no reference of its own, so every reference transfer is the
+    // caller's to make), the caller records the field here, reads its value
+    // right before the call, and after a normal return gives the field the
+    // store discipline `lowerClosureFieldStore` gives a direct `a.F := b.F`:
+    // retain the new value, release the old one (`finishClosureFieldRefArgs`,
+    // right after the call instruction). A callee with TWO `ref` parameters
+    // is admitted too: the two arguments may name the same field at run
+    // time, and `finishClosureFieldRefArgs` discharges such a field once.
     // Any other callee keeps the plain alias, and so does the exception edge
-    // of a summarised one: its body throws nothing, but a `throw` in a later
-    // argument never reaches the call.
+    // of a summarised one: a `throw` in a later argument never reaches the
+    // call, but under `--checked-contracts` an `ensures` may throw AFTER the
+    // callee's store, and that edge keeps the base behaviour (the residual
+    // #9249 lists).
     void recordClosureFieldRefArg(const std::vector<ast::Param>& params,
                                   size_t idx, const ast::Expr& target,
                                   llvm::Value* fieldAddr,

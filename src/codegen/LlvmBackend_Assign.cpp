@@ -18719,15 +18719,33 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
 // fix #9249 (§22.3 / §28.3 / §28.9, v0.359): the callee summary. True only
 // when every statement of `md`'s block body is `x := p.G`, where `x` is the
 // `ref` function-typed parameter at `idx` and `p.G` reads a class field of
-// function type through a by-value class-typed parameter `p`. Such a callee
-// never reads `x`, never mints a closure, never mutates `p` or anything else,
-// and calls nothing, so the value in the caller's slot after a normal return
-// is either the slot's own value or a field value of an object the CALLER
-// passed in (§28.3.1 rule 5: "a field ... read is a borrow whose source is
-// the storage's holder"), still alive in the caller — and the callee took no
-// reference to it. A dispatched (`virtual`/`override`/`abstract`), generic,
-// imported, operator, extension or interface member is never summarised: the
-// body that runs might not be this one.
+// function type through a by-value class-typed parameter `p`, or a LOOP whose
+// body consists only of such stores (`for … do x := p.G; end for`, the r5
+// residual of #9249). Such a callee never reads `x`, never mints a closure,
+// never mutates `p` or anything else, and calls nothing, so the value in the
+// caller's slot after a normal return is either the slot's own value or a
+// field value of an object the CALLER passed in (§28.3.1 rule 5: "a field ...
+// read is a borrow whose source is the storage's holder"), still alive in the
+// caller — and the callee took no reference to it. A dispatched
+// (`virtual`/`override`/`abstract`), imported, operator or interface member
+// is never summarised: the body that runs might not be this one. A GENERIC
+// method and an EXTENSION method ARE summarised: the body that runs is this
+// body (a generic method's body is compiled once per instantiation from the
+// same declaration, and an extension method is statically dispatched and, if
+// declared in this module, compiled here).
+//
+// WHY A LOOP IS THE SAME SHAPE. The loop may run zero or many times, but
+// every value it stores is a BORROW of the SAME field of a by-value parameter
+// — the loop cannot change what `p.G` reads (the body mutates nothing), so
+// the slot's final value is one borrow, and the caller's single transfer
+// (retain the field's new value, release the one it displaced, §28.9) still
+// leaves the slot owning exactly one reference. A loop that runs ZERO times
+// leaves the slot's own value in place: the transfer is then a retain and a
+// release of the SAME pointer, which nets to the one reference the slot
+// already had (the retain-before-release order of `lowerClosureFieldStore`).
+// The intermediate values a loop displaces were never retained by the callee
+// (its store through the alias is a plain store), so they are nothing the
+// caller has to release either: their real owner still holds its reference.
 bool Emitter::refClosureParamStoresOnlyArgFieldBorrows(
         const ast::MethodDecl* md, size_t idx) {
     if (!md) return false;
@@ -18735,21 +18753,29 @@ bool Emitter::refClosureParamStoresOnlyArgFieldBorrows(
         return refClosureParamArgFieldBorrowOnly_[md].count(idx) != 0;
     refClosureParamSummarised_.insert(md);
     std::unordered_set<size_t>& ok = refClosureParamArgFieldBorrowOnly_[md];
-    if (md->bodyKind != ast::MethodBodyKind::Block || md->stmts.empty() ||
-        !md->genericParams.empty())
+    // A GENERIC method is admitted (the generic residual of #9249): the
+    // summary below reads the DECLARED types only — the `ref` parameter's
+    // declared function type, the source parameter's declared class type and
+    // the field's declaring class — so a type parameter cannot change WHAT
+    // the callee stores: it stores a field read of a by-value parameter, a
+    // borrow, in every instantiation. (A generic CLASS is still excluded:
+    // `ms->parent->genericParams` — a field of a generic class is a
+    // type-parameter field, whose value is not a plain field read.)
+    if (md->bodyKind != ast::MethodBodyKind::Block || md->stmts.empty())
         return false;
     for (auto mod : md->modifiers)
         if (mod == "virtual" || mod == "override" || mod == "abstract" ||
             mod == "async" || mod == "extern")
             return false;
-    // Exactly ONE by-reference parameter, so one call records at most one
-    // field: two `ref` arguments may name the same field at run time
-    // (`Two(ref a.F, ref c.F)` with `c` aliasing `a`), and two records would
-    // release the one old value twice.
+    // At most TWO by-reference parameters (the two-`ref` residual of #9249).
+    // Two `ref` arguments may name the SAME field at run time (`Two(ref a.F,
+    // ref c.F)` with `c` aliasing `a`), so the caller's transfer compares the
+    // two field addresses and discharges the field ONCE
+    // (`finishClosureFieldRefArgs`).
     size_t byRef = 0;
     for (const auto& p : md->params)
         if (isByRefMod(p.modifier)) ++byRef;
-    if (byRef != 1) return false;
+    if (byRef < 1 || byRef > 2) return false;
     // The parameter a plain identifier names, or npos.
     auto paramIndexOf = [&](const ast::Expr* e) -> size_t {
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
@@ -18764,34 +18790,59 @@ bool Emitter::refClosureParamStoresOnlyArgFieldBorrows(
         return t && t->kind == sema::TypeRef::Kind::Function;
     };
     std::unordered_set<size_t> stored;
-    for (const auto& st : md->stmts) {
-        auto* as = dynamic_cast<const ast::AssignmentStmt*>(st.get());
-        if (!as || as->op != ":=" || as->valueHasOwnedMarker || !as->target ||
-            !as->value)
-            return false;
-        const size_t tgt = paramIndexOf(as->target.get());
-        if (tgt == std::string::npos || md->params[tgt].modifier != "ref" ||
-            !md->params[tgt].type ||
-            !isFunctionTy(ctx_.resolvedType(*md->params[tgt].type)))
-            return false;
-        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(as->value.get());
-        if (!ma || !ma->target || !ma->typeArgs.empty()) return false;
-        auto* fs = dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*ma));
-        if (!fs || !fs->parent ||
-            fs->parent->kind != ast::TypeDeclKind::Class ||
-            !fs->parent->genericParams.empty() ||
-            !isFunctionTy(ctx_.exprType(*ma)))
-            return false;
-        for (auto mod : fs->modifiers)
-            if (mod == "static") return false;
-        const size_t src = paramIndexOf(ma->target.get());
-        if (src == std::string::npos || src == tgt ||
-            !md->params[src].modifier.empty() || !md->params[src].type)
-            return false;
-        const sema::TypeRef* srcTy = ctx_.resolvedType(*md->params[src].type);
-        if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Named) return false;
-        stored.insert(tgt);
-    }
+    // fix #9249 (r5): a statement is accepted when it is one of the stores
+    // below, or a LOOP whose body consists only of such stores. The
+    // recursive lambda takes itself as an argument so a nested loop is
+    // walked the same way; the depth is bounded so a pathological AST cannot
+    // recurse without end (the parser's own nesting limit is far below it).
+    auto acceptStore = [&](auto&& self, const ast::Stmt* st, int depth) -> bool {
+        if (!st || depth > 16) return false;
+        if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(st)) {
+            if (as->op != ":=" || as->valueHasOwnedMarker || !as->target ||
+                !as->value)
+                return false;
+            const size_t tgt = paramIndexOf(as->target.get());
+            if (tgt == std::string::npos || md->params[tgt].modifier != "ref" ||
+                !md->params[tgt].type ||
+                !isFunctionTy(ctx_.resolvedType(*md->params[tgt].type)))
+                return false;
+            auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(as->value.get());
+            if (!ma || !ma->target || !ma->typeArgs.empty()) return false;
+            auto* fs = dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*ma));
+            if (!fs || !fs->parent ||
+                fs->parent->kind != ast::TypeDeclKind::Class ||
+                !fs->parent->genericParams.empty() ||
+                !isFunctionTy(ctx_.exprType(*ma)))
+                return false;
+            for (auto mod : fs->modifiers)
+                if (mod == "static") return false;
+            const size_t src = paramIndexOf(ma->target.get());
+            if (src == std::string::npos || src == tgt ||
+                !md->params[src].modifier.empty() || !md->params[src].type)
+                return false;
+            const sema::TypeRef* srcTy = ctx_.resolvedType(*md->params[src].type);
+            if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Named) return false;
+            stored.insert(tgt);
+            return true;
+        }
+        // fix #9249 (r5): the LOOP residual — `for var k in 0 ..< 5 do
+        // x := src.F; end for`. The `await for` form is async and is not
+        // summarised (its iteration can suspend and resume).
+        if (auto* fs2 = dynamic_cast<const ast::ForStmt*>(st)) {
+            if (fs2->isAwait) return false;
+            for (const auto& s : fs2->body)
+                if (!self(self, s.get(), depth + 1)) return false;
+            return true;
+        }
+        if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st)) {
+            for (const auto& s : ws->body)
+                if (!self(self, s.get(), depth + 1)) return false;
+            return true;
+        }
+        return false;
+    };
+    for (const auto& st : md->stmts)
+        if (!acceptStore(acceptStore, st.get(), 0)) return false;
     ok = std::move(stored);
     return ok.count(idx) != 0;
 }
@@ -18806,8 +18857,25 @@ void Emitter::recordClosureFieldRefArg(const std::vector<ast::Param>& params,
     // SEMANTIC symbol (restored around nested calls, #8950) must declare
     // exactly these parameters.
     sema::MethodSymbol* ms = currentCalleeSym_;
-    if (!ms || ms->isOperator || ms->extensionDecl || ctx_.isImported(ms))
+    if (!ms || ms->isOperator || ctx_.isImported(ms))
         return;
+    // fix #9249 (v0.359): an EXTENSION method is statically dispatched, and a
+    // locally declared one is compiled here, so the body that runs IS this
+    // one — the reason an ordinary member can be excluded ("the body that
+    // runs might not be this one") does not apply to it. A GENERIC extension
+    // is excluded: its body is compiled once per instantiation, and the
+    // summary is computed from the declaration.
+    if (ms->extensionDecl) {
+        const ast::ExtensionDecl* ext = ms->extensionDecl;
+        if (!ext->genericConstraints.empty() || !ms->genericParams.empty())
+            return;
+        const sema::TypeRef* extTy =
+            ext->targetType ? ctx_.resolvedType(*ext->targetType) : nullptr;
+        if (!extTy || extTy->kind != sema::TypeRef::Kind::Named ||
+            !extTy->declaration || !extTy->genericArgs.empty() ||
+            !extTy->declaration->genericParams.empty())
+            return;
+    }
     if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface)
         return;
     if (ms->parent && !ms->parent->genericParams.empty()) return;
@@ -18842,12 +18910,36 @@ void Emitter::stampClosureFieldRefArgOld(std::vector<AccessorRefArg>& sink) {
 // nothing (the base behaviour; see the declaration).
 void Emitter::finishClosureFieldRefArgs(std::vector<AccessorRefArg>& recs) {
     if (diverged_) return;
-    for (auto& r : recs) {
+    for (size_t i = 0; i < recs.size(); ++i) {
+        auto& r = recs[i];
         if (!r.closureFieldAddr || !r.closureFieldOld) continue;
         llvm::Value* nv =
             builder_.CreateLoad(ptrTy(), r.closureFieldAddr, "refclf.new");
+        llvm::Value* oldv = r.closureFieldOld;
+        // fix #9249 (the two-`ref` residual): a SECOND `ref` argument may name
+        // the SAME field at run time (`Two(ref a.F, ref c.F)` with `c` aliasing
+        // `a`), and then the field must be discharged ONCE: the second
+        // record's retain and release are suppressed by a null pointer (both
+        // runtime entry points are null-safe), so the aliased field keeps
+        // exactly the one reference its first record gave it. Without this the
+        // one displaced value would be released twice (§28.9).
+        if (recs.size() > 1) {
+            llvm::Value* alias = nullptr;
+            for (size_t j = 0; j < i; ++j) {
+                if (!recs[j].closureFieldAddr) continue;
+                llvm::Value* eq = builder_.CreateICmpEQ(
+                    recs[j].closureFieldAddr, r.closureFieldAddr,
+                    "refclf.alias");
+                alias = alias ? builder_.CreateOr(alias, eq) : eq;
+            }
+            if (alias) {
+                llvm::Value* nul = llvm::ConstantPointerNull::get(ptrTy());
+                nv = builder_.CreateSelect(alias, nul, nv, "refclf.keep");
+                oldv = builder_.CreateSelect(alias, nul, oldv, "refclf.keepold");
+            }
+        }
         emitClosureRetain(nv);
-        emitClosureRelease(r.closureFieldOld);
+        emitClosureRelease(oldv);
         r.closureFieldOld = nullptr;  // exactly once
     }
 }

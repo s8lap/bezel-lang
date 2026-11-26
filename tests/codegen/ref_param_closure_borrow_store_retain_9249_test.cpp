@@ -45,6 +45,21 @@
 //      copy-in/copy-out): GREEN on r30-c1, RED (LSan leak) on 891da6130.
 //   5. `var v: () -> int; Copy(out v, b); v()` (an uninitialised LOCAL):
 //      GREEN on r30-c1, RED (LSan leak) on 891da6130.
+//
+// THE RESIDUAL SHAPES (rows 6-10). The picked narrow fix 98c828d25 summarises
+// a callee whose body consists only of `x := p.G` stores. Five more callee
+// shapes store the same borrow through the same `ref` parameter and are
+// RED on r30-c1 with the same over-release abort:
+//   6. a LOOP callee (`for … do x := src.F; end for`) — the loop stores the
+//      same borrow of the same field, so the caller's one transfer still
+//      leaves the slot owning exactly one reference.
+//   7. a callee with TWO `ref` parameters, both naming the same field.
+//   8. the same, with the two fields aliasing only at RUN TIME (the caller
+//      compares the two field addresses and discharges the field once).
+//   9. an EXTENSION callee — statically dispatched and locally compiled, so
+//      the body that runs is the body the caller summarises.
+//  10. a GENERIC callee — the summary reads the declared types, so the
+//      callee's own type parameter cannot change what it stores.
 
 #include <string>
 
@@ -197,6 +212,144 @@ public class Program
 end Program;
 )BZL";
 
+// The LOOP callee (the r5 residual of #9249): the callee's body is a loop
+// whose only statement is the store `x := src.F`. The loop may run zero or
+// many times, but every value it stores is a borrow of the SAME field of a
+// by-value parameter, so the caller's single transfer (retain the field's
+// final value, release the one it displaced) leaves the slot owning exactly
+// one reference. Before the fix the callee's store was a plain store, so the
+// field's holder released a borrow it never owned: the over-release abort.
+const char* kLoopCallee = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Program
+  public static method Many(ref x: () -> int, src: Hold)
+    for var k in 0 ..< 5 do x := src.F; end for;
+  end Many;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1);
+      var b := new Hold(2);
+      Many(ref a.F, b);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The TWO-`ref` callee (the m07 residual of #9249): the callee stores into
+// BOTH of its `ref` parameters. Here both arguments name the SAME field, so
+// the field is discharged ONCE — the one displaced value must not be
+// released twice.
+const char* kTwoRefSameField = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Program
+  public static method TwoRef(ref x: () -> int, ref y: () -> int, src: Hold) x := src.F; y := src.F; end TwoRef;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      TwoRef(ref a.F, ref a.F, b);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The same two-`ref` callee, but the two arguments name fields that ALIAS
+// only at RUN TIME (`c` is another name for `a`), so the caller cannot see
+// from the syntax that they are one field: the caller's transfer compares
+// the two field addresses and discharges the field once.
+const char* kTwoRefAliasing = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Program
+  public static method TwoRef(ref x: () -> int, ref y: () -> int, src: Hold) x := src.F; y := src.F; end TwoRef;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2); var c := a;
+      TwoRef(ref a.F, ref c.F, b);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The EXTENSION callee (the q07 residual of #9249): an extension method is
+// statically dispatched and, declared in this module, locally compiled, so
+// the body that runs IS the body the caller summarises — the same store
+// `x := src.F` through the `ref` parameter.
+const char* kExtensionCallee = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+extension Hold
+  public method CopyE(ref x: () -> int, src: Hold) x := src.F; end CopyE;
+end;
+public class Program
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2); var h := new Hold(9);
+      h.CopyE(ref a.F, b);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// The GENERIC callee: a method with its own type parameter. The summary the
+// caller uses reads the DECLARED types only, so a type parameter cannot
+// change what the callee stores: it still stores a field read of a by-value
+// parameter, a borrow, in every instantiation.
+const char* kGenericCallee = R"BZL(
+module M;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Program
+  public static method Copy<T>(ref x: () -> int, src: Hold, t: T) x := src.F; end Copy;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var a := new Hold(1); var b := new Hold(2);
+      Copy<int>(ref a.F, b, 0);
+      sum := sum + a.F() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
 }  // namespace
 
 // Issue #9249's own program. On r30-c1 it aborts with "bezel: fatal:
@@ -235,4 +388,42 @@ BEZEL_TEST(codegen_ref_param_closure_retain_9249,
 BEZEL_TEST(codegen_ref_param_closure_retain_9249,
            out_local_borrow_store_takes_no_reference_spec_22_3_28_9) {
     BEZEL_EXPECT_EQ(runOut(kOutLocalCopy), "400\n");
+}
+
+// The LOOP callee: the callee's body is a loop of `x := src.F` stores, so
+// the value the field ends up holding is still a borrow of a field of an
+// object the caller passed in — the field takes its own reference to it, and
+// the closure it displaced is released once.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           looping_callee_borrow_store_takes_the_field_s_own_reference_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kLoopCallee), "800\n");
+}
+
+// The TWO-`ref` callee, both arguments naming the same field: the field is
+// discharged once (the one displaced value is released once).
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           two_ref_params_naming_one_field_discharge_it_once_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kTwoRefSameField), "800\n");
+}
+
+// The same two-`ref` callee with the two arguments aliasing only at RUN
+// TIME: the caller compares the two field addresses and discharges the one
+// field once.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           two_ref_params_aliasing_at_run_time_discharge_one_field_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kTwoRefAliasing), "800\n");
+}
+
+// The EXTENSION callee: statically dispatched and locally compiled, so the
+// same caller-side transfer applies to its store through the `ref` parameter.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           extension_callee_borrow_store_takes_the_field_s_own_reference_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kExtensionCallee), "800\n");
+}
+
+// The GENERIC callee: the summary reads the declared types, so the callee's
+// own type parameter cannot change the borrow its store puts in the slot.
+BEZEL_TEST(codegen_ref_param_closure_retain_9249,
+           generic_callee_borrow_store_takes_the_field_s_own_reference_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kGenericCallee), "800\n");
 }
