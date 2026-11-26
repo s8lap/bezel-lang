@@ -22059,6 +22059,83 @@ struct ValueParamEscapeWalker {
         return isValueShapedMethodSymbol(ms, ctx.exprType(*m->target.get()));
     }
 
+    // fix-forward 2 #9492 (§27.6 / §28.9 / §9 "Value receivers are borrows",
+    // v0.360): is `e` a §27.6 METHOD REFERENCE over the RECEIVER — `this.M`
+    // or the bare `M`, `M` a value-shaped method of the receiver's own type
+    // (the shape whose capture takes its own +1 on the receiver's payload)?
+    //
+    // The reference is admitted only when INVOKING it cannot hand back an
+    // alias of the captured payload: its result is unit, a scalar, or a
+    // `string` (a returned string carries its own reference, #429/#1747). A
+    // reference whose result is value-shaped or a reference type — `Dup`
+    // with `Dup(): N => this` — returns a raw copy of the CAPTURED receiver,
+    // which IS the caller's receiver's payload, so whoever invokes the cell
+    // (the caller, after the callee returned it: `var g := n.Outer(); keep :=
+    // g();`) holds an unowned alias once the cell and the receiver are both
+    // released. Such a reference ESCAPES wherever it appears.
+    bool isReceiverMethodRef(const ast::Expr* e) const {
+        if (!trackReceiver || !e) return false;
+        bool shape = false;
+        if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            shape = isValueShapedMethodRef(m);
+        } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+            auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*id));
+            shape = ms && isValueShapedMethodSymbolOf(ms, receiverOwner);
+        }
+        if (!shape) return false;
+        const sema::TypeRef* fn = ctx.exprType(*e);
+        if (!fn || fn->kind != sema::TypeRef::Kind::Function) return false;
+        const sema::TypeRef* r = fn->funcReturn;
+        return !r || r->kind == sema::TypeRef::Kind::Unit || isScalar(r) ||
+               (isString(r) && !r->nullable);
+    }
+    // fix-forward 2 #9492: is `e` a bare read of a function-typed LOCAL or
+    // PARAMETER — a binding that may hold a §27.6 method reference over the
+    // receiver (`var f: () -> N := Dup;`)?
+    bool isFunctionTypedBinding(const ast::Expr* e) const {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return false;
+        sema::Symbol* sym = ctx.exprSymbol(*id);
+        if (!dynamic_cast<sema::LocalSymbol*>(sym) &&
+            !dynamic_cast<sema::ParameterSymbol*>(sym))
+            return false;
+        const sema::TypeRef* t = ctx.exprType(*id);
+        return t && t->kind == sema::TypeRef::Kind::Function;
+    }
+    // fix-forward 2 #9492 (the r43-rev-m208-9492-ff1 review's REJECT, §27.6 /
+    // §28.9 / §9 "Value receivers are borrows", v0.360): `e` in a DIRECT-READ
+    // position of the RECEIVER mode — the value of a `return` / of the
+    // expression body, the initializer of a function-typed local, or the
+    // value assigned to one. Only there is a §27.6 method reference over the
+    // receiver (or a function-typed binding that may hold one) admitted: the
+    // closure value is merely MOVED — returned to the caller or bound to a
+    // local that is itself only moved — and the callee never INVOKES it.
+    //
+    // WHY INVOCATION ESCAPES. §27.6 binds the reference's receiver "by copy",
+    // so the capture cell holds its own +1 on the receiver's payload (§28.9)
+    // and drops it when the cell dies. Invoking the reference runs the
+    // method with `this` bound to the CAPTURED copy (§9: a borrow of it), and
+    // a member that returns its receiver (`Dup(): N => this`) hands back a
+    // raw copy of the captured payload — which IS the caller's receiver's
+    // payload. Inside the callee the cell dies at the callee's end, so that
+    // raw copy is an UNOWNED alias of the receiver's payload: exactly what
+    // the receiver-escape verdict must answer "escapes" for. The ff1
+    // review's r6 / r6a / r6b (`var f: () -> N := Dup; return f();` and the
+    // `this.Dup` spelling) measured the price of admitting it: a
+    // heap-use-after-free in the caller, where the base only leaks.
+    void valueOut(const ast::Expr* e) {
+        if (trackReceiver && lambdaDepth == 0 &&
+            (isReceiverMethodRef(e) || isFunctionTypedBinding(e)))
+            return;
+        expr(e);
+    }
+    // fix-forward 2 #9492: a function-typed local's declaration — no
+    // annotation (the initializer's type is inferred) or a function-type
+    // annotation — is a direct-read position for its initializer.
+    static bool admitsClosureValue(const ast::Type* declared) {
+        return !declared || declared->kind == ast::TypeKind::Function;
+    }
+
     // The storage read `p.F`'s type, or null when `e` is not one.
     const sema::TypeRef* storageReadType(const ast::Expr* e) const {
         if (lambdaDepth != 0) return nullptr;
@@ -22070,7 +22147,24 @@ struct ValueParamEscapeWalker {
         // the narrow rule the receiver mode implements admits ONLY the §27.6
         // method reference over the receiver, whose capture takes its own +1
         // (§28.9) and is discharged by the cell's env disposer.
-        if (trackReceiver) return nullptr;
+        //
+        // fix-forward 2 #9492 (§9 "Value receivers are borrows", v0.360): a
+        // BARE `F` resolving to the receiver's own storage is the receiver
+        // mode's storage read — the same discipline the parameter mode gives
+        // `p.F` (a scalar anywhere, a string in a string-read position only).
+        // `this.F` stays an escape (above).
+        if (trackReceiver) {
+            auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+            if (!id || id->name == "this") return nullptr;
+            sema::Symbol* sym = ctx.exprSymbol(*id);
+            auto* mem = dynamic_cast<sema::MemberSymbol*>(sym);
+            if (!mem) return nullptr;
+            for (const auto& mod : mem->modifiers)
+                if (mod == "static") return nullptr;
+            bool storage = dynamic_cast<sema::FieldSymbol*>(sym) != nullptr ||
+                           sema::isAutoPropertyStorageSymbol(sym, ctx);
+            return storage ? ctx.exprType(*id) : nullptr;
+        }
         auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e);
         if (!m || !isTarget(m->target.get())) return nullptr;
         sema::Symbol* sym = ctx.exprSymbol(*m);
@@ -22107,59 +22201,57 @@ struct ValueParamEscapeWalker {
         if (!e || escaped) return;
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
             if (isTarget(id)) { escaped = true; return; }
-            // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode — a BARE
-            // member read that resolves to the receiver (§9 "Value receivers
-            // are borrows": "a bare member read resolving to the receiver") is
-            // the §27.6 METHOD REFERENCE over the receiver, so it is the
-            // disciplined shape the mode admits: its capture takes its own +1
-            // on the receiver's payload (§28.9) and the cell's env disposer
-            // discharges it, so it leaves no unowned alias behind.
+            // fix #9492 (§27.6 / §28.9, v0.360) + fix-forward 2 (the
+            // r43-rev-m208-9492-ff1 review's REJECT): the RECEIVER mode reads
+            // a BARE name that resolves to the receiver (§9 "Value receivers
+            // are borrows": "a bare `X` … resolving to the receiver's
+            // storage") the way it reads `this.X`. This arm is reached only
+            // OUTSIDE a direct-read position (`valueOut` admits the §27.6
+            // method reference there before the walk gets here), so:
             //
-            // A bare read of a member of the receiver's own type that is NOT
-            // a value-shaped method is refused here: a STATIC member captures
-            // nothing (no receiver at all), but a DISPATCHED one (a virtual /
-            // override / abstract member) does not form the by-copy capture
-            // this mode relies on, so the conservative ESCAPE stands.
+            //   * a bare call `Dup()` — user code runs with `this` pointing
+            //     at the receiver's storage and may hand back a raw copy of
+            //     the receiver's VALUE (its un-retained payload), the #1747
+            //     concern (the first review's q1_bare_call_dup);
+            //   * a bare method reference `Dup` in any other position — an
+            //     argument (`Apply(Dup)`), an operand, a field store: the
+            //     capture cell reaches code that may INVOKE it, and the
+            //     invocation hands back a raw copy of the CAPTURED payload,
+            //     which is the receiver's own payload, while the cell's +1 is
+            //     dropped when the cell dies;
+            //   * a bare read of a COMPUTED property (its getter is user code
+            //     over the receiver) or of a storage member whose type is not
+            //     scalar (a nested record / choice / class / collection field:
+            //     its value is the receiver's payload, un-retained), outside
+            //     the string-read positions `stringReadPos` admits;
             //
-            // fix-forward #9492 (the r43-rev-m208-9492 review's REJECT, §27.6
-            // / §28.9, v0.360): the bare-identifier admission is a VALUE
-            // POSITION reading — the §27.6 METHOD REFERENCE `Desc`, whose
-            // capture takes its own +1 (§28.9) and is discharged by the
-            // cell's env disposer. In CALL position the same name is a CALL:
-            // user code runs with `this` pointing at the receiver's storage
-            // and may copy the receiver's VALUE (its un-retained payload)
-            // into a longer-lived location — the #1747 concern. The review's
-            // probe q1_bare_call_dup measures what admitting it cost: a
-            // record's `Dup(): N => this` and `Outer(): N => Dup()` — a BARE
-            // CALL — were judged non-escaping, the caller's scope-end release
-            // was re-armed, and the raw copy the callee returned dangled:
-            // "ERROR: AddressSanitizer: heap-use-after-free … in main" (on
-            // the base the same program LEAKS 7562 B / 398 allocs and prints
-            // 1000 — the fix turned a leak into a use-after-free).
-            //
-            // So a bare CALL to a member of the receiver's own type ESCAPES
-            // here: the conservative direction (the receiver's payload stays
-            // with the caller), exactly what the #1747 taint does for a
-            // member call. A STATIC member is still exempt — it has no
-            // receiver at all.
+            // all ESCAPE — the conservative direction (the receiver's payload
+            // stays with the caller), exactly what the #1747 taint does for a
+            // member call. A STATIC member has no receiver at all.
             if (trackReceiver) {
-                auto* ms =
-                    dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*id));
-                if (ms && ms->parent == receiverOwner) {
+                sema::Symbol* sym = ctx.exprSymbol(*id);
+                if (isFunctionTypedBinding(id)) {
+                    // fix-forward 2 #9492 (§27.6 / §28.9, v0.360): a
+                    // function-typed local or parameter outside a direct-read
+                    // position — `f()`, `Apply(f)`, `h.G := f`, … — may be a
+                    // §27.6 method reference over the receiver bound earlier
+                    // (`var f: () -> N := Dup;`), and invoking it hands back
+                    // a raw copy of the captured receiver (the ff1 review's
+                    // r6 / r6a / r6b: a heap-use-after-free in the caller once
+                    // the cell and the receiver are both released). The walk
+                    // is flow-insensitive, so every such binding is treated
+                    // as possibly holding one: an ESCAPE.
+                    escaped = true;
+                    return;
+                }
+                auto* mem = dynamic_cast<sema::MemberSymbol*>(sym);
+                if (mem) {
                     bool isStatic = false;
-                    for (const auto& mod : ms->modifiers)
+                    for (const auto& mod : mem->modifiers)
                         if (mod == "static") isStatic = true;
                     if (!isStatic) {
-                        if (inCallCallee) {
-                            // a BARE CALL — see the note above.
-                            escaped = true;
-                        } else if (!isValueShapedMethodSymbolOf(
-                                       ms, receiverOwner)) {
-                            // a DISPATCHED member in VALUE position: it does
-                            // not form the by-copy capture this mode relies
-                            // on, so the conservative ESCAPE stands.
-                            escaped = true;
-                        }
+                        const sema::TypeRef* t = storageReadType(id);
+                        if (!t || !isScalar(t)) escaped = true;
                     }
                 }
             }
@@ -22184,8 +22276,15 @@ struct ValueParamEscapeWalker {
             // apart: the CallExpr arm walks the callee's TARGET directly, so
             // this arm is reached for a member access only in VALUE
             // position.
-            if (!inCallCallee && isTarget(m->target.get()) &&
-                isValueShapedMethodRef(m))
+            //
+            // fix-forward 2 #9492 (§27.6 / §28.9, v0.360): in the RECEIVER
+            // mode the admission is POSITIONAL — `valueOut` admits `this.M`
+            // in a direct-read position only; anywhere else the reference may
+            // be invoked and the invocation hands back a raw copy of the
+            // captured receiver, so the walk falls through to the receiver
+            // (`this`): an ESCAPE.
+            if (!inCallCallee && !trackReceiver &&
+                isTarget(m->target.get()) && isValueShapedMethodRef(m))
                 return;
             if (const sema::TypeRef* t = storageReadType(m)) {
                 if (isScalar(t)) return;
@@ -22235,20 +22334,11 @@ struct ValueParamEscapeWalker {
                 // pointing at the value: an escape (the generic arm below).
                 expr(m->target.get());
             } else {
-                // fix-forward #9492 (the r43-rev-m208-9492 review's REJECT,
-                // §27.6 / §28.9, v0.360): a BARE callee — an identifier
-                // naming a member of the receiver's own type — is walked in
-                // CALL position, so the identifier arm can tell a bare CALL
-                // (`Dup()`, which runs user code with `this` pointing at the
-                // receiver's storage) from a bare §27.6 METHOD REFERENCE
-                // (`Desc`, whose capture is disciplined). The flag is set in
-                // the RECEIVER mode only: the by-value PARAMETER mode's
-                // identifier arm does not read it, so that mode's verdict is
-                // unchanged.
-                const bool savedCallee = inCallCallee;
-                if (trackReceiver) inCallCallee = true;
+                // A BARE callee is walked like any other bare name: in the
+                // RECEIVER mode the identifier arm makes a bare call to a
+                // member of the receiver (`Dup()`) and a call of a
+                // function-typed binding (`f()`) ESCAPE (fix-forward 2 #9492).
                 expr(c->callee.get());
-                inCallCallee = savedCallee;
             }
             for (size_t i = 0; i < c->args.size(); ++i) {
                 const ast::CallArgument& a = c->args[i];
@@ -22378,14 +22468,27 @@ struct ValueParamEscapeWalker {
 
     void stmt(const ast::Stmt* s) {
         if (!s || escaped) return;
+        // fix-forward 2 #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode's
+        // direct-read positions — see `valueOut`. The parameter mode walks
+        // them exactly as before (`valueOut` is the receiver mode's alone).
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
-            expr(ld->initializer.get()); return;
+            if (trackReceiver && admitsClosureValue(ld->type.get()))
+                valueOut(ld->initializer.get());
+            else
+                expr(ld->initializer.get());
+            return;
         }
         if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
-            expr(lc->value.get()); return;
+            if (trackReceiver && admitsClosureValue(lc->type.get()))
+                valueOut(lc->value.get());
+            else
+                expr(lc->value.get());
+            return;
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
-            expr(r->value.get()); return;
+            if (trackReceiver) valueOut(r->value.get());
+            else expr(r->value.get());
+            return;
         }
         if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
             expr(es->expr.get()); return;
@@ -22394,6 +22497,15 @@ struct ValueParamEscapeWalker {
             expr(ts->value.get()); return;
         }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            // fix-forward 2 #9492 (§27.6 / §28.9, v0.360): in the RECEIVER
+            // mode a plain assignment to a function-typed local is a
+            // direct-read position for the value (`f := Dup;`) — see
+            // `valueOut`; the target itself is only written, not read.
+            if (trackReceiver && as->op == ":=" &&
+                isFunctionTypedBinding(as->target.get())) {
+                valueOut(as->value.get());
+                return;
+            }
             expr(as->target.get());
             expr(as->value.get());
             return;
@@ -22636,7 +22748,9 @@ bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
             w.trackReceiver = true;
             w.receiverOwner = ms->parent;
             if (md->bodyKind == ast::MethodBodyKind::Expression) {
-                w.expr(md->exprBody.get());
+                // fix-forward 2 #9492: the expression body is the value the
+                // member returns — a direct-read position (`valueOut`).
+                w.valueOut(md->exprBody.get());
             } else if (md->bodyKind == ast::MethodBodyKind::Block) {
                 for (auto& s : md->stmts) w.stmt(s.get());
             } else {
