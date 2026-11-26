@@ -29730,15 +29730,36 @@ private:
     // F5 #4694 (stdlib §5 "`GroupBy` semantics", §29.11, v0.360): with
     // `deferred`, build the STORED form instead — a deferred bz_lazy_t node
     // (bz_lazy_groupby) that groups on its first MoveNext and keeps the key
-    // closure until then — and register its scope-end owner on the current
-    // scope. Used only for a GroupBy call bound to a local (lowerLocalDecl).
+    // closure until then. With `scopeOwned` it also registers the node's
+    // scope-end owner on the current scope; without it the node is an ordinary
+    // lazy node that its consumer frees (see storedGroupByScopeOwned_). Used
+    // only for a GroupBy call bound to a local (lowerLocalDecl).
     llvm::Value* lowerGroupByMaterialize(const ast::CallExpr& srcCall,
-                                         bool deferred = false);
+                                         bool deferred = false,
+                                         bool scopeOwned = false);
 
     // F5 #4694: the declaration of a local whose value is a STORED GroupBy node
     // (`var g := xs.GroupBy(k);`, unannotated, so the slot holds the
     // bz_lazy_groupby node), when `e` is a plain read of it; else null.
     const ast::LocalDecl* storedGroupByDecl(const ast::Expr* e) const;
+
+    // F5 #4694 fix-forward (§29.11, v0.360: the container obligation "is
+    // discharged by the standard rules — `using var`, a transfer, ..."): the
+    // stored-GroupBy declarations whose node the binding's SCOPE may free. A
+    // declaration is a member only when EVERY reference to it (counted from
+    // sema's complete expr->symbol table) sits in a consuming position this
+    // walk recognises inside `body`: the iterable of a `for`, the receiver of
+    // a terminal at the end of a deferred-operator chain, or a plain argument
+    // (§29.11 item 3: an ordinary borrow for the call). Any other reference
+    // (a `return`, a `move`, an assignment or field store, a capture by a
+    // lambda, or a position the walk does not know) is a possible transfer, so the declaration stays out and its node follows the
+    // ordinary lazy rules: the consumer frees it, wherever it runs. Never
+    // cleared: keys are unique declaration nodes, and a walk can only add a
+    // declaration it has proven, so a nested body's walk cannot unprove one.
+    std::unordered_set<const void*> storedGroupByScopeOwned_;
+    void collectStoredGroupByScopeOwned(
+        const ast::LocalDecl* ld,
+        const std::vector<std::unique_ptr<ast::Stmt>>& body);
 
     // stdlib §5 (#651/#752): is `e` a bare `GroupBy(keySelector)` call — a
     // CallExpr whose callee is a MemberAccessExpr with member "GroupBy" and

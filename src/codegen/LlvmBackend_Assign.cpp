@@ -13960,6 +13960,17 @@ llvm::Value* Emitter::drainLazyPipelineToOwnedIEnumerable(
     else if (et->isIntegerTy(16)) esz = 2;
     else if (et->isStructTy())
         esz = (int64_t)module_->getDataLayout().getTypeAllocSize(et);
+    // F5 #4694 fix-forward (stdlib §5, §29.11, v0.360): the snapshot OUTLIVES
+    // the frame it drains (it is the value `return g;` hands the caller, whose
+    // `ToArray()` may copy its elements), so a stored GroupBy node must not
+    // free the groupings the snapshot names when the drain spends it: lend
+    // them, the safe direction a chained operator takes. The call is a no-op
+    // on any other lazy node, so it is emitted only for a grouping element.
+    if (iEnumTy && !iEnumTy->genericArgs.empty() &&
+        iGroupingElemTypeRef(iEnumTy->genericArgs[0]))
+        builder_.CreateCall(declareC("bz_lazy_groupby_borrow",
+                                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                            {lazyVal});
     auto* toArrFn = declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
     llvm::Value* arr = builder_.CreateCall(
         toArrFn, {lazyVal, builder_.getInt64(esz)}, "lazy.mat");

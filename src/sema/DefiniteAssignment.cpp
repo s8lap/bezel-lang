@@ -1,12 +1,15 @@
 #include "sema/DefiniteAssignment.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "ast/Node.hpp"
+#include "common/AwaitScan.hpp"  // forEachSyncSubExpr — F5 #4694 stored-GroupBy declines
 #include "common/BuiltinRegistry.hpp"  // isReservedBuiltinTypeName / isHeapPointerReferenceBuiltin — fix #4025
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §7.9 / §17.11 enum row (#3072)
 #include "sema/SemaContext.hpp"
@@ -3256,8 +3259,234 @@ void checkNoCtorScreenForType(const ast::TypeDecl& td, SemaContext& ctx);
 // `ctorMode_`-only guard rather than by omission. Interfaces/enums/choices
 // still get the ordinary local-DA walk unchanged — neither §22.7 nor §7.9's
 // field obligation applies to them.
+// F5 #4694 fix-forward (stdlib §5, §29.11, v0.360): three shapes of a STORED
+// `GroupBy` binding (`var g := xs.GroupBy(k);`, annotated or not) stay
+// REJECTED, decline-with-reasons, because the shared bound-lazy-query
+// lowering under them is unsound today. The same shapes crash for a stored
+// `Where` too (#9477), so this is no GroupBy rule; it only keeps F5 from
+// newly admitting a crash:
+//   * `move g` (the #5612 single-use argument wrapper treats the argument as a
+//     borrow and disposes it after the call, though the `owned` callee kept
+//     it);
+//   * a `for` over `g`, or over a deferred chain rooted at `g`, whose body
+//     contains an `await` (the lazy enumerator does not survive the
+//     suspension);
+//   * a capture of an ANNOTATED `g` by a lambda (the annotated binding holds
+//     the single-use wrapper, which the closure reads as null).
+// The walk visits every statement kind and every sub-expression, and descends
+// into lambda bodies (numbering each, so a reference whose declaration lies in
+// an enclosing body is a capture).
+class StoredGroupByDeclines {
+public:
+    explicit StoredGroupByDeclines(SemaContext& ctx) : ctx_(ctx) {}
+    void run(const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+        stmts(body);
+    }
+
+private:
+    SemaContext& ctx_;
+    int lambda_ = 0;
+    int nextLambda_ = 0;
+    // Stored-GroupBy declaration -> the lambda body (0 = the member body) it
+    // is declared in.
+    std::unordered_map<const ast::Node*, int> declLambda_;
+    std::unordered_set<const ast::Node*> annotated_;
+
+    static bool isBareLazyGrouping(const TypeRef* t) {
+        if (!t || t->kind != TypeRef::Kind::Named || t->declaration ||
+            t->astNode || !t->importedName.empty() || t->genericArgs.empty())
+            return false;
+        const TypeRef* elem = t->genericArgs[0];
+        return elem && elem->headName() == "IGrouping";
+    }
+    static bool isLazy(const TypeRef* t) {
+        return t && t->kind == TypeRef::Kind::Named && !t->declaration &&
+               !t->astNode && !t->genericArgs.empty() &&
+               t->importedName.empty();
+    }
+    const ast::Node* storedDeclOf(const ast::Expr* e) const {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return nullptr;
+        auto* ls = dynamic_cast<LocalSymbol*>(ctx_.exprSymbol(*id));
+        const ast::Node* d = ls ? ls->decl : nullptr;
+        return (d && declLambda_.count(d)) ? d : nullptr;
+    }
+    // The stored binding at the root of `e` through deferred operators
+    // (`g.Where(..).Select(..)`), or null.
+    const ast::Node* chainRoot(const ast::Expr* e) const {
+        while (e) {
+            if (const ast::Node* d = storedDeclOf(e)) return d;
+            auto* c = dynamic_cast<const ast::CallExpr*>(e);
+            if (!c || !c->callee) return nullptr;
+            auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(c->callee.get());
+            if (!ma || !ma->target || !isLazy(ctx_.exprType(*c))) return nullptr;
+            e = ma->target.get();
+        }
+        return nullptr;
+    }
+    void report(const ast::Expr& at, const std::string& what) {
+        ctx_.diagnostics().report(
+            Severity::Error, at.span.begin,
+            what + " is not supported yet: the bound lazy query's "
+                   "lowering is unsound for this shape (§29.11; follow-up "
+                   "#9477). Consume the binding inside its own scope without "
+                   "suspending, or materialize it first with `.ToArray()`");
+    }
+
+    static void stmtList(const std::vector<std::unique_ptr<ast::Stmt>>& v,
+                         const std::function<void(const ast::Expr*)>& onExpr,
+                         const std::function<void(const ast::Stmt&)>& onStmt);
+    // Every expression directly owned by statement `s`, and every nested
+    // statement list, in source order. Kinds without an expression or a body
+    // (break, continue, a local type) have nothing to visit.
+    static void eachPart(const ast::Stmt& s,
+                         const std::function<void(const ast::Expr*)>& onExpr,
+                         const std::function<void(const ast::Stmt&)>& onStmt) {
+        auto list = [&](const std::vector<std::unique_ptr<ast::Stmt>>& v) {
+            stmtList(v, onExpr, onStmt);
+        };
+        if (auto* d = dynamic_cast<const ast::LocalDecl*>(&s)) {
+            onExpr(d->initializer.get());
+        } else if (auto* cd = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
+            onExpr(cd->value.get());
+        } else if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(&s)) {
+            onExpr(rs->value.get());
+        } else if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
+            onExpr(es->expr.get());
+        } else if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
+            onExpr(as->target.get());
+            onExpr(as->value.get());
+        } else if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(&s)) {
+            onExpr(ts->value.get());
+        } else if (auto* is = dynamic_cast<const ast::IfStmt*>(&s)) {
+            onExpr(is->ifBranch.condition.get());
+            list(is->ifBranch.body);
+            for (const auto& b : is->elifBranches) {
+                onExpr(b.condition.get());
+                list(b.body);
+            }
+            list(is->elseBody);
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
+            onExpr(ws->condition.get());
+            list(ws->body);
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
+            onExpr(fs->iterable.get());
+            onExpr(fs->withExpr.get());
+            list(fs->body);
+        } else if (auto* db = dynamic_cast<const ast::DoEndBlock*>(&s)) {
+            list(db->body);
+        } else if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(&s)) {
+            onExpr(inc->target.get());
+        } else if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
+            onExpr(ds->value.get());
+        } else if (auto* ys = dynamic_cast<const ast::YieldStmt*>(&s)) {
+            onExpr(ys->value.get());
+        } else if (auto* tr = dynamic_cast<const ast::TryStmt*>(&s)) {
+            list(tr->body);
+            for (const auto& c : tr->catches) {
+                onExpr(c.guard.get());
+                if (c.body) {
+                    onStmt(*c.body);
+                    eachPart(*c.body, onExpr, onStmt);
+                }
+            }
+            list(tr->finallyBody);
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
+            onExpr(cs->scrutinee.get());
+            for (const auto& a : cs->arms) {
+                onExpr(a.guard.get());
+                onExpr(a.exprBody.get());
+                list(a.stmts);
+            }
+        }
+    }
+
+    // Does `body` contain an `await` outside a nested lambda?
+    static bool hasAwait(const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+        bool found = false;
+        std::function<void(const ast::Expr*)> onExpr =
+            [&](const ast::Expr* e) {
+                common::forEachSyncSubExpr(e, [&](const ast::Expr& n) {
+                    if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(&n))
+                        if (ue->op == "await") found = true;
+                    if (auto* ce = dynamic_cast<const ast::CaseExpr*>(&n))
+                        for (const auto& a : ce->arms)
+                            stmtList(a.stmts, onExpr,
+                                     [](const ast::Stmt&) {});
+                });
+            };
+        stmtList(body, onExpr, [](const ast::Stmt&) {});
+        return found;
+    }
+
+    void expr(const ast::Expr* e) {
+        common::forEachSyncSubExpr(e, [&](const ast::Expr& n) {
+            if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(&n)) {
+                if (ue->op == "move" && storedDeclOf(ue->operand.get()))
+                    report(n, "`move` of a stored GroupBy(...) binding");
+            } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&n)) {
+                const ast::Node* d = storedDeclOf(id);
+                if (d && annotated_.count(d) && declLambda_.at(d) != lambda_)
+                    report(n, "capturing an annotated stored GroupBy(...) "
+                              "binding in a lambda");
+            } else if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&n)) {
+                const int saved = lambda_;
+                lambda_ = ++nextLambda_;
+                if (lam->isBlockBody) stmts(lam->stmts);
+                else expr(lam->exprBody.get());
+                lambda_ = saved;
+            } else if (auto* ce = dynamic_cast<const ast::CaseExpr*>(&n)) {
+                for (const auto& a : ce->arms) stmts(a.stmts);
+            }
+        });
+    }
+    void onStmt(const ast::Stmt& s) {
+        // LOCALDECL-ONLY: a §21.1 `const` cannot bind a GroupBy result (sema rejects it).
+        if (auto* d = dynamic_cast<const ast::LocalDecl*>(&s)) {
+            if (d->initializer &&
+                isBareLazyGrouping(ctx_.exprType(*d->initializer))) {
+                declLambda_[d] = lambda_;
+                if (d->type) annotated_.insert(d);
+            }
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
+            if (!fs->isAwait && fs->iterable && chainRoot(fs->iterable.get()) &&
+                hasAwait(fs->body))
+                report(*fs->iterable,
+                       "an `await` inside a `for` over a stored GroupBy(...) "
+                       "binding");
+        }
+    }
+    void stmts(const std::vector<std::unique_ptr<ast::Stmt>>& v) {
+        stmtList(v, [&](const ast::Expr* e) { expr(e); },
+                 [&](const ast::Stmt& s) { onStmt(s); });
+    }
+};
+
+void StoredGroupByDeclines::stmtList(
+        const std::vector<std::unique_ptr<ast::Stmt>>& v,
+        const std::function<void(const ast::Expr*)>& onExpr,
+        const std::function<void(const ast::Stmt&)>& onStmt) {
+    for (const auto& s : v) {
+        if (!s) continue;
+        onStmt(*s);
+        eachPart(*s, onExpr, onStmt);
+    }
+}
+
 void checkMember(const ast::Member& m, SemaContext& ctx,
                  const ast::TypeDecl* enclosing) {
+    // F5 #4694 fix-forward: see StoredGroupByDeclines.
+    if (auto* md = dynamic_cast<const ast::MethodDecl*>(&m)) {
+        if (md->bodyKind == ast::MethodBodyKind::Block)
+            StoredGroupByDeclines(ctx).run(md->stmts);
+    } else if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(&m)) {
+        StoredGroupByDeclines(ctx).run(cd->body);
+    } else if (auto* dd = dynamic_cast<const ast::DestructorDecl*>(&m)) {
+        StoredGroupByDeclines(ctx).run(dd->body);
+    } else if (auto* od = dynamic_cast<const ast::OperatorDecl*>(&m)) {
+        if (od->bodyKind == ast::MethodBodyKind::Block)
+            StoredGroupByDeclines(ctx).run(od->stmts);
+    }
     if (auto* md = dynamic_cast<const ast::MethodDecl*>(&m)) {
         if (md->bodyKind == ast::MethodBodyKind::Block) {
             MethodDA da(ctx);

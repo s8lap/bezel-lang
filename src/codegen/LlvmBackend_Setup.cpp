@@ -19497,12 +19497,15 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // enumeration); every other initializer lowers as before.
     // LOCALDECL-ONLY: a §21.1 `const` cannot bind a GroupBy result (sema
     // rejects it as an owned production), so no const local reaches here.
-    const bool storedGroupBy = dynamic_cast<const ast::LocalDecl*>(declNode) &&
-                               isGroupByCall(init);
+    const auto* storedGroupBy = dynamic_cast<const ast::LocalDecl*>(declNode);
+    if (storedGroupBy && !isGroupByCall(init)) storedGroupBy = nullptr;
     llvm::Value* v =
         storedGroupBy
             ? lowerGroupByMaterialize(*static_cast<const ast::CallExpr*>(init),
-                                      /*deferred=*/true)
+                                      /*deferred=*/true,
+                                      /*scopeOwned=*/!storedGroupBy->type &&
+                                          storedGroupByScopeOwned_.count(
+                                              storedGroupBy))
             : lowerChainCallHandedOff(init, /*handArmsOff=*/false);
     expectedFunctionType_ = savedExpectedForLambdaDecl;
     // fix #4342: restore the flags (saved above) so a subsequent LocalDecl
@@ -53818,6 +53821,13 @@ void Emitter::collectBorrowingArrayFreeEligible(
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
         if (!s) return;
         LocalDeclInitView v = viewFor(s);
+        // F5 #4694 fix-forward (§29.11, v0.360): may this stored GroupBy
+        // binding's scope free its node? See storedGroupByScopeOwned_.
+        // LOCALDECL-ONLY: a §21.1 `const` cannot bind a GroupBy result (sema rejects it).
+        if (auto* gld = dynamic_cast<const ast::LocalDecl*>(s))
+            if (!gld->type && gld->initializer &&
+                isGroupByCall(gld->initializer.get()))
+                collectStoredGroupByScopeOwned(gld, body);
         if (v.init) {
             const ast::Node* node = s;
             // fix #2660 / §15.4: an INDEPENDENT candidacy test (not part of the

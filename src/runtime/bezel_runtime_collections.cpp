@@ -4415,12 +4415,20 @@ static void bz_lazy_ordered_materialize(bz_lazy_t* e) {
 //     direction, the same one the unstored chain takes).
 //   * `skipped` — set by bz_lazy_groupby_borrow (the groupings are borrowed).
 //   * `phase` bit 0 — the node STRUCT is owned by the binding's scope-end owner
-//     (bz_lazy_groupby_owner), see bz_lazy_dispose.
+//     (bz_lazy_groupby_owner), see bz_lazy_dispose. Set only when `scope_owned`:
+//     the compiler proved every use of the binding is a consumption inside its
+//     own scope. Otherwise (the binding may be returned, moved, captured or
+//     stored) the node is an ordinary lazy node whose consumer frees it, in
+//     whatever frame that consumer runs. Either way the groupings follow the
+//     consumer: a `for` keeps them owned by the node (each one is read only
+//     during the loop), a terminal takes them (bz_lazy_groupby_take), a chained
+//     operator or a kept snapshot (the RETURN drain) borrows them
+//     (bz_lazy_groupby_borrow).
 //   * `stopped` — the node's parts are released (it was spent).
 // ---------------------------------------------------------------------------
 extern "C" void* bz_lazy_groupby(void* up, int64_t val_esz, int64_t key_esz,
                                  void* closure, void* key_fn, void* key_eq,
-                                 int32_t own_closure) {
+                                 int32_t own_closure, int32_t scope_owned) {
     auto* e = bz_lazy_new(BZ_LAZY_GROUPBY, (int64_t)sizeof(void*));
     e->up = (bz_lazy_t*)up;
     e->up_esz = val_esz;
@@ -4429,7 +4437,7 @@ extern "C" void* bz_lazy_groupby(void* up, int64_t val_esz, int64_t key_esz,
     e->sel = (bz_sel_fn)key_fn;
     e->eqfn = (bz_eq_fn)key_eq;
     e->own_closure = own_closure;
-    e->phase = 1;
+    e->phase = scope_owned ? 1 : 0;
     return e;
 }
 

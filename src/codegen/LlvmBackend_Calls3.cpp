@@ -2,6 +2,7 @@
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
 #include "common/OwnershipFacts.hpp"  // §30.11: isFreshOwnedClassProducer — the false-path operand gate
+#include "common/AwaitScan.hpp"  // forEachSyncSubExpr — F5 #4694 stored-GroupBy use walk
 
 namespace bezel::codegen {
 // ===========================================================================
@@ -2503,8 +2504,129 @@ const ast::LocalDecl* Emitter::storedGroupByDecl(const ast::Expr* e) const {
     return ld;
 }
 
+namespace {
+// F5 #4694 fix-forward: the consuming positions collectStoredGroupByScopeOwned
+// recognises (with the iterable of a `for` and a plain argument, see
+// below). A terminal here returns a value that does not hold the node
+// (a scalar, a fresh array, or a grouping the node hands over); GetEnumerator
+// and every deferred operator are deliberately absent.
+bool isStoredGroupByTerminalName(std::string_view m) {
+    static const char* const kNames[] = {
+        "Count", "LongCount", "Any", "All", "Contains", "First", "FirstOrNull",
+        "Last", "LastOrNull", "Single", "SingleOrNull", "ElementAt",
+        "ElementAtOrNull", "Sum", "Min", "Max", "Average", "Aggregate",
+        "ToArray", "ToList", "ToSet", "ToDictionary", "ForEach",
+        "SequenceEqual", "MinBy", "MaxBy"};
+    for (const char* n : kNames)
+        if (m == n) return true;
+    return false;
+}
+}  // namespace
+
+void Emitter::collectStoredGroupByScopeOwned(
+        const ast::LocalDecl* ld,
+        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    if (!ld || storedGroupByScopeOwned_.count(ld)) return;
+    auto refersToLd = [&](const ast::Expr* e) -> const ast::IdentifierExpr* {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return nullptr;
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        return (loc && loc->decl == ld) ? id : nullptr;
+    };
+    // N: every reference sema resolved to this declaration, anywhere.
+    std::size_t total = 0;
+    for (const auto& [e, sym] : ctx_.allExprSymbols()) {
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(sym);
+        if (loc && loc->decl == ld && dynamic_cast<const ast::IdentifierExpr*>(e))
+            ++total;
+    }
+    if (total == 0) {  // never referenced: the owner is its only discharge
+        storedGroupByScopeOwned_.insert(ld);
+        return;
+    }
+    std::unordered_set<const ast::IdentifierExpr*> consumed;
+    // Peel a chain of deferred operators (`g.Where(..).Select(..)`) down to
+    // its root; record the root when it is this binding.
+    auto rootOfChain = [&](const ast::Expr* e) {
+        while (e) {
+            if (const ast::IdentifierExpr* id = refersToLd(e)) {
+                consumed.insert(id);
+                return;
+            }
+            auto* c = dynamic_cast<const ast::CallExpr*>(e);
+            if (!c || !c->callee) return;
+            auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(c->callee.get());
+            if (!ma || !ma->target) return;
+            if (!isLazyEnumerableType(ctx_.exprType(*c))) return;
+            e = ma->target.get();
+        }
+    };
+    auto scanExpr = [&](const ast::Expr* root) {
+        common::forEachSyncSubExpr(root, [&](const ast::Expr& n) {
+            auto* c = dynamic_cast<const ast::CallExpr*>(&n);
+            if (!c || !c->callee) return;
+            // §29.11 item 3: a plain argument is an ordinary BORROW for the
+            // call ("the frame's disposal obligation stays with the caller"),
+            // so the callee consumes the node inside this scope. A `move g`
+            // argument is a MoveExpr, not the identifier, so it stays
+            // uncounted: a transfer.
+            for (const auto& a : c->args)
+                if (a.modifier.empty() && !a.isDiscard && a.value)
+                    rootOfChain(a.value.get());
+            auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(c->callee.get());
+            if (!ma || !ma->target || !isStoredGroupByTerminalName(ma->member))
+                return;
+            if (isLazyEnumerableType(ctx_.exprType(*c))) return;
+            rootOfChain(ma->target.get());
+        });
+    };
+    // A statement kind not listed here contributes no consuming position, so
+    // a reference inside it stays uncounted and the binding stays out (the
+    // safe direction).
+    std::function<void(const ast::Stmt*)> scanStmt = [&](const ast::Stmt* s) {
+        if (!s) return;
+        auto stmts = [&](const std::vector<std::unique_ptr<ast::Stmt>>& v) {
+            for (const auto& x : v) scanStmt(x.get());
+        };
+        if (auto* d = dynamic_cast<const ast::LocalDecl*>(s)) {
+            scanExpr(d->initializer.get());
+        } else if (auto* cd = dynamic_cast<const ast::LocalConstDecl*>(s)) {
+            scanExpr(cd->value.get());
+        } else if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
+            scanExpr(es->expr.get());
+        } else if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            scanExpr(rs->value.get());
+        } else if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            scanExpr(as->value.get());
+        } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            scanExpr(is->ifBranch.condition.get());
+            stmts(is->ifBranch.body);
+            for (const auto& b : is->elifBranches) {
+                scanExpr(b.condition.get());
+                stmts(b.body);
+            }
+            stmts(is->elseBody);
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            scanExpr(ws->condition.get());
+            stmts(ws->body);
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            // An `await for` is not a lazy-query consumer.
+            if (!fs->isAwait) rootOfChain(fs->iterable.get());
+            scanExpr(fs->iterable.get());
+            stmts(fs->body);
+        } else if (auto* db = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            stmts(db->body);
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            stmts(ts->body);
+            stmts(ts->finallyBody);
+        }
+    };
+    for (const auto& s : body) scanStmt(s.get());
+    if (consumed.size() == total) storedGroupByScopeOwned_.insert(ld);
+}
+
 llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
-                                              bool deferred) {
+                                              bool deferred, bool scopeOwned) {
     // The caller guarantees isGroupByCall(&srcCall).
     auto* srcMa = dynamic_cast<const ast::MemberAccessExpr*>(srcCall.callee.get());
     if (!srcMa || !srcMa->target) return nullptr;
@@ -2569,17 +2691,24 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
         // retention*): the node keeps the source and the key closure until its
         // first MoveNext, so nothing runs here. It owns an inline closure
         // (`relCl`) and releases it with its parts.
+        // fix-forward (§29.11: a transfer discharges the binding): only a
+        // binding whose every use is a consumption in its own scope
+        // (storedGroupByScopeOwned_) gets a scope-end owner. Any other node is
+        // an ordinary lazy node: whichever consumer spends it frees it, in
+        // whatever frame that consumer runs (a caller, a closure, an owner).
+        const bool owned = scopeOwned && !disposeStack_.empty();
         auto* lzFn = declareC("bz_lazy_groupby", ptrTy(),
-            {ptrTy(), i64(), i64(), ptrTy(), ptrTy(), ptrTy(), i32()});
+            {ptrTy(), i64(), i64(), ptrTy(), ptrTy(), ptrTy(), i32(), i32()});
         llvm::Value* node = builder_.CreateCall(lzFn,
             {srcLazy, builder_.getInt64(val_esz), builder_.getInt64(key_esz),
-             closure, keyTramp, keyEq, builder_.getInt32(relCl ? 1 : 0)},
+             closure, keyTramp, keyEq, builder_.getInt32(relCl ? 1 : 0),
+             builder_.getInt32(owned ? 1 : 0)},
             "linq.groupby.stored");
         // The node's STRUCT is freed by its scope-end owner, whatever consumer
         // spent it (bz_lazy_dispose); a never-enumerated binding's owner also
         // releases the source and the closure (§29.11: the frame's disposal
         // obligation stays with the binding's scope).
-        if (!disposeStack_.empty()) {
+        if (owned) {
             auto* ownFn = declareC("bz_lazy_groupby_owner", ptrTy(), {ptrTy()});
             llvm::Value* owner =
                 builder_.CreateCall(ownFn, {node}, "linq.groupby.owner");
