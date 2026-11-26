@@ -15115,12 +15115,49 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
     // --sanitize=address`, the issue's own repro over 200 iterations
     // (`if Mk2()() = g then …`): "SUMMARY: AddressSanitizer: 12800 byte(s)
     // leaked in 200 allocation(s)." — one 64 B cell per comparison.
+    //
+    // fix #9526 (§28.9 / §27.7.1 / §28.3.11, v0.360): the AWAITED closure is
+    // the FOURTH producer class, and the set above was missing it. An `await`
+    // of a `Task<fn>` hands the awaiter an OWNED temporary: the task's
+    // completion mints the +1 on the closure cell and TRANSFERS it to the
+    // awaiter (§28.9: "Runtime management governs the *function value itself*
+    // — the heap-allocated closure object that backs it"), so the awaiter
+    // owns that single reference from there on. When the awaiter only READS
+    // the result — as a comparison operand — the comparison is the cell's
+    // LAST USE, so the comparison expression is what discharges it
+    // (§28.3.11: an unbound owned temporary "is disposed at the **end of the
+    // full expression** in which it is produced, after every use of it within
+    // that expression has completed").
+    //
+    // `isAwaitedClosureReturnCall` (#3927) is the recognizer every OTHER
+    // discharge site already asks — `collectClosureReleaseEligible`'s producer
+    // walk (LlvmBackend_Setup.cpp ~L40562), the closure-local reassignment
+    // path (~L41622) and the closure slot's producer set
+    // (LlvmBackend_ElementPolicy.cpp ~L623). The comparison arm asked for
+    // the CALL producers only, so the awaited class was the one producer the
+    // comparison never discharged.
+    //
+    // MEASURED on the base (r30-c1 @ 4adb29790, `bezelc --sanitize=address`,
+    // the issue's own repro over 200 iterations):
+    // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s)."
+    // — one 64 B cell per comparison, allocated in the awaited method's
+    // resume (`bz$async$M.C$MkA$Resume`).
+    //
+    // NO OVER-RELEASE. The gate is the OPERAND EXPRESSION'S SHAPE: only an
+    // `await` whose awaited type is a function type can match, so a NAMED
+    // LOCAL, a field, a parameter or an alias — which owns its own reference
+    // and discharges it at its scope end — can NEVER match, and the
+    // comparison cannot double-free it. An `await` BOUND to a local
+    // (`var f := await MkA();`) is that local's INITIALIZER, not an operand
+    // expression, so the comparison never sees it; the local's scope-end
+    // release discharges that cell, exactly as it always did.
     const auto isProducerClosureOperand = [this](const ast::Expr* e) {
         return isPlusOneClosureConditionalOperand(e) ||
                isPlusOneClosureProducer(e) ||
                isUserMethodClosureReturnCall(e) ||
                isLambdaClosureReturnCall(e) ||
-               isChainClosureReturnCall(e);
+               isChainClosureReturnCall(e) ||
+               isAwaitedClosureReturnCall(e);
     };
     llvm::Value* l = lowerExpr(*bin.left);
     // fix #9516 (§27.6 / §27.7.1 / §28.3 / §28.9, v0.360): the EXCEPTION edge
@@ -15202,6 +15239,11 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // aba40331b, `bezelc --sanitize=address`, `Mk() = null` over 200
             // iterations): "SUMMARY: AddressSanitizer: 12800 byte(s) leaked
             // in 200 allocation(s)" — one 64 B cell per comparison.
+            //
+            // fix #9526 (§28.9 / §27.7.1 / §28.3.11, v0.360): the AWAITED
+            // closure joins the operand set here too — the awaited result is
+            // an owned temporary the awaiter owns (§28.9), and the null test
+            // only READS it. See `isProducerClosureOperand` above.
             if (pv->getType()->isPointerTy() &&
                 isProducerClosureOperand(pe)) {
                 llvm::Value* isNull = builder_.CreateICmpEQ(
@@ -16581,6 +16623,18 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s)."
             // — one 64 B cell per comparison; 25600 B in 400 allocations
             // when BOTH operands are such calls.
+            //
+            // fix #9526 (§28.9 / §27.7.1 / §28.3.11, v0.360): the AWAITED
+            // closure joins the operand set — the fourth producer class. An
+            // `await` of a `Task<fn>` hands the awaiter an owned temporary
+            // (§28.9: the task's completion mints the +1 and transfers it),
+            // and the comparison only READS the operand, so the comparison is
+            // that cell's LAST USE and the comparison expression is what
+            // discharges it (§28.3.11). MEASURED on the base (r30-c1 @
+            // 4adb29790, `bezelc --sanitize=address`, the issue's own repro
+            // over 200 iterations): "SUMMARY: AddressSanitizer: 12800
+            // byte(s) leaked in 200 allocation(s)." — one 64 B cell per
+            // comparison. See `isProducerClosureOperand` above.
             if (isProducerClosureOperand(bin.left.get()))
                 emitClosureRelease(l);
             if (isProducerClosureOperand(bin.right.get()))
