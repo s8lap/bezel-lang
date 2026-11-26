@@ -32683,7 +32683,7 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
     // THEY ARE. stdlib §4.4 declares `Array<T>.RemoveAt(index: int)`,
     // `Array<T>.Insert(index: int, item: T)`, `Array<T>.IndexOf(item: T,
     // startIndex: int := 0)`, `Array<T>.AsSpan(start: int[, length: int])`
-    // and the `AsReadOnlySpan` twins; stdlib §4.5 declares
+    // and the read-only twins; stdlib §4.5 declares
     // `OwningArray<T>.RemoveAt(index: int)`, `OwningArray<T>.Insert(index:
     // int, owned item: T)` and `OwningArray<T>.PopAt(index: int)`; stdlib §5
     // declares the lazy tier's `Take(count: int)` / `Skip(count: int)` on
