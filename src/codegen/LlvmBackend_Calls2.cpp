@@ -29016,6 +29016,10 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
     // twin that DID lower keeps its diagnostics -- the same rule the value
     // path above has always had.
     const std::size_t twinDiagMark = ctx_.diagnostics().diagnostics().size();
+    // fix #8679 (§7.5, stdlib §4.1–§4.3, v0.360): the twin's OWN error count
+    // before the speculative lowering, so the unit path below can tell "the
+    // twin REFUSED the call" from "the twin ran".
+    const std::size_t twinErrMark = ctx_.diagnostics().errorCount();
     llvm::Value* inner = lowerExpr(*synth);
     if (unitResult && !inner)
         ctx_.diagnostics().rollbackTo(twinDiagMark);
@@ -29046,6 +29050,44 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
     if (unitResult && (!inner || !inner->getType()->isPointerTy())) {
         builder_.CreateBr(endBB);
         builder_.SetInsertPoint(endBB);
+        // fix #8679 (§7.5, stdlib §4.1–§4.3, v0.360): the twin REFUSED the
+        // call -- hand the caller the twin's OWN value.
+        //
+        // THE DEFECT (issue #8679). The twin IS the `.` spelling's own
+        // lowering, so it reports what the `.` spelling reports: a member the
+        // `.` spelling REFUSES is refused here too -- the #853 fence on a
+        // POLYMORPHIC collection interface (stdlib §4.1–§4.3: those
+        // interfaces erase the concrete backing, so no single runtime
+        // dispatch is sound). The fence reports that refusal and returns its
+        // poison, and a twin that produced a VALUE keeps its diagnostic (the
+        // rollback above fires only for a twin that produced NOTHING), so the
+        // refusal is ALREADY reported here.
+        //
+        // But the unit path returned nullptr for it, and nullptr means "the
+        // `?.` call yields no value" -- which the caller (`lowerNullCondCall`)
+        // cannot tell from "the twin declined". The caller then ran the
+        // #8583 fallback (7425062ee), which lowers the SAME `.` call a SECOND
+        // time, and the fence reported the SAME refusal AGAIN: one source
+        // error, two diagnostics. MEASURED on the base (r30-c1 @ 6ddec30b2):
+        // `c?.Add(4)` / `c?.Clear()` on an `ICollection<int>?` printed the
+        // fence twice, at the same line:col, with the same text -- on every
+        // unit-returning mutator of every polymorphic head (Add / Clear /
+        // Insert on ICollection<T> / IOwningCollection<T> / IOwningList<T>).
+        // `Remove` was spared: it returns `bool`, so sema types the `?.`
+        // access `bool?` (#8583's sema arm), the twin's value is lifted, and
+        // the caller returns before the fallback runs.
+        //
+        // So a REFUSED twin hands back the twin's own value -- the poison the
+        // `.` spelling returns for that same member (§7.5: the `?.` spelling
+        // resolves the member exactly as the `.` spelling does). The compile
+        // has already failed, so the poison is never executed; what it buys is
+        // that the caller knows the call was REFUSED and does not lower it a
+        // second time. The refusal is reported EXACTLY ONCE.
+        //
+        // A twin that RAN (no error) still yields no value, exactly as
+        // before: a procedure's result is nothing to lift (§4.7).
+        if (inner && ctx_.diagnostics().errorCount() > twinErrMark)
+            return inner;
         return nullptr;
     }
     llvm::Type* nullTy = valueResult
