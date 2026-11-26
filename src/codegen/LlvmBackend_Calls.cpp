@@ -8022,6 +8022,166 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
                     return builder_.CreateLoad(recLLTy, accSlot, "mmr.r");
                 }
+                // fix #9459 (stdlib §5 / §2.8, spec §14.2 *Interface
+                // conformance* rule 4 / §10.5 *Ordering*, v0.360): an ENUM
+                // `U` — the ENUM FOLD.
+                //
+                // WHAT THE DOCUMENTS REQUIRE.
+                //
+                //   * stdlib §5 declares the selector form as
+                //         public method Min<U>(selector: (T) -> U): U
+                //                                     where U: IComparable<U>;
+                //         public method Max<U>(selector: (T) -> U): U
+                //                                     where U: IComparable<U>;
+                //     so `U` is the SELECTOR's return type and the ORDER is
+                //     `U`'s own `IComparable<U>.CompareTo` (stdlib §2.8:
+                //     "`a.CompareTo(b)` returns a negative number if `a < b`,
+                //     zero if equal, a positive number if `a > b`").
+                //   * spec §14.2 *Interface conformance* rule 4 admits an
+                //     ENUM: "T is an enum that lists I (or any interface
+                //     extending I) in its inheritance clause and declares the
+                //     matching public members" — so an enum that implements
+                //     `IComparable<E>` and declares the member (spec §10.4's
+                //     `enum Priority: IComparable<Priority>` example) is an
+                //     admissible `U`.
+                //   * spec §10.5 *Ordering* says the same of an enum: "An
+                //     enum has no intrinsic ordering. […] An enum that wants
+                //     an order states it: at the use, by comparing the
+                //     underlying values explicitly (`int(a) < int(b)`); on the
+                //     type, by declaring the four-operator group, whose bodies
+                //     are the order; or, for interface-constrained generics
+                //     such as `Sort` and `OrderBy`, by implementing
+                //     `IComparable<E>` as above."
+                //
+                // THE DEFECT. The POINTER arm above dispatches `CompareTo` for
+                // a `Class` / `Interface` `U` only — `uCmpMs` requires one of
+                // those two declaration kinds, and the interface probe
+                // `selfComparableIfaceCompareTo` requires an `Interface`
+                // declaration (spec §14.2 rule 3 reads "T is an interface"),
+                // so an enum never reaches it. The RECORD arm above requires a
+                // `Record` declaration. The NUMERIC arm below keys its
+                // accumulator off `uRef->primitive` — a `Kind::Primitive` test
+                // an enum never satisfies. An ENUM `U` therefore reached the
+                // numeric arm, whose accumulator stayed the `int` DEFAULT: the
+                // closure was lowered against an `int` return type and the
+                // ORDER was the enum's ORDINAL — the enum's own `CompareTo`
+                // was NEVER called.
+                //
+                // MEASURED on the base (r30-c1 @ 40a47dd0f), the issue's own
+                // repro — an enum whose `CompareTo` makes `Hi` the SMALLEST —
+                // printed `True` / `False` (the ORDINAL order) where the
+                // `CompareTo` order answers `False` / `True`.
+                //
+                // THE FIX is the ENUM FOLD — the shape the `Array<T>.Sort()` /
+                // `Array<T>.Sorted()` family already has (fix #8652): the
+                // accumulator holds the enum's OWN value and the order is the
+                // enum's OWN `CompareTo`, dispatched through
+                // `buildEnumCompareToThunk` — the ONE thunk builder that
+                // already serves an enum's `CompareTo` for the sorted
+                // collections — with the ABI `int cmp(const void* a, const
+                // void* b)`: `a` is the projected enum's address, `b` the
+                // accumulator's, and both are read through a slot, because an
+                // enum is a VALUE type whose representation IS its underlying
+                // integer, stored inline (spec §10.3, CG24/CG30).
+                //
+                // An enum that declares NO dispatchable `CompareTo` is NOT
+                // intercepted here: `buildEnumCompareToThunk` declines it (an
+                // enum with no `CompareTo` member, or one whose member does
+                // not take the enum itself), and the arm falls through to the
+                // numeric arm exactly as it did before — the ORDINAL order.
+                // That is the same discipline the #8652 `Array<T>.Sort()` enum
+                // arm follows (there too the pre-fix `bz$intcmp` fallback
+                // stands for an enum that states no order), so the two paths
+                // cannot disagree about an enum with no `CompareTo`.
+                if (!uIsStr && !uCmpMs && !uIfaceCmpFn && !uRef->nullable &&
+                    uRef->kind == sema::TypeRef::Kind::Named &&
+                    uRef->declaration &&
+                    uRef->declaration->kind == ast::TypeDeclKind::Enum) {
+                    // The ONE thunk builder for an enum's own `CompareTo`
+                    // (fix #8652): null for an enum that declares no
+                    // dispatchable `CompareTo`, which keeps the pre-fix
+                    // numeric arm for that shape (see the note above).
+                    llvm::Function* enumCmpThunk = buildEnumCompareToThunk(uRef);
+                    if (enumCmpThunk) {
+                        // The enum's own layout — its underlying integer
+                        // (spec §10.3, CG24/CG30), the very type the thunk
+                        // loads out of each operand slot.
+                        llvm::Type* enumLLTy = lowerTypeRef(uRef);
+                        if (!enumLLTy) enumLLTy = i32();
+                        llvm::Value* closureP =
+                            lowerLinqLambda(call.args[0].value.get(), uRef);
+                        if (!closureP) return nullptr;
+                        auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                        llvm::Value* len = builder_.CreateCall(lenFn, {recv});
+                        llvm::Value* isEmpty =
+                            builder_.CreateICmpEQ(len, builder_.getInt64(0));
+                        // stdlib §5's empty-source rule: `Min`/`Max` raise
+                        // `InvalidOperationException` on an empty source — and
+                        // fix #9375: that throw edge discharges the selector's
+                        // closure cell (the loop-end release is unreachable
+                        // from a throw).
+                        emitEmptySourceThrow(isEmpty, closureP);
+                        auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
+                                               {ptrTy(), i64(), i64()});
+                        auto* idxSlot = entryAlloca(i64());
+                        auto* accSlot = entryAlloca(enumLLTy);
+                        auto* initSlot = entryAlloca(i1());
+                        builder_.CreateStore(builder_.getInt64(0), idxSlot);
+                        builder_.CreateStore(
+                            llvm::Constant::getNullValue(enumLLTy), accSlot);
+                        builder_.CreateStore(builder_.getFalse(), initSlot);
+                        auto* condBB = llvm::BasicBlock::Create(llvm_, "mme.c", currentFn_);
+                        auto* bodyBB = llvm::BasicBlock::Create(llvm_, "mme.b", currentFn_);
+                        auto* updBB  = llvm::BasicBlock::Create(llvm_, "mme.u", currentFn_);
+                        auto* nextBB = llvm::BasicBlock::Create(llvm_, "mme.n", currentFn_);
+                        auto* endBB  = llvm::BasicBlock::Create(llvm_, "mme.e", currentFn_);
+                        builder_.CreateBr(condBB);
+                        builder_.SetInsertPoint(condBB);
+                        llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
+                        builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len),
+                                              bodyBB, endBB);
+                        builder_.SetInsertPoint(bodyBB);
+                        llvm::Value* ep = builder_.CreateCall(
+                            ptrFn, {recv, idx, builder_.getInt64(esz)});
+                        llvm::Value* el = builder_.CreateLoad(elemTy, ep);
+                        // The selector PROJECTS each element to the enum `U` —
+                        // the value the accumulator holds.
+                        llvm::Value* pv = callClosure(closureP, el, enumLLTy);
+                        // The thunk reads BOTH operands through POINTERS, so
+                        // the projected value is spilled to its own slot; the
+                        // accumulator already lives in `accSlot`.
+                        auto* pvSlot = entryAlloca(enumLLTy);
+                        builder_.CreateStore(pv, pvSlot);
+                        llvm::Value* cmp = builder_.CreateCall(
+                            enumCmpThunk,
+                            {builder_.CreateBitCast(pvSlot, ptrTy()),
+                             builder_.CreateBitCast(accSlot, ptrTy())},
+                            "mme.cmp");
+                        llvm::Value* inited = builder_.CreateLoad(i1(), initSlot);
+                        // The enum's own `CompareTo`: negative when the
+                        // projection orders BEFORE the accumulator, positive
+                        // when after (stdlib §2.8).
+                        llvm::Value* ordered = isMax
+                            ? builder_.CreateICmpSGT(cmp, builder_.getInt32(0))
+                            : builder_.CreateICmpSLT(cmp, builder_.getInt32(0));
+                        builder_.CreateCondBr(
+                            builder_.CreateOr(builder_.CreateNot(inited), ordered),
+                            updBB, nextBB);
+                        builder_.SetInsertPoint(updBB);
+                        builder_.CreateStore(pv, accSlot);
+                        builder_.CreateStore(builder_.getTrue(), initSlot);
+                        builder_.CreateBr(nextBB);
+                        builder_.SetInsertPoint(nextBB);
+                        builder_.CreateStore(
+                            builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
+                        builder_.CreateBr(condBB);
+                        builder_.SetInsertPoint(endBB);
+                        if (relCl) emitClosureRelease(closureP);  // #422 inline-lambda
+                        freeLazyTemp();
+                        freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                        return builder_.CreateLoad(enumLLTy, accSlot, "mme.r");
+                    }
+                }
             }
 
             // --- Numeric U (selector) or the no-selector numeric element.
