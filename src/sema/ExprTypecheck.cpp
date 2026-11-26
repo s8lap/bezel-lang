@@ -13401,6 +13401,78 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                 return;
             }
         }
+        // fix #9402 (stdlib §9.6, §23.3 / §17.6, v0.360): the §9.6
+        // `string` primitive's OTHER read-only NAMED properties.
+        //
+        // stdlib §9.6 (v0.360) declares, on `String`:
+        //
+        //   public pure readonly property Length: int;    // l.5435
+        //   public pure readonly property IsEmpty: bool;  // l.5436
+        //   public pure readonly property IsAscii: bool;  // l.5437
+        //
+        // all THREE get-only, so none of them is an assignable location:
+        // §23.3 (v0.360) makes a property with no setter read-only ("A
+        // read-only property in block form omits `set`"), and §17.6 (v0.360)
+        // adds "Read-only locations cannot be incremented."
+        //
+        // The `Length` one is the branch above (#9214 / #9250 / #9271); the
+        // two `bool` ones were NOT, and they are typed as INTRINSICS — the
+        // §9.6 read arm in ExprTypecheck_Calls.cpp gives `s.IsEmpty` and
+        // `s.IsAscii` the type `bool` outright — so they carry NO
+        // PropertySymbol, and EVERY symbol-keyed rule in this function was
+        // skipped. The write therefore reached codegen, where a builtin
+        // member has no lvalue address to store into: the store was DROPPED
+        // and the program compiled with exit 0 and only the `internal:`
+        // #4045 backstop warning. MEASURED on the base r30-c1 (`a574b90d7`),
+        // `bezelc -c`:
+        //
+        //     var s: string := "abc";
+        //     s.IsEmpty := true;      -> exit 0, one diagnostic:
+        //                                 "internal: assignment target lvalue
+        //                                  address failed to resolve (store
+        //                                  dropped — target retains its
+        //                                  previous value) — #4045"
+        //     s.IsAscii := false;     -> exit 0, the same one diagnostic
+        //     s.IsEmpty++;            -> exit 0, NO diagnostic at all
+        //
+        // and the program RAN, so the store was silently lost.
+        //
+        // The RECEIVER'S NULLABILITY does not change the answer — the
+        // question is about the WRITE TARGET, not the receiver (#9271's
+        // reading, §23.3 / §17.6): a nullable receiver's `IsEmpty` store was
+        // dropped the same way, and so was the §7.4 NARROWED spelling (the
+        // TypeRef still carries the `nullable` flag after the narrowing).
+        //
+        // A USER type's own `IsEmpty` / `IsAscii` is NOT this branch: it
+        // resolves to a PropertySymbol, so the `if` above took it (§2.3 /
+        // §2.7 rule 1 / #5272) — a user's WRITABLE `IsEmpty` keeps
+        // compiling. And the §9.6 head itself has NO user twin: §3.4
+        // (v0.360) makes `String` a reserved type name ("a program may not
+        // declare a user type … whose name is one of them"), and it makes
+        // `string` and `System.String` the same type ("The two forms are
+        // interchangeable") — so the `String` spelling of the receiver
+        // reaches this branch too.
+        else if ((ma->member == "IsEmpty" || ma->member == "IsAscii") &&
+                 ma->target) {
+            const sema::TypeRef* rt = ctx_.exprType(*ma->target);
+            // The §9.6 primitive: the `string` head carries NO TypeSymbol at
+            // all, so it is recognised by its PrimitiveType — the same test
+            // the §9.6 property-read arm makes, and the same test the
+            // `Length` branch above makes for its own spelling.
+            if (rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+                rt->primitive == PrimitiveType::String) {
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    std::string("cannot ") +
+                        (incOp ? "increment/decrement "
+                               : "assign to ") +
+                        "read-only property `" + std::string(ma->member) +
+                        "` — it has no setter (" +
+                        (incOp ? "§17.6 / " : "") +
+                        "§23.3)");
+                return;
+            }
+        }
     } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&target)) {
         if ((ps = dynamic_cast<PropertySymbol*>(ctx_.exprSymbol(target))))
             propName = std::string(id->name);
@@ -13515,6 +13587,64 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                             " a `FrozenArray<T>` indexer — it is "
                             "deeply immutable and declares no setter "
                             "(§4.19 / §30.14)");
+                }
+                // fix #9402 (stdlib §9.6, §23.3 / §23.4 / §17.6, v0.360):
+                // the §9.6 `string` primitive's READ-ONLY INDEXERS — the
+                // other two `readonly property` declarations §9.6 makes on
+                // `String`:
+                //
+                //   public pure readonly property [i: int]: char;          // l.5438
+                //   public pure readonly property [r: Range<int>]: string; // l.5474
+                //
+                // §23.4 (v0.360) makes an indexer "a property whose name is
+                // replaced by `[parameters]`", so §23.3's setter rule governs
+                // it identically — and a `readonly` indexer has no setter
+                // (§23.4: "write `readonly` before `property` to expose only
+                // a getter"). Neither declaration has one, so neither is an
+                // assignable location.
+                //
+                // The compiler-INTRINSIC `string` indexer was not refused,
+                // for the same reason its named `Length` was not (until
+                // #9214): the builtin members carry NO PropertySymbol, so
+                // `ps` stayed null here and EVERY rule keyed on the symbol
+                // was skipped. The write then reached codegen, where a
+                // builtin member has no lvalue address to store into: the
+                // store was DROPPED and the program compiled with exit 0 —
+                // and, unlike the named properties, with NO diagnostic at
+                // all (not even the `internal:` #4045 backstop warning).
+                // MEASURED on the base r30-c1 (`a574b90d7`), `bezelc -c`:
+                //
+                //     var s: string := "abc";
+                //     s[0] := 'x';      -> exit 0, NO diagnostic; the program
+                //                           RAN and printed "abc" — the
+                //                           store was silently lost
+                //     s[0..2] := "xy";   -> exit 0, NO diagnostic; "abc"
+                //     s[0]++;           -> exit 0, NO diagnostic
+                //
+                // and the same over a nullable receiver and over the §7.4
+                // NARROWED spelling — the receiver's nullability is not this
+                // question (#9271's reading, §23.3 / §17.6).
+                //
+                // A USER indexer is NOT this branch: it resolves to a
+                // PropertySymbol, so the `ps`-keyed rules below answer it
+                // (§2.3 / §2.7 rule 1 / #5272) — a user's WRITABLE indexer
+                // keeps compiling. And `String` has no user twin (§3.4:
+                // a reserved type name), so the §9.6 head is the only one
+                // this rule can reach.
+                bool isStringPrimTy =
+                    rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+                    rt->primitive == PrimitiveType::String;
+                if (isStringPrimTy) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, loc,
+                        std::string("cannot ") +
+                            (incOp ? "increment/decrement through "
+                                   : "assign through ") +
+                            "a `string` indexer — it is read-only and "
+                            "declares no setter (§9.6" +
+                            (incOp ? " / §17.6" : "") +
+                            " / §23.3 / §23.4)");
+                    return;
                 }
             }
         }
