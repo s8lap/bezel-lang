@@ -20607,6 +20607,32 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         "properties (§10.5), so it has no possible `with` "
                         "target; construct the desired enum constant "
                         "directly instead");
+                } else if (srcKind == WithSourceKind::Choice) {
+                    // fix #9482 (§3.1 / §35 / §35.10, v0.360): a CHOICE is a
+                    // kind of its OWN (§3.1: "Choices — user-defined value
+                    // types whose values carry one of a fixed set of named
+                    // cases, each with optional payloads"), neither a record
+                    // nor a class — so the class-source wording mis-stated the
+                    // source's kind and sent the reader after a class-typed
+                    // remedy (named constructor arguments, §22.5) that a
+                    // choice does not have.
+                    //
+                    // §35.10 decides the remedy: "`with` does not apply to
+                    // choices. §9.5 requires a record-typed source; a
+                    // choice's payloads are not independently replaceable
+                    // storage (replacing one field of `Failed` is
+                    // constructing a new `Failed`). A `with` over a
+                    // choice-typed source is a compile error naming the
+                    // remedy (construct the case anew)."
+                    ctx_.diagnostics().report(
+                        Severity::Error, we->source->span.begin,
+                        "`with` requires a record-typed source; this source "
+                        "is choice-typed (`" +
+                            spellTypeRefWithArgs(st) +
+                            "`) (§9.5, §35.10) — a choice's payloads are not "
+                            "independently replaceable storage (replacing one "
+                            "field of `Failed` is constructing a new `Failed`); "
+                            "construct the desired case anew instead");
                 } else if (srcKind == WithSourceKind::Class ||
                            srcKind == WithSourceKind::Interface) {
                     ctx_.diagnostics().report(

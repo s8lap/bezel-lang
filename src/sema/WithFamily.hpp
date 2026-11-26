@@ -148,6 +148,7 @@ enum class WithSourceKind {
     Class,      // a class → a compile error naming §9.5
     Interface,  // an interface → a compile error naming §9.5
     Enum,       // an enum → a compile error naming §10.5
+    Choice,     // a choice (§35) → a compile error naming §9.5 / §35.10
     Primitive,  // a primitive value type (§3.1) → a compile error naming §9.5
     String,     // the `string` reference type (§3.1 / §4.6) → §9.5
     Array,      // an inline array (§15) → a compile error naming §9.5
@@ -208,9 +209,14 @@ inline WithSourceKind withSourceKind(const TypeRef* rt) {
             case ast::TypeDeclKind::Record: return WithSourceKind::Record;
             case ast::TypeDeclKind::Interface: return WithSourceKind::Interface;
             case ast::TypeDeclKind::Enum: return WithSourceKind::Enum;
-            // A class, and a choice (which is not a record either, §35).
+            // fix #9482 (§3.1 / §35 / §35.10, v0.360): a CHOICE is a kind of
+            // its OWN (§3.1: "Choices — user-defined value types whose values
+            // carry one of a fixed set of named cases") — neither a record nor
+            // a class — so it gets its own kind and its own diagnostic
+            // (§35.10: "A `with` over a choice-typed source is a compile
+            // error naming the remedy (construct the case anew)").
+            case ast::TypeDeclKind::Choice: return WithSourceKind::Choice;
             case ast::TypeDeclKind::Class:
-            case ast::TypeDeclKind::Choice:
             default: return WithSourceKind::Class;
         }
     }
