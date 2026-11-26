@@ -22020,6 +22020,12 @@ struct ValueParamEscapeWalker {
     // `isValueShapedMethodSymbolOf`).
     bool trackReceiver = false;
     const sema::TypeSymbol* receiverOwner = nullptr;
+    // fix-forward 3 #9492 (§27.6 / §28.9 / §9.4 "Value receivers are
+    // borrows", v0.360): the RECEIVER mode's verdict on the NAMED METHOD of
+    // a §27.6 reference over the receiver — is that method's OWN body
+    // receiver-non-escaping (`Emitter::isCalleeValueReceiverNonEscaping`,
+    // the same walk, recursively)? Unset answers "escapes".
+    std::function<bool(const sema::MethodSymbol*)> receiverMethodNonEscaping;
 
     bool isTargetSym(const sema::Symbol* sym) const {
         if (targetLocalDecl) {
@@ -22073,21 +22079,40 @@ struct ValueParamEscapeWalker {
     // (the caller, after the callee returned it: `var g := n.Outer(); keep :=
     // g();`) holds an unowned alias once the cell and the receiver are both
     // released. Such a reference ESCAPES wherever it appears.
+    //
+    // fix-forward 3 #9492 (the r43-rev-c102-9492-ff2 review's REJECT, §27.6 /
+    // §28.9 / §9.4, v0.360): the RESULT is not the only channel. Invoking the
+    // reference runs the named method with `this` bound to the CAPTURED copy
+    // (§9.4: a borrow of it), and a unit- or scalar-result method can still
+    // store `this` into a longer-lived location it reaches — `Stash(h:
+    // Holder): ()` doing `h._n := this` (probes s1_unit_stash /
+    // s1c_scalar_stash / s1d_local_then_return: a heap-use-after-free in the
+    // caller, where the base only leaks). That raw copy is the caller's
+    // receiver's payload, un-retained (§28.9), and it dangles once the cell
+    // and the receiver are both released. So the reference is admitted only
+    // when the named method's OWN body is itself receiver-non-escaping under
+    // this same walk (`receiverMethodNonEscaping`, recursive; a cycle, a
+    // depth bound or an unanswerable body DECLINES — "escapes", the leak
+    // direction).
     bool isReceiverMethodRef(const ast::Expr* e) const {
         if (!trackReceiver || !e) return false;
-        bool shape = false;
+        sema::MethodSymbol* ms = nullptr;
         if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
-            shape = isValueShapedMethodRef(m);
+            if (isValueShapedMethodRef(m))
+                ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*m));
         } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
-            auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*id));
-            shape = ms && isValueShapedMethodSymbolOf(ms, receiverOwner);
+            ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*id));
+            if (ms && !isValueShapedMethodSymbolOf(ms, receiverOwner))
+                ms = nullptr;
         }
-        if (!shape) return false;
+        if (!ms) return false;
         const sema::TypeRef* fn = ctx.exprType(*e);
         if (!fn || fn->kind != sema::TypeRef::Kind::Function) return false;
         const sema::TypeRef* r = fn->funcReturn;
-        return !r || r->kind == sema::TypeRef::Kind::Unit || isScalar(r) ||
-               (isString(r) && !r->nullable);
+        if (!(!r || r->kind == sema::TypeRef::Kind::Unit || isScalar(r) ||
+              (isString(r) && !r->nullable)))
+            return false;
+        return receiverMethodNonEscaping && receiverMethodNonEscaping(ms);
     }
     // fix-forward 2 #9492: is `e` a bare read of a function-typed LOCAL or
     // PARAMETER — a binding that may hold a §27.6 method reference over the
@@ -22726,11 +22751,22 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
 // the same walker, the same rules, the target being the member's implicit
 // receiver instead of a parameter. Cached per callee.
 bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
-    if (!ms) return false;
+    if (!ms || ctx_.isImported(ms)) return false;
     auto it = calleeValueReceiverEscape_.find(ms);
     if (it != calleeValueReceiverEscape_.end()) return it->second;
+    // fix-forward 3 #9492: the walk recurses through the NAMED METHOD of a
+    // §27.6 reference over the receiver (`receiverMethodNonEscaping` below).
+    // A cycle back to a callee still being analysed reads the seed
+    // ("escapes"), and a chain deeper than the bound DECLINES — "escapes",
+    // uncached, the leak direction.
+    constexpr int kMaxReceiverWalkDepth = 8;
+    thread_local int receiverWalkDepth = 0;
+    if (receiverWalkDepth >= kMaxReceiverWalkDepth) return false;
     calleeValueReceiverEscape_[ms];  // seed: the receiver escapes
     bool ok = false;
+    // SEAM-ACCESSOR: local-path cast — `ctx_.isImported(ms)` returns early
+    // above; the method BODY is read, which no symbol carries, so an imported
+    // method has nothing to walk and answers "escapes". #3152
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     // The receiver's TYPE must be the value-shaped one, and the member must
     // be the by-copy capture's own shape: a STATIC member has no receiver, and
@@ -22747,6 +22783,10 @@ bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
             ValueParamEscapeWalker w{ctx_, nullptr, nullptr, nullptr, nullptr};
             w.trackReceiver = true;
             w.receiverOwner = ms->parent;
+            w.receiverMethodNonEscaping = [this](const sema::MethodSymbol* m) {
+                return isCalleeValueReceiverNonEscaping(m);
+            };
+            ++receiverWalkDepth;
             if (md->bodyKind == ast::MethodBodyKind::Expression) {
                 // fix-forward 2 #9492: the expression body is the value the
                 // member returns — a direct-read position (`valueOut`).
@@ -22756,6 +22796,7 @@ bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
             } else {
                 refused = true;  // no body here: nothing proves it
             }
+            --receiverWalkDepth;
             ok = !refused && !w.escaped;
         }
     }

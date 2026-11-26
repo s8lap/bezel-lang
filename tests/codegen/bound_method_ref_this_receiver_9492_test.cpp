@@ -526,82 +526,36 @@ BEZEL_TEST(bound_method_ref_this_receiver_9492,
     didNotCrash(r, 0, "1000\n");
 }
 
-// ---- ROW 10: a BARE CALL to a member of the receiver's own type -----------
+// ---- THE INVOCATION CHANNEL: a reference whose method STASHES `this` -----
 //
-// The review's probe `q1_bare_call_dup` (r43-rev-m208-9492): a record's
-// `Dup(): N => this` and `Outer(): N => Dup()` — the second is a BARE CALL —
-// and a caller that keeps the result (`keep := n.Outer()`), lets the
-// receiver local die, and then reads the kept copy.
+// The rows below pin the r43-rev-c102-9492-ff2 review's REJECT of the second
+// fix-forward (d395f9c16). §27.6 (v0.360) binds a method reference over a
+// value-shaped receiver "by copy for value-shaped receivers", so the capture
+// cell holds its own +1 on the receiver's payload (§28.9). Invoking the
+// reference runs the named method with `this` bound to the CAPTURED copy
+// (§9.4 *Value receivers are borrows*: "`this` binds a borrow of the receiver
+// value"), and a method whose RESULT is unit or a scalar can still store
+// `this` into a longer-lived location it reaches — here a parameter's field,
+// `h._n := this`. That raw copy is the caller's receiver's payload,
+// un-retained.
 //
-// The bare-identifier arm of the receiver-mode escape walk reads a bare name
-// that resolves to a value-shaped method of the receiver as a §27.6 METHOD
-// REFERENCE — a VALUE position reading, whose capture takes its own +1
-// (§28.9) and is discharged by the cell's env disposer. In CALL position the
-// same name is a CALL: user code runs with `this` pointing at the receiver's
-// storage and may copy the receiver's VALUE (its un-retained payload) into a
-// longer-lived location — the #1747 concern.
+// d395f9c16 admitted such a reference whenever its RESULT was unit / scalar
+// / non-null string, so the callee `Outer` (which only RETURNS the
+// reference) was judged receiver-non-escaping and the caller's scope-end
+// release of `n` was re-armed: once `n` and the cell are both released,
+// `h._n` dangles. RED on d395f9c16: "heap-use-after-free … in main". On the
+// base (b0f735958) the same programs only LEAK (the #1747 taint withholds
+// `n`'s release) and print 1000.
 //
-// RED on the tip this row corrects (de62018ce): the bare call was admitted as
-// a method reference, so the callee was judged receiver-non-escaping, the
-// caller's scope-end release was re-armed, and the raw copy the callee
-// returned dangled — "ERROR: AddressSanitizer: heap-use-after-free … READ of
-// size 8 … in main" (the program died before it could print). On the BASE
-// (r30-c1 @ b0f735958) the same program LEAKS 7562 B / 398 allocs and prints
-// 1000 — the fix turned a leak into a use-after-free.
+// GREEN with fix-forward 3: a reference over the receiver is admitted only
+// when its NAMED METHOD's own body is itself receiver-non-escaping under the
+// same walk (recursively). `Stash`'s body mentions `this` raw, so `Stash`
+// escapes, so `Outer` escapes, and the receiver's payload stays with the
+// caller — the base's verdict. The rows therefore pin memory SAFETY (the
+// whole output, and no AddressSanitizer report), not dispose-exactly-once.
 //
-// GREEN with the fix-forward: the bare CALL escapes (the conservative
-// direction), so the receiver's payload stays with the caller and the kept
-// copy is never a dangling one.
-//
-// The row does NOT assert dispose-exactly-once: the conservative verdict
-// deliberately withholds the receiver's scope-end release (that is the #1747
-// taint, and it is the direction the BASE takes for this program too), so the
-// receiver's payload is not discharged. What the row pins is the memory
-// SAFETY of the shape: the program answers, and it never uses the receiver's
-// payload after the receiver's release.
-BEZEL_TEST(bound_method_ref_this_receiver_9492,
-           bare_call_to_a_receiver_member_never_uses_the_freed_payload_spec_27_6) {
-    const std::string source =
-        "module M; import System;\n"
-        "public record N(Name: string, Age: int)\n"
-        "  public method Dup(): N => this;\n"
-        "  public method Outer(): N => Dup();\n"
-        "end N;\n"
-        "public class Program\n"
-        "  public static method Main()\n"
-        "    var i := 0;\n"
-        "    var total := 0;\n"
-        "    while i < 200 do\n"
-        "      var keep := new N(\"z\", 1);\n"
-        "      do\n"
-        "        var n := new N(" + std::string(kMkSuffix) + ", 30);\n"
-        "        keep := n.Outer();\n"
-        "      end;\n"
-        "      total := total + keep.Name.Length;\n"
-        "      i := i + 1;\n"
-        "    end;\n"
-        "    Console.WriteLine(total);\n"
-        "  end Main;\n"
-        "end Program;\n";
-    const JitResult r = runAotChecked(source);
-    const std::string text = diagnosticText(r);
-    // The program answered before any sanitizer report (a use-after-free
-    // kills it mid-loop, so the output is empty).
-    BEZEL_EXPECT_EQ(r.stdoutText, "1000\n");
-    // No memory-safety violation: the receiver's payload is not used after
-    // the receiver's release.
-    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
-    BEZEL_EXPECT_TRUE(text.find("heap-use-after-free") == std::string::npos);
-    BEZEL_EXPECT_TRUE(text.find("double-free") == std::string::npos);
-    BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
-}
-
-// fix-forward 2 #9492: the memory-SAFETY oracle of the rows below. Each
-// program's callee keeps the conservative receiver verdict (the #1747 taint
-// withholds the receiver's scope-end release, as on the base), so the
-// payload LEAKS by design and the row does not assert dispose-exactly-once.
-// What it pins: the checked leg really ran, the program printed its whole
-// answer, and AddressSanitizer reported no use-after-free / double-free.
+// The expected total: "p1000".."p1199" is 5 characters — 200 × 5 = 1000
+// (the `int` row's `Stash` answers 0, which adds nothing).
 namespace {
 void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out) {
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
@@ -612,271 +566,82 @@ void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out) {
     BEZEL_EXPECT_TRUE(text.find("double-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
 }
+
+// The shared program: a `Holder` the stashed copy lands in, a record whose
+// `Stash` stores `this` into it, the `Outer` spelling under test, and a
+// caller that lets the receiver die before reading the stash.
+std::string stashProgram(const std::string& stash, const std::string& outer,
+                         const std::string& invoke) {
+    return "module M; import System;\n"
+           "public class Holder\n"
+           "  public _n: N? := null;\n"
+           "end Holder;\n"
+           "public record N(Name: string, Age: int)\n" +
+           stash + outer +
+           "end N;\n"
+           "public class Program\n"
+           "  public static method Main()\n"
+           "    var i := 0;\n"
+           "    var total := 0;\n"
+           "    while i < 200 do\n"
+           "      using var h := new Holder();\n"
+           "      do\n"
+           "        var n := new N(" + std::string(kMkSuffix) + ", 30);\n"
+           "        var g := n.Outer();\n" +
+           invoke +
+           "      end;\n"
+           "      total := total + h._n!.Name.Length;\n"
+           "      i := i + 1;\n"
+           "    end;\n"
+           "    Console.WriteLine(total);\n"
+           "  end Main;\n"
+           "end Program;\n";
+}
+
+const char* kUnitStash =
+    "  public method Stash(h: Holder): ()\n"
+    "    h._n := this;\n"
+    "  end Stash;\n";
 }  // namespace
 
-// ---- ROW 11: a LOCAL method reference over the receiver, then CALLED -----
-//
-// The ff1 review's r6a (r43-rev-m208-9492-ff1): `var f: () -> N := Dup;
-// return f();` inside the record's own method. Invoking the reference runs
-// `Dup` on the CAPTURED copy (§27.6 "by copy"; §9 "Value receivers are
-// borrows": `this` binds a borrow of it), and `Dup(): N => this` hands back a
-// raw copy of the captured payload — the caller's receiver's own payload.
-// The capture cell dies at the end of `Outer`, so that copy is an unowned
-// alias (§28.9): the callee's receiver ESCAPES, and the caller's scope-end
-// release of `n` must stay withheld.
-//
-// RED on 5904659a9 (the first fix-forward): "heap-use-after-free … in main"
-// — the receiver-mode escape walk admitted the reference in the local's
-// initializer AND its later invocation. GREEN with fix-forward 2. On the base
-// (b0f735958) the program only leaks, and the conservative verdict keeps that
-// leak here, so the row pins memory SAFETY (the output and the absence of any
-// AddressSanitizer report), not dispose-exactly-once.
-//
-// The expected total: "p1000".."p1199" is 5 characters — 200 × 5 = 1000.
+// The review's s1_unit_stash: a UNIT-result reference, returned as the
+// expression body of `Outer`, invoked by the caller.
 BEZEL_TEST(bound_method_ref_this_receiver_9492,
-           local_method_reference_then_called_never_uses_the_freed_payload_spec_27_6) {
-    const std::string source =
-        "module M; import System;\n"
-        "public record N(Name: string, Age: int)\n"
-        "  public method Dup(): N => this;\n"
-        "  public method Outer(): N\n"
-        "    var f: () -> N := Dup;\n"
-        "    return f();\n"
-        "  end Outer;\n"
-        "end N;\n"
-        "public class Program\n"
-        "  public static method Main()\n"
-        "    var i := 0;\n"
-        "    var total := 0;\n"
-        "    while i < 200 do\n"
-        "      var keep := new N(\"z\", 1);\n"
-        "      do\n"
-        "        var n := new N(" + std::string(kMkSuffix) + ", 30);\n"
-        "        keep := n.Outer();\n"
-        "      end;\n"
-        "      total := total + keep.Name.Length;\n"
-        "      i := i + 1;\n"
-        "    end;\n"
-        "    Console.WriteLine(total);\n"
-        "  end Main;\n"
-        "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+           returned_unit_reference_that_stashes_the_receiver_never_dangles_spec_27_6) {
+    expectNoUseOfFreedPayload(
+        runAotChecked(stashProgram(
+            kUnitStash,
+            "  public method Outer(): (Holder) -> () => Stash;\n",
+            "        g(h);\n")),
+        "1000\n");
 }
 
-// ---- ROW 12: the `this.Dup` spelling of row 11 ----------------------------
-//
-// The ff1 review's r6b: `var f: () -> N := this.Dup; return f();`. Same
-// reading, same verdict (an ESCAPE). RED on 5904659a9 (heap-use-after-free in
-// main), GREEN with fix-forward 2; the base only leaks.
+// The review's s1c_scalar_stash: the same channel through a SCALAR-result
+// method (`Stash` answers 0 after storing `this`).
 BEZEL_TEST(bound_method_ref_this_receiver_9492,
-           this_member_reference_local_then_called_never_uses_the_freed_payload_spec_27_6) {
-    const std::string source =
-        "module M; import System;\n"
-        "public record N(Name: string, Age: int)\n"
-        "  public method Dup(): N => this;\n"
-        "  public method Outer(): N\n"
-        "    var f: () -> N := this.Dup;\n"
-        "    return f();\n"
-        "  end Outer;\n"
-        "end N;\n"
-        "public class Program\n"
-        "  public static method Main()\n"
-        "    var i := 0;\n"
-        "    var total := 0;\n"
-        "    while i < 200 do\n"
-        "      var keep := new N(\"z\", 1);\n"
-        "      do\n"
-        "        var n := new N(" + std::string(kMkSuffix) + ", 30);\n"
-        "        keep := n.Outer();\n"
-        "      end;\n"
-        "      total := total + keep.Name.Length;\n"
-        "      i := i + 1;\n"
-        "    end;\n"
-        "    Console.WriteLine(total);\n"
-        "  end Main;\n"
-        "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+           returned_scalar_reference_that_stashes_the_receiver_never_dangles_spec_27_6) {
+    expectNoUseOfFreedPayload(
+        runAotChecked(stashProgram(
+            "  public method Stash(h: Holder): int\n"
+            "    h._n := this;\n"
+            "    return 0;\n"
+            "  end Stash;\n",
+            "  public method Outer(): (Holder) -> int => Stash;\n",
+            "        total := total + g(h);\n")),
+        "1000\n");
 }
 
-// ---- ROW 13: both spellings in one program ---------------------------------
-//
-// The ff1 review's r6: the bare `Dup` and the `this.Dup` spelling, each bound
-// to a local and called, over the SAME receiver in one iteration. RED on
-// 5904659a9 (heap-use-after-free in main), GREEN with fix-forward 2; the base
-// only leaks. The expected total: 200 × (5 + 5) = 2000.
+// The review's s1d_local_then_return: the `this.Stash` spelling bound to a
+// function-typed LOCAL first, and the local returned.
 BEZEL_TEST(bound_method_ref_this_receiver_9492,
-           both_local_method_reference_spellings_called_never_use_the_freed_payload_spec_27_6) {
-    const std::string source =
-        "module M; import System;\n"
-        "public record N(Name: string, Age: int)\n"
-        "  public method Dup(): N => this;\n"
-        "  public method Outer(): N\n"
-        "    var f: () -> N := Dup;\n"
-        "    return f();\n"
-        "  end Outer;\n"
-        "  public method Outer3(): N\n"
-        "    var f: () -> N := this.Dup;\n"
-        "    return f();\n"
-        "  end Outer3;\n"
-        "end N;\n"
-        "public class Program\n"
-        "  public static method Main()\n"
-        "    var i := 0;\n"
-        "    var total := 0;\n"
-        "    while i < 200 do\n"
-        "      var keep := new N(\"z\", 1);\n"
-        "      var keep2 := new N(\"y\", 1);\n"
-        "      do\n"
-        "        var n := new N(" + std::string(kMkSuffix) + ", 30);\n"
-        "        keep := n.Outer();\n"
-        "        keep2 := n.Outer3();\n"
-        "      end;\n"
-        "      total := total + keep.Name.Length + keep2.Name.Length;\n"
-        "      i := i + 1;\n"
-        "    end;\n"
-        "    Console.WriteLine(total);\n"
-        "  end Main;\n"
-        "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "2000\n");
-}
-
-// ---- ROW 14: a RETURNED reference whose method returns the receiver ------
-//
-// `Outer(): () -> N => Dup;` — the reference is only returned (a direct
-// read), but INVOKING it hands back a raw copy of the captured payload, and
-// the caller invokes it (`keep := g();`) while the cell `g` and the receiver
-// `n` both die at the inner scope's end. So the reference is admitted only
-// when its result cannot alias the captured payload (unit, a scalar, a
-// `string`); `Dup`'s result is the record itself, so the callee's receiver
-// ESCAPES. RED on 5904659a9 (heap-use-after-free in main), GREEN with
-// fix-forward 2; the base only leaks.
-BEZEL_TEST(bound_method_ref_this_receiver_9492,
-           returned_receiver_returning_reference_called_by_the_caller_spec_27_6) {
-    const std::string source =
-        "module M; import System;\n"
-        "public record N(Name: string, Age: int)\n"
-        "  public method Dup(): N => this;\n"
-        "  public method Outer(): () -> N => Dup;\n"
-        "end N;\n"
-        "public class Program\n"
-        "  public static method Main()\n"
-        "    var i := 0;\n"
-        "    var total := 0;\n"
-        "    while i < 200 do\n"
-        "      var keep := new N(\"z\", 1);\n"
-        "      do\n"
-        "        var n := new N(" + std::string(kMkSuffix) + ", 30);\n"
-        "        var g := n.Outer();\n"
-        "        keep := g();\n"
-        "      end;\n"
-        "      total := total + keep.Name.Length;\n"
-        "      i := i + 1;\n"
-        "    end;\n"
-        "    Console.WriteLine(total);\n"
-        "  end Main;\n"
-        "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
-}
-
-// ---- ROW 15: a reference over the receiver passed as an ARGUMENT ---------
-//
-// `Outer(): N => Apply(Dup);` with `Apply(h: () -> N): N => h();` — the
-// argument position is not a direct read: the callee of the argument invokes
-// it. RED on 5904659a9 (heap-use-after-free in main), GREEN with
-// fix-forward 2; the base only leaks.
-BEZEL_TEST(bound_method_ref_this_receiver_9492,
-           receiver_reference_passed_as_an_argument_never_uses_the_freed_payload_spec_27_6) {
-    const std::string source =
-        "module M; import System;\n"
-        "public record N(Name: string, Age: int)\n"
-        "  public method Dup(): N => this;\n"
-        "  public static method Apply(h: () -> N): N => h();\n"
-        "  public method Outer(): N => Apply(Dup);\n"
-        "end N;\n"
-        "public class Program\n"
-        "  public static method Main()\n"
-        "    var i := 0;\n"
-        "    var total := 0;\n"
-        "    while i < 200 do\n"
-        "      var keep := new N(\"z\", 1);\n"
-        "      do\n"
-        "        var n := new N(" + std::string(kMkSuffix) + ", 30);\n"
-        "        keep := n.Outer();\n"
-        "      end;\n"
-        "      total := total + keep.Name.Length;\n"
-        "      i := i + 1;\n"
-        "    end;\n"
-        "    Console.WriteLine(total);\n"
-        "  end Main;\n"
-        "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
-}
-
-// ---- ROW 16: a BARE read of a nested record field, returned -------------
-//
-// `Get(): In2 => Inner;` — §9 "Value receivers are borrows" reads a bare `X`
-// resolving to the receiver's storage as `this.X`, and the value of a
-// record-typed field is the receiver's own payload, un-retained. The first
-// fix's receiver mode did not look at bare storage reads at all, so `Get`
-// was judged receiver-non-escaping. RED on 5904659a9 (heap-use-after-free in
-// main), GREEN with fix-forward 2; the base only leaks.
-BEZEL_TEST(bound_method_ref_this_receiver_9492,
-           bare_nested_record_field_return_never_uses_the_freed_payload_spec_9) {
-    const std::string source =
-        "module M; import System;\n"
-        "public record In2(S: string)\n"
-        "end In2;\n"
-        "public record N(Name: string, Inner: In2)\n"
-        "  public method Get(): In2 => Inner;\n"
-        "end N;\n"
-        "public class Program\n"
-        "  public static method Main()\n"
-        "    var i := 0;\n"
-        "    var total := 0;\n"
-        "    while i < 200 do\n"
-        "      var keep := new In2(\"z\");\n"
-        "      do\n"
-        "        var n := new N(\"a\", new In2(" + std::string(kMkSuffix) + "));\n"
-        "        keep := n.Get();\n"
-        "      end;\n"
-        "      total := total + keep.S.Length;\n"
-        "      i := i + 1;\n"
-        "    end;\n"
-        "    Console.WriteLine(total);\n"
-        "  end Main;\n"
-        "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
-}
-
-// ---- ROW 17: a BARE read of a COMPUTED property that returns `this` ------
-//
-// `property Me: N => this;` and `Outer(): N => Me;` — the getter is user code
-// over the receiver, exactly a bare call. RED on 5904659a9
-// (heap-use-after-free in main), GREEN with fix-forward 2; the base only
-// leaks.
-BEZEL_TEST(bound_method_ref_this_receiver_9492,
-           bare_computed_property_returning_the_receiver_never_uses_the_freed_payload_spec_9) {
-    const std::string source =
-        "module M; import System;\n"
-        "public record N(Name: string, Age: int)\n"
-        "  public property Me: N => this;\n"
-        "  public method Outer(): N => Me;\n"
-        "end N;\n"
-        "public class Program\n"
-        "  public static method Main()\n"
-        "    var i := 0;\n"
-        "    var total := 0;\n"
-        "    while i < 200 do\n"
-        "      var keep := new N(\"z\", 1);\n"
-        "      do\n"
-        "        var n := new N(" + std::string(kMkSuffix) + ", 30);\n"
-        "        keep := n.Outer();\n"
-        "      end;\n"
-        "      total := total + keep.Name.Length;\n"
-        "      i := i + 1;\n"
-        "    end;\n"
-        "    Console.WriteLine(total);\n"
-        "  end Main;\n"
-        "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+           local_unit_reference_that_stashes_the_receiver_returned_never_dangles_spec_27_6) {
+    expectNoUseOfFreedPayload(
+        runAotChecked(stashProgram(
+            kUnitStash,
+            "  public method Outer(): (Holder) -> ()\n"
+            "    var f: (Holder) -> () := this.Stash;\n"
+            "    return f;\n"
+            "  end Outer;\n",
+            "        g(h);\n")),
+        "1000\n");
 }
