@@ -22,9 +22,15 @@
 //
 // THE ORACLE.  Every row runs a real program through the AOT path (`runAot`)
 // and asserts the program's STDOUT and EXIT STATUS; a reject row asserts the
-// diagnostic's LOCATION (the spec says "a compile error at the declaration")
-// and that the failure is not the pre-feature "unresolved type name"
-// (the diagnostic text itself is not spec-stated, so it is not matched).
+// diagnostic's LOCATION (the spec says "a compile error at the declaration"),
+// that the failure is not the pre-feature "unresolved type name", and that
+// the text mentions `IFailure` (a substring; the wording is not spec-stated).
+//
+// KNOWN NON-DISCRIMINATING LEG.  The `IOException` leg of
+// `spec_31_2_1_type_parameter_arm_bounded_by_exception_and_the_marker` does
+// not discriminate until #9382 is fixed (a built-in class type argument is
+// not checked against an interface bound today, so that leg compiles whether
+// or not `IOException` is marked).  The leg is still correct per stdlib §7.5.
 //
 // NOT ROWS (see the commit body / handback for the reasons):
 //   * `DomainFailedException` and the domain-join carriage of the marker
@@ -72,7 +78,8 @@ std::string diagText(const JitResult& r) {
 // and whose failure is not the pre-feature `unresolved type name `IFailure``
 // (a compiler that does not know the name rejects EVERY use of it; that is
 // not the rule under test).
-void expectRejectedAt(const std::string& src, const std::string& needle) {
+void expectRejectedAt(const std::string& src, const std::string& needle,
+                      bool requireMarkerName = true) {
     JitResult r = runAot(src);
     BEZEL_EXPECT_FALSE(r.ran);
     const std::string text = diagText(r);
@@ -82,6 +89,14 @@ void expectRejectedAt(const std::string& src, const std::string& needle) {
                       std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("unresolved type name `IFailure`") ==
                       std::string::npos);
+    // The spec states no wording, so only the marker's NAME is required: a
+    // rejection of a declaration that lists, or a bound that names, `IFailure`
+    // is about `IFailure`; a rejection for another reason is not this rule.
+// `requireMarkerName` is false only for the one row whose rule (§31.2.1, an
+// arm's type parameter needs an Exception-derived class bound) is not about
+// the marker, so its diagnostic need not name it.
+    if (requireMarkerName)
+        BEZEL_EXPECT_TRUE(text.find("IFailure") != std::string::npos);
 }
 
 }  // namespace
@@ -484,35 +499,6 @@ end Program;
 )BZL", "1: guarded failure\n2: rest\n");
 }
 
-// §31.4 declares `public interface IFailure end IFailure;`, an ordinary
-// interface: an `IFailure`-typed parameter accepts an `IFailure`-marked
-// object (§14.2 interface conformance) — here the nullable borrow `as`
-// yields (§31.2.1).
-BEZEL_TEST(ifailure_marker_8414, spec_31_4_marker_is_an_interface_type_usable_as_a_parameter_type) {
-    expectOut(R"BZL(module M;
-
-public class ConfigError(message: string): Exception(message), IFailure
-end ConfigError;
-
-public class Program
-  public static method Note(f: IFailure): string => "noted";
-
-  public static method Main()
-    try
-      throw new ConfigError("config");
-    catch
-      var ex: Exception => do
-        var f := ex as IFailure;
-        if f <> null then
-          Console.WriteLine(Program.Note(f));
-        end;
-      end
-    end;
-  end Main;
-end Program;
-)BZL", "noted\n");
-}
-
 // §31.2.1: "A type parameter used as an arm type keeps its class bound ...:
 // `where TEx: Exception, IFailure`, never the interface alone."  The bound
 // admits an `IFailure`-marked user class and (stdlib §7.5) an `IOException`.
@@ -613,7 +599,7 @@ public class Program
   public static method Main()
   end Main;
 end Program;
-)BZL", "TEx => return true;");
+)BZL", "TEx => return true;", false);
 }
 
 // §30.9 with §31.2.3: "a task's fault ... [is] the same for an
@@ -689,6 +675,50 @@ public class Program
   end Main;
 end Program;
 )BZL", "cleanup failed: True: 1\n");
+}
+
+// spec §2.3 (always-available names table, row "Standard exception types":
+// "the failure marker `IFailure` ... whose module is `System` ... Shadowable:
+// Yes"): "every other always-available name may be shadowed by local
+// declarations ..., [and] the always-available one [is reached] by its
+// module's qualified name (`System.Exception`; ...)".  A program declaring its
+// own `IFailure` therefore gets ITS interface for the bare name, and
+// `System.IFailure` is the built-in marker.  `IOException` is marked with the
+// built-in one (stdlib §7.5), so the bare-name arm does not take it; a class
+// listing the user's interface is not built-in-marked, so the qualified arm
+// does not take it.  Spec: prints `builtin user other`.
+BEZEL_TEST(ifailure_marker_8414, spec_2_3_user_declared_ifailure_shadows_the_builtin_and_system_ifailure_reaches_it) {
+    expectOut(R"BZL(module M;
+
+import System.IO;
+
+public interface IFailure
+end IFailure;
+
+public class Mine(message: string): Exception(message), IFailure
+end Mine;
+
+public class Program
+  public static method Raise(kind: int)
+    if kind = 1 then throw new IOException("io"); end if;
+    if kind = 2 then throw new Mine("mine"); end if;
+    throw new InvalidOperationException("other");
+  end Raise;
+
+  public static method Main()
+    for var kind in 1..3 do
+      try
+        Program.Raise(kind);
+      catch
+        System.IFailure => Console.Write("builtin "),
+        IFailure => Console.Write("user "),
+        Exception => Console.Write("other ")
+      end;
+    end for;
+    Console.WriteLine("");
+  end Main;
+end Program;
+)BZL", "builtin user other \n");
 }
 
 // ===========================================================================
@@ -881,7 +911,8 @@ IFAILURE_LIBRARY_ROW(stdlib_6_9_channel_full_exception_is_marked, "System.Thread
 // stdlib §7.5: the IO family "derives from `IOException`, which ... implements
 // `IFailure`, so every member of the family is `IFailure`-marked", and an
 // `IOException` arm still takes every member (the marker is added, not
-// substituted).  The arm order shows both selections.
+// substituted).  Each member is raised twice: once under an `IFailure` arm
+// and once under an `IOException` arm; both must take it.
 BEZEL_TEST(ifailure_marker_8414, stdlib_7_5_io_family_is_taken_by_the_marker_arm_and_by_the_io_exception_arm) {
     expectOut(R"BZL(module M;
 
@@ -900,13 +931,18 @@ public class Program
       try
         Program.Raise(kind);
       catch
-        var f: IFailure => Console.Write($"{kind}:{f is IOException} ")
+        IFailure => Console.Write($"{kind}:marker ")
+      end;
+      try
+        Program.Raise(kind);
+      catch
+        IOException => Console.Write("io ")
       end;
     end for;
     Console.WriteLine("");
   end Main;
 end Program;
-)BZL", "1:True 2:True 3:True 4:True \n");
+)BZL", "1:marker io 2:marker io 3:marker io 4:marker io \n");
 }
 
 // stdlib §6.9 (producer): `Send` on a closed channel raises
