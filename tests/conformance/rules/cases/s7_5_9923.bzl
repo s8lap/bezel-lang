@@ -22,8 +22,8 @@ public class Program
     var i := 0;
     while i < 300 do
       using var a := new OwningArray<R>();
-      a.Add(move (new R(1)));
-      a.Add(move (new R(2)));
+      a.Add(new R(1));
+      a.Add(new R(2));
       var c: IOwningList<R>? := a;
       var d: IOwningCollection<R>? := a;
       var z: IOwningList<R>? := null;
