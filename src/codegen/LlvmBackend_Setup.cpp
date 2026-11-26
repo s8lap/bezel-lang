@@ -5808,7 +5808,9 @@ void Emitter::declareVtables() {
         // `btd$IFailure` (setupBuiltinExceptions), the global the marked
         // library classes' descriptors already list — one runtime identity
         // for a user class listing the marker and a library class declaring
-        // it. Pass C refills it with the identical [self, null].
+        // it. Pass C leaves its initializer alone (setupBuiltinExceptions'
+        // [self, null, name] is the one content every module emits, which a
+        // LinkOnceODR global must keep identical).
         if (synthesizedBuiltinIface && ts->name == "IFailure") {
             auto bit = builtinDesc_.find("IFailure");
             if (bit != builtinDesc_.end() &&
@@ -5989,6 +5991,18 @@ void Emitter::declareVtables() {
         elems.push_back(llvm::cast<llvm::Constant>(
             lowerStringLiteral(
                 std::string("\"") + spec85QualifiedTypeName(ts) + "\"", false)));
+        // §31.4 (#8414 / #3302): the synthesized `IFailure` is bound to
+        // `btd$IFailure`, which setupBuiltinExceptions already filled with the
+        // [self, null, name] every module emits. Refilling it here would
+        // render the name through `spec85QualifiedTypeName` (which knows no
+        // module for an interface head), giving a LinkOnceODR global two
+        // different contents across modules.
+        {
+            auto bit = builtinDesc_.find("IFailure");
+            if (bit != builtinDesc_.end() && descArray_[ts] == bit->second &&
+                bit->second->hasInitializer())
+                continue;
+        }
         auto* arrTy = llvm::cast<llvm::ArrayType>(
             descArray_[ts]->getValueType());
         descArray_[ts]->setInitializer(
@@ -6757,23 +6771,39 @@ void Emitter::setupBuiltinExceptions() {
     }
 
     // §31.4 (v0.360, #8414): the failure marker `IFailure`'s runtime type
-    // descriptor, [self, null] — it extends nothing. LinkOnceODR for the same
-    // one-runtime-identity reason as the exception descriptors below (§2.8.4
-    // rule 5). `declareVtables` binds the synthesized `IFailure` symbol to this
-    // very global (so a user class listing the marker, and an `IFailure` catch
-    // arm / `is` target, share it), and Pass 2 appends it to the chain of each
-    // library class the stdlib declares `IFailure`-marked
+    // descriptor, [self, null, name] — it extends nothing. LinkOnceODR for the
+    // same one-runtime-identity reason as the exception descriptors below
+    // (§2.8.4 rule 5). `declareVtables` binds the synthesized `IFailure` symbol
+    // to this very global (so a user class listing the marker, and an
+    // `IFailure` catch arm / `is` target, share it), and Pass 2 appends it to
+    // the chain of each library class the stdlib declares `IFailure`-marked
     // (`common::isBuiltinFailureMarkedException`), which is how `catch
     // IFailure` takes an `IOException` and lets an `InvalidOperationException`
     // pass.
+    //
+    // The trailing name is #3302's descriptor layout (the type's qualified
+    // name one past the null terminator), and it is load-bearing for the
+    // binding above: `declareVtables` sizes every interface descriptor with
+    // that slot, and binds the synthesized symbol to this global only when
+    // the two array types are EQUAL. A two-slot [self, null] here made the
+    // match fail, so the synthesized `IFailure` got a second, private
+    // `td$IFailure` — the identity the catch arm tested — while the library
+    // classes listed `btd$IFailure`, and `catch IFailure` never took an
+    // `IOException`. The marker's home module is `System` (stdlib §1).
     {
-        auto* arrTy = llvm::ArrayType::get(ptrTy(), 2);
+        auto* arrTy = llvm::ArrayType::get(ptrTy(), 3);
         auto* desc = new llvm::GlobalVariable(
             *module_, arrTy, /*isConstant=*/true,
             llvm::GlobalValue::LinkOnceODRLinkage, nullptr, "btd$IFailure");
+        std::string_view ifMod = common::builtinTypeHomeModuleOf("IFailure");
+        std::string ifRendered =
+            ifMod.empty() ? std::string("IFailure")
+                          : (std::string(ifMod) + ".IFailure");
         desc->setInitializer(llvm::ConstantArray::get(arrTy, {
             llvm::ConstantExpr::getPointerCast(desc, ptrTy()),
             llvm::ConstantPointerNull::get(ptrTy()),
+            llvm::cast<llvm::Constant>(lowerStringLiteral(
+                std::string("\"") + ifRendered + "\"", false)),
         }));
         builtinDesc_["IFailure"] = desc;
     }
