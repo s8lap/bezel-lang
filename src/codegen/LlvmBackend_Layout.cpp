@@ -8472,6 +8472,25 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         ms->parent->kind == ast::TypeDeclKind::Record;
     if (recordRecvRef && receiverVal->getType()->isPointerTy())
         receiverVal = builder_.CreateLoad(recordStruct(ms->parent), receiverVal);
+    // fix #9363 (§27.6, v0.359): the SAME by-copy capture holds for a CHOICE
+    // — §27.6: "the instance is captured at formation — by reference for class-
+    // or interface-typed receivers, by copy for value-shaped receivers — a
+    // record, an enum, a copyable choice, ...". §35.2 / #2047: a choice's
+    // instance method receives `this` as a pointer to a spilled copy of the
+    // choice VALUE (the record convention, CG29), so the env block holds the
+    // choice struct's bytes, never a pointer.
+    //
+    // A receiver lowered as a POINTER — the bare-name spelling inside the
+    // choice's own method, where the CG60 path hands `currentThis_` (the
+    // receiver's ADDRESS) here — is loaded to its value, so the capture is a
+    // COPY that outlives the frame. Before this the capture was by REFERENCE
+    // to the frame's storage and the reference read the dead frame (MEASURED:
+    // the case match over the clobbered tag raised MatchFailureException).
+    const bool choiceRecvRef =
+        instMethod && receiverVal && !isExtensionMethod(ms) && ms->parent &&
+        ms->parent->kind == ast::TypeDeclKind::Choice;
+    if (choiceRecvRef && receiverVal->getType()->isPointerTy())
+        receiverVal = builder_.CreateLoad(choiceStruct(ms->parent), receiverVal);
     auto ifaceIt = ifaceMethodIndex_.find(ms);
     auto vtSlotIt = vtableSlot_.find(ms);
     bool dynamicDispatch = instMethod &&
@@ -8812,9 +8831,12 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         // fresh alloca and pass that address — mirroring the record-receiver
         // shaping applied at direct (non-thunk) extension-method call sites
         // (LlvmBackend_Calls2.cpp's `isExtensionMethod(ms)` receiver-shaping
-        // block).
+        // block). A CHOICE receiver is the same shape (§35.2 / #2047) and
+        // gets the same treatment (#9363).
         llvm::Type* thisLoadTy = ptrTy();  // default: pointer (class/record)
-        bool recordEnv = false;
+        // `valueEnv`: the env holds the receiver's VALUE, so it must be
+        // spilled to a fresh alloca whose ADDRESS is the callee's `this`.
+        bool valueEnv = false;
         if (isExtensionMethod(ms)) {
             // The actual `this` type is origFn->getArg(0)->getType().
             llvm::Type* extThisTy = origFn->getArg(0)->getType();
@@ -8828,7 +8850,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                     rt->declaration &&
                     rt->declaration->kind == ast::TypeDeclKind::Record) {
                     thisLoadTy = recordStruct(rt->declaration);
-                    recordEnv = true;
+                    valueEnv = true;
                 }
             }
         }
@@ -8836,7 +8858,29 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             ms->parent->kind == ast::TypeDeclKind::Record) {
             // fix #5237 (§27.6, v0.313): record-declared method, by-copy env.
             thisLoadTy = recordStruct(ms->parent);
-            recordEnv = true;
+            valueEnv = true;
+        } else if (!isExtensionMethod(ms) && ms->parent &&
+                   ms->parent->kind == ast::TypeDeclKind::Choice) {
+            // fix #9363 (§27.6, v0.359): a CHOICE-declared method's `this` is a
+            // POINTER to a spilled copy of the choice value (§35.2 / #2047 —
+            // the record convention), and the env holds that value BY COPY
+            // (§27.6: "by copy for value-shaped receivers — a record, an enum,
+            // a copyable choice, ..."). Load the choice struct out of the env
+            // and hand origFn the ADDRESS of a fresh spill — the same shape
+            // as the record arm above.
+            //
+            // Before this arm the thunk fell through to the DEFAULT
+            // `thisLoadTy = ptrTy()` (the class/interface shape) and read the
+            // struct's leading bytes — the TAG — as a POINTER, then
+            // dereferenced it: MEASURED, a SEGV inside the choice method at
+            // the first call after the formation (the bogus `this` was
+            // 0x0000000200000001, the tag word).
+            thisLoadTy = choiceStruct(ms->parent);
+            // A callee that wants `this` BY VALUE (no such choice method
+            // exists today — §35.2 gives every choice method the pointer
+            // form) takes the struct itself; the pointer form takes the
+            // spill's address.
+            valueEnv = origFn && origFn->getArg(0)->getType()->isPointerTy();
         } else if (!isExtensionMethod(ms) && ms->parent &&
                    ms->parent->kind == ast::TypeDeclKind::Enum && origFn &&
                    !origFn->getArg(0)->getType()->isPointerTy()) {
@@ -8847,7 +8891,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             thisLoadTy = origFn->getArg(0)->getType();
         }
         llvm::Value* loadedThis = builder_.CreateLoad(thisLoadTy, envPtrArg);
-        if (recordEnv) {
+        if (valueEnv) {
             llvm::AllocaInst* tmp = entryAlloca(thisLoadTy);
             builder_.CreateStore(loadedThis, tmp);
             callArgs.push_back(tmp);
