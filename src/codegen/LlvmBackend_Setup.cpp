@@ -34055,6 +34055,162 @@ bool Emitter::lowerStringRefParamStore(const ast::Expr& target,
 }
 
 
+// fix #9457 (§22.3 / §28.3 / §28.3.1 rule 5 / §28.9, v0.360): the CLOSURE
+// twin of lowerStringRefParamStore — REASSIGNMENT through a FUNCTION-typed
+// `ref` PARAMETER (the `out` spelling is declined: see below).
+//
+// THE DEFECT. §22.3 (v0.360) makes a `ref` argument naming a mutable local or
+// a writable field a TRUE ALIAS: "callee writes are visible through the
+// caller's location immediately". So the callee's `x := src.F` IS a store into
+// the CALLER's slot, and §28.3 (v0.360) *Function-typed holders* lists "a
+// location reached through a `ref` or `out` parameter" among the holders of a
+// function value. §28.3.1 (v0.360) rule 5 makes `src.F` a BORROW ("a field
+// ... read is a borrow whose source is the storage's holder"), and §28.9
+// (v0.360) makes the function value runtime-managed: "Runtime management
+// governs the function value itself — the heap-allocated closure object that
+// backs it" — so each reference to that closure is given back exactly once.
+//
+// The store was a PLAIN store: it took NO reference of its own to the value it
+// stored. The caller's slot therefore held a pointer it did not own, and the
+// value's REAL owner (the source's holder) freed it while the slot still named
+// it. MEASURED on r30-c1 (074c06533), the issue's literal program verbatim
+// (`scripts/agent_check.sh --probe --asan`): a heap-use-after-free — the
+// closure allocated in `Bump` is freed by `bz_closure_release` (the field's
+// store releasing the value it displaces) while the caller's `ref` slot still
+// names it, and `main` then reads the freed cell.
+//
+// THE DISCIPLINE. Exactly lowerClosureFieldStore's / lowerClosureLocalReassign's
+// (and the string twin lowerStringRefParamStore's): load-old →
+// retain-or-transfer-new → store-new → release-old. A +1 PRODUCER (a lambda, a
+// method reference, a closure-returning call) is TRANSFERRED — its single
+// reference becomes the slot's; anything else (a BORROW: a field read, a local
+// read, a parameter read) is RETAINED, so the slot owns a reference of its own
+// and the source's holder keeps its own. Retain-before-release keeps a
+// self-assignment (`x := x`) transiently safe: the count dips +1 then back,
+// never 0.
+//
+// WHY THE CALLER-SIDE TRANSFER IS NOT ENOUGH. The caller-side transfer
+// (#9249's `recordClosureFieldRefArg` / `finishClosureFieldRefArgs`) runs AFTER
+// the call, so it cannot help when the callee's own body invalidates the
+// source while it runs — the borrow's SOURCE is freed before the caller's
+// transfer can take a reference to it. That is exactly this issue's shape, and
+// the caller-side transfer is in any case admitted only for a callee whose
+// whole body is a run of `x := p.G` stores with run-free loop controls.
+//
+// THE GATE. The two disciplines must never both fire for one store: the
+// caller-side transfer retains the new value and releases the displaced one
+// too, so a callee that ALSO did it would count the new value twice (a leak)
+// and free the displaced value twice (an over-release, §28.9). The callee-side
+// store therefore DECLINES for a callee the caller-side transfer admits —
+// `refClosureParamStoresOnlyArgFieldBorrows`, the SAME predicate the transfer
+// uses (a block body of nothing but `x := p.G` stores, one or two by-ref
+// parameters, no run-free-violating loop control). The predicate is asked of
+// the METHOD DECL, so the answer does not depend on which call site asks
+// first.
+bool Emitter::lowerClosureRefParamStore(const ast::Expr& target,
+                                         llvm::Value* slotAddr,
+                                         llvm::Type* elemTy,
+                                         llvm::Value* newVal,
+                                         const ast::Expr* valueExpr) {
+    if (!slotAddr || !newVal) return false;
+    if (!newVal->getType()->isPointerTy()) return false;
+    if (!elemTy || !elemTy->isPointerTy()) return false;  // not a `ptr` slot
+    // The target must be a `ref` PARAMETER — a local-slot reassignment
+    // is lowerClosureLocalReassign's, a class field's is
+    // lowerClosureFieldStore's. `refParams_` membership is the by-ref
+    // formal's own record.
+    if (!dynamic_cast<const ast::IdentifierExpr*>(&target)) return false;
+    sema::Symbol* sym = ctx_.exprSymbol(target);
+    if (!sym) return false;
+    if (refParams_.find(sym) == refParams_.end()) return false;
+    // fix #9457 (v0.360): the `out` SPELLING is NOT admitted here. An `out`
+    // formal's slot is the CALLEE's own copy (§22.3's copy-out), and the
+    // value the callee stores into it is discharged by the CALLER's own
+    // recipient slot — a local, a field, a copy-in bracket — which must own
+    // that value (a `+1` of its own) for the store to balance. That
+    // discharge does not exist for a function-typed value yet (the `out`
+    // family's leak is #9111's), so retaining here would hand the recipient
+    // a reference nobody gives back: a leak. The `out` twin of this defect
+    // (a callee that replaces the source while it runs, through an `out`
+    // formal) is filed with the campaign label; the `ref` spelling — the
+    // issue's own shape — is what this helper admits.
+    if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym)) {
+        if (ps->modifier != "ref") return false;
+    }
+    // The slot must hold a FUNCTION value (§28.3's function-typed holder). A
+    // bare type parameter is NOT admitted: its substitution decides the slot's
+    // type, and the bare-`T` field's own discipline (isTypeParamFunctionFieldLvalue
+    // / lowerClosureFieldStore's generic arm) is a separate one.
+    const sema::TypeRef* ty = ctx_.exprType(target);
+    if (!ty || ty->kind != sema::TypeRef::Kind::Function) return false;
+    // The caller-side transfer's own admission (see above): a callee it
+    // covers keeps the transfer, and the callee-side store stands down.
+    if (closureRefParamCoveredByCallerTransfer(sym)) return false;
+    llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), slotAddr, "clrp.old");
+    const bool isProducer = isPlusOneClosureProducer(valueExpr) ||
+                            isUserMethodClosureReturnCall(valueExpr) ||
+                            isLambdaClosureReturnCall(valueExpr) ||
+                            isAwaitedClosureReturnCall(valueExpr);
+    if (!isProducer) emitClosureRetain(newVal);
+    builder_.CreateStore(newVal, slotAddr);
+    emitClosureRelease(oldVal);
+    return true;
+}
+
+
+// fix #9457 (§22.3 / §28.9, v0.360): does the CALLER-side transfer
+// (#9249's `recordClosureFieldRefArg` / `finishClosureFieldRefArgs`) already
+// discharge a store into this `ref` formal? It does when the callee's
+// body is a run of `x := p.G` stores — `refClosureParamStoresOnlyArgFieldBorrows`
+// is the transfer's own predicate — so the callee-side store
+// (lowerClosureRefParamStore) stands down for it and the two disciplines never
+// count one store twice.
+//
+// The question is asked of the METHOD DECL (not of a call site), so the answer
+// does not depend on the order in which the callee's body and its call sites
+// are lowered.
+bool Emitter::closureRefParamCoveredByCallerTransfer(sema::Symbol* refSym) {
+    // The conservative answer is "covered" (the store stands down): a wrong
+    // "not covered" would let BOTH disciplines fire for one store — the
+    // caller's transfer and the callee's store — and count the value twice
+    // (a leak) and release the displaced one twice (§28.9's over-release
+    // abort). A wrong "covered" only leaves the base behaviour in place.
+    if (!refSym) return true;
+    auto* ps = dynamic_cast<const sema::ParameterSymbol*>(refSym);
+    if (!ps) return true;
+    // The method that OWNS the formal: the method being emitted, or — for an
+    // inlined generic method (`emitInlineGenericMethod`, which keeps the
+    // CALLER's `currentMethod_`) — the inlined method itself. A generic
+    // method's body binds its formals per instantiation, so the formal is
+    // matched by NAME and modifier when the symbol pointer differs (the same
+    // two-sources rule `forwardedScopedFormalRead` uses).
+    auto ownsFormal = [&](sema::MethodSymbol* m) {
+        if (!m) return false;
+        for (const sema::Symbol* q : m->params)
+            if (q == refSym) return true;
+        const std::size_t np = sema::formalParamCount(*m);
+        for (std::size_t i = 0; i < np; ++i)
+            if (sema::formalParamName(*m, i) == ps->name &&
+                sema::formalParamModifier(*m, i) == ps->modifier)
+                return true;
+        return false;
+    };
+    sema::MethodSymbol* owner =
+        ownsFormal(currentMethod_) ? currentMethod_
+        : ownsFormal(currentSpecMethodSymbol_) ? currentSpecMethodSymbol_
+                                                : nullptr;
+    if (!owner) return true;
+    auto* md = dynamic_cast<const ast::MethodDecl*>(owner->decl);
+    if (!md) return true;
+    size_t idx = md->params.size();
+    for (size_t i = 0; i < md->params.size(); ++i) {
+        if (md->params[i].name == ps->name) { idx = i; break; }
+    }
+    if (idx == md->params.size()) return true;
+    return refClosureParamStoresOnlyArgFieldBorrows(md, idx);
+}
+
+
 // #429 / §4.6 / §28.9: emit the reference-count bookkeeping for a `var` STRING
 // local at bind time and arm its scope-end release. The slot store itself is
 // performed by the caller (lowerLocalDecl). The model gives EVERY string local

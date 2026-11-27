@@ -24092,6 +24092,27 @@ private:
     bool lowerStringRefParamStore(const ast::Expr& target, llvm::Value* slotAddr,
                                  llvm::Type* elemTy, llvm::Value* newVal,
                                  const ast::Expr* valueExpr);
+    // fix #9457 (§22.3 / §28.3 / §28.3.1 rule 5 / §28.9, v0.360): the
+    // CLOSURE twin of lowerStringRefParamStore — a store through a
+    // FUNCTION-typed `ref` PARAMETER takes the aliased slot's OWN
+    // reference to the value it stores (retain-or-transfer-new /
+    // store-new / release-old), exactly as a plain function-typed local does.
+    // Without it the slot holds a pointer it does not own, and the value's
+    // real owner frees it while the slot still names it (a heap-use-after-free
+    // when the callee replaces the source field while it runs).
+    // Returns true when handled (the caller must NOT also store).
+    bool lowerClosureRefParamStore(const ast::Expr& target,
+                                   llvm::Value* slotAddr, llvm::Type* elemTy,
+                                   llvm::Value* newVal,
+                                   const ast::Expr* valueExpr);
+    // fix #9457 (§22.3 / §28.9, v0.360): does the CALLER-side transfer
+    // (#9249's `recordClosureFieldRefArg` / `finishClosureFieldRefArgs`)
+    // already discharge a store into this `ref`/`out` formal? It does for a
+    // callee whose body is a run of `x := p.G` stores
+    // (`refClosureParamStoresOnlyArgFieldBorrows` is the transfer's own
+    // predicate), and then the callee-side store stands down so the two
+    // disciplines never count one store twice.
+    bool closureRefParamCoveredByCallerTransfer(sema::Symbol* refSym);
     // #429 / §4.6 / §28.9: the set of `var` string LocalDecl nodes whose
     // initializer is a BORROW (NOT a +1 producer) and which the escape walk
     // proved non-escaping — these are RETAINED at bind and RELEASED at scope end
@@ -28701,6 +28722,19 @@ private:
         // read immediately before the call (`stampClosureFieldRefArgOld`).
         llvm::Value* closureFieldAddr = nullptr;
         llvm::Value* closureFieldOld = nullptr;
+        // fix #9457 (§22.3 / §28.3 / §28.9, v0.360): the copy-in slot of a
+        // `ref` argument naming an INDEXER/PROPERTY slot OWNS the value it
+        // holds, when the callee's own store discipline fires (the callee
+        // stores through the alias with the retain/release discipline of
+        // `lowerClosureRefParamStore`). Then the copy-in takes a reference of
+        // its own to the copied value (the callee's release-old gives it
+        // back), and the write-back gives the slot's reference back after the
+        // setter has taken the element's own — one reference in, one out
+        // (§28.9). False for the base bracket protocol (the slot holds a
+        // BORROW of the element's value: the element's holder owns it), which
+        // is what an `out` argument, an IMPORTED callee and a summarised
+        // callee (one the caller-side transfer of #9249 covers) get.
+        bool calleeStoreOwnsSlot = false;
     };
 
     // fix #9249 (§22.3 / §28.3 / §28.9, v0.359): a `ref` argument naming a
@@ -28797,9 +28831,18 @@ private:
     // `nullptr` — `valueTy` (from the target's own exprType) alone still
     // drives the slot's primary type, so this degrades the #2266 widening
     // refinement only, not ordinary correctness.
+    // fix #9457 (§22.3 / §28.9, v0.360): `calleeStoreOwnsSlot` says the
+    // callee's own store discipline fires for this `ref` argument (the
+    // callee is locally compiled and NOT one the caller-side transfer of
+    // #9249 covers), so the copy-in slot OWNS the value it holds: the
+    // copy-in takes a reference of its own to the copied value and the
+    // write-back gives the slot's reference back after the setter has taken
+    // the element's own. False (the base protocol: the slot holds a BORROW
+    // of the element's value) for every other bracket.
     llvm::Value* emitAccessorRefArgCopyIn(const ast::Expr& target,
                                           llvm::Type* paramTy, bool isOut,
-                                          std::vector<AccessorRefArg>& sink);
+                                          std::vector<AccessorRefArg>& sink,
+                                          bool calleeStoreOwnsSlot = false);
 
     // #1302 / §22.3: emit the copy-OUT half — "on **normal return** the setter
     // is called once with the slot's final value", in argument textual order.

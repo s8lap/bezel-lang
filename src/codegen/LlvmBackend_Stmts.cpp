@@ -2518,6 +2518,33 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     handled = lowerClosureLocalReassign(*as->target, addr,
                                                         elemTy, rhs,
                                                         as->value.get());
+                // fix #9457 (§22.3 / §28.3 / §28.3.1 rule 5 / §28.9,
+                // v0.360): the store through a FUNCTION-typed `ref`
+                // PARAMETER takes the aliased slot's OWN reference to the
+                // value it stores — the closure twin of
+                // lowerStringRefParamStore (#2321), which the closure family
+                // was MISSING. Without it the store is plain: the caller's
+                // slot holds a pointer it does not own, and the value's real
+                // owner (the source's holder) frees it while the slot still
+                // names it. MEASURED on r30-c1 (074c06533), the issue's
+                // literal program verbatim: a heap-use-after-free — the
+                // closure `Bump` allocated is freed by `bz_closure_release`
+                // (the source field's store releasing the value it displaces)
+                // while the caller's `ref` slot still names it, and `main`
+                // then reads the freed cell.
+                //
+                // The discipline is lowerClosureFieldStore's /
+                // lowerClosureLocalReassign's: load-old →
+                // retain-or-transfer-new → store-new → release-old, so the
+                // slot owns an independent +1 and the displaced value is
+                // given back exactly once (§28.9). The helper stands down
+                // for a callee the CALLER-side transfer already covers
+                // (#9249's `recordClosureFieldRefArg`), so the two
+                // disciplines never count one store twice.
+                if (!handled)
+                    handled = lowerClosureRefParamStore(*as->target, addr,
+                                                       elemTy, rhs,
+                                                       as->value.get());
                 // fix #4227: captured-cell twin of lowerClosureLocalReassign above.
                 // A captured closure-typed local (its cell slot is in cellVars_)
                 // reassigned from INSIDE the capturing lambda body reaches here with

@@ -18618,7 +18618,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
 // location this bracket can drive (caller falls through to #1386).
 llvm::Value* Emitter::emitAccessorRefArgCopyIn(
     const ast::Expr& target, llvm::Type* paramTy, bool isOut,
-    std::vector<AccessorRefArg>& sink) {
+    std::vector<AccessorRefArg>& sink, bool calleeStoreOwnsSlot) {
     AccessorRefArg rec;
     rec.target = &target;
 
@@ -18705,10 +18705,23 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
             else if (cur->getType() != valueTy) { unpinAll(); return nullptr; }
         }
         builder_.CreateStore(cur, slot);
+        // fix #9457 (§22.3 / §28.3 / §28.9, v0.360): when the callee's own
+        // store discipline fires for this `ref` argument, the slot OWNS the
+        // value it holds (the callee stores through the alias with
+        // retain-new / release-old), so the copy-in takes a reference of its
+        // own to the copied value: the callee's release-old gives the copy-in's
+        // reference back, and the write-back gives the slot's reference back
+        // after the setter has taken the element's own (§28.9: one reference
+        // in, one out). In the base protocol the slot holds a BORROW of the
+        // element's value — the element's holder owns it — and taking a
+        // reference here would leak it.
+        if (calleeStoreOwnsSlot && cur->getType()->isPointerTy())
+            emitClosureRetain(cur);
     }
 
     rec.slot = slot;
     rec.valueTy = valueTy;
+    rec.calleeStoreOwnsSlot = calleeStoreOwnsSlot && !isOut;
     sink.push_back(std::move(rec));
     return slot;
 }
@@ -19172,6 +19185,22 @@ void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
                     Severity::Error, r.target->span.begin,
                     "internal: no setter for the `ref`/`out` accessor "
                     "write-back — #1302");
+        }
+
+        // fix #9457 (§22.3 / §28.3 / §28.9, v0.360): the copy-in slot OWNS
+        // the value it holds when the CALLEE's own store discipline fired for
+        // this `ref` argument (the copy-in took a reference of its own to the
+        // copied value). Give that reference back: on the normal edge the
+        // setter has already taken the ELEMENT's own reference to the same
+        // value, so the slot's is the one to return (§28.9: one reference in,
+        // one out); on the exception edge no write-back occurs at all (§22.3),
+        // so the slot's reference is returned here and the element keeps the
+        // value it had.
+        if (r.calleeStoreOwnsSlot && r.slot && r.valueTy &&
+            r.valueTy->isPointerTy()) {
+            llvm::Value* v = builder_.CreateLoad(r.valueTy, r.slot,
+                                                "refacc.slotown");
+            emitClosureRelease(v);
         }
 
         // fix #2746 (§22.3 / §28.9 / §23.4, v0.282): release every `+1` string
@@ -20085,9 +20114,35 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                     if (const sema::TypeRef* pt =
                             ctx_.resolvedType(*params[idx].type))
                         paramTy = lowerTypeRef(pt);
+                // fix #9457 (§22.3 / §28.3 / §28.9, v0.360): does the CALLEE's
+                // own store discipline fire for this argument? It does when
+                // the callee is a LOCALLY COMPILED method (an imported
+                // callee's body was compiled elsewhere and keeps the base
+                // plain store), the formal is a `ref` of FUNCTION type (the
+                // `out` spelling is #9111's out-discharge family), and the
+                // callee is NOT one the caller-side transfer of #9249 covers
+                // (`refClosureParamStoresOnlyArgFieldBorrows` — the SAME
+                // predicate the callee's own gate uses, so the two agree).
+                // Then the copy-in slot OWNS the value it holds: the callee's
+                // store gives it the retain/release discipline, so the
+                // copy-in takes a reference of its own and the write-back
+                // gives it back.
+                bool calleeStoreOwnsSlot = false;
+                if (params[idx].modifier == "ref" && paramTy &&
+                    paramTy->isPointerTy()) {
+                    sema::MethodSymbol* ms = currentCalleeSym_;
+                    if (ms && !ctx_.isImported(ms) && !ms->isOperator) {
+                        auto* md =
+                            dynamic_cast<const ast::MethodDecl*>(ms->decl);
+                        if (md && &md->params == &params &&
+                            !refClosureParamStoresOnlyArgFieldBorrows(md, idx))
+                            calleeStoreOwnsSlot = true;
+                    }
+                }
                 v = emitAccessorRefArgCopyIn(
                     *a.value, paramTy,
-                    /*isOut=*/params[idx].modifier == "out", *accessorRefArgs);
+                    /*isOut=*/params[idx].modifier == "out", *accessorRefArgs,
+                    calleeStoreOwnsSlot);
             }
             // fix #4805 (§22.3, §9.3, v0.307): only AFTER the
             // `emitAccessorRefArgCopyIn` indexer/property fallback above has
