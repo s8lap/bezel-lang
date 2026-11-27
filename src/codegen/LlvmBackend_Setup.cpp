@@ -48913,6 +48913,62 @@ void Emitter::collectClosureReleaseEligible(
         if (!dynamic_cast<const ast::CaseExpr*>(e)) return false;
         return isBorrowedClosureRead(e);
     };
+    // fix-forward #9529 (§28.3.4 / §28.9, v0.360): is `e` an operand of a `??`
+    // join whose value is a BORROW — a borrowed closure read, or a `??` join
+    // whose own operands are borrowed reads?
+    //
+    // §28.3.4 (v0.360) *Producers*, the `a ?? b` row: "the `??` result is the
+    // MEET of the ownership states of `a` and `b`" — "borrowed ⊓ borrowed =
+    // **borrowed** with the union of sources" — and the `??` operands are
+    // BORROWING POSITIONS (§28.3.4's *Consuming positions for an owned-local
+    // read*): "the join consumes neither binding". So a join of two borrows is
+    // a borrow of its sources and a local bound from it must take its OWN
+    // reference at the bind (§28.9).
+    //
+    // A join with a +1 PRODUCER operand is NOT that: the operand's own
+    // reference is the one the join yields when the producer is the arm taken,
+    // so the slot already owns it (§28.9: every holder gives back exactly the
+    // reference IT took). The predicate therefore admits a borrowed read, a
+    // nested all-borrow join, and a NULL-CONDITIONAL member read — and
+    // nothing else (a CALL — `hn?.Maybe()`, `h.Make()` — is a producer).
+    std::function<bool(const ast::Expr*)> isBorrowedClosureOperand =
+            [&](const ast::Expr* e) -> bool {
+        if (!e) return false;
+        if (isBorrowedClosureRead(e)) return true;
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            if (b->op == "??" && b->left && b->right)
+                return isBorrowedClosureOperand(b->left.get()) &&
+                       isBorrowedClosureOperand(b->right.get());
+            return false;
+        }
+        // A NULL-CONDITIONAL member read (`hn?.F`) is the FIELD read it guards
+        // (§7.5): the read LENDS, the holder keeps the reference, so a local
+        // that takes it must take its OWN reference (§28.9) — the same rule
+        // the plain member read above is admitted under. The member's symbol
+        // is the one the typecheck recorded for the `?.` node.
+        if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
+            sema::Symbol* sym = ctx_.exprSymbol(*e);
+            if (dynamic_cast<sema::FieldSymbol*>(sym)) return true;
+            if (auto* ms = dynamic_cast<sema::MemberSymbol*>(sym))
+                return sema::isAutoPropertyStorageSymbol(sym, ctx_) &&
+                       ms->parent &&
+                       ms->parent->kind == ast::TypeDeclKind::Class;
+        }
+        return false;
+    };
+    // fix-forward #9529 (§28.3.4 / §28.9, v0.360): is `e` a `??` JOIN whose
+    // EVERY operand is a borrowed closure read?  Such a join is a BORROW
+    // (§28.3.4's `a ?? b` row), so a local bound from it holds the SOURCE's
+    // reference and takes none of its own — and a local bound from it that
+    // the body REASSIGNS must take its own reference (the write then releases
+    // the SLOT's reference and never the source's, §28.9).
+    std::function<bool(const ast::Expr*)> isAllBorrowedClosureJoin =
+            [&](const ast::Expr* e) -> bool {
+        auto* b = dynamic_cast<const ast::BinaryExpr*>(e);
+        if (!b || b->op != "??" || !b->left || !b->right) return false;
+        return isBorrowedClosureOperand(b->left.get()) &&
+               isBorrowedClosureOperand(b->right.get());
+    };
     // fix #9327: an element read of a built-in `Array` (`arr[i]`), the one
     // borrowed read a NULLABLE function-typed alias is admitted for.
     auto isArrayElementRead = [&](const ast::Expr* e) -> bool {
@@ -49134,10 +49190,42 @@ void Emitter::collectClosureReleaseEligible(
                     // (no release, no retain), so it is EXCLUDED — the alias
                     // arm's bind-time retain would have no matching release
                     // (the same exclusion the #9327 arm makes).
+                    //
+                    // fix-forward #9529 (v0.360): the promotion is NARROWED to
+                    // a `??` JOIN whose EVERY operand is a BORROWED closure
+                    // read. §28.3.4's `a ?? b` row licenses the BORROW only
+                    // for the all-borrow meet ("borrowed ⊓ borrowed =
+                    // **borrowed** with the union of sources"): a join whose
+                    // operand is a +1 PRODUCER (a call that mints a fresh
+                    // closure — `hn?.Maybe()`, `h.Make()`) yields the
+                    // PRODUCER's own reference when that operand is the one
+                    // taken, so the slot ALREADY owns the value it displaces
+                    // and the alias arm's bind-time retain would mint a
+                    // SECOND reference that nothing releases.
+                    //
+                    // MEASURED (the review of 793857804, `--sanitize=address`,
+                    // 200 iterations): with the UN-narrowed promotion,
+                    // `var d := hn?.Maybe() ?? h.F;` (captured, then
+                    // reassigned) is CLEAN on the base and LEAKS 14400 B in
+                    // 400 allocations on that tip — the base's forwarded-bind
+                    // model releases the producer's +1 exactly once (the
+                    // write's release), and the promotion's extra retain
+                    // leaves a second reference behind. The same leak for the
+                    // producer operand on the RIGHT (`hm?.F ?? h.Make()`) and
+                    // for the shape reassigned twice.
+                    //
+                    // So the producer-operand joins keep the forwarded-bind
+                    // model (they are #9531's subject: a join whose operand is
+                    // a +1 producer is not a pure borrow), and only the
+                    // all-borrow join is promoted to an owned alias. The
+                    // `if`-merge over a producer arm (`(if c then h.F else
+                    // h.Make())`) is a MIXED arm-meet (§28.3.4's `if` row), not
+                    // a `??` join, so it keeps the pre-fix treatment too.
                     const bool reassignedByStore =
                         assignedLocals.count(static_cast<const void*>(s)) &&
                         !compoundAssignedLocals.count(
-                            static_cast<const void*>(s));
+                            static_cast<const void*>(s)) &&
+                        isAllBorrowedClosureJoin(v.init);
                     if (reassignedByStore) {
                         closureAliasOwned_.insert(static_cast<const void*>(s));
                         candidates.push_back(s);

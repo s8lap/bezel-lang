@@ -55,6 +55,18 @@
 // reassign keeps the forwarded-bind model unchanged (the #9370 rows: the
 // capture of such a local takes a reference of its own).
 //
+// fix-forward #9529 (v0.360) — THE PROMOTION IS NARROWED TO AN ALL-BORROW
+// JOIN. §28.3.4's `a ?? b` row licenses the BORROW only for the all-borrow
+// meet ("borrowed ⊓ borrowed = **borrowed** with the union of sources"). A
+// join whose operand is a +1 PRODUCER (a call that mints a fresh closure —
+// `hn?.Maybe()`, `h.Make()`) yields the PRODUCER's own reference when that
+// operand is the arm taken, so the slot ALREADY owns the value it displaces:
+// promoting it to an owned alias mints a SECOND reference that nothing
+// releases (MEASURED under the un-narrowed promotion of 793857804:
+// "SUMMARY: AddressSanitizer: 14400 byte(s) leaked in 400 allocation(s)" over
+// 200 iterations). The two producer-operand rows at the end of this file pin
+// that leak; the producer-operand joins themselves are #9531's subject.
+//
 // WHY THE ORACLE IS `runAotChecked`. The subject is a USE-AFTER-FREE, and
 // the checked AOT path runs the generated module under AddressSanitizer and
 // LeakSanitizer and reports an abort as `ran == false`. The checked oracle
@@ -166,6 +178,76 @@ const char* kProducerReassign =
     "  end Main;\n"
     "end Program;\n";
 
+// The PRODUCER-OPERAND twins (fix-forward #9529, v0.360). A `??` join whose
+// operand is a +1 PRODUCER (a call that mints a fresh closure) is NOT the
+// all-borrow meet §28.3.4's `a ?? b` row describes: when the producer is the
+// arm taken, the join yields the PRODUCER's own reference, so the slot
+// already owns the value it displaces and the write's release discharges that
+// +1 exactly once.
+//
+// These two programs are the boundary controls of the fix-forward: they are
+// CLEAN on the base (the base's forwarded-bind model releases the producer's
+// +1 once — the write's release) and they LEAK under the UN-narrowed
+// promotion of 793857804 (the alias arm's bind-time retain mints a SECOND
+// reference that nothing releases): "SUMMARY: AddressSanitizer: 14400 byte(s)
+// leaked in 400 allocation(s)" over 200 iterations.
+//
+// A corpus case cannot express this — it needs `assertNoLeak` over the loop
+// and the ASan leg — so these are the suite's TWO gtest boundary controls
+// (lane contract §7), each RED under the wrong fix the commit body names.
+//
+// `k(1) = 10` (the `Maybe` closure), `d(1) = 201` (`h.G`) and `h.F(0) = 100`,
+// so the program prints 200 x 311 = 62200.
+const char* kProducerOperandLeft =
+    "module M;\n"
+    "public class Hx\n"
+    "  public F: (int) -> int;\n"
+    "  public G: (int) -> int;\n"
+    "  public constructor() F := lambda(x: int): int => x + 100; G := lambda(x: int): int => x + 200; end constructor;\n"
+    "  public method Maybe(): ((int) -> int)?\n"
+    "    return lambda(x: int): int => x + 9;\n"
+    "  end Maybe;\n"
+    "end Hx;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    var t := 0;\n"
+    "    for var i in 0 ..< 200 do\n"
+    "      using var h := new Hx();\n"
+    "      var hn: Hx? := h;\n"
+    "      var d := hn?.Maybe() ?? h.F; var k := lambda(x: int): int => d(x); t := t + k(1); d := h.G; t := t + d(1) + h.F(0);\n"
+    "    end for;\n"
+    "    Console.WriteLine(t);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// The producer operand on the RIGHT and taken (`hm` is null, so the join
+// yields the producer's value): `k(1) = 8` (the `Make` closure),
+// `d(1) = 201` (`h.G`) and `h.F(0) = 100`, so the program prints
+// 200 x 309 = 61800.
+const char* kProducerOperandRight =
+    "module M;\n"
+    "public class Hx\n"
+    "  public F: (int) -> int;\n"
+    "  public G: (int) -> int;\n"
+    "  public constructor() F := lambda(x: int): int => x + 100; G := lambda(x: int): int => x + 200; end constructor;\n"
+    "  public method Make(): (int) -> int\n"
+    "    return lambda(x: int): int => x + 7;\n"
+    "  end Make;\n"
+    "end Hx;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    var t := 0;\n"
+    "    for var i in 0 ..< 200 do\n"
+    "      using var h := new Hx();\n"
+    "      var hm: Hx? := null;\n"
+    "      var d := hm?.F ?? h.Make(); var k := lambda(x: int): int => d(x); t := t + k(1); d := h.G; t := t + d(1) + h.F(0);\n"
+    "    end for;\n"
+    "    Console.WriteLine(t);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
 // Every diagnostic the harness produced, concatenated — the sanitizer report
 // the AOT harness embeds in the diagnostic message when ASan / LSan fires,
 // and the runtime's own §28.9 over-release message.
@@ -246,4 +328,23 @@ BEZEL_TEST(closure_capture_join_borrow_reassign_uaf_9529,
 BEZEL_TEST(closure_capture_join_borrow_reassign_uaf_9529,
            join_of_borrows_captured_then_reassigned_with_a_producer) {
     expectClean(runAotChecked(kProducerReassign), 0, "100400\n");
+}
+
+// ── THE FIX-FORWARD'S BOUNDARY CONTROLS (fix-forward #9529, v0.360) ───────────
+// A `??` join whose operand is a +1 PRODUCER is not the all-borrow meet
+// §28.3.4's `a ?? b` row describes: when the producer is the arm taken, the
+// join yields the PRODUCER's reference and the slot already owns it, so the
+// slot must NOT take a second reference of its own at the bind.
+//
+// These rows are GREEN on the base and RED under the un-narrowed promotion of
+// 793857804 (which leaked 14400 B in 400 allocations over the 200 iterations)
+// — they pin the narrowing.
+BEZEL_TEST(closure_capture_join_borrow_reassign_uaf_9529,
+           join_with_a_producer_operand_on_the_left_leaks_nothing) {
+    expectClean(runAotChecked(kProducerOperandLeft), 0, "62200\n");
+}
+
+BEZEL_TEST(closure_capture_join_borrow_reassign_uaf_9529,
+           join_with_a_producer_operand_on_the_right_leaks_nothing) {
+    expectClean(runAotChecked(kProducerOperandRight), 0, "61800\n");
 }
