@@ -45049,8 +45049,8 @@ inline bool closureArgBindsFunctionValueCallBoundedParam(
 }
 
 // fix #8743 (§22.2 / §14.1 / §28.9, v0.359): the argument a call hands
-// straight back as its result, or null. The callee must be a user STATIC
-// method, not async / virtual / abstract / override / imported, whose whole
+// straight back as its result, or null. The callee must be a user method,
+// not async / virtual / abstract / override / imported, whose whole
 // body is `=> x` (§22.2: the single expression "replaces the block") for a
 // plain formal `x` declared at a bare METHOD-OWN type parameter `T` that is
 // also the declared return type — `static method Id<T>(x: T): T => x;`. Such
@@ -45067,6 +45067,18 @@ inline bool closureArgBindsFunctionValueCallBoundedParam(
 // retain and no release around `var g1 := Util.Id<F>(nn!)`). Positional
 // arguments only, one per formal, none with a modifier; anything else is
 // null (the caller keeps its conservative escape).
+//
+// fix #9578 (§14.1 / §28.3 / §28.9, v0.360): the callee need not be STATIC.
+// An INSTANCE method of the same shape — `method Id<T>(x: T): T => x;` — hands
+// its argument straight back just the same: the body is the formal and
+// nothing else, so the result is the argument's own value and the receiver
+// plays no part in it. The shape is the one issue #9578 names (a generic
+// method instantiated at a FUNCTION type whose result is used as an
+// `=` / `<>` operand), and the instance spelling leaked identically: the
+// caller's local was classified an ESCAPE, so its scope-end
+// `bz_closure_release` was never armed and the 64 B closure cell leaked
+// (MEASURED: "SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1
+// allocation(s)" over the issue's 200 iterations).
 inline const ast::Expr* closureIdentityCallForwardedArg(
         const sema::SemaContext& ctx, const ast::CallExpr& call) {
     if (!call.callee) return nullptr;
@@ -45080,14 +45092,10 @@ inline const ast::Expr* closureIdentityCallForwardedArg(
         !md->exprBody || !md->returnType || md->returnOwned ||
         md->genericParams.empty())
         return nullptr;
-    bool isStatic = false;
-    for (auto mod : md->modifiers) {
-        if (mod == "static") isStatic = true;
-        else if (mod == "async" || mod == "virtual" || mod == "abstract" ||
-                 mod == "override")
+    for (auto mod : md->modifiers)
+        if (mod == "async" || mod == "virtual" || mod == "abstract" ||
+            mod == "override")
             return nullptr;
-    }
-    if (!isStatic) return nullptr;
     auto* body = dynamic_cast<const ast::IdentifierExpr*>(md->exprBody.get());
     if (!body || !body->typeArgs.empty()) return nullptr;
     auto bareOwnParam = [&](const ast::Type& t) -> std::string_view {
@@ -46418,9 +46426,47 @@ struct ClosureEscapeWalker {
         if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
             // fix #8743: `Id<F>(e)` hands `e`'s own value on to the position
             // the call occupies (closureIdentityCallForwardedArg), so `e`
-            // inherits that position, as through `!` — at a bind only
+            // inherits that position, as through `!` — at a bind
             // (identityCallForwards_).
-            if (const ast::Expr* fa = identityCallForwards_
+            //
+            // fix #9578 (§14.1 / §22.2 / §27.7.1 / §28.9, v0.360): and at
+            // every position that only READS the value (`safeRead`: a
+            // reference-equality operand, a member-access target, an
+            // invocation's callee). The identity call is a PASS-THROUGH: its
+            // result IS its argument's value, so the argument's fate is the
+            // RESULT's fate, and at a non-consuming position the result is
+            // not consumed — so the argument is not consumed either.
+            //
+            // WHY THE POSITION MATTERS. The base read the identity call's
+            // argument as an ESCAPE everywhere but at a bind, so at a
+            // comparison operand the caller's own local was classified as
+            // escaping and its scope-end `bz_closure_release` was never
+            // armed: the local's 64 B closure cell leaked (MEASURED on
+            // r30-c1 @ 1536c15e3, `bezelc --sanitize=address`, issue #9578's
+            // own 200-iteration repro `if Gen(r) = r then …`: "SUMMARY:
+            // AddressSanitizer: 64 byte(s) leaked in 1 allocation(s)"). The
+            // generic call mints nothing there — the expression-bodied
+            // generic is lowered inline by emitInlineGenericMethod, which
+            // mints none — so the cell is the CALLER's own and the caller's
+            // scope end is where it must be discharged (§28.9: every
+            // function-value holder releases exactly one reference).
+            //
+            // THE CONSUMING POSITIONS ARE STILL EXCLUDED — they keep the
+            // base's ESCAPE verdict, which is the SAFE direction (a leak,
+            // never an early release). The inheritance is taken only where
+            // the call's own position does not consume the value; at a
+            // consuming position (a call argument, a store, a return) the
+            // value may outlive the caller's scope, so the caller must not
+            // release it. MEASURED: with the inheritance taken at EVERY
+            // position, the #8750 shape (`new RB(C.Id<Fn>(n ?? g))` — the
+            // result stored into a record whose component the collection
+            // then holds) is a heap-use-after-free: the local was released
+            // at its scope end while the collection still named the cell.
+            // The #8743 note records the same hazard for `return Id<F>(n ??
+            // g);` — "the positions that relieve a forwarded `??` do so
+            // because their lowering MINTS a reference for it ... and none
+            // mints for a call's result, which it takes as already owned".
+            if (const ast::Expr* fa = (identityCallForwards_ || safeRead)
                         ? closureIdentityCallForwardedArg(ctx, *c)
                         : nullptr) {
                 exprCallee(c->callee.get());
