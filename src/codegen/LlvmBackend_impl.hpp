@@ -1144,6 +1144,37 @@ bool calleeBodyUsesFormalOnlyByInvocationInspectionOrForwarding(
         const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
             mixedBorrowArm = nullptr);
 
+// fix #9535 (§28.14 / §28.11 / §28.9, v0.360): true when the callee body
+// STORES the formal (or an admitted alias of it) into the FUNCTION-typed
+// element slot of a built-in collection that is a LOCAL of the callee, and
+// does nothing else that keeps the callback.
+//
+// §28.11's element-slot policy puts a FUNCTION type in the
+// *runtime-managed reference* row: the store "stores the reference" (the
+// collection takes a reference of its OWN on the element) and the
+// collection's free gives it back when the slot goes away — a PAIR. The
+// collection is a LOCAL of the callee, so it is disposed at the callee's
+// scope end, INSIDE the call. §28.14's call-bounded default therefore holds
+// (the callee receives the callback for the duration of the call only), so
+// the CALLER's own reference stays the caller's to release at its scope end
+// (§28.9: the closure object is discharged exactly once, by the holder of
+// the reference).
+//
+// Every clause fails closed (→ an escape → a leak, never an early release):
+// a virtual / abstract / override callee, a callee with no body to walk, a
+// store of anything but the formal or an admitted alias, a store into a
+// collection that is not a local of the callee, a store into a collection
+// whose element type is not a function type, and every other use of the
+// formal.
+//
+// Used by ClosureEscapeWalker's collection-store argument relief
+// (`isLocalFunctionElementStore`, LlvmBackend_Setup.cpp).
+bool calleeBodyUsesFormalOnlyByInvocationOrLocalCollectionStore(
+        const sema::SemaContext& ctx, const ast::MethodDecl& md,
+        std::string_view name,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm = nullptr);
+
 // fix #5611 (§28.14 / §28.9 / §8.6, v0.334): true when a PLAIN (no-modifier)
 // parameter's DECLARED type is a function type, however it is SPELLED.
 //

@@ -22845,7 +22845,8 @@ static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
                                      const std::function<bool(
                                          const ast::ConditionalExpr*,
                                          const ast::Expr*)>* mixedBorrowArm,
-                                     bool valueIsFnTyped = false);
+                                     bool valueIsFnTyped = false,
+                                     bool allowLocalCollectionStore = false);
 // fix #9341 (§14.1 / §28.14 / §28.9, v0.360): the helpers the generic-formal
 // forwarding proof reads (declared here, defined after the walk below).
 static std::string_view methodOwnTypeParamOf(const ast::MethodDecl& md,
@@ -22903,6 +22904,13 @@ struct FormalInvocationOnlyWalk {
     // strict walk (calleeBodyUsesFormalOnlyByInvocation) and the inspection
     // walk keep their verdicts.
     bool allowForwarding = false;
+    // fix #9535 (§28.14 / §28.11 / §28.9, v0.360): admit a store of the
+    // formal (or of an admitted ALIAS) into the FUNCTION-typed element slot
+    // of a PURELY LOCAL built-in collection of the CALLEE — see the
+    // admission site's own note. Off by default: every other walk keeps its
+    // verdict, and the new proof is reached only through
+    // `calleeBodyUsesFormalOnlyByInvocationOrLocalCollectionStore`.
+    bool allowLocalCollectionStore = false;
     // fix #9061 (§28.9 / §8.1, v0.359): admit `field := formal;` into a
     // dynamic function-value storage field (needs `ctx`). See
     // calleeBodyUsesFormalOnlyByInvocationInspectionOrFnvalFieldStore.
@@ -23131,6 +23139,75 @@ struct FormalInvocationOnlyWalk {
         if (!fs) return false;
         return takingCollectionParams->count(static_cast<const void*>(fs)) != 0;
     }
+    // fix #9535 (§28.14 / §28.11 / §28.9, v0.360): is `target` a PURELY
+    // LOCAL built-in collection of the CALLEE whose FUNCTION-typed element
+    // slot TAKES a reference of its own?
+    //
+    // §28.11's element-slot policy puts a FUNCTION type in the
+    // *runtime-managed reference* row (with `string` and `Type`), whose
+    // borrowing-family column reads "shared references": the collection owns
+    // a reference of its OWN on the element it stores ("the store: stores
+    // the reference"), and gives that reference back when the slot goes away
+    // (the collection's free / Remove / RemoveAt / Clear). So the store is a
+    // PAIR: the slot takes one, the slot's release gives it back.
+    //
+    // The collection must be a LOCAL of the callee — a parameter, a field,
+    // `this` or a module-level variable reaches storage that outlives the
+    // call, and §28.14's "stored into any collection, a local one included"
+    // is a different question there (the collection is not "purely local").
+    // The kinds are the array family the §28.11 pair is implemented for
+    // (`isFunctionSlotPairedCollectionName`: Array / IList / IReadOnlyList /
+    // FrozenArray); every other collection family keeps the conservative
+    // answer (fail closed).
+    bool isPurelyLocalFunctionSlotCollection(const ast::Expr* target) const {
+        if (!ctx || !target) return false;
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(target);
+        if (!id) return false;
+        // A LOCAL of the callee. A parameter is a `ParameterSymbol`, a field
+        // a `FieldSymbol` — neither is one of these.
+        const sema::Symbol* sym = ctx->exprSymbol(*id);
+        if (!dynamic_cast<const sema::LocalSymbol*>(sym)) return false;
+        return isFunctionSlotCollectionType(ctx->exprType(*id));
+    }
+    // fix #9535 (§28.11 / §28.9, v0.360): is `rt` a built-in array-family
+    // collection whose ELEMENT type is a FUNCTION type — §28.11's
+    // *runtime-managed reference* row?
+    //
+    // The kinds are the array family the §28.11 pair is implemented for
+    // (`isFunctionSlotPairedCollectionName`: Array / IList / IReadOnlyList /
+    // FrozenArray); every other collection family keeps the conservative
+    // answer (fail closed). A generic element type (`T`) is not a function
+    // type here, so a monomorphized body keeps the conservative answer too.
+    bool isFunctionSlotCollectionType(const sema::TypeRef* rt) const {
+        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+            return false;
+        const std::string_view head = rt->headName();
+        if (head != "Array" && head != "IList" && head != "IReadOnlyList" &&
+            head != "FrozenArray")
+            return false;
+        if (rt->genericArgs.empty() || !rt->genericArgs[0]) return false;
+        return rt->genericArgs[0]->kind == sema::TypeRef::Kind::Function;
+    }
+    // fix #9535 (§28.3.4 / §28.14 / §28.9, v0.360): is `e` an ALL-BORROW
+    // closure conditional over the formal (or over an admitted ALIAS) — the
+    // `var f := (if c then g else g);` spelling?
+    //
+    // Neither arm is a +1 producer, so the merge holds NO reference of its
+    // own (§28.3.4's meet: borrowed ⊓ borrowed = borrowed) — it is a BORROW
+    // of the callback, and the local names the same callback the formal
+    // names. (The MIXED merge — one producer arm, one borrow arm — takes a
+    // reference of its OWN, §28.9 + #9257's normalization, and is admitted
+    // by #9478's own arm; this one is the all-borrow half.)
+    //
+    // BOTH arms must name the formal (or an admitted alias): a merge of two
+    // DIFFERENT borrows would name either of them, and the alias discipline
+    // (bound once, used only as a forward) is about ONE callback.
+    bool isAllBorrowConditionalOverFormal(const ast::Expr* e) const {
+        auto* cd = dynamic_cast<const ast::ConditionalExpr*>(e);
+        if (!cd) return false;
+        return isFormalOrAlias(cd->thenValue.get()) &&
+               isFormalOrAlias(cd->elseValue.get());
+    }
     bool isName(const ast::Expr* e) const {
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
         return id && id->name == name;
@@ -23272,6 +23349,71 @@ struct FormalInvocationOnlyWalk {
                 isMixedConditionalBorrowArm(ld->initializer.get())) {
                 aliasNames.push_back(ld->name);
                 return;
+            }
+            // fix #9535 (§28.3.4 / §28.14 / §28.9, v0.360): a binding from
+            // an ALL-BORROW closure conditional over the formal (or over an
+            // admitted alias) — `var f := (if c then g else g);`.
+            //
+            // Neither arm is a +1 producer, so the merge holds NO reference
+            // of its own (§28.3.4's meet: borrowed ⊓ borrowed = borrowed) —
+            // it is a BORROW of the callback, and the local names the same
+            // callback the formal names. (The MIXED merge — one producer
+            // arm, one borrow arm — takes a reference of its OWN, §28.9 +
+            // #9257's normalization, and is admitted by the arm above.)
+            //
+            // The local is admitted as an ALIAS, exactly as the mixed merge's
+            // local is: an alias may only be INVOKED, FORWARDED, or — the
+            // one addition #9535 makes — STORED into a PURELY LOCAL
+            // collection's function-typed element slot, whose reference the
+            // collection gives back before the call returns. Every other use
+            // of the alias still fails the walk closed.
+            if (allowLocalCollectionStore && lambdaDepth == 0 &&
+                isAllBorrowConditionalOverFormal(ld->initializer.get())) {
+                aliasNames.push_back(ld->name);
+                return;
+            }
+            // fix #9535 (§28.14 / §28.11 / §28.9, v0.360): a COLLECTION
+            // LITERAL that stores the formal (or an admitted alias) into a
+            // NEW local collection's function-typed element slot — the
+            // `var arr: Array<(int) -> int> := [g];` spelling of the same
+            // sink the `arr.Add(g)` spelling above reaches.
+            //
+            // The slot's take and its give-back are the same PAIR
+            // (§28.11's runtime-managed reference row: the store "stores the
+            // reference", the collection's free gives it back), and the
+            // collection is a LOCAL of the callee, so it is disposed at the
+            // callee's scope end — INSIDE the call. The callee therefore
+            // keeps nothing of the caller's past the call, and the caller's
+            // own reference stays the caller's to release at its scope end
+            // (§28.9).
+            //
+            // EVERY element must be the formal or an admitted alias: a
+            // literal holding anything else is not this shape, and the walk
+            // falls through to the general handling (which fails closed on
+            // the formal).
+            if (allowLocalCollectionStore && lambdaDepth == 0 && ctx) {
+                if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                        ld->initializer.get());
+                    cl && cl->keys.empty() && !cl->elements.empty()) {
+                    // The local's own type: the DECLARED one when there is
+                    // one (the collection literal is checked against it), the
+                    // literal's own type otherwise — the same reading the
+                    // lowering uses (`ld->type ? ctx.resolvedType(*ld->type)
+                    // : ctx.exprType(*ld->initializer)`).
+                    const sema::TypeRef* lt =
+                        ld->type ? ctx->resolvedType(*ld->type)
+                                 : ctx->exprType(*ld->initializer.get());
+                    if (isFunctionSlotCollectionType(lt)) {
+                        bool allFormal = true;
+                        for (const auto& el : cl->elements) {
+                            if (!el || !isFormalOrAlias(el.get())) {
+                                allFormal = false;
+                                break;
+                            }
+                        }
+                        if (allFormal) return;
+                    }
+                }
             }
             // fix #8953 (§27.5 / §28.14 / §28.9, v0.359): a CLOSURE that
             // CAPTURES the formal.
@@ -23524,6 +23666,60 @@ struct FormalInvocationOnlyWalk {
                         if (!a.modifier.empty() || !a.name.empty() || !a.value)
                             plain = false;
                     if (plain && isName(c->args[elemAt].value.get())) {
+                        expr(ma->target.get());
+                        for (std::size_t i = 0; i < c->args.size(); ++i)
+                            if (i != elemAt) expr(c->args[i].value.get());
+                        return;
+                    }
+                }
+            }
+            // fix #9535 (§28.14 / §28.11 / §28.9, v0.360): the PURELY LOCAL
+            // collection store — `arr.Add(g)` where `arr` is a LOCAL of the
+            // CALLEE whose FUNCTION-typed element slot TAKES a reference of
+            // its own (§28.11's runtime-managed-reference row: the store
+            // "stores the reference", the collection's free gives it back).
+            //
+            // WHY THE CALLEE KEEPS NOTHING OF THE CALLER PAST THE CALL. The
+            // slot's take and the slot's give-back are a PAIR, so the
+            // collection's own reference is the collection's — the callee
+            // never takes over the CALLER's reference. And the collection is
+            // a LOCAL of the callee, so it is disposed at the callee's scope
+            // end, INSIDE the call: the reference it holds is given back
+            // before the call returns. §28.14's call-bounded default ("the
+            // callee receives the callback for the duration of the call
+            // only") therefore holds, and the CALLER's own reference stays
+            // the caller's to release at its scope end (§28.9: the closure
+            // object is discharged exactly once, by the holder of the
+            // reference).
+            //
+            // BEFORE THIS the walk failed closed on the store, so the
+            // caller's argument read was classified an ESCAPE and the
+            // caller's scope-end release was never armed: the caller's own
+            // +1 on the closure cell was stranded (MEASURED on r30-c1:
+            // 12800 byte(s) in 200 allocation(s) over 200 iterations — issue
+            // #9535's own repro, both the DIRECT and the ALL-BORROW
+            // spelling).
+            //
+            // The VALUE may be the FORMAL or an admitted ALIAS (§28.14's
+            // "bound to locals"), and the store is admitted at DEPTH 0 only:
+            // inside a lambda body the collection could outlive the call.
+            if (allowLocalCollectionStore && lambdaDepth == 0 && ctx) {
+                if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                        c->callee.get());
+                    ma && ma->target) {
+                    const std::size_t elemAt =
+                        ma->member == "Add" && c->args.size() == 1    ? 0
+                        : (ma->member == "Insert" || ma->member == "Set") &&
+                                  c->args.size() == 2                ? 1
+                                                                    : SIZE_MAX;
+                    bool plain = elemAt != SIZE_MAX;
+                    for (const auto& a : c->args)
+                        if (!a.modifier.empty() || !a.name.empty() || !a.value)
+                            plain = false;
+                    if (plain &&
+                        isFormalOrAlias(c->args[elemAt].value.get()) &&
+                        isPurelyLocalFunctionSlotCollection(
+                            ma->target.get())) {
                         expr(ma->target.get());
                         for (std::size_t i = 0; i < c->args.size(); ++i)
                             if (i != elemAt) expr(c->args[i].value.get());
@@ -24047,6 +24243,63 @@ bool calleeBodyUsesFormalOnlyByInvocationInspectionOrForwarding(
                                     viaDeferredFrame, mixedBorrowArm);
 }
 
+// fix #9535 (§28.14 / §28.11 / §28.9, v0.360): the PURELY LOCAL COLLECTION
+// store proof — the callee body STORES the formal (or an admitted alias of
+// it) into the FUNCTION-typed element slot of a built-in collection that is a
+// LOCAL of the callee, and does nothing else that keeps the callback.
+//
+// THE SHAPE. `static method Use(g: (int) -> int): int` whose body is
+//
+//     var arr: Array<(int) -> int> := [];
+//     arr.Add(g);
+//
+// §28.11's element-slot policy puts a FUNCTION type in the
+// *runtime-managed reference* row: the store "stores the reference" — the
+// collection takes a reference of its OWN on the element — and the
+// collection's free gives it back when the slot goes away. So the store is a
+// PAIR, and the callee never takes over the CALLER's reference. And the
+// collection is a LOCAL of the callee, so it is disposed at the callee's
+// scope end — INSIDE the call — and the reference it holds is given back
+// before the call returns.
+//
+// §28.14's call-bounded default therefore holds: the callee receives the
+// callback for the duration of the call only, so the CALLER's own reference
+// stays the caller's to release at its scope end (§28.9: the closure object
+// is discharged exactly once, by the holder of the reference).
+//
+// EVERY CLAUSE FAILS CLOSED (→ an escape → a leak, never an early release):
+// a virtual / abstract / override callee, a callee with no body to walk, a
+// store of anything but the formal or an admitted alias, a store into a
+// collection that is not a local of the callee, a store into a collection
+// whose element type is not a function type, and every other use of the
+// formal.
+bool calleeBodyUsesFormalOnlyByInvocationOrLocalCollectionStore(
+        const sema::SemaContext& ctx, const ast::MethodDecl& md,
+        std::string_view name,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm) {
+    if (name.empty()) return false;
+    for (auto mod : md.modifiers)
+        if (mod == "virtual" || mod == "abstract" || mod == "override")
+            return false;
+    FormalInvocationOnlyWalk w{name};
+    w.allowInspection = true;
+    w.allowForwarding = true;
+    w.ctx = &ctx;
+    w.md = &md;
+    w.mixedBorrowArm = mixedBorrowArm;
+    w.allowLocalCollectionStore = true;
+    if (md.bodyKind == ast::MethodBodyKind::Expression) {
+        if (!md.exprBody) return false;
+        w.expr(md.exprBody.get());
+    } else if (md.bodyKind == ast::MethodBodyKind::Block) {
+        w.stmts(md.stmts);
+    } else {
+        return false;
+    }
+    return w.ok;
+}
+
 // fix #9341 (§28.14 / §28.9 / §14.1 / §28.3, v0.360): the GENERIC-FORMAL
 // forwarding proof — a formal declared at the callee method's OWN type
 // parameter, which the CALL SITE instantiates at a FUNCTION type, that the
@@ -24301,7 +24554,13 @@ static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
                                      // the function-typed INSTANTIATION fact of
                                      // the CURRENT callee method (see
                                      // `FormalInvocationOnlyWalk::valueIsFnTyped`).
-                                     bool valueIsFnTyped) {
+                                     bool valueIsFnTyped,
+                                     // fix #9535 (§28.14 / §28.11 / §28.9,
+                                     // v0.360): the PURELY LOCAL collection
+                                     // store — see
+                                     // `FormalInvocationOnlyWalk::allowLocal-
+                                     // CollectionStore`.
+                                     bool allowLocalCollectionStore) {
     if (name.empty()) return false;
     // fix #9150 (§28.14 / §28.9 / §12.1 / §12.5 / §11.2 / §11.8, v0.359): a
     // callee with NO BODY — an ABSTRACT member or an INTERFACE member — is
@@ -24340,6 +24599,11 @@ static bool bodyWalkAllowsForwarding(const sema::SemaContext& ctx,
     // through the forwarding chain so a FORWARDED callee's body may use its
     // own formal as a mixed conditional's borrow arm on the same terms.
     w.mixedBorrowArm = mixedBorrowArm;
+    // fix #9535 (§28.14 / §28.11 / §28.9, v0.360): the PURELY LOCAL
+    // collection store — see the walk member's own note. Off for every walk
+    // that does not ask for it: the strict, the inspection and the #9320
+    // walks keep their verdicts.
+    w.allowLocalCollectionStore = allowLocalCollectionStore;
     if (md.bodyKind == ast::MethodBodyKind::Expression) {
         if (!md.exprBody) return false;
         w.expr(md.exprBody.get());

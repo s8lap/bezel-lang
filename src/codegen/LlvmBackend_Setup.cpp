@@ -35323,6 +35323,94 @@ static bool isGenericFunctionElementStore(const ast::CallExpr& call,
         ctx, *md, p.name, taking);
 }
 
+// fix #9535 (§28.14 / §28.11 / §28.9, v0.360): is argument `ai` of `call` a
+// function value that the callee STORES into the FUNCTION-typed element slot
+// of a collection that is a PURELY LOCAL collection of the CALLEE?
+//
+// THE SHAPE (issue #9535). A caller-owned closure local passed BY VALUE to a
+// user method whose PLAIN (non-`scoped`) function-typed parameter is stored
+// into a local collection of the callee —
+//
+//     static method Use(g: (int) -> int): int
+//       var arr: Array<(int) -> int> := [];
+//       arr.Add(g);          // the DIRECT spelling
+//       return 0;
+//     end Use;
+//
+// — or into a local bound from an ALL-BORROW conditional over it (the
+// ALL-BORROW spelling, `var f := (if c then g else g); arr.Add(f);`).
+//
+// WHY THE CALLER MAY STILL RELEASE ITS OWN REFERENCE. §28.11's element-slot
+// policy puts a FUNCTION type in the *runtime-managed reference* row: the
+// store "stores the reference" (the collection takes a reference of its OWN
+// on the element) and the collection's free gives it back when the slot goes
+// away — a PAIR, so the callee never takes over the CALLER's reference. And
+// the collection is a LOCAL of the callee, so it is disposed at the callee's
+// scope end — INSIDE the call — and the reference it holds is given back
+// before the call returns. §28.14's call-bounded default ("the callee
+// receives the callback for the duration of the call only") therefore holds,
+// and the CALLER's own reference stays the caller's to release at its scope
+// end (§28.9: the closure object is discharged exactly once, by the holder of
+// the reference).
+//
+// WITHOUT THIS the argument read as a plain ESCAPE: the caller's scope-end
+// release was never armed and the caller's own +1 on the closure cell was
+// stranded — 64 B per call (MEASURED on r30-c1: 12800 byte(s) in 200
+// allocation(s) over 200 iterations, issue #9535's own repro, both
+// spellings).
+//
+// EVERY CLAUSE FAILS CLOSED (→ an escape → a leak, never an early release):
+// an imported callee (its body is not compiled here, so the walk cannot see
+// it), a virtual / abstract / override callee (it may be overridden with a
+// body that keeps the callback), a formal that is not a PLAIN function-typed
+// parameter, an argument whose own type is not a function type, and every
+// store the callee-body walk declines.
+static bool isLocalFunctionElementStore(
+        const ast::CallExpr& call, std::size_t ai,
+        const sema::SemaContext& ctx,
+        const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
+            mixedBorrowArm) {
+    if (ai >= call.args.size() || !call.args[ai].value) return false;
+    if (!call.args[ai].modifier.empty() || !call.args[ai].name.empty())
+        return false;
+    auto* ms = dynamic_cast<sema::MethodSymbol*>(
+        call.callee ? ctx.exprSymbol(*call.callee) : nullptr);
+    if (!ms || ms->isOperator) return false;
+    // An IMPORTED callee's body is not compiled here, so the walk cannot see
+    // it: this declines (the conservative direction — a leak, never an early
+    // release), the same refusal `isGenericFunctionElementStore` makes.
+    if (ctx.isImported(ms)) return false;
+    // SEAM-DEBT: #9535 AST-gated read on ms->decl: null for an imported
+    // callee, so the arm answers the conservative way; drain onto a sema
+    // accessor (declines past the isImported guard above)
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md) return false;
+    // A virtual / abstract / override callee may be overridden at runtime
+    // with a body that keeps the callback past the call.
+    for (auto mod : md->modifiers)
+        if (mod == "virtual" || mod == "abstract" || mod == "override")
+            return false;
+    // POSITIONAL, exact arity — the only shape in which the syntactic index
+    // is the PARAMETER index (the same discipline
+    // `isGenericFunctionElementStore` uses).
+    if (call.args.size() != md->params.size()) return false;
+    if (ai >= md->params.size()) return false;
+    const ast::Param& p = md->params[ai];
+    // The formal must be a PLAIN function-typed parameter: §28.14 makes such
+    // a parameter call-bounded, and the callee may not keep the callback
+    // past its call.
+    if (!p.modifier.empty() || !p.type) return false;
+    if (!resolvedFormalIsFunction(*p.type, ctx)) return false;
+    // The argument's own type must be a FUNCTION type: the value stored into
+    // the collection is a closure, and §28.11's runtime-managed-reference row
+    // is the function type's row.
+    const sema::TypeRef* at = ctx.exprType(*call.args[ai].value);
+    if (!at || at->kind != sema::TypeRef::Kind::Function || at->nullable)
+        return false;
+    return calleeBodyUsesFormalOnlyByInvocationOrLocalCollectionStore(
+        ctx, *md, p.name, mixedBorrowArm);
+}
+
 // fix #3874 (§4.14/§4.15/§4.16/§8.6/§28.9, v0.294): is argument `i` of a call
 // whose callee is `callee` the `other` argument of `SequenceEqual` on a
 // T-element span receiver — ArraySpan<T>/ReadOnlyArraySpan<T> (§4.15,
@@ -46493,6 +46581,43 @@ struct ClosureEscapeWalker {
                 // function type).
                 if (!safeArg && argIsTarget(c->args[ai].value.get()) &&
                     isGenericFunctionElementStore(*c, ai, ctx)) {
+                    inReferenceTakingSite_ = true;
+                    storedIntoSharedRefSlot_ = true;
+                }
+                // fix #9535 (§28.14 / §28.11 / §28.9, v0.360): the PURELY
+                // LOCAL collection twin of the #9320 arm above — the callee
+                // stores the formal into the FUNCTION-typed element slot of a
+                // collection that is a LOCAL of the CALLEE (not a parameter
+                // of it).
+                //
+                // The verdict is the same as the #9320 twin's: the value
+                // still ESCAPES the frame (the collection holds it), but the
+                // LOCAL's own reference is still the local's — the
+                // collection co-owns a reference of its own (§28.11's
+                // runtime-managed reference row: the store "stores the
+                // reference", the collection's free gives it back) — so the
+                // local releases it at its scope end while its capture cells
+                // stay with its env destructor (the
+                // `storedIntoSharedRefSlot_` discipline).
+                //
+                // The collection is a LOCAL of the callee, so it is disposed
+                // at the callee's scope end — INSIDE the call — and the
+                // reference it holds is given back before the call returns:
+                // §28.14's call-bounded default holds, and the CALLER's own
+                // reference is the caller's to release (§28.9).
+                //
+                // Without this the argument read as a plain ESCAPE, so the
+                // local's scope-end release was never armed and the caller's
+                // own +1 on the closure cell was stranded — 64 B per call
+                // (issue #9535: 12800 byte(s) in 200 allocation(s) over 200
+                // iterations of the issue's own repro, the DIRECT and the
+                // ALL-BORROW spelling).
+                if (!safeArg && argIsTarget(c->args[ai].value.get()) &&
+                    isLocalFunctionElementStore(
+                        *c, ai, ctx,
+                        (slotPolicy && slotPolicy->mixedBorrowArm)
+                            ? &slotPolicy->mixedBorrowArm
+                            : nullptr)) {
                     inReferenceTakingSite_ = true;
                     storedIntoSharedRefSlot_ = true;
                 }
