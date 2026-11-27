@@ -21358,9 +21358,40 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // async forms) still reach the backstop that cites #1394.
                     if (colName == "Stream" && (m == "Read" || m == "Write")) {
                         bool rejected = false;
-                        (void)checkStreamSpanOverloadArg(ctx_, ce, "Stream", m,
-                                                         rejected);
+                        const bool spanForm = checkStreamSpanOverloadArg(
+                            ctx_, ce, "Stream", m, rejected);
                         if (rejected) return;
+                        // fix-forward #1394 (stdlib §7.1, v0.360): §7.1
+                        // declares exactly two shapes of each, the windowed
+                        // `(buffer, offset, count)` and the one-span form.
+                        // Any other shape is refused here; typing it `int`
+                        // would let codegen, which lowers only those two,
+                        // compile it to a fabricated 0.
+                        if (!spanForm && ce.args.size() != 3) {
+                            const TypeRef* a0 =
+                                ce.args.size() == 1 && ce.args[0].value &&
+                                        !ce.args[0].isDiscard
+                                    ? ctx_.exprType(*ce.args[0].value)
+                                    : nullptr;
+                            // An untyped lone argument already drew its own
+                            // error; the call is left untyped.
+                            if (ce.args.size() == 1 && !a0) return;
+                            const bool isRead = m == "Read";
+                            ctx_.diagnostics().report(
+                                Severity::Error, ce.span.begin,
+                                std::string("`Stream.") + std::string(m) +
+                                "` takes `(buffer: Array<byte>, offset: int, "
+                                "count: int)` or `(buffer: " +
+                                (isRead ? "Span<byte>" : "ReadOnlySpan<byte>") +
+                                ")`, not " +
+                                (ce.args.size() == 1
+                                     ? "a `" + spellTypeRefWithArgs(a0) +
+                                           "` argument"
+                                     : std::to_string(ce.args.size()) +
+                                           " arguments") +
+                                " (stdlib \xC2\xA7""7.1, v0.360; #1394)");
+                            return;
+                        }
                         // §7.1: both Read forms → int (bytes read).
                         if (m == "Read")
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Int));
