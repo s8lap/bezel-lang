@@ -42566,11 +42566,18 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
             sema::MethodSymbol* emit = chosen ? chosen : ms;
             const sema::TypeRef* rt =
                 ncm->target ? ctx_.exprType(*ncm->target) : nullptr;
-            return !isStaticMethod(emit) && !isExtensionMethod(emit) && rt &&
-                   rt->kind == sema::TypeRef::Kind::Named && rt->declaration &&
-                   rt->declaration->kind == ast::TypeDeclKind::Class &&
-                   emit->parent &&
-                   emit->parent->kind == ast::TypeDeclKind::Class;
+            // fix #9647 (§7.5 / §27.6, v0.360): the gate is the `ncmref`
+            // arm's own — a CLASS, INTERFACE or RECORD receiver whose
+            // method is declared by the receiver's own kind.
+            if (isStaticMethod(emit) || isExtensionMethod(emit) || !rt ||
+                rt->kind != sema::TypeRef::Kind::Named || !rt->declaration ||
+                !emit->parent)
+                return false;
+            const ast::TypeDeclKind rk = rt->declaration->kind;
+            return (rk == ast::TypeDeclKind::Class ||
+                    rk == ast::TypeDeclKind::Interface ||
+                    rk == ast::TypeDeclKind::Record) &&
+                   emit->parent->kind == rk;
         }
         return propertyReadMintsClosureRef(init);
     }
