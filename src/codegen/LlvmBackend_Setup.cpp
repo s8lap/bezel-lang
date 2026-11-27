@@ -42599,6 +42599,53 @@ bool Emitter::ownedNullableAliasTarget(const ast::Expr& target) const {
     return tt && tt->nullable && tt->kind == sema::TypeRef::Kind::Function;
 }
 
+// fix #9365 (§28.9, §27.5, v0.360): does the slot of the NULLABLE
+// function-typed LOCAL `target` own a reference to the value it holds?
+//
+// THE CLOSURE TWIN of stringLocalSlotOwnsRef (the `string?` local's own
+// answer to the same question). §28.9: a function value is runtime-managed
+// and lives until its LAST holder lets go — so a holder that owns a
+// reference must give it back exactly once, and a value STORED into it
+// must be one it owns.
+//
+// TRUE for the four shapes the closure-local machinery established:
+//   - a PRODUCER-initialized local (`var g: (() -> int)? := lambda() => 1;`)
+//     — the bind TRANSFERS the producer's +1 into the slot, and the
+//     scope-end release gives it back;
+//   - an OWNED ALIAS (`closureAliasOwned_`: a local bound from an `Array`
+//     element read, from a borrowed `case` join, or from a borrowed read of
+//     another function value) — the bind RETAINS;
+//   - the ASSIGNED spelling (`var g: (() -> int)? := null; g := arr[0];`) —
+//     the `null` initializer owns nothing, so the slot owns exactly what
+//     its assignments give it from the first one on;
+//   - a NO-INITIALIZER typed local the body assigns (`var g: (() -> int)?;
+//     g := …;`) — the slot starts null (owning nothing) and the first
+//     assignment gives it a reference.
+//
+// All four are in `closureLocalCandidates_` — the set
+// collectClosureReleaseEligible filled with the closure-typed decls it
+// FOUND in this body — so the answer is read from the very classification
+// the scope-end release is armed from.
+//
+// FALSE for a local bound from a BORROW (`var g: (() -> int)? := f;`): the
+// borrow arm admits the NON-nullable form only, so such a slot owns NOTHING
+// and its overwrite must stay a plain store — that BIND is issue #8588's
+// (a nullable alias bound from another function value), not this issue's.
+//
+// FALSE for a CAPTURED local: its slot is the shared CELL, and the capture
+// machinery owns the cell's content (the env destructor, or the deferred
+// content release that replaces it). The captured path has its own helper
+// (lowerCapturedClosureLocalReassign) and its own classification
+// (`closureLocalCapturedCell_`).
+bool Emitter::closureLocalSlotOwnsRef(const ast::Expr& target) const {
+    if (currentFn_ != closureReleaseEligibleFn_) return false;
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(target));
+    if (!loc || !loc->decl) return false;
+    const void* declNode = static_cast<const void*>(loc->decl);
+    if (closureLocalCapturedCell_.count(declNode)) return false;
+    return closureLocalCandidates_.count(declNode) != 0;
+}
+
 bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
                                         llvm::Value* slotAddr, llvm::Type* elemTy,
                                         llvm::Value* newVal,
@@ -42610,12 +42657,28 @@ bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
     if (!elemTy || !elemTy->isPointerTy()) return false;    // not a `ptr` slot
     const sema::TypeRef* tt = ctx_.exprType(target);
     if (!tt || tt->kind != sema::TypeRef::Kind::Function) return false;  // not closure-typed
-    // A nullable function-typed slot is left as a plain store (matches
-    // lowerStringLocalReassign's / collectClosureReleaseEligible's own
-    // non-nullable scope) — bz_closure_retain/release are null-safe, but the
-    // conservative scope keeps this increment in step with the rest of the
-    // closure-local machinery rather than reasoning about a new surface.
-    if (tt->nullable && !ownedNullableAliasTarget(target)) return false;
+    // fix #9365 (§28.9, §27.5, v0.360): a NULLABLE function-typed slot is
+    // NOT left as a plain store when the slot OWNS a reference to the value
+    // it holds (closureLocalSlotOwnsRef): the producer-initialized local
+    // (`var g: (() -> int)? := lambda() => 1;`), the no-initializer typed
+    // local the body assigns, and the owned alias #9327 admitted. Such a
+    // slot holds ONE reference of its own — the producer's, transferred at
+    // the bind, or the one its first assignment took — and the scope-end
+    // release gives the last one back. A plain store would REPLACE that
+    // reference with the source's: the slot would then name a value it does
+    // not own, and the scope-end release would spend the SOURCE's
+    // reference (issue #9365's shape (b): `var g: (() -> int)? := lambda() =>
+    // 1; g := arr[0];` — "fatal: refcount over-release (closure)", the
+    // array's element released twice).
+    //
+    // A nullable local that owns NOTHING (bound from a borrow — issue
+    // #8588's bind) keeps the plain store: retaining there would leak a
+    // reference no release gives back, and releasing there would drop the
+    // SOURCE's reference. bz_closure_retain / bz_closure_release are
+    // null-safe, so a `null` on either side is a no-op.
+    if (tt->nullable && !ownedNullableAliasTarget(target) &&
+        !closureLocalSlotOwnsRef(target))
+        return false;
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), slotAddr, "clol.old");
     // fix #4422 (cluster-revert, §27.5 / §28.9, v0.298): CONDITIONAL retain —
     // only retain when the assigned expression is NOT a +1 producer (a lambda,
@@ -47797,9 +47860,6 @@ struct ClosureEscapeWalker {
 struct ClosureLocalAssignScan {
     const sema::SemaContext& ctx;
     std::unordered_set<const void*>& assigned;
-    // fix #9327: when set, the locals assigned through a COMPOUND form
-    // (`g ??= e;`), which lowers as a plain store.
-    std::unordered_set<const void*>* compound = nullptr;
     // fix #9327: when set, the locals assigned (`:=`) from a built-in
     // `Array` element read (`g := arr[i];`).
     std::unordered_set<const void*>* fromArrayRead = nullptr;
@@ -47886,7 +47946,16 @@ struct ClosureLocalAssignScan {
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
             // `x := e` and every compound form are one AssignmentStmt node.
             target(as->target.get());
-            if (fromArrayRead && as->op == ":=")
+            // fix #9365 (§28.9, §6.6, v0.360): the COMPOUND `??=` counts
+            // as an ASSIGNMENT from an `Array` element read, exactly as `:=`
+            // does. §6.6: "`??=` is not a read-modify-write: `x ??= e`
+            // assigns `e` only when `x`'s current value is null, with the
+            // typing and ownership rules of §7.7" — so a local the `??=`
+            // gives a value owns that value exactly as a local the `:=`
+            // gives one does. Before this the `??=` spelling missed the
+            // owned-alias admission, so the slot held a value it did not
+            // own (and the scope-end release spent the array's reference).
+            if (fromArrayRead && (as->op == ":=" || as->op == "??="))
                 if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
                         as->target.get()))
                     if (auto* loc = dynamic_cast<sema::LocalSymbol*>(
@@ -47902,14 +47971,6 @@ struct ClosureLocalAssignScan {
                                 fromArrayRead->insert(
                                     static_cast<const void*>(loc->decl));
                         }
-            if (compound && as->op != ":=")
-                if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
-                        as->target.get()))
-                    if (auto* loc = dynamic_cast<sema::LocalSymbol*>(
-                            ctx.exprSymbol(*id)))
-                        if (loc->decl)
-                            compound->insert(
-                                static_cast<const void*>(loc->decl));
             expr(as->target.get()); expr(as->value.get()); return; }
         if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
             target(inc->target.get());
@@ -49283,11 +49344,9 @@ void Emitter::collectClosureReleaseEligible(
     // walker read `var cmp := g;` as an escape of `g`): the 64 B the
     // issue's control leaked.
     std::unordered_set<const void*> assignedLocals;
-    std::unordered_set<const void*> compoundAssignedLocals;
     std::unordered_set<const void*> arrayReadAssignedLocals;
     {
         ClosureLocalAssignScan as{ctx_, assignedLocals};
-        as.compound = &compoundAssignedLocals;
         as.fromArrayRead = &arrayReadAssignedLocals;
         for (auto& s : body) as.stmt(s.get());
     }
@@ -49554,9 +49613,7 @@ void Emitter::collectClosureReleaseEligible(
                 } else if (lt && lt->nullable &&
                            lt->kind == sema::TypeRef::Kind::Function &&
                            (isArrayElementRead(v.init) ||
-                            isBorrowedClosureCaseJoin(v.init)) &&
-                           !compoundAssignedLocals.count(
-                               static_cast<const void*>(s))) {
+                            isBorrowedClosureCaseJoin(v.init))) {
                     // fix #9327 (§28.9, §28.11, v0.359): a NULLABLE function
                     // value read out of an `Array` element is a second name
                     // for the element's value, exactly as a non-nullable one
@@ -49572,8 +49629,24 @@ void Emitter::collectClosureReleaseEligible(
                     // the same way at each. A `:=` overwrite of such a local
                     // retains the new value and releases the old
                     // (ownedNullableAliasTarget); a COMPOUND overwrite
-                    // (`g ??= e;`) is a plain store, so it keeps the
-                    // pre-fix behaviour.
+                    // (`g ??= e;`) takes a reference for the value it stores
+                    // (fix #9365 — the `??=` arm's closure twin of the
+                    // `string?` local's retain).
+                    //
+                    // fix #9365 (§28.9, §6.6, v0.360): the
+                    // `!compoundAssignedLocals` EXCLUSION is GONE from this
+                    // arm. It was there because a COMPOUND overwrite was a
+                    // plain store: the slot would then hold a value it did
+                    // not own, while the scope-end release (armed by this
+                    // admission) would spend the SOURCE's reference — the
+                    // `Array`'s own, freed by `bz_closure_release` — a
+                    // heap-use-after-free (issue #9365, shape (a): `var g :=
+                    // arr[0]; g ??= arr[1]; arr.Clear(); g!();`). The
+                    // compound store now takes a reference for the value it
+                    // stores (the `??=` arm's closure twin of the `string?`
+                    // local's retain), so the slot owns its value again and
+                    // the two arms agree: the bind retains, the compound
+                    // store retains, the scope end releases.
                     //
                     // fix #9364 (§28.9, v0.360): a CAPTURED such local is
                     // admitted too (the `isCapturedByLambda` exclusion is
@@ -49614,8 +49687,6 @@ void Emitter::collectClosureReleaseEligible(
                            lt->kind == sema::TypeRef::Kind::Function &&
                            dynamic_cast<const ast::NullLiteralExpr*>(v.init) &&
                            arrayReadAssignedLocals.count(
-                               static_cast<const void*>(s)) &&
-                           !compoundAssignedLocals.count(
                                static_cast<const void*>(s))) {
                     // fix #9327 (§28.9, §28.11, v0.359): the ASSIGNED
                     // spelling, `var g: (() -> int)? := null; … g := arr[0];`.
@@ -49627,12 +49698,28 @@ void Emitter::collectClosureReleaseEligible(
                     // gives the last one back. Admitted only for a local
                     // some `:=` assigns from an `Array` element read.
                     //
+                    // fix #9365 (§28.9, §6.6, v0.360): the COMPOUND `??=`
+                    // counts too (§6.6: `??=` IS an assignment — "not a
+                    // read-modify-write"), so `var g: (() -> int)? := null;
+                    // g ??= arr[0];` is admitted as well: the compound store
+                    // takes a reference for the value it stores, and the
+                    // scope-end release gives the last one back — exactly
+                    // once.
+                    //
                     // fix #9364 (§28.9, v0.360): a CAPTURED such local is
                     // admitted too (the `isCapturedByLambda` exclusion is
                     // gone), for the same reason as the initialised spelling
                     // above: the captured alias owns its reference from the
                     // first assignment on, and the capture machinery releases
                     // it exactly once.
+                    //
+                    // fix #9365 (§28.9, §6.6, v0.360): the
+                    // `!compoundAssignedLocals` EXCLUSION is GONE from this
+                    // arm too, for the reason the initialised spelling gives
+                    // above: the compound store now takes a reference for the
+                    // value it stores, so the slot owns its value across the
+                    // compound overwrite and the scope-end release gives the
+                    // last one back — exactly once.
                     closureAliasOwned_.insert(static_cast<const void*>(s));
                     candidates.push_back(s);
                     closureLocalCandidates_.insert(

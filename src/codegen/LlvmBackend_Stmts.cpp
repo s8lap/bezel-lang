@@ -2219,6 +2219,29 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          stringLocalSlotOwnsRef(*as->target) &&
                          !isPlusOneStringProducer(as->value.get()))
                     emitStringRetain(rhs);
+                // fix #9365 (§28.9, §6.6, v0.360): the CLOSURE twin of the
+                // `string?` local arm just above — a NULLABLE function-typed
+                // local that OWNS a reference to its value
+                // (closureLocalSlotOwnsRef) takes an independent +1 for the
+                // value `??=` stores into it. The slot is null here (the
+                // `??=` fires only when it is — §6.6: "`x ??= e` assigns `e`
+                // only when `x`'s current value is null"), so there is no
+                // displaced value to release; a +1 producer transfers its
+                // reference instead of being retained.
+                //
+                // WITHOUT this the compound store left the slot holding a
+                // value it did not own: `var g := arr[0]; g ??= arr[1];` then
+                // `arr.Clear();` freed the value `g` still named — a
+                // heap-use-after-free (issue #9365, shape (a); the released
+                // reference was the `Array`'s own, freed by
+                // `bz_closure_release`).
+                else if (rhs->getType()->isPointerTy() &&
+                         closureLocalSlotOwnsRef(*as->target) &&
+                         !(isPlusOneClosureProducer(as->value.get()) ||
+                           isUserMethodClosureReturnCall(as->value.get()) ||
+                           isLambdaClosureReturnCall(as->value.get()) ||
+                           isAwaitedClosureReturnCall(as->value.get())))
+                    emitClosureRetain(rhs);
                 // fix #5253 (§22.3 / §28.9, v0.313): a `ref` / `out` string
                 // PARAMETER — the `??=` twin of lowerStringRefParamStore. The
                 // caller's slot this aliases owns one reference for whatever

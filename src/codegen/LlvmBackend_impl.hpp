@@ -24470,6 +24470,21 @@ private:
     // fix #9327: a nullable function-typed local that owns its reference
     // from the bind (an owned alias of an `Array` element read).
     bool ownedNullableAliasTarget(const ast::Expr& target) const;
+    // fix #9365 (§28.9, §27.5, v0.360): does the slot of the NULLABLE
+    // function-typed LOCAL `target` own a reference to the value it holds?
+    // The CLOSURE twin of stringLocalSlotOwnsRef. TRUE for the shapes the
+    // closure-local machinery established: a PRODUCER-initialized local (the
+    // bind TRANSFERS the producer's +1 into the slot), an OWNED ALIAS (the
+    // bind RETAINS), a NO-INITIALIZER typed local the body assigns (the slot
+    // starts null and the first assignment gives it a reference) and the
+    // ASSIGNED spelling (`var g: (() -> int)? := null; g := arr[0];`).
+    // FALSE for a local bound from a BORROW (the slot owns nothing there —
+    // that bind is issue #8588's) and for a CAPTURED local (the shared CELL
+    // and the capture machinery own the value; the captured path has its
+    // own helper). A slot that owns a reference must take one for every
+    // value stored into it and give the displaced one back, exactly as the
+    // non-nullable closure local's does.
+    bool closureLocalSlotOwnsRef(const ast::Expr& target) const;
     bool lowerClosureLocalReassign(const ast::Expr& target, llvm::Value* slotAddr,
                                    llvm::Type* elemTy, llvm::Value* newVal,
                                    const ast::Expr* valueExpr);
