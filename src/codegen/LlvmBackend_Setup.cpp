@@ -41607,6 +41607,23 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
     return false;
 }
 
+// fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the ONE "mints a fresh +1
+// closure cell" predicate — see the declaration in LlvmBackend_impl.hpp.
+//
+// It is the union of the codegen-internal producer (`isPlusOneClosureProducer`
+// — a lambda literal, a method reference, and #9602's `?.` METHOD reference)
+// and the three closure-RETURNING-CALL twins. Every site that asks "does this
+// value own a closure cell of its own?" reads THIS predicate, so the answer
+// cannot differ between the site that decides whether the holder OWNS the
+// reference and the site that decides whether the holder GIVES IT BACK.
+bool Emitter::exprMintsClosureCell(const ast::Expr* init) const {
+    if (!init) return false;
+    return isPlusOneClosureProducer(init) ||
+           isUserMethodClosureReturnCall(init) ||
+           isLambdaClosureReturnCall(init) ||
+           isAwaitedClosureReturnCall(init);
+}
+
 
 // #429 (closure RETURN category) / §28.9 / §28.3: see the declaration in
 // LlvmBackend_impl.hpp. Recognize a CallExpr whose resolved callee is a

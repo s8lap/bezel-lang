@@ -24729,6 +24729,25 @@ private:
     // *call*, which is not a value-producing reference). Used to gate release
     // eligibility.
     bool isPlusOneClosureProducer(const ast::Expr* init) const;
+    // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the ONE predicate "does this
+    // expression MINT a fresh +1 CLOSURE CELL that the holder of the value
+    // owns?" — the union of `isPlusOneClosureProducer` (a lambda literal, a
+    // method reference, a `?.` METHOD reference — #9602) and the three
+    // closure-RETURNING-CALL twins.
+    //
+    // WHY IT IS ONE PREDICATE AND NOT A SECOND LIST. The capture path asks
+    // this question in two places — "does the captured LOCAL own the cell its
+    // slot holds?" (`capturedLocalOwnsRef`) and "is the captured CONTENT a
+    // closure cell?" (`CaptureEntry::closureContent`) — and the two answers
+    // must agree: the first decides whether the capture takes a reference of
+    // its own, the second decides whether the env destructor gives one back.
+    // A disagreement is a leak (the capture takes no reference and the env
+    // destructor gives none back) or a double free (both do). So both sites
+    // read THIS predicate, and it reads the SAME producer predicates
+    // `isPlusOneClosureProducer` reads — so a shape admitted there (#9602's
+    // `hn?.M`) is admitted here, with no second list of producer shapes to
+    // keep in step.
+    bool exprMintsClosureCell(const ast::Expr* init) const;
     // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): does this value expression
     // own a +1 closure reference of its OWN — a producer whose single
     // reference the collection's element slot can TAKE OVER (a TRANSFER)

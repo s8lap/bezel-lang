@@ -1916,6 +1916,27 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         //     §28.9/§28.3, class captures are borrows; no retain/release on the
         //     captured object itself.
         const sema::TypeRef*   semaTy = nullptr;
+        // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): TRUE when the captured
+        // CONTENT is a §27.6 CLOSURE CELL — the thing the env destructor must
+        // give back and the thing a 2nd-and-later capture must retain.
+        //
+        // The DECLARED TYPE is the usual answer (`semaTy->kind == Function`),
+        // but a local bound from a `?.` METHOD REFERENCE has NO declared type:
+        // sema does not type `hn?.M` (a method has no storage component, so
+        // `resolveNullCondMember` leaves the node UNTYPED), so the local's
+        // `declType` is null and the type-based answer is "not a closure" —
+        // while the value IS a closure cell (#9602 mints it) and the local
+        // owns its +1. The capture path then took the local's reference
+        // (#9602's producer admission) and the env destructor gave NOTHING
+        // back: a 64 B cell + its 8 B receiver env leaked on every iteration
+        // (issue #9613).
+        //
+        // So the answer is the OTHER question — "does the captured local's
+        // INITIALIZER mint a closure cell?" — read through the ONE producer
+        // predicate (`exprMintsClosureCell`), so a shape admitted by
+        // `isPlusOneClosureProducer` (#9602's `hn?.M`) is admitted here too,
+        // with no second list of producer shapes to keep in step.
+        bool                   closureContent = false;
         // §27.5 / §28.9 / #672: true when this capture is a +1-box-producer local
         // captured by exactly ONE lambda env (boxCaptureLocals_) — the
         // envdtor performs the DEFERRED scope-end bz_box_release that
@@ -2223,6 +2244,13 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             if (ce.semaTy && !genericSubstSemaTy_.empty())
                 ce.semaTy = substituteTypeRefLocal(ce.semaTy, genericSubstSemaTy_);
         }
+        // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): a captured PARAMETER is
+        // always TYPED (its declared type is the parameter's), so the closure
+        // content is the type's answer — the same answer every other capture
+        // gives. (The untypeable case is a captured LOCAL bound from an
+        // UNTYPED initializer; see the local arm below.)
+        ce.closureContent = ce.semaTy &&
+                            ce.semaTy->kind == sema::TypeRef::Kind::Function;
         // fix #9025 / #9026 / §27.5 / §28.1 / §28.9 (v0.359): a captured
         // `string` PARAMETER whose cell is WRITTEN, and whose per-capture
         // retain (#2689) is suppressed below (the #2706 mutated-shared cell,
@@ -2580,8 +2608,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 llvm::Value* str =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "str.pcap");
                 emitStringRetain(str);
-            } else if (ce.semaTy &&
-                       ce.semaTy->kind == sema::TypeRef::Kind::Function) {
+            } else if (ce.closureContent) {
                 llvm::Value* cl =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "cl.pcap");
                 emitClosureRetain(cl);
@@ -2798,9 +2825,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 const bool pContentsAlsoManaged =
                     ce.suppressContentRcInEnvdtor ||
                     (ce.semaTy &&
-                     ((ce.semaTy->kind == sema::TypeRef::Kind::Primitive &&
-                       ce.semaTy->primitive == sema::PrimitiveType::String) ||
-                      ce.semaTy->kind == sema::TypeRef::Kind::Function));
+                     (ce.semaTy->kind == sema::TypeRef::Kind::Primitive &&
+                      ce.semaTy->primitive == sema::PrimitiveType::String)) ||
+                    ce.closureContent;
                 // fix #8929 (§27.5 / §28.9, v0.359): the TYPE-driven half of
                 // `pContentsAlsoManaged` is not a blocker when the cell is
                 // SHARED — held by TWO OR MORE envs.
@@ -3620,6 +3647,79 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 }
             }
         }
+        // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the captured CONTENT is a
+        // closure cell when the local's DECLARED TYPE says so …
+        ce.closureContent = ce.semaTy &&
+                            ce.semaTy->kind == sema::TypeRef::Kind::Function;
+        // … OR when the local has NO declared type and its INITIALIZER mints a
+        // closure cell.
+        //
+        // THE DEFECT (issue #9613, MEASURED on r30-c1 @ 8af7f548b, the issue's
+        // own repro over 200 iterations under ASan):
+        //
+        //     var q := hn?.M;                               // a `?.` method reference
+        //     var l := lambda(x: int) => (q ?? dflt)(x);    // q CAPTURED
+        //
+        // -> "SUMMARY: AddressSanitizer: 14328 byte(s) leaked in 398
+        // allocation(s)" — one 64 B cell + its 8 B receiver env per iteration;
+        // the program's OUTPUT is correct (20900).
+        //
+        // WHY THE TYPE IS ABSENT. `hn?.M` is a METHOD reference through the
+        // null-conditional spelling: sema's `resolveNullCondMember` types the
+        // member's STORAGE component, and a method has none — so the `?.`
+        // node is left UNTYPED, and a local bound from it inherits no type
+        // (`lsym->declType = ctx_.exprType(*ld->initializer)` is null).
+        // #9602 made the `?.` method reference a +1 PRODUCER (the `ncmref`
+        // arm of `lowerExprInner` mints the §27.6 cell), so the local owns a
+        // +1 — but the capture path classifies the captured content by TYPE,
+        // and a typeless capture is "not a closure": the env destructor gave
+        // NOTHING back, while the capture took NO reference of its own
+        // (`capturedLocalOwnsRef` answers true for a producer initializer), so
+        // the cell's single +1 was never discharged.
+        //
+        // WHY THE PRODUCER PREDICATE IS THE RIGHT ANSWER. The dot form
+        // (`var q := h.M;`) is typed — sema types a method reference's
+        // FUNCTION type — so its capture is classified as a closure by type
+        // and the env destructor gives the cell back. The `?.` form mints the
+        // SAME cell by the SAME §27.6 rule, so it must be classified the SAME
+        // way: the ONE producer predicate (`exprMintsClosureCell`, which reads
+        // `isPlusOneClosureProducer` — #9602's own admission included) says
+        // the initializer mints a closure cell, so the capture IS a closure
+        // capture. The two sides of the accounting then agree, as they must:
+        // the capture takes no reference of its own (the local owns the +1)
+        // and the env destructor gives that +1 back.
+        // WHY A WRITTEN LOCAL IS EXCLUDED. `assignedCaptureVars_` is the
+        // codebase's own "the enclosing body WRITES this shared cell" fact
+        // (#2706's predicate, the one `mutatedSharedCaptureCell` reads). A
+        // captured local that is WRITTEN has its reference discharged by the
+        // WRITE path (the write releases the value it displaces), not by the
+        // environment destructor — and the environment destructor's release of
+        // the cell's FINAL content would then be a SECOND release of a value
+        // the write already accounted for.
+        //
+        // MEASURED, on the DOT form, on the base (r30-c1 @ 8af7f548b):
+        //
+        //     var q: ((int) -> int)? := h.M;
+        //     var l := lambda(x: int) => (q ?? dflt)(x);
+        //     q := dflt;                       // a BORROW written into the cell
+        //
+        // -> "ERROR: AddressSanitizer: heap-use-after-free" — the dot form
+        // over-releases there too. That is a PRE-EXISTING defect of the
+        // written-local accounting (in BOTH spellings) and it is NOT this
+        // issue's; it is filed separately. What matters here is that this
+        // fix must not EXTEND it to the `?.` spelling: with the exclusion the
+        // `?.` form keeps the base's behaviour on that shape exactly (the
+        // write discharges the cell; the environment destructor discharges
+        // nothing), so the fix is a strict no-op for a written local.
+        //
+        // Over-inclusion is the safe direction here (the base's behaviour is
+        // kept, so nothing new is released), exactly as `assignedCaptureVars_`
+        // 's own note says of its own over-inclusion.
+        if (!ce.closureContent && !ce.semaTy &&
+            !assignedCaptureVars_.count(static_cast<const void*>(decl))) {
+            LocalDeclInitView dv = localDeclInitView(decl);
+            ce.closureContent = exprMintsClosureCell(dv.init);
+        }
         // §27.5 / §28.9 / #672 / #802: arm the envdtor box release for a
         // +1-box-producer local captured by a closure. Every capturing env's
         // envdtor releases one box reference; the rc stays balanced via the
@@ -3677,7 +3777,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // closureKeptCaptureLocals_). The same trade as #4198: the stored
         // value leaks (#5866) instead of being freed under the collection.
         const bool capturedLocalKeptWithoutReference =
-            ce.semaTy && ce.semaTy->kind == sema::TypeRef::Kind::Function &&
+            ce.closureContent &&
             closureKeptCaptureLocals_.count(static_cast<const void*>(decl));
         ce.suppressContentRcInEnvdtor =
             mutatedSharedCaptureCell(
@@ -3721,8 +3821,13 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // reads through (#1017's two-pass split), and after every inner scope
         // has run — i.e. after the last envdtor that could observe the value.
         const bool contentIsString = isStringTypeRefNonNull(ce.semaTy);
-        const bool contentIsClosure =
-            ce.semaTy && ce.semaTy->kind == sema::TypeRef::Kind::Function;
+        // fix #9613 (§27.5 / §28.9, v0.360): the captured content is a closure
+        // cell when the local's declared type says so OR when the local has no
+        // declared type and its initializer mints one (the `?.` method
+        // reference of #9602) — the ONE classification the capture path and
+        // the env destructor both read, so the release this block defers and
+        // the release the env destructor performs cannot disagree.
+        const bool contentIsClosure = ce.closureContent;
         // fix #3778 (§27.5 / §28.9, v0.286): widen the #3752 gate's
         // `declaredShallower` conjunct with `inArgumentLambda_` so a
         // CAPTURING CLOSURE PASSED AS AN ARGUMENT also triggers the
@@ -3859,8 +3964,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 llvm::Value* str =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "str.vcap");
                 emitStringRetain(str);
-            } else if (ce.semaTy &&
-                       ce.semaTy->kind == sema::TypeRef::Kind::Function) {
+            } else if (ce.closureContent) {
                 llvm::Value* cl =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "cl.vcap");
                 emitClosureRetain(cl);
@@ -3872,8 +3976,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 llvm::Value* str =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "str.recap");
                 emitStringRetain(str);
-            } else if (ce.semaTy &&
-                       ce.semaTy->kind == sema::TypeRef::Kind::Function) {
+            } else if (ce.closureContent) {
                 llvm::Value* cl =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "cl.recap");
                 emitClosureRetain(cl);
@@ -3936,17 +4039,17 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             if (closureAliasOwned_.count(static_cast<const void*>(decl)))
                 return true;
             LocalDeclInitView dv = localDeclInitView(decl);
-            if (dv.init &&
-                (isPlusOneClosureProducer(dv.init) ||
-                 isUserMethodClosureReturnCall(dv.init) ||
-                 isLambdaClosureReturnCall(dv.init) ||
-                 isAwaitedClosureReturnCall(dv.init)))
+            // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the ONE producer
+            // predicate (`exprMintsClosureCell`), so this answer and
+            // `CaptureEntry::closureContent` — the answer that decides whether
+            // the env destructor gives the reference back — are the SAME
+            // question asked the same way.
+            if (exprMintsClosureCell(dv.init))
                 return true;
             return false;
         }();
         if (!alreadyBoxed && !isAccessorValueParam &&
-            !ce.suppressContentRcInEnvdtor && ce.semaTy &&
-            ce.semaTy->kind == sema::TypeRef::Kind::Function &&
+            !ce.suppressContentRcInEnvdtor && ce.closureContent &&
             !capturedLocalOwnsRef) {
             llvm::Value* cl =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "cl.pcap0");
@@ -4173,12 +4276,19 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             ((ce.semaTy->kind == sema::TypeRef::Kind::Primitive &&
               ce.semaTy->primitive == sema::PrimitiveType::String) ||
              ce.semaTy->kind == sema::TypeRef::Kind::Function);
+        // fix #9613 (§27.5 / §28.9, v0.360): the captured content is a
+        // closure cell when the local's declared type says so OR when the
+        // local has no declared type and its initializer mints one (the `?.`
+        // method reference of #9602) — and the env destructor DOES give that
+        // cell back, so the cell's own refcount protocol must not also apply.
+        const bool typedContentIsManaged =
+            ce.semaTy &&
+            ((ce.semaTy->kind == sema::TypeRef::Kind::Primitive &&
+              ce.semaTy->primitive == sema::PrimitiveType::String) ||
+             ce.semaTy->kind == sema::TypeRef::Kind::Function);
         const bool contentsAlsoManaged =
             ce.releaseBoxInEnvdtor || ce.suppressContentRcInEnvdtor ||
-            (ce.semaTy &&
-             ((ce.semaTy->kind == sema::TypeRef::Kind::Primitive &&
-               ce.semaTy->primitive == sema::PrimitiveType::String) ||
-              ce.semaTy->kind == sema::TypeRef::Kind::Function) &&
+            ((typedContentIsManaged || ce.closureContent) &&
              !asyncCallBoundedCell);
         // fix #4523 (§27.5 / §28.9, v0.306): #4509's arming, restated as TWO
         // independent obligations instead of one.
@@ -6383,8 +6493,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     llvm::Value* str =
                         builder_.CreateLoad(ptrTy(), cell, "str");
                     emitStringRelease(str);
-                } else if (ce.semaTy &&
-                           ce.semaTy->kind == sema::TypeRef::Kind::Function) {
+                } else if (ce.closureContent) {
                     // Closure capture: load and release the +1 we retained.
                     llvm::Value* cl =
                         builder_.CreateLoad(ptrTy(), cell, "cl");
