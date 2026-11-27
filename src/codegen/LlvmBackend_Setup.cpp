@@ -16768,7 +16768,7 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                     refParams_[target->params[pi]] = {args[pi + 1], elemTy};
                 } else {
                     // fix #9659: record the inlined body's binding.
-                    bindInlinedCtorParam(target->params[pi], args[pi + 1]);
+                    bindInlinedParam(target->params[pi], args[pi + 1]);
                 }
             }
             inlineCtorBody(target, subObj);

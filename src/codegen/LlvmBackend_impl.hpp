@@ -2502,11 +2502,16 @@ private:
     // fix #9659 (§27.5 / §28.9, v0.360): the PARAMETER slots of an INLINED
     // constructor body (a record body constructor, a generic class
     // constructor, a `this(...)` / base chain target), recorded by the site
-    // that creates them. Such a body is lowered into the CALLER's function,
-    // so its parameters have no prologue bind store of an `llvm::Argument` —
-    // the marker #9648 reads for a compiled body's parameter — and they may
-    // be bound INSIDE a caller loop, where every execution of the binding is
-    // a fresh activation of the constructor. Each entry holds the binding
+    // that creates them. fix #9702 (§23.3 / §23.4 / §27.5, v0.360): and of an
+    // INLINED ACCESSOR body — an indexer accessor's parameters and a setter's
+    // `value` (lowerIndexerGet / lowerIndexerSet / lowerIndexerCompoundCore /
+    // lowerPropertySet). §23.4: "An indexer is a property whose name is
+    // replaced by `[parameters]`"; §23.3: "The implicit setter parameter is
+    // `value`. It is a parameter of the setter". Such a body is lowered into
+    // the CALLER's function, so its parameters have no prologue bind store
+    // of an `llvm::Argument` — the marker #9648 reads for a compiled body's
+    // parameter — and they may be bound INSIDE a caller loop, where every
+    // execution of the binding is a fresh activation of the body. Each entry holds the binding
     // store and `loopStack_.size()` at the binding: every loop deeper than
     // that depth belongs to the inlined body and was entered AFTER the
     // binding, so the parameter is ONE variable across that loop's passes
@@ -2523,19 +2528,31 @@ private:
     };
     std::unordered_map<const llvm::AllocaInst*, InlinedParamBind>
         inlinedParamBinds_;
-    // fix #9659: bind one by-value parameter of an inlined constructor body to
-    // a fresh entry-block slot holding `v`, and record it (see above).
-    llvm::AllocaInst* bindInlinedCtorParam(const sema::Symbol* param,
-                                           llvm::Value* v) {
+    // fix #9659 / #9702: bind one by-value parameter of an inlined body to a
+    // fresh entry-block slot holding `v`, and record it (see above). The
+    // caller files the slot where the body looks the parameter up
+    // (`paramSlots_`, or `locals_` for a setter's `value`).
+    llvm::AllocaInst* bindInlinedParam(llvm::Value* v) {
         auto* slot = entryAlloca(v->getType());
-        llvm::StoreInst* si = builder_.CreateStore(v, slot);
-        paramSlots_[param] = slot;
-        inlinedParamBinds_[slot] = {llvm::WeakVH(si), loopStack_.size()};
+        noteInlinedParamBind(slot, builder_.CreateStore(v, slot));
         return slot;
     }
+    llvm::AllocaInst* bindInlinedParam(const sema::Symbol* param,
+                                       llvm::Value* v) {
+        auto* slot = bindInlinedParam(v);
+        paramSlots_[param] = slot;
+        return slot;
+    }
+    // fix #9702: record `store` — just emitted, at the current loop depth —
+    // as the binding of the inlined-body parameter slot `slot`. For a slot
+    // whose binding store is emitted before the body's own bindings are made
+    // (lowerIndexerCompoundCore spills each index once, for both accessors).
+    void noteInlinedParamBind(llvm::AllocaInst* slot, llvm::StoreInst* store) {
+        inlinedParamBinds_[slot] = {llvm::WeakVH(store), loopStack_.size()};
+    }
     // fix #9659: the binding store and loop depth recorded for `slot`, or
-    // nullptr when `slot` is not a live inlined-constructor parameter slot of
-    // the function being emitted.
+    // nullptr when `slot` is not a live inlined-body parameter slot of the
+    // function being emitted.
     llvm::StoreInst* inlinedParamBindStore(const llvm::AllocaInst* slot,
                                            std::size_t* loopDepth) const {
         auto it = inlinedParamBinds_.find(slot);
@@ -2548,6 +2565,11 @@ private:
         if (loopDepth) *loopDepth = it->second.loopDepth;
         return si;
     }
+    // fix #9659 / #9702: null a guarded `holder` at an inlined parameter's
+    // binding when that binding sits inside a caller loop (lowerLambda).
+    void resetInlinedParamHolderAtBind(
+        llvm::AllocaInst* slot, llvm::AllocaInst* holder,
+        std::vector<llvm::User*>& preCaptureUsers);
     // fix #4523 (§27.5 / §28.9, v0.306): the FUNCTION each `declScopeDepth_`
     // entry is a depth INTO. `declScopeDepth_` is module-wide and never cleared,
     // while `disposeStack_` is cleared per body (lowerLambda, every async resume

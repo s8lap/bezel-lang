@@ -3988,9 +3988,8 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
     for (std::size_t k = 0; k < ps->indexerParams.size() && k < argVals.size();
          ++k) {
         if (!argVals[k]) continue;
-        auto* slot = entryAlloca(argVals[k]->getType());
-        builder_.CreateStore(argVals[k], slot);
-        paramSlots_[ps->indexerParams[k]] = slot;
+        // fix #9702: record the inlined accessor body's binding (#9659).
+        auto* slot = bindInlinedParam(ps->indexerParams[k], argVals[k]);
         loopBodyDeclaredSlots_.insert(slot);  // fix #8864: fresh per invocation
     }
     llvm::Value* result = nullptr;
@@ -4975,16 +4974,14 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     for (std::size_t k = 0; k < ps->indexerParams.size() && k < argVals.size();
          ++k) {
         if (!argVals[k]) continue;
-        auto* slot = entryAlloca(argVals[k]->getType());
-        builder_.CreateStore(argVals[k], slot);
-        paramSlots_[ps->indexerParams[k]] = slot;
+        // fix #9702: record the inlined accessor body's binding (#9659).
+        auto* slot = bindInlinedParam(ps->indexerParams[k], argVals[k]);
         loopBodyDeclaredSlots_.insert(slot);  // fix #8864: fresh per invocation
     }
     // `value` param: look for the LocalSymbol anchored on pd.
     // The codegen's `lowerPropertySet` uses locals_[pd] for `value`.
     if (val) {
-        auto* slot = entryAlloca(val->getType());
-        builder_.CreateStore(val, slot);
+        auto* slot = bindInlinedParam(val);  // fix #9702: see above
         locals_[pd] = slot;
         loopBodyDeclaredSlots_.insert(slot);  // fix #8864: fresh per invocation
     }
@@ -6021,8 +6018,9 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             idxArgVals.push_back(nullptr);
             continue;
         }
-        llvm::AllocaInst* slot = entryAlloca(argVal->getType());
-        builder_.CreateStore(argVal, slot);
+        // fix #9702: the binding of the inlined accessor bodies' indexer
+        // parameter (#9659's record; both bodies read this one slot).
+        llvm::AllocaInst* slot = bindInlinedParam(argVal);
         idxSlots.push_back(slot);
         idxArgVals.push_back(argVal);
     }
@@ -6306,8 +6304,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
     }
     // Bind `value` (anchored on the PropertyDecl, per §22.10 / lowerIndexerSet).
     {
-        llvm::AllocaInst* vslot = entryAlloca(newVal->getType());
-        builder_.CreateStore(newVal, vslot);
+        llvm::AllocaInst* vslot = bindInlinedParam(newVal);  // fix #9702
         locals_[pd] = vslot;
         loopBodyDeclaredSlots_.insert(vslot);  // fix #8864
     }
@@ -10746,8 +10743,10 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     bool isStaticProp = std::any_of(ps->modifiers.begin(), ps->modifiers.end(),
                                     [](const auto& m){ return m == "static"; });
     if (isStaticProp) {
-        llvm::AllocaInst* slot = entryAlloca(v->getType());
-        builder_.CreateStore(v, slot);
+        // fix #9702 (§23.3 / §27.5, v0.360): record the inlined setter body's
+        // binding of `value` (#9659's `inlinedParamBinds_`), so a capture in
+        // a loop of the setter body shares ONE cell (see boxLocalSlot).
+        llvm::AllocaInst* slot = bindInlinedParam(v);
         locals_[pd] = slot;
         // fix #8864 (§23.3 / §27.5, v0.359): `value` is a parameter of the
         // setter, and every invocation binds it afresh. This body is INLINED
@@ -10971,8 +10970,7 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
         }
     }
     // Bind `value` — sema anchored its symbol's decl on the PropertyDecl.
-    llvm::AllocaInst* slot = entryAlloca(v->getType());
-    builder_.CreateStore(v, slot);
+    llvm::AllocaInst* slot = bindInlinedParam(v);  // fix #9702: see above
     locals_[pd] = slot;
     loopBodyDeclaredSlots_.insert(slot);  // fix #8864: see the static branch
     // fix #2712 / §23.3 / §28.9 (v0.240): the INSTANCE-property twin of the

@@ -1325,6 +1325,30 @@ llvm::GlobalVariable* Emitter::getFreedSlotGlobal() {
 }
 
 
+// fix #9659 / #9702 (§27.5 / §28.9, v0.360): a parameter of an INLINED body
+// (a constructor's, an accessor's) bound inside a CALLER loop is a fresh
+// variable for every activation, but a guarded holder is an entry-block alloca
+// of the caller, null-initialised once per CALLER activation. Null `holder`
+// at the parameter's recorded binding store, so every activation allocates
+// its own cell at its first capture, and drop that store from
+// `preCaptureUsers`: it stays on the pre-boxing alloca, which is the
+// parameter's storage until that capture. See the parameter-capture arm of
+// lowerLambda for the measured failure.
+void Emitter::resetInlinedParamHolderAtBind(
+    llvm::AllocaInst* slot, llvm::AllocaInst* holder,
+    std::vector<llvm::User*>& preCaptureUsers) {
+    if (!holder || holder == slot) return;
+    std::size_t bindLoopDepth = 0;
+    llvm::StoreInst* bind = inlinedParamBindStore(slot, &bindLoopDepth);
+    if (!bind || bindLoopDepth == 0) return;
+    llvm::IRBuilder<> rb(bind);
+    rb.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), holder);
+    preCaptureUsers.erase(std::remove(preCaptureUsers.begin(),
+                                      preCaptureUsers.end(),
+                                      static_cast<llvm::User*>(bind)),
+                          preCaptureUsers.end());
+}
+
 llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // fix #8950 (§28.14 *Call-bounded × deferred activation*, shape (1) "Frame
     // residence" / §27.5 / §28.9, v0.359): the ASYNC call-bounded signal
@@ -2423,19 +2447,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // store stays on the pre-boxing alloca, which is the parameter's
         // storage until that capture. A cell no route reclaims then leaks
         // instead of being shared — the safe direction.
-        if (!alreadyBoxed && wasGuardedParam && newSlot && newSlot != slot) {
-            std::size_t bindLoopDepth = 0;
-            if (llvm::StoreInst* bind =
-                    inlinedParamBindStore(slot, &bindLoopDepth);
-                bind && bindLoopDepth > 0) {
-                llvm::IRBuilder<> rb(bind);
-                rb.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), newSlot);
-                preCaptureUsers.erase(
-                    std::remove(preCaptureUsers.begin(), preCaptureUsers.end(),
-                                static_cast<llvm::User*>(bind)),
-                    preCaptureUsers.end());
-            }
-        }
+        if (!alreadyBoxed && wasGuardedParam)
+            resetInlinedParamHolderAtBind(slot, newSlot, preCaptureUsers);
         // fix #9004 (§27.5, v0.359): a capture site INSIDE A LOOP makes the
         // accesses the enclosing body already emitted against the
         // parameter's pre-boxing alloca run again on the next iteration,
@@ -3434,8 +3447,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         bool refreshesGuardedCell =
             (isPatternBinding || (declSym && declSym->isCatchBinding)) &&
             wasGuardedLocal;
-        if (!refreshesGuardedCell && !alreadyBoxed && wasGuardedLocal)
+        // fix #9702 (§23.3 / §27.5, v0.360): a setter's `value` is an
+        // inlined accessor's parameter filed under `locals_` — the parameter
+        // arm's #9659 reset above, for the same reason: every invocation
+        // inside a caller loop is a fresh variable and allocates its own
+        // cell. A no-op for every slot no inlined binding recorded.
+        if (!refreshesGuardedCell && !alreadyBoxed && wasGuardedLocal) {
+            resetInlinedParamHolderAtBind(slot, newSlot, preCaptureUsers);
             redirectSlotToCellHolder(slot, newSlot, preCaptureUsers);
+        }
         if (refreshesGuardedCell) {
             llvm::Value* current = builder_.CreateLoad(ce.valTy, slot,
                                                        "pattern.capture.value");
@@ -13099,7 +13119,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         refParams_[cs->params[pi]] = {args[pi + 1], elemTy};
                     } else {
                         // fix #9659: record the inlined body's binding.
-                        bindInlinedCtorParam(cs->params[pi], args[pi + 1]);
+                        bindInlinedParam(cs->params[pi], args[pi + 1]);
                     }
                 }
                 inlineCtorBody(cs, obj);
@@ -14399,7 +14419,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                                         argUns);
                             }
                             // fix #9659: record the inlined body's binding.
-                            bindInlinedCtorParam(cs->params[pi], argVal);
+                            bindInlinedParam(cs->params[pi], argVal);
                         }
                     }
                     // fix-forward #5262-ff (§4.6 / §28.3 "Exception-path
@@ -16938,7 +16958,7 @@ llvm::Value* Emitter::buildRecordValue(
                 refParams_[cs->params[pi]] = {av, elemTy};
             } else {
                 // fix #9659: record the inlined body's binding.
-                bindInlinedCtorParam(cs->params[pi], av);
+                bindInlinedParam(cs->params[pi], av);
             }
         }
         // fix #2712 / §28.1 / §28.9 / §9 (v0.240): the INLINED RECORD-CONSTRUCTOR

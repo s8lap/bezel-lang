@@ -7337,7 +7337,24 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
     // (an inner loop / if-then) that puts the init store in a different basic
     // block than the capture site, which the current-BB store heuristic below
     // misses (it would then reuse one stale first-iteration cell).
-    if (!freshEachIteration && loopBodyDeclaredSlots_.count(slot))
+    //
+    // fix #9702 (§23.3 / §23.4 / §27.5, v0.360): an INLINED accessor's
+    // parameter (an indexer parameter, a setter's `value`) carries #8864's
+    // mark too — its binding re-executes in the caller's function on every
+    // invocation, so a capture in the CALLER's loop must not keep a previous
+    // invocation's cell. But a capture inside a loop of the accessor body
+    // itself, DEEPER than the binding (`inlinedParamBinds_`, #9659), is one
+    // activation's loop: the parameter is ONE variable across its passes
+    // (§27.5), and the per-pass snapshot cell the mark chose there let the
+    // loop's next write release the string a chained closure's cell still
+    // held (MEASURED: heap-use-after-free in `lam$2`). That capture skips the
+    // mark and takes #9659's one-cell choice below.
+    std::size_t inlinedBindDepth = 0;
+    const bool inlinedParamInBodyLoop =
+        !smStateStruct_ && inlinedParamBindStore(slot, &inlinedBindDepth) &&
+        loopStack_.size() > inlinedBindDepth;
+    if (!freshEachIteration && !inlinedParamInBodyLoop &&
+        loopBodyDeclaredSlots_.count(slot))
         freshEachIteration = true;
     if (!freshEachIteration) {
         llvm::BasicBlock* cur = builder_.GetInsertBlock();
@@ -7422,12 +7439,7 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         // re-executed by each of its passes) keeps the choice below.
         bool oneVariableInLoop =
             localOutsideEveryLoop && !loopStack_.empty() && !smStateStruct_;
-        if (!oneVariableInLoop && !smStateStruct_) {
-            std::size_t bindLoopDepth = 0;
-            if (inlinedParamBindStore(slot, &bindLoopDepth) &&
-                loopStack_.size() > bindLoopDepth)
-                oneVariableInLoop = true;
-        }
+        if (inlinedParamInBodyLoop) oneVariableInLoop = true;
         if (!oneVariableInLoop && !loopStack_.empty() && !smStateStruct_ &&
             currentFn_) {
             llvm::BasicBlock* entryBB = &currentFn_->getEntryBlock();
