@@ -18236,7 +18236,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // (a local, a parameter, a field read) is never captured, because
             // the SOURCE owns that reference — releasing it here would be a
             // DOUBLE FREE.
-            if (condBoundaryDepth_ > 0) {
+            if (condBoundaryOpenInCurrentFn()) {
                 const ast::Expr* recvTempExpr = nullptr;
                 if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                         call.callee.get()))

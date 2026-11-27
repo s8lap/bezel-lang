@@ -324,6 +324,126 @@ std::string nestedGuardProgram() {
            "end Program; ";
 }
 
+// fix-forward #9530 (second) — the ON-DEMAND BODY rows.
+//
+// THE DEFECT the second non-author review found in ad7b50480: the boundary
+// state was CODEGEN-GLOBAL (a depth counter plus one vector of raw slots).
+// Lowering a condition can lower ANOTHER function's body on demand — a lambda
+// literal written in the condition, or the first instantiation of a generic
+// method called there — and that body's value-form receiver spill (an alloca
+// of THAT function) was captured into the OUTER boundary, whose discharge
+// then referenced it from the outer function:
+//   "Referring to an instruction in another function!" →
+//   "bezelc: codegen error: IR verification failed (malformed IR emitted)".
+// Both programs are valid and compile and run on the base.
+//
+// §28.3 K8 (v0.360): a full expression's temporaries are disposed "at their
+// full expression's end" — the condition's boundary owns the temporaries of
+// THAT evaluation, not those of a different function body. The rows assert,
+// on the PLAIN AOT path, that the program compiles and runs with the right
+// output and no over-release. They take no checked (LeakSanitizer) leg: the
+// lambda / generic body's own receiver temporary sits in a NON-condition
+// position, which still leaks on the base and here alike (#9546, a separate
+// open shape), so the checked leg would report that leak, not this defect.
+std::string onDemandBodyProgram(const char* members, const char* cond) {
+    return std::string(kShapeDecl) +
+           "public class Program " +
+           std::string(members) +
+           "  public static method Main() "
+           "    var i := 0; "
+           "    var t := 0; "
+           "    while i < 200 do "
+           "      if " + cond + " then t := t + 1; end; "
+           "      i := i + 1; "
+           "    end; "
+           "    Console.WriteLine(t); "
+           "  end Main; "
+           "end Program; ";
+}
+
+// A LAMBDA literal in the condition, whose body has a value-form receiver
+// temporary (the reviewer's `lam_min.bzl`, looped 200 times).
+std::string lambdaInConditionProgram() {
+    return onDemandBodyProgram(
+        "  public static method Apply(f: (int) -> int, k: int): int => f(k); ",
+        "Apply(lambda(k: int) => "
+        "Shape.Named(\"p\" + k.ToString()).Size(), i + 1000) > 0");
+}
+
+// The FIRST instantiation of a GENERIC method called in the condition, whose
+// body has a value-form receiver temporary (the reviewer's `gen_min.bzl`,
+// looped 200 times).
+std::string genericInConditionProgram() {
+    return onDemandBodyProgram(
+        "  public static method G<T>(x: T): int "
+        "    var n := Shape.Named(\"g\" + (1).ToString()).Size(); "
+        "    return n; "
+        "  end G; ",
+        "G<int>(i) > 0");
+}
+
+// fix-forward #9530 (second) — the RECORD-shaped temporary in a condition.
+// The earlier rows cover the CHOICE spelling only. A POSITIONAL record (no
+// explicit constructor) is the record construction #9517's classifier
+// PROVES owns its payload, so it is the record shape this fix discharges. A
+// record with an EXPLICIT constructor is NOT: the classifier treats the
+// constructor body as opaque (it may alias or retain the argument), so that
+// temporary still leaks in a condition exactly as it does at a discard —
+// the bounded direction, never a wrong release.
+std::string positionalRecordConditionProgram() {
+    return std::string(
+               "module M; "
+               "import System; "
+               "public record P(Name: string) "
+               "  public method Len(): int => Name.Length; "
+               "end P; ") +
+           "public class Program "
+           "  public static method Main() "
+           "    var t := 0; "
+           "    var i := 0; "
+           "    while i < 200 do "
+           "      if (new P(\"p\" + (i + 1000).ToString())).Len() > 0 then "
+           "        t := t + 1; "
+           "      end; "
+           "      i := i + 1; "
+           "    end; "
+           "    Console.WriteLine(t); "
+           "  end Main; "
+           "end Program; ";
+}
+
+// fix-forward #9530 (second) — a LAMBDA in the condition whose body has a
+// condition OF ITS OWN. Two boundaries in two functions: the OUTER
+// condition's receiver temporary (captured before the lambda body lowers)
+// and the lambda's own `if` condition's receiver temporary (a boundary
+// opened IN the lambda, discharged there). A guard that merely switches the
+// capture OFF while another function body lowers would leak the inner one;
+// a guard that does not separate the functions would fail IR verification.
+std::string lambdaWithOwnConditionProgram() {
+    return std::string(kShapeDecl) +
+           "public class Program "
+           "  public static method Apply(f: (int) -> int, k: int): int => f(k); "
+           "  public static method Main() "
+           "    var t := 0; "
+           "    var i := 0; "
+           "    while i < 200 do "
+           "      if Shape.Named(\"o\" + (i + 1000).ToString()).Size() + "
+           "         Apply(lambda(k: int) => do "
+           "           var r := 0; "
+           "           if Shape.Named(\"p\" + k.ToString()).Size() > 0 then "
+           "             r := 1; "
+           "           end; "
+           "           return r; "
+           "         end, i + 1000) > 0 then "
+           "        t := t + 1; "
+           "      end; "
+           "      i := i + 1; "
+           "    end; "
+           "    Console.WriteLine(t); "
+           "  end Main; "
+           "end Program; ";
+}
+
 }  // namespace
 
 // THE REGRESSION ROW: the issue's own repro — the CONDITION of an `if`
@@ -425,6 +545,50 @@ BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
 BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
            nested_guard_outer_receiver_not_released_early) {
     const std::string source = nestedGuardProgram();
+    auto plain = runAot(source);
+    didNotCrash(plain, 0, std::string("200\n"));
+    auto checked = runAotChecked(source);
+    expectClean(checked, 0, std::string("200\n"));
+}
+
+// fix-forward #9530 (second) — a LAMBDA in the condition. RED on ad7b50480
+// (the compile FAILED: "Referring to an instruction in another function!",
+// IR verification failed), GREEN with the fix-forward.
+BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
+           lambda_body_in_condition_not_captured_by_outer_boundary) {
+    auto plain = runAot(lambdaInConditionProgram());
+    didNotCrash(plain, 0, std::string("200\n"));
+}
+
+// fix-forward #9530 (second) — a GENERIC method's first instantiation in the
+// condition. RED on ad7b50480 (the same IR-verification compile failure),
+// GREEN with the fix-forward.
+BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
+           generic_body_in_condition_not_captured_by_outer_boundary) {
+    auto plain = runAot(genericInConditionProgram());
+    didNotCrash(plain, 0, std::string("200\n"));
+}
+
+// fix-forward #9530 (second) — a POSITIONAL RECORD temporary in a condition.
+// RED on a compiler WITHOUT #9530 (MEASURED with the r30-c1 staging bezelc
+// built before #9530: "7600 byte(s) leaked in 400 allocation(s)" over 200
+// iterations), GREEN with the series.
+BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
+           if_condition_positional_record_temp_released) {
+    auto r = runAotChecked(positionalRecordConditionProgram());
+    expectClean(r, 0, std::string("200\n"));
+}
+
+// fix-forward #9530 (second) — the OUTER condition and the lambda's OWN
+// condition each discharge their temporary in their own function. RED on a
+// compiler WITHOUT #9530 (MEASURED with the r30-c1 staging bezelc built
+// before #9530: "15200 byte(s) leaked in 800 allocation(s)" over 200
+// iterations), GREEN with the fix-forward. (Green on ad7b50480 too: it is the
+// control that a guard which merely switches the capture OFF while another
+// body lowers would turn RED.)
+BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
+           lambda_body_own_condition_discharges_in_its_own_function) {
+    const std::string source = lambdaWithOwnConditionProgram();
     auto plain = runAot(source);
     didNotCrash(plain, 0, std::string("200\n"));
     auto checked = runAotChecked(source);

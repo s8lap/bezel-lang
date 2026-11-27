@@ -10832,8 +10832,19 @@ void Emitter::registerCondBoundaryValueShapedTemp(const ast::Expr* e,
     // fix-forward #9530: the zero store dominates every use of the slot (the
     // entry block dominates the function), so a path that never reached the
     // receiver's own store reads a null value — see the comment above.
-    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(slot))
-        zeroInitEntrySlot(ai);
+    //
+    // fix-forward #9530 (second): capture ONLY a slot of the function the
+    // innermost open boundary was opened in. The caller arms the capture only
+    // then (`condBoundaryOpenInCurrentFn`); the slot check below is the
+    // backstop that keeps a spill of ANOTHER function's body (a lambda or a
+    // generic instantiation lowered on demand inside the condition) out of
+    // this boundary — the outer discharge would reference that function's
+    // alloca and fail IR verification.
+    auto* ai = llvm::dyn_cast<llvm::AllocaInst>(slot);
+    if (!ai || !condBoundaryOpenInCurrentFn() ||
+        ai->getFunction() != currentFn_)
+        return;
+    zeroInitEntrySlot(ai);
     condBoundaryTemps_.push_back({kind, slot, rt});
 }
 
@@ -10883,6 +10894,11 @@ void Emitter::emitCondBoundaryValueShapedTempReleases(std::size_t base) {
     // K8.1: "in reverse production order".
     for (std::size_t i = condBoundaryTemps_.size(); i > base; --i) {
         const CondBoundaryValueShapedTemp& t = condBoundaryTemps_[i - 1];
+        // fix-forward #9530 (second): never emit a walk over another
+        // function's slot (the discharge runs in `currentFn_`); such an entry
+        // is left undischarged — a bounded leak, never malformed IR.
+        auto* ai = llvm::dyn_cast<llvm::AllocaInst>(t.slot);
+        if (!ai || ai->getFunction() != currentFn_) continue;
         const sema::TypeRef* rt = resolveTypeParamRef(t.rt);
         if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
             continue;
@@ -10915,10 +10931,22 @@ void Emitter::emitCondBoundaryValueShapedTempReleases(std::size_t base) {
 // yet — for the outer boundary.
 llvm::Value* Emitter::lowerCondBoundaryExpr(const ast::Expr& e) {
     const std::size_t base = condBoundaryTemps_.size();
-    ++condBoundaryDepth_;
+    // fix-forward #9530 (second): the boundary is tagged with the function
+    // it opens in, so a function body lowered ON DEMAND while `e` lowers (a
+    // lambda in the condition, a generic method's first instantiation) never
+    // captures into it — see `condBoundaryFns_`.
+    llvm::Function* const fn = currentFn_;
+    condBoundaryFns_.push_back(fn);
     llvm::Value* v = lowerExpr(e);
-    --condBoundaryDepth_;
-    emitCondBoundaryValueShapedTempReleases(base);
+    condBoundaryFns_.pop_back();
+    // The discharge is emitted in the function the boundary opened in; if
+    // the lowering left `currentFn_` elsewhere (it never should), discharge
+    // nothing rather than walk a slot from the wrong body.
+    if (currentFn_ == fn) {
+        emitCondBoundaryValueShapedTempReleases(base);
+    } else if (condBoundaryTemps_.size() > base) {
+        condBoundaryTemps_.resize(base);
+    }
     return v;
 }
 

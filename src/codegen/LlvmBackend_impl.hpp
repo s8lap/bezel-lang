@@ -27045,9 +27045,25 @@ private:
         llvm::Value* slot;          // the temporary's own spill slot
         const sema::TypeRef* rt;    // its per-instantiation TypeRef
     };
-    // >0 while lowering a condition or a pattern guard — the K8.2 boundary
-    // the capture below is armed for.
-    unsigned condBoundaryDepth_ = 0;
+    // The OPEN condition / pattern-guard boundaries, innermost last, each
+    // tagged with the function it was opened IN (`currentFn_` at entry).
+    //
+    // fix-forward #9530 (§28.3 K8.1, v0.360): a boundary belongs to ONE
+    // function body. Lowering a condition can lower ANOTHER function's body
+    // on demand — a lambda literal in the condition, the first instantiation
+    // of a generic method called there — and that body's receiver spills are
+    // allocas of THAT function. A codegen-global depth counter captured them
+    // into the OUTER boundary, whose discharge then referenced another
+    // function's allocas ("Referring to an instruction in another function!",
+    // IR verification failed) on valid programs the base compiled. Keying
+    // the boundary on its function makes every on-demand body lowering safe
+    // structurally, whatever path reaches it: a capture is armed only while
+    // the INNERMOST open boundary was opened in the function being lowered.
+    std::vector<llvm::Function*> condBoundaryFns_;
+    bool condBoundaryOpenInCurrentFn() const {
+        return !condBoundaryFns_.empty() &&
+               condBoundaryFns_.back() == currentFn_;
+    }
     // The value-shaped temporaries produced by the CURRENT condition / guard
     // evaluation, in production order (the discharge runs in reverse, K8.1).
     std::vector<CondBoundaryValueShapedTemp> condBoundaryTemps_;
