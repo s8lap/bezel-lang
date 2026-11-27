@@ -727,11 +727,16 @@ std::string_view boundFormalName(const std::vector<ast::CallArgument>& args,
 //
 // per §28.3, §28.3.4, §15.4, §28.11, §22.5, v0.360, #9579
 void MethodOwnership::recordOwningLiteralConsumesInCallArgs(
-        const std::vector<ast::CallArgument>& args, const CalleeFormals& formals) {
+        const std::vector<ast::CallArgument>& args, const CalleeFormals& formals,
+        std::size_t onlyPos) {
     if (!formals.valid()) return;
     std::size_t pos = 0;
     for (const auto& a : args) {
         if (!a.value) { ++pos; continue; }
+        if (onlyPos != static_cast<std::size_t>(-1) && pos != onlyPos) {
+            ++pos;
+            continue;
+        }
         const std::size_t boundPos = boundParamIndex(args, pos, formals);
         ++pos;
         if (boundPos >= formals.size()) continue;
@@ -3095,8 +3100,14 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         // marker-free owned-consuming position at an argument too, so an
         // UNMARKED read of a named owned binding transfers ownership out of
         // the binding — the same record, through the same helper, so the two
-        // paths cannot disagree.
-        recordOwningLiteralConsumesInCallArgs(call->args, discFormals);
+        // paths cannot disagree. Recorded PER ARGUMENT, AFTER that argument's
+        // own read-check (the loop's tail below), exactly as `handleAssignment`
+        // and `handleReturn` record after their read-check: recorded before,
+        // the read-check walks the literal's own element and reports the
+        // binding it is about to consume as already moved out (fix-forward
+        // #9579). Per argument, not after the loop, so a later argument's read
+        // of the same binding (`Two2([p], p.v)`) still sees the consume
+        // (§22.5: arguments are evaluated left to right).
         // fix #7124 (§22.3, v0.359): a call through a FUNCTION VALUE has no
         // `discFormals`; its slots live on the callee's function type.
         const sema::TypeRef* fnValueTy =
@@ -3573,6 +3584,7 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
                     }
                 }
             }
+            recordOwningLiteralConsumesInCallArgs(call->args, discFormals, pos);
             ++pos;
         }
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(

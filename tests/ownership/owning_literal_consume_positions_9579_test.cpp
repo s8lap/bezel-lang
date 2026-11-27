@@ -227,3 +227,78 @@ BEZEL_TEST(ownership_owning_literal_consume_positions_9579,
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "owned value in `p` was already moved out at this point (§28.3)"));
 }
+
+// fix-forward #9579 — the CALL-ARGUMENT position reached through
+// `handleDischarge` (a call that is a nested argument, a bare statement or a
+// `return` operand). The first cut recorded the literal's consume BEFORE that
+// walk read-checked the argument, so the read-check saw the binding it was
+// about to consume as already moved out and rejected the issue's OWN repro
+// with a false "already moved out" error. `p` is read exactly once in each
+// program below, inside the literal: one legal consume (§28.3.4, K3.1;
+// §15.4: "A collection literal has no standalone type. It is well-typed only
+// in a context that provides the target type: a type annotation, or the
+// parameter type of a method call.").
+//
+// ROWS 4-6 are RED on r30-c1 + 14c7e38d8 (the false rejection) and on
+// r30-c1 alone (the ASan heap-use-after-free).
+
+// ROW 4 — the issue's own repro: the literal's call is itself an argument.
+BEZEL_TEST(ownership_owning_literal_consume_positions_9579,
+           nested_call_argument_literal_consumes_once_spec_28_3_4) {
+    auto r = runAotChecked(program(
+        "  public static method Take(x: owned OwningArray<Pt>): int "
+        "    using var hold := move x; "
+        "    return hold.Count; "
+        "  end Take; ",
+        "    var i := 0; "
+        "    while i < 200 do "
+        "      var p := new Pt(1); "
+        "      Console.WriteLine(Program.Take([p])); "
+        "      i := i + 1; "
+        "    end while; "
+        "    return 0; "));
+    std::string expected;
+    for (int i = 0; i < 200; ++i) expected += "1\n";
+    expectClean(r, 0, expected);
+}
+
+// ROW 5 — a BARE-STATEMENT call.
+BEZEL_TEST(ownership_owning_literal_consume_positions_9579,
+           bare_statement_call_argument_literal_consumes_once_spec_28_3_4) {
+    auto r = runAotChecked(program(
+        "  public static method Sink(x: owned OwningArray<Pt>) "
+        "    using var h := move x; "
+        "  end Sink; ",
+        "    var i := 0; var acc := 0; "
+        "    while i < 200 do "
+        "      var p := new Pt(1); "
+        "      Sink([p]); "
+        "      acc := acc + 1; "
+        "      i := i + 1; "
+        "    end while; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "));
+    expectClean(r, 0, "200\n");
+}
+
+// ROW 6 — a `return` operand call.
+BEZEL_TEST(ownership_owning_literal_consume_positions_9579,
+           return_operand_call_argument_literal_consumes_once_spec_28_3_4) {
+    auto r = runAotChecked(program(
+        "  public static method Take(x: owned OwningArray<Pt>): int "
+        "    using var hold := move x; "
+        "    return hold.Count; "
+        "  end Take; "
+        "  public static method Go(): int "
+        "    var p := new Pt(1); "
+        "    return Take([p]); "
+        "  end Go; ",
+        "    var i := 0; var acc := 0; "
+        "    while i < 200 do "
+        "      acc := acc + Go(); "
+        "      i := i + 1; "
+        "    end while; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "));
+    expectClean(r, 0, "200\n");
+}

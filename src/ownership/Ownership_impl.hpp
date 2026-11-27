@@ -5238,9 +5238,13 @@ private:
     // (`Show(x: Array<T>)`) consumes nothing, while an OWNING-family one
     // (`Take(x: owned OwningArray<T>)`) owns its element slots. Definition
     // and rationale: Ownership.cpp.
+    // `onlyPos` (default: every argument) restricts the record to ONE argument,
+    // so a caller that read-checks argument by argument can record each
+    // argument's consume AFTER its own read-check (handleDischarge).
     void recordOwningLiteralConsumesInCallArgs(
         const std::vector<ast::CallArgument>& args,
-        const CalleeFormals& formals);
+        const CalleeFormals& formals,
+        std::size_t onlyPos = static_cast<std::size_t>(-1));
     // fix #9579 (§28.3, v0.360): the literal ELEMENTS whose consumed state has
     // already been marked in THIS block visit — the per-visit dedupe that
     // keeps a literal reached through more than one position's walker from
