@@ -11771,16 +11771,27 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // read of a moved-from binding — the consume's own error, reported for
     // the consume's own element.
     //
-    // Scoped to a FIELD store (a member-access target): the field's own
-    // cascade disposes the elements (§28.11), so the consumed binding's
-    // scope-end free must find a null slot and dispose nothing. A store into
-    // a plain LOCAL is NOT this position — the local's own disposal
-    // bookkeeping is a separate question, and a local that is not itself
-    // disposed would leak the element rather than double-free it.
-    if (const auto* ma =
-            dynamic_cast<const ast::MemberAccessExpr*>(as.target.get())) {
-        if (const sema::TypeRef* fldTy = ctx_.exprType(*as.target))
-            recordOwningLiteralConsumesAt(as.value.get(), fldTy);
+    // A FIELD store (a member-access target): the field's own cascade
+    // disposes the elements (§28.11), so the consumed binding's scope-end
+    // free must find a null slot and dispose nothing.
+    //
+    // fix #9623 (§28.3's consume table K3.1 / §15.4 / §28.11, v0.360): an
+    // ASSIGNMENT to an EXISTING named binding (`arr := [p]`, a bare
+    // identifier target — a local, a parameter, or an implicit-`this`
+    // field) is the same position. §15.4: the literal's target type is the
+    // binding's declared type, and an OWNING-family binding owns the
+    // literal's element slots exactly as the local-declaration position
+    // (`var arr: OwningArray<Pt> := [p];`, #9460) does — reassigning a
+    // binding does not change what its type's slots own. #9579 scoped this
+    // position out, so `p` stayed a borrow in the collection's owned slot:
+    // the collection's cascade and `p`'s own scope-end free both disposed
+    // it (measured: an AddressSanitizer heap-use-after-free, in a loop and
+    // straight-line alike). A BORROWING-family binding (`Array<Pt>`) records
+    // nothing, exactly as at every other position.
+    if (dynamic_cast<const ast::MemberAccessExpr*>(as.target.get()) ||
+        dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
+        if (const sema::TypeRef* slotTy = ctx_.exprType(*as.target))
+            recordOwningLiteralConsumesAt(as.value.get(), slotTy);
     }
     // fix #7974 (§28.3 / §28.8.1, v0.355): the ASSIGNMENT twin of the
     // plain-binding / `??` / return twins — a `move` marker on a BORROW-STATE

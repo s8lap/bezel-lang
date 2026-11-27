@@ -1762,6 +1762,21 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
         // which live on the TypeDecl, not a ConstructorSymbol member (#1627) —
         // and an IMPORTED constructor's, which live on ParameterSymbols (#2659).
         const CalleeFormals ctorParams = resolveCtorParams(*ne, ctx_);
+        // fix #9623 (§28.3's consume table K3.1 / §28.3.4's owned-local-read
+        // row / §15.4 / §28.11, v0.360): the CONSTRUCTOR-ARGUMENT position,
+        // the `new T(...)` twin of `recordMovesInArgs`' own call. §15.4: the
+        // literal is context-typed by the parameter it is passed to, so an
+        // OWNING-family ctor formal (`new Holder([p])` over
+        // `xs: owned OwningArray<Pt>`) makes the element slot a marker-free
+        // owned-consuming position and the read transfers ownership out of
+        // `p`. #9579 reached only the method-call twins, so `p` stayed a
+        // borrow in the collection's owned slot and both the collection's
+        // cascade and `p`'s scope-end free disposed it (measured: an
+        // AddressSanitizer heap-use-after-free). The same helper as the call
+        // position, so the two cannot disagree. Recorded BEFORE the loop, as
+        // `recordMovesInArgs` does: the caller (`handleLocalDecl`,
+        // `handleAssignment`) read-checked the whole expression already.
+        recordOwningLiteralConsumesInCallArgs(ne->args, ctorParams);
         // §28.13 / stdlib §2.16 (#603): `new Shared<T>(value)` is a builtin
         // type with no user ConstructorDecl. Its sole constructor takes an
         // `owned value: T` at position 0 (per stdlib §2.16). Detect this so
@@ -4023,6 +4038,16 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
                     }
                 }
             }
+            // fix #9623 (§28.3's consume table K3.1 / §15.4 / §28.11,
+            // v0.360): the bare-statement / return-operand CONSTRUCTOR twin of
+            // the CallExpr arm's per-argument record above — an OWNING-family
+            // ctor formal's literal argument consumes its named owned
+            // elements. Recorded AFTER this argument's own read-check (the
+            // `checkRead` above), or that read-check would find the binding
+            // it is about to consume already moved out (fix-forward #9579's
+            // ordering), and per argument, so a LATER argument's read of the
+            // same binding (`new Holder2([p], p.v)`) still sees the consume.
+            recordOwningLiteralConsumesInCallArgs(ne->args, ctorParams, pos);
             ++pos;
         }
         // §28.3 / §22.4 (fix #2681): mirror the CallExpr branch's
