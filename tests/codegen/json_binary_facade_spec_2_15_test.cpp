@@ -4384,7 +4384,7 @@ end Program;
 }
 
 // new Json() is rejected: Json is a static class.
-// Spec: stdlib 2.15 ("Two static classes, declared in System.Serialization": `public static class Json`); spec 10 static classes, v0.360.
+// Spec: stdlib 2.15 ("Two static classes, declared in System.Serialization": `public static class Json`); spec §11.7 static classes, v0.360.
 BEZEL_TEST(codegen_json_binary_facade_spec_2_15, json_is_a_static_class_not_constructible_spec_2_15) {
     // Leg 1: the facade exists and works under the import (so this row is RED on a base without it).
     JitResult ok = runAot(R"BZ(module M;
