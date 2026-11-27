@@ -45564,6 +45564,25 @@ struct ClosureEscapeWalker {
     // callee holds no reference once the call returns). Off on every other
     // walk, whose verdicts are unchanged.
     bool closureLocalAssignTakesReference = false;
+    // fix-forward #9365 (§28.9, v0.360): the NULLABLE function-typed locals
+    // whose `:=` overwrite `lowerClosureLocalReassign` now lowers with
+    // retain-new / release-old (fix #9365: the slot owns a reference to the
+    // value it holds). Set only on the KEPT walk and on the
+    // reaching-definition analysis, which read it through
+    // isOwningClosureLocalAssign; every other walk keeps the
+    // non-nullable-only answer of isClosureTypedLocalAssign.
+    const std::unordered_set<const void*>* nullableOwningLocals = nullptr;
+    // fix-forward #9365 (§28.9, v0.360): set on the KEPT walk when the
+    // target itself is a NULLABLE owning local (see nullableOwningLocals).
+    // A FORWARDED bind of it (`var t := k ?? target;`,
+    // `var t := (if c then target else null);`) binds a local that holds no
+    // reference of its own, and nothing tracks that local's reads against
+    // a later overwrite of target — so for such a target the bind is a site
+    // that keeps the value without a reference: the definition reaching it
+    // is kept, and the overwrite after it does not release the displaced
+    // value (a leak at worst, never the release of a value `t` still names).
+    // Only for a target the body reassigns (assignedSomewhere).
+    bool targetIsNullableOwning = false;
     std::function<bool(const ast::CallExpr&, std::size_t)> callBoundedArg;
     // fix #8753 / #8769 (§28.9 / §27.5, v0.359): WHERE the KEPT walk met
     // target. Set only on that walk: every statement at which it set
@@ -46030,6 +46049,47 @@ struct ClosureEscapeWalker {
         if (!tt || tt->kind != sema::TypeRef::Kind::Function) return false;
         if (tt->nullable) return false;
         return true;
+    }
+
+    // fix-forward #9365 (§28.9, v0.360): is `target_expr` a local whose `:=`
+    // overwrite takes a reference for the value it stores and gives the
+    // displaced one back? Every non-nullable closure-typed local or parameter
+    // (isClosureTypedLocalAssign), and — since fix #9365 — a NULLABLE
+    // function-typed local in `nullableOwningLocals`. The KEPT walk and the
+    // reaching-definition analysis must agree with what
+    // `lowerClosureLocalReassign` lowers: with the nullable overwrite
+    // releasing the displaced value, a nullable local whose value a site
+    // keeps WITHOUT a reference (`var b: Object := g;`, `b := g;` into a
+    // `null`-initialised slot that owns nothing) has to keep that value
+    // alive, which only the per-definition analysis (closureReassignKeepsOld_)
+    // can say — and it gave up on every nullable target before.
+    // fix-forward #9365: see targetIsNullableOwning.
+    void noteNullableForwardedBindKeep(const ast::Expr* init) {
+        // Only a target the body REASSIGNS: with no overwrite nothing
+        // releases the value early, and the forwarded-bind pass decides the
+        // target's fate by what the bound local does (#8717), as before.
+        if (!targetIsNullableOwning || !assignedSomewhere || inLambda || !init)
+            return;
+        const bool savedSkip = skipLambdaLiteral_;
+        skipLambdaLiteral_ = true;
+        const bool reads = containsTargetAnywhere(init);
+        skipLambdaLiteral_ = savedSkip;
+        if (!reads) return;
+        keptWithoutReference_ = true;
+        if (keptSiteStmts) keptSiteStmts->push_back(curStmt_);
+    }
+
+    bool isOwningClosureLocalAssign(const ast::Expr& target_expr) const {
+        if (isClosureTypedLocalAssign(target_expr)) return true;
+        if (!nullableOwningLocals) return false;
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(&target_expr);
+        if (!id) return false;
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx.exprSymbol(*id));
+        if (!loc || !loc->decl) return false;
+        const sema::TypeRef* tt = ctx.exprType(target_expr);
+        return tt && tt->kind == sema::TypeRef::Kind::Function &&
+               tt->nullable &&
+               nullableOwningLocals->count(static_cast<const void*>(loc->decl));
     }
 
     // fix #3805 follow-up #2 (review NEEDS-FIX, delta re-review): does
@@ -47363,7 +47423,10 @@ struct ClosureEscapeWalker {
                                              ld->initializer.get()));
             if (ldFwd) expr(ld->initializer.get(), /*safeRead=*/true);
             identityCallForwards_ = ldSavedIdFwd;
-            if (ldFwd) return;
+            if (ldFwd) {
+                noteNullableForwardedBindKeep(ld->initializer.get());
+                return;
+            }
             // fix #8743: `var rb := new RB(… target …);` — the record local
             // holds target's value and no reference; the forwarded-bind pass
             // decides target from what `rb` does (recordHolderMode).
@@ -47406,7 +47469,10 @@ struct ClosureEscapeWalker {
                                              lc->value.get()));
             if (lcFwd) expr(lc->value.get(), /*safeRead=*/true);  // #8717
             identityCallForwards_ = lcSavedIdFwd;
-            if (lcFwd) return;
+            if (lcFwd) {
+                noteNullableForwardedBindKeep(lc->value.get());
+                return;
+            }
             if (!inLambda &&
                 recordBindForwardsTarget(lc->type.get(), lc->value.get()))
                 return;  // fix #8743
@@ -47745,7 +47811,7 @@ struct ClosureEscapeWalker {
                 // fix #8723 / #8747: see closureLocalAssignTakesReference.
                 if (closureLocalAssignTakesReference && as->op == ":=" &&
                     as->target && as->value &&
-                    isClosureTypedLocalAssign(*as->target) &&
+                    isOwningClosureLocalAssign(*as->target) &&
                     forwardsTarget(as->value.get(), /*sawWrap=*/true))
                     inReferenceTakingSite_ = true;
                 // fix #9333 (§28.11 / §28.9, v0.359): `st := [f, g];` — a
@@ -47860,6 +47926,12 @@ struct ClosureEscapeWalker {
 struct ClosureLocalAssignScan {
     const sema::SemaContext& ctx;
     std::unordered_set<const void*>& assigned;
+    // fix #9327: when set, the locals assigned through a COMPOUND form
+    // (`g ??= e;`). fix-forward #9365: the nullable owned-alias arms no
+    // longer read it (the `??=` store now takes a reference for a slot that
+    // owns one); the NON-nullable all-borrow `??`-join arm (fix-forward
+    // #9529) still does.
+    std::unordered_set<const void*>* compound = nullptr;
     // fix #9327: when set, the locals assigned (`:=`) from a built-in
     // `Array` element read (`g := arr[i];`).
     std::unordered_set<const void*>* fromArrayRead = nullptr;
@@ -47971,6 +48043,14 @@ struct ClosureLocalAssignScan {
                                 fromArrayRead->insert(
                                     static_cast<const void*>(loc->decl));
                         }
+            if (compound && as->op != ":=")
+                if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                        as->target.get()))
+                    if (auto* loc = dynamic_cast<sema::LocalSymbol*>(
+                            ctx.exprSymbol(*id)))
+                        if (loc->decl)
+                            compound->insert(
+                                static_cast<const void*>(loc->decl));
             expr(as->target.get()); expr(as->value.get()); return; }
         if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
             target(inc->target.get());
@@ -49344,9 +49424,11 @@ void Emitter::collectClosureReleaseEligible(
     // walker read `var cmp := g;` as an escape of `g`): the 64 B the
     // issue's control leaked.
     std::unordered_set<const void*> assignedLocals;
+    std::unordered_set<const void*> compoundAssignedLocals;
     std::unordered_set<const void*> arrayReadAssignedLocals;
     {
         ClosureLocalAssignScan as{ctx_, assignedLocals};
+        as.compound = &compoundAssignedLocals;
         as.fromArrayRead = &arrayReadAssignedLocals;
         for (auto& s : body) as.stmt(s.get());
     }
@@ -49613,7 +49695,32 @@ void Emitter::collectClosureReleaseEligible(
                 } else if (lt && lt->nullable &&
                            lt->kind == sema::TypeRef::Kind::Function &&
                            (isArrayElementRead(v.init) ||
-                            isBorrowedClosureCaseJoin(v.init))) {
+                            isBorrowedClosureCaseJoin(v.init) ||
+                            isBorrowedClosureRead(v.init))) {
+                    // fix-forward #9365 (§28.9, §27.2, v0.360): EVERY
+                    // borrowed read is admitted for the NULLABLE alias, not
+                    // just the `Array` element read and the `case` join — a
+                    // local, a parameter, a field, an auto-property's
+                    // storage and an `if` over those (`isBorrowedClosureRead`,
+                    // the predicate the NON-nullable alias arm above admits
+                    // under). `var t := g;` over a nullable `g` is a second
+                    // name for `g`'s function value exactly as the
+                    // non-nullable bind is (§27.2: a function value is a
+                    // value of its function type, and `T?` only adds `null`
+                    // to it), so it takes its OWN reference at the bind.
+                    //
+                    // WITHOUT IT the alias took no reference (issue #8588's
+                    // bind), and fix #9365's overwrite of a nullable SOURCE
+                    // that owns its reference — retain the new value,
+                    // release the displaced one — freed the value the alias
+                    // still named: `var g: (() -> int)? := lambda() => 1;
+                    // var t := g; g := null; t!();` was a heap-use-after-free
+                    // (MEASURED, `--sanitize=address`, 200 iterations; the
+                    // base only leaked 12800 B there, and `var t := g; g :=
+                    // k; k := t;` printed 4200 cleanly on the base). §28.9:
+                    // "a function value lives until its last holder lets go"
+                    // — so each holder gives back exactly the reference it
+                    // took, and the alias must have taken one.
                     // fix #9327 (§28.9, §28.11, v0.359): a NULLABLE function
                     // value read out of an `Array` element is a second name
                     // for the element's value, exactly as a non-nullable one
@@ -50841,6 +50948,16 @@ void Emitter::collectClosureReleaseEligible(
         std::unordered_set<const void*> candKeys;
         for (const ast::Node* c : candidates)
             candKeys.insert(static_cast<const void*>(c));
+        // fix-forward #9365 (§28.9, v0.360): the locals whose NULLABLE
+        // overwrite retains the new value and releases the displaced one —
+        // the same classification `lowerClosureLocalReassign` reads
+        // (ownedNullableAliasTarget / closureLocalSlotOwnsRef): an owned
+        // alias, or a candidate that is not a captured cell. See
+        // ClosureEscapeWalker::isOwningClosureLocalAssign.
+        std::unordered_set<const void*> nullableOwning;
+        for (const void* k : candKeys)
+            if (closureAliasOwned_.count(k) || !closureLocalCapturedCell_.count(k))
+                nullableOwning.insert(k);
         // src -> dst. fix #8769: `def` is the definition of dst that carries
         // src's value (the AssignmentStmt, or for an owned alias's bind the
         // alias's own declaration, i.e. dst) and also the statement where the
@@ -50945,6 +51062,16 @@ void Emitter::collectClosureReleaseEligible(
             kw.reassignedLocals = &assignedLocals;
             kw.walkWholeBody = true;
             kw.closureLocalAssignTakesReference = true;
+            kw.nullableOwningLocals = &nullableOwning;  // fix-forward #9365
+            if (nullableOwning.count(key)) {
+                LocalDeclInitView kv = localDeclInitView(c);
+                const sema::TypeRef* kt =
+                    kv.type ? ctx_.resolvedType(*kv.type) : nullptr;
+                if (!kt && kv.init) kt = ctx_.exprType(*kv.init);
+                kw.targetIsNullableOwning =
+                    kt && kt->kind == sema::TypeRef::Kind::Function &&
+                    kt->nullable;
+            }
             kw.callBoundedArg = [this](const ast::CallExpr& call,
                                        std::size_t ai) {
                 return isCallBoundedClosureArgPosition(call, ai);
@@ -51067,6 +51194,7 @@ void Emitter::collectClosureReleaseEligible(
             std::vector<LoopFrame*> loops;
             std::vector<FlowState*> tryAccs;
             ClosureEscapeWalker bw{ctx_, b, &slotPolicy};
+            bw.nullableOwningLocals = &nullableOwning;  // fix-forward #9365
             auto hasOwn = [&](const DefSet& d) {
                 for (const void* x : d)
                     if (ownDefs.count(x)) return true;
@@ -51296,7 +51424,7 @@ void Emitter::collectClosureReleaseEligible(
                                    : nullptr;
                     if (!loc || !loc->decl || nodeKey(loc->decl) != b) return;
                     if (as->op != ":=" || !as->value ||
-                        !bw.isClosureTypedLocalAssign(*as->target)) {
+                        !bw.isOwningClosureLocalAssign(*as->target)) {
                         out.complete = false;
                         return;
                     }
@@ -51499,6 +51627,37 @@ void Emitter::collectClosureReleaseEligible(
             if (!f.keptAtExit && f.keptAtUnwind)
                 closureReassignedKeptAtUnwind_.insert(key);
             if (!f.keptAtExit) continue;
+            changedAny |= closureReleaseEligible_.erase(key) != 0;
+            changedAny |= closureEscapingScopeEndRelease_.erase(key) != 0;
+            closureReassignedKeptAtExit_.insert(key);
+        }
+        // fix-forward #9365 (§28.9, v0.360): a NULLABLE owning local that is
+        // KEPT somewhere and whose definitions the analysis above could not
+        // follow (a `??=` store, an assignment inside a lambda, an exit it
+        // cannot see) keeps EVERY value it held: none of its `:=` overwrites
+        // releases the displaced value, and it has no scope-end or call-site
+        // release. Before fix #9365 every such overwrite was a plain store
+        // (the value lived on), so this is the pre-#9365 behaviour for that
+        // local — the imprecision costs a leak (the #5866 residual), never a
+        // release of a value a reference-less site still names (§28.9: "a
+        // function value lives until its last holder lets go").
+        for (const ast::Node* c : candidates) {
+            const void* key = static_cast<const void*>(c);
+            if (!kept.count(key) || defFlows.count(key) ||
+                !nullableOwning.count(key) || captured.count(key) ||
+                !assignedLocals.count(key))
+                continue;
+            LocalDeclInitView cv = localDeclInitView(c);
+            const sema::TypeRef* ct =
+                cv.type ? ctx_.resolvedType(*cv.type) : nullptr;
+            if (!ct && cv.init) ct = ctx_.exprType(*cv.init);
+            if (!ct || ct->kind != sema::TypeRef::Kind::Function ||
+                !ct->nullable)
+                continue;
+            for (const ast::Stmt* a : assignsOf[key])
+                if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(a))
+                    closureReassignKeepsOld_.insert(
+                        static_cast<const void*>(as->target.get()));
             changedAny |= closureReleaseEligible_.erase(key) != 0;
             changedAny |= closureEscapingScopeEndRelease_.erase(key) != 0;
             closureReassignedKeptAtExit_.insert(key);

@@ -240,3 +240,152 @@ end Program;
 )BZL";
     expectClean(runAotChecked(src), "600\n");
 }
+
+// ---------------------------------------------------------------------------
+// fix-forward #9365 — the overwrite of the SOURCE of a nullable alias.
+//
+// `var t := g;` over a nullable function-typed `g` binds an alias. With the
+// fix above, the overwrite `g := …` releases the value `g` held; on
+// r30-c1 + 15f62eb56 the alias took no reference of its own (the #8588
+// shape: the #9327 nullable owned-alias arm admitted only an `Array` element
+// read and a `case` join, not a bare local read), so the release freed the
+// value `t` still named. §28.9 (v0.360): a function value lives until its
+// LAST holder lets go; §27.2 (v0.360): the alias is a holder like any other
+// local. The fix-forward makes the nullable alias bind take its own
+// reference (as the non-nullable alias's bind has since #8440), so each of
+// `g` and `t` gives back exactly the reference it took.
+// ---------------------------------------------------------------------------
+
+// ROW 5 — a SWAP through a nullable temporary, and this suite's second named
+// boundary control (lane contract §7: the ASan leg over 200 iterations is
+// not expressible as a corpus case).
+//
+// After the swap `g` holds the second lambda (2) and `k` the first (1): 21
+// per iteration and 4200 over 200.
+//
+// GREEN on r30-c1 (every overwrite was a plain store, and nothing was
+// released early). RED on r30-c1 + 15f62eb56: heap-use-after-free — `g := k`
+// released the first lambda, which `t` (and then `k`) still named.
+BEZEL_TEST(nullable_fn_local_overwrite_owns_reference_9365,
+           swap_through_nullable_alias_stays_live_spec_28_9) {
+    const std::string src = R"BZL(
+module P;
+import System;
+import System.Collections;
+public class Program
+  public static method Main(): int
+    var acc := 0;
+    for var i in 0..<200 do
+      var g: (() -> int)? := lambda() => 1;
+      var k: (() -> int)? := lambda() => 2;
+      var t := g;
+      g := k;
+      k := t;
+      acc := acc + g!() * 10 + k!();
+    end for;
+    Console.WriteLine(acc);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+    expectClean(runAotChecked(src), "4200\n");
+}
+
+// ROW 6 — the alias's source OVERWRITTEN with a fresh lambda; the alias is
+// called afterwards.
+//
+// The alias reads 1 and the new value 5: 6 per iteration and 1200 over 200.
+//
+// RED on r30-c1: LeakSanitizer (the first lambda's reference was never given
+// back — 12800 bytes over 200). RED on r30-c1 + 15f62eb56:
+// heap-use-after-free (the overwrite released the value `t` still named).
+BEZEL_TEST(nullable_fn_local_overwrite_owns_reference_9365,
+           alias_survives_source_overwrite_spec_28_9) {
+    const std::string src = R"BZL(
+module P;
+import System;
+import System.Collections;
+public class Program
+  public static method Main(): int
+    var acc := 0;
+    for var i in 0..<200 do
+      var g: (() -> int)? := lambda() => 1;
+      var t := g;
+      g := lambda() => 5;
+      acc := acc + t!() + g!();
+    end for;
+    Console.WriteLine(acc);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+    expectClean(runAotChecked(src), "1200\n");
+}
+
+// ROW 7 — the alias's source overwritten with `null`.
+//
+// The alias reads 1: 200 over 200.
+//
+// RED on r30-c1: LeakSanitizer (12800 bytes over 200). RED on r30-c1 +
+// 15f62eb56: heap-use-after-free (`g := null` released the value `t` still
+// named).
+BEZEL_TEST(nullable_fn_local_overwrite_owns_reference_9365,
+           alias_survives_source_set_to_null_spec_28_9) {
+    const std::string src = R"BZL(
+module P;
+import System;
+import System.Collections;
+public class Program
+  public static method Main(): int
+    var acc := 0;
+    for var i in 0..<200 do
+      var g: (() -> int)? := lambda() => 1;
+      var t := g;
+      g := null;
+      acc := acc + t!();
+    end for;
+    Console.WriteLine(acc);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+    expectClean(runAotChecked(src), "200\n");
+}
+
+// ROW 8 — ISSUE #8588'S OWN REPRO: a TYPED nullable alias
+// (`var cmp: ((int, int) -> int)? := g;`) of a NON-nullable source that is
+// overwritten on even iterations.
+//
+// Expected (issue #8588): 201 lines — `-4` on even iterations (`-1` + `-3`),
+// `2` on odd ones (`-1` + `3`) — then `DONE`, and no sanitizer report.
+//
+// RED on r30-c1 and on r30-c1 + 15f62eb56: LeakSanitizer (19200 bytes over
+// 200: the source's value was never given back once the overwrite kept it
+// for the reference-less alias). The issue's own heap-use-after-free face
+// was already gone on r30-c1.
+BEZEL_TEST(nullable_fn_local_overwrite_owns_reference_9365,
+           issue_8588_typed_nullable_alias_of_reassigned_source_spec_28_9) {
+    const std::string src = R"BZL(
+module M;
+public class C
+  public static method Main(): int
+    for var i in 0..<200 do
+      var g: (int, int) -> int := lambda(x: int, y: int) => x - y;
+      var cmp: ((int, int) -> int)? := g;
+      if i mod 2 = 0 then
+        g := lambda(x: int, y: int) => y - x;
+      end if;
+      if cmp <> null then
+        Console.WriteLine(cmp!(1, 2) + g(4, 1));
+      end if;
+    end for;
+    Console.WriteLine("DONE");
+    return 0;
+  end Main;
+end C;
+)BZL";
+    std::string expected;
+    for (int i = 0; i < 200; ++i) expected += (i % 2 == 0) ? "-4\n" : "2\n";
+    expected += "DONE\n";
+    expectClean(runAotChecked(src), expected);
+}
