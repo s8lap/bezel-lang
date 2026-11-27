@@ -45414,6 +45414,8 @@ static bool aliasReturnBodyFormal(const ast::MethodDecl& md,
                                   std::string_view* formalName,
                                   const ast::LocalDecl** aliasDecl) {
     if (md.stmts.size() != 2) return false;
+    // LOCALDECL-ONLY: a §21.1 `const` alias (`const x := f; return x;`) is
+    // declined: fails closed (leak, never an early release).
     const auto* ld = dynamic_cast<const ast::LocalDecl*>(md.stmts[0].get());
     if (!ld || ld->isUsing || ld->isAwaitUsing || !ld->initializer) return false;
     const auto* src =
@@ -46130,7 +46132,22 @@ struct ClosureEscapeWalker {
                                forwardsTarget(c->elseValue.get(), true));
         // fix #8743: `Id<F>(e)` is `e` (closureIdentityCallForwardedArg),
         // at a local's bind only (identityCallForwards_).
-        if (identityCallForwards_)
+        //
+        // fix-forward #9592 (§28.9, v0.360): only while the source
+        // KEEPS its value. The bound local holds the call's result — the
+        // source's own cell — with NO reference of its own, so a body that
+        // REASSIGNS the source releases that cell at the assignment while
+        // the bound local still names it: MEASURED, `var c := GenA(b); b :=
+        // Q; c(1);` is a heap-use-after-free for the identity (`=> f`, #9578),
+        // alias-return (`var x := f; return x;`, #9592) and `T?` (#9593)
+        // callees alike. A reassigned source is therefore NOT forwarded
+        // through the call: the bind reads as an ESCAPE of the source again
+        // (a leak, never an early release) — the demotion the bare-`Object`
+        // bind (fix-forward #8863, `bareObjectBind`), the record-holder arm
+        // and the approved-assignment arm (#8743) already apply to a source
+        // the body reassigns. See `reassignedLocals`.
+        if (identityCallForwards_ &&
+            !(reassignedLocals && reassignedLocals->count(target)))
             if (auto* c = dynamic_cast<const ast::CallExpr*>(e))
                 if (const ast::Expr* fa =
                         closureIdentityCallForwardedArg(ctx, *c))

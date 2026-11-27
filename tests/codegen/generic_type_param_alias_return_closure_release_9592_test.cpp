@@ -259,3 +259,95 @@ BEZEL_TEST(generic_type_param_alias_return_closure_release_9592,
     BEZEL_EXPECT_TRUE(sawSummary);
     BEZEL_EXPECT_TRUE(leakedAllocs != 0ull);
 }
+
+// ===========================================================================
+// fix-forward #9592 — the SOURCE is REASSIGNED while the bound result is
+// still live (`var c := GenA(b); b := Q; c(1);`).
+//
+// The bound local `c` holds the call's result — `b`'s own cell — with NO
+// reference of its own (the #8743 forwarded bind). `b := Q` releases the
+// cell `b` held (§28.9: the overwrite gives the displaced reference back),
+// so if `b` is ALSO armed for its scope-end release through the forward,
+// `c(1)` calls freed memory. The fix-forward declines the forward for a
+// source the body reassigns: the bind is an ESCAPE of `b` again, the cell
+// is kept (a leak at worst, never an early release — §28.9), and every call
+// through `c` sees a live cell.
+//
+// The ORACLE is the memory-error half only: no AddressSanitizer report, no
+// use-after-free, no §28.9 over-release abort, and the program's exact
+// output (200 × (P(1) + Q(1)) = 200 × (2 + 3) = 1000). The kept cell's leak
+// is the base's verdict and is NOT asserted either way.
+// ===========================================================================
+namespace {
+
+void expectNoMemoryError(const JitResult& r, const std::string& out) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    const std::string text = diagnosticText(r);
+    BEZEL_EXPECT_EQ(r.stdoutText, out);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("use-after-free") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("over-release") == std::string::npos);
+}
+
+// The ALIAS-RETURN callee (#9592's own arm). RED on 667d8b81d (the two
+// commits without this fix-forward): heap-use-after-free at `c(1)`. On the
+// base before #9592 the alias body was not a forward, so it only leaked.
+const char* kReassignedSourceAlias = R"BZL(
+module M;
+public class Program
+  static method P(x: int): int => x + 1;
+  static method Q(x: int): int => x + 2;
+  static method GenA<T>(f: T): T
+    var x := f;
+    return x;
+  end GenA;
+  public static method Main()
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var b: (int) -> int := P;
+      var c := GenA(b);
+      b := Q;
+      t := t + c(1) + b(1);
+    end for;
+    Console.WriteLine(t);
+  end Main;
+end Program;
+)BZL";
+
+// The IDENTITY callee (`=> f`, #8743 / #9578, already on staging). The same
+// guard covers it: RED on staging AND on 667d8b81d (heap-use-after-free at
+// `c(1)`), GREEN with the fix-forward.
+const char* kReassignedSourceIdentity = R"BZL(
+module M;
+public class Program
+  static method P(x: int): int => x + 1;
+  static method Q(x: int): int => x + 2;
+  static method GenA<T>(f: T): T => f;
+  public static method Main()
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var b: (int) -> int := P;
+      var c := GenA(b);
+      b := Q;
+      t := t + c(1) + b(1);
+    end for;
+    Console.WriteLine(t);
+  end Main;
+end Program;
+)BZL";
+
+}  // namespace
+
+// ROW 4 — the alias-return callee, source reassigned while the result lives.
+// RED on 667d8b81d (heap-use-after-free); GREEN with the fix-forward.
+BEZEL_TEST(generic_type_param_alias_return_closure_release_9592,
+           reassigned_source_of_an_alias_return_result_is_not_released_early_spec_28_9) {
+    expectNoMemoryError(runAotChecked(kReassignedSourceAlias), "1000\n");
+}
+
+// ROW 5 — the identity callee, the same shape. RED on staging and on
+// 667d8b81d (heap-use-after-free); GREEN with the fix-forward.
+BEZEL_TEST(generic_type_param_alias_return_closure_release_9592,
+           reassigned_source_of_an_identity_result_is_not_released_early_spec_28_9) {
+    expectNoMemoryError(runAotChecked(kReassignedSourceIdentity), "1000\n");
+}

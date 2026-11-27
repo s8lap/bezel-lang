@@ -264,3 +264,54 @@ BEZEL_TEST(generic_type_param_nullable_return_closure_release_9593,
     BEZEL_EXPECT_TRUE(sawSummary);
     BEZEL_EXPECT_TRUE(leakedAllocs != 0ull);
 }
+
+// ===========================================================================
+// fix-forward #9592 — the SOURCE is REASSIGNED while the bound `T?` result
+// is still live (`var c := GenA(b); b := Q; if c <> null then c(1) …`).
+//
+// The bound local `c` holds `b`'s own cell with no reference of its own;
+// `b := Q` releases that cell (§28.9), so a forward that ALSO arms `b`'s
+// scope-end release leaves `c` naming freed memory. The fix-forward declines
+// the forward for a source the body reassigns: the cell is kept (a leak at
+// worst, never an early release — §28.9).
+//
+// The ORACLE is the memory-error half only (no AddressSanitizer report, no
+// use-after-free, no §28.9 over-release abort, the exact output 200 × (2 +
+// 3) = 1000); the kept cell's leak is NOT asserted either way.
+//
+// RED on 667d8b81d (heap-use-after-free at `c(1)`); GREEN with the
+// fix-forward.
+// ===========================================================================
+namespace {
+
+const char* kReassignedSourceNullable = R"BZL(
+module M;
+public class Program
+  static method P(x: int): int => x + 1;
+  static method Q(x: int): int => x + 2;
+  static method GenA<T>(f: T): T? => f;
+  public static method Main()
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var b: (int) -> int := P;
+      var c := GenA(b);
+      b := Q;
+      if c <> null then t := t + c(1) + b(1); end if;
+    end for;
+    Console.WriteLine(t);
+  end Main;
+end Program;
+)BZL";
+
+}  // namespace
+
+BEZEL_TEST(generic_type_param_nullable_return_closure_release_9593,
+           reassigned_source_of_a_nullable_return_result_is_not_released_early_spec_28_9) {
+    const JitResult r = runAotChecked(kReassignedSourceNullable);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    const std::string text = diagnosticText(r);
+    BEZEL_EXPECT_EQ(r.stdoutText, "1000\n");
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("use-after-free") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("over-release") == std::string::npos);
+}
