@@ -41492,7 +41492,14 @@ struct StringEscapeWalker {
             expr(inc->target.get(), /*safeRead=*/false); return;
         }
         if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
-            expr(ds->value.get(), /*safeRead=*/false); return;
+            // fix #9538 (§17.13 / §28.9, v0.360): the string twin of the
+            // ClosureEscapeWalker arm — `_ := s;` over a bare string local
+            // reads it and stores it nowhere; the local's scope-end release
+            // still gives the string back exactly once.
+            expr(ds->value.get(), /*safeRead=*/
+                 dynamic_cast<const ast::IdentifierExpr*>(ds->value.get()) !=
+                     nullptr);
+            return;
         }
         if (auto* ys = dynamic_cast<const ast::YieldStmt*>(s)) {
             // fix #3706 (§29.2 "Iterator yield ownership" preamble, v0.294):
@@ -49301,7 +49308,16 @@ struct ClosureEscapeWalker {
             expr(inc->target.get(), /*safeRead=*/false); return;
         }
         if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
-            expr(ds->value.get(), /*safeRead=*/false); return;
+            // fix #9538 (§17.13 / §28.9, v0.360): `_ := f;` over a bare
+            // function-typed LOCAL reads the local and stores it nowhere:
+            // §17.13 "no disposal is required, so the discard does nothing
+            // beyond the warning suppression". It is a SAFE read, not an
+            // escape; reading it as an escape disarmed the local's scope-end
+            // release and the cell leaked.
+            expr(ds->value.get(), /*safeRead=*/
+                 dynamic_cast<const ast::IdentifierExpr*>(ds->value.get()) !=
+                     nullptr);
+            return;
         }
         if (auto* ys = dynamic_cast<const ast::YieldStmt*>(s)) {
             expr(ys->value.get(), /*safeRead=*/false); return;
