@@ -22339,7 +22339,7 @@ struct ValueParamEscapeWalker {
     // (`Emitter::isCalleeValueReceiverNonEscaping`, the #9492 answer the
     // record-mode walk already asks), not an outright ESCAPE. Unset answers
     // "escapes".
-    std::function<bool(const sema::MethodSymbol*)> targetReceiverCallNonEscaping;
+    std::function<bool(const sema::MemberSymbol*)> targetReceiverCallNonEscaping;
     // fix #9588 (§19.3 *Case patterns* / §25 / §28.9 *Runtime-managed types*,
     // v0.360): the locals the `case` arm being walked binds from the tracked
     // value's PAYLOAD. A case-arm binding extracts the payload field RAW — no
@@ -22551,7 +22551,11 @@ struct ValueParamEscapeWalker {
     // expression is walked as a string read (`stringReadPos`). Everywhere
     // else this is `valueOut`.
     void returnValue(const ast::Expr* e) {
-        if (mrefInvocationMode && returnsMintedString && trackReceiver &&
+        // fix #9682 (§9 "Value receivers are borrows" / §28.9 / #429 / #1747,
+        // v0.360): the minted-string reading is the plain receiver reading's
+        // too — a returned string carries its own reference whichever way the
+        // member is reached.
+        if (returnsMintedString && trackReceiver &&
             lambdaDepth == 0 && receiverLambdaNest == 0 && e) {
             if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
                 if (isTarget(m->target.get())) {
@@ -22866,6 +22870,20 @@ struct ValueParamEscapeWalker {
             if (dictEntryMode && isTarget(m->target.get()) &&
                 (m->member == "Key" || m->member == "Value"))
                 return;
+            // fix #9682 (§9 "Value receivers are borrows", v0.360): a read of
+            // a COMPUTED PROPERTY of the tracked record in the target-local
+            // mode runs the getter — user code with `this` bound to the
+            // receiver, exactly like a member CALL — so its verdict is the
+            // getter's receiver verdict (`targetReceiverCallNonEscaping`),
+            // not an outright ESCAPE. A storage read (auto property / field)
+            // is declined by that verdict (no getter body) and falls through
+            // to the storage rule below.
+            if (lambdaDepth == 0 && !trackReceiver && !inCallCallee &&
+                targetReceiverCallNonEscaping && isTarget(m->target.get())) {
+                auto* ps = dynamic_cast<const sema::PropertySymbol*>(
+                    ctx.exprSymbol(*m));
+                if (ps && targetReceiverCallNonEscaping(ps)) return;
+            }
             if (const sema::TypeRef* t = storageReadType(m)) {
                 if (isScalar(t)) return;
                 escaped = true;
@@ -22977,7 +22995,28 @@ struct ValueParamEscapeWalker {
                 // RECEIVER mode the identifier arm makes a bare call to a
                 // member of the receiver (`Dup()`) and a call of a
                 // function-typed binding (`f()`) ESCAPE (fix-forward 2 #9492).
-                expr(c->callee.get());
+                //
+                // fix #9682 (§9 "Value receivers are borrows", v0.360): a bare
+                // call to a SIBLING method of the receiver's own type runs
+                // that method with the SAME borrowed `this`, so it leaves an
+                // unowned alias of the payload behind iff the sibling does —
+                // the same receiver verdict, asked recursively
+                // (`receiverMethodNonEscaping`; a cycle reads the in-progress
+                // seed, "escapes", and the depth bound declines).
+                bool siblingRead = false;
+                if (trackReceiver && lambdaDepth == 0 &&
+                    receiverLambdaNest == 0 && receiverMethodNonEscaping) {
+                    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                            c->callee.get())) {
+                        auto* ms = dynamic_cast<sema::MethodSymbol*>(
+                            ctx.exprSymbol(*id));
+                        siblingRead =
+                            ms &&
+                            isValueShapedMethodSymbolOf(ms, receiverOwner) &&
+                            receiverMethodNonEscaping(ms);
+                    }
+                }
+                if (!siblingRead) expr(c->callee.get());
             }
             for (size_t i = 0; i < c->args.size(); ++i) {
                 const ast::CallArgument& a = c->args[i];
@@ -23417,7 +23456,7 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         // target-local walk applies to `b.Key()`.
         if (!dictEntryParam && pt->declaration->kind == ast::TypeDeclKind::Record)
             w.targetReceiverCallNonEscaping =
-                [this](const sema::MethodSymbol* ms) {
+                [this](const sema::MemberSymbol* ms) {
                     return isCalleeValueReceiverNonEscaping(ms);
                 };
         if (bodyKind == ast::MethodBodyKind::Expression)
@@ -23463,7 +23502,7 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
 // walk already models (`ValueParamEscapeWalker`), run in its RECEIVER mode:
 // the same walker, the same rules, the target being the member's implicit
 // receiver instead of a parameter. Cached per callee.
-bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
+bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MemberSymbol* ms) {
     return valueReceiverWalk(ms, /*mrefInvocation=*/false);
 }
 
@@ -23498,7 +23537,7 @@ bool Emitter::isValueShapedMRefInvocationDisciplined(
 
 // fix #9542: the ONE receiver-mode walk behind both verdicts above, cached
 // per (callee, reading).
-bool Emitter::valueReceiverWalk(const sema::MethodSymbol* ms,
+bool Emitter::valueReceiverWalk(const sema::MemberSymbol* ms,
                                 bool mrefInvocation) {
     if (!ms || ctx_.isImported(ms)) return false;
     auto& cache = mrefInvocation ? calleeMRefInvocationEscape_
@@ -23515,20 +23554,87 @@ bool Emitter::valueReceiverWalk(const sema::MethodSymbol* ms,
     if (receiverWalkDepth >= kMaxReceiverWalkDepth) return false;
     cache[ms];  // seed: the receiver escapes
     bool ok = false;
+    // fix #9682 (§9 "Value receivers are borrows", v0.360): the member is a
+    // METHOD or a COMPUTED PROPERTY. A getter is user code run with `this`
+    // bound to the same borrow a method body gets, so its body is walked by
+    // the very same walk; the pieces that differ — the modifiers, the body
+    // and the declared result type — are gathered here, once.
+    const std::vector<std::string_view>* modifiers = nullptr;
+    const ast::Expr* exprBody = nullptr;
+    const std::vector<std::unique_ptr<ast::Stmt>>* stmts = nullptr;
+    const ast::Type* declaredResult = nullptr;
+    bool bodyProvable = false;
     // SEAM-ACCESSOR: local-path cast — `ctx_.isImported(ms)` returns early
-    // above; the method BODY is read, which no symbol carries, so an imported
-    // method has nothing to walk and answers "escapes". #3152
-    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-    // The receiver's TYPE must be the value-shaped one, and the member must
-    // be the by-copy capture's own shape: a STATIC member has no receiver, and
-    // a DISPATCHED one (§12.1) does not form the by-copy capture this verdict
-    // relies on.
-    if (md && isValueShapedMethodSymbolOf(ms, ms->parent)) {
+    // above; the member BODY is read, which no symbol carries, so an imported
+    // member has nothing to walk and answers "escapes". #3152
+    if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
+        // The receiver's TYPE must be the value-shaped one, and the member
+        // must be the by-copy capture's own shape: a STATIC member has no
+        // receiver, and a DISPATCHED one (§12.1) does not form the by-copy
+        // capture this verdict relies on.
+        auto* msym = dynamic_cast<const sema::MethodSymbol*>(ms);
+        if (msym && isValueShapedMethodSymbolOf(msym, ms->parent)) {
+            modifiers = &md->modifiers;
+            declaredResult = md->returnType.get();
+            if (md->bodyKind == ast::MethodBodyKind::Expression) {
+                exprBody = md->exprBody.get();
+                bodyProvable = true;
+            } else if (md->bodyKind == ast::MethodBodyKind::Block) {
+                stmts = &md->stmts;
+                bodyProvable = true;
+            }
+        }
+    // SEAM-ACCESSOR: local-path cast — same early return; a property getter's
+    // BODY is read, which no symbol carries (an imported property answers
+    // "escapes"). #3152
+    } else if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ms->decl)) {
+        // A computed GETTER-ONLY property of a record / choice: the same
+        // shape gate as a method (no static / dispatched member), and a
+        // property with a SETTER of any kind is declined — a write through
+        // `b.P := v` reaches the walker as a read of `b.P`, and the setter's
+        // body is not the one walked here (the leak direction).
+        auto* ps = dynamic_cast<const sema::PropertySymbol*>(ms);
+        bool shaped = ps && !ps->isIndexer && ms->parent &&
+                      (ms->parent->kind == ast::TypeDeclKind::Record ||
+                       ms->parent->kind == ast::TypeDeclKind::Choice);
+        if (shaped)
+            for (auto mod : pd->modifiers)
+                if (mod == "static" || mod == "virtual" || mod == "override" ||
+                    mod == "abstract")
+                    shaped = false;
+        if (shaped) {
+            modifiers = &pd->modifiers;
+            declaredResult = pd->type.get();
+            if (pd->bodyKind == ast::PropertyBodyKind::Expression) {
+                exprBody = pd->exprBody.get();
+                bodyProvable = true;
+            } else if (pd->bodyKind == ast::PropertyBodyKind::Block) {
+                const ast::PropertyAccessor* getter = nullptr;
+                bool hasSetter = false;
+                for (const auto& acc : pd->accessors) {
+                    if (acc.isSet) hasSetter = true;
+                    else getter = &acc;
+                }
+                if (getter && !hasSetter) {
+                    if (getter->bodyKind ==
+                        ast::PropertyAccessorBodyKind::Expression) {
+                        exprBody = getter->exprBody.get();
+                        bodyProvable = true;
+                    } else if (getter->bodyKind ==
+                               ast::PropertyAccessorBodyKind::Block) {
+                        stmts = &getter->stmts;
+                        bodyProvable = true;
+                    }
+                }
+            }
+        }
+    }
+    if (bodyProvable) {
         // §30.1: an ASYNC member holds the fixed receiver value in its frame
         // (§29.4), so the frame outlives the call and the receiver's payload
         // must stay with the caller.
         bool refused = false;
-        for (auto mod : md->modifiers)
+        for (auto mod : *modifiers)
             if (mod == "async") refused = true;
         if (!refused) {
             ValueParamEscapeWalker w{ctx_, nullptr, nullptr, nullptr, nullptr};
@@ -23545,29 +23651,33 @@ bool Emitter::valueReceiverWalk(const sema::MethodSymbol* ms,
             w.receiverMethodNonEscaping = [this](const sema::MethodSymbol* m) {
                 return isCalleeValueReceiverNonEscaping(m);
             };
+            // fix #9682 (§9 "Value receivers are borrows" / §28.9 / #429 /
+            // #1747, v0.360): a member whose declared result is a non-null
+            // `string` returns a string that carries its OWN reference (the
+            // `return` mints +1), so a returned string field read of the
+            // receiver is not an alias of the receiver's payload — in the
+            // plain receiver reading as in the invoked-reference one. A
+            // returned CLASS / closure / value-shaped field stays an escape:
+            // the declared result is not a string.
+            const sema::TypeRef* declRet =
+                declaredResult ? ctx_.resolvedType(*declaredResult) : nullptr;
+            w.returnsMintedString =
+                declRet && declRet->kind == sema::TypeRef::Kind::Primitive &&
+                declRet->primitive == sema::PrimitiveType::String &&
+                !declRet->nullable;
             // fix #9542: the INVOKED-REFERENCE reading (see the walker's
             // `mrefInvocationMode`). A nested reference's named method keeps
             // the strict verdict above.
-            if (mrefInvocation) {
-                w.mrefInvocationMode = true;
-                const sema::TypeRef* declRet =
-                    md->returnType ? ctx_.resolvedType(*md->returnType)
-                                   : nullptr;
-                w.returnsMintedString =
-                    declRet &&
-                    declRet->kind == sema::TypeRef::Kind::Primitive &&
-                    declRet->primitive == sema::PrimitiveType::String &&
-                    !declRet->nullable;
-            }
+            if (mrefInvocation) w.mrefInvocationMode = true;
             ++receiverWalkDepth;
-            if (md->bodyKind == ast::MethodBodyKind::Expression) {
+            if (exprBody) {
                 // fix-forward 2 #9492: the expression body is the value the
                 // member returns — a direct-read position (`valueOut`).
                 // fix #9542: `returnValue` is `valueOut` outside the
-                // invoked-reference reading.
-                w.returnValue(md->exprBody.get());
-            } else if (md->bodyKind == ast::MethodBodyKind::Block) {
-                for (auto& s : md->stmts) w.stmt(s.get());
+                // minted-string reading.
+                w.returnValue(exprBody);
+            } else if (stmts) {
+                for (auto& st : *stmts) w.stmt(st.get());
             } else {
                 refused = true;  // no body here: nothing proves it
             }
@@ -23778,7 +23888,7 @@ bool Emitter::recordLocalStrictlyCallBounded(
     };
     // fix #9618 (§9 "Value receivers are borrows", v0.360): a member call on
     // the record local is a read when the callee is receiver-non-escaping.
-    w.targetReceiverCallNonEscaping = [this](const sema::MethodSymbol* ms) {
+    w.targetReceiverCallNonEscaping = [this](const sema::MemberSymbol* ms) {
         return isCalleeValueReceiverNonEscaping(ms);
     };
     for (auto& s : body) {

@@ -14657,8 +14657,12 @@ private:
     // reference over it (the capture takes its own +1 — §28.9 — and the
     // cell's env disposer discharges it). Any other mention of the receiver
     // is an ESCAPE. Cached per callee in `calleeValueReceiverEscape_`.
-    bool isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms);
-    std::unordered_map<const sema::MethodSymbol*, bool>
+    //
+    // fix #9682 (§9 "Value receivers are borrows", v0.360): the member may be
+    // a COMPUTED PROPERTY too — its getter is user code over the receiver,
+    // walked by the SAME receiver-mode walk as a method body.
+    bool isCalleeValueReceiverNonEscaping(const sema::MemberSymbol* ms);
+    std::unordered_map<const sema::MemberSymbol*, bool>
         calleeValueReceiverEscape_;
     // fix #9542 (§27.6 / §28.9, v0.360): may INVOKING a §27.6 reference over
     // a value-shaped receiver (method `ms`, function type `refType`) leave an
@@ -14668,8 +14672,8 @@ private:
     // share `valueReceiverWalk`, cached per reading.
     bool isValueShapedMRefInvocationDisciplined(const sema::MethodSymbol* ms,
                                                 const sema::TypeRef* refType);
-    bool valueReceiverWalk(const sema::MethodSymbol* ms, bool mrefInvocation);
-    std::unordered_map<const sema::MethodSymbol*, bool>
+    bool valueReceiverWalk(const sema::MemberSymbol* ms, bool mrefInvocation);
+    std::unordered_map<const sema::MemberSymbol*, bool>
         calleeMRefInvocationEscape_;
     // fix #5855 (§9.1 / §9.2, v0.357): a record's SYNTHESIZED `Equals(other)`
     // / `GetHashCode()` on a non-nullable, non-generic record value, with a
