@@ -5766,6 +5766,14 @@ void ExprTC::checkConcreteSlotLambdaBody(
     // owned-marked branch.
     if (targetOwnedMarker) return;
     if (!isConcreteSlotReturnType(targetSlot)) return;
+    // fix #9539 (§28.3 *Bare-type-parameter returns* / *Calls mint* clause 7,
+    // v0.360): record that the §28.3 producer-row callee-side rule was IN
+    // FORCE for this lambda, so the call-site check that applies the CALLEE
+    // METHOD's own type-argument substitution to a BARE type-parameter slot
+    // (`checkBareTypeParamSlotLambdaArgs`) does not report the same program
+    // twice. The rule is in force here exactly when the target slot read at
+    // the lambda visit was already a CONCRETE class/interface slot.
+    producerRowCheckedLambdas_.insert(&lam);
     forEachLambdaReturnValue(lam, [&](const ast::Expr* retVal) {
         if (!retVal) return;
         // A `null` literal at a nullable slot is the §28.3 row's
@@ -5794,6 +5802,109 @@ void ExprTC::checkConcreteSlotLambdaBody(
                     "static storage, or `null` for a nullable slot)");
         }
     });
+}
+
+// fix #9539 (§28.3 *Bare-type-parameter returns* / *Calls mint* clause 7,
+// v0.360): the §28.3 producer-row callee-side admission for a LAMBDA
+// ARGUMENT of a call to a GENERIC METHOD whose formal is a function type
+// whose RETURN slot is one of the METHOD's OWN bare type parameters.
+//
+// THE DEFECT. A generic method
+//
+//     static method Apply<T>(f: () -> T): T => f();
+//
+// binds `T` at the CALL SITE (§14.5), so the slot the caller's lambda is
+// checked against — `() -> T` — is a CLASS slot at every class
+// instantiation (`Apply<Box>`). The §28.3 producer row's callee-side half
+// (§28.3, §28.6; fix #1820, v0.223 ruling carried in v0.282) rejects a
+// fresh owned value at such a slot: the row classifies every function-value
+// invocation of a concrete class/interface slot as a BORROW, so no caller
+// would dispose the minted frame. The CONCRETE twin
+// (`static method Apply(f: () -> Box): Box => f();`) is rejected on exactly
+// that ground — and the bare-`T` twin was NOT: the lambda visitor reads the
+// target slot's DECLARED, PRE-SUBSTITUTION return type, a bare type
+// parameter is not a concrete class/interface slot (per
+// `isConcreteSlotReturnType`), so the producer-row check was a no-op and the
+// fresh frame escaped the return unowned (measured: 16 B / 1 allocation
+// under ASan, the `Box` allocated in the lambda and never disposed).
+//
+// THE RULE. §28.3 *Calls mint* clause 7: "a lambda's admission is read
+// against the target slot's declared, pre-substitution return type […]. A
+// slot whose declared return is a bare type parameter is therefore never
+// mint-announcing at any instantiation: the lambda takes *Bare-type-
+// parameter returns*' callee-side admission — a capture- or plain-
+// parameter-sourced borrow is admitted, a fresh frame is an owned
+// production, rejected at the return path". That admission is enforced PER
+// INSTANTIATION CATEGORY (§3.6 rule 2): at a VALUE / runtime-managed
+// substitution it is vacuous (returning a parameter copies the value), at a
+// CLASS or interface substitution it rejects the fresh owned value. So the
+// verdict is decided by the SUBSTITUTION, which is known only at the call
+// site — hence this check runs there, once the method's type-argument
+// substitution is computed.
+//
+// The substitution map holds the CALLEE METHOD's own type parameters only,
+// so a lookup by the slot's name is also the test that the slot IS one of
+// them: an enclosing type's own bare type parameter (a generic CLASS's `T`)
+// is not in the map and is left to the class-level path (which already
+// substitutes it — `classSubst` — at the lambda visit).
+//
+// The `owned`-marked slot (`f: () -> owned T`) is §28.8's transferring slot:
+// the producer-row borrow rule does not apply there, so it is skipped, the
+// same way `checkConcreteSlotLambdaBody` skips it.
+//
+// A lambda whose producer-row rule was ALREADY in force at the lambda visit
+// (a concrete slot reached before the method-level substitution — e.g. an
+// explicit `<Box>` type-argument list read there) is skipped: one program,
+// one diagnostic.
+void ExprTC::checkBareTypeParamSlotLambdaArgs(
+    const ast::CallExpr& ce, const ast::MethodDecl* md,
+    const std::unordered_map<std::string_view, TypeRef*>& subst) {
+    if (!md || md->genericParams.empty() || subst.empty()) return;
+    for (std::size_t pi = 0; pi < md->params.size() && pi < ce.args.size();
+         ++pi) {
+        const ast::Param& p = md->params[pi];
+        if (!p.type || !ce.args[pi].value) continue;
+        // A named argument written away from its own formal's position:
+        // codegen pairs arguments with formals by position, so the pair is
+        // not the callee's own — leave it alone.
+        if (!ce.args[pi].name.empty() && p.name != ce.args[pi].name) continue;
+        auto* lam =
+            dynamic_cast<const ast::LambdaExpr*>(ce.args[pi].value.get());
+        if (!lam) continue;
+        // The formal's DECLARED function type — the pre-substitution slot.
+        TypeRef* formalTy = ctx_.resolvedType(*p.type);
+        if (!formalTy || formalTy->kind != TypeRef::Kind::Function) continue;
+        // §28.8: an `owned`-marked return slot transfers the minted frame to
+        // the caller, who then owns and disposes it — the §28.3 producer-row
+        // borrow rule does not apply (mirrors `checkConcreteSlotLambdaBody`).
+        if (formalTy->funcReturnOwned) continue;
+        TypeRef* slot = formalTy->funcReturn;
+        if (!slot) continue;
+        // The slot must be a BARE type parameter: a Named type with no
+        // declaration and no generic arguments (the shape a type parameter
+        // resolves to — a builtin shares it, and the name lookup below
+        // separates them).
+        if (slot->kind != TypeRef::Kind::Named || slot->declaration != nullptr ||
+            !slot->genericArgs.empty())
+            continue;
+        // The substitution for that type parameter — the instantiation the
+        // admission is decided at.
+        auto it = subst.find(slot->headName());
+        if (it == subst.end() || !it->second) continue;
+        const TypeRef* substituted = it->second;
+        // At a value / runtime-managed substitution the admission is vacuous
+        // (§28.3 *Bare-type-parameter returns* callee side clause 1); the
+        // producer-row rule fires only at a concrete class/interface slot.
+        if (!isConcreteSlotReturnType(substituted)) continue;
+        // Already checked at the lambda visit — one program, one diagnostic.
+        if (producerRowCheckedLambdas_.count(lam)) continue;
+        // The §28.3 producer-row callee-side admission, on the SUBSTITUTED
+        // slot: the same rule, the same diagnostic text, the same site as
+        // the concrete twin's rejection.
+        checkConcreteSlotLambdaBody(*lam, substituted,
+                                    /*targetOwnedMarker=*/false,
+                                    /*savedCurrentReturnType=*/nullptr);
+    }
 }
 
 // stdlib §5 (#755): a BARE lazy GroupBy result — `IEnumerable<IGrouping<TKey,T>>`

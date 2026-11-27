@@ -12350,6 +12350,18 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // and compound returns (e.g. `Array<T>` → `Array<int>`).
                         if (!explicitSubst.empty())
                             rt = substituteReturnType(rt, explicitSubst);
+                        // fix #9539 (§28.3 *Bare-type-parameter returns* /
+                        // *Calls mint* clause 7, v0.360): the §28.3
+                        // producer-row callee-side admission for a LAMBDA
+                        // ARGUMENT bound to a function-typed formal whose
+                        // return slot is one of the METHOD's own bare type
+                        // parameters, decided at THIS instantiation: an
+                        // explicit `<Box>` type-argument list makes the slot
+                        // a class slot, and the row rejects a fresh owned
+                        // value there (the concrete twin's rejection). The
+                        // same rule for the INFERRED instantiation runs at
+                        // the argument-inferred site below.
+                        checkBareTypeParamSlotLambdaArgs(ce, md, explicitSubst);
                     }
                 }
                 // per §14.1/§14.2 (issue #504): a GENERIC METHOD (its own
@@ -12606,6 +12618,19 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // Apply substitution to the (possibly compound) return type.
                     if (!argSubst.empty())
                         rt = substituteReturnType(rt, argSubst);
+                    // fix #9539 (§28.3 *Bare-type-parameter returns* /
+                    // *Calls mint* clause 7, v0.360): the §28.3 producer-row
+                    // callee-side admission for a LAMBDA ARGUMENT bound to a
+                    // function-typed formal whose return slot is one of the
+                    // METHOD's own bare type parameters, decided at THIS
+                    // instantiation: the argument-inferred substitution is
+                    // what makes the slot a class slot (`Apply(lambda() =>
+                    // new Box(3))` infers `T = Box`), and the row rejects a
+                    // fresh owned value there — the same rejection, the same
+                    // diagnostic text and the same site as the concrete twin's.
+                    // The explicit `<…>` instantiation runs the same check at
+                    // the explicit site above.
+                    checkBareTypeParamSlotLambdaArgs(ce, md, argSubst);
                     // fix #4089/#4090 (§14.5/§22.6/§30.6, v0.296): a
                     // function-typed argument's component-wise unification
                     // (the Function arm above) can legitimately fail to bind

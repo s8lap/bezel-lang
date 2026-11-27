@@ -1438,6 +1438,17 @@ private:
     // overload resolution's pick), so the slot must not classify the lambda.
     bool pendingLambdaTargetAmbiguous_ = false;
 
+    // fix #9539 (§28.3 *Bare-type-parameter returns* / *Calls mint* clause 7,
+    // v0.360): the lambdas whose §28.3 producer-row callee-side rule was
+    // ALREADY IN FORCE at the lambda visit (`checkConcreteSlotLambdaBody`
+    // saw a CONCRETE class/interface target slot — e.g. a generic CLASS's
+    // `classSubst` substitution, or an explicit method type-argument list
+    // read at the call site). The call-site check that applies the CALLEE
+    // METHOD's own type-argument substitution to a BARE type-parameter slot
+    // (`checkBareTypeParamSlotLambdaArgs`) skips these, so one program gets
+    // ONE diagnostic and not two.
+    std::unordered_set<const ast::LambdaExpr*> producerRowCheckedLambdas_;
+
     // fix #3756 (§27.4 / §27.1, v0.286): true while visiting a lambda literal
     // that is a DIRECT call- or constructor-argument — a target-type context
     // genuinely exists there (the matched formal's declared function-type
@@ -1611,6 +1622,21 @@ private:
         const ast::LambdaExpr& lam, const TypeRef* targetSlot,
         bool targetOwnedMarker,
         TypeRef* savedCurrentReturnType);
+
+    // fix #9539 (§28.3 *Bare-type-parameter returns* / *Calls mint* clause 7,
+    // v0.360): the §28.3 producer-row callee-side admission for a LAMBDA
+    // ARGUMENT of a call to a GENERIC METHOD whose formal is a function type
+    // whose RETURN slot is one of the METHOD's own bare type parameters.
+    //
+    // `subst` is the call's METHOD-level type-argument substitution (the
+    // explicit `<…>` list, else the argument-inferred map) — the
+    // instantiation the §28.3 *Bare-type-parameter returns* callee-side
+    // admission is decided per (§3.6 rule 2). The check runs once the
+    // substitution is known, i.e. AFTER the lambda body was typed, which is
+    // why it lives at the call site and not in the lambda visitor.
+    void checkBareTypeParamSlotLambdaArgs(
+        const ast::CallExpr& ce, const ast::MethodDecl* md,
+        const std::unordered_map<std::string_view, TypeRef*>& subst);
 
     // §27.3 (v0.226, #2107): recursively collect the resolved type of every
     // value-carrying `return e;` in a block-bodied lambda body, descending
