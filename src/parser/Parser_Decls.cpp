@@ -1121,24 +1121,39 @@ std::unique_ptr<ast::Type> Parser::parseType() {
                     "expected ')' to close function-type parameter list");
             }
             if (!consumePunctuator("->")) {
-                // §27.2: `((FunctionType))?` — the outer parens are a
-                // grouping operator required before `?` (without them
-                // the `?` would attach to the return type instead of the
-                // whole function type). Detect: exactly one param, no
-                // modifier, no name, whose type is itself a Function;
-                // and `?` follows (the nullable suffix on the grouped
-                // type). Per spec: `((int) -> bool)?` is a nullable
-                // function type, distinct from `(int) -> bool?`.
+                // A.5 `TypeNoNullable ::= "(" FunctionType ")"` — the outer
+                // parens GROUP a function type: the content of the parens
+                // is a FunctionType, not a parameter list. Detect: exactly
+                // one param, no modifier, no name, whose type is itself a
+                // Function — the content of the parens is then that
+                // function type, the very type the unparenthesized
+                // spelling denotes.
+                //
+                // §27.2: the grouping is REQUIRED before the `?` nullable
+                // marker (without them the `?` would attach to the return
+                // type instead of the whole function type). Per spec:
+                // `((int) -> bool)?` is a nullable function type, distinct
+                // from `(int) -> bool?`.
+                //
+                // fix #9599 (A.5 / §12.7 / §27.2, v0.360): the BARE
+                // (un-suffixed) form `((int) -> bool)` — the type §12.7's
+                // *Function-typed targets* names as `o as ((int) -> int)` —
+                // failed to parse in every position, because this branch
+                // fired only when a `?` followed the closing paren. The
+                // `->` is tried first, so a function type whose parameter
+                // is itself a function type (`((int) -> bool) -> int`)
+                // still reads as the FunctionType it is.
                 if (type->funcParams.size() == 1 &&
                     type->funcParams[0].modifier.empty() &&
                     type->funcParams[0].name.empty() &&
                     type->funcParams[0].type &&
                     type->funcParams[0].type->kind ==
-                        ast::TypeKind::Function &&
-                    isPunctuator("?")) {
+                        ast::TypeKind::Function) {
                     auto inner = std::move(type->funcParams[0].type);
-                    inner->nullable = true;
-                    advance(); // consume `?`
+                    if (isPunctuator("?")) {
+                        inner->nullable = true;
+                        advance(); // consume `?`
+                    }
                     return stampType(std::move(inner));
                 }
                 diagnostics_.report(
