@@ -3974,6 +3974,21 @@ private:
         // field 1+i; a string payload field is released via emitStringRelease).
         const sema::TypeSymbol* valueLikeChoiceStrReleaseTy = nullptr;
         const sema::TypeRef* valueLikeChoiceStrReleaseRef = nullptr;
+        // fix #9628 (§35.3 / §28.9 / §28.3, v0.360): the CLOSURE twin of
+        // `valueLikeChoiceStrRelease` above. A VALUE-LIKE choice local whose
+        // construction stored a +1 closure PRODUCER in a FUNCTION-TYPED
+        // payload field (`FC.A(lambda(t: double) => ...)`) owns that cell: the
+        // §35.3 construction store is a bare store, so the payload ALIASES the
+        // producer's rc=1 cell, and nothing else discharges it. The scope-end
+        // release walks the ACTIVE case's function-typed payload fields and
+        // releases each cell once (`bz_closure_release`, null-safe), then
+        // nulls the field so a repeated pass finds null. Registered ONLY for a
+        // local the closure-payload escape walk proved non-escaping
+        // (`valueLikeChoiceClosureReleaseEligible_`). The Ref below is the
+        // instantiated choice TypeRef (its declaration is the choice
+        // TypeSymbol).
+        bool valueLikeChoiceClosureRelease = false;
+        const sema::TypeRef* valueLikeChoiceClosureReleaseRef = nullptr;
     };
     std::vector<std::vector<Disposal>> disposeStack_;
     // §28.3 (line 4910): owned parameters of the current function awaiting
@@ -23225,6 +23240,31 @@ private:
     // pre-existing, safe behavior). Gated on stringReleaseEligibleFn_ (the same
     // analyzed-function contract as the string set).
     std::unordered_set<const void*> valueLikeChoiceStrReleaseEligible_;
+
+    // fix #9628 (§35.3 / §28.9 / §28.3, v0.360): the CLOSURE twin of the set
+    // above. The plain `var` value-like choice LocalDecl nodes whose
+    // construction stores a +1 closure PRODUCER in every non-nullable
+    // function-typed payload field of the constructed case, and which the
+    // closure-payload escape walk proved never escape. Membership is the ONLY
+    // thing that arms the scope-end closure release (absence => the cell
+    // leaks, the pre-existing safe direction). Gated on
+    // `valueLikeChoiceClosureReleaseEligibleFn_` (the analyzed-function
+    // contract every sibling in this family holds).
+    std::unordered_set<const void*> valueLikeChoiceClosureReleaseEligible_;
+    llvm::Function* valueLikeChoiceClosureReleaseEligibleFn_ = nullptr;
+    // fix #9628: classify a `var` choice local for the scope-end closure
+    // release; returns the instantiated choice TypeRef when the initializer is
+    // a positional construction of a non-generic value-like choice case whose
+    // function-typed payload arguments are all +1 closure producers.
+    const sema::TypeRef* valueLikeChoiceLocalMintsClosurePayload(
+        const ast::Node* ldNode);
+    void collectValueLikeChoiceClosureReleaseEligible(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body);
+    // fix #9628: tag-switched bz_closure_release walk over the ACTIVE case's
+    // non-nullable function-typed payload fields (the closure twin of
+    // emitValueLikeChoiceActiveCaseStrRelease).
+    void emitValueLikeChoiceActiveCaseClosureRelease(
+        llvm::Value* slot, const sema::TypeRef* choiceRef);
 
     // #1003 / stdlib §5 / §28 (trivial-dispose borrowing collections): the set
     // of plain `var` LocalDecl nodes that bind a FRESHLY-MATERIALIZED borrowing

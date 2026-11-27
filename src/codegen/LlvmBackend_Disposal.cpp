@@ -5660,6 +5660,100 @@ void Emitter::emitValueLikeChoiceActiveCaseStrRelease(
 }
 
 
+// fix #9628 (§35.3 / §28.9 / §28.3, v0.360): release the ACTIVE case's
+// FUNCTION-TYPED payload cell(s) of the value-like choice at struct ADDRESS
+// `slot` — the closure twin of emitValueLikeChoiceActiveCaseStrRelease and the
+// choice-payload twin of emitRecordClosureFieldReleases (#8964).
+//
+// WHY IT EXISTS. §35.3's construction store of a payload argument is a BARE
+// store (LlvmBackend_Calls2.cpp), so a function-typed payload field ALIASES
+// the cell the closure producer minted (rc = 1). §28.9 requires that +1 to be
+// discharged exactly once, and nothing did: MEASURED on r30-c1 (issue #9628),
+// 200 constructions of `FC.A(lambda(t: double) => ...)` leaked 12736 B / 199
+// allocations under ASan/LSan.
+//
+// THE OWNERSHIP PROOF IS NOT HERE. This walker releases what the slot holds;
+// admission is `valueLikeChoiceLocalMintsClosurePayload` (every function-typed
+// payload argument of the construction is a +1 PRODUCER, never a borrow) plus
+// the closure-payload escape walk (`collectValueLikeChoiceClosureRelease
+// Eligible`: the local is never copied, returned, captured or passed on, and
+// every case-arm payload binding is proven non-escaping). Only a nullable-free
+// `Kind::Function` payload is released; any other payload is left alone, so an
+// uncertain shape leaks and never over-releases.
+//
+// Each released field is NULLED so a repeated pass over the same slot finds
+// null (bz_closure_release is null-safe) — the #396 slot-null precedent that
+// emitRecordClosureFieldReleases follows.
+void Emitter::emitValueLikeChoiceActiveCaseClosureRelease(
+        llvm::Value* slot, const sema::TypeRef* choiceRef) {
+    if (!slot || !choiceRef || !choiceRef->declaration) return;
+    const sema::TypeSymbol* choiceDecl = choiceRef->declaration;
+    if (choiceDecl->kind != ast::TypeDeclKind::Choice) return;
+    // §14.1 / §28.1 (#2047): install the instantiation's substitution, as the
+    // string twin does.
+    RecordSubstGuard choiceSubst(this, choiceRef);
+    auto cases = choiceCasesOf(choiceDecl);
+    if (cases.empty()) return;
+    llvm::StructType* st = choiceStruct(choiceDecl);
+    if (!st) return;
+    auto fnFieldIdxs = [&](const sema::ChoiceCaseSymbol* cc) {
+        std::vector<unsigned> idxs;
+        if (!cc || !cc->caseDecl) return idxs;
+        for (std::size_t j = 0; j < cc->caseDecl->payload.size(); ++j) {
+            const ast::Param& pf = cc->caseDecl->payload[j];
+            if (!pf.type) continue;
+            const sema::TypeRef* ftInst = common::substitutedChoicePayloadType(
+                pf, choiceDecl, choiceRef, ctx_);
+            if (ftInst && ftInst->kind == sema::TypeRef::Kind::Function &&
+                !ftInst->nullable)
+                idxs.push_back(static_cast<unsigned>(j));
+        }
+        return idxs;
+    };
+    bool any = false;
+    for (auto* cc : cases)
+        if (!fnFieldIdxs(cc).empty()) { any = true; break; }
+    if (!any) return;
+    llvm::Value* tagAddr =
+        builder_.CreateStructGEP(st, slot, 0, "vlccr.tag.addr");
+    llvm::Value* tag = builder_.CreateLoad(i32(), tagAddr, "vlccr.tag");
+    auto* joinBB = llvm::BasicBlock::Create(llvm_, "vlccr.join", currentFn_);
+    auto* switchBB =
+        llvm::BasicBlock::Create(llvm_, "vlccr.switch", currentFn_);
+    builder_.CreateBr(switchBB);
+    builder_.SetInsertPoint(switchBB);
+    auto* sw = builder_.CreateSwitch(
+        tag, joinBB, static_cast<unsigned>(cases.size()));
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        std::vector<unsigned> idxs = fnFieldIdxs(cases[i]);
+        if (idxs.empty()) continue;
+        auto* payloadSt =
+            llvm::dyn_cast<llvm::StructType>(st->getElementType(1 + i));
+        if (!payloadSt) continue;  // unknown layout: leak, never mis-release
+        auto* armBB = llvm::BasicBlock::Create(llvm_, "vlccr.arm", currentFn_);
+        sw->addCase(llvm::ConstantInt::get(llvm::Type::getInt32Ty(llvm_), i),
+                    armBB);
+        builder_.SetInsertPoint(armBB);
+        llvm::Value* payloadAddr = builder_.CreateStructGEP(
+            st, slot, 1 + static_cast<unsigned>(i), "vlccr.payload.addr");
+        for (unsigned j : idxs) {
+            if (j >= payloadSt->getNumElements() ||
+                !payloadSt->getElementType(j)->isPointerTy())
+                continue;
+            llvm::Value* fieldAddr = builder_.CreateStructGEP(
+                payloadSt, payloadAddr, j, "vlccr.fn.addr");
+            llvm::Value* cell =
+                builder_.CreateLoad(ptrTy(), fieldAddr, "vlccr.fn");
+            emitClosureRelease(cell);  // null-safe
+            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                 fieldAddr);
+        }
+        builder_.CreateBr(joinBB);
+    }
+    builder_.SetInsertPoint(joinBB);
+}
+
+
 // fix #2425 / §9.8 / §28.9 / §35.4 v0.235: does value-like choice `ts` own,
 // directly or transitively (through a non-nullable nested-record or
 // nested-choice payload field), at least one `string`? See the declaration
@@ -14765,6 +14859,15 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             emitValueLikeChoiceActiveCaseStrRelease(
                 it->slot, it->valueLikeChoiceStrReleaseTy,
                 it->valueLikeChoiceStrReleaseRef);
+            continue;
+        }
+        // fix #9628 (§35.3 / §28.9, v0.360): the closure twin — see
+        // emitValueLikeChoiceActiveCaseClosureRelease. Registered only for a
+        // local the closure-payload escape walk proved non-escaping, so the
+        // slot is the sole owner of the function-typed payload cell(s).
+        if (it->valueLikeChoiceClosureRelease) {
+            emitValueLikeChoiceActiveCaseClosureRelease(
+                it->slot, it->valueLikeChoiceClosureReleaseRef);
             continue;
         }
         if (it->dynamicDispose) {

@@ -12007,6 +12007,10 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // arm) — see the set's declaration comment.
     recordClosureReleaseEligible_.clear();
     recordClosureReleaseEligibleFn_ = fn;
+    // fix #9628 (§35.3 / §28.9, v0.360): the value-like CHOICE twin of the
+    // record closure set just above (a function-typed choice PAYLOAD).
+    valueLikeChoiceClosureReleaseEligible_.clear();
+    valueLikeChoiceClosureReleaseEligibleFn_ = fn;
     inlineArrayStringCallResultReleaseEligible_.clear();
     inlineArrayStringCallResultReleaseEligibleFn_ = fn;
     inlineArrayStringDeclareThenAssignSite_.clear();
@@ -12062,6 +12066,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         collectRecordCallResultReleaseEligible(*ci.stmts);  // fix #1747
         collectInlineArrayStringCallResultReleaseEligible(*ci.stmts);  // fix #4296
         collectValueLikeChoiceCallResultReleaseEligible(*ci.stmts);  // fix #2428
+        collectValueLikeChoiceClosureReleaseEligible(*ci.stmts);  // fix #9628
         // fix #7558: the borrowing-array walk now runs AFTER
         // collectCellFreeEligible (see below) — it consults `cellFreeEligible_`.
         // fix #4434 (§27.5 / §28.9, v0.298): walk closure-typed locals to
@@ -22097,6 +22102,33 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             // substitution a bare-type-parameter component needs resolved at
             // release time.
             d.clsRef = tr;
+            disposeStack_.back().push_back(d);
+        }
+    }
+    // fix #9628 (§35.3 / §28.9 / §28.3, v0.360): the value-like CHOICE twin of
+    // the record closure registration just above. A `var` choice local bound
+    // from a construction whose FUNCTION-TYPED payload argument is a +1 closure
+    // PRODUCER owns that cell (the §35.3 construction store is a bare store,
+    // so the payload aliases the producer's rc=1 cell), and the conservative
+    // closure-payload escape walk proved it never escapes
+    // (valueLikeChoiceClosureReleaseEligible_). Register the scope-end
+    // tag-switched release of the active case's function-typed payload
+    // cell(s). Gated on currentFn_ matching the analyzed function (a lambda /
+    // thunk body lowered mid-function is not analyzed: its locals just leak,
+    // never over-release). A SEPARATE registration from the string one
+    // (armValueLikeChoiceStrRelease): the two releases are admitted by
+    // different ownership proofs, and a local that passed only one must be
+    // released only by that one.
+    if (v && slot && currentFn_ == valueLikeChoiceClosureReleaseEligibleFn_ &&
+        valueLikeChoiceClosureReleaseEligible_.count(
+            static_cast<const void*>(declNode)) &&
+        !disposeStack_.empty() && !emittingDisposerBody_) {
+        if (const sema::TypeRef* crt =
+                valueLikeChoiceLocalMintsClosurePayload(declNode);
+            crt && crt->declaration) {
+            Disposal d{slot, nullptr};
+            d.valueLikeChoiceClosureRelease = true;
+            d.valueLikeChoiceClosureReleaseRef = crt;
             disposeStack_.back().push_back(d);
         }
     }
@@ -36123,6 +36155,24 @@ struct StringEscapeWalker {
     // pre-existing unconditional scrutinee-escape rule — needs its own,
     // separately-argued soundness case (#2481 tracking issue).
     bool scrutineeBorrowMode = false;
+    // fix #9628 (§35.3 / §35.5 / §28.9 / §28.3, v0.360): the walk that decides
+    // the scope-end release of a value-like CHOICE local's FUNCTION-TYPED
+    // payload cell (collectValueLikeChoiceClosureReleaseEligible). It reuses
+    // this walker with `scrutineeBorrowMode` (a bare-identifier `case` over the
+    // target is a borrowing match), and tightens it in exactly the places a
+    // function value differs from a string:
+    //   * the case-arm payload bindings must ALSO pass the CLOSURE escape rules
+    //     (`closureBindingsSafe`, ClosureEscapeWalker's armsBindingsSafe): a
+    //     function-typed binding handed to a call, stored, returned or captured
+    //     keeps the cell, and none of those positions retains it the way a
+    //     string's consumers do;
+    //   * a MEMBER access on the target (a user method of the choice runs code
+    //     with `this` aliasing the payload) and an `as` operand (a boxing copy)
+    //     are escapes, not safe reads.
+    // False in every other walk, leaving them bit-identical.
+    bool closureChoiceMode = false;
+    const std::function<bool(const std::vector<ast::CaseArm>&)>*
+        closureBindingsSafe = nullptr;
     // #1871: the set of `var v: IEnumerable<T> := <target-array>` VIEW LocalDecls
     // that were independently proven never to escape. A binding of the target into
     // one of these is a borrow (the view wrapper borrows the array's backing; its
@@ -36706,6 +36756,12 @@ struct StringEscapeWalker {
     // and this returns false — conservative, matching that helper's own
     // documented fail-closed posture.
     bool armsBindingsSafe(const std::vector<ast::CaseArm>& arms) {
+        // fix #9628: the closure-payload walk additionally demands the CLOSURE
+        // verdict on every binding (see `closureChoiceMode`); a missing hook
+        // fails closed.
+        if (closureChoiceMode &&
+            (!closureBindingsSafe || !(*closureBindingsSafe)(arms)))
+            return false;
         for (auto& arm : arms) {
             std::vector<const ast::BindingPattern*> bindings;
             bool ok = true;
@@ -38728,6 +38784,10 @@ struct StringEscapeWalker {
                 }
             }
             if (recordFieldReleaseMode) noteClosureComponentRead(m);
+            // fix #9628: a member access on the tracked choice runs user code
+            // with `this` aliasing the payload cell — an escape.
+            if (closureChoiceMode && isTargetIdent(m->target.get()))
+                recSafe = false;
             expr(m->target.get(), /*safeRead=*/recSafe);
             return;
         }
@@ -38748,6 +38808,9 @@ struct StringEscapeWalker {
                 if (!storageRead) recSafe = false;
             }
             if (recordFieldReleaseMode) noteClosureComponentRead(m);
+            // fix #9628: see the MemberAccessExpr arm above.
+            if (closureChoiceMode && isTargetIdent(m->target.get()))
+                recSafe = false;
             expr(m->target.get(), /*safeRead=*/recSafe);
             return;
         }
@@ -39079,7 +39142,12 @@ struct StringEscapeWalker {
         // reassignment, a class string-field store, a plain non-`Object`
         // formal, `StringBuilder.Append`, `Console.Write`).
         if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e)) {
-            bool aliases = stringReleaseMode && t->op == "as";
+            // fix #9628: an `as` over the tracked choice may box a COPY of it
+            // (an alias of the payload cell), so the closure-payload walk
+            // reads it like the string walk does: through to the parent
+            // position, not as a free safe read.
+            bool aliases =
+                (stringReleaseMode || closureChoiceMode) && t->op == "as";
             if (aliases && t->testType) {
                 if (const sema::TypeRef* tt = ctx.resolvedType(*t->testType)) {
                     using K = sema::TypeRef::Kind;
@@ -51906,6 +51974,179 @@ std::unordered_set<const void*> Emitter::valueLikeChoiceOwnersOfBody(
     for (auto& s : body) scan(s.get());
     return valueLikeChoiceOwnerFixpoint(cands, body);
 }
+
+// fix #9628 (§35.3 / §28.9 / §28.3, v0.360): classify a `var` choice local for
+// the scope-end release of its FUNCTION-TYPED payload cell(s). Returns the
+// instantiated choice TypeRef when the local OWNS exactly the cells the
+// release would drop, null otherwise.
+//
+// WHY A CELL IS THE LOCAL'S TO RELEASE. §35.3's construction store of a payload
+// argument is a BARE store (LlvmBackend_Calls2.cpp), so a function-typed payload
+// field ALIASES the cell its producer minted at rc = 1 (§28.9: a function
+// value's closure object is runtime-managed and its single reference is
+// dropped exactly once). When the argument is a +1 PRODUCER (a lambda literal),
+// no other binding owns that reference, so the local that holds the constructed
+// value is its only owner. A BORROWED argument (a local, parameter or field
+// read of function type) is owned by its own binding and must never be
+// released here.
+//
+// SCOPE, NARROW ON PURPOSE (a leak is the safe direction; an over-release is
+// never acceptable):
+//   * a plain `var` LocalDecl (not `using`), non-nullable, non-generic,
+//     value-like choice, annotation-free or annotated, whose initializer is a
+//     POSITIONAL construction of a payload-bearing case (no §22.5 named-arg
+//     reorder, no copy, no call returning a choice);
+//   * EVERY non-nullable function-typed payload argument of that case is a
+//     CAPTURE-FREE lambda literal. A capturing lambda's boxed cells are
+//     reclaimed by their own capture machinery (cellFree / env disposer), and
+//     this walk does not model that interplay, so it is declined (the cell
+//     leaks as before). At least one such argument must exist.
+const sema::TypeRef* Emitter::valueLikeChoiceLocalMintsClosurePayload(
+        const ast::Node* ldNode) {
+    // LOCALDECL-ONLY: a §21.1 `const` local is not admitted (leak, never a
+    // release), and a `using var` is a different disposal story.
+    if (!dynamic_cast<const ast::LocalDecl*>(ldNode)) return nullptr;
+    const LocalDeclInitView v = localDeclInitView(ldNode);
+    if (!v.init || v.isUsing) return nullptr;
+    const sema::TypeRef* rt =
+        v.type ? ctx_.resolvedType(*v.type) : ctx_.exprType(*v.init);
+    rt = resolveTypeParamRef(rt);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration ||
+        rt->nullable)
+        return nullptr;
+    const sema::TypeSymbol* choiceDecl = rt->declaration;
+    if (choiceDecl->kind != ast::TypeDeclKind::Choice) return nullptr;
+    // A generic choice's payload layout is per-instantiation; declined.
+    if (!choiceDecl->genericParams.empty()) return nullptr;
+    auto verdict = common::classifyChoiceType(rt, ctx_);
+    if (!verdict || *verdict != common::ChoiceClassification::ValueLike)
+        return nullptr;
+    auto* call = dynamic_cast<const ast::CallExpr*>(v.init);
+    if (!call || !call->callee) return nullptr;
+    auto* cc = dynamic_cast<sema::ChoiceCaseSymbol*>(
+        ctx_.exprSymbol(*call->callee));
+    if (!cc || !cc->caseDecl || cc->parent != choiceDecl) return nullptr;
+    if (call->args.size() != cc->caseDecl->payload.size()) return nullptr;
+    for (const auto& a : call->args)
+        if (!a.name.empty()) return nullptr;
+    bool anyFn = false;
+    for (std::size_t i = 0; i < cc->caseDecl->payload.size(); ++i) {
+        const ast::Param& pf = cc->caseDecl->payload[i];
+        if (!pf.type) return nullptr;
+        const sema::TypeRef* ft = common::substitutedChoicePayloadType(
+            pf, choiceDecl, rt, ctx_);
+        if (!ft) return nullptr;
+        if (ft->kind != sema::TypeRef::Kind::Function || ft->nullable)
+            continue;  // not released by the walk (emitValueLikeChoice...)
+        const ast::Expr* arg = call->args[i].value.get();
+        auto* lam = dynamic_cast<const ast::LambdaExpr*>(arg);
+        if (!lam || !isPlusOneClosureProducer(arg)) return nullptr;
+        std::unordered_set<const sema::Symbol*> caps;
+        collectCapturedSyms(*lam, caps);
+        // collectCapturedSyms lists EVERY symbol the body names, captured or
+        // not: only a type / module / extern / enum-constant / choice-case
+        // name or one of the lambda's OWN parameters is provably not a capture.
+        // Anything else (a local, an outer parameter, an instance member that
+        // would capture `this`, a lambda-local declaration) declines — the
+        // cell then leaks, as before.
+        for (const sema::Symbol* sy : caps) {
+            if (dynamic_cast<const sema::TypeSymbol*>(sy) ||
+                dynamic_cast<const sema::ModuleSymbol*>(sy) ||
+                dynamic_cast<const sema::ExtensionSymbol*>(sy) ||
+                dynamic_cast<const sema::ExternBlockSymbol*>(sy) ||
+                dynamic_cast<const sema::ExternDeclSymbol*>(sy) ||
+                dynamic_cast<const sema::EnumConstantSymbol*>(sy) ||
+                dynamic_cast<const sema::ChoiceCaseSymbol*>(sy))
+                continue;
+            if (dynamic_cast<const sema::ParameterSymbol*>(sy)) {
+                bool own = false;
+                for (const ast::Param& lp : lam->params)
+                    if (sy->name == lp.name && sy->declLoc.offset == lp.loc.offset &&
+                        sy->declLoc.line == lp.loc.line) {
+                        own = true;
+                        break;
+                    }
+                if (own) continue;
+            }
+            return nullptr;
+        }
+        anyFn = true;
+    }
+    return anyFn ? rt : nullptr;
+}
+
+
+// fix #9628 (§35.3 / §35.5 / §28.9 / §28.3, v0.360): which plain `var`
+// value-like choice locals own function-typed payload cell(s)
+// (valueLikeChoiceLocalMintsClosurePayload) AND never let the value or any of
+// its payload bindings escape, so a scope-end release of the cell(s) can
+// neither dangle a live alias nor run twice.
+//
+// THE WALK is the value-like choice walk of collectStringReleaseEligible
+// (StringEscapeWalker, `scrutineeBorrowMode`) with NO owner-alias relaxation:
+// a copy of the local (`var b := a;`), a reassignment, a return, a field or
+// collection store, a by-value argument, a lambda capture and a user-method
+// receiver are ALL escapes here. The one relaxation is the §35.5 borrowing
+// match: a bare-identifier `case` over the local is a read of its own slot,
+// PROVIDED every arm's payload bindings are proven non-escaping — and for a
+// function value that proof is the CLOSURE walker's
+// (ClosureEscapeWalker::armsBindingsSafe, via `closureBindingsSafe`), because
+// a function-typed binding handed to a call, stored, returned or captured is
+// an alias of the cell that no consumer retains (§28.3: a function value
+// argument is a borrow of its caller's reference). A binding that fails the
+// proof leaves the local out of the set, so the cell leaks, never dangles.
+void Emitter::collectValueLikeChoiceClosureReleaseEligible(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    std::vector<const ast::Node*> cands;
+    std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
+        if (!s) return;
+        // (the classifier itself admits only a plain `var` LocalDecl)
+        if (valueLikeChoiceLocalMintsClosurePayload(s)) cands.push_back(s);
+        if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            for (auto& b : is->ifBranch.body) scan(b.get());
+            for (auto& br : is->elifBranches)
+                for (auto& b : br.body) scan(b.get());
+            for (auto& b : is->elseBody) scan(b.get());
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            for (auto& b : ws->body) scan(b.get());
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            for (auto& b : fs->body) scan(b.get());
+        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            for (auto& b : d->body) scan(b.get());
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            for (auto& b : ts->body) scan(b.get());
+            for (auto& c : ts->catches) scan(c.body.get());
+            for (auto& b : ts->finallyBody) scan(b.get());
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            for (auto& arm : cs->arms)
+                for (auto& a : arm.stmts) scan(a.get());
+        }
+    };
+    for (auto& s : body) scan(s.get());
+    if (cands.empty()) return;
+    // The CLOSURE verdict on a `case` arm's bindings. A dummy-targeted
+    // ClosureEscapeWalker is used only for its armsBindingsSafe, which keys a
+    // fresh walker on each binding. `mayOutliveScope_` is set when a binding
+    // is stored into a dynamic function-value field (fix-forward #9061) —
+    // that carries the cell past this scope, so it is a refusal here.
+    const std::function<bool(const std::vector<ast::CaseArm>&)>
+        closureBindingsSafe = [this](const std::vector<ast::CaseArm>& arms) {
+            ClosureEscapeWalker cw{ctx_, nullptr};
+            return cw.armsBindingsSafe(arms) && !cw.mayOutliveScope_ &&
+                   !cw.storedIntoFnvalField_;
+        };
+    for (const ast::Node* ld : cands) {
+        StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
+        w.scrutineeBorrowMode = true;
+        w.closureChoiceMode = true;
+        w.closureBindingsSafe = &closureBindingsSafe;
+        for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
+        if (!w.escaped)
+            valueLikeChoiceClosureReleaseEligible_.insert(
+                static_cast<const void*>(ld));
+    }
+}
+
 
 void Emitter::collectStringReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
