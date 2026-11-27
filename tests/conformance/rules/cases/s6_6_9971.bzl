@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 6.6
 //! title: `??=` on a non-null function-typed local leaves it unchanged, and the earlier `??` alias is returned
-//! rule: `e` is evaluated — and the setter invoked — only when the assignment actually occurs.
+//! rule: `x ??= e` assigns `e` only when `x`'s current value is null, with the typing and ownership
+//!   rules of [§7.7](#sec-null-coalescing-and-=).
 //! cites: 6.6, 7.7
 //! expect: run
 //! stdout: 400

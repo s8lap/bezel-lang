@@ -1,9 +1,10 @@
-//! case: s27_9971
+//! case: s3_2_9971
 //! doc: spec
-//! section: 27
+//! section: 3.2
 //! title: a function-typed alias read from a field still calls the lambda after the field is set to null
-//! rule: Functions are first-class values: stored, passed, returned, held in fields.
-//! cites: 27, 28.9
+//! rule: A **reference type** is shared on assignment; multiple variables may refer to the same
+//!   heap-allocated object.
+//! cites: 3.2, 27, 28.9
 //! expect: run
 //! stdout: 1400
 //! notes: Harvested from the #9365 follow-up review (r43-rev-c127-9365-ff, probe q10). A

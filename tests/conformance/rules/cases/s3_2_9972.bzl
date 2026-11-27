@@ -1,9 +1,10 @@
-//! case: s27_9972
+//! case: s3_2_9972
 //! doc: spec
-//! section: 27
+//! section: 3.2
 //! title: a function-typed alias taken before its source is reassigned keeps the old lambda
-//! rule: Functions are first-class values: stored, passed, returned, held in fields.
-//! cites: 27, 28.9
+//! rule: A **reference type** is shared on assignment; multiple variables may refer to the same
+//!   heap-allocated object.
+//! cites: 3.2, 27, 28.9
 //! expect: run
 //! stdout: 1600
 //! notes: Harvested from the #9365 follow-up review (r43-rev-c127-9365-ff, probe q17). A

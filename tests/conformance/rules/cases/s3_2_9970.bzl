@@ -1,9 +1,10 @@
-//! case: s27_9970
+//! case: s3_2_9970
 //! doc: spec
-//! section: 27
+//! section: 3.2
 //! title: a function-typed alias of an array element still calls the lambda after the array is cleared
-//! rule: Functions are first-class values: stored, passed, returned, held in fields.
-//! cites: 27, 28.9
+//! rule: A **reference type** is shared on assignment; multiple variables may refer to the same
+//!   heap-allocated object.
+//! cites: 3.2, 27, 28.9
 //! expect: run
 //! stdout: 400
 //! notes: Harvested from the #9365 follow-up review (r43-rev-c127-9365-ff, probe q06). A
