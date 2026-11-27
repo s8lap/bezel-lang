@@ -16,7 +16,7 @@
 # -- and NO line number, because a line-numbered key would fail the
 # gate on every unrelated commit that moved a comment.
 #
-count: 492
+count: 496
 site:	src/codegen/LlvmBackend_Assign.cpp	wrong-section	IOwningEnumerable	4.5
 site:	src/codegen/LlvmBackend_Assign.cpp	wrong-section	Range	4.4
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Array	2.6
@@ -406,6 +406,7 @@ site:	tests/sema/math_minmax_nullable_7660_test.cpp	wrong-section	IComparable	9.
 site:	tests/sema/math_sign_constraint_7227_test.cpp	wrong-section	INumber	2.2
 site:	tests/sema/minmax_enum_icomparable_9471_test.cpp	wrong-section	IComparable	5
 site:	tests/sema/minmax_enum_icomparable_9471_test.cpp	wrong-section	IComparable	5.1
+site:	tests/sema/minmax_nullable_enum_element_9537_test.cpp	wrong-section	IComparable	5.1
 site:	tests/sema/names_compared_with_arity_5172_test.cpp	wrong-section	Set	3
 site:	tests/sema/owning_dictionary_lazy_linq_tier_9285_test.cpp	wrong-section	OwningDictionary	5
 site:	tests/sema/owning_dictionary_or_null_tier_9262_test.cpp	wrong-section	OwningDictionary	5
