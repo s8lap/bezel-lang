@@ -12782,6 +12782,18 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // Nulling the cell slot afterwards keeps a re-entered guarded cell (a
         // case arm inside a loop) from releasing the same value twice.
         if (it->capturedCellContentRelease) {
+            // fix #9696 (§28.9, §27.5, v0.360): registered at the declaration
+            // and not yet boxed - no capture site has been lowered, so the
+            // local's one reference sits in its own slot.
+            if (it->capturedCellPending &&
+                it->slot == it->capturedCellFallbackSlot) {
+                llvm::Value* own =
+                    builder_.CreateLoad(ptrTy(), it->slot, "cellcnt.pend.val");
+                emitStringRelease(own);
+                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                     it->slot);
+                continue;
+            }
             llvm::Function* hfn = builder_.GetInsertBlock()->getParent();
             llvm::Value* cell =
                 builder_.CreateLoad(ptrTy(), it->slot, "cellcnt.cell");
@@ -12789,7 +12801,16 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 cell, llvm::ConstantPointerNull::get(ptrTy()), "cellcnt.live");
             auto* doBB = llvm::BasicBlock::Create(llvm_, "cellcnt.do", hfn);
             auto* contBB = llvm::BasicBlock::Create(llvm_, "cellcnt.cont", hfn);
-            builder_.CreateCondBr(live, doBB, contBB);
+            // fix #9696 (§28.9, §27.5, v0.360): a path that never ran the
+            // capture site (the lambda sits in a branch that was not taken)
+            // leaves the holder null and the local's one reference in its
+            // PRE-BOXING slot, which nothing else releases. Give it back
+            // there, once, and null the slot so a re-entered scope cannot
+            // release it twice. The live arm is untouched.
+            llvm::BasicBlock* noCellBB = contBB;
+            if (it->capturedCellFallbackSlot)
+                noCellBB = llvm::BasicBlock::Create(llvm_, "cellcnt.fb", hfn);
+            builder_.CreateCondBr(live, doBB, noCellBB);
             builder_.SetInsertPoint(doBB);
             llvm::Value* content =
                 builder_.CreateLoad(ptrTy(), cell, "cellcnt.val");
@@ -12797,6 +12818,16 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             else emitClosureRelease(content);
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), cell);
             builder_.CreateBr(contBB);
+            if (it->capturedCellFallbackSlot) {
+                builder_.SetInsertPoint(noCellBB);
+                llvm::Value* own = builder_.CreateLoad(
+                    ptrTy(), it->capturedCellFallbackSlot, "cellcnt.fb.val");
+                if (it->capturedCellContentString) emitStringRelease(own);
+                else emitClosureRelease(own);
+                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                     it->capturedCellFallbackSlot);
+                builder_.CreateBr(contBB);
+            }
             builder_.SetInsertPoint(contBB);
             continue;
         }

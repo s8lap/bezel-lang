@@ -3794,6 +3794,24 @@ private:
         // envdtor's own two content branches, so the suppressed release and this
         // deferred one agree by construction.
         bool capturedCellContentString = false;
+        // fix #9696 (§28.9, §27.5, v0.360): the PRE-BOXING alloca of the
+        // captured local, the one the capture site's `boxLocalSlot` read the
+        // value out of. The cell holder (`slot`) stays null on every path that
+        // never ran the capture site, and on those the local's single +1 still
+        // sits in THIS alloca, with no other release armed (an escape walk
+        // reads any capture as an escape): the entry gives it back there.
+        // Null where the frame is a state machine (async / iterator).
+        llvm::AllocaInst* capturedCellFallbackSlot = nullptr;
+        // fix #9696: the entry was registered at the local's DECLARATION, ahead
+        // of any capture, so that an exit lowered BEFORE the capture site (an
+        // early `return`, the `then` arm of an `if` whose `else` forms the
+        // lambda, a call that unwinds) gives the value back too. Until the
+        // capture site boxes the local, `slot` IS `capturedCellFallbackSlot`
+        // and the entry is a plain release of that slot; boxing rebinds `slot`
+        // to the cell holder and the entry becomes the two-armed release below.
+        // A first capture that does not defer the content release to the owner
+        // scope removes the entry again.
+        bool capturedCellPending = false;
         // fix #2334 / §28.14 / §28.9: applies to `boxedCellFree` /
         // `boxedCellFreeDeferred` ONLY. `boxedCellFree`'s "fires on BOTH
         // normal and unwind paths" soundness argument (above) rests on every

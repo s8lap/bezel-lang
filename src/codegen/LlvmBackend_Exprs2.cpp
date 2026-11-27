@@ -4180,6 +4180,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // holder's lifetime (the local at depth `declScopeDepth`)
         // ends before its `+1` content would otherwise die.
         // fix #8723 / #8747: a kept capture has no deferred release either.
+        bool contentDeferredToOwner = false;
         if ((contentIsString || contentIsClosure) &&
             !capturedLocalKeptWithoutReference &&
             !alreadyBoxed && !isForVar && declScopeDepth > 0 &&
@@ -4194,6 +4195,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             std::size_t ownerScopeIdx = declScopeDepth - 1;
             if (ownerScopeIdx < disposeStack_.size()) {
                 ce.suppressContentRcInEnvdtor = true;
+                contentDeferredToOwner = true;
                 bool alreadyDeferred = false;
                 for (const auto& existing : disposeStack_[ownerScopeIdx])
                     if (existing.slot == newSlot &&
@@ -4205,9 +4207,31 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     Disposal dcr{newSlot, nullptr};
                     dcr.capturedCellContentRelease = true;
                     dcr.capturedCellContentString = contentIsString;
+                    // fix #9696 (§28.9, §27.5, v0.360): a path that never ran
+                    // this capture site leaves the holder null and the value
+                    // in the pre-boxing slot, which nothing else releases.
+                    if (!smStateStruct_) dcr.capturedCellFallbackSlot = slot;
                     disposeStack_[ownerScopeIdx].push_back(dcr);
                 }
             }
+        }
+        // fix #9696 (§28.9, §27.5, v0.360): the declaration registered a
+        // PENDING owner-scope content release (armStringLocalRefcount) so that
+        // exits lowered before this capture site carry it. The first capture
+        // either defers the content release to the owner scope (the block above
+        // - the entry, now rebound to the cell holder, is that release) or it
+        // does not: the envdtor then releases the content when the closure
+        // dies, and the entry has nothing left to do for the exits lowered from
+        // here on, so it comes off the scope again.
+        if (!alreadyBoxed && !contentDeferredToOwner) {
+            for (auto& scope : disposeStack_)
+                scope.erase(std::remove_if(
+                                scope.begin(), scope.end(),
+                                [&](const Disposal& d) {
+                                    return d.capturedCellPending &&
+                                           d.capturedCellFallbackSlot == slot;
+                                }),
+                            scope.end());
         }
         // fix #8942 (§23.3 / §27.5 / §28.9, v0.359): an accessor's implicit
         // `value` is bound as a local anchored on its PropertyDecl, but it is

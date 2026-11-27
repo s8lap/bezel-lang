@@ -35059,7 +35059,38 @@ void Emitter::armStringLocalRefcount(const void* declNode,
         Disposal d{slot, nullptr};
         d.stringRelease = true;
         disposeStack_.back().push_back(d);
+        return;
     }
+    // fix #9696 (§28.9, §27.5, v0.360): a string local that a non-escaping
+    // lambda captures is "escaping" to the walk above (any capture is), so no
+    // scope-end release is armed for it; its one reference is handed to the
+    // capture cell, whose content release `lowerLambda` defers to this scope
+    // (`capturedCellContentRelease`) - but only from the capture site on. An
+    // exit lowered before that site (an early `return`, the other arm of an
+    // `if`) never saw the entry and leaked the value. Register the entry HERE,
+    // where the reference is minted, so every exit of the scope carries it; the
+    // capture site converts it, or removes it when it does not defer.
+    // The locals this declines keep today's behaviour: a state-machine frame, a
+    // local returned by name (its return transfers the reference, #4198), one
+    // whose captures are not all non-escaping, and anything that does not own
+    // a reference here.
+    if (smStateStruct_ || currentFn_ != cellFreeEligibleFn_ ||
+        currentFn_ != boxCaptureLocalsFn_ ||
+        !cellFreeEligible_.count(declNode))
+        return;
+    if (!stringLocalCandidates_.count(declNode) &&
+        !stringBorrowAll_.count(declNode))
+        return;
+    const sema::TypeRef* rt = init ? ctx_.exprType(*init) : nullptr;
+    if (!isStringTypeRefNonNull(rt) ||
+        capturedLocalReturnedByName(declNode, rt))
+        return;
+    Disposal d{slot, nullptr};
+    d.capturedCellContentRelease = true;
+    d.capturedCellContentString = true;
+    d.capturedCellFallbackSlot = slot;
+    d.capturedCellPending = true;
+    disposeStack_.back().push_back(d);
 }
 
 
