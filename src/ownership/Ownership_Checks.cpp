@@ -801,6 +801,24 @@ void MethodOwnership::reportCapturedOwnedConsumeInLiteralArgs(
     }
 }
 
+// fix #9724 (§28.3 *Captured owned bindings*, §22.5, K3.1, §15.4, v0.360): the
+// INITIALIZER / ASSIGNMENT twin of `reportCapturedOwnedConsumeInLiteralArgs`.
+// `value` is the RHS of a local declaration or assignment inside a closure body
+// and `targetTy` the type that position gives the literal (§15.4); the same
+// slot walk reports each unmarked element naming a captured owned binding.
+void MethodOwnership::reportCapturedOwnedConsumeInLiteralAt(
+        const ast::Expr* value, const sema::TypeRef* targetTy) {
+    const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(value);
+    if (!cl || !targetTy) return;
+    forEachOwningLiteralSlotBinding(
+        *cl, targetTy,
+        [&](const ast::CollectionLiteralExpr&, std::size_t,
+            const ast::IdentifierExpr& id, sema::Symbol*) {
+            if (isCapturedOwnedBinding(id))
+                reportCapturedOwnedConsume(id.name, id.span.begin, "transfer");
+        });
+}
+
 // fix #9649 (§28.3's consume table K3.1 / §22.5 / §15.4, v0.360): a LATER
 // argument that reads a binding an EARLIER argument's owning-collection
 // literal consumed.
@@ -8198,6 +8216,10 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
         // `using var y := o;` over a captured owning-choice `o` MOVES it.
         if (insideLambda && ld->initializer)
             reportMoveOnlyChoiceMoveInClosure(*ld->initializer);
+        if (insideLambda && ld->initializer)  // fix #9724
+            if (const sema::LocalSymbol* ls = findLocalSymbol(*ld))
+                reportCapturedOwnedConsumeInLiteralAt(ld->initializer.get(),
+                                                      ls->declType);
         if (ld->initializer)
             scanCapturedOwnedConsumeExpr(*ld->initializer, insideLambda);
         return;
@@ -8211,6 +8233,10 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
     // the `const y := ...` form compiled clean and double-disposed `r` (the
     // exact #1958 shape, one binding-form later).
     if (const auto* lcd = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
+        if (insideLambda && lcd->value)  // fix #9724
+            if (const sema::LocalSymbol* ls = findLocalSymbol(*lcd))
+                reportCapturedOwnedConsumeInLiteralAt(lcd->value.get(),
+                                                      ls->declType);
         if (lcd->value) scanCapturedOwnedConsumeExpr(*lcd->value, insideLambda);
         return;
     }
@@ -8261,6 +8287,10 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
         // owning-choice `o` out of the enclosing scope.
         if (insideLambda && as->value)
             reportMoveOnlyChoiceMoveInClosure(*as->value);
+        // fix #9724: `xs := [p]` — the literal's target type is the target's.
+        if (insideLambda && as->op == ":=" && as->target && as->value)
+            if (const sema::TypeRef* tt = ctx_.exprType(*as->target))
+                reportCapturedOwnedConsumeInLiteralAt(as->value.get(), tt);
         if (as->target) scanCapturedOwnedConsumeExpr(*as->target, insideLambda);
         if (as->value) scanCapturedOwnedConsumeExpr(*as->value, insideLambda);
         return;

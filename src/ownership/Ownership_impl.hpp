@@ -5294,6 +5294,9 @@ private:
     void reportCapturedOwnedConsumeInLiteralArgs(
         const std::vector<ast::CallArgument>& args,
         const CalleeFormals& formals);
+    // fix #9724: the initializer / assignment-RHS position of the same report.
+    void reportCapturedOwnedConsumeInLiteralAt(const ast::Expr* value,
+                                               const sema::TypeRef* targetTy);
     // fix #9649 (§28.3's consume table K3.1 / §22.5, v0.360): the READ-AFTER-
     // CONSUME error INSIDE one call's argument list, at the INITIALIZER /
     // ASSIGNMENT-RHS positions (`recordMovesInArgs`, `recordMovesIn`'s
