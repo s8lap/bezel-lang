@@ -18590,6 +18590,44 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             }
         }
         for (const auto& s : lam->stmts) if (s) visitStmt(*s);
+        // fix #9560 (§12.3 / §9.4 / §27.3, v0.360): the receiver spellings
+        // `this` and `base` carry NO sema type — the resolver leaves them
+        // UNRESOLVED ("Slice 3b … leave them unresolved") — so a lambda
+        // whose body IS the receiver had no return type to infer: the
+        // expression-body rule ("the body expression's type is the return
+        // type", §27.3) had no type to read, and the block body's
+        // `return e;` scan (§27.3) collected none either. The lambda's own
+        // function type then carried NO return slot (`() -> `), and codegen
+        // fell back to its `i32` "unresolved" sentinel for the closure's
+        // LLVM return type while the body emitted the receiver's VALUE — a
+        // %record.N — so the IR verifier refused the module ("Function
+        // return type does not match operand type of return inst! ret
+        // %record.N %3"): a compiler ABORT on a legal program.
+        //
+        // §9.4 (v0.360): "For the whole activation `this` denotes that
+        // value" — the receiver VALUE; §12.3: `this` names the ENCLOSING
+        // TYPE. THE RECOVERY is §12.3's own reading of the receiver, which
+        // `implicitReceiverType` already performs for the other positions
+        // that need it (the §22.6 built-in argument grid, #7304); the
+        // ADMISSIBLE form stands down where the spelling is illegal (§12.3
+        // in a static member, §22.8 in a field initializer).
+        //
+        // It is applied ONLY to this lambda's own return-value positions —
+        // its expression body, and the operands of its block body's
+        // value-carrying `return e;` — so no other reader of a `this`
+        // expression's type changes. The §27.3 target check below then
+        // judges the body's type against the target's return slot, as §27.3
+        // requires: a lambda whose receiver does not convert to the target's
+        // return slot is refused with a diagnostic instead of aborting.
+        forEachLambdaReturnValue(*lam, [&](const ast::Expr* retVal) {
+            if (!retVal || ctx_.exprType(*retVal)) return;
+            std::optional<TypeRef> rec =
+                admissibleImplicitReceiverType(retVal);
+            if (!rec) return;
+            TypeRef* recvTy = ctx_.makeTypeRef();
+            *recvTy = *rec;
+            ctx_.setExprType(retVal, recvTy);
+        });
         // fix #1820 (§28.3, v0.223 ruling; carried in v0.282): Concrete-slot
         // function bodies — the row's callee-side half, mandatory per the
         // ruling (delta (4) was originally drafted as optional; the post-
