@@ -776,6 +776,31 @@ void MethodOwnership::recordStatementOwningLiteralConsumesInCallArgs(
     }
 }
 
+// fix #9715 (§28.3 *Captured owned bindings*, §22.5, K3.1, v0.360): the
+// IN-CLOSURE twin of the record above. Inside a closure body, an UNMARKED
+// element of an owning-family literal argument that names a CAPTURED owned
+// binding is a transfer of it (the declared slot announces, marker-free), and
+// §28.3 rejects a closure consume of a captured owned binding whether or not
+// the closure escapes. Same slot walk and formal binding as the #9687 record,
+// reported through the existing "transfer" diagnostic.
+void MethodOwnership::reportCapturedOwnedConsumeInLiteralArgs(
+        const std::vector<ast::CallArgument>& args, const CalleeFormals& formals) {
+    if (!formals.valid()) return;
+    for (std::size_t pos = 0; pos < args.size(); ++pos) {
+        const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+            args[pos].value.get());
+        if (!cl) continue;
+        forEachOwningLiteralSlotBinding(
+            *cl, boundFormalTypeRef(ctx_, args, pos, formals),
+            [&](const ast::CollectionLiteralExpr&, std::size_t,
+                const ast::IdentifierExpr& id, sema::Symbol*) {
+                if (isCapturedOwnedBinding(id))
+                    reportCapturedOwnedConsume(id.name, id.span.begin,
+                                               "transfer");
+            });
+    }
+}
+
 // fix #9649 (§28.3's consume table K3.1 / §22.5 / §15.4, v0.360): a LATER
 // argument that reads a binding an EARLIER argument's owning-collection
 // literal consumed.
@@ -7714,6 +7739,10 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                 recordStatementOwningLiteralConsumesInCallArgs(
                     call->args,
                     calleeOrChainFormals(call->callee.get(), call->args));
+            if (insideLambda)  // fix #9715
+                reportCapturedOwnedConsumeInLiteralArgs(
+                    call->args,
+                    calleeOrChainFormals(call->callee.get(), call->args));
         }
         if (call->callee) {
             // §27 / §28.3 v0.184 (#1967): an IIFE — `CallExpr` whose callee is
@@ -7809,6 +7838,9 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
             if (!insideLambda && stmtHasLambda_)  // fix #9687, see CallExpr
                 recordStatementOwningLiteralConsumesInCallArgs(
                     nc->args, calleeOrChainFormals(nc->callee.get(), nc->args));
+            if (insideLambda)  // fix #9715
+                reportCapturedOwnedConsumeInLiteralArgs(
+                    nc->args, calleeOrChainFormals(nc->callee.get(), nc->args));
         }
         if (nc->callee) scanCapturedOwnedConsumeExpr(*nc->callee, insideLambda);
         for (const auto& a : nc->args)
@@ -7865,6 +7897,8 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                     reportMoveOnlyChoiceMoveInClosure(*a.value);
                 ++pos;
             }
+            // fix #9715: the owning-literal element is a transfer too.
+            reportCapturedOwnedConsumeInLiteralArgs(ne->args, ctorParams);
         }
         for (const auto& a : ne->args)
             if (a.value) scanCapturedOwnedConsumeExpr(*a.value, insideLambda);

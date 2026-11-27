@@ -5279,6 +5279,12 @@ private:
     void recordStatementOwningLiteralConsumesInCallArgs(
         const std::vector<ast::CallArgument>& args,
         const CalleeFormals& formals);
+    // fix #9715 (§28.3 *Captured owned bindings*, §22.5, K3.1, v0.360): the
+    // in-closure twin — an unmarked owning-literal element naming a captured
+    // owned binding is a closure transfer. Ownership_Checks.cpp.
+    void reportCapturedOwnedConsumeInLiteralArgs(
+        const std::vector<ast::CallArgument>& args,
+        const CalleeFormals& formals);
     // fix #9649 (§28.3's consume table K3.1 / §22.5, v0.360): the READ-AFTER-
     // CONSUME error INSIDE one call's argument list, at the INITIALIZER /
     // ASSIGNMENT-RHS positions (`recordMovesInArgs`, `recordMovesIn`'s
