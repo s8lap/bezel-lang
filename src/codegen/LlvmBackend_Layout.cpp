@@ -7372,8 +7372,51 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         // accumulating local there stays by-VALUE (measured: by-CELL without the
         // redirect made the loop write one storage and the closure read another,
         // 2000 for 7000 in an async method, 1600 for 4800 in an iterator).
-        if ((reInitialises && !accumulates) ||
-            ((reInitialises || accumulates) && smStateStruct_))
+        //
+        // fix #9648 (§27.5, v0.360): a PARAMETER of the function being emitted
+        // is ONE variable for the whole activation — it is bound once, by the
+        // prologue's store of the incoming argument, BEFORE any loop of this
+        // body is entered (a function body, a lambda body included, starts
+        // with an empty `loopStack_`). So a store into its slot in the capture
+        // site's block is a REASSIGNMENT of that one variable (`s := "ab" +
+        // i.ToString()` in the loop), never a fresh binding, however little
+        // the stored value depends on the old one. The by-VALUE mode got this
+        // wrong: each pass captured a per-pass SNAPSHOT cell seeded from the
+        // pre-boxing alloca, and the loop's next write — emitted against that
+        // alloca, before the capture site — released the string the previous
+        // pass's cell still pointed at. A closure kept alive through a chain
+        // (`f := lambda() => prev() + s.Length`) then read the freed string:
+        // a heap-use-after-free (#9648). §27.5 gives the variable one cell
+        // ("Modifications to a captured variable inside the lambda are
+        // visible outside, and vice versa"), so the parameter takes the
+        // by-CELL (guarded) mode inside a loop, exactly as #9004's
+        // accumulating store does, with `redirectSlotToCellHolder` keeping
+        // the loop's pre-capture accesses on the cell and the loop-shared
+        // parameter cell's own reclamation (#9556 / #9625's counted route)
+        // unchanged. Recognised by the prologue's bind store — an
+        // `llvm::Argument` of THIS function stored in its entry block — so a
+        // parameter an INLINED body binds inside the caller's loop (an
+        // inlined constructor's, an indexer's) is not mistaken for one. A
+        // state machine keeps the choice above (no redirection there).
+        bool ownParamInLoop = false;
+        if (!loopStack_.empty() && !smStateStruct_ && currentFn_) {
+            llvm::BasicBlock* entryBB = &currentFn_->getEntryBlock();
+            for (llvm::Use& u : slot->uses()) {
+                auto* si = llvm::dyn_cast<llvm::StoreInst>(u.getUser());
+                if (!si || si->getPointerOperand() != slot ||
+                    si->getParent() != entryBB)
+                    continue;
+                auto* arg =
+                    llvm::dyn_cast<llvm::Argument>(si->getValueOperand());
+                if (arg && arg->getParent() == currentFn_) {
+                    ownParamInLoop = true;
+                    break;
+                }
+            }
+        }
+        if (!ownParamInLoop &&
+            ((reInitialises && !accumulates) ||
+             ((reInitialises || accumulates) && smStateStruct_)))
             freshEachIteration = true;
     }
 
