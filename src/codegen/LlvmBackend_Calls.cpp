@@ -3,6 +3,9 @@
                                        // value record (fix #8237; the SAME
                                        // predicate sema's §4.4 gate consults)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/EnumerableElem.hpp"  // fix-forward #9491: sema::userEnumerableClassElemType — the
+                                   // ONE "user class implements IEnumerable<T>" recognizer
+                                   // (stdlib §5 / §4.12), shared with sema
 #include "llvm/ADT/STLFunctionalExtras.h"  // llvm::function_ref (fix #7299/#7300 shared parse guard)
 
 #include <cerrno>  // ERANGE — stdlib §2.3's 64-bit conversion range failure (fix #8576)
@@ -4045,9 +4048,45 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     // terminals keep their existing dict-block arms (`Count`, `Contains`).
     bool dictRecvTerm = isDictTypeName(recvTy) && !call.args.empty() &&
                         (m == "Sum" || m == "Max");
+    // fix-forward #9491 (stdlib §5 / §4.12, v0.360): a USER class that
+    // IMPLEMENTS the builtin `IEnumerable<T>` is a §5 SOURCE, and the §5
+    // EAGER TERMINALS over it (Count / Sum / Any / All / First / Last /
+    // Single / ElementAt / Min / Max / Average / Aggregate / Contains and the
+    // `*OrNull` siblings) take the materialize-then-run path exactly as the
+    // vtable-backed `IEnumerable<T>` receiver does: `lowerToLazyEnumerator`
+    // drives the compiler's own §29.11 wrapper (`wrapUserClassAsIEnumerable`)
+    // and drains the user's `GetEnumerator` into an owned `Array<T>`, and the
+    // concrete-array terminal lowerings then read that snapshot — with the
+    // spec-mandated faults (`Single()` → InvalidOperationException unless
+    // exactly one, `ElementAt(i)` → IndexOutOfRangeException, `First`/`Last` →
+    // empty fault) and the selector/predicate forms, all of which the
+    // hand-rolled per-name duplicates did not reproduce.
+    //
+    // BEFORE this term the terminals were NOT lowered on a user source at
+    // all: sema admitted the §5 operator names, codegen found no dispatch
+    // arm, and the call compiled with `internal: codegen cannot dispatch
+    // member 'Count' on receiver of type 'Source'` and degraded to a
+    // ZERO / False value (issue #9491's review, D1). The admission and the
+    // lowering are now ONE question again: sema admits only the operators
+    // this path lowers (the shared admitted-name set), and every one of them
+    // lowers here.
+    //
+    // The receiver must be a CONCRETE user CLASS: the wrapper resolves
+    // `GetEnumerator` on the receiver's own TypeSymbol, and a user INTERFACE
+    // declares none — sema refuses that shape with a real diagnostic before
+    // codegen is reached.
+    bool userEnumRecv = sema::userEnumerableClassElemType(recvTy) != nullptr;
+    // fix-forward #9491 (stdlib §5 / §4.12, v0.360): only the names
+    // CODEGEN lowers on a user source take this path — the SAME list sema's
+    // admission gate reads (`common::isUserEnumerableSourceOperatorName`), so
+    // the two cannot drift: a name sema admits is a name this path lowers,
+    // and a name it does not admit never reaches codegen.
     bool lazyTerminal =
         (lazyRecv || isLinkedList || isRangeRecv || vtIEnum ||
-         isStringRecvTerm || setRecvTerm || dictRecvTerm) && isArrTerminal;
+         isStringRecvTerm || setRecvTerm || dictRecvTerm ||
+         (userEnumRecv &&
+          common::isUserEnumerableSourceOperatorName(m))) &&
+        isArrTerminal;
 
     // fix #853 / stdlib §4.1–§4.3: a built-in collection member invoked through a
     // POLYMORPHIC collection interface (IReadOnlyCollection<T> / ICollection<T> /
@@ -4469,6 +4508,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             recvTy = elementArrayTypeRef(elemRef);
             isDict = false;
         }
+        // fix-forward #9491 (stdlib §5 / §4.12, v0.360): a USER class source
+        // carries NO generic argument of its own — its element type is the `T`
+        // of the `IEnumerable<T>` it implements — so `collectionElemSize`
+        // (which reads `genericArgs[0]`) would answer 8 for an `int` element
+        // and the snapshot's stride would be wrong. Restate the receiver as
+        // `Array<T>` over the element type the materializer reports — the same
+        // restatement the dict-source arm above makes.
+        if (userEnumRecv && elemRef)
+            recvTy = elementArrayTypeRef(elemRef);
         // narrow #9463 / stdlib §4.8, §5; §28.9, §28.11 (v0.360): over a
         // `string`-keyed dictionary the entry snapshot must CO-OWN its Keys.
         // `bz_lazy_to_array` disposes the pipeline before it returns, and that

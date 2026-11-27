@@ -1304,6 +1304,62 @@ bool isLinqLazyPassthroughOperatorName(std::string_view m);
 // per §5 / §4.6 / §4.7 / §4.10 / §4.18, fix #3763; §4.11 admission fix #3825
 bool isLazyReverseDirectReceiverHead(std::string_view head);
 
+// fix-forward #9491 (stdlib §5 / §4.12, v0.360): the stdlib §5 operator
+// NAMES that CODEGEN lowers on a USER class that IMPLEMENTS the builtin
+// `IEnumerable<T>` — the §5 SOURCE the user's own class is.
+//
+// A FIFTH vocabulary, distinct from the four above:
+//
+//   * `isBuiltinCollectionLinqOperatorName` — "is `n` a real §5 NAME at
+//     all" (name existence), for the BUILT-IN collection receivers;
+//   * `isStringLinqOperatorMemberName` — the same question for a `string`
+//     receiver;
+//   * `isLinqElementLambdaOperatorName` — "does `m` take a source-element
+//     lambda" (lambda SHAPE);
+//   * `isLinqLazyPassthroughOperatorName` — "does typing this call need
+//     nothing beyond the source element type" (typing shape);
+//   * THIS ONE — "does CODEGEN lower this name on a USER `IEnumerable<T>`
+//     source" (a LOWERING-capability question, scoped to ONE receiver
+//     family).
+//
+// WHY A SCOPED LIST AND NOT THE DOCUMENTED §5 NAME SET. stdlib §5's
+// `extension IEnumerable<T>` block declares 41 operator names, and a user
+// class that conforms to `IEnumerable<T>` conforms to that block (spec §14.2
+// *Interface conformance*) — so every one of them is a §5 CALL on that
+// class. But a §5 CALL is only USEFUL if the compiler can LOWER it: the
+// compiler materializes the user's source into an owned `Array<T>` (its own
+// §29.11 `GetEnumerator` wrapper) and then runs the ordinary §5 machinery
+// over that snapshot. That machinery lowers 40 of the 41 names on this
+// receiver. The 41st, `ToDictionary`, is a PRE-EXISTING gap of the LAZY
+// materializer path — it does not lower on ANY lazy receiver, the
+// `IEnumerable<T>`-annotated one included (MEASURED: `s.ToDictionary(sel)`
+// over an `IEnumerable<int>`-typed source compiled with "internal: the
+// argument of this `Console.WriteLine` failed to lower to a value" and
+// printed nothing; the SAME call over a concrete `Array<int>` printed 1) —
+// so admitting it on a user source would trade a loud refusal for a silent
+// degradation, which is the defect this fix-forward exists to remove.
+//
+// THE MEASUREMENT (fix-forward #9491, one probe over a user
+// `IEnumerable<int>` class yielding the single element 5, run under
+// ASan/LSan): every name below was exercised on the user source and
+// answered the §5 value — `Count()`→1, `First()`/`Last()`/`Single()`/
+// `ElementAt(0)`/`Sum()`/`Min()`/`Max()`/`Aggregate(0, +)`→5, `Any()`/
+// `All(x>0)`/`Contains(5)`→True, the `*OrNull` siblings→5, `Reverse()`/
+// `ToArray()`/`Where()`/`Take()`/`Distinct()`/`OrderBy()`/`Skip()`/
+// `Union()`/`Intersect()`/`Except()`→the one-element snapshot, `Zip()`→10,
+// `GroupBy()`→one group, `ToSet()`→1. `ToSet` needed a fix to get there
+// (the set-BACKING decision read the receiver's own type, which a user
+// class carries no generic argument of — see codegen's ToSet arm); before
+// that fix it printed -1180827488.
+//
+// A name OUTSIDE this list is NOT a "no member" — it is a §5 operator the
+// compiler cannot lower on this receiver, and sema refuses it with the
+// §11.3 / §12.1 unknown-member wording (a real diagnostic, never an
+// internal warning).
+//
+// per §5 / §4.12 / §14.2, fix-forward #9491
+bool isUserEnumerableSourceOperatorName(std::string_view n);
+
 // fix #4766 / #4833 (§5.1, v0.307): the builtin heap-type HEADS that declare a
 // `readonly property Length : int` per the stdlib, used by
 // `ExprTC::resolveMemberAccess`'s narrow #4766 arm to type the otherwise-untyped

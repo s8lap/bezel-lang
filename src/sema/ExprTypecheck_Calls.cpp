@@ -2530,6 +2530,43 @@ static bool isLinqEnumerableReceiver(const TypeRef* recvTy) {
     return isLinqEnumerableReceiverHead(head);
 }
 
+// fix-forward #9491 (stdlib §5 / §4.12 / §14.2 / §29.11, v0.360): the ONE
+// diagnostic for a stdlib §5 sequence operator applied to a value whose
+// STATIC TYPE is a USER INTERFACE that merely EXTENDS the builtin
+// `IEnumerable<T>`.
+//
+// WHY IT IS ITS OWN WORDING. spec §14.2 *Interface conformance* is NOMINAL:
+// a user interface that extends `IEnumerable<T>` conforms to it, so the value
+// IS a sequence of T — the plain "which is not a sequence" claim would be
+// false, and the plain "no member `M` on type `I`" claim would hide the real
+// reason. But the compiler cannot DISPATCH `GetEnumerator` through a user
+// interface: the concrete class behind an interface-typed reference is not
+// known at the call site, and the compiler's own §29.11 wrapper resolves
+// `GetEnumerator` on the receiver's OWN TypeSymbol. So the shape is refused
+// — LOUDLY, with a diagnostic that names the reason and the remedy.
+//
+// ONE wording for both positions (the §5 RECEIVER and the §5 `other`
+// ARGUMENT), so the two cannot drift.
+static void reportUserEnumerableInterfaceRefusal(SemaContext& ctx,
+                                                 const TypeRef* ty,
+                                                 std::string_view member,
+                                                 const SourceLocation& loc) {
+    std::string ifaceName = "the user interface";
+    if (ty && ty->kind == TypeRef::Kind::Named && ty->declaration)
+        ifaceName = std::string("the user interface `") +
+                    std::string(ty->declaration->name) + "`";
+    ctx.diagnostics().report(
+        Severity::Error, loc,
+        "the stdlib §5 operator `" + std::string(member) +
+            "` cannot be applied to a value whose static type is " +
+            ifaceName +
+            ": the compiler cannot dispatch `GetEnumerator` through a user "
+            "interface — spec §14.2's interface conformance is nominal, so the "
+            "concrete class behind the reference is not known at the call site "
+            "(stdlib §5 / §4.12, §14.2, §29.11, v0.360). Call the operator on "
+            "the concrete class instead.");
+}
+
 // fix #8450 (§15.4, v0.357; stdlib §5): the stdlib §5 `extension
 // `IEnumerable<T>` operators whose `other` parameter is DECLARED as an
 // INTERFACE —
@@ -2812,12 +2849,86 @@ void ExprTC::checkLinqEnumerableOtherArg(const ast::CallExpr& ce) {
     TypeRef* recvElem = linqSourceElementType(const_cast<TypeRef*>(recvTy));
     if (!recvElem) return;
     const TypeRef* argTy = ctx_.exprType(*other.value);
-    // A collection literal has no type of its own (§15.4) — the #8450 /
-    // #8746 arm refuses it; there is nothing to compare here.
-    if (!argTy) return;
+    if (!argTy) {
+        // fix-forward #9491 (stdlib §5 / §4.12 / §29.11, v0.360): `this` /
+        // `base` carry NO static type in the front end — the identifier is
+        // deliberately left unresolved (ExprTypecheck_Exprs.cpp's "leave them
+        // unresolved"; #2795 records WHY: "publishing a general exprType for
+        // `this` would turn on every exprType(`this`) reader at once"). So
+        // the element-type comparison below had nothing to compare, and the
+        // compiler could not materialise the reference as a §5 sequence.
+        //
+        // MEASURED (this fix-forward's review, D4): `a.Concat(this).Count()`
+        // inside the implementing class compiled with "internal: codegen
+        // cannot dispatch member 'Count' on receiver of type ''", returned 0
+        // and leaked 53600 bytes — a SILENT degradation on a shape this
+        // commit had newly admitted.
+        //
+        // THE FIX — type the `this` / `base` ARGUMENT here, and ONLY here:
+        // the enclosing type's own TypeRef is published on THIS expression
+        // (not on `this` in general), so the §5 element-type check can read
+        // it and codegen can materialise the argument as a §5 sequence. The
+        // publication is confined to the §5 `other` position of the five
+        // operators that take one, so no other `exprType(this)` reader turns
+        // on — the #2795 hazard does not arise.
+        //
+        // A `this` whose enclosing type is NOT a §5 sequence (a plain class)
+        // now falls through to the "which is not a sequence" refusal below —
+        // a REAL diagnostic where the base degraded silently.
+        if (auto* id =
+                dynamic_cast<const ast::IdentifierExpr*>(other.value.get())) {
+            if (id->name == "this" || id->name == "base") {
+                TypeSymbol* selfTy = nullptr;
+                if (id->name == "this") {
+                    selfTy = currentType_;
+                } else if (currentType_) {
+                    // §12.3: `base` names the base class.
+                    for (TypeSymbol* b : currentType_->baseTypes) {
+                        if (b && b->kind == ast::TypeDeclKind::Class) {
+                            selfTy = b;
+                            break;
+                        }
+                    }
+                }
+                if (selfTy) {
+                    TypeRef* selfRef = ctx_.makeTypeRef();
+                    selfRef->kind = TypeRef::Kind::Named;
+                    selfRef->declaration = selfTy;
+                    ctx_.setExprType(other.value.get(), selfRef);
+                    argTy = selfRef;
+                }
+            }
+        }
+        if (!argTy) {
+            // A collection literal has no type of its own (§15.4) — the #8450 /
+            // #8746 arm refuses it; there is nothing to compare here.
+            return;
+        }
+    }
     // U — the argument's element type. Null when the argument is NOT a
     // sequence at all: an `OwningDictionary<K, V>`, an `int`, a record …
     TypeRef* argElem = linqSourceElementType(const_cast<TypeRef*>(argTy));
+    // fix-forward #9491 (stdlib §5 / §4.12 / §14.2 / §29.11, v0.360): a
+    // USER INTERFACE that merely EXTENDS the builtin `IEnumerable<T>` IS a
+    // sequence (spec §14.2 *Interface conformance*) — so the plain "which is
+    // not a sequence" claim would be FALSE for it, and its element type even
+    // MATCHES the receiver's. But the compiler cannot dispatch `GetEnumerator`
+    // through a user interface: the concrete class behind an interface-typed
+    // reference is not known at the call site, and the compiler's own §29.11
+    // wrapper resolves `GetEnumerator` on the receiver's OWN TypeSymbol.
+    //
+    // MEASURED (this fix-forward's review, D3): `a.Concat(m).Count()` with
+    // `m: IMine` compiled with "internal: codegen cannot dispatch member
+    // 'Concat' on receiver of type 'IMine'", printed 0 and leaked 53600
+    // bytes. The shape is REFUSED with its own diagnostic (shared with the
+    // RECEIVER position), never degraded.
+    if (argTy->kind == TypeRef::Kind::Named && argTy->declaration &&
+        argTy->declaration->kind == ast::TypeDeclKind::Interface &&
+        userEnumerableElemType(const_cast<TypeRef*>(argTy))) {
+        reportUserEnumerableInterfaceRefusal(
+            ctx_, argTy, m, other.value->span.begin);
+        return;
+    }
     // The DECLARED parameter type: `IEnumerable<T>` with T the receiver's
     // element type, except for `Zip`, whose parameter is `IEnumerable<U>`
     // with U a method type parameter INFERRED from the argument.
@@ -15627,6 +15738,57 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         "Array", recvTy->genericArgs[0]));
                     return;
                 }
+                // fix-forward #9491 (stdlib §5 / §4.12, v0.360): a USER class
+                // that IMPLEMENTS the builtin `IEnumerable<T>` is a §5
+                // RECEIVER — the same surface the `IEnumerable<T>` annotation
+                // reaches.
+                //
+                // stdlib §4.12 declares `public interface IEnumerable<out T>`
+                // and stdlib §5 declares the `public extension IEnumerable<T>`
+                // block whose members are `Concat(other: IEnumerable<T>)`,
+                // `Zip<U, R>(other: IEnumerable<U>, combine)`, `Union` /
+                // `Intersect` / `Except(other: IEnumerable<T>)` and the whole
+                // element-access / aggregation surface. A class that declares
+                // `: IEnumerable<int>` therefore CONFORMS to that block
+                // (spec §14.2 *Interface conformance*), so `s.Concat(a)` /
+                // `s.Count()` on it are §5 calls, not unknown members.
+                //
+                // MEASURED at the base (r30-c1 @ db83b5679): the receiver
+                // half of issue #9491 was refused with "no member `Concat` on
+                // type `Source` (§11.3, §12.1)" — the member-lookup catch-all
+                // — because a user type carries a `declaration` and was
+                // excluded from `isLinqEnumerableReceiver` outright.
+                //
+                // The ELEMENT type comes from the ONE shared recognizer
+                // (`sema/EnumerableElem.hpp`'s `userEnumerableElemType`) — the
+                // same answer the §5 ARGUMENT-admission predicate reads
+                // (`checkLinqEnumerableOtherArg` via `linqSourceElementType`)
+                // and codegen's §5 source materializer sizes its array by — so
+                // the receiver half and the argument half cannot disagree
+                // about what a user `IEnumerable<T>` class IS.
+                //
+                // The CLASS variant is the one that answers here: a user
+                // INTERFACE that merely extends `IEnumerable<T>` declares no
+                // `GetEnumerator` of its own, and the concrete class behind an
+                // interface-typed reference is unknown at the call site — so
+                // there is no dispatch the compiler can make. That shape is
+                // REFUSED with a real diagnostic (see
+                // `reportUserEnumerableInterfaceRefusal`), never degraded.
+                //
+                // The BUILTIN heads that carry a declaration (`Range<T>`,
+                // `FrozenArray<T>`) are EXCLUDED: each has its own §5 arm
+                // (the lazy/Range arm below and the concrete-collection arm
+                // further down), and their conformance is a builtin-interface
+                // fact rather than a user declaration — admitting them here
+                // would type the same call twice.
+                TypeRef* userEnumElem = nullptr;
+                if (recvTy && recvTy->kind == TypeRef::Kind::Named &&
+                    recvTy->declaration &&
+                    !(recvTy->declaration->moduleName.empty() &&
+                      (recvTy->declaration->name == "Range" ||
+                       recvTy->declaration->name == "FrozenArray")))
+                    userEnumElem = userEnumerableClassElemType(recvTy);
+                const bool userEnumRecv = userEnumElem != nullptr;
                 // stdlib §5 (#3726): the "wrong number of arguments" diagnostic
                 // for a §5 operator called with an arity `kStdlibLinqOverloads`
                 // does not declare. Shared by `typeLinqOperator`'s arity gate
@@ -15821,7 +15983,19 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // and why the Stack/Queue, `OwningBuffer`, `FrozenArray`
                     // and dictionary families stay out.
                     if (m == "Reverse" && ce.args.empty() &&
-                        common::isLazyReverseDirectReceiverHead(colName)) {
+                        (common::isLazyReverseDirectReceiverHead(colName) ||
+                         // fix-forward #9491 (stdlib §5 / §4.12 / §26.5 rule 1,
+                         // v0.360): a USER class that implements `IEnumerable<T>`
+                         // declares no instance `Reverse()` of its own — a user's
+                         // OWN `Reverse` is bound by §26.5 rule 1 (instance
+                         // resolution commits) and never reaches this lambda — so
+                         // §5's LAZY `Reverse(): IEnumerable<T>` is the only
+                         // meaning on it, exactly as on a lazy receiver. Without
+                         // this disjunct the call was left UNTYPED and degraded
+                         // silently (the `internal: codegen cannot dispatch
+                         // member 'Reverse'` path, #605/#2477).
+                         (userEnumRecv &&
+                          !lookupMember(recvTy->declaration, "Reverse")))) {
                         ctx_.setExprType(&ce, makeLazyEnumerable(srcElem));
                         return true;
                     }
@@ -16820,49 +16994,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                      (!recvTy->declaration &&
                       (recvTy->headName() == "IList" ||
                        recvTy->headName() == "IReadOnlyList")));
-                // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class or
-                // interface that IMPLEMENTS the builtin `IEnumerable<T>` is a
-                // §5 RECEIVER — the same surface the `IEnumerable<T>`
-                // annotation reaches.
-                //
-                // stdlib §4.12 declares `public interface IEnumerable<out T>`
-                // and stdlib §5 declares the `public extension IEnumerable<T>`
-                // block whose members are `Concat(other: IEnumerable<T>)`,
-                // `Zip<U, R>(other: IEnumerable<U>, combine)`, `Union` /
-                // `Intersect` / `Except(other: IEnumerable<T>)` and the whole
-                // element-access / aggregation surface. A class that declares
-                // `: IEnumerable<int>` therefore CONFORMS to §5's block
-                // (spec §14.2 *Interface conformance*), so `s.Concat(a)` /
-                // `s.Count()` on it are §5 calls, not unknown members.
-                //
-                // MEASURED at the base (r30-c1 @ db83b5679): the receiver
-                // half of issue #9491 was refused with "no member `Concat` on
-                // type `Source` (§11.3, §12.1)" — the member-lookup catch-all
-                // — because a user type carries a `declaration` and was
-                // excluded from `isLinqEnumerableReceiver` outright.
-                //
-                // The ELEMENT type comes from the ONE shared recognizer
-                // (`sema/EnumerableElem.hpp`'s `userEnumerableElemType`) — the
-                // same answer the §5 ARGUMENT-admission predicate reads
-                // (`checkLinqEnumerableOtherArg` via `linqSourceElementType`)
-                // and codegen's §5 source materializer sizes its array by — so
-                // the receiver half and the argument half cannot disagree
-                // about what a user `IEnumerable<T>` class IS.
-                //
-                // The BUILTIN heads that carry a declaration (`Range<T>`,
-                // `FrozenArray<T>`) are EXCLUDED: each has its own §5 arm
-                // (the lazy/Range arm above and the concrete-collection arm
-                // below), and their conformance is a builtin-interface fact
-                // rather than a user declaration — admitting them here would
-                // type the same call twice.
-                TypeRef* userEnumElem = nullptr;
-                if (recvTy && recvTy->kind == TypeRef::Kind::Named &&
-                    recvTy->declaration &&
-                    !(recvTy->declaration->moduleName.empty() &&
-                      (recvTy->declaration->name == "Range" ||
-                       recvTy->declaration->name == "FrozenArray")))
-                    userEnumElem = userEnumerableElemType(recvTy);
-                const bool userEnumRecv = userEnumElem != nullptr;
+                // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class that
+                // IMPLEMENTS the builtin `IEnumerable<T>` is a §5 RECEIVER —
+                // the same surface the `IEnumerable<T>` annotation reaches.
+                // The element type and the receiver predicate are computed
+                // ABOVE (`userEnumElem` / `userEnumRecv`), beside the §5
+                // typing lambdas that read them — ONE recognizer
+                // (`sema/EnumerableElem.hpp`), so the receiver half, the
+                // argument half and codegen cannot drift.
                 // fix-forward #7544 (silent-acceptance inversion): codegen
                 // lowers only a CLOSED set of §5 operators on a borrowing
                 // `IList<T>` / `IReadOnlyList<T>` receiver (the array-backed
@@ -50038,12 +50177,70 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // member name on such a class is still refused here — a user class
         // that implements `IEnumerable<int>` does NOT gain `Foo()`.
         bool isStdlibLinqOperatorOnEnumerableUserType = false;
+        // fix-forward #9491 (stdlib §5 / §4.12 / §14.2, v0.360): a USER
+        // INTERFACE that merely EXTENDS `IEnumerable<T>` is a §5 receiver by
+        // §14.2's nominal conformance, but the compiler cannot dispatch
+        // `GetEnumerator` through it — so it gets its OWN diagnostic (the
+        // shared `reportUserEnumerableInterfaceRefusal`), never the silent
+        // degradation the class arm above would produce.
+        bool isUserEnumerableInterfaceReceiver = false;
+        const TypeRef* userEnumerableIfaceTy = nullptr;
         if (knownCompleteUserType && isDocumentedStdlibLinqOperatorName(mm)) {
             if (ma.target) {
-                if (TypeRef* recvTyForGate = ctx_.exprType(*ma.target))
-                    isStdlibLinqOperatorOnEnumerableUserType =
+                if (TypeRef* recvTyForGate = ctx_.exprType(*ma.target)) {
+                    // The INTERFACE case comes first: a user interface that
+                    // merely EXTENDS `IEnumerable<T>` cannot dispatch ANY §5
+                    // operator (the compiler resolves `GetEnumerator` on the
+                    // receiver's own TypeSymbol, and an interface declares
+                    // none), so every documented §5 name on it gets the
+                    // shared interface refusal.
+                    const bool userIface =
+                        !userEnumerableClassElemType(recvTyForGate) &&
                         userEnumerableElemType(recvTyForGate) != nullptr;
+                    if (userIface) {
+                        isUserEnumerableInterfaceReceiver = true;
+                        userEnumerableIfaceTy = recvTyForGate;
+                    } else if (common::isUserEnumerableSourceOperatorName(mm) &&
+                               userEnumerableClassElemType(recvTyForGate)) {
+                        // fix-forward #9491 (stdlib §5 / §4.12, v0.360): the
+                        // CLASS arm is gated on the names CODEGEN lowers on a
+                        // user source
+                        // (`common::isUserEnumerableSourceOperatorName`),
+                        // NOT on the whole documented §5 name set.
+                        //
+                        // MEASURED (this fix-forward's review): sema admitted
+                        // EVERY §5 name on a user class while codegen lowered
+                        // only the lazy subset, so the terminals compiled
+                        // with "internal: codegen cannot dispatch member
+                        // 'Count' on receiver of type 'Source'" and printed
+                        // 0 / False, and `ToSet` printed garbage. The
+                        // admission and the lowering are now ONE question
+                        // again: a name outside the lowered set keeps the
+                        // §11.3 / §12.1 "no member" refusal (a real
+                        // diagnostic), so the user source's §5 surface is
+                        // exactly the surface the compiler implements.
+                        //
+                        // (`ToDictionary` is the one documented §5 name
+                        // outside the set — a PRE-EXISTING gap of the LAZY
+                        // materializer path, which does not lower on ANY lazy
+                        // receiver; see the table's header.)
+                        //
+                        // The `userEnumerableClassElemType` conjunct is the
+                        // RECEIVER half: a user class that does NOT implement
+                        // `IEnumerable<T>` gains NO §5 member — it keeps the
+                        // §11.3 / §12.1 "no member" refusal (the review's
+                        // p02/p03 controls).
+                        isStdlibLinqOperatorOnEnumerableUserType = true;
+                    }
+                }
             }
+        }
+        if (isUserEnumerableInterfaceReceiver) {
+            auto nmLoc = ma.span.begin;
+            if (nmLoc.line == 0 && ma.target) nmLoc = ma.target->span.begin;
+            reportUserEnumerableInterfaceRefusal(ctx_, userEnumerableIfaceTy,
+                                                 mm, nmLoc);
+            return;
         }
         if (knownCompleteUserType && !isUniversalObjectMember &&
                 !isBuiltinExInheritedMember &&

@@ -58,6 +58,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
+using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -211,4 +212,225 @@ public class Program
 end Program;
 )BZL"),
         0, "3200\n");
+}
+
+// ── THE FIX-FORWARD ROWS (review r43-rev-m195-9491, D1–D4) ────────────────
+//
+// The review of commit 9b749543a REJECTED it with four defects, each of them
+// a NEW wrong-code path (every program below was REFUSED on the base):
+//
+//   D1 — sema admitted EVERY documented stdlib §5 operator name on a user
+//        `IEnumerable<T>` class while codegen lowered only the lazy subset,
+//        so `s.Count()` / `s.First()` / `s.Sum()` / `s.Any()` / … compiled
+//        with "internal: codegen cannot dispatch member 'Count' on receiver
+//        of type 'Source'" and printed 0 / False, and `s.ToSet()` printed
+//        garbage;
+//   D2 — the wrapper that materialises a user source took OWNERSHIP of it
+//        unless the receiver was a plain local/parameter/member, so a bare
+//        FIELD receiver (`src.Concat(a)`) and a BORROWED call result
+//        (`h.Get().Concat(a)`) read freed memory;
+//   D3 — a user INTERFACE extending `IEnumerable<int>` degraded silently;
+//   D4 — `this` as a §5 argument degraded silently and leaked.
+//
+// The four rows below are one per defect class. The oracle is the RUN for
+// the rows that must work (the exact value, exit 0, nothing leaked, and NO
+// `internal:` note) and the REJECTION for the row that must be refused (a
+// real diagnostic with a real location, and NO `internal:` note either —
+// "no internal-warning compile, ever").
+//
+// The four NEW rows carry the `enumerable_user_…` suite spelling (the two
+// rows of 9b749543a keep their own names, untouched) so the lane's filter
+// list names them directly.
+
+// D1 — the EAGER TERMINALS over a user source answer the §5 VALUES.
+//
+// stdlib §5 declares the terminals on the SAME `extension IEnumerable<T>`
+// block the lazy operators live on, and a user class that conforms to
+// `IEnumerable<int>` conforms to that block (spec §14.2 *Interface
+// conformance*). So `s.Count()` / `s.First()` / `s.Sum()` / `s.Any()` / …
+// are §5 calls on it — and they must answer the §5 value, not 0 / False.
+//
+// MEASURED before this fix-forward (the review's `q02` probe): the program
+// compiled with "warning: internal: codegen cannot dispatch member 'Count'
+// on receiver of type 'Source'" and printed 0, 0, 0, False; `ToSet()`
+// printed -574750560. The same calls over an `IEnumerable<int>`-typed local
+// printed 1, 5, 5, True.
+BEZEL_TEST(enumerable_user_terminals_9491,
+           user_enumerable_terminals_answer_the_section_5_values) {
+    expectClean(runAotChecked(R"BZL(
+module P9491;
+import System;
+import System.Collections;
+)BZL" + kSourceDecls + R"BZL(
+public class Program
+  public static method Main(): int
+    using var s := new Source();
+    Console.WriteLine(s.Count());
+    Console.WriteLine(s.First());
+    Console.WriteLine(s.Last());
+    Console.WriteLine(s.Single());
+    Console.WriteLine(s.ElementAt(0));
+    Console.WriteLine(s.Sum());
+    Console.WriteLine(s.Min());
+    Console.WriteLine(s.Max());
+    Console.WriteLine(s.Any());
+    Console.WriteLine(s.All(lambda(x) => x > 0));
+    Console.WriteLine(s.Contains(5));
+    Console.WriteLine(s.Aggregate(0, lambda(acc, x) => acc + x));
+    Console.WriteLine(s.Reverse().ToArray().Count);
+    Console.WriteLine(s.ToArray().Count);
+    using var st := s.ToSet();
+    Console.WriteLine(st.Count);
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+        0,
+        "1\n5\n5\n5\n5\n5\n5\n5\nTrue\nTrue\nTrue\n5\n1\n1\n1\n");
+}
+
+// D2 — the SOURCE'S OWNERSHIP is decided by "is this expression a FRESH
+// OWNED PRODUCER", not by its syntactic shape.
+//
+// The materialiser DISPOSES the source when it owns it. The predecessor read
+// the question off the shape ("a local, a parameter or a member access is a
+// borrow; anything else is a fresh temporary"), so every shape it did not
+// name — a bare FIELD read, a BORROWED call result — was treated as an owned
+// temporary and FREED: a heap-use-after-free.
+//
+// MEASURED before this fix-forward (the review's `d01` / `d02` probes): the
+// bare-field row and the borrowed-return row each reported
+// "ERROR: AddressSanitizer: heap-use-after-free" in the owner's dispose.
+//
+// The rule is now the shared §28.3 / §28.9 producer classification
+// (`common::isFreshOwnedClassProducer`): a `new T(...)` temporary or a call
+// declared to return `owned T` is a fresh producer (the materialiser owns
+// it); a local, a parameter, a field, `this` and a borrowing call are not
+// (their owner disposes them, and the materialiser must not).
+//
+// Each iteration contributes 2 + 2 = 4, so the program prints 800.
+BEZEL_TEST(enumerable_user_source_ownership_9491,
+           user_enumerable_source_ownership_is_a_fresh_producer) {
+    expectClean(runAotChecked(R"BZL(
+module P9491;
+import System;
+import System.Collections;
+)BZL" + kSourceDecls + R"BZL(
+public class Holder
+  public owned src: Source;
+  public constructor() src := new Source(); end constructor;
+  public method Get(): Source return src; end Get;
+  public method Viaself(a: Array<int>): int
+    return src.Concat(a).Count();
+  end Viaself;
+end Holder;
+public class Program
+  public static method Main(): int
+    var acc := 0;
+    for var i in 0..<200 do
+      var a := new Array<int>(); a.Add(1);
+      using var h := new Holder();
+      acc := acc + h.Viaself(a);
+      acc := acc + h.Get().Concat(a).Count();
+    end for;
+    Console.WriteLine(acc);
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+        0, "800\n");
+}
+
+// D3 — a user INTERFACE extending `IEnumerable<int>` is REFUSED, loudly.
+//
+// spec §14.2's interface conformance is NOMINAL: `IMine` (which merely
+// extends `IEnumerable<int>`) IS a sequence of `int`, so the plain "which is
+// not a sequence" claim would be false. But the compiler cannot DISPATCH
+// `GetEnumerator` through a user interface — the concrete class behind an
+// interface-typed reference is not known at the call site, and the
+// compiler's own §29.11 wrapper resolves `GetEnumerator` on the receiver's
+// OWN TypeSymbol. So the shape is refused with its own diagnostic.
+//
+// MEASURED before this fix-forward (the review's `e02` / `e03` probes): the
+// program compiled with "warning: internal: codegen cannot dispatch member
+// 'Concat' on receiver of type 'IMine'", printed 0 and leaked 53600 bytes.
+BEZEL_TEST(enumerable_user_interface_receiver_9491,
+           user_enumerable_interface_receiver_is_refused_with_a_diagnostic) {
+    auto r = runAot(R"BZL(
+module P9491;
+import System;
+import System.Collections;
+)BZL" + kSourceDecls + R"BZL(
+public interface IMine: IEnumerable<int>
+end IMine;
+public class Mine: IMine
+  public constructor() end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new OneShot();
+  end GetEnumerator;
+end Mine;
+public class Program
+  public static method Main(): int
+    var a := new Array<int>(); a.Add(1);
+    var m: IMine := new Mine();
+    Console.WriteLine(m.Concat(a).Count());
+    return 0;
+  end Main;
+end Program;
+)BZL");
+    // The refusal is a REAL diagnostic at a REAL location — not a crash, not
+    // a timeout, not an ASan report (the shared discriminator's job).
+    BEZEL_EXPECT_TRUE(
+        bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "cannot be applied to a value whose static type is the user "
+           "interface `IMine`"));
+    // "no internal-warning compile, ever": the shape must not fall through
+    // to the permissive-acceptance path.
+    BEZEL_EXPECT_FALSE(
+        bezel::test::diagnosticMessageContains(r, "internal:"));
+}
+
+// D4 — `this` as a §5 `other` ARGUMENT is a §5 sequence.
+//
+// `a.Concat(this)` inside the implementing class passes the enclosing
+// instance as the `other` argument. `this` carries no static type in the
+// front end (the identifier is deliberately left unresolved), so the
+// element-type comparison had nothing to compare and the call was admitted
+// without a type.
+//
+// MEASURED before this fix-forward (the review's `d04` probe): the program
+// compiled with "internal: codegen cannot dispatch member 'Count' on
+// receiver of type ''", returned 0 and leaked 53600 bytes.
+//
+// The fix types the `this` ARGUMENT (and only that position) with the
+// enclosing type, so the §5 element-type check can read it and the
+// compiler can materialise the reference as a §5 sequence. The value is
+// 1 (the array) + 1 (the source) = 2.
+BEZEL_TEST(enumerable_user_this_argument_9491,
+           user_enumerable_this_argument_is_a_section_5_sequence) {
+    expectClean(runAotChecked(R"BZL(
+module P9491;
+import System;
+import System.Collections;
+)BZL" + kSourceDecls + R"BZL(
+public class Source2: IEnumerable<int>
+  public constructor() end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new OneShot();
+  end GetEnumerator;
+  public method Me2(a: Array<int>): int
+    return a.Concat(this).Count();
+  end Me2;
+end Source2;
+public class Program
+  public static method Main(): int
+    using var s2 := new Source2();
+    var a := new Array<int>(); a.Add(1);
+    Console.WriteLine(s2.Me2(a));
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+        0, "2\n");
 }

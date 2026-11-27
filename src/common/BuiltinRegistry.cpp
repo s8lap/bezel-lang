@@ -1791,6 +1791,54 @@ constexpr std::array<std::string_view, 11> kLazyReverseDirectReceiverHeads = {
     "IList", "IReadOnlyList",
 };
 
+// fix-forward #9491 (stdlib §5 / §4.12 / §14.2, v0.360): the stdlib §5
+// operator names CODEGEN lowers on a USER class that IMPLEMENTS the builtin
+// `IEnumerable<T>` — 40 of the 41 names stdlib §5's `extension IEnumerable<T>`
+// block declares.
+//
+// WHY A LIST AT ALL (the header carries the full rationale). A user class
+// that conforms to `IEnumerable<T>` conforms to §5's block (spec §14.2
+// *Interface conformance*), so every one of the 41 names is a §5 CALL on it
+// — but a §5 call is only useful if the compiler can LOWER it, and the
+// compiler's user-source materializer lowers 40 of them.
+//
+// The 41st, `ToDictionary`, is a PRE-EXISTING gap of the LAZY materializer
+// path: it does not lower on ANY lazy receiver — MEASURED, `s.ToDictionary
+// (sel)` over an `IEnumerable<int>`-typed source compiled with "internal: the
+// argument of this `Console.WriteLine` failed to lower to a value" and
+// printed nothing, where the SAME call over a concrete `Array<int>` printed
+// 1. Admitting it on a user source would trade the base's loud refusal for a
+// silent degradation.
+//
+// The names are the §5 block's own, minus `ToDictionary`:
+//   * the DEFERRED operators (a lazy `IEnumerable<T>` over the source):
+//     Where / Select / SelectMany / Take / TakeWhile / Skip / SkipWhile /
+//     Distinct / OrderBy / OrderByDescending / ThenBy / ThenByDescending /
+//     Concat / Zip / Union / Intersect / Except / Reverse / GroupBy;
+//   * the EAGER terminals (materialize-then-run, with §5's spec-mandated
+//     faults): Any / All / Count / First / FirstOrNull / Last / LastOrNull /
+//     Single / SingleOrNull / ElementAt / ElementAtOrNull / Sum / Min / Max /
+//     MinOrNull / MaxOrNull / Average / Aggregate / Contains;
+//   * the MATERIALIZERS: ToArray / ToSet.
+//
+// MEASURED (fix-forward #9491) over a user `IEnumerable<int>` class yielding
+// the single element 5, under ASan/LSan: every name below answered the §5
+// value. `ToSet` needed the set-BACKING fix (codegen's ToSet arm) to get
+// there — before it, `s.ToSet().Count` printed -1180827488.
+constexpr std::array<std::string_view, 40> kUserEnumerableSourceOperatorNames = {
+    // the DEFERRED operators
+    "Where", "Select", "SelectMany", "Take", "TakeWhile", "Skip",
+    "SkipWhile", "Distinct", "OrderBy", "OrderByDescending", "ThenBy",
+    "ThenByDescending", "Concat", "Zip", "Union", "Intersect", "Except",
+    "Reverse", "GroupBy",
+    // the EAGER terminals
+    "Any", "All", "Count", "First", "FirstOrNull", "Last", "LastOrNull",
+    "Single", "SingleOrNull", "ElementAt", "ElementAtOrNull", "Sum", "Min",
+    "Max", "MinOrNull", "MaxOrNull", "Average", "Aggregate", "Contains",
+    // the MATERIALIZERS
+    "ToArray", "ToSet",
+};
+
 // fix #4766 / #4833 (§5.1, v0.307): the builtin heap-type heads that declare
 // a `readonly property Length : int` per the stdlib. Transcribed verbatim from
 // the narrow #4766 typing arm that lived inline at
@@ -3032,6 +3080,10 @@ bool isLinqLazyPassthroughOperatorName(std::string_view m) {
 bool isLazyReverseDirectReceiverHead(std::string_view head) {
     return contains(kLazyReverseDirectReceiverHeads, head);
 }  // per §5 / §4.6 / §4.7 / §4.10 / §4.18, fix #3763
+
+bool isUserEnumerableSourceOperatorName(std::string_view n) {
+    return contains(kUserEnumerableSourceOperatorNames, n);
+}  // per §5 / §4.12 / §14.2, fix-forward #9491
 
 bool isBuiltinIntLengthPropertyHead(std::string_view head) {
     return contains(kBuiltinIntLengthPropertyHeads, head);

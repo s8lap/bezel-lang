@@ -2634,9 +2634,19 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
     if (!srcMa || !srcMa->target) return nullptr;
     // srcMa->target is the source collection/lazy.
     auto* srcRecvTy = ctx_.exprType(*srcMa->target);
+    // fix-forward #9491 (stdlib §5 / §4.12, v0.360): the SOURCE element type
+    // of a USER class that implements `IEnumerable<T>` is the `T` of the
+    // interface it implements — it is NOT at the receiver's `genericArgs[0]`
+    // (a user class carries no generic argument of its own). So the
+    // source-element read below fell back to `i32` / a 4-byte stride, which
+    // is right for an `int` element only by luck. Read the element type from
+    // the shared recognizer — the same answer the materializer and sema
+    // read.
     sema::TypeRef* valElemRef =
-        (srcRecvTy && !srcRecvTy->genericArgs.empty())
-        ? srcRecvTy->genericArgs[0] : nullptr;
+        (sema::userEnumerableClassElemType(srcRecvTy))
+        ? sema::userEnumerableClassElemType(srcRecvTy)
+        : ((srcRecvTy && !srcRecvTy->genericArgs.empty())
+               ? srcRecvTy->genericArgs[0] : nullptr);
     llvm::Type* valElemTy = valElemRef ? lowerTypeRef(valElemRef) : i32();
     int64_t val_esz = lazyElemSize(valElemTy, module_->getDataLayout());
     // Determine key element type from the key lambda's return.
@@ -3052,12 +3062,16 @@ llvm::Value* Emitter::lowerDictOwnedKeysView(const ast::Expr& recvExpr,
 // and it disposes the WRAPPER (slot 1), which disposes the enumerator and —
 // when the wrapper owns it — the source.
 //
-// THE SOURCE'S OWNERSHIP. `ownsSrc` is true only when NOTHING else owns the
-// source: a named local / parameter / field / property read is disposed at its
-// own scope end (§28.2), so the wrapper must not dispose it (that would be a
-// double free). A fresh temporary (`new Source()`) has no other owner, so the
-// wrapper owns it and disposes it here — the same rule
-// `materializeVtableIEnumerableToArray` applies to the vtable-backed source.
+// THE SOURCE'S OWNERSHIP. `ownsSrc` is true only when the receiver expression
+// is a FRESH OWNED PRODUCER — a `new Source()` temporary or a call declared to
+// return `owned Source` — because only then has the caller solely the +1 and
+// nobody else to dispose it. Every other shape is a BORROW: a local, a
+// parameter, a field, `this`, a property read, or a call that returns a
+// borrow are all disposed at their own lifetime end (§28.2), so the wrapper
+// must not dispose them (that would be a use-after-free, and a double free
+// on top). The rule is the shared §28.3 / §28.9 producer classification
+// (`common::isFreshOwnedClassProducer`), NOT a syntactic shape test — see the
+// fix-forward #9491 note at the site.
 //
 // THE STRING ELEMENT. A `string` element is a §28.11 *runtime-managed
 // reference*: the materialize takes a +1 on it (`emitStringRetain`, the same
@@ -3089,20 +3103,32 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     iEnumTy->declaration = nullptr;
     iEnumTy->genericArgs.push_back(elem);
 
-    // The wrapper owns the source only when nothing else does — the SAME
-    // named-vs-temporary rule `materializeVtableIEnumerableToArray` applies
-    // to the vtable-backed source.
-    bool sourceIsNamed = false;
-    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&recvExpr)) {
-        sema::Symbol* sym = ctx_.exprSymbol(*id);
-        sourceIsNamed = dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
-                        dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr;
-    } else if (dynamic_cast<const ast::MemberAccessExpr*>(&recvExpr)) {
-        // A field/property read (`this.seq`, `obj.seq`) is owned by the
-        // object, not by this expression.
-        sourceIsNamed = true;
-    }
-    const bool ownsSrc = !sourceIsNamed;
+    // THE SOURCE'S OWNERSHIP — fix-forward #9491 (stdlib §5 / §28.3 / §28.9,
+    // v0.360). The wrapper DISPOSES the source when it owns it, so the
+    // question is the ONE ownership question: is the receiver expression a
+    // FRESH OWNED PRODUCER (a `new T(...)` temporary, or a call declared to
+    // return `owned T`), or a BORROW of a value somebody else owns?
+    //
+    // The predecessor read the question off the SYNTACTIC SHAPE ("a local or a
+    // parameter, or a member access, is a borrow; anything else is a fresh
+    // temporary"), and every shape it did not name was treated as an owned
+    // temporary — so it DISPOSED a value it did not own. MEASURED (the
+    // reviewer's probes): a bare FIELD receiver (`src.Concat(a)`, `src` an
+    // `owned` field of the enclosing object) and a BORROWED CALL RESULT
+    // (`h.Get().Concat(a)`, `Get()` returning the holder's own field) both
+    // heap-use-after-free — the wrapper freed the holder's field, and the
+    // holder's own dispose freed it again.
+    //
+    // The rule is `common::isFreshOwnedClassProducer` — the SHARED §28.3 / §28.9
+    // producer classification (a `new T(...)`, or a call whose callee declares
+    // an `owned` return, whose static result is a heap CLASS). It answers
+    // FALSE for a local, a parameter, a field, `this`, a property read and a
+    // non-`owned` call — every shape that is a borrow — and TRUE only for the
+    // two shapes that transfer a fresh +1 the caller solely owns. That is the
+    // question the wrapper's `ownsSrc` flag actually asks, and it is the same
+    // question the §28.3 disposal machinery asks everywhere else, so the two
+    // cannot drift.
+    const bool ownsSrc = isFreshOwnedClassProducer(&recvExpr);
 
     llvm::Value* wrapped = wrapUserClassAsIEnumerable(
         src, recvTy->declaration, iEnumTy, ownsSrc);
@@ -3691,7 +3717,7 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
     // The recognizer is the shared one (`sema/EnumerableElem.hpp`), so this
     // site, sema's `linqSourceElementType` (the §5 argument-admission
     // predicate) and sema's LINQ lambda-parameter seeding cannot drift.
-    if (sema::userEnumerableElemType(recvTy)) {
+    if (sema::userEnumerableClassElemType(recvTy)) {
         sema::TypeRef* userElem = nullptr;
         llvm::Value* userArr =
             materializeUserEnumerableToArray(recvExpr, recv, recvTy, userElem);
@@ -4039,8 +4065,8 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
     bool revRecv = (collRecv || llRecv) &&
                    common::isLazyReverseDirectReceiverHead(
                        builtinTypeName(recvTy));
-    // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class or interface that
-    // IMPLEMENTS `IEnumerable<T>` is a §5 receiver — stdlib §4.12 declares
+    // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class that IMPLEMENTS
+    // `IEnumerable<T>` is a §5 receiver — stdlib §4.12 declares
     // `IEnumerable<out T>` and §5's `extension IEnumerable<T>` block reaches
     // it, so `s.Concat(a)` / `s.Where(..)` over such a class are the §5
     // operators. The receiver is materialized by `lowerToLazyEnumerator`'s
@@ -4050,7 +4076,42 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
     // The recognizer is the shared one (`sema/EnumerableElem.hpp`), so this
     // site, sema's `linqSourceElementType` and sema's LINQ
     // lambda-parameter seeding cannot drift.
-    bool userEnumRecv = sema::userEnumerableElemType(recvTy) != nullptr;
+    //
+    // fix-forward #9491 (stdlib §5 / §4.12 / §26.5 rule 1, v0.360): the
+    // CLASS variant only — a user INTERFACE that merely extends
+    // `IEnumerable<T>` declares no `GetEnumerator` of its own, so there is no
+    // dispatch the compiler can make; sema refuses that shape with a real
+    // diagnostic before codegen is reached.
+    bool userEnumRecv = sema::userEnumerableClassElemType(recvTy) != nullptr;
+    // fix-forward #9491 (stdlib §5 / §26.5 rule 1, v0.360): §26.5 rule 1 —
+    // "If `x`'s declared type declares any instance member named `Foo`, of any
+    // arity, applicability, or accessibility — instance resolution is
+    // committed and extension blocks are **never consulted** for that name on
+    // that receiver" — so a USER's OWN member named `Concat` / `Where` /
+    // `Count` / … on a user `IEnumerable<T>` class is the answer, and §5's
+    // block is not. Sema binds that call to the user's member (it carries a
+    // MethodSymbol; the §5 operators carry none), so the discriminator here is
+    // SEMA'S CHOSEN CALLEE, exactly as the #7969 extension-member guard
+    // below reads it — not the NAME.
+    if (userEnumRecv) {
+        if (auto* msU =
+                dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee)))
+            if (!isExtensionMethod(msU)) return nullptr;
+        // fix-forward #9491 (stdlib §5 / §4.12, v0.360): a USER source is
+        // lowered only for the §5 names the SHARED table lists
+        // (`common::isUserEnumerableSourceOperatorName`) — the SAME list
+        // sema's admission gate reads, so an admitted name is a lowered name
+        // and the two cannot drift. Any other §5 name never reaches here:
+        // sema refuses it on a user source with the §11.3 / §12.1 "no
+        // member" wording (a real diagnostic, never an internal warning).
+        //
+        // MEASURED (this fix-forward's review): sema used to admit EVERY
+        // §5 name on a user class while codegen lowered only the lazy
+        // subset, so the terminals compiled with "internal: codegen cannot
+        // dispatch member 'Count' on receiver of type 'Source'" and printed
+        // 0 / False. The admission and the lowering are ONE question again.
+        if (!common::isUserEnumerableSourceOperatorName(m)) return nullptr;
+    }
     if (!collRecv && !lazyRecv && !llRecv && !rangeRecv && !vtRecv && !strRecv &&
         !dictRecv && !igrpRecv && !orderedEnumRecv && !userEnumRecv)
         return nullptr;
@@ -4759,7 +4820,25 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // genericBackingType returns null for class/interface set elements
         // (the `isSet` exclusion at `genericBackingType`'s line 405).
         const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
-        if (!genericBackingType(recvTy, 0, /*isSet=*/true, nullptr)) {
+        // fix-forward #9491 (stdlib §5 / §4.12 / §4.10, v0.360): the
+        // SET-BACKING decision reads the ELEMENT type, and a USER class source
+        // carries NO generic argument of its own — its element type is the `T`
+        // of the `IEnumerable<T>` it implements. So `genericBackingType` (which
+        // reads `genericArgs[0]`) saw an EMPTY argument list, answered null,
+        // and every user source took the ARRAY-BACKED set path — the path §4.10
+        // reserves for a CLASS element (identity equality, an array scan) —
+        // with an `int` element. MEASURED: `s.ToSet().Count` over a user
+        // `IEnumerable<int>` source printed -1180827488 (garbage), where the
+        // `IEnumerable<int>`-typed receiver printed 1.
+        //
+        // Restate the receiver as `Array<T>` over the element the materializer
+        // reports — the same restatement the §5 terminal path makes — so the
+        // backing decision reads the ELEMENT type, exactly as it does for every
+        // other §5 source.
+        const sema::TypeRef* backingTy = recvTy;
+        if (sema::userEnumerableClassElemType(recvTy) && elemRef)
+            backingTy = elementArrayTypeRef(elemRef);
+        if (!genericBackingType(backingTy, 0, /*isSet=*/true, nullptr)) {
             auto* toSetArr = declareC("bz_lazy_to_set_arraybacked", ptrTy(),
                                       {ptrTy(), i64(), ptrTy()});
             return builder_.CreateCall(toSetArr,
@@ -5029,8 +5108,16 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
                  // fix #3763: `revRecv` — the Set and linked-list families,
                  // which declare no instance `Reverse()`, so §5's lazy operator
                  // is the only meaning. See `revRecv`'s definition above.
+                 //
+                 // fix-forward #9491 (stdlib §5 / §4.12, v0.360): a USER class
+                 // that implements `IEnumerable<T>` declares no instance
+                 // `Reverse()` either (a user's OWN `Reverse` is bound by
+                 // §26.5 rule 1 and never reaches here — see the MethodSymbol
+                 // guard above), so §5's lazy `Reverse` is the only meaning on
+                 // it too.
                  (m == "Reverse" &&
-                  (lazyRecv || rangeRecv || strRecv || revRecv)));
+                  (lazyRecv || rangeRecv || strRecv || revRecv ||
+                   userEnumRecv)));
     if (!isOp) return nullptr;
 
     // stdlib §5 (#755) / #1914: `X.GroupBy(k).SelectMany(lambda(g) => g)` — the
