@@ -22310,6 +22310,15 @@ struct ValueParamEscapeWalker {
     //     storage read hands the invoker a reference of its own, not an alias.
     bool mrefInvocationMode = false;
     bool returnsMintedString = false;
+    // fix #9618 (§9 "Value receivers are borrows" / §28.3 / §28.9, v0.360):
+    // OPT-IN hook of the strict TARGET-LOCAL and RECORD-PARAMETER modes (set
+    // by `recordLocalStrictlyCallBounded` and `isCalleeValueParamNonEscaping`):
+    // the verdict on a member CALL whose target is the tracked record —
+    // `b.Key()` — is the callee's receiver verdict
+    // (`Emitter::isCalleeValueReceiverNonEscaping`, the #9492 answer the
+    // record-mode walk already asks), not an outright ESCAPE. Unset answers
+    // "escapes".
+    std::function<bool(const sema::MethodSymbol*)> targetReceiverCallNonEscaping;
     // fix #9588 (§19.3 *Case patterns* / §25 / §28.9 *Runtime-managed types*,
     // v0.360): the locals the `case` arm being walked binds from the tracked
     // value's PAYLOAD. A case-arm binding extracts the payload field RAW — no
@@ -22926,8 +22935,22 @@ struct ValueParamEscapeWalker {
             if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(
                     c->callee.get())) {
                 // A member call on the parameter runs user code with `this`
-                // pointing at the value: an escape (the generic arm below).
-                expr(m->target.get());
+                // pointing at the value: an escape (the generic arm below) —
+                // except, fix #9618 (§9 "Value receivers are borrows",
+                // v0.360), in the target-local mode when the callee's own
+                // body leaves no unowned alias of the receiver's payload
+                // behind (`targetReceiverCallNonEscaping`): the call is then a
+                // READ of the tracked record, as the record-mode walk
+                // already reads it (#9492).
+                bool receiverRead = false;
+                if (lambdaDepth == 0 && !trackReceiver &&
+                    targetReceiverCallNonEscaping &&
+                    isTarget(m->target.get())) {
+                    sema::Symbol* sym = ctx.exprSymbol(*m);
+                    auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
+                    receiverRead = ms && targetReceiverCallNonEscaping(ms);
+                }
+                if (!receiverRead) expr(m->target.get());
             } else {
                 // A BARE callee is walked like any other bare name: in the
                 // RECEIVER mode the identifier arm makes a bare call to a
@@ -23367,6 +23390,15 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
                                              const sema::TypeRef* refType) {
             return isValueShapedMRefInvocationDisciplined(m, refType);
         };
+        // fix #9618 (§9 "Value receivers are borrows", v0.360): a member
+        // CALL on a by-value RECORD parameter is a read when the callee is
+        // receiver-non-escaping — the parameter spelling of the same rule the
+        // target-local walk applies to `b.Key()`.
+        if (!dictEntryParam && pt->declaration->kind == ast::TypeDeclKind::Record)
+            w.targetReceiverCallNonEscaping =
+                [this](const sema::MethodSymbol* ms) {
+                    return isCalleeValueReceiverNonEscaping(ms);
+                };
         if (bodyKind == ast::MethodBodyKind::Expression)
             w.expr(exprBody);
         else if (bodyKind == ast::MethodBodyKind::Block)
@@ -23722,6 +23754,11 @@ bool Emitter::recordLocalStrictlyCallBounded(
     w.mrefInvocationDisciplined = [this](const sema::MethodSymbol* m,
                                          const sema::TypeRef* refType) {
         return isValueShapedMRefInvocationDisciplined(m, refType);
+    };
+    // fix #9618 (§9 "Value receivers are borrows", v0.360): a member call on
+    // the record local is a read when the callee is receiver-non-escaping.
+    w.targetReceiverCallNonEscaping = [this](const sema::MethodSymbol* ms) {
+        return isCalleeValueReceiverNonEscaping(ms);
     };
     for (auto& s : body) {
         w.stmt(s.get());
