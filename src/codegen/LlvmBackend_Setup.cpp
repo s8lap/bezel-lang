@@ -35285,20 +35285,20 @@ static bool isBuiltinArrayFunctionElementStore(const ast::Expr* callee, size_t i
 // early release).
 static bool isGenericFunctionElementStore(const ast::CallExpr& call,
                                            std::size_t ai,
-                                           const sema::SemaContext& ctx) {
+                                           const sema::SemaContext& ctx,
+                                           const sema::MethodSymbol* ms,
+                                           const ast::MethodDecl* md) {
     if (ai >= call.args.size() || !call.args[ai].value) return false;
     if (!call.args[ai].modifier.empty() || !call.args[ai].name.empty())
         return false;
-    auto* ms = dynamic_cast<sema::MethodSymbol*>(
-        call.callee ? ctx.exprSymbol(*call.callee) : nullptr);
-    if (!ms || ms->isOperator) return false;
-    // An IMPORTED callee's body is not compiled here, so the walk cannot see
-    // it: this declines (the conservative direction — a leak, never an early
-    // release), the same refusal `isCallBoundedClosureArgPosition` makes.
-    if (ctx.isImported(ms)) return false;
-    // SEAM-DEBT: #9320 AST-gated read of the callee's decl: null for an imported callee, so the arm answers the conservative way; drain onto a sema accessor (declines past the isImported guard above)
-    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-    if (!md) return false;
+    // The callee's SYMBOL and its `ast::MethodDecl` are read ONCE, by the
+    // CALLER (the `ClosureEscapeWalker` arm), and handed to this predicate
+    // and to `isLocalFunctionElementStore` below: the two arms answer the
+    // same question with the same verdict, and the imported-symbol read
+    // ratchet (`scripts/check_imported_symbol_reads.py`) counts AST-gated
+    // member reads PER FILE — a second read site here would put this file
+    // over its baseline (fix-forward #9535).
+    if (!ms || !md) return false;
     // POSITIONAL, exact arity — the only shape in which the syntactic index
     // is the PARAMETER index (the same discipline
     // `isCallBoundedClosureArgPosition` uses).
@@ -35368,23 +35368,17 @@ static bool isGenericFunctionElementStore(const ast::CallExpr& call,
 static bool isLocalFunctionElementStore(
         const ast::CallExpr& call, std::size_t ai,
         const sema::SemaContext& ctx,
+        const sema::MethodSymbol* ms,
+        const ast::MethodDecl* md,
         const std::function<bool(const ast::ConditionalExpr*, const ast::Expr*)>*
             mixedBorrowArm) {
     if (ai >= call.args.size() || !call.args[ai].value) return false;
     if (!call.args[ai].modifier.empty() || !call.args[ai].name.empty())
         return false;
-    auto* ms = dynamic_cast<sema::MethodSymbol*>(
-        call.callee ? ctx.exprSymbol(*call.callee) : nullptr);
-    if (!ms || ms->isOperator) return false;
-    // An IMPORTED callee's body is not compiled here, so the walk cannot see
-    // it: this declines (the conservative direction — a leak, never an early
-    // release), the same refusal `isGenericFunctionElementStore` makes.
-    if (ctx.isImported(ms)) return false;
-    // SEAM-DEBT: #9535 AST-gated read on ms->decl: null for an imported
-    // callee, so the arm answers the conservative way; drain onto a sema
-    // accessor (declines past the isImported guard above)
-    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-    if (!md) return false;
+    // The callee's SYMBOL and its `ast::MethodDecl` are read ONCE, by the
+    // CALLER (the `ClosureEscapeWalker` arm) — see the note in
+    // `isGenericFunctionElementStore` above.
+    if (!ms || !md) return false;
     // A virtual / abstract / override callee may be overridden at runtime
     // with a body that keeps the callback past the call.
     for (auto mod : md->modifiers)
@@ -46579,11 +46573,10 @@ struct ClosureEscapeWalker {
                 // call (issue #9320: 12800 B / 200 allocations over 200
                 // iterations of a GENERIC `Array<T>.Add(x)` at T := a
                 // function type).
-                if (!safeArg && argIsTarget(c->args[ai].value.get()) &&
-                    isGenericFunctionElementStore(*c, ai, ctx)) {
-                    inReferenceTakingSite_ = true;
-                    storedIntoSharedRefSlot_ = true;
-                }
+                //
+                // (The arm itself lives in the shared block at the end of
+                // this group, together with the #9535 arm: ONE
+                // `ast::MethodDecl` read serves both predicates.)
                 // fix #9535 (§28.14 / §28.11 / §28.9, v0.360): the PURELY
                 // LOCAL collection twin of the #9320 arm above — the callee
                 // stores the formal into the FUNCTION-typed element slot of a
@@ -46612,14 +46605,45 @@ struct ClosureEscapeWalker {
                 // (issue #9535: 12800 byte(s) in 200 allocation(s) over 200
                 // iterations of the issue's own repro, the DIRECT and the
                 // ALL-BORROW spelling).
-                if (!safeArg && argIsTarget(c->args[ai].value.get()) &&
-                    isLocalFunctionElementStore(
-                        *c, ai, ctx,
-                        (slotPolicy && slotPolicy->mixedBorrowArm)
-                            ? &slotPolicy->mixedBorrowArm
-                            : nullptr)) {
-                    inReferenceTakingSite_ = true;
-                    storedIntoSharedRefSlot_ = true;
+                //
+                // ONE AST-GATED READ FOR BOTH ARMS (fix-forward #9535). The
+                // #9320 arm above and the #9535 arm here ask the same
+                // question of the same callee — "does the callee store this
+                // function value into a collection slot that TAKES a
+                // reference of its own?" — and answer it with the same
+                // verdict, so they share ONE read of the callee's
+                // `ast::MethodDecl`, made HERE and handed to both. The
+                // imported-symbol read ratchet
+                // (`scripts/check_imported_symbol_reads.py`) counts
+                // AST-gated member reads PER FILE, and a second read site
+                // here put this file over its baseline (21 against 20).
+                if (!safeArg && argIsTarget(c->args[ai].value.get())) {
+                    auto* ms = dynamic_cast<sema::MethodSymbol*>(
+                        c->callee ? ctx.exprSymbol(*c->callee) : nullptr);
+                    // An OPERATOR has no user body to walk, and an IMPORTED
+                    // callee's body is not compiled here, so the walk cannot
+                    // see it: both arms decline (the conservative direction —
+                    // a leak, never an early release), the same refusal
+                    // `isCallBoundedClosureArgPosition` makes.
+                    const ast::MethodDecl* md = nullptr;
+                    if (ms && !ms->isOperator && !ctx.isImported(ms)) {
+                        // SEAM-DEBT: #9320 AST-gated read of the callee's decl, shared with the #9535 arm: null for an imported callee, so the arm answers the conservative way; drain onto a sema accessor (declines past the isImported guard above)
+                        md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+                    }
+                    if (md &&
+                        isGenericFunctionElementStore(*c, ai, ctx, ms, md)) {
+                        inReferenceTakingSite_ = true;
+                        storedIntoSharedRefSlot_ = true;
+                    }
+                    if (md &&
+                        isLocalFunctionElementStore(
+                            *c, ai, ctx, ms, md,
+                            (slotPolicy && slotPolicy->mixedBorrowArm)
+                                ? &slotPolicy->mixedBorrowArm
+                                : nullptr)) {
+                        inReferenceTakingSite_ = true;
+                        storedIntoSharedRefSlot_ = true;
+                    }
                 }
                 if (!safeArg && callBoundedArg &&
                     argIsTarget(c->args[ai].value.get()) &&
