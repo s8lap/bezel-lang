@@ -1528,6 +1528,12 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
         // published on the narrow side channel while the body was emitted —
         // the one decision, asked once, on both sides.
         out.refParamStoreMask = refstore::maskOf(meth);
+        // fix #9589 (§25 / §28.3 / §28.9, v0.360): ship the method's
+        // by-value parameter non-escape verdict the same way — the codegen
+        // computed it with the analysis the local path uses, while this
+        // module's bodies were visible, and the importer (which cannot see
+        // them) reads it back to release the argument it passed.
+        out.valueParamNonEscapeMask = refstore::nonEscapeMaskOf(meth);
         if (auto* md = dynamic_cast<const ast::MethodDecl*>(m.decl)) {
             out.isPure = hasModifier(md->modifiers, "pure");
             out.type = convertAstType(md->returnType.get(), ctx);

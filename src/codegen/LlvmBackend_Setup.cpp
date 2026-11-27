@@ -27,6 +27,12 @@ extern "C" void bz_decimal_parse_cstr(const char* s, void* out,
 
 namespace bezel::codegen {
 
+// fix #9589 (LlvmBackend_Assign.cpp): the library-recorded verdict of an
+// IMPORTED callee's by-value value-shaped parameter.
+bool importedValueParamNonEscaping(const sema::SemaContext& ctx,
+                                   const sema::MethodSymbol* ms,
+                                   std::size_t idx);
+
 // #383 / §28: forward declaration — defined later in this file. A reference
 // TypeRef carrying a vtable (a Named class/interface). Used by the §28.3
 // unwind-disposal eligibility helpers above its definition.
@@ -34341,6 +34347,28 @@ void Emitter::publishLocalRefParamStoreMasks() {
         // the blob by the module loader — never this sweep's to write.
         if (ctx_.isImported(ms)) continue;
         refstore::publish(ms, closureRefParamStoreMask(ms));
+        // fix #9589 (§25 / §28.3 / §28.9, v0.360): the same sweep records
+        // each exported method's by-value parameter NON-ESCAPE verdict — the
+        // analysis the LOCAL path asks (`isCalleeValueParamNonEscaping`),
+        // answered here while the body is visible, so the importer (which
+        // cannot see it) can release the argument it passed. An OPERATOR
+        // overload is a `public static` method (§25), so it is swept too.
+        //
+        // The gates are the importer call site's own: a method with its own
+        // type parameters, a member of a generic or interface type, and an
+        // extension method answer 0 ("every parameter escapes"), the
+        // conservative direction — the importer would not consult the bit
+        // for them either.
+        const auto* decl = dynamic_cast<const ast::Member*>(ms->decl);
+        if (!decl || ms->extensionDecl || !ms->genericParams.empty()) continue;
+        if (ms->parent && (ms->parent->kind == ast::TypeDeclKind::Interface ||
+                           !ms->parent->genericParams.empty()))
+            continue;
+        refstore::Mask nonEscape = 0;
+        for (std::size_t i = 0; i < ms->params.size() && i < 64; ++i)
+            if (isCalleeValueParamNonEscaping(decl, i))
+                nonEscape |= refstore::Mask(1) << i;
+        refstore::publishNonEscape(ms, nonEscape);
     }
 }
 
@@ -36889,9 +36917,9 @@ struct StringEscapeWalker {
     // position provably not outlive the call? The gates mirror
     // `plainLocalUserCallee`'s (which answers for an ordinary CALL only and
     // therefore excludes an operator):
-    //   * the symbol must be an OPERATOR with a LOCAL declaration — an
-    //     imported operator's body is not compiled here, so nothing proves its
-    //     parameter does not outlive the call;
+    //   * the symbol must be an OPERATOR. A LOCAL one's body is analysed; an
+    //     IMPORTED one's is not compiled here, so its verdict is the
+    //     library's own record of it (fix #9589);
     //   * the operator must not declare its OWN type parameters (the analysis
     //     reads the declared parameter type, and an unspecialized body proves
     //     nothing about a specialized one);
@@ -36903,8 +36931,15 @@ struct StringEscapeWalker {
                              std::size_t paramIdx) {
         if (!operatorValueParamNonEscaping) return true;
         if (!opm || !opm->isOperator) return true;
+        // fix #9589 (§25 / §28.3 / §28.9, v0.360): an IMPORTED operator's body
+        // is not compiled here, so the verdict is the LIBRARY's own record of
+        // it (`valueParamNonEscapeMask`, §2.5 / §2.6) — the same one an
+        // imported plain method's parameter reads. A library that recorded
+        // none answers "escapes".
+        if (ctx.isImported(opm))
+            return importedValueParamNonEscaping(ctx, opm, paramIdx);
         auto* callee = dynamic_cast<const ast::Member*>(opm->decl);
-        if (!callee || ctx.isImported(opm)) return false;
+        if (!callee) return false;
         if (!opm->genericParams.empty()) return false;
         if (paramIdx >= opm->params.size()) return false;
         auto* ps =

@@ -92,12 +92,53 @@ inline Mask maskOf(const bezel::sema::MethodSymbol* ms) {
     return it == detail::table().end() ? Mask(0) : it->second;
 }
 
-// fix-forward #9457 (second, §2.5 / §2.6): empty the table. The driver calls
+// ---------------------------------------------------------------------------
+// fix #9589 (§25 / §28.3 / §28.9, v0.360) — the SECOND table: the mask of the
+// by-value VALUE-SHAPED parameters (a record's, a choice's) the callee's body
+// provably does NOT let outlive the call — bit `i` set means "the caller may
+// release its own +1 of the argument it passed at `i` once the call returns".
+//
+// It rides the same two boundaries as the store mask above, for the same
+// reason: an IMPORTED callee's body is invisible to its caller, so the caller
+// cannot work out the verdict `Emitter::isCalleeValueParamNonEscaping` reaches
+// for a LOCAL callee, and without it every imported by-value parameter reads
+// "escapes" — the caller keeps the argument alive, a leak (issue #9589). The
+// LIBRARY records its own verdict (the codegen publishes it while compiling the
+// module; the metadata builder ships it, §2.5 / §2.6) and the IMPORTER reads
+// it back (the module loader publishes it; the codegen consults it).
+//
+// A callee with no recorded verdict — a library compiled before this fix —
+// answers 0: every parameter escapes, the conservative (leak-over-UAF)
+// direction, exactly what the importer answered before.
+// ---------------------------------------------------------------------------
+namespace detail {
+inline std::unordered_map<const bezel::sema::MethodSymbol*, Mask>&
+nonEscapeTable() {
+    static std::unordered_map<const bezel::sema::MethodSymbol*, Mask> t;
+    return t;
+}
+}  // namespace detail
+
+inline void publishNonEscape(const bezel::sema::MethodSymbol* ms, Mask mask) {
+    if (!ms) return;
+    detail::nonEscapeTable()[ms] = mask;
+}
+
+inline Mask nonEscapeMaskOf(const bezel::sema::MethodSymbol* ms) {
+    if (!ms) return Mask(0);
+    auto it = detail::nonEscapeTable().find(ms);
+    return it == detail::nonEscapeTable().end() ? Mask(0) : it->second;
+}
+
+// fix-forward #9457 (second, §2.5 / §2.6): empty the tables. The driver calls
 // it as each compilation creates its `SemaContext`, BEFORE the module loader
 // publishes the imported masks — so a mask published for a symbol of an
 // earlier compilation in the same process (keyed by an address that a later
 // compilation's symbol may reuse) can never be read back as the later
 // symbol's.
-inline void reset() { detail::table().clear(); }
+inline void reset() {
+    detail::table().clear();
+    detail::nonEscapeTable().clear();
+}
 
 }  // namespace bezel::refstore

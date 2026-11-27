@@ -2,6 +2,7 @@
 #include "codegen/LlvmBackend_IndexerParams.hpp"  // fix #9102: the ONE indexer index-parameter shape (lowering + escape walk)
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "llvm/ADT/STLFunctionalExtras.h"  // llvm::function_ref (fix #4901)
+#include "sema/RefParamStoreSummary.hpp"  // fix #9589: the library's recorded by-value parameter non-escape verdict for an imported callee
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 
 namespace bezel::codegen {
@@ -23295,6 +23296,14 @@ const sema::MethodSymbol* Emitter::plainLocalUserCallee(
 }
 
 
+// fix #9589: defined below, after the callers that read it; also read by
+// `StringEscapeWalker::operatorOperandSafe` (LlvmBackend_Setup.cpp), which
+// declares it the same way.
+bool importedValueParamNonEscaping(const sema::SemaContext& ctx,
+                                   const sema::MethodSymbol* ms,
+                                   std::size_t idx);
+
+
 // fix #5855 (§9.7 / §28.3, v0.357): is the argument at `i` a by-value
 // VALUE-SHAPED value (a record's, a choice's) handed to a parameter the
 // callee provably does not let outlive the call?
@@ -23306,9 +23315,59 @@ bool Emitter::valueArgToUserCallNonEscaping(
         const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
         std::size_t i) {
     const sema::MethodSymbol* ms = plainLocalUserCallee(callee, args, i);
-    if (!ms || !ms->genericParams.empty()) return false;
+    if (!ms) {
+        // fix #9589 (§25 / §28.3 / §28.9, v0.360): an IMPORTED callee. Its
+        // body is invisible here, so the verdict is the LIBRARY's own record
+        // of it (`importedValueParamNonEscaping`). The call-site gates are
+        // `plainLocalUserCallee`'s, minus the "locally compiled" ones: not an
+        // operator or an extension, every argument plain, a plain parameter at
+        // `i`.
+        if (!callee) return false;
+        auto* ims =
+            dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*callee));
+        if (!ims || !ctx_.isImported(ims) || ims->isOperator ||
+            ims->extensionDecl)
+            return false;
+        for (const ast::CallArgument& a : args)
+            if (!a.name.empty() || a.isDiscard || !a.modifier.empty())
+                return false;
+        if (i >= args.size()) return false;
+        return importedValueParamNonEscaping(ctx_, ims, i);
+    }
+    if (!ms->genericParams.empty()) return false;
     return isCalleeValueParamNonEscaping(
         dynamic_cast<const ast::Member*>(ms->decl), i);
+}
+
+
+// fix #9589 (§25 / §28.3 / §28.9, v0.360): the verdict of an IMPORTED callee's
+// by-value VALUE-SHAPED parameter at `idx` — does the callee provably not let
+// it outlive the call, so that the caller may release its own +1?
+//
+// The callee's body is not compiled here, so the verdict cannot be worked out
+// (`isCalleeValueParamNonEscaping` reads a body). The LIBRARY worked it out
+// while it compiled — with that very analysis — and shipped it as the method's
+// `valueParamNonEscapeMask` (§2.5 / §2.6), which the module loader read back
+// onto the narrow side channel (`sema/RefParamStoreSummary.hpp`). A library
+// compiled before the bit existed recorded nothing (0): every parameter
+// escapes, the conservative (leak-over-UAF) answer an importer always gave.
+//
+// The gates mirror the exporter's and the local path's: a method of an
+// INTERFACE type is dispatched (§12.1) to a body that is not the declared one,
+// a method with its own type parameters or a member of a generic type is
+// analysed unspecialised, and the parameter must be PLAIN (an `owned` one is
+// consumed into the callee; an `out`/`ref` one is a slot, not a pass).
+bool importedValueParamNonEscaping(const sema::SemaContext& ctx,
+                                   const sema::MethodSymbol* ms,
+                                   std::size_t idx) {
+    if (!ms || !ctx.isImported(ms) || idx >= 64) return false;
+    if (ms->parent && (ms->parent->kind == ast::TypeDeclKind::Interface ||
+                       !ms->parent->genericParams.empty()))
+        return false;
+    if (!ms->genericParams.empty() || idx >= ms->params.size()) return false;
+    auto* ps = dynamic_cast<sema::ParameterSymbol*>(ms->params[idx]);
+    if (!ps || !ps->modifier.empty()) return false;
+    return (refstore::nonEscapeMaskOf(ms) >> idx) & std::uint64_t(1);
 }
 
 
@@ -23327,9 +23386,10 @@ bool Emitter::valueArgToUserCallNonEscaping(
 //
 // The gates mirror `plainLocalUserCallee`'s (the ordinary CALL arm) and the
 // caller-side operator arm's:
-//   * the symbol must be an OPERATOR with a LOCAL declaration — an imported
-//     operator's body is not compiled here, so nothing proves its parameter
-//     does not outlive the call;
+//   * the symbol must be an OPERATOR. A LOCAL one's body is analysed here; an
+//     IMPORTED one's body is not compiled here, so its verdict is the
+//     library's own record of it (fix #9589, `importedValueParamNonEscaping`),
+//     and a library that recorded none answers "escapes";
 //   * the operator must not be declared on an INTERFACE — such an operator is
 //     DISPATCHED (§12.1) to an implementation whose body is not this one;
 //   * the operator must not declare its OWN type parameters (the analysis
@@ -23342,8 +23402,12 @@ bool Emitter::valueArgToUserCallNonEscaping(
 bool Emitter::userOperatorOperandNonEscaping(const sema::MethodSymbol* opm,
                                              std::size_t paramIdx) {
     if (!opm || !opm->isOperator) return false;
+    // fix #9589 (§25 / §28.3 / §28.9, v0.360): an IMPORTED operator's body is
+    // not compiled here — its verdict is the library's own record of it, the
+    // same one an imported plain method's parameter reads.
+    if (ctx_.isImported(opm)) return importedValueParamNonEscaping(ctx_, opm, paramIdx);
     auto* callee = dynamic_cast<const ast::Member*>(opm->decl);
-    if (!callee || ctx_.isImported(opm)) return false;
+    if (!callee) return false;
     if (opm->parent && opm->parent->kind == ast::TypeDeclKind::Interface)
         return false;
     if (!opm->genericParams.empty()) return false;

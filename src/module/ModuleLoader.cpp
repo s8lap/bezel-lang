@@ -1027,6 +1027,13 @@ struct Loader {
                 // `sema::MethodSymbol` would rebuild every test translation
                 // unit for one bit.
                 refstore::publish(m, mm.refParamStoreMask);
+                // fix #9589 (§25 / §28.3 / §28.9, v0.360): the library's
+                // verdict on its by-value VALUE-SHAPED parameters — bit `i`
+                // set means the callee does not let the argument at `i`
+                // outlive the call, so the importer's caller may release its
+                // own +1. A pre-fix library records nothing (0): every
+                // parameter escapes, the answer the importer gave before.
+                refstore::publishNonEscape(m, mm.valueParamNonEscapeMask);
                 // The method's resolved return type rides on a side table keyed
                 // by ast::Type — but an imported method has no ast::Type node.
                 // We stash it on the symbol via a dedicated map so overload

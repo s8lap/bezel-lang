@@ -1047,6 +1047,31 @@ struct MetaMember {
     // an older blob reads the missing 21st as 0).
     std::uint64_t refParamStoreMask = 0;
 
+    // fix #9589 (§25 / §28.3 / §28.9, v0.360, additive within v7 — same shape
+    // as refParamStoreMask above): for a METHOD member (an operator overload
+    // included — §25 declares one a `public static` method), the mask of the
+    // by-value VALUE-SHAPED formals (a record's, a choice's) whose argument
+    // the callee provably does NOT let outlive the call — bit `i` set means
+    // "the caller may release its own +1 of the argument it passed at `i`
+    // when the call returns".
+    //
+    // The importer cannot see this module's method bodies, so without this
+    // bit it must read EVERY by-value parameter as escaping, and the caller
+    // keeps the argument alive for ever — a leak even for a read-only body
+    // (issue #9589). The library COMPUTES the verdict with the very analysis
+    // the local path uses (`Emitter::isCalleeValueParamNonEscaping`) while it
+    // compiles, and the importer reads it back onto the narrow side channel
+    // (`sema/RefParamStoreSummary.hpp`). Exported only for a non-generic
+    // method of a non-generic, non-interface type: the same gates the
+    // importer's call site applies.
+    //
+    // A 22nd trailing scalar in MEMBER_BLOCK's REC_SCALARS; NO schema bump (a
+    // pre-fix reader's `sc.size() < 21` gates never look past index 20; a
+    // current reader given an older blob reads the missing 22nd as 0 — every
+    // parameter escapes, the conservative direction an old dependency already
+    // exhibits).
+    std::uint64_t valueParamNonEscapeMask = 0;
+
     // fix #5868 (§23.4 / §1.6, v0.334): for an Indexer member, the optional
     // identifier after the `end` keyword. Emitted only when non-empty, so a
     // module whose indexers use no `end` label is byte-identical to before this
