@@ -6591,10 +6591,11 @@ private:
     // MethodDecl) or a function value is classified: a builtin stdlib call,
     // an imported callee without a MethodDecl, and a bare-type-parameter
     // return (rows 5–6) answer false. Kept OUT of `ownedArgSourceIsBorrow`
-    // on purpose: that classifier also feeds the `owned` PARAMETER, `owned`
-    // RETURN and `throw` sinks, whose call-result faces are tracked
-    // separately (#7147 and the issues it names) — this predicate is
-    // consulted at the owned-LOCATION stores only (`ownedLocationSourceIsBorrow`).
+    // on purpose: that classifier also feeds the `owned` RETURN and `throw`
+    // sinks, whose call-result faces are tracked separately (#4009, #7147 and
+    // the issues they name) — this predicate is consulted at the owned-LOCATION
+    // stores (`ownedLocationSourceIsBorrow`) and, since fix #9683, at the
+    // `owned`-PARAMETER sinks (`checkOwnedArgOtherBorrow`).
     bool callResultIsAnnouncedBorrow(const ast::Expr& e);
     // §28.6 (v0.360): "A **borrow** stored into an owned location — an
     // `owned` field, an owning-collection slot … — is an **error**". The
@@ -6933,6 +6934,10 @@ private:
     // caller then skips the bogus `markMovedByName` that would silently treat
     // the borrow as consumed). // per §28.8
     bool checkOwnedArgSource(const ast::Expr& argValue, SourceLocation loc);
+    // §28.8: the owned-sink diagnostic itself ("a borrow cannot be passed where
+    // an `owned` value is required"), shared by `checkOwnedArgSource` and the
+    // call face of `checkOwnedArgOtherBorrow` (fix #9683). // per §28.8
+    void reportBorrowAtOwnedSink(SourceLocation loc);
 
     // issue #6233, see #7541 (§15.3 *Parameter passing* / *Whole-value reassignment*,
     // v0.350): report a plain read of a move-only FIELD (`h.f`, `h?.f`,
@@ -7056,7 +7061,9 @@ private:
     // and returns true when it reported (the caller then treats the arg as
     // consumed). A `move`-wrapped argument is a legal owned producer and is NOT
     // reported (`ownedArgSourceIsBorrow` unwraps the `move` and returns false).
-    // // per §28.3, §28.8, §28.11
+    // fix #9683: a CALL whose result is an announced borrow
+    // (`callResultIsAnnouncedBorrow`, §28.3.5 row 4) is reported here too.
+    // // per §28.3, §28.8, §28.11, §28.3.5
     bool checkOwnedArgOtherBorrow(const ast::Expr& argValue);
 
     // §28.11 indexer-set (issue #395): true when `target` is `coll[i]` on an

@@ -24055,13 +24055,17 @@ bool MethodOwnership::ownedLocationSourceIsBorrow(const ast::Expr& value) {
 bool MethodOwnership::checkOwnedArgSource(const ast::Expr& argValue,
                                           SourceLocation loc) {
     if (!ownedArgSourceIsBorrow(argValue)) return false;
+    reportBorrowAtOwnedSink(loc);
+    return true;
+}
+
+void MethodOwnership::reportBorrowAtOwnedSink(SourceLocation loc) {
     reportOnce(
         Severity::Error, loc,
         "a borrow cannot be passed where an `owned` value is required: "
         "an `owned` sink takes responsibility for disposing the value, but a "
         "borrow is owned elsewhere (§28.8 — transfer an owned value with "
         "`move`, `new`, or a call returning `owned T`)");
-    return true;
 }
 
 // §28.6 / §28.8 / §28.8.1 (issue #1995): the RETURN-position twin of the
@@ -24367,6 +24371,25 @@ bool MethodOwnership::checkOwnedArgOtherBorrow(const ast::Expr& argValue) {
     const ast::Expr* e = &argValue;
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(e)) {
         if (un->op == "move") return false;  // legal owned producer (§28.8.1)
+    }
+    // fix #9683 (§28.3.4 *Producers*, the "Any **call**" row; §28.3.5 *The
+    // announcement table* row 4; §28.8; v0.360): a CALL whose result is a
+    // borrow by the announcement table — `Take(m.Get())` over `method Get():
+    // Widget`, "Instance callee: Borrow, source = the receiver" — flowing into
+    // an `owned` parameter is the same §28.8 error as a field or indexer read:
+    // the callee disposes the value and the receiver, its real owner, disposes
+    // it again. `ownedArgSourceIsBorrow` does not classify a call (its tail
+    // leaves `new` / call shapes unflagged), so this sink consults the call
+    // face the owned-LOCATION stores already use (#9550,
+    // `callResultIsAnnouncedBorrow`): a user-method or function-value call whose
+    // `producerState` is Borrowed and whose result is a class or interface type
+    // — `!`-peeled, or a conditional every value arm of which is such a borrow.
+    // An `owned`-returning call (row 1), a mint-announcing return (rows 2–3), a
+    // recognized fresh static factory and a builtin call are not classified
+    // here, so they stay admitted. // per §28.8, §28.3.5
+    if (callResultIsAnnouncedBorrow(argValue)) {
+        reportBorrowAtOwnedSink(argValue.span.begin);
+        return true;
     }
     if (!dynamic_cast<const ast::IndexExpr*>(e) &&
         !dynamic_cast<const ast::MemberAccessExpr*>(e) &&
