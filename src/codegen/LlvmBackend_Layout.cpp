@@ -1463,8 +1463,12 @@ llvm::Type* Emitter::lowerTypeRef(const sema::TypeRef* rt) {
                 // — the FFI class names on the imported path have no local
                 // astNode counterpart (they are handled by the i64/ptr branch
                 // above) — so it stays an explicit delta here.
+                // stdlib §7.1 (v0.360, #1394): a `Stream`-typed parameter,
+                // local or field holds the object reference of whatever
+                // concrete stream it was bound to (a `FileStream` or a user
+                // `Stream` subclass), so it is pointer-shaped too.
                 if (common::isHeapPointerReferenceBuiltin(n) ||
-                    n == "OwningBuffer") {
+                    n == "OwningBuffer" || n == "Stream") {
                     return ptrTy();
                 }
             }
@@ -1531,7 +1535,9 @@ llvm::Type* Emitter::lowerTypeRef(const sema::TypeRef* rt) {
                     // here returned `ptr` on the imported-name path, mismatching
                     // the astNode-path `i64` and tripping ICmpInst::AssertOK /
                     // cast<IntegerType> at the caller.
-                    n == "CString" || n == "WString" || n == "RawBytes") {
+                    n == "CString" || n == "WString" || n == "RawBytes" ||
+                    // stdlib §7.1 (v0.360, #1394): mirror the astNode arm.
+                    n == "Stream") {
                     return ptrTy();
                 }
             }

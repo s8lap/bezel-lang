@@ -702,6 +702,46 @@ int32_t bz_filestream_write(void* h, void* arrp, int32_t offset, int32_t count) 
     return n == (size_t)count ? 0 : -2;
 }
 
+// fix #1394 (stdlib §7.1 *Override points*, v0.360): the span overloads
+// `Read(Span<byte>)` / `Write(ReadOnlySpan<byte>)` are "fixed base
+// implementations over the windowed forms", so on a USER `Stream` subclass
+// they call the subclass's `Read`/`Write(buffer: Array<byte>, offset, count)`.
+// That override is handed a fresh `Array<byte>` of exactly the span's Length,
+// never the span's backing store: a read-only view must not become writable
+// through it, and an override that grows its `buffer` must not resize an
+// `OwningBuffer`'s fixed storage. `copy_in` fills it from the span (the
+// `Write` direction); `bz_stream_span_unstage` copies a `Read`'s result back.
+void* bz_stream_span_stage(void* srcp, int32_t start, int32_t len,
+                           int32_t copy_in) {
+    if (len < 0) len = 0;
+    void* tmp = bz_array_alloc_count_n(1, len);
+    auto* src = (bz_array_t*)srcp;
+    if (copy_in && len > 0 && src && src->data)
+        memcpy(((bz_array_t*)tmp)->data, (const uint8_t*)src->data + start,
+               (size_t)len);
+    return tmp;
+}
+
+// The `Read` direction: copy the first `n` bytes the override wrote (clamped
+// to the span's window — §7.1 bounds a read's result by the window's length)
+// back into the span, release the staging array, and return `n`.
+int32_t bz_stream_span_unstage(void* tmpp, void* dstp, int32_t start,
+                               int32_t len, int32_t n) {
+    auto* tmp = (bz_array_t*)tmpp;
+    auto* dst = (bz_array_t*)dstp;
+    int32_t k = n < 0 ? 0 : n;
+    if (k > len) k = len;
+    if (tmp && (int64_t)k > tmp->count) k = (int32_t)tmp->count;
+    if (k > 0 && dst && dst->data && tmp && tmp->data)
+        memcpy((uint8_t*)dst->data + start, tmp->data, (size_t)k);
+    bz_array_free(tmpp, nullptr);
+    return n;
+}
+
+// Release a staging array without copying back (the `Write` direction, and
+// either direction's exception edge).
+void bz_stream_span_release(void* tmpp) { bz_array_free(tmpp, nullptr); }
+
 // per stdlib §7.1: Seek(offset, origin) — returns the new position.
 // SeekOrigin: Begin=0, Current=1, End=2.
 int64_t bz_filestream_seek(void* h, int64_t offset, int32_t origin) {

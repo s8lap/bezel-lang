@@ -23975,6 +23975,278 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     }
 
     // ---------------------------------------------------------------------------
+    // fix #1394 (stdlib §7.1, §1 *Extensibility*, v0.360): `Stream`'s
+    // `Read`/`Write` on a receiver other than a statically-known `FileStream`.
+    //
+    // (a) A `Stream`-typed receiver. `Read`/`Write(buffer, offset, count)` are
+    //     abstract and the span overloads are fixed base implementations over
+    //     them (§7.1 *Override points*), so the call dispatches on the DYNAMIC
+    //     stream: a `FileStream` takes the byte-window runtime entries of the
+    //     arm below (with its Count-window guard on the windowed form), and a
+    //     user subclass calls its own override through the virtual slot.
+    //     `Stream` has no TypeSymbol and so no slot of its own: each user class
+    //     that introduces the override has one (`assignSlot`), so the dispatch
+    //     tests each such class's descriptor (`emitIsA`) and calls through
+    //     THAT class's slot, which reaches every further override below it.
+    // (b) A user subclass receiver with a one-argument span call the class
+    //     does not declare itself (sema's `checkCallArity` admitted it as the
+    //     inherited span overload): the override is called with a staging
+    //     array (`bz_stream_span_stage`), never the span's backing store.
+    // ---------------------------------------------------------------------------
+    {
+        auto* ma2 = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+        const sema::TypeRef* srt =
+            ma2 && ma2->target ? ctx_.exprType(*ma2->target) : nullptr;
+        const bool isRead = ma2 && ma2->member == "Read";
+        const bool isRW = ma2 && (isRead || ma2->member == "Write");
+        const bool spanArg =
+            call.args.size() == 1 && call.args[0].value &&
+            isSpanLikeTypeName(ctx_.exprType(*call.args[0].value));
+        const bool windowed = call.args.size() == 3 && call.args[0].value &&
+                              call.args[1].value && call.args[2].value;
+        // Does the user type `t` derive (through user bases) from `Stream`?
+        auto reachesStream = [](const sema::TypeSymbol* t) -> bool {
+            unsigned guard = 0;
+            for (const sema::TypeSymbol* cur = t; cur && guard < 256u; ++guard) {
+                for (const sema::TypeRef* br : sema::nonSymbolBaseRefsOf(cur))
+                    if (br && br->kind == sema::TypeRef::Kind::Named &&
+                        !br->declaration && br->headName() == "Stream")
+                        return true;
+                const sema::TypeSymbol* next = nullptr;
+                for (const sema::TypeSymbol* b : cur->baseTypes)
+                    if (b && b != cur && b->kind == ast::TypeDeclKind::Class) {
+                        next = b;
+                        break;
+                    }
+                cur = next;
+            }
+            return false;
+        };
+        // The windowed `name(buffer, offset, count)` instance method `t`
+        // itself declares (`ownOnly`) or the nearest one in its user base
+        // chain; `name` and arity identify it (§7.1 declares one of each).
+        auto windowedOf = [&](const sema::TypeSymbol* t, std::string_view name,
+                              bool ownOnly) -> sema::MethodSymbol* {
+            unsigned guard = 0;
+            for (const sema::TypeSymbol* cur = t; cur && guard < 256u; ++guard) {
+                for (sema::Symbol* m : cur->members) {
+                    auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
+                    if (ms && ms->name == name && !isStaticMethod(ms) &&
+                        sema::formalParamCount(*ms) == 3)
+                        return ms;
+                }
+                if (ownOnly) return nullptr;
+                const sema::TypeSymbol* next = nullptr;
+                for (const sema::TypeSymbol* b : cur->baseTypes)
+                    if (b && b != cur && b->kind == ast::TypeDeclKind::Class) {
+                        next = b;
+                        break;
+                    }
+                cur = next;
+            }
+            return nullptr;
+        };
+        auto hasOneParamOverload = [&](const sema::TypeSymbol* t,
+                                       std::string_view name) -> bool {
+            unsigned guard = 0;
+            for (const sema::TypeSymbol* cur = t; cur && guard < 256u; ++guard) {
+                for (sema::Symbol* m : cur->members) {
+                    auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
+                    if (ms && ms->name == name &&
+                        sema::formalParamCount(*ms) == 1)
+                        return true;
+                }
+                const sema::TypeSymbol* next = nullptr;
+                for (const sema::TypeSymbol* b : cur->baseTypes)
+                    if (b && b != cur && b->kind == ast::TypeDeclKind::Class) {
+                        next = b;
+                        break;
+                    }
+                cur = next;
+            }
+            return false;
+        };
+        auto argI32 = [&](size_t i) -> llvm::Value* {
+            llvm::Value* v = lowerExpr(*call.args[i].value);
+            if (!v || !v->getType()->isIntegerTy()) return nullptr;
+            if (v->getType()->isIntegerTy(32)) return v;
+            return v->getType()->getIntegerBitWidth() < 32
+                ? builder_.CreateSExt(v, i32())
+                : builder_.CreateTrunc(v, i32());
+        };
+        // The user override `ms` called on `obj` over the staged span
+        // `(src, start, len)`: Read copies the override's bytes back (its
+        // count is the result); both release the staging array, on the
+        // exception edge too (a cleanup block installed as `unwindTarget_`
+        // for the call, the `newArgUnwindCleanup` shape).
+        auto stagedSpanCall = [&](sema::MethodSymbol* ms, llvm::Value* obj,
+                                  llvm::Value* src, llvm::Value* start,
+                                  llvm::Value* len) -> llvm::Value* {
+            auto* stageFn = declareC("bz_stream_span_stage", ptrTy(),
+                                     {ptrTy(), i32(), i32(), i32()});
+            auto* relFn = declareC("bz_stream_span_release",
+                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            llvm::Value* tmp = builder_.CreateCall(
+                stageFn, {src, start, len, builder_.getInt32(isRead ? 0 : 1)},
+                "strm.stage");
+            auto* savedInsert = builder_.GetInsertBlock();
+            llvm::BasicBlock* enclosingUnwind = unwindBB();
+            auto* cleanupBB = llvm::BasicBlock::Create(
+                llvm_, "strm.stage.throw.cleanup", currentFn_);
+            builder_.SetInsertPoint(cleanupBB);
+            builder_.CreateCall(relFn, {tmp});
+            builder_.CreateBr(enclosingUnwind);
+            builder_.SetInsertPoint(savedInsert);
+            llvm::BasicBlock* savedUT = unwindTarget_;
+            unwindTarget_ = cleanupBB;
+            std::vector<llvm::Value*> margs{obj, tmp, builder_.getInt32(0), len};
+            llvm::Value* r = emitMethodCall(ms, margs, /*baseQualified=*/false);
+            unwindTarget_ = savedUT;
+            if (isRead) {
+                if (!r || !r->getType()->isIntegerTy(32)) return nullptr;
+                auto* unFn = declareC("bz_stream_span_unstage", i32(),
+                                      {ptrTy(), ptrTy(), i32(), i32(), i32()});
+                return builder_.CreateCall(unFn, {tmp, src, start, len, r},
+                                           "strm.span.n");
+            }
+            return builder_.CreateCall(relFn, {tmp});
+        };
+
+        // (b) a user subclass receiver, the inherited span overload.
+        if (isRW && spanArg && srt && srt->kind == sema::TypeRef::Kind::Named &&
+            srt->declaration &&
+            srt->declaration->kind == ast::TypeDeclKind::Class &&
+            reachesStream(srt->declaration) &&
+            !hasOneParamOverload(srt->declaration, ma2->member)) {
+            sema::MethodSymbol* ms =
+                windowedOf(srt->declaration, ma2->member, /*ownOnly=*/false);
+            if (ms) {
+                llvm::Value* obj = lowerExpr(*ma2->target);
+                llvm::Value* sp = lowerExpr(*call.args[0].value);
+                if (!obj || !sp || !sp->getType()->isStructTy()) return nullptr;
+                return stagedSpanCall(ms, obj, spanSource(sp), spanStart(sp),
+                                      spanLength(sp));
+            }
+        }
+
+        // (a) a `Stream`-typed receiver.
+        if (isRW && (spanArg || windowed) && srt &&
+            builtinTypeName(srt) == "Stream") {
+            llvm::Value* obj = lowerExpr(*ma2->target);
+            if (!obj) return nullptr;
+            // Every argument is evaluated once, before the dispatch (§22.5).
+            llvm::Value *buf = nullptr, *off = nullptr, *cnt = nullptr;
+            if (spanArg) {
+                llvm::Value* sp = lowerExpr(*call.args[0].value);
+                if (!sp || !sp->getType()->isStructTy()) return nullptr;
+                buf = spanSource(sp);
+                off = spanStart(sp);
+                cnt = spanLength(sp);
+            } else {
+                buf = lowerExpr(*call.args[0].value);
+                off = argI32(1);
+                cnt = argI32(2);
+                if (!buf || !off || !cnt) return nullptr;
+            }
+            // The classes whose own declaration introduces the override (the
+            // slot owner); a class that re-overrides it is reached through
+            // its ancestor's slot.
+            std::vector<std::pair<llvm::GlobalVariable*, sema::MethodSymbol*>>
+                impls;
+            for (const auto& sym : ctx_.symbols()) {
+                auto* ts = dynamic_cast<const sema::TypeSymbol*>(sym.get());
+                if (!ts || ts->kind != ast::TypeDeclKind::Class ||
+                    !ts->genericParams.empty() || !reachesStream(ts))
+                    continue;
+                sema::MethodSymbol* own = windowedOf(ts, ma2->member, true);
+                if (!own) continue;
+                bool inherited = false;
+                for (const sema::TypeSymbol* b : ts->baseTypes)
+                    if (b && b != ts && b->kind == ast::TypeDeclKind::Class &&
+                        windowedOf(b, ma2->member, false))
+                        inherited = true;
+                if (inherited) continue;
+                auto dit = descArray_.find(ts);
+                if (dit == descArray_.end() || !dit->second) continue;
+                impls.push_back({dit->second, own});
+            }
+            auto* endBB = llvm::BasicBlock::Create(llvm_, "strm.end", currentFn_);
+            std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> results;
+            auto finishArm = [&](llvm::Value* v) {
+                if (terminatorOrNull(builder_.GetInsertBlock())) return;
+                results.push_back({v, builder_.GetInsertBlock()});
+                builder_.CreateBr(endBB);
+            };
+            // A `FileStream`: the runtime byte-window entries.
+            auto* fsBB = llvm::BasicBlock::Create(llvm_, "strm.fs", currentFn_);
+            auto* notFsBB =
+                llvm::BasicBlock::Create(llvm_, "strm.notfs", currentFn_);
+            builder_.CreateCondBr(
+                emitIsA(obj, runtimeBuiltinDescriptorFor("FileStream")), fsBB,
+                notFsBB);
+            builder_.SetInsertPoint(fsBB);
+            if (isRead) {
+                auto* fn = declareC("bz_filestream_read", i64(),
+                                    {ptrTy(), ptrTy(), i32(), i32()});
+                llvm::Value* n =
+                    builder_.CreateCall(fn, {obj, buf, off, cnt}, "strm.fs.read");
+                // The windowed form's Count-window guard (§7.1, #1375); a
+                // span's window is its own and is always in range.
+                if (windowed)
+                    emitGuardThrow(builder_.CreateICmpSLT(
+                                       n, builder_.getInt64(0), "strm.fs.oor"),
+                                   "IndexOutOfRangeException");
+                finishArm(builder_.CreateTrunc(n, i32(), "strm.fs.n"));
+            } else {
+                auto* fn = declareC("bz_filestream_write", i32(),
+                                    {ptrTy(), ptrTy(), i32(), i32()});
+                llvm::Value* st =
+                    builder_.CreateCall(fn, {obj, buf, off, cnt}, "strm.fs.write");
+                // Only the -1 (window) status raises; -2 is swallowed exactly
+                // as the `FileStream` arm below does (#2286).
+                if (windowed)
+                    emitGuardThrow(builder_.CreateICmpEQ(
+                                       st, builder_.getInt32(-1), "strm.fs.oor"),
+                                   "IndexOutOfRangeException");
+                finishArm(nullptr);
+            }
+            builder_.SetInsertPoint(notFsBB);
+            // A user subclass: its override, through its slot.
+            for (const auto& [desc, ms] : impls) {
+                auto* hitBB =
+                    llvm::BasicBlock::Create(llvm_, "strm.user", currentFn_);
+                auto* missBB =
+                    llvm::BasicBlock::Create(llvm_, "strm.user.next", currentFn_);
+                builder_.CreateCondBr(emitIsA(obj, desc), hitBB, missBB);
+                builder_.SetInsertPoint(hitBB);
+                llvm::Value* r = nullptr;
+                if (spanArg) {
+                    r = stagedSpanCall(ms, obj, buf, off, cnt);
+                } else {
+                    std::vector<llvm::Value*> margs{obj, buf, off, cnt};
+                    r = emitMethodCall(ms, margs, /*baseQualified=*/false);
+                }
+                if (isRead && (!r || !r->getType()->isIntegerTy(32)))
+                    r = builder_.getInt32(0);
+                finishArm(isRead ? r : nullptr);
+                builder_.SetInsertPoint(missBB);
+            }
+            // No implementation this program declares: a `Stream` value is
+            // always one of the above, so this edge is dead; trap rather than
+            // invent a result.
+            builder_.CreateCall(
+                declareC("abort", llvm::Type::getVoidTy(llvm_), {}), {});
+            builder_.CreateUnreachable();
+            builder_.SetInsertPoint(endBB);
+            if (!isRead) return nullptr;
+            auto* phi = builder_.CreatePHI(
+                i32(), static_cast<unsigned>(results.size()), "strm.read.n");
+            for (const auto& [v, bb] : results) phi->addIncoming(v, bb);
+            return phi;
+        }
+    }
+
+    // ---------------------------------------------------------------------------
     // stdlib §7.1/§7.2 / issue #645: FileStream instance methods.
     // Receiver's exprType name-part is "FileStream" (a bz_filestream_t*).
     // ---------------------------------------------------------------------------

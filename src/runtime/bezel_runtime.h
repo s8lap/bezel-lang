@@ -1022,6 +1022,12 @@ void    bz_filestream_flush(void* h);
 // end of stream), bz_filestream_write returns 0 (whole window) or -2.
 int64_t bz_filestream_read(void* h, void* arr, int32_t offset, int32_t count);
 int32_t bz_filestream_write(void* h, void* arr, int32_t offset, int32_t count);
+// fix #1394 (stdlib §7.1): the staging array of the span overloads' fixed
+// base implementation over a user `Stream` subclass's windowed Read/Write.
+void*   bz_stream_span_stage(void* src, int32_t start, int32_t len, int32_t copy_in);
+int32_t bz_stream_span_unstage(void* tmp, void* dst, int32_t start, int32_t len,
+                               int32_t n);
+void    bz_stream_span_release(void* tmp);
 int64_t bz_filestream_seek(void* h, int64_t offset, int32_t origin);
 int64_t bz_filestream_length(void* h);
 int64_t bz_filestream_position(void* h);
