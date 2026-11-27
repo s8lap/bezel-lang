@@ -53037,12 +53037,44 @@ void Emitter::collectCtorRecordBorrowEligible(
         const sema::TypeRef* rt =
             ne->type ? ctx_.resolvedType(*ne->type) : ctx_.exprType(*ne);
         if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
-            !rt->declaration || !rt->genericArgs.empty())
+            !rt->declaration)
             continue;
         const sema::TypeSymbol* ts = rt->declaration;
         if (ts->kind != ast::TypeDeclKind::Record || ctx_.isImported(ts) ||
-            !ts->genericParams.empty() || !recordIsPositional(ts))
+            !recordIsPositional(ts))
             continue;
+        // fix #9608 (§9.7 / §28.3 / §28.9, v0.360): a GENERIC record is read
+        // at its INSTANTIATION, not at the erased declaration (§14.1). Before
+        // this, the collector REFUSED every generic record — `!rt->
+        // genericArgs.empty()` (an instantiation) and `!ts->genericParams.
+        // empty()` (a generic declaration) — so the record's BORROW of a
+        // named string local was never mapped: the string walk kept reading
+        // the construction argument as an ESCAPE, the string local's own
+        // scope-end release stayed DISARMED, and the string leaked once per
+        // iteration (issue #9608: 7253 B / 398 allocations over 200
+        // iterations; the non-generic twin does not leak). The refusal was
+        // "a generic field may not be a string at all" — true of the
+        // DECLARATION, false of the INSTANTIATION, where §14.1 binds the
+        // field's type to the type argument the use site names.
+        //
+        // An UNBOUND instantiation (a bare type parameter in a generic body,
+        // where the use site names no type argument) still DECLINES: fail
+        // closed, the leak direction.
+        const std::vector<std::string_view> gpNames =
+            sema::genericParamNames(ts);
+        bool bound = true;
+        if (!gpNames.empty()) {
+            if (rt->genericArgs.size() != gpNames.size()) {
+                bound = false;
+            } else {
+                for (const sema::TypeRef* ga : rt->genericArgs)
+                    if (!ga || isBareTypeParamRef(ga)) {
+                        bound = false;
+                        break;
+                    }
+            }
+        }
+        if (!bound) continue;
         // SEAM-ACCESSOR: local-only by construction -- the `ctx_.isImported(ts)`
         // guard just above `continue`s for an imported record, whose
         // `Symbol::decl` is never assigned (#3152), so this read sees only
@@ -53079,8 +53111,31 @@ void Emitter::collectCtorRecordBorrowEligible(
             }
             if (!src) continue;
             const ast::Param& field = td->positionalFields[k];
-            if (!field.type || !isPlainString(ctx_.resolvedType(*field.type)) ||
-                !isPlainString(ctx_.exprType(*id)))
+            if (!field.type) continue;
+            // fix #9608 (§9.7 / §28.9 / §14.1, v0.360): a positional field
+            // DECLARED at a type parameter is read at THIS instantiation:
+            // `record Box<T>(V: T, K: int)` instantiated at `Box<string>` has
+            // a `string` field, while the DECLARED type (`T`) is not a string
+            // at all. The declared type would decline the borrow and the
+            // string would keep leaking — the same "the generic
+            // instantiation is not recognised where the erased declaration
+            // is" family as fix #9505. The same resolution #3964 made for
+            // the fresh-construction proof (`isFreshRecordConstructionOf
+            // ExactType`): the type argument the use site names, failing
+            // closed when it cannot be resolved.
+            const sema::TypeRef* fty = ctx_.resolvedType(*field.type);
+            if (isBareTypeParamRef(fty)) {
+                const sema::TypeRef* subst = nullptr;
+                for (std::size_t gi = 0; gi < gpNames.size(); ++gi)
+                    if (gpNames[gi] == fty->headName() &&
+                        gi < rt->genericArgs.size()) {
+                        subst = rt->genericArgs[gi];
+                        break;
+                    }
+                if (!subst || isBareTypeParamRef(subst)) continue;
+                fty = subst;
+            }
+            if (!isPlainString(fty) || !isPlainString(ctx_.exprType(*id)))
                 continue;
             sources.insert(static_cast<const void*>(src));
         }
