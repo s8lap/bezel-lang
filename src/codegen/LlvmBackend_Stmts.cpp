@@ -2508,12 +2508,31 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // / lowerClosureLocalReassign's retain-before-release ordering).
                 // No null guard on slot in cellVars_ needed: the capture check
                 // itself proves the cell exists.
+                //
+                // fix #9364 (§28.9, v0.360): the NULLABLE function type is
+                // admitted here too. `lowerCapturedClosureLocalReassign` has
+                // carried the `ownedNullableAliasTarget` escape hatch since
+                // #9327 — a nullable function-typed local that owns its
+                // reference from the bind overwrites with retain-new /
+                // release-old — but the `!tt->nullable` conjunct HERE made
+                // that escape hatch unreachable: the call never reached the
+                // helper for a nullable target, so the store fell through to
+                // a plain store. A plain store into the shared cell leaves
+                // the cell holding a value it does not own: the previous
+                // value's reference is never given back and the new value's
+                // is never taken (issue #9364: `var g := arr[0]; var h :=
+                // lambda() => g!() + 1; g := arr[1]; arr.Clear();` — a
+                // heap-use-after-free on the value the array released). The
+                // helper's own gate is the authority now: it declines a
+                // nullable target that does NOT own its reference from the
+                // bind (`ownedNullableAliasTarget`), so the plain-store
+                // behaviour for every other nullable captured local is
+                // unchanged.
                 if (!handled) {
                     if (llvm::AllocaInst* slot = localSlot(*as->target)) {
                         if (cellVars_.count(slot)) {
                             const sema::TypeRef* tt = ctx_.exprType(*as->target);
-                            if (tt && tt->kind == sema::TypeRef::Kind::Function &&
-                                !tt->nullable) {
+                            if (tt && tt->kind == sema::TypeRef::Kind::Function) {
                                 handled = lowerCapturedClosureLocalReassign(
                                     *as->target, addr, elemTy, rhs,
                                     as->value.get());

@@ -47738,17 +47738,68 @@ void Emitter::collectCapturedCellClosureLocals(
             if (ld->type) lt = ctx_.resolvedType(*ld->type);
             if (!lt && ld->initializer)
                 lt = ctx_.exprType(*ld->initializer);
-            if (lt && !lt->nullable &&
-                lt->kind == sema::TypeRef::Kind::Function) {
+            // fix #9364 (§28.9, v0.360): the NULLABLE function type is
+            // classified too. `T?` is the CARRIER of a function value, not a
+            // different kind of thing: a captured `(() -> int)?` local is
+            // boxed into the same shared cell as a captured `() -> int` one,
+            // and the cell's content is a runtime-managed function value
+            // whose reference the env destructor (or the deferred content
+            // release) owns. The non-nullable-only scope left the nullable
+            // form unclassified, and that classification is what the
+            // capture machinery's release discipline reads:
+            //   - `mutatedSharedCaptureCell` (the enclosing body WRITES the
+            //     cell) sets `ce.suppressContentRcInEnvdtor`, so the env
+            //     destructor does NOT release the cell's content; the
+            //     DEFERRED content release that replaces it is gated on
+            //     `closureLocalCapturedCell_` (the #3752 arm in
+            //     LlvmBackend_Exprs2.cpp's capture path). With the nullable
+            //     form unclassified, NEITHER fired: the reference the
+            //     captured alias owns was never released (issue #9364's
+            //     escape-before-capture shape: 12800 B leaked over 200
+            //     iterations).
+            //   - `emitClosureCall`'s LocalSymbol arm skips the call-site
+            //     release for a captured cell (the env destructor is that
+            //     cell's sole owner) — a captured nullable alias must be
+            //     skipped there too, or the call site releases a reference
+            //     the env destructor releases again.
+            // `bz_closure_retain` / `bz_closure_release` are null-safe, so
+            // the `null` a nullable slot may hold is a no-op on both sides.
+            if (lt && lt->kind == sema::TypeRef::Kind::Function) {
                 ClosureEscapeWalker w{ctx_, static_cast<const void*>(ld)};
                 w.scrutineeBorrowMode = true;
                 // fix-forward #8863: a bare `Object` bind of a source the body
                 // reassigns is not a forwarded bind (see the walker's
                 // `reassignedLocals`).
                 w.reassignedLocals = &reassignedLocals;
+                // fix #9364 (§28.9, v0.360): for the NULLABLE function type
+                // the CAPTURE verdict must not depend on where the first
+                // escape is. The walk below stops at the first non-reassign
+                // escape, so a local that is handed somewhere BEFORE the
+                // lambda that captures it is never seen captured — and this
+                // verdict is load-bearing for the nullable form: it is what
+                // arms the DEFERRED content release that replaces the env
+                // destructor's release when the enclosing body writes the
+                // cell (the #3752 arm in LlvmBackend_Exprs2.cpp). With the
+                // verdict missed, the env destructor's release is suppressed
+                // and no deferred release takes its place, so the reference
+                // the captured alias owns is never given back (issue #9364's
+                // escape-before-capture shape: 12800 B leaked over 200
+                // iterations). The NON-nullable form keeps the early stop:
+                // its release discipline does not read this verdict, and its
+                // behaviour is unchanged by this increment.
+                //
+                // `walkWholeBody` is the walker's OWN flag for exactly this
+                // (fix #8479: "the walk does not short-circuit for a target
+                // that took its own reference at the bind either (an owned
+                // alias): its verdict needs to know whether a lambda captures
+                // it anywhere in the body, not just whether it escapes") —
+                // the nullable alias is such an owned alias, so the same flag
+                // is the right one.
+                w.walkWholeBody = lt->nullable;
                 for (auto& ss : body) {
                     w.stmt(ss.get());
-                    if (w.escaped && !w.escapedDueToReassign) break;
+                    if (w.escaped && !w.escapedDueToReassign && !w.walkWholeBody)
+                        break;
                 }
                 if (w.isCapturedCellSlot_) {
                     closureLocalCapturedCell_.insert(
@@ -49146,20 +49197,25 @@ void Emitter::collectClosureReleaseEligible(
         const sema::TypeRef* tt = ctx_.exprType(*ix->target);
         return tt && tt->headName() == "Array";
     };
-    // fix #9327: is the local declared by `s` captured by a lambda in this
-    // body? The capture machinery (cell ownership, the env destructor's
-    // content release) classifies only a NON-nullable function-typed local,
-    // so a captured nullable alias keeps the pre-fix behaviour.
-    auto isCapturedByLambda = [&](const ast::Stmt* s) -> bool {
-        ClosureEscapeWalker w{ctx_, static_cast<const void*>(s)};
-        w.scrutineeBorrowMode = true;
-        w.reassignedLocals = &assignedLocals;
-        for (auto& ss : body) {
-            w.stmt(ss.get());
-            if (w.escaped && !w.escapedDueToReassign) break;
-        }
-        return w.isCapturedCellSlot_;
-    };
+    // fix #9364 (§28.9, v0.360): the `isCapturedByLambda` EXCLUSION is
+    // GONE. #9327 kept a captured nullable alias out of the owned-alias
+    // admission because the capture machinery classified only a
+    // NON-nullable function-typed local; that classification now covers the
+    // nullable form too (collectCapturedCellClosureLocals above), so the
+    // captured alias owns its reference and the capture machinery releases
+    // it exactly once.
+    //
+    // The exclusion was also UNSOUND as a test: it broke its walk at the
+    // first escape, so a nullable alias that escaped (passed as an
+    // argument, returned on one path, stored into a field or collection)
+    // BEFORE a lambda captured it was admitted as an owned alias even though
+    // it WAS captured — the two classifications disagreed, and the reference
+    // the alias owned was then released by neither (issue #9364's
+    // addendum: 12800 B leaked over 200 iterations). With the exclusion
+    // removed, BOTH classifications answer the same question the same way:
+    // the alias owns its reference from the bind, and the capture machinery
+    // (the env destructor, or the deferred content release that replaces it
+    // when the enclosing body writes the cell) releases it exactly once.
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
         if (!s) return;
         {
@@ -49222,8 +49278,7 @@ void Emitter::collectClosureReleaseEligible(
                            (isArrayElementRead(v.init) ||
                             isBorrowedClosureCaseJoin(v.init)) &&
                            !compoundAssignedLocals.count(
-                               static_cast<const void*>(s)) &&
-                           !isCapturedByLambda(s)) {
+                               static_cast<const void*>(s))) {
                     // fix #9327 (§28.9, §28.11, v0.359): a NULLABLE function
                     // value read out of an `Array` element is a second name
                     // for the element's value, exactly as a non-nullable one
@@ -49239,9 +49294,21 @@ void Emitter::collectClosureReleaseEligible(
                     // the same way at each. A `:=` overwrite of such a local
                     // retains the new value and releases the old
                     // (ownedNullableAliasTarget); a COMPOUND overwrite
-                    // (`g ??= e;`) is a plain store and a CAPTURED local
-                    // takes the capture machinery, which classifies only a
-                    // non-nullable local, so both keep the pre-fix behaviour.
+                    // (`g ??= e;`) is a plain store, so it keeps the
+                    // pre-fix behaviour.
+                    //
+                    // fix #9364 (§28.9, v0.360): a CAPTURED such local is
+                    // admitted too (the `isCapturedByLambda` exclusion is
+                    // gone). The captured alias owns its reference from the
+                    // bind; the capture machinery releases it exactly once
+                    // (the env destructor, or the deferred content release
+                    // that replaces it when the enclosing body writes the
+                    // cell). Without the admission the captured alias held
+                    // the ARRAY's reference, so `arr.Clear()` freed the
+                    // value the alias (and the capturing closure) still
+                    // named — a heap-use-after-free (issue #9364: `var g :=
+                    // arr[0]; var h := lambda() => g!() + 1; g := arr[1];
+                    // arr.Clear();`).
                     //
                     // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): the same
                     // admission for a `case` JOIN over borrowed arms
@@ -49271,8 +49338,7 @@ void Emitter::collectClosureReleaseEligible(
                            arrayReadAssignedLocals.count(
                                static_cast<const void*>(s)) &&
                            !compoundAssignedLocals.count(
-                               static_cast<const void*>(s)) &&
-                           !isCapturedByLambda(s)) {
+                               static_cast<const void*>(s))) {
                     // fix #9327 (§28.9, §28.11, v0.359): the ASSIGNED
                     // spelling, `var g: (() -> int)? := null; … g := arr[0];`.
                     // The `null` initializer owns nothing, so the slot owns
@@ -49282,6 +49348,13 @@ void Emitter::collectClosureReleaseEligible(
                     // (ownedNullableAliasTarget), and the scope-end release
                     // gives the last one back. Admitted only for a local
                     // some `:=` assigns from an `Array` element read.
+                    //
+                    // fix #9364 (§28.9, v0.360): a CAPTURED such local is
+                    // admitted too (the `isCapturedByLambda` exclusion is
+                    // gone), for the same reason as the initialised spelling
+                    // above: the captured alias owns its reference from the
+                    // first assignment on, and the capture machinery releases
+                    // it exactly once.
                     closureAliasOwned_.insert(static_cast<const void*>(s));
                     candidates.push_back(s);
                     closureLocalCandidates_.insert(
