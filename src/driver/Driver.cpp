@@ -142,6 +142,180 @@ const char kTimePreludeSource[] =
     "  Unspecified, Utc, Local;\n"
     "end DateTimeKind;\n";
 
+// stdlib §2.15 (v0.360, #2349): the one-shot serialization facades `Json` and
+// `Binary`, "two static classes, declared in System.Serialization beside the
+// agents they wrap". Each member is DEFINED as its agent sequence ("Each member
+// constructs its format's agent with the identically-spelled arguments,
+// invokes `value.Serialize(s)` or the recognized `T.Deserialize(d)` factory —
+// a read then asserting document exhaustion — and returns the agent's
+// corresponding result accessor"), so the facades are injected as exactly that
+// Bezel source, and the agents' lowering, faults and output are the facades'
+// by construction (byte-identical output, the same fault surface).
+//
+// The write family is "ordinary generic code" (stdlib §2.15; §2.14): `value.Serialize
+// (s)` reaches ISerializable's member through the `where T: ISerializable`
+// bound (#9511). The read family is "compiler-known": `T.Deserialize(d)` is
+// admitted through an IDeserializable bound ONLY inside this prelude
+// (ExprTC's §11.8 arm, keyed on isSynthesizedPrelude), and
+// `__bezel_assert_exhausted` is the document-exhaustion assertion, which no
+// §2.14 vocabulary member spells (lowered by
+// Emitter::lowerFacadeExhaustionAssert to bz_binder_assert_exhausted). The
+// value-target `Parse` bodies also spell `__bezel_begin_document` first, which
+// arms the runtime to raise that same fault when the root object/array closes
+// (bz_binder_begin_document): a bound record result has no unwind release, so
+// the fault must reach the synthesized Deserialize while it can still reclaim
+// what it read. `ParseOwned`'s class result is an owned local and is disposed
+// on the unwind instead.
+//
+// One spelling differs from the stdlib's declaration block, and only in how
+// a stated rule is enforced: `Parse<T>` carries `where T: value, ...`, since
+// stdlib §2.15 (§2.14) says `Parse<T>` "requires an IDeserializable-conforming
+// value-type target" and "rejects a class-typed T at compile time with a
+// diagnostic directing to ParseOwned<T>". The ParseOwned direction is the
+// call-site diagnostic in checkMethodGenericConstraints. The `T` return of
+// `Parse` stays unmarked, as the stdlib spells it.
+//
+// Injected only into a unit that writes `import System.Serialization;` (the
+// facades are declared in that namespace and are not auto-imported, stdlib
+// §2.15), and shadowed by a user type of the same name like every prelude
+// (injectOnePrelude).
+const char kSerializationFacadePreludeSource[] = R"BZ(module __bezel_prelude_serialization__;
+public static class Json
+  public static method ToText<T>(value: T): string where T: ISerializable
+    using var s := new JsonSerializer();
+    value.Serialize(s);
+    return s.ToString();
+  end ToText;
+  public static method ToText<T>(value: T, options: JsonOptions): string where T: ISerializable
+    using var s := new JsonSerializer(options);
+    value.Serialize(s);
+    return s.ToString();
+  end ToText;
+  public static method ToBytes<T>(value: T): owned OwningBuffer<byte> where T: ISerializable
+    using var s := new JsonSerializer();
+    value.Serialize(s);
+    return s.ToBytes();
+  end ToBytes;
+  public static method ToBytes<T>(value: T, options: JsonOptions): owned OwningBuffer<byte> where T: ISerializable
+    using var s := new JsonSerializer(options);
+    value.Serialize(s);
+    return s.ToBytes();
+  end ToBytes;
+  public static method Parse<T>(text: string): T where T: value, IDeserializable
+    using var d := new JsonDeserializer(text);
+    d.__bezel_begin_document();
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end Parse;
+  public static method Parse<T>(text: string, options: JsonOptions): T where T: value, IDeserializable
+    using var d := new JsonDeserializer(text, options);
+    d.__bezel_begin_document();
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end Parse;
+  public static method Parse<T>(input: ReadOnlySpan<byte>): T where T: value, IDeserializable
+    using var d := new JsonDeserializer(input);
+    d.__bezel_begin_document();
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end Parse;
+  public static method Parse<T>(input: ReadOnlySpan<byte>, options: JsonOptions): T where T: value, IDeserializable
+    using var d := new JsonDeserializer(input, options);
+    d.__bezel_begin_document();
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end Parse;
+  public static method Parse<T>(input: ReadOnlyArraySpan<byte>): T where T: value, IDeserializable
+    using var d := new JsonDeserializer(input);
+    d.__bezel_begin_document();
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end Parse;
+  public static method Parse<T>(input: ReadOnlyArraySpan<byte>, options: JsonOptions): T where T: value, IDeserializable
+    using var d := new JsonDeserializer(input, options);
+    d.__bezel_begin_document();
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end Parse;
+  public static method ParseOwned<T>(text: string): owned T where T: class, IDeserializable
+    using var d := new JsonDeserializer(text);
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end ParseOwned;
+  public static method ParseOwned<T>(text: string, options: JsonOptions): owned T where T: class, IDeserializable
+    using var d := new JsonDeserializer(text, options);
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end ParseOwned;
+  public static method ParseOwned<T>(input: ReadOnlySpan<byte>): owned T where T: class, IDeserializable
+    using var d := new JsonDeserializer(input);
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end ParseOwned;
+  public static method ParseOwned<T>(input: ReadOnlySpan<byte>, options: JsonOptions): owned T where T: class, IDeserializable
+    using var d := new JsonDeserializer(input, options);
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end ParseOwned;
+  public static method ParseOwned<T>(input: ReadOnlyArraySpan<byte>): owned T where T: class, IDeserializable
+    using var d := new JsonDeserializer(input);
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end ParseOwned;
+  public static method ParseOwned<T>(input: ReadOnlyArraySpan<byte>, options: JsonOptions): owned T where T: class, IDeserializable
+    using var d := new JsonDeserializer(input, options);
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end ParseOwned;
+end Json;
+
+public static class Binary
+  public static method ToBytes<T>(value: T): owned OwningBuffer<byte> where T: ISerializable
+    using var s := new BinarySerializer();
+    value.Serialize(s);
+    return s.ToBytes();
+  end ToBytes;
+  public static method Parse<T>(input: ReadOnlySpan<byte>, ignoreUnknownFields: bool := false): T where T: value, IDeserializable
+    using var d := new BinaryDeserializer(input, ignoreUnknownFields);
+    d.__bezel_begin_document();
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end Parse;
+  public static method Parse<T>(input: ReadOnlyArraySpan<byte>, ignoreUnknownFields: bool := false): T where T: value, IDeserializable
+    using var d := new BinaryDeserializer(input, ignoreUnknownFields);
+    d.__bezel_begin_document();
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end Parse;
+  public static method ParseOwned<T>(input: ReadOnlySpan<byte>, ignoreUnknownFields: bool := false): owned T where T: class, IDeserializable
+    using var d := new BinaryDeserializer(input, ignoreUnknownFields);
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end ParseOwned;
+  public static method ParseOwned<T>(input: ReadOnlyArraySpan<byte>, ignoreUnknownFields: bool := false): owned T where T: class, IDeserializable
+    using var d := new BinaryDeserializer(input, ignoreUnknownFields);
+    var v := T.Deserialize(d);
+    d.__bezel_assert_exhausted();
+    return v;
+  end ParseOwned;
+end Binary;
+)BZ";
+
 // Parse ONE auto-imported stdlib prelude source and PREPEND its top-level
 // declarations to `unit`. The prelude sources are program-lifetime constants,
 // so the AST string_views into them stay valid for the whole compilation;
@@ -202,6 +376,22 @@ void injectStdlibPrelude(ast::SourceFile& unit) {
     injectOnePrelude(unit, ioSrc);       // stdlib §7.1/§7.2 System.IO enums
     static const std::string timeSrc(kTimePreludeSource);
     injectOnePrelude(unit, timeSrc);     // stdlib §2.5 DayOfWeek / DateTimeKind
+    // stdlib §2.15 (#2349): the Json / Binary facades, gated on the import
+    // that declares them (System.Serialization is not auto-imported).
+    bool importsSerialization = false;
+    for (const auto& imp : unit.imports) {
+        // An aliased import imports the bare names too (§2.2: an alias is
+        // "an additional *qualifier*, not a rename").
+        if (!imp || !imp->name) continue;
+        const auto& parts = imp->name->parts;
+        if (parts.size() == 2 && parts[0] == "System" &&
+            parts[1] == "Serialization")
+            importsSerialization = true;
+    }
+    if (importsSerialization) {
+        static const std::string facadeSrc(kSerializationFacadePreludeSource);
+        injectOnePrelude(unit, facadeSrc);
+    }
 }
 
 // fix #7680 (stdlib §2.5 / §7.1-§7.2, spec §2.8.3 rule 3, v0.355): make the
