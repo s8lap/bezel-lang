@@ -52063,6 +52063,34 @@ void Emitter::collectClosureReleaseEligible(
             bw.reassignedLocals = &assignedLocals;
             bw.targetAssignIsPlainStore = fb.assignBound;  // fix #8743
             bw.recordHolderMode = fb.recordHolder;  // fix #8743
+            // fix #9621 (§28.9, §27.2, v0.360): a bind of the bound local
+            // into an OWNED ALIAS (`var t := k ?? g; var u := t;`) takes a
+            // reference of its own (closureAliasOwned_: `lowerLocalDecl`
+            // retains it, and the alias's scope-end release gives it back),
+            // so it does not keep the value on the SOURCE's reference — the
+            // same reading the candidates' own walk gives such a bind
+            // (`w.ownedAliasDecls = &sourceSafeAliases`). Only an alias that
+            // does not itself hand the value to a site keeping it without a
+            // reference (sourceSafeAliases). Without it the bind read as a
+            // keep (level 2), which erased `g`'s scope-end release: the value
+            // `g` held at its scope end leaked once per iteration. The alias
+            // can still carry the value out of the frame (a return, a field
+            // store), so such a bind is reference-taking (level 1, below):
+            // `g`'s release stays armed, its capture cells are not freed
+            // with the scope.
+            bool boundIntoOwnedAlias = false;
+            if (!fb.recordHolder) {
+                bw.ownedAliasDecls = &sourceSafeAliases;
+                ClosureEscapeWalker tw{ctx_, fb.bound, &slotPolicy};
+                for (const ast::Node* al : candidates) {
+                    const void* ak = static_cast<const void*>(al);
+                    if (ak == fb.bound || !sourceSafeAliases.count(ak))
+                        continue;
+                    LocalDeclInitView av = localDeclInitView(al);
+                    if (av.init && tw.containsTargetAnywhere(av.init))
+                        boundIntoOwnedAlias = true;
+                }
+            }
             for (auto& s : body) bw.stmt(s.get());
             if (fb.recordHolder) {  // fix #8743: see recordHolder
                 fb.ownLevel = (bw.escaped || bw.mayOutliveScope_) ? 2 : 0;
@@ -52102,6 +52130,8 @@ void Emitter::collectClosureReleaseEligible(
                     (bw.isReturned_ && coalesceReturnTransfers);
                 fb.ownLevel = kept ? 2 : 1;
             }
+            if (boundIntoOwnedAlias && fb.ownLevel == 0)
+                fb.ownLevel = 1;  // fix #9621: see boundIntoOwnedAlias
         }
         std::unordered_map<const void*, int> level;
         for (bool changed = true; changed;) {
@@ -52494,6 +52524,14 @@ void Emitter::collectClosureReleaseEligible(
             for (auto& s : body)
                 if (nodeKey(s.get()) == b) declAtTop = true;
             FlowState exitSt;
+            // fix #9621 (§28.9, v0.360): for a local declared in a NESTED
+            // statement list (a loop body, a branch), the states at which
+            // its scope ends other than by leaving the method: the end of
+            // the list that declares it, and every `break` / `continue`.
+            // Its scope-end release runs there (once per iteration of an
+            // enclosing loop), so a kept own definition reaching one of them
+            // is what has to suppress it.
+            FlowState scopeExitSt;
             // fix #8824: the states at every statement boundary, any of which
             // a call that throws may leave the method from.
             FlowState unwindSt;
@@ -52626,13 +52664,16 @@ void Emitter::collectClosureReleaseEligible(
             std::function<void(const ast::Stmt*, FlowState&)> flow;
             auto flowList = [&](const std::vector<std::unique_ptr<ast::Stmt>>& v,
                                 FlowState& st) {
+                bool declaresB = false;
                 for (auto& s : v) {
                     for (FlowState* acc : tryAccs) joinInto(*acc, st);
                     joinInto(unwindSt, st);
+                    if (nodeKey(s.get()) == b) declaresB = true;
                     flow(s.get(), st);
                 }
                 for (FlowState* acc : tryAccs) joinInto(*acc, st);
                 joinInto(unwindSt, st);
+                if (declaresB) joinInto(scopeExitSt, st);  // fix #9621
             };
             auto loopFixpoint = [&](const std::vector<std::unique_ptr<ast::Stmt>>& v,
                                     FlowState& st, bool headerKeeps,
@@ -52667,7 +52708,11 @@ void Emitter::collectClosureReleaseEligible(
                 // `b := b;` passes the value into `b` itself, which the
                 // assignment below models; it keeps nothing elsewhere.
                 auto* selfAs = dynamic_cast<const ast::AssignmentStmt*>(s);
-                const bool selfPass = selfAs && selfAs->op == ":=" &&
+                // fix #9621: `b ??= b;` stores `b`'s own value (or `null`)
+                // back into `b`: the same pass, and it keeps nothing either.
+                const bool selfPass = selfAs &&
+                                      (selfAs->op == ":=" ||
+                                       selfAs->op == "??=") &&
                                       bw.isTargetIdent(selfAs->target.get()) &&
                                       bw.isTargetIdent(selfAs->value.get());
                 // A TryStmt's own kept sites are its catch guards (the
@@ -52732,6 +52777,33 @@ void Emitter::collectClosureReleaseEligible(
                                          ctx_.exprSymbol(*id))
                                    : nullptr;
                     if (!loc || !loc->decl || nodeKey(loc->decl) != b) return;
+                    // fix #9621 (§6.6, §28.9, v0.360): `b ??= e;` into a
+                    // NULLABLE local whose slot owns its reference
+                    // (closureLocalSlotOwnsRef: the `??=` store then retains
+                    // `e`, or takes a +1 producer's reference). §6.6: "`x ??=
+                    // e` assigns `e` only when `x`'s current value is null" —
+                    // so the store displaces nothing, and afterwards the slot
+                    // holds EITHER the value it held (every reaching
+                    // definition, still kept if it was) OR `e`, under a
+                    // reference that is the slot's own (an own definition,
+                    // which no donor edge accounts for). It used to make the
+                    // analysis give up (fix-forward #9365's fallback then
+                    // kept every value the local ever held). `b ??= b;` is a
+                    // self pass (selfPass) and changes nothing.
+                    if (as->op == "??=" && as->value &&
+                        closureLocalCandidates_.count(b) &&
+                        !closureLocalCapturedCell_.count(b) &&
+                        nullableOwning.count(b) &&
+                        bw.isOwningClosureLocalAssign(*as->target)) {
+                        const sema::TypeRef* bt = ctx_.exprType(*as->target);
+                        if (bt && bt->kind == sema::TypeRef::Kind::Function &&
+                            bt->nullable) {
+                            if (!st.live || selfPass) return;
+                            ownDefs.insert(sk);
+                            st.reach.insert(sk);
+                            return;
+                        }
+                    }
                     if (as->op != ":=" || !as->value ||
                         !bw.isOwningClosureLocalAssign(*as->target)) {
                         out.complete = false;
@@ -52769,6 +52841,7 @@ void Emitter::collectClosureReleaseEligible(
                     return i >= 0 && offset >= 0 ? loops[i] : nullptr;
                 };
                 if (auto* bs = dynamic_cast<const ast::BreakStmt*>(s)) {
+                    joinInto(scopeExitSt, st);  // fix #9621
                     if (LoopFrame* f = loopFrame(bs->targetLoopOffset))
                         joinInto(f->brk, st);
                     else
@@ -52777,6 +52850,7 @@ void Emitter::collectClosureReleaseEligible(
                     return;
                 }
                 if (auto* cs = dynamic_cast<const ast::ContinueStmt*>(s)) {
+                    joinInto(scopeExitSt, st);  // fix #9621
                     if (LoopFrame* f = loopFrame(cs->targetLoopOffset))
                         joinInto(f->cont, st);
                     else
@@ -52875,8 +52949,24 @@ void Emitter::collectClosureReleaseEligible(
                 if (!visited.count(nodeKey(r))) out.complete = false;
             for (const void* r : sites)
                 if (!visited.count(r)) out.complete = false;
+            // fix #9621 (§28.9, v0.360): a local declared in a NESTED list
+            // used to answer `everKeptOwn` (kept anywhere, ever), so a
+            // definition kept by `b := g;` / `var t := k ?? g;` and then
+            // overwritten (`g := lambda …;`, which keeps the displaced value
+            // alive) suppressed the scope-end release of the NEW value too:
+            // one more closure leaked per iteration of the enclosing loop.
+            // The verdict is now the one a top-level local gets, read at
+            // every point the nested scope can end: the method's exits, the
+            // end of the declaring list, and every `break` / `continue`
+            // (over-joined: a jump that stays inside the scope only keeps a
+            // reference). A declaration the flow never reached keeps the old
+            // answer.
+            FlowState nestedExitSt = exitSt;
+            joinInto(nestedExitSt, scopeExitSt);
             out.keptAtExit =
-                declAtTop ? hasOwn(exitSt.keptSince) : everKeptOwn;
+                declAtTop ? hasOwn(exitSt.keptSince)
+                : visited.count(b) ? hasOwn(nestedExitSt.keptSince)
+                                   : everKeptOwn;
             out.keptAtUnwind =
                 declAtTop ? hasOwn(unwindSt.keptSince) : everKeptOwn;
             return out;
