@@ -61,6 +61,21 @@
 // FAIL-WITHOUT. Every row here is RED on the base (r30-c1 @ a2cd4bf2e): the
 // program aborts with the heap-use-after-free above (`ran == false`). GREEN
 // with the fix.
+//
+// fix-forward #9368 (v0.360) — the two READ-ONLY rows
+// (`readonly_operator_operand_released_spec_28_9`,
+// `readonly_comparison_operands_released_spec_28_9`) are red on 2b7db3cd3
+// and green after the fix-forward: `isCalleeValueParamNonEscaping` began with
+// `dynamic_cast<const ast::MethodDecl*>`, and an operator overload's
+// declaration is an `ast::OperatorDecl` — a sibling `Member`, not a
+// `MethodDecl` — so the predicate answered "escapes" for EVERY operator
+// operand and #9368's rule degenerated into a blanket "the operand escapes".
+// That is sound (a leak, never an early release) but it leaked the caller's
+// local at every READ-ONLY operator, where the plain method-call twin (the
+// same body as a `public static` method) stayed clean — the very
+// inconsistency the rule was written to remove. The fix-forward teaches the
+// predicate (and the body walk it relies on) to accept an `ast::OperatorDecl`
+// exactly as it accepts an `ast::MethodDecl`.
 
 #include <iostream>
 #include <string>
@@ -70,6 +85,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
+using bezel::test::runAotChecked;
 using bezel::test::runAotCheckedLenient;
 
 namespace {
@@ -83,6 +99,28 @@ std::string diagnosticText(const JitResult& r) {
         out += '\n';
     }
     return out;
+}
+
+// LeakSanitizer counted nothing: 0 leaked allocations, 0 leaked bytes. LSan
+// prints a SUMMARY line only when it finds a leak, so "no summary" is 0. The
+// count is read with the harness's own parser
+// (`bezel::test::aot_detail::parseLeakSummary`), the way the neighbouring
+// leak rows read it.
+void assertNoLeak(const JitResult& r) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    const std::string text = diagnosticText(r);
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary = bezel::test::aot_detail::parseLeakSummary(
+        text, leakedBytes, leakedAllocs);
+    const unsigned long long leakedAllocations = sawSummary ? leakedAllocs : 0ull;
+    const unsigned long long leakedByteCount = sawSummary ? leakedBytes : 0ull;
+    if (sawSummary)
+        std::cout << "    [ LEAK COUNT ] " << leakedAllocations
+                  << " allocation(s) / " << leakedByteCount
+                  << " byte(s) leaked (expected 0 / 0)\n";
+    BEZEL_EXPECT_EQ(leakedAllocations, 0ull);
+    BEZEL_EXPECT_EQ(leakedByteCount, 0ull);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: LeakSanitizer") == std::string::npos);
 }
 
 // The program ran to completion: it compiled, the sanitizer leg really ran
@@ -357,6 +395,96 @@ BEZEL_TEST(operator_overload_operand_escape_9368,
         "  end Main; "
         "end Program;");
     didNotCrash(r, 0, "1200\n");
+}
+
+// The READ-ONLY operator (fix-forward #9368, §25 / §28.9, v0.360). An
+// operator overload whose body only READS its operand must not keep the
+// caller's local alive: §28.9 releases a local's runtime-managed payload
+// exactly once, at scope end, and a by-value pass that the callee provably
+// does not let outlive the call (here: the body reads `a.n.Length` and
+// returns an `int`) leaves the caller's own +1 in place.
+//
+// RED on 2b7db3cd3 (the #9368 commit): `isCalleeValueParamNonEscaping` began
+// with `dynamic_cast<const ast::MethodDecl*>`, and an operator overload's
+// declaration is an `ast::OperatorDecl` — a sibling `Member`, not a
+// `MethodDecl` — so the predicate answered "escapes" for EVERY operator
+// operand. The rule then degenerated into a blanket "the operand escapes",
+// and this program leaked its record local at every use: 7600 B / 400
+// allocations over the 200 iterations (the same body as a plain `public
+// static` method is clean on every arm).
+//
+// The oracle is the LEAK net: `runAotChecked` (LeakSanitizer ON) plus the
+// harness's own leak-count parser — 0 allocations, 0 bytes.
+BEZEL_TEST(operator_overload_operand_escape_9368,
+           readonly_operator_operand_released_spec_28_9) {
+    auto r = runAotChecked(
+        "module M; import System; import System.Collections.Generic; "
+        "public record Tag(n: string) "
+        "  public static method operator +(a: Tag, n: int): int "
+        "    => a.n.Length + n; "
+        "end Tag; "
+        "public class Program "
+        "  public static method Main() "
+        "    var i := 0; "
+        "    var total := 0; "
+        "    while i < 200 do "
+        "      do "
+        "        var s := new Tag(\"p\" + (i + 1000).ToString()); "
+        "        total := total + (s + 3); "
+        "      end; "
+        "      i := i + 1; "
+        "    end; "
+        "    Console.WriteLine(total); "
+        "  end Main; "
+        "end Program;");
+    didNotCrash(r, 0, "1600\n");
+    assertNoLeak(r);
+}
+
+// The READ-ONLY COMPARISON pair (fix-forward #9368, §25.2 / §28.9, v0.360) —
+// the `=` / `<>` overloads a record declares (§25.2: they are invoked
+// directly for `a = b` and `a <> b`, and the co-declaration rule obliges the
+// record to declare `Equals` / `GetHashCode` too). Their bodies read the two
+// operands' string fields and compare them; the operands do not outlive the
+// call, so the two record locals must still be released at scope end.
+//
+// RED on 2b7db3cd3: the same `OperatorDecl` gap — the two locals leaked their
+// payload at every comparison (15200 B / 800 allocations over the 200
+// iterations).
+//
+// The output is data-dependent on the comparison's verdict (a comparison that
+// always answered "equal" would print 4000, not 200), so the row cannot pass
+// on a program whose comparison was misread.
+BEZEL_TEST(operator_overload_operand_escape_9368,
+           readonly_comparison_operands_released_spec_28_9) {
+    auto r = runAotChecked(
+        "module M; import System; import System.Collections.Generic; "
+        "public record Tag(n: string) "
+        "  public method Equals(other: Tag): bool => n = other.n; "
+        "  public method GetHashCode(): int => 1; "
+        "  public static method operator <>(a: Tag, b: Tag): bool "
+        "    => a.n <> b.n; "
+        "  public static method operator =(a: Tag, b: Tag): bool "
+        "    => a.n = b.n; "
+        "end Tag; "
+        "public class Program "
+        "  public static method Main() "
+        "    var i := 0; "
+        "    var total := 0; "
+        "    while i < 200 do "
+        "      do "
+        "        var s := new Tag(\"p\" + (i + 1000).ToString()); "
+        "        var t := new Tag(\"q\" + (i + 2000).ToString()); "
+        "        if s = t then total := total + 10; end; "
+        "        if s <> t then total := total + 1; end; "
+        "      end; "
+        "      i := i + 1; "
+        "    end; "
+        "    Console.WriteLine(total); "
+        "  end Main; "
+        "end Program;");
+    didNotCrash(r, 0, "200\n");
+    assertNoLeak(r);
 }
 
 // THE BOUNDARY CONTROL — the plain method-call twin of the repro: the SAME

@@ -22665,18 +22665,47 @@ bool Emitter::isSynthesizedRecordValueMemberCall(const ast::CallExpr& c) {
 bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
                                              size_t paramIdx) {
     auto* md = dynamic_cast<const ast::MethodDecl*>(callee);
-    if (!md) return false;
+    // fix-forward #9368 (§25 / §28.3 / §28.9, v0.360): an OPERATOR OVERLOAD
+    // is a `public static` METHOD (§25: "Operators are declared as `public
+    // static` methods using the `operator` keyword"), so its body is the same
+    // kind of body this analysis reads — but its DECLARATION is an
+    // `ast::OperatorDecl` (a sibling `Member`, NOT a `MethodDecl`), and the
+    // MethodDecl-only dynamic_cast above answered "escapes" for EVERY
+    // operator operand. That turned #9368's rule ("the operand is a safe read
+    // only when the operator's parameter provably does not outlive the call")
+    // into a blanket "the operand escapes", so a READ-ONLY operator leaked
+    // the caller's local at every use (MEASURED on 2b7db3cd3:
+    // `operator +(a: Tag, n: int): int => a.n.Length + n` — 7600 B / 400
+    // allocations over 200 iterations; the same body as a plain `public
+    // static` method is clean). An operator carries no modifiers (grammar
+    // A.4: `public static` only), so it is never `async`, never dispatched
+    // and never an iterator — the refusals below read the method's modifiers,
+    // and for an operator they are all absent.
+    auto* od = dynamic_cast<const ast::OperatorDecl*>(callee);
+    if (!md && !od) return false;
+    // The declaration fields this analysis reads — `params`, `bodyKind`,
+    // `exprBody`, `stmts` — have the same shape on both declarations.
+    const std::vector<ast::Param>& params = md ? md->params : od->params;
+    const ast::MethodBodyKind bodyKind = md ? md->bodyKind : od->bodyKind;
+    const ast::Expr* exprBody = md ? md->exprBody.get() : od->exprBody.get();
+    const std::vector<std::unique_ptr<ast::Stmt>>& stmts =
+        md ? md->stmts : od->stmts;
     auto it = calleeValueParamNonEscape_.find(callee);
     if (it != calleeValueParamNonEscape_.end())
         return it->second.count(paramIdx) != 0;
     calleeValueParamNonEscape_[callee];  // seed: every parameter escapes
-    bool refused = containsYield(md->stmts);
+    bool refused = containsYield(stmts);
     bool dispatched = false, sealedMod = false;
-    for (auto mod : md->modifiers) {
-        if (mod == "async") refused = true;
-        if (mod == "virtual" || mod == "override" || mod == "abstract")
-            dispatched = true;
-        if (mod == "sealed") sealedMod = true;
+    // An operator carries NO modifiers (grammar A.4: `public static` only), so
+    // it is never `async`, never dispatched and never an iterator — the loop
+    // simply does not run for one.
+    if (md) {
+        for (auto mod : md->modifiers) {
+            if (mod == "async") refused = true;
+            if (mod == "virtual" || mod == "override" || mod == "abstract")
+                dispatched = true;
+            if (mod == "sealed") sealedMod = true;
+        }
     }
     if (refused || (dispatched && !sealedMod)) return false;
     auto captures = [this](const ast::LambdaExpr& lam,
@@ -22691,8 +22720,8 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
                boxedRecordArgNonEscaping(c.callee.get(), c.args, i);
     };
     std::unordered_set<size_t> nonEscape;
-    for (size_t i = 0; i < md->params.size(); ++i) {
-        const ast::Param& p = md->params[i];
+    for (size_t i = 0; i < params.size(); ++i) {
+        const ast::Param& p = params[i];
         if (!p.type || !p.modifier.empty()) continue;
         const sema::TypeRef* pt = ctx_.resolvedType(*p.type);
         if (!pt || pt->nullable || pt->kind != sema::TypeRef::Kind::Named ||
@@ -22710,10 +22739,10 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
             pt->declaration->kind != ast::TypeDeclKind::Choice)
             continue;
         ValueParamEscapeWalker w{ctx_, p.type.get(), captures, synth, onward};
-        if (md->bodyKind == ast::MethodBodyKind::Expression)
-            w.expr(md->exprBody.get());
-        else if (md->bodyKind == ast::MethodBodyKind::Block)
-            for (auto& s : md->stmts) w.stmt(s.get());
+        if (bodyKind == ast::MethodBodyKind::Expression)
+            w.expr(exprBody);
+        else if (bodyKind == ast::MethodBodyKind::Block)
+            for (auto& s : stmts) w.stmt(s.get());
         else
             continue;  // no body here: nothing proves it
         if (!w.escaped) nonEscape.insert(i);
