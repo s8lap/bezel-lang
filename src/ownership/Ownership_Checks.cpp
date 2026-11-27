@@ -24023,9 +24023,19 @@ bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
     const ast::MethodDecl* md = common::calleeMethodDecl(*call, ctx_);
     if (md) {
         if (md->returnOwned) return false;  // row 1
-        // Rows 5–6 (a bare type parameter) classify by substitution and the
-        // potential source set, not by row 4; they are not decided here.
-        if (callDeclaredReturnIsBareTypeParam(*call, *md)) return false;
+        // fix #9684 (§28.3.5 row 5, v0.360): a BARE TYPE PARAMETER declared
+        // return is classified here too — row 5, "bare type parameter `T`,
+        // non-empty potential source set: **Borrow** at class/interface
+        // substitutions", at every callee kind (an instance callee's set always
+        // holds the receiver; row 6's empty set "cannot arise" there and is
+        // rejected at a static declaration). The substitution decides, so the
+        // row is read off the call's RESULT type below: `Box<Widget>.Get(): T`
+        // is a borrow of the receiver's value, while a value or runtime-managed
+        // substitution (`Box<int>`) is not a borrow of anything an owned
+        // location could dispose, and an unsubstituted `T` inside a generic body
+        // (a null-declaration type parameter) is not classified. `owned T` is
+        // row 1 (above). `callDeclaredReturnIsBareTypeParam` no longer excludes
+        // the call. // per §28.3.5 row 5, §28.3 *Bare-type-parameter returns*
     } else {
         const sema::TypeRef* calleeTy = ctx_.exprType(*call->callee);
         if (!calleeTy || calleeTy->kind != sema::TypeRef::Kind::Function)

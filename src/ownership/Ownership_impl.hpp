@@ -6588,9 +6588,11 @@ private:
     // `producerState`, the authority the dataflow already applies to
     // `var x := m.Get();`, so a local alias of the call and the direct call
     // cannot be classified two ways. Only a user-method callee (a
-    // MethodDecl) or a function value is classified: a builtin stdlib call,
-    // an imported callee without a MethodDecl, and a bare-type-parameter
-    // return (rows 5–6) answer false. Kept OUT of `ownedArgSourceIsBorrow`
+    // MethodDecl) or a function value is classified: a builtin stdlib call
+    // and an imported callee without a MethodDecl answer false. A
+    // bare-type-parameter declared return is row 5 (fix #9684): a borrow at a
+    // class or interface substitution, read off the call's result type. Kept
+    // OUT of `ownedArgSourceIsBorrow`
     // on purpose: that classifier also feeds the `owned` RETURN and `throw`
     // sinks, whose call-result faces are tracked separately (#4009, #7147 and
     // the issues they name) — this predicate is consulted at the owned-LOCATION
