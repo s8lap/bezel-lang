@@ -10799,6 +10799,29 @@ void Emitter::emitDiscardedValueShapedTempRelease(
 // is evaluated. A temporary produced elsewhere keeps today's behaviour (the
 // receiver-position leak is a separate, still-open shape; this fix is the
 // CONDITION position of #9530 and nothing else).
+//
+// fix-forward #9530: THE SLOT IS ZERO-INITIALISED IN THE ENTRY BLOCK.
+//
+// The captured slot is the receiver's own spill, made by a BARE `entryAlloca`
+// — and a bare entry alloca is only safe for a slot whose every reader is
+// dominated by its store (#2733's discipline, restated by #9009's
+// `zeroInitEntrySlot`). The store is NOT such a dominator here: the receiver
+// expression may be the RIGHT OPERAND of a short-circuiting `and` / `or`, and
+// the lowering emits that operand's block on a path the runtime may skip —
+// `flag and Shape.Named(…).Size() > 0` with `flag = false` never evaluates
+// the operand, so the slot is never stored, and the K8.2 discharge (which
+// runs at the END of the whole condition, on the merge block both edges
+// reach) would read an UNINITIALISED slot and release a garbage string
+// pointer.
+//
+// MEASURED on the rejected commit (8ec718b5b), the reviewer's probe
+// `sc_stale_slot_v1_CRASH.bzl`: the tip aborted with "bezel: fatal:
+// refcount over-release (string) — two releases for one reference" (3 of 3
+// runs) where the base printed 190. The zero store makes the skipped edge
+// release a NULL payload — `bz_string_release` is null-safe and the walkers
+// null-guard each payload pointer — so the skipped edge discharges nothing
+// (K8.1: "a temporary whose producing subexpression never ran was never
+// produced").
 void Emitter::registerCondBoundaryValueShapedTemp(const ast::Expr* e,
                                                   llvm::Value* slot) {
     if (!e || !slot) return;
@@ -10806,13 +10829,18 @@ void Emitter::registerCondBoundaryValueShapedTemp(const ast::Expr* e,
     if (!rt) return;
     const FreshValueShapedTemp kind = classifyFreshValueShapedTemp(e, rt);
     if (kind == FreshValueShapedTemp::None) return;
+    // fix-forward #9530: the zero store dominates every use of the slot (the
+    // entry block dominates the function), so a path that never reached the
+    // receiver's own store reads a null value — see the comment above.
+    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(slot))
+        zeroInitEntrySlot(ai);
     condBoundaryTemps_.push_back({kind, slot, rt});
 }
 
 
 // fix #9530 (§28.3 K8.1 / K8.2 / §28.9, v0.360): the K8.2 discharge — release
-// every value-shaped temporary the CURRENT condition / guard evaluation
-// produced, at the END of that evaluation.
+// the value-shaped temporaries THIS boundary captured, at the END of that
+// evaluation.
 //
 // §28.3 K8.1 (v0.360): "Unbound owned temporaries are disposed at their full
 // expression's end, after their uses, in reverse production order — on the
@@ -10837,28 +10865,61 @@ void Emitter::registerCondBoundaryValueShapedTemp(const ast::Expr* e,
 // lowering made and the callee read through — and each walker NULLS the field
 // it released, so a second pass over the same slot is a no-op.
 //
+// fix-forward #9530: THE BOUNDARY IS SCOPED. Only the entries from `base` on
+// are discharged: `base` is the size of `condBoundaryTemps_` when THIS
+// boundary opened. Without that, a NESTED boundary — a pattern guard
+// evaluated as an ARGUMENT of the outer condition's own call — discharged
+// every temporary the OUTER boundary had captured, including the outer call's
+// RECEIVER, whose callee had not run yet (MEASURED on the rejected commit
+// 8ec718b5b, the reviewer's probe `nested_guard_recv.bzl`: the tip SEGV'd in
+// `bz$M.Shape$Size` on a use after release, where the base printed 200).
+//
 // THE NORMAL EDGE ONLY. The exception edge (a throw from a LATER operand of
 // the same condition, or from the callee) is left to the enclosing scope's
 // unwind pass: the temporary's payload then leaks rather than being released
 // twice — the bounded direction §28.3 states for an unproven owner.
-void Emitter::emitCondBoundaryValueShapedTempReleases() {
-    if (condBoundaryTemps_.empty()) return;
+void Emitter::emitCondBoundaryValueShapedTempReleases(std::size_t base) {
+    if (base >= condBoundaryTemps_.size()) return;
     // K8.1: "in reverse production order".
-    for (auto it = condBoundaryTemps_.rbegin(); it != condBoundaryTemps_.rend();
-         ++it) {
-        const sema::TypeRef* rt = resolveTypeParamRef(it->rt);
+    for (std::size_t i = condBoundaryTemps_.size(); i > base; --i) {
+        const CondBoundaryValueShapedTemp& t = condBoundaryTemps_[i - 1];
+        const sema::TypeRef* rt = resolveTypeParamRef(t.rt);
         if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
             continue;
         const sema::TypeSymbol* ts = rt->declaration;
-        if (it->kind == FreshValueShapedTemp::Record) {
+        if (t.kind == FreshValueShapedTemp::Record) {
             if (ts->kind != ast::TypeDeclKind::Record) continue;
-            emitRecordStringFieldReleases(it->slot, rt);
+            emitRecordStringFieldReleases(t.slot, rt);
         } else {
             if (ts->kind != ast::TypeDeclKind::Choice) continue;
-            emitChoiceStringFieldReleases(it->slot, ts);
+            emitChoiceStringFieldReleases(t.slot, ts);
         }
     }
-    condBoundaryTemps_.clear();
+    condBoundaryTemps_.resize(base);
+}
+
+
+// fix #9530 (§28.3 K8.2 / K8.1, v0.360): lower `e` as a CONDITION / GUARD
+// evaluation.
+//
+// The K8.2 boundary is OPEN while `e` lowers, so the temporaries `e`
+// produces are captured; the boundary is CLOSED (and its temporaries
+// discharged) right after, at the END of that evaluation.
+//
+// fix-forward #9530: this is the ONE place a boundary is opened, so its
+// SCOPE is uniform — the entries captured while `e` lowers are exactly the
+// ones this boundary discharges. A nested boundary inside `e` (a pattern
+// guard evaluated as an argument of the outer condition's own call) opens its
+// own scope and discharges only its own entries, leaving the outer
+// boundary's entries — the outer call's RECEIVER, whose callee has not run
+// yet — for the outer boundary.
+llvm::Value* Emitter::lowerCondBoundaryExpr(const ast::Expr& e) {
+    const std::size_t base = condBoundaryTemps_.size();
+    ++condBoundaryDepth_;
+    llvm::Value* v = lowerExpr(e);
+    --condBoundaryDepth_;
+    emitCondBoundaryValueShapedTempReleases(base);
+    return v;
 }
 
 

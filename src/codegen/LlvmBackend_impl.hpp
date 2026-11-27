@@ -27061,11 +27061,26 @@ private:
     // FREE.
     void registerCondBoundaryValueShapedTemp(const ast::Expr* e,
                                              llvm::Value* slot);
-    // fix #9530: the K8.2 discharge — release every value-shaped temporary
-    // captured during the CURRENT condition / guard evaluation, at the END of
-    // that evaluation (K8.1's "at their full expression's end, after their
-    // uses, in reverse production order").
-    void emitCondBoundaryValueShapedTempReleases();
+    // fix #9530: the K8.2 discharge, for ONE boundary — release the
+    // value-shaped temporaries captured from `base` (the size of
+    // `condBoundaryTemps_` when that boundary opened) up to the current size,
+    // at the END of that evaluation (K8.1's "at their full expression's end,
+    // after their uses, in reverse production order").
+    //
+    // fix-forward #9530: the boundary is SCOPED. `base` is what makes it so:
+    // a NESTED boundary (a pattern guard evaluated as an argument of the
+    // outer condition's own call) discharges only the temporaries it opened
+    // — never the OUTER boundary's, whose callee has not run yet.
+    void emitCondBoundaryValueShapedTempReleases(std::size_t base);
+    // fix #9530: lower `e` as a CONDITION / GUARD evaluation — the K8.2
+    // boundary is OPEN while it lowers, and the temporaries it produces are
+    // discharged at the END of THAT evaluation.
+    //
+    // fix-forward #9530: the ONE place a boundary is opened, so the scope is
+    // uniform: the temporaries captured while `e` lowers are exactly the ones
+    // this boundary discharges (the index `condBoundaryTemps_.size()` at
+    // entry), and a nested boundary inside `e` discharges only its own.
+    llvm::Value* lowerCondBoundaryExpr(const ast::Expr& e);
 
     // fix #4609 / §35.5 *The owning match* form 2 (v0.306): §35.5's OTHER
     // announcing scrutinee form — "a named owned binding under an explicit

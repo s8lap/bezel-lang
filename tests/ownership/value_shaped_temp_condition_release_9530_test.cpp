@@ -63,6 +63,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
+using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -224,6 +225,105 @@ std::string borrowedSourceProgram() {
            "end Program; ";
 }
 
+// fix-forward #9530 — the SHORT-CIRCUIT row.
+//
+// THE DEFECT the non-author review found in 8ec718b5b (r43-rev-m227-9530):
+// the captured receiver slot is a BARE `entryAlloca` — never initialised —
+// and the K8.2 discharge runs at the END of the WHOLE condition, which for
+// `flag and <temporary>` is the merge block BOTH edges reach. On the
+// short-circuit edge the right operand was never evaluated, so its slot was
+// never stored, and the discharge read an UNINITIALISED slot and released a
+// garbage string pointer.
+//
+// MEASURED on 8ec718b5b: the program aborted with "bezel: fatal: refcount
+// over-release (string) — two releases for one reference; terminating per
+// §28.9" (3 of 3 runs) where the base printed 190 and exited 0.
+//
+// The row exercises the FIRST evaluation short-circuiting over a DIRTIED
+// stack: `Dirty` leaves a `Named` choice (and its payload) on the stack, so
+// the uninitialised slot holds a plausible-looking string pointer — the
+// shape that turned the read into a double free.
+//
+// §28.3 K8.1 (v0.360): "a temporary whose producing subexpression never ran
+// was never produced" — so the skipped edge must discharge NOTHING.
+std::string shortCircuitProgram(bool secondDirtyHelper) {
+    std::string dirty =
+        "  public static method Dirty(k: int, flag: bool): int "
+        "    var total := 0; "
+        "    var x1 := k + 1; ";
+    if (secondDirtyHelper)
+        dirty += "    var x2 := k + 2; ";
+    dirty +=
+        "    var c := Shape.Named(\"zz\" + k.ToString()); "
+        "    total := total + c.Size(); "
+        "    return total; "
+        "  end Dirty; ";
+    return std::string(kShapeDecl) +
+           "public class Program " +
+           dirty +
+           "  public static method Probe(k: int, flag: bool): int "
+           "    var total := 0; "
+           "    if flag and Shape.Named(\"p\" + k.ToString()).Size() > 0 then "
+           "      total := total + 1; "
+           "    end; "
+           "    return total; "
+           "  end Probe; "
+           "  public static method Main() "
+           "    var t := 0; "
+           "    var i := 0; "
+           "    while i < 100 do "
+           "      t := t + Dirty(i, false); "
+           "      t := t + Probe(i, false); "
+           "      i := i + 1; "
+           "    end; "
+           "    Console.WriteLine(t); "
+           "  end Main; "
+           "end Program; ";
+}
+
+// fix-forward #9530 — the NESTED-BOUNDARY row.
+//
+// THE DEFECT the non-author review found in 8ec718b5b: `condBoundaryTemps_`
+// was ONE flat vector, so a NESTED boundary (a pattern guard evaluated as an
+// ARGUMENT of the outer condition's own call) discharged EVERY temporary the
+// outer boundary had captured — including the outer call's RECEIVER, whose
+// callee had not run yet. The outer call then read a released payload.
+//
+// MEASURED on 8ec718b5b (ASan): "AddressSanitizer: SEGV on unknown address
+// 0x8 ... in bz$M.Shape$Size" (a use after release), where the base printed
+// 200 and exited 0 (with only the pre-existing leak).
+//
+// §28.3 K8.1 (v0.360): a temporary is disposed "after their uses" — the outer
+// receiver's use is the outer call, which the inner boundary must not
+// precede.
+std::string nestedGuardProgram() {
+    return std::string(
+               "module M; "
+               "import System; "
+               "public choice Shape Circle(r: int), Named(n: string); "
+               "  public method Size(): int => (case this of "
+               "Named(n) => n.Length, Circle(r) => r); "
+               "  public method Plus(x: int): int => Size() + x; "
+               "end Shape; ") +
+           "public class Program "
+           "  public static method Main() "
+           "    var t := 0; "
+           "    var i := 0; "
+           "    while i < 200 do "
+           "      var s := Shape.Circle(i); "
+           "      if Shape.Named(\"p\" + (i + 1000).ToString()).Plus((case s of "
+           "          Shape.Circle(v) when "
+           "            Shape.Named(\"q\" + (i + 1000).ToString()).Size() > 0 => 1, "
+           "          _ => 0)) > 4 then "
+           "        t := t + 1; "
+           "      end; "
+           "      i := i + 1; "
+           "    end; "
+           "    Console.WriteLine(t); "
+           "  end Main; "
+           "end Program; ";
+}
+
 }  // namespace
 
 // THE REGRESSION ROW: the issue's own repro — the CONDITION of an `if`
@@ -288,4 +388,45 @@ BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
            borrowed_source_payload_not_released) {
     auto r = runAotChecked(borrowedSourceProgram());
     expectClean(r, 0, std::string("200\n5\n"));
+}
+
+// fix-forward #9530 — the SHORT-CIRCUIT row. RED on 8ec718b5b (the program
+// ABORTED with "refcount over-release (string)"), GREEN with the fix-forward.
+//
+// BOTH ORACLES: the PLAIN AOT path is the one that catches the over-release
+// (the runtime's own §28.9 over-release check aborts the program — it fires
+// in a plain build, where the stale stack bytes are still there), and the
+// CHECKED path (ASan + LSan) catches the use-after-free and the leak.
+BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
+           short_circuit_skipped_operand_no_over_release) {
+    const std::string source = shortCircuitProgram(/*secondDirtyHelper=*/false);
+    auto plain = runAot(source);
+    didNotCrash(plain, 0, std::string("390\n"));
+    auto checked = runAotChecked(source);
+    expectClean(checked, 0, std::string("390\n"));
+}
+
+// fix-forward #9530 — the SECOND short-circuit row, with a DIFFERENT dirty
+// stack (two locals in the helper), so the row does not depend on one
+// particular stale-slot layout. RED on 8ec718b5b, GREEN with the fix-forward.
+BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
+           short_circuit_skipped_operand_no_over_release_dirty) {
+    const std::string source = shortCircuitProgram(/*secondDirtyHelper=*/true);
+    auto plain = runAot(source);
+    didNotCrash(plain, 0, std::string("390\n"));
+    auto checked = runAotChecked(source);
+    expectClean(checked, 0, std::string("390\n"));
+}
+
+// fix-forward #9530 — the NESTED-BOUNDARY row: a pattern guard evaluated as
+// an ARGUMENT of the outer condition's own call. RED on 8ec718b5b (the
+// program SEGV'd in `bz$M.Shape$Size` on a use after release), GREEN with the
+// fix-forward.
+BEZEL_TEST(ownership_value_shaped_temp_condition_release_9530,
+           nested_guard_outer_receiver_not_released_early) {
+    const std::string source = nestedGuardProgram();
+    auto plain = runAot(source);
+    didNotCrash(plain, 0, std::string("200\n"));
+    auto checked = runAotChecked(source);
+    expectClean(checked, 0, std::string("200\n"));
 }

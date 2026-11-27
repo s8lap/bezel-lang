@@ -16883,10 +16883,7 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
             // value-shaped temporary produced by the guard is released at the
             // END of the guard's evaluation. See `lowerIf`'s comment (the
             // statement-position twin) for the capture and the discharge.
-            ++condBoundaryDepth_;
-            llvm::Value* g = lowerExpr(*arm.guard);
-            --condBoundaryDepth_;
-            emitCondBoundaryValueShapedTempReleases();
+            llvm::Value* g = lowerCondBoundaryExpr(*arm.guard);
             --conditionalOperandDepth_;
             if (!g) return nullptr;
             builder_.CreateCondBr(g, bodyBB, nextBB);

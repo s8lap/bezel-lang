@@ -8418,10 +8418,7 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
                 // so a value-shaped temporary produced by the guard is
                 // released at the END of the guard's evaluation. See
                 // `lowerIf`'s comment for the capture and the discharge.
-                ++condBoundaryDepth_;
-                llvm::Value* g = lowerExpr(*arm.guard);
-                --condBoundaryDepth_;
-                emitCondBoundaryValueShapedTempReleases();
+                llvm::Value* g = lowerCondBoundaryExpr(*arm.guard);
                 currentCaughtExc_ = savedGuardCaught;
                 currentCaughtName_ = savedGuardCaughtName;
                 // fix #2881: the guard is lowered; restore the enclosing unwind
@@ -9141,11 +9138,9 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
             // discharge is `emitCondBoundaryValueShapedTempReleases`
             // (LlvmBackend_Disposal.cpp); the freshness proof is #9517's
             // classifier, so a BORROW argument is never released (that would
-            // be a double free).
-            ++condBoundaryDepth_;
-            cond = lowerExpr(*br->condition);
-            --condBoundaryDepth_;
-            emitCondBoundaryValueShapedTempReleases();
+            // be a double free). `lowerCondBoundaryExpr` is the ONE place a
+            // boundary opens, so its scope is uniform (fix-forward #9530).
+            cond = lowerCondBoundaryExpr(*br->condition);
         }
         // fix #5137 (§7.11, v0.313): the §7.11 'no three-valued logic' gate at
         // if-conditions (src/sema/ExprTypecheck.cpp ~6201) admits a `bool?`
@@ -9317,10 +9312,7 @@ bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
         // accumulated once per iteration (MEASURED on this fix's base, 200
         // iterations: "7600 byte(s) leaked in 400 allocation(s)").
         // See `lowerIf`'s comment for the capture and the discharge.
-        ++condBoundaryDepth_;
-        cond = lowerExpr(*ws.condition);
-        --condBoundaryDepth_;
-        emitCondBoundaryValueShapedTempReleases();
+        cond = lowerCondBoundaryExpr(*ws.condition);
     }
     // fix #5137 (§7.11, v0.313): the §7.11 'no three-valued logic' gate at
     // while-conditions (src/sema/ExprTypecheck.cpp ~6201) admits a `bool?`
@@ -15474,13 +15466,7 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
             // value-shaped temporary produced by the guard is released at the
             // END of the guard's evaluation. See `lowerIf`'s comment for the
             // capture and the discharge.
-            llvm::Value* g = nullptr;
-            {
-                ++condBoundaryDepth_;
-                g = lowerExpr(*arm.guard);
-                --condBoundaryDepth_;
-                emitCondBoundaryValueShapedTempReleases();
-            }
+            llvm::Value* g = lowerCondBoundaryExpr(*arm.guard);
             if (!g) return false;
             builder_.CreateCondBr(g, bodyBB, nextBB);
         } else {
