@@ -16,6 +16,7 @@
 #include "common/OwnershipFacts.hpp"
 #include "lexer/Lexer.hpp"
 #include "sema/ConstFold.hpp"
+#include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
@@ -1513,6 +1514,20 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
     if (auto* meth = dynamic_cast<const sema::MethodSymbol*>(&m)) {
         out.kind = MetaMemberKind::Method;
         out.isOperator = meth->isOperator;
+        // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): ship the
+        // method's OWN store-discipline choice — the mask of the formals for
+        // which the callee-side store takes the aliased slot's own reference.
+        // The importer cannot see this module's method bodies, so it cannot
+        // work the choice out for itself; and §22.3's copy-in / copy-out
+        // bracket must mirror it exactly (§28.9: one reference in, one out) —
+        // a disagreement is a refcount soundness bug (the non-author review
+        // of 4f4a34741 measured an imported callee aborting with "refcount
+        // over-release" where the base was clean).
+        //
+        // The mask is the CODEGEN's answer (`closureRefParamStoreMask`),
+        // published on the narrow side channel while the body was emitted —
+        // the one decision, asked once, on both sides.
+        out.refParamStoreMask = refstore::maskOf(meth);
         if (auto* md = dynamic_cast<const ast::MethodDecl*>(m.decl)) {
             out.isPure = hasModifier(md->modifiers, "pure");
             out.type = convertAstType(md->returnType.get(), ctx);

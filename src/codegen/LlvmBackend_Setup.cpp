@@ -11,6 +11,7 @@
 #include "common/DisposalKind.hpp"   // §28.9/§28.12: the shared disposal anchor
 #include "common/OwnershipFacts.hpp"  // #1414 stage 4: shared ownership-facts core
 #include "sema/ConstFold.hpp"
+#include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
 #include "sema/TypeResolution.hpp"  // #2069: sema::typeArgRuntimeReified (strict oracle)
 
 // §4.4 fix #521: decimal compile-time literal parser (defined in bezel_runtime.cpp).
@@ -11644,6 +11645,21 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         ~CurrentMethodGuard() { slot = prev; }
     };
     CurrentMethodGuard methodGuard{currentMethod_, ms};
+    // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): publish this
+    // method's OWN store-discipline choice — the mask of the formals for
+    // which the callee-side store takes the aliased slot's own reference.
+    // The metadata builder ships it to the importers (§2.5 / §2.6), because
+    // a caller that cannot see this body (an IMPORTED callee) must mirror
+    // it exactly: the bracket's copy-in / write-back protocol and the
+    // callee's store must agree (§28.9: one reference in, one out), and a
+    // disagreement is a refcount soundness bug (the non-author review of
+    // 4f4a34741 measured it as REGRESSION R1).
+    //
+    // The narrow side channel carries it (`sema/RefParamStoreSummary.hpp`);
+    // a field on `sema::MethodSymbol` would rebuild every test translation
+    // unit for one bit.
+    if (ms && !ctx_.isImported(ms))
+        refstore::publish(ms, closureRefParamStoreMask(ms));
     // fix #9138 (§28.3.11, §28.3 *Factory methods and sourceless returns*,
     // v0.359): a method whose declared return does not announce an OWNED
     // result (no `owned`, and not a Task-family / iterable / owning-type head,
@@ -34143,9 +34159,18 @@ bool Emitter::lowerClosureRefParamStore(const ast::Expr& target,
     // / lowerClosureFieldStore's generic arm) is a separate one.
     const sema::TypeRef* ty = ctx_.exprType(target);
     if (!ty || ty->kind != sema::TypeRef::Kind::Function) return false;
-    // The caller-side transfer's own admission (see above): a callee it
-    // covers keeps the transfer, and the callee-side store stands down.
-    if (closureRefParamCoveredByCallerTransfer(sym)) return false;
+    // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): THE ONE PLACE decides
+    // whether this store takes the aliased slot's own reference. The caller
+    // side asks the SAME question (`closureRefParamStoreDisciplineFires`), so
+    // the two can never disagree — the disagreement the non-author review of
+    // 4f4a34741 measured as REGRESSION R1 (an imported callee) and R2 (an
+    // interface-dispatched callee).
+    {
+        sema::MethodSymbol* owner = nullptr;
+        std::size_t idx = 0;
+        if (!closureRefParamOwner(sym, &owner, &idx)) return false;
+        if (!closureRefParamStoreDisciplineFires(owner, idx)) return false;
+    }
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), slotAddr, "clrp.old");
     const bool isProducer = isPlusOneClosureProducer(valueExpr) ||
                             isUserMethodClosureReturnCall(valueExpr) ||
@@ -34158,32 +34183,28 @@ bool Emitter::lowerClosureRefParamStore(const ast::Expr& target,
 }
 
 
-// fix #9457 (§22.3 / §28.9, v0.360): does the CALLER-side transfer
-// (#9249's `recordClosureFieldRefArg` / `finishClosureFieldRefArgs`) already
-// discharge a store into this `ref` formal? It does when the callee's
-// body is a run of `x := p.G` stores — `refClosureParamStoresOnlyArgFieldBorrows`
-// is the transfer's own predicate — so the callee-side store
-// (lowerClosureRefParamStore) stands down for it and the two disciplines never
-// count one store twice.
+// fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): the method that OWNS the
+// `ref` formal `refSym`, and the formal's index in it.
 //
-// The question is asked of the METHOD DECL (not of a call site), so the answer
-// does not depend on the order in which the callee's body and its call sites
-// are lowered.
-bool Emitter::closureRefParamCoveredByCallerTransfer(sema::Symbol* refSym) {
-    // The conservative answer is "covered" (the store stands down): a wrong
-    // "not covered" would let BOTH disciplines fire for one store — the
-    // caller's transfer and the callee's store — and count the value twice
-    // (a leak) and release the displaced one twice (§28.9's over-release
-    // abort). A wrong "covered" only leaves the base behaviour in place.
-    if (!refSym) return true;
+// The owner is the method being emitted, or — for an inlined generic method
+// (`emitInlineGenericMethod`, which keeps the CALLER's `currentMethod_`) — the
+// inlined method itself. A generic method's body binds its formals per
+// instantiation, so the formal is matched by NAME and modifier when the symbol
+// pointer differs (the same two-sources rule `forwardedScopedFormalRead`
+// uses).
+//
+// The answer is needed by the CALLEE side (which formal is being stored
+// into?) and it must be the SAME question the CALLER side asks (does the
+// callee's discipline fire for THAT formal?) — so the two agree by
+// construction.
+bool Emitter::closureRefParamOwner(sema::Symbol* refSym,
+                                    sema::MethodSymbol** ownerOut,
+                                    std::size_t* idxOut) {
+    if (ownerOut) *ownerOut = nullptr;
+    if (idxOut) *idxOut = 0;
+    if (!refSym) return false;
     auto* ps = dynamic_cast<const sema::ParameterSymbol*>(refSym);
-    if (!ps) return true;
-    // The method that OWNS the formal: the method being emitted, or — for an
-    // inlined generic method (`emitInlineGenericMethod`, which keeps the
-    // CALLER's `currentMethod_`) — the inlined method itself. A generic
-    // method's body binds its formals per instantiation, so the formal is
-    // matched by NAME and modifier when the symbol pointer differs (the same
-    // two-sources rule `forwardedScopedFormalRead` uses).
+    if (!ps) return false;
     auto ownsFormal = [&](sema::MethodSymbol* m) {
         if (!m) return false;
         for (const sema::Symbol* q : m->params)
@@ -34199,15 +34220,246 @@ bool Emitter::closureRefParamCoveredByCallerTransfer(sema::Symbol* refSym) {
         ownsFormal(currentMethod_) ? currentMethod_
         : ownsFormal(currentSpecMethodSymbol_) ? currentSpecMethodSymbol_
                                                 : nullptr;
-    if (!owner) return true;
-    auto* md = dynamic_cast<const ast::MethodDecl*>(owner->decl);
-    if (!md) return true;
-    size_t idx = md->params.size();
-    for (size_t i = 0; i < md->params.size(); ++i) {
-        if (md->params[i].name == ps->name) { idx = i; break; }
+    if (!owner) return false;
+    // The formal's INDEX in the owner. The both-sources accessor
+    // (`sema::formalParamName` — the AST param's name for a local method, the
+    // reconstructed `ParameterSymbol`'s name for an imported one) answers it
+    // without casting the owner's `decl`: the cast would be a second
+    // AST-gated classification read (the imported-symbol seam #3152 counts),
+    // and the accessor reads the SAME source the declaration would.
+    const std::size_t np = sema::formalParamCount(*owner);
+    std::size_t idx = np;
+    for (std::size_t i = 0; i < np; ++i) {
+        if (sema::formalParamName(*owner, i) == ps->name) { idx = i; break; }
     }
-    if (idx == md->params.size()) return true;
-    return refClosureParamStoresOnlyArgFieldBorrows(md, idx);
+    if (idx == np) return false;
+    if (ownerOut) *ownerOut = owner;
+    if (idxOut) *idxOut = idx;
+    return true;
+}
+
+
+// fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): is this method reached
+// through a DISPATCH the caller cannot resolve statically?
+//
+// A `virtual` / `override` / `abstract` method, an INTERFACE method, and a
+// method that IMPLEMENTS an interface method may all be reached through a
+// dispatch whose target the call site cannot see: the itable slot, the
+// vtable slot. The caller of such a method cannot know what the callee's body
+// does, so it cannot mirror the callee's store discipline — and a guess that
+// is wrong is a soundness bug, not a cosmetic one (the non-author review of
+// 4f4a34741 measured it: REGRESSION R2, an interface-dispatched `ref xs[i]`
+// argument, aborts with "refcount over-release" on the tip and is clean on the
+// base).
+//
+// So for such a method the answer is "the caller cannot see the body" and the
+// callee-side discipline STANDS DOWN — the base (plain-store) behaviour, which
+// is what the pre-#9457 compiler did and what the caller-side protocol of
+// §22.3's copy-in / copy-out bracket assumes. The `virtual` / `override`
+// / `abstract` modifiers are the declaration's own; the interface-implementation
+// test asks the itable builder's own matcher (`findInterfaceImpl`), so it
+// agrees with the dispatch that will actually run.
+bool Emitter::closureRefParamDynamicallyDispatched(
+    const sema::MethodSymbol* m) {
+    if (!m) return true;
+    auto it = closureRefParamDynamicDispatch_.find(m);
+    if (it != closureRefParamDynamicDispatch_.end()) return it->second;
+    bool dyn = false;
+    // An INTERFACE method (no body of its own) — the itable names it.
+    if (m->parent && m->parent->kind == ast::TypeDeclKind::Interface) {
+        dyn = true;
+    } else {
+        for (const auto& mod : m->modifiers)
+            if (mod == "virtual" || mod == "override" || mod == "abstract") {
+                dyn = true;
+                break;
+            }
+    }
+    // A method that IMPLEMENTS an interface method: the itable of the
+    // implementing class names it, so a call through the interface runs this
+    // body — the caller of that call cannot see it.
+    if (!dyn && m->parent &&
+        m->parent->kind == ast::TypeDeclKind::Class) {
+        std::vector<const sema::TypeSymbol*> supers;
+        collectTypeAndBases(m->parent, supers);
+        for (const sema::TypeSymbol* iface : supers) {
+            if (!iface || iface->kind != ast::TypeDeclKind::Interface) continue;
+            for (sema::Symbol* mem : iface->members) {
+                auto* im = dynamic_cast<sema::MethodSymbol*>(mem);
+                if (!im || isStaticMethod(im)) continue;
+                if (findInterfaceImpl(m->parent, im) == m) {
+                    dyn = true;
+                    break;
+                }
+            }
+            if (dyn) break;
+        }
+    }
+    closureRefParamDynamicDispatch_[m] = dyn;
+    return dyn;
+}
+
+
+// fix-forward #9457 (§22.3 / §28.9, v0.360): the IMPORTED callee's recorded
+// choice — the bit the library published in its metadata (§2.5 / §2.6) and
+// the module loader read back (the narrow side channel, `sema/
+// RefParamStoreSummary.hpp`). A library compiled before this fix records
+// nothing, and that library's callee keeps the base plain store, so the base
+// protocol is the right answer for it (the importer's bracket then holds a
+// BORROW of the element's value, exactly as §22.3's copy-in prescribes).
+bool Emitter::importedClosureRefParamStoreFires(const sema::MethodSymbol* m,
+                                                 std::size_t idx) {
+    if (!m || idx >= 64) return false;
+    const std::uint64_t mask = refstore::maskOf(m);
+    return (mask >> idx) & std::uint64_t(1);
+}
+
+
+// fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): publish the LOCAL
+// methods' own store-discipline masks.
+//
+// The LIBRARY must ship its choice to its importers (§2.5 / §2.6): a caller
+// that cannot see the callee's body — an IMPORTED callee — must mirror the
+// callee's store discipline exactly, because the §22.3 copy-in / copy-out
+// bracket's retain/release depends on it (§28.9: one reference in, one out),
+// and a disagreement is a refcount soundness bug (the non-author review of
+// 4f4a34741 measured it as REGRESSION R1).
+//
+// It is published from the codegen — which owns the decision
+// (`closureRefParamStoreDisciplineFires`) — and read by the metadata
+// builder. The sweep covers EVERY local method, not only the ones whose body
+// was emitted, so a method the codegen never emitted still ships its own
+// (correct) answer.
+//
+// The narrow side channel (`sema/RefParamStoreSummary.hpp`) carries it; a
+// field on `sema::MethodSymbol` would rebuild every test translation unit.
+void Emitter::publishLocalRefParamStoreMasks() {
+    for (const auto& sym : ctx_.symbols()) {
+        auto* ms = dynamic_cast<const sema::MethodSymbol*>(sym.get());
+        if (!ms) continue;
+        // An IMPORTED method's mask is the LIBRARY's record, read back from
+        // the blob by the module loader — never this sweep's to write.
+        if (ctx_.isImported(ms)) continue;
+        refstore::publish(ms, closureRefParamStoreMask(ms));
+    }
+}
+
+
+// fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): THE ONE PLACE.
+//
+// "Does the CALLEE-side store discipline — the load-old / retain-or-transfer-
+// new / store-new / release-old discipline of `lowerClosureRefParamStore` —
+// fire for the FUNCTION-typed `ref` formal at index `idx` of method `m`?"
+//
+// WHY ONE PLACE. The discipline and the CALLER's bracket protocol must AGREE.
+// §22.3's copy-in / copy-out bracket (an indexer or property target) copies
+// the element's value into the callee's slot; the copy-in may take a
+// reference of its own and the write-back gives it back ONLY when the
+// callee's own store takes a reference of its own (§28.9: one reference in,
+// one out). The caller decides the bracket's protocol from THIS answer and
+// the callee behaves from THIS answer, so the two can never disagree.
+//
+// The shipped commit (4f4a34741) decided the bracket's protocol at the CALL
+// SITE from `currentCalleeSym_` and the callee's discipline in the CALLEE
+// BODY — two copies of the same question. They disagree exactly where the
+// caller cannot see the real body, and the non-author review measured both
+// such shapes as soundness REGRESSIONS (R1: an IMPORTED callee; R2: an
+// INTERFACE-dispatched callee): a clean-on-base program aborting with
+// "refcount over-release" on the tip.
+//
+// THE RULES (each one is a case where the caller CANNOT see the callee's real
+// body, or where the caller's own transfer already owns the store):
+//   1. the formal is a `ref` (not `out`) of FUNCTION type, read through sema's
+//      both-sources formal accessors (#3176: `formalParamModifier`,
+//      `formalParamDeclType` / `formalParamResolvedType`) — the same source
+//      `refClosureParamStoresOnlyArgFieldBorrows` reads, so the two agree; the
+//      `out` spelling's recipient discharge is #9111's family;
+//   2. the callee is LOCALLY compiled — an imported callee's choice is the
+//      LIBRARY's, and the library records it in its metadata (the
+//      `refParamStoreMask` bit), which the importer reads;
+//   3. the callee is STATICALLY dispatched — a `virtual` / `override` /
+//      `abstract` method, an interface method and a method that implements an
+//      interface method are all reachable through a dispatch the caller
+//      cannot resolve;
+//   4. the callee is not one the CALLER-side transfer of #9249 covers
+//      (`refClosureParamStoresOnlyArgFieldBorrows`) — for that shape the
+//      caller's transfer owns the store and the callee's discipline stands
+//      down, so that one store is never counted twice (§28.9).
+//
+// The answer is asked of the METHOD (not of a call site), so it does not
+// depend on the order in which the callee's body and its call sites are
+// lowered.
+bool Emitter::closureRefParamStoreDisciplineFires(const sema::MethodSymbol* m,
+                                                   std::size_t idx) {
+    if (!m) return false;
+    // The formal's arity, modifier and DECLARED type, read through sema's
+    // both-sources accessors (#3176): the AST param for a local method, the
+    // reconstructed `ParameterSymbol` for an imported one. The accessors are
+    // what the rest of the compiler reads for the same facts, so the two
+    // sides of this predicate cannot answer differently — and no `decl` cast
+    // is needed (the imported-symbol seam #3152 counts those).
+    const std::size_t np = sema::formalParamCount(*m);
+    if (idx >= np) return false;
+    // Rule 2: an imported callee's body was compiled in another module; the
+    // LIBRARY's choice is the metadata bit, not this predicate.
+    if (ctx_.isImported(m)) return false;
+    // An operator's `ref` formal is not a §22.3 alias target the discipline
+    // owns (the shipped call-site flag excluded operators too — both sides
+    // must exclude them alike).
+    if (m->isOperator) return false;
+    // Rule 1: the formal's declared modifier and type. The `out` spelling is
+    // NOT admitted (the callee's own store helper declines it too, and the
+    // two must agree).
+    if (sema::formalParamModifier(*m, idx) != "ref") return false;
+    const sema::TypeRef* pt = resolvedFormalType(m, idx);
+    if (!pt || pt->kind != sema::TypeRef::Kind::Function) return false;
+    // Rule 3: the caller must be able to see the body it mirrors.
+    if (closureRefParamDynamicallyDispatched(m)) return false;
+    // Rule 4: the caller's own transfer owns the covered shape. The
+    // declaration comes from `callableInfo` (the ONE `dynamic_cast` that
+    // answers "is this a method or an operator?" — its result is handed on,
+    // not re-derived).
+    CallableInfo ci;
+    if (!callableInfo(m, ci) || !ci.methodDecl) return false;
+    if (refClosureParamStoresOnlyArgFieldBorrows(ci.methodDecl, idx))
+        return false;
+    return true;
+}
+
+
+// fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): the RESOLVED type of
+// formal `idx` of method `m` — the both-sources answer (#3176): the imported
+// source first (`ParameterSymbol::resolvedDeclType`), then the local one (the
+// AST type node, resolved through the context).
+//
+// The caller's copy-in / copy-out bracket and the callee's own store must
+// agree on whether the formal holds a FUNCTION value (§28.3's function-typed
+// holders), and this is the ONE place that answers it — so both sides read the
+// same source and cannot drift.
+const sema::TypeRef* Emitter::resolvedFormalType(const sema::MethodSymbol* m,
+                                                  std::size_t idx) {
+    if (!m) return nullptr;
+    if (const sema::TypeRef* rt = sema::formalParamResolvedType(*m, idx))
+        return rt;
+    if (const ast::Type* dt = sema::formalParamDeclType(*m, idx))
+        return ctx_.resolvedType(*dt);
+    return nullptr;
+}
+
+
+// fix-forward #9457 (§22.3 / §28.9, v0.360): the mask of the formals for
+// which the callee-side store discipline fires — the LIBRARY's record of its
+// own choice, published for the metadata builder so that an importer can
+// mirror it (§2.5 / §2.6: the importer sees the library's exported surface,
+// not its bodies).
+std::uint64_t Emitter::closureRefParamStoreMask(const sema::MethodSymbol* m) {
+    if (!m) return 0;
+    std::uint64_t mask = 0;
+    const std::size_t np = sema::formalParamCount(*m);
+    for (std::size_t i = 0; i < np && i < 64; ++i)
+        if (closureRefParamStoreDisciplineFires(m, i))
+            mask |= (std::uint64_t(1) << i);
+    return mask;
 }
 
 

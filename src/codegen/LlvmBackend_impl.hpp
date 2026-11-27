@@ -1574,6 +1574,16 @@ public:
             for (auto& [sym, fn] : sorted) {
                 emitFunctionBody(sym, fn);
             }
+            // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): publish
+            // every local method's own store-discipline mask, so the metadata
+            // builder ships each exported method's choice to its importers.
+            // A caller that cannot see the callee's body — an IMPORTED callee
+            // — must mirror that choice exactly, and a disagreement is a
+            // refcount soundness bug (the non-author review of 4f4a34741
+            // measured it as REGRESSION R1). The sweep runs here, after every
+            // body is emitted, so it covers the methods the loop above never
+            // reached as well.
+            publishLocalRefParamStoreMasks();
         }
         emittingGenericTemplateBody_ = false;  // #817: don't leak into ctors/etc.
         // fix #4933 (§11.2 / §14.1, v0.307): after every method body exists and
@@ -5942,6 +5952,18 @@ private:
     // MethodDecl vs an OperatorDecl (an operator overload's symbol points at
     // an OperatorDecl, which has the same shape).
     struct CallableInfo {
+        // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): the AST
+        // DECLARATION itself, when it is a `MethodDecl` (null for an
+        // `OperatorDecl` — the two are different AST node types, and the
+        // #9457 discipline is a METHOD's discipline).
+        //
+        // It is carried here so a consumer that needs the declaration does
+        // NOT cast `sym->decl` again: `callableInfo` has already made the
+        // one `dynamic_cast` that answers "is this a method or an operator?",
+        // and a second copy of that question in the caller is a second
+        // AST-gated classification read (the imported-symbol seam #3152
+        // measures). The pointer is handed on, not re-derived.
+        const ast::MethodDecl* methodDecl = nullptr;
         const std::vector<ast::Param>* params = nullptr;
         const ast::Type* returnType = nullptr;
         ast::MethodBodyKind bodyKind = ast::MethodBodyKind::Abstract;
@@ -5950,12 +5972,12 @@ private:
     };
     static bool callableInfo(const sema::MethodSymbol* ms, CallableInfo& out) {
         if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
-            out = {&md->params, md->returnType.get(), md->bodyKind,
+            out = {md, &md->params, md->returnType.get(), md->bodyKind,
                    md->exprBody.get(), &md->stmts};
             return true;
         }
         if (auto* od = dynamic_cast<const ast::OperatorDecl*>(ms->decl)) {
-            out = {&od->params, od->returnType.get(), od->bodyKind,
+            out = {nullptr, &od->params, od->returnType.get(), od->bodyKind,
                    od->exprBody.get(), &od->stmts};
             return true;
         }
@@ -24105,14 +24127,71 @@ private:
                                    llvm::Value* slotAddr, llvm::Type* elemTy,
                                    llvm::Value* newVal,
                                    const ast::Expr* valueExpr);
-    // fix #9457 (§22.3 / §28.9, v0.360): does the CALLER-side transfer
-    // (#9249's `recordClosureFieldRefArg` / `finishClosureFieldRefArgs`)
-    // already discharge a store into this `ref`/`out` formal? It does for a
-    // callee whose body is a run of `x := p.G` stores
-    // (`refClosureParamStoresOnlyArgFieldBorrows` is the transfer's own
-    // predicate), and then the callee-side store stands down so the two
-    // disciplines never count one store twice.
-    bool closureRefParamCoveredByCallerTransfer(sema::Symbol* refSym);
+    // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): THE ONE PLACE.
+    //
+    // "Does the CALLEE-side store discipline — the load-old /
+    // retain-or-transfer-new / store-new / release-old discipline of
+    // `lowerClosureRefParamStore` — fire for the FUNCTION-typed `ref` formal
+    // at index `idx` of method `m`?"
+    //
+    // The discipline and the CALLER's bracket protocol must agree: §22.3's
+    // copy-in / copy-out bracket copies the element's value into the callee's
+    // slot, and the copy-in takes a reference of its own (and the write-back
+    // gives it back) ONLY when the callee's own store takes a reference of
+    // its own (§28.9: one reference in, one out). The caller decides the
+    // bracket's protocol from this answer and the callee behaves from this
+    // answer, so the two can never disagree — the disagreement the
+    // non-author review of 4f4a34741 measured as soundness REGRESSIONS (an
+    // imported callee, an interface-dispatched callee).
+    //
+    // The answer is asked of the METHOD (not of a call site), so it does not
+    // depend on the order in which the callee's body and its call sites are
+    // lowered.
+    bool closureRefParamStoreDisciplineFires(const sema::MethodSymbol* m,
+                                             std::size_t idx);
+    // fix-forward #9457: the RESOLVED type of formal `idx` of method `m` — the
+    // both-sources answer (#3176): the imported source
+    // (`ParameterSymbol::resolvedDeclType`) first, then the local one (the AST
+    // type node, resolved through the context). The caller's bracket and the
+    // callee's own store must agree on whether the formal holds a FUNCTION
+    // value (§28.3's function-typed holders), so they read this one answer.
+    const sema::TypeRef* resolvedFormalType(const sema::MethodSymbol* m,
+                                             std::size_t idx);
+    // fix-forward #9457: the mask of the formals for which the discipline
+    // fires — the LIBRARY's record of its own choice, published for the
+    // metadata builder (§2.5 / §2.6) so an importer can mirror it.
+    std::uint64_t closureRefParamStoreMask(const sema::MethodSymbol* m);
+    // fix-forward #9457: publish EVERY local method's own store-discipline
+    // mask, so the metadata builder ships each exported method's choice to
+    // its importers — a caller that cannot see the callee's body (an IMPORTED
+    // callee) must mirror the callee's store discipline exactly (§28.9: one
+    // reference in, one out), and a disagreement is a refcount soundness bug
+    // (the non-author review of 4f4a34741 measured it as REGRESSION R1).
+    void publishLocalRefParamStoreMasks();
+    // fix-forward #9457: the IMPORTED callee's recorded choice — the bit the
+    // library published in its metadata and the module loader read back (the
+    // narrow side channel, `sema/RefParamStoreSummary.hpp`). False for a
+    // library compiled before this fix (it recorded nothing) — and that
+    // library's callee keeps the base plain store, so the base protocol is
+    // the right answer for it.
+    bool importedClosureRefParamStoreFires(const sema::MethodSymbol* m,
+                                           std::size_t idx);
+    // fix-forward #9457: the method that OWNS the `ref` formal `refSym` (the
+    // method being emitted, or the inlined generic method that owns it), and
+    // the formal's index in it.
+    bool closureRefParamOwner(sema::Symbol* refSym,
+                              sema::MethodSymbol** ownerOut,
+                              std::size_t* idxOut);
+    // fix-forward #9457: is this method reachable through a dispatch the
+    // CALLER cannot resolve statically (a `virtual` / `override` / `abstract`
+    // method, an interface method, or a method that implements an interface
+    // method)? Such a callee's discipline stands down — the caller cannot
+    // mirror a body it cannot see.
+    bool closureRefParamDynamicallyDispatched(const sema::MethodSymbol* m);
+    // fix-forward #9457: the per-method cache of the answer above (the
+    // interface walk is not free, and the answer is asked per call site).
+    std::unordered_map<const sema::MethodSymbol*, bool>
+        closureRefParamDynamicDispatch_;
     // #429 / §4.6 / §28.9: the set of `var` string LocalDecl nodes whose
     // initializer is a BORROW (NOT a +1 producer) and which the escape walk
     // proved non-escaping — these are RETAINED at bind and RELEASED at scope end

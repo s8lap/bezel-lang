@@ -1018,6 +1018,35 @@ struct MetaMember {
     // a `set(owned)` setter, which takes the value over.
     bool setterTakesOwned = false;
 
+    // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360, additive within v7 —
+    // same shape as setterTakesOwned above): for a METHOD member, the mask of
+    // the formals for which the CALLEE-side store discipline fires — bit `i`
+    // set means "a store through formal `i` takes the aliased slot's own
+    // reference" (load-old / retain-or-transfer-new / store-new /
+    // release-old).
+    //
+    // It is the CROSS-MODULE half of the one decision the compiler makes
+    // about that store (`closureRefParamStoreDisciplineFires`): the importer
+    // of a library cannot see the library's method bodies, so it cannot work
+    // out whether the callee takes a reference of its own to the value it
+    // stores — and §22.3's copy-in / copy-out bracket must know, because the
+    // bracket's copy-in retains the element's value and the write-back gives
+    // that reference back ONLY when the callee's store takes a reference of
+    // its own (§28.9: one reference in, one out). A disagreement is a
+    // refcount soundness bug, not a cosmetic one: the non-author review of
+    // 4f4a34741 measured an imported callee aborting with "refcount
+    // over-release" (REGRESSION R1) where the base was clean.
+    //
+    // So the library RECORDS its own choice here and the importer reads it
+    // back onto the narrow side channel (`sema/RefParamStoreSummary.hpp`),
+    // which the codegen consults when it lowers a call to the imported
+    // method. A pre-fix blob has no 21st scalar; the reader defaults this to
+    // 0 — the base protocol, which is what a pre-fix library's callee does
+    // (its store is the plain one). NO schema bump (a pre-fix reader's
+    // `sc.size() < 20` gates never look past index 19; a current reader given
+    // an older blob reads the missing 21st as 0).
+    std::uint64_t refParamStoreMask = 0;
+
     // fix #5868 (§23.4 / §1.6, v0.334): for an Indexer member, the optional
     // identifier after the `end` keyword. Emitted only when non-empty, so a
     // module whose indexers use no `end` label is byte-identical to before this

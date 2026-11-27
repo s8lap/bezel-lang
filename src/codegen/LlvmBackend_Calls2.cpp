@@ -19153,10 +19153,30 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // (#1221's limitation), and §22.3's "exact referent
                     // type" rule means the target's own exprType already
                     // gives the correct slot type in the ordinary case.
-                    if (!v && (formalMod == "ref" || formalMod == "out"))
+                    if (!v && (formalMod == "ref" || formalMod == "out")) {
+                        // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360):
+                        // the IMPORTED callee's store discipline is the
+                        // LIBRARY's choice, and the library recorded it in
+                        // its metadata (§2.5 / §2.6) — the module loader read
+                        // it back onto the imported symbol. The bracket's
+                        // copy-in / write-back protocol must mirror it
+                        // exactly (§28.9: one reference in, one out): the
+                        // shipped commit (4f4a34741) used the BASE protocol
+                        // here while the library's own callee took the
+                        // discipline, and the callee then released the
+                        // element's borrow — "bezel: fatal: refcount
+                        // over-release (closure)", exit 134. Clean on the
+                        // base; the non-author review measured it as
+                        // REGRESSION R1.
+                        bool calleeStoreOwnsSlot = false;
+                        if (formalMod == "ref")
+                            calleeStoreOwnsSlot =
+                                importedClosureRefParamStoreFires(ms, pi);
                         v = emitAccessorRefArgCopyIn(
                             *a.value, /*paramTy=*/nullptr,
-                            /*isOut=*/formalMod == "out", accessorRefArgs);
+                            /*isOut=*/formalMod == "out", accessorRefArgs,
+                            calleeStoreOwnsSlot);
+                    }
                 } else if (auto* argLit =
                                dynamic_cast<const ast::CollectionLiteralExpr*>(
                                    a.value.get());
@@ -31442,10 +31462,22 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             if (byRef) {
                 llvm::Type* et = nullptr;
                 v = lvalueAddr(*a.value, et);
-                if (!v && (formalMod == "ref" || formalMod == "out"))
+                if (!v && (formalMod == "ref" || formalMod == "out")) {
+                    // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): the
+                    // `?.` twin of the `.` form's imported-callee bracket —
+                    // the IMPORTED callee's store discipline is the
+                    // LIBRARY's recorded choice, and the bracket's protocol
+                    // must mirror it exactly (§28.9: one reference in, one
+                    // out). See the `.` form's comment above.
+                    bool calleeStoreOwnsSlot = false;
+                    if (formalMod == "ref")
+                        calleeStoreOwnsSlot =
+                            importedClosureRefParamStoreFires(ms, pi);
                     v = emitAccessorRefArgCopyIn(
                         *a.value, /*paramTy=*/nullptr,
-                        /*isOut=*/formalMod == "out", accessorRefArgs);
+                        /*isOut=*/formalMod == "out", accessorRefArgs,
+                        calleeStoreOwnsSlot);
+                }
             } else {
                 v = lowerExpr(*a.value);
             }

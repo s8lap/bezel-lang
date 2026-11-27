@@ -20114,29 +20114,52 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                     if (const sema::TypeRef* pt =
                             ctx_.resolvedType(*params[idx].type))
                         paramTy = lowerTypeRef(pt);
-                // fix #9457 (§22.3 / §28.3 / §28.9, v0.360): does the CALLEE's
-                // own store discipline fire for this argument? It does when
-                // the callee is a LOCALLY COMPILED method (an imported
-                // callee's body was compiled elsewhere and keeps the base
-                // plain store), the formal is a `ref` of FUNCTION type (the
-                // `out` spelling is #9111's out-discharge family), and the
-                // callee is NOT one the caller-side transfer of #9249 covers
-                // (`refClosureParamStoresOnlyArgFieldBorrows` — the SAME
-                // predicate the callee's own gate uses, so the two agree).
-                // Then the copy-in slot OWNS the value it holds: the callee's
-                // store gives it the retain/release discipline, so the
-                // copy-in takes a reference of its own and the write-back
-                // gives it back.
+                // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): THE ONE
+                // PLACE decides whether the CALLEE's own store discipline
+                // fires for this argument —
+                // `closureRefParamStoreDisciplineFires` — and the callee side
+                // asks the SAME question, so the bracket's copy-in /
+                // write-back protocol and the callee's store can never
+                // disagree. The shipped commit (4f4a34741) decided the
+                // bracket's protocol at the CALL SITE and the callee's
+                // discipline in the CALLEE BODY, and the two disagreed
+                // wherever the caller could not see the real body: the
+                // non-author review measured an IMPORTED callee (R1) and an
+                // INTERFACE-dispatched callee (R2) aborting with "refcount
+                // over-release" on the tip while clean on the base.
+                //
+                // So: a LOCAL callee is asked directly (the predicate reads
+                // the callee's own declaration, so the answer does not depend
+                // on which call site asks first); an IMPORTED callee's choice
+                // is the LIBRARY's, and the library recorded it in its
+                // metadata (the `refParamStoreMask` bit) — a library compiled
+                // before this fix records nothing, and the importer then uses
+                // the base protocol, which is what that library does.
+                //
+                // The `ci.params == &params` guard is the shipped one (the
+                // callee's DECLARATION must be the one whose formal list this
+                // loop is walking): `currentCalleeSym_` is the callee of the
+                // innermost call, and a nested call inside an argument
+                // expression can leave it describing a DIFFERENT method. The
+                // guard is kept — but it no longer needs a `decl` cast:
+                // `callableInfo` has already made the one
+                // `dynamic_cast` that answers "is this a method or an
+                // operator?", and its result is handed on.
                 bool calleeStoreOwnsSlot = false;
                 if (params[idx].modifier == "ref" && paramTy &&
                     paramTy->isPointerTy()) {
                     sema::MethodSymbol* ms = currentCalleeSym_;
-                    if (ms && !ctx_.isImported(ms) && !ms->isOperator) {
-                        auto* md =
-                            dynamic_cast<const ast::MethodDecl*>(ms->decl);
-                        if (md && &md->params == &params &&
-                            !refClosureParamStoresOnlyArgFieldBorrows(md, idx))
-                            calleeStoreOwnsSlot = true;
+                    if (ms) {
+                        if (ctx_.isImported(ms)) {
+                            calleeStoreOwnsSlot =
+                                importedClosureRefParamStoreFires(ms, idx);
+                        } else {
+                            CallableInfo ci;
+                            if (callableInfo(ms, ci) && ci.params == &params)
+                                calleeStoreOwnsSlot =
+                                    closureRefParamStoreDisciplineFires(ms,
+                                                                        idx);
+                        }
                     }
                 }
                 v = emitAccessorRefArgCopyIn(

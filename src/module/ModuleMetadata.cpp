@@ -352,6 +352,12 @@ void hashMember(std::uint64_t& h, const MetaMember& m) {
     // the caller-side disposal an importer emits, so it folds like
     // accessorIsPure above.
     hashBool(h, m.setterTakesOwned);
+    // fix-forward #9457 (§22.3/§28.9/§2.8.3 rule 3): the method's
+    // store-discipline mask is part of its cross-module contract — it says
+    // what the callee does with a `ref` formal, which the importer's
+    // §22.3 copy-in / copy-out bracket must mirror — so it folds like
+    // setterTakesOwned above.
+    hashU64(h, m.refParamStoreMask);
     hashU64(h, m.contracts.size());
     for (const MetaContractRecord& c : m.contracts) hashContract(h, c);
     hashType(h, m.type);
@@ -1145,6 +1151,11 @@ void emitMember(llvm::BitstreamWriter& w, const MetaMember& m) {
         // 20th: #5209 (always emitted, ignored for non-Property/Indexer
         // members; a pre-#5209 reader never looks past index 18).
         m.setterTakesOwned ? 1u : 0u,
+        // 21st: fix-forward #9457 (always emitted; a pre-fix reader never
+        // looks past index 19). The method's own store-discipline mask — the
+        // library's record of what its callee does with a `ref` formal, which
+        // an importer must mirror (see the field's comment).
+        m.refParamStoreMask,
     };
     w.EmitRecord(REC_SCALARS, sc);
     emitString(w, m.name);
@@ -2133,6 +2144,11 @@ bool readMemberBody(Reader& r, MetaMember& m) {
     // scalars) reads `false` — a plain setter, the classification a stale
     // dependency already exhibits.
     m.setterTakesOwned = sc.size() >= 20 && sc[19] != 0;
+    // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): 21st scalar; a
+    // pre-fix blob (at most 20 scalars) reads `0` — the BASE store discipline
+    // (a plain store), which is exactly what a library compiled before this
+    // fix does, so the importer's bracket protocol matches it.
+    m.refParamStoreMask = sc.size() >= 21 ? sc[20] : std::uint64_t(0);
     if (!expectString(r, m.name)) return false;
     if (!readStringList(r, m.modifiers)) return false;
     if (!readType(r, m.type)) return false;

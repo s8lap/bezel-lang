@@ -68,11 +68,23 @@
 // family, and the `out` twin of this defect is filed with the campaign
 // label.
 
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
+#include <sys/wait.h>
+#include <vector>
 
+#include "codegen/LlvmBackend.hpp"
+#include "driver/Driver.hpp"
 #include "support/aot_support.hpp"
+#include "support/scratch_dir.hpp"
+#include "support/unique_stem.hpp"
 #include "test_harness.hpp"
 
+using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -199,6 +211,206 @@ public class Program
 end Program;
 )BZL";
 
+// fix-forward #9457 — the two REGRESSION rows the non-author review of
+// 4f4a34741 measured.
+//
+// THE REGRESSION. The shipped commit decided the §22.3 copy-in / copy-out
+// bracket's retain/release at the CALL SITE (from `currentCalleeSym_`) and
+// the callee's own store discipline in the CALLEE BODY. The two are the same
+// question asked twice, and they disagree exactly where the caller cannot see
+// the real body:
+//   * R1 — an IMPORTED callee: the caller treats the library's method as a
+//     plain store, but the library (compiled by this same compiler) DOES take
+//     the new reference and release the old one, so the callee releases the
+//     element's borrow: "bezel: fatal: refcount over-release (closure)",
+//     exit 134. Clean on the base.
+//   * R2 — an INTERFACE-dispatched callee: the caller sees the bodiless
+//     interface declaration, so it cannot know whether the implementation
+//     takes the discipline; when the implementation is the shape the
+//     caller-side transfer covers (`x := src.F`), the callee stands down and
+//     the caller's write-back releases one reference too many. Clean on the
+//     base.
+//
+// THE FIX (fix-forward #9457). ONE place decides the question —
+// `closureRefParamStoreDisciplineFires` — and BOTH sides ask it: the callee
+// asks it of the method that owns the formal, the caller asks it of the
+// callee. An IMPORTED callee's answer is the LIBRARY's, and the library
+// records it in its metadata (`refParamStoreMask`), which the importer
+// reads. A callee the caller cannot resolve statically (a `virtual` /
+// `override` / `abstract` method, an interface method, a method that
+// implements an interface method) stands down on BOTH sides — the base
+// (pre-#9457) behaviour, which is sound.
+//
+// THE ROWS.
+//   5. R1 — the cross-module shape: a LIBRARY compiled by this compiler and
+//      an APP that imports it, the app passing `ref xs[0]` (an indexer slot,
+//      §22.3's bracket) to the library's method. RED on 4f4a34741 (the
+//      over-release abort); GREEN with the fix, and leak-free.
+//   6. R2 — the interface-dispatched shape, plain AOT (the over-release
+//      abort is a runtime check, so it fires without ASan too).
+//   7. R2 — the same shape under the ASan+LSan oracle.
+//
+// The R1 row needs the two-step compile (`-c` then `--import`), so it drives
+// the driver directly (the `compileObject` / `compileFile` pair the shipping
+// `bezelc` uses) rather than the single-source AOT helper.
+
+// The LIBRARY half of R1: a class with a closure field and a static method
+// that stores a BORROW of that field into its function-typed `ref` parameter.
+// Its body is NOT a run of `x := p.G` stores (it reads the source field into
+// a local first), so the callee-side discipline fires for it — and the
+// library must say so in its metadata, because the importer cannot see this
+// body.
+const char* kR1LibSource = R"BZL(
+module ChLib9457FF1;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Util
+  public static method PutB(ref x: () -> int, src: Hold) var t := src.F; x := src.F; end PutB;
+  public static method Copy(ref x: () -> int, src: Hold) x := src.F; end Copy;
+end Util;
+)BZL";
+
+// The APP half of R1: `ref xs[0]` names an INDEXER slot, so §22.3's
+// copy-in / copy-out bracket drives it — the exact surface the shipped
+// commit's call-site flag decided, and the exact surface the review measured
+// as REGRESSION R1.
+const char* kR1AppSource = R"BZL(
+module ChApp9457FF1;
+import System;
+import ChLib9457FF1;
+public class Program
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new ChLib9457FF1.Hold(2);
+      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
+      ChLib9457FF1.Util.PutB(ref xs[0], b);
+      ChLib9457FF1.Util.Copy(ref xs[1], b);
+      sum := sum + xs[0]() + xs[1]();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// R2 — the INTERFACE-dispatched shape. Two implementations of one interface
+// method: the first is the shape the caller-side transfer of #9249 covers
+// (`x := src.F` — the callee stands down), the second is not (the callee
+// takes the discipline). The caller dispatches through the interface, so it
+// sees the BODILESS interface declaration and cannot know which
+// implementation will run — the exact disagreement the review measured as
+// REGRESSION R2.
+const char* kInterfaceDispatch = R"BZL(
+module M9457FF1;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public interface IPut
+  method Put(ref x: () -> int, src: Hold);
+end IPut;
+public class Covered : IPut
+  public method Put(ref x: () -> int, src: Hold) x := src.F; end Put;
+end Covered;
+public class Uncovered : IPut
+  public method Put(ref x: () -> int, src: Hold) var t := src.F; x := src.F; end Put;
+end Uncovered;
+public class Program
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new Hold(2);
+      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
+      var o1: IPut := new Covered();
+      var o2: IPut := new Uncovered();
+      o1.Put(ref xs[0], b);
+      o2.Put(ref xs[1], b);
+      sum := sum + xs[0]() + xs[1]();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// ── R1's cross-module build (the two-step `-c` / `--import` compile) ────────
+//
+// The library object MUST outlive the app build (a removed .o shows up as
+// "bezelc: error: cannot load module metadata from ..."), so the handles are
+// shared_ptrs whose destructors remove the files at scope end.
+struct TempFile {
+    std::string path;
+    explicit TempFile(const std::string& p) : path(p) {}
+    ~TempFile() { std::remove(path.c_str()); }
+};
+
+void writeSource(const std::string& path, const std::string& src) {
+    std::ofstream(path) << src;
+}
+
+// Compile the LIBRARY half (`-c`) and the APP half (`--import`), then run the
+// app. Returns the app's stdout; `out` is "<build failed>" when either
+// compile step failed.
+std::string runCrossModule(const std::string& libSrc, const std::string& appSrc,
+                           bool sanitize, std::string* detail) {
+    const std::filesystem::path& dir = wtScratchDir("wt-9457ff1");
+    std::string libStem = unique_stem("bezel_9457ff1lib_");
+    auto libSrcFile =
+        std::make_shared<TempFile>((dir / (libStem + "_lib.bzl")).string());
+    auto libObj =
+        std::make_shared<TempFile>((dir / (libStem + "_lib.o")).string());
+    writeSource(libSrcFile->path, libSrc);
+    {
+        bezel::Driver driver;
+        bezel::CompileResult r = driver.compileObject(libSrcFile->path,
+                                                      libObj->path);
+        if (!r.success) {
+            if (detail) *detail = "library compile failed";
+            return "<library-compile-failed>";
+        }
+    }
+    std::string appStem = unique_stem("bezel_9457ff1app_");
+    auto appSrcFile =
+        std::make_shared<TempFile>((dir / (appStem + "_app.bzl")).string());
+    auto appExe = std::make_shared<TempFile>((dir / appStem).string());
+    writeSource(appSrcFile->path, appSrc);
+    {
+        bezel::Driver driver;
+        std::vector<bezel::Dependency> deps;
+        bezel::Dependency d;
+        d.metadataPath = libObj->path;
+        d.objectPath = libObj->path;
+        deps.push_back(d);
+        bezel::codegen::CodegenOptions opts;
+        opts.sanitizeAddress = sanitize;
+        bezel::CompileResult rb =
+            driver.compileFile(appSrcFile->path, appExe->path, deps, opts);
+        if (!rb.success) {
+            if (detail) *detail = "app compile failed";
+            return "<app-compile-failed>";
+        }
+    }
+    // Run the app and capture its stdout.
+    std::string out;
+    FILE* p = popen((appExe->path + " 2>&1").c_str(), "r");
+    if (!p) return "<no-run>";
+    char buf[256];
+    while (std::size_t n = std::fread(buf, 1, sizeof(buf), p))
+        out.append(buf, n);
+    int status = pclose(p);
+    int code = (status != -1 && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+    if (code != 0) {
+        if (detail) *detail = "exit " + std::to_string(code);
+        return "<exit " + std::to_string(code) + ">";
+    }
+    return out;
+}
+
 }  // namespace
 
 // Issue #9457's own program. On r30-c1 it dies with a heap-use-after-free
@@ -231,4 +443,40 @@ BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
 BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
            summarised_callee_ref_slot_control_keeps_the_caller_transfer_spec_22_3_28_9) {
     BEZEL_EXPECT_EQ(runOut(kSummarisedCallee), "800\n");
+}
+
+// fix-forward #9457 — REGRESSION R1 (the IMPORTED callee). The library half
+// is compiled by THIS compiler (so its callee takes the store discipline)
+// and the app half imports it (so the app cannot see the library's body and
+// must mirror the library's RECORDED choice). On 4f4a34741 the app's
+// bracket used the base protocol while the library's callee took the
+// discipline: the callee released the element's borrow — "bezel: fatal:
+// refcount over-release (closure)", exit 134. Clean on the base; clean with
+// the fix (and leak-free under ASan+LSan).
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           imported_callee_ref_slot_store_discipline_mirrors_the_librarys_choice_spec_22_3_28_9) {
+    std::string detail;
+    std::string out = runCrossModule(kR1LibSource, kR1AppSource,
+                                     /*sanitize=*/true, &detail);
+    BEZEL_EXPECT_EQ(out, "800\n");
+}
+
+// fix-forward #9457 — REGRESSION R2 (the INTERFACE-dispatched callee), plain
+// AOT. The over-release abort is a RUNTIME check (§28.9), so it fires with
+// or without ASan; this row pins the plain-AOT leg.
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           interface_dispatched_ref_slot_store_stands_down_on_both_sides_plain_aot_spec_22_3_28_9) {
+    auto r = runAot(kInterfaceDispatch);
+    if (!r.ran) {
+        BEZEL_EXPECT_EQ(std::string("<did-not-run>"), std::string("<ran>"));
+        return;
+    }
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "800\n");
+}
+
+// fix-forward #9457 — REGRESSION R2 under the ASan+LSan oracle.
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           interface_dispatched_ref_slot_store_stands_down_on_both_sides_asan_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kInterfaceDispatch), "800\n");
 }

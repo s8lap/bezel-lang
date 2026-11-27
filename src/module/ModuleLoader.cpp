@@ -19,6 +19,7 @@
 #include "common/IntLiteral.hpp"
 #include "parser/Parser.hpp"
 #include "sema/ExprTypecheck.hpp"
+#include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/SymbolCollection.hpp"
@@ -1009,6 +1010,23 @@ struct Loader {
                         publishImportedDefaultRequirement(ctx, m, reqDefault);
                 }
                 m->params = convertParams(mm.params, scope);
+                // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): the
+                // LIBRARY's own store-discipline choice for this method's
+                // `ref` formals — bit `i` set means "the store through formal
+                // `i` takes the aliased slot's own reference". The importer
+                // cannot see the library's body, so it mirrors this recorded
+                // choice: §22.3's copy-in / copy-out bracket retains the
+                // element's value and gives that reference back ONLY when the
+                // callee's store takes a reference of its own (§28.9: one
+                // reference in, one out). A pre-fix library records nothing
+                // (0) — and that library's callee keeps the base plain store,
+                // so the base protocol is the right answer for it.
+                //
+                // The narrow side channel carries it from here to the codegen
+                // (`sema/RefParamStoreSummary.hpp`); a field on
+                // `sema::MethodSymbol` would rebuild every test translation
+                // unit for one bit.
+                refstore::publish(m, mm.refParamStoreMask);
                 // The method's resolved return type rides on a side table keyed
                 // by ast::Type — but an imported method has no ast::Type node.
                 // We stash it on the symbol via a dedicated map so overload
