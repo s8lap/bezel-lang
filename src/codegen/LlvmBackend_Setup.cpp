@@ -45380,6 +45380,55 @@ inline bool closureArgBindsFunctionValueCallBoundedParam(
     return true;
 }
 
+// fix #9592 (§28.9 / §28.14 / §28.3 / §28.3.5, v0.360): the ALIAS-RETURN
+// body — a BLOCK-bodied callee whose body binds the formal to a local of its
+// own and RETURNS that local (`var x := f; return x;`).
+//
+// §28.14 (v0.360) *The call-bounded default* admits "bound to locals" among
+// the uses of a call-bounded callback, so the callee's own binding of the
+// formal is legal; the RETURN is what hands the value back, and §28.3.5's
+// *Bare-type-parameter returns* row 5 admits a return path that "supplies
+// null or a borrow whose sources outlive the call — the receiver, a plain
+// source parameter, or static storage" — the formal IS a plain source
+// parameter, so the return of the alias is admitted.
+//
+// THE CALLEE KEEPS NOTHING OF THE FORMAL PAST THE CALL. The body is the
+// binding and the return and nothing else — no store, no capture, no
+// forward — and the alias local is a BORROW of the formal (§28.3.4: a local
+// bound from a borrow is a borrow; §28.1: a function-typed parameter is
+// always an unmodified borrow whose single reference belongs to the
+// caller), so the callee mints no reference of its own and the RETURNED
+// value is the CALLER's own value. MEASURED on the base (r30-c1 @
+// 8af7f548b), the specialization's whole body is `mov %rdi,%rax ; ret` — the
+// argument's own pointer, no retain and no release — so the caller's own +1
+// is the caller's to discharge at its scope end (§28.9: every function-value
+// holder releases exactly one reference).
+//
+// EVERYTHING ELSE FAILS CLOSED: a body with any other statement, an alias
+// bound from anything but the formal, a returned name that is not the
+// alias, a `using var` spelling, an alias whose declared type is not the
+// formal's own type parameter, and a callee that is async / virtual /
+// abstract / override / imported are all declined — the argument stays an
+// ESCAPE, a leak, never an early release.
+static bool aliasReturnBodyFormal(const ast::MethodDecl& md,
+                                  std::string_view* formalName,
+                                  const ast::LocalDecl** aliasDecl) {
+    if (md.stmts.size() != 2) return false;
+    const auto* ld = dynamic_cast<const ast::LocalDecl*>(md.stmts[0].get());
+    if (!ld || ld->isUsing || ld->isAwaitUsing || !ld->initializer) return false;
+    const auto* src =
+            dynamic_cast<const ast::IdentifierExpr*>(ld->initializer.get());
+    if (!src) return false;
+    const auto* ret = dynamic_cast<const ast::ReturnStmt*>(md.stmts[1].get());
+    if (!ret || !ret->value) return false;
+    const auto* rv =
+            dynamic_cast<const ast::IdentifierExpr*>(ret->value.get());
+    if (!rv || rv->name != ld->name) return false;
+    *formalName = src->name;
+    *aliasDecl = ld;
+    return true;
+}
+
 // fix #8743 (§22.2 / §14.1 / §28.9, v0.359): the argument a call hands
 // straight back as its result, or null. The callee must be a user method,
 // not async / virtual / abstract / override / imported, whose whole
@@ -45411,6 +45460,18 @@ inline bool closureArgBindsFunctionValueCallBoundedParam(
 // `bz_closure_release` was never armed and the 64 B closure cell leaked
 // (MEASURED: "SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1
 // allocation(s)" over the issue's 200 iterations).
+//
+// fix #9592 (§28.9 / §28.14 / §28.3 / §28.3.5, v0.360): the callee may also
+// hand its argument back from a BLOCK body — `var x := f; return x;`, the
+// ALIAS-RETURN shape (see `aliasReturnBodyFormal` above). The callee mints no
+// reference of its own (the alias local is a BORROW of the formal, §28.3.4 /
+// §28.1), so the returned value is the CALLER's own value and the caller's +1
+// is the caller's to discharge at its scope end (§28.9). MEASURED on the base
+// (r30-c1 @ 8af7f548b): the specialization's whole body is `mov %rdi,%rax ;
+// ret` — the argument's own pointer, no retain, no release — while the
+// caller's `main` carried ZERO `bz_closure_release` call sites, so the 64 B
+// cell leaked once per scope ("SUMMARY: AddressSanitizer: 64 byte(s) leaked in
+// 1 allocation(s)" over the issue's 200 iterations).
 inline const ast::Expr* closureIdentityCallForwardedArg(
         const sema::SemaContext& ctx, const ast::CallExpr& call) {
     if (!call.callee) return nullptr;
@@ -45420,16 +45481,30 @@ inline const ast::Expr* closureIdentityCallForwardedArg(
     // above (an imported method's body is never reconstructed, and the answer
     // for it is null: the conservative escape)
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-    if (!md || md->bodyKind != ast::MethodBodyKind::Expression ||
-        !md->exprBody || !md->returnType || md->returnOwned ||
+    if (!md || !md->returnType || md->returnOwned ||
         md->genericParams.empty())
         return nullptr;
     for (auto mod : md->modifiers)
         if (mod == "async" || mod == "virtual" || mod == "abstract" ||
             mod == "override")
             return nullptr;
-    auto* body = dynamic_cast<const ast::IdentifierExpr*>(md->exprBody.get());
-    if (!body || !body->typeArgs.empty()) return nullptr;
+    // The formal the callee hands back, by NAME: the whole body of an
+    // expression-bodied callee (`=> f`), or — fix #9592 — the formal an
+    // alias-returning block body binds and returns.
+    std::string_view returnedName;
+    const ast::LocalDecl* aliasDecl = nullptr;
+    if (md->bodyKind == ast::MethodBodyKind::Expression) {
+        auto* body =
+                dynamic_cast<const ast::IdentifierExpr*>(md->exprBody.get());
+        if (!body || !body->typeArgs.empty()) return nullptr;
+        returnedName = body->name;
+    } else if (md->bodyKind == ast::MethodBodyKind::Block) {
+        // fix #9592: the ALIAS-RETURN body.
+        if (!aliasReturnBodyFormal(*md, &returnedName, &aliasDecl))
+            return nullptr;
+    } else {
+        return nullptr;
+    }
     auto bareOwnParam = [&](const ast::Type& t) -> std::string_view {
         if (t.kind != ast::TypeKind::Named || !t.name || t.nullable ||
             t.name->parts.size() != 1 || !t.genericArgs.empty())
@@ -45440,12 +45515,18 @@ inline const ast::Expr* closureIdentityCallForwardedArg(
     };
     std::size_t pidx = md->params.size();
     for (std::size_t j = 0; j < md->params.size(); ++j)
-        if (md->params[j].name == body->name) { pidx = j; break; }
+        if (md->params[j].name == returnedName) { pidx = j; break; }
     if (pidx >= md->params.size()) return nullptr;
     const ast::Param& p = md->params[pidx];
     if (!p.modifier.empty() || !p.type) return nullptr;
     const std::string_view tp = bareOwnParam(*p.type);
     if (tp.empty() || tp != bareOwnParam(*md->returnType)) return nullptr;
+    // fix #9592: the alias local's DECLARED type, when it carries one, must be
+    // the formal's own type parameter — the alias names the SAME value, so a
+    // local declared at another type is not this shape (declined).
+    if (aliasDecl && aliasDecl->type &&
+        bareOwnParam(*aliasDecl->type) != tp)
+        return nullptr;
     if (call.args.size() != md->params.size()) return nullptr;
     for (const auto& a : call.args)
         if (!a.name.empty() || !a.modifier.empty() || a.isDiscard || !a.value)
