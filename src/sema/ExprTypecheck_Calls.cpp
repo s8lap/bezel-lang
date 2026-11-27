@@ -3333,6 +3333,101 @@ static bool isWritableByteSpanType(const TypeRef* t) {
            el->primitive == PrimitiveType::Byte;
 }
 
+// fix #1394 (stdlib §7.1, §4.14, §4.15, v0.360): the ONE-argument span
+// overloads `Stream` declares,
+//
+//   public method Read(buffer: Span<byte>): int;
+//   public method Write(buffer: ReadOnlySpan<byte>);
+//
+// checked once for every receiver that reaches them: a `FileStream`, a
+// `Stream`-typed value, and a user `Stream` subclass (§7.1 *Override points*:
+// the span overloads are "fixed base implementations over the windowed
+// forms", so a subclass that overrides only `Read`/`Write(buffer, offset,
+// count)` still has them). Codegen hands the span's (source, start, length)
+// to the byte-window entries, so the argument must be a BYTE span of the
+// right family: `Read` writes through it (a read-only view is refused), and a
+// non-`byte` span would have its storage reinterpreted as bytes.
+//
+// `Write` takes a `ReadOnlySpan<byte>`: §4.14 gives `Span<T>` no implicit
+// conversion to its read-only twin ("passing a `Span<T>` where a
+// `ReadOnlySpan<T>` is expected requires the explicit call" — `AsReadOnly()`),
+// so a writable `Span<byte>` there is refused and the diagnostic names the
+// remedy. A writable `ArraySpan<byte>` at `Write` stays admitted: whether
+// §4.15's view converts is open (#1394 Q1) and this change does not decide it.
+//
+// Returns true when the call's single argument is a compiler span, i.e. the
+// call IS the span overload; `rejected` is set when that span was reported.
+// Any other argument (unknown type, a non-span) returns false and is left to
+// the caller's ordinary path (no verdict on what this check cannot see).
+// `owner` names the receiver in the diagnostic.
+static bool checkStreamSpanOverloadArg(SemaContext& ctx,
+                                       const ast::CallExpr& ce,
+                                       std::string_view owner,
+                                       std::string_view m, bool& rejected) {
+    rejected = false;
+    if ((m != "Read" && m != "Write") || ce.args.size() != 1 ||
+        !ce.args[0].value || ce.args[0].isDiscard)
+        return false;
+    const TypeRef* at = ctx.exprType(*ce.args[0].value);
+    if (!at || at->kind != TypeRef::Kind::Named || at->declaration)
+        return false;
+    const auto hn = at->headName();
+    const bool spanHead = hn == "Span" || hn == "ArraySpan" ||
+                          hn == "ReadOnlySpan" || hn == "ReadOnlyArraySpan";
+    if (!spanHead) return false;
+    const bool writable = hn == "Span" || hn == "ArraySpan";
+    const bool byteEl = at->genericArgs.size() == 1 && at->genericArgs[0] &&
+                        at->genericArgs[0]->kind == TypeRef::Kind::Primitive &&
+                        at->genericArgs[0]->primitive == PrimitiveType::Byte;
+    if (!byteEl || (m == "Read" && !writable)) {
+        ctx.diagnostics().report(
+            Severity::Error, ce.args[0].value->span.begin,
+            std::string("`") + std::string(owner) + "." + std::string(m) +
+            "` takes " +
+            (m == "Read" ? "a writable `Span<byte>` (or `ArraySpan<byte>`)"
+                         : "a `ReadOnlySpan<byte>` "
+                           "(or `ReadOnlyArraySpan<byte>`)") +
+            " as its one-argument span form, not " +
+            (byteEl ? "the read-only `" : "a non-`byte` `") +
+            std::string(hn) +
+            "` (stdlib \xC2\xA7""7.1, v0.360; fix #1394)");
+        rejected = true;
+        return true;
+    }
+    if (m == "Write" && hn == "Span") {
+        ctx.diagnostics().report(
+            Severity::Error, ce.args[0].value->span.begin,
+            std::string("`") + std::string(owner) +
+            ".Write` takes a `ReadOnlySpan<byte>` as its one-argument span "
+            "form, not the writable `Span<byte>`: a `Span<T>` does not "
+            "convert implicitly to `ReadOnlySpan<T>`, so pass "
+            "`.AsReadOnly()` (stdlib \xC2\xA7""4.14, \xC2\xA7""7.1, v0.360; "
+            "fix #1394)");
+        rejected = true;
+    }
+    return true;
+}
+
+// fix #1394 (stdlib §1 *Extensibility*, §7.1, v0.360): does the user type
+// `root` derive, directly or through other user types, from the built-in
+// `Stream`? `Stream` has no TypeSymbol, so it is recorded on the deriving
+// class's `nonSymbolBaseRefs` (the `typeReachesBuiltinTextWriter` walk).
+static bool typeReachesBuiltinStream(const TypeSymbol* root) {
+    std::vector<const TypeSymbol*> work{root};
+    std::unordered_set<const TypeSymbol*> seen;
+    while (!work.empty() && seen.size() < 256) {
+        const TypeSymbol* ts = work.back();
+        work.pop_back();
+        if (!ts || !seen.insert(ts).second) continue;
+        for (const TypeRef* br : nonSymbolBaseRefsOf(ts))
+            if (br && br->kind == TypeRef::Kind::Named && !br->declaration &&
+                br->headName() == "Stream")
+                return true;
+        for (const TypeSymbol* b : ts->baseTypes) work.push_back(b);
+    }
+    return false;
+}
+
 static const ast::Expr* callReceiverTarget(const ast::CallExpr& ce) {
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get()))
         return ma->target.get();
@@ -21253,62 +21348,35 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // stdlib §7.1/§7.2 / issue #645: FileStream instance
                     // methods. FileStream has no user TypeDecl, so nothing else
                     // types these calls.
+                    // fix #1394 (stdlib §7.1, v0.360): a `Stream`-typed
+                    // receiver reaches the same `Read`/`Write` surface — the
+                    // abstract windowed forms and the span overloads §7.1
+                    // declares — and codegen dispatches it on the dynamic
+                    // stream (a `FileStream` or a user subclass's override).
+                    // Only `Read`/`Write` are typed for `Stream` here; its
+                    // other members (`Flush`, `Seek`, `Length`, `ReadAll`, the
+                    // async forms) still reach the backstop that cites #1394.
+                    if (colName == "Stream" && (m == "Read" || m == "Write")) {
+                        bool rejected = false;
+                        (void)checkStreamSpanOverloadArg(ctx_, ce, "Stream", m,
+                                                         rejected);
+                        if (rejected) return;
+                        // §7.1: both Read forms → int (bytes read).
+                        if (m == "Read")
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Int));
+                        // Write → unit (left untyped).
+                    }
                     if (colName == "FileStream") {
                         // fix #1394 (stdlib §7.1, v0.357): the ONE-argument
                         // forms are the span overloads
                         // `Read(buffer: Span<byte>): int` and
-                        // `Write(buffer: ReadOnlySpan<byte>)`. Codegen lowers
-                        // the span's (source, start, length) straight into
-                        // the byte-window runtime entries, so the argument
-                        // must be a BYTE span of the right family or the call
-                        // would reinterpret another element type's storage as
-                        // bytes (a `Span<int>`) or write through a read-only
-                        // view (a `ReadOnlySpan<byte>` at `Read`). A writable
-                        // `Span<byte>`/`ArraySpan<byte>` is admitted at
-                        // `Write` too: it converts to its read-only twin
-                        // (stdlib §4.14/§4.15). An argument whose static type
-                        // is unknown or not a builtin span is left to the
-                        // backstop (no verdict on what this check cannot see).
-                        if ((m == "Read" || m == "Write") &&
-                            ce.args.size() == 1 && ce.args[0].value &&
-                            !ce.args[0].isDiscard) {
-                            const TypeRef* at = ctx_.exprType(*ce.args[0].value);
-                            if (at && at->kind == TypeRef::Kind::Named &&
-                                !at->declaration) {
-                                const auto hn = at->headName();
-                                const bool spanHead =
-                                    hn == "Span" || hn == "ArraySpan" ||
-                                    hn == "ReadOnlySpan" ||
-                                    hn == "ReadOnlyArraySpan";
-                                const bool writable =
-                                    hn == "Span" || hn == "ArraySpan";
-                                const bool byteEl =
-                                    at->genericArgs.size() == 1 &&
-                                    at->genericArgs[0] &&
-                                    at->genericArgs[0]->kind ==
-                                        TypeRef::Kind::Primitive &&
-                                    at->genericArgs[0]->primitive == P::Byte;
-                                if (spanHead && (!byteEl ||
-                                        (m == "Read" && !writable))) {
-                                    ctx_.diagnostics().report(
-                                        Severity::Error,
-                                        ce.args[0].value->span.begin,
-                                        std::string("`FileStream.") +
-                                        std::string(m) + "` takes " +
-                                        (m == "Read"
-                                            ? "a writable `Span<byte>` "
-                                              "(or `ArraySpan<byte>`)"
-                                            : "a `ReadOnlySpan<byte>` "
-                                              "(or `ReadOnlyArraySpan<byte>`)") +
-                                        " as its one-argument span form, not " +
-                                        (byteEl ? "the read-only `" : "a non-`byte` `") +
-                                        std::string(hn) +
-                                        "` (stdlib \xC2\xA7""7.1, v0.357; "
-                                        "fix #1394)");
-                                    return;
-                                }
-                            }
-                        }
+                        // `Write(buffer: ReadOnlySpan<byte>)` it inherits from
+                        // `Stream` (§7.2 *Stream operations*); the argument
+                        // rules are `checkStreamSpanOverloadArg`'s.
+                        bool rejected = false;
+                        (void)checkStreamSpanOverloadArg(ctx_, ce, "FileStream",
+                                                         m, rejected);
+                        if (rejected) return;
                         // §7.1: Read(buffer, offset, count) → int (bytes read).
                         if (m == "Read")
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Int));
@@ -26479,6 +26547,30 @@ void ExprTC::checkCallArity(
     }
     if (!md || !ms->parent) {
         return;
+    }
+    // fix #1394 (stdlib §7.1 *Override points*, §1 *Extensibility*, v0.360): a
+    // user `Stream` subclass inherits the span overloads `Read(Span<byte>)` /
+    // `Write(ReadOnlySpan<byte>)` — "fixed base implementations over the
+    // windowed forms", which it does not (and need not) declare. `Stream` has
+    // no TypeSymbol, so its declared members are not in the overload set, and
+    // a one-argument span call resolved to the user's windowed override and
+    // drew "required parameter `offset` is not supplied". When the class
+    // declares no one-parameter overload of its own, a one-argument span call
+    // IS the inherited span overload: check its argument (the rules every
+    // `Stream` receiver shares) and skip the windowed form's arity check.
+    // Codegen recognises the same shape (`tryLowerBuiltinClassCall`).
+    if (ce.args.size() == 1 && (ms->name == "Read" || ms->name == "Write") &&
+        dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get()) &&
+        typeReachesBuiltinStream(ms->parent)) {
+        std::vector<MethodSymbol*> ovs;
+        collectHierarchyOverloads(ms->parent, ms->name, ovs);
+        bool userOneParam = false;
+        for (MethodSymbol* o : ovs)
+            if (o && sema::formalParamCount(*o) == 1) userOneParam = true;
+        bool rejected = false;
+        if (!userOneParam &&
+            checkStreamSpanOverloadArg(ctx_, ce, "Stream", ms->name, rejected))
+            return;
     }
     // §22.3 (#1756): pass the call's receiver as classTarget (and ms->parent as
     // classParent) so checkArgsAgainstParams's ref/out exact-type check can run
