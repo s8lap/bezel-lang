@@ -21993,6 +21993,15 @@ struct ValueParamEscapeWalker {
         lambdaCaptures;
     std::function<bool(const ast::CallExpr&)> synthesizedValueCall;
     std::function<bool(const ast::CallExpr&, size_t)> argNonEscaping;
+    // fix #9587 (§25 / §28.3 / §28.9, v0.360): the hook the walk's OPERATOR
+    // arm consults — the Emitter's `userOperatorOperandNonEscaping`: is the
+    // OPERAND at `paramIdx` of the user operator overload `opm` a
+    // call-bounded read, i.e. does the operator's own parameter at that
+    // position provably not outlive the call? §25 declares an operator
+    // overload a `public static` method, so its operands are by-value CALL
+    // ARGUMENTS (§28.3) — exactly the arguments the plain call above admits.
+    std::function<bool(const sema::MethodSymbol*, size_t)>
+        operatorArgNonEscaping;
     bool escaped = false;
     int lambdaDepth = 0;
     // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY mode
@@ -22509,10 +22518,48 @@ struct ValueParamEscapeWalker {
             const bool reads = b->op == "+" || b->op == "=" || b->op == "<>" ||
                                b->op == "<" || b->op == "<=" ||
                                b->op == ">" || b->op == ">=";
-            bool userOperator = false;
-            if (auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*b)))
-                userOperator = ms->isOperator;
-            if (reads && !userOperator) {
+            auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*b));
+            const bool userOperator = ms && ms->isOperator;
+            if (userOperator) {
+                // fix #9587 (§25 / §28.3 / §28.9, v0.360): a USER OPERATOR
+                // OVERLOAD is a `public static` METHOD (§25: "Operators are
+                // declared as `public static` methods using the `operator`
+                // keyword"), so `a + b` at such an overload is a CALL: its
+                // operands are passed exactly like arguments to a method
+                // (§28.3), by value, and a by-value pass retains nothing
+                // (§9.7 / §35.4). The operand's verdict is therefore the
+                // ORDINARY call argument's verdict — the one the CallExpr arm
+                // above admits through `argNonEscaping` — read through the
+                // same callee-side analysis (`isCalleeValueParamNonEscaping`).
+                // It is the rule the CALLER side already applies to an operator
+                // operand (`StringEscapeWalker::operatorOperandSafe`, #9368);
+                // this arm makes the callee side say the same thing.
+                //
+                // Before this the operand fell to the generic `expr()` below,
+                // where a bare parameter identifier is an ESCAPE — so the
+                // walk's operator-in-body arm was stricter than its call arm
+                // and a READ-ONLY operator whose body applies ANOTHER user
+                // operator to its parameter kept the caller's operand payload
+                // alive (issue #9587: `transitive_op_ro` leaked 15200 B over
+                // 200 iterations while the plain-method twin was clean).
+                //
+                // The gates are the plain call arm's (`plainLocalUserCallee`)
+                // and the caller-side operator arm's (`operatorOperandSafe`):
+                // an imported operator (its body is not compiled here), an
+                // operator declared on an INTERFACE (dispatched, §12.1, to an
+                // implementation whose body is not this one), a generic
+                // operator and a non-plain parameter all answer "escapes" —
+                // the leak direction, never an early release.
+                const ast::Expr* ops[2] = {b->left.get(), b->right.get()};
+                for (size_t i = 0; i < 2; ++i) {
+                    if (lambdaDepth == 0 && operatorArgNonEscaping && ops[i] &&
+                        isTarget(ops[i]) && operatorArgNonEscaping(ms, i))
+                        continue;
+                    expr(ops[i]);
+                }
+                return;
+            }
+            if (reads) {
                 stringReadPos(b->left.get());
                 stringReadPos(b->right.get());
             } else {
@@ -22577,6 +22624,19 @@ struct ValueParamEscapeWalker {
             return;
         }
         if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
+            // fix #9587 (§25 / §28.3 / §28.9, v0.360): the UNARY spelling of
+            // the operator arm above — a unary user operator overload takes
+            // one operand, and §25 makes it a `public static` method, so that
+            // operand is a by-value call argument (§28.3) with the ordinary
+            // call argument's verdict. The gates are the same ones.
+            auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*u));
+            if (ms && ms->isOperator) {
+                if (!(lambdaDepth == 0 && operatorArgNonEscaping &&
+                      u->operand.get() && isTarget(u->operand.get()) &&
+                      operatorArgNonEscaping(ms, 0)))
+                    expr(u->operand.get());
+                return;
+            }
             expr(u->operand.get());
             return;
         }
@@ -22902,6 +22962,12 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         return valueArgToUserCallNonEscaping(c.callee.get(), c.args, i) ||
                boxedRecordArgNonEscaping(c.callee.get(), c.args, i);
     };
+    // fix #9587 (§25 / §28.3 / §28.9, v0.360): the OPERATOR arm's hook — a
+    // user operator's operand is a by-value call argument (§25 / §28.3), so
+    // its verdict is the ordinary call argument's verdict.
+    auto opOnward = [this](const sema::MethodSymbol* opm, size_t i) {
+        return userOperatorOperandNonEscaping(opm, i);
+    };
     std::unordered_set<size_t> nonEscape;
     for (size_t i = 0; i < params.size(); ++i) {
         const ast::Param& p = params[i];
@@ -22936,7 +23002,8 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
                 pt->declaration->kind != ast::TypeDeclKind::Choice)
                 continue;
         }
-        ValueParamEscapeWalker w{ctx_, p.type.get(), captures, synth, onward};
+        ValueParamEscapeWalker w{ctx_, p.type.get(), captures, synth, onward,
+                                 opOnward};
         w.dictEntryMode = dictEntryParam;
         if (bodyKind == ast::MethodBodyKind::Expression)
             w.expr(exprBody);
@@ -23011,6 +23078,14 @@ bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
             ValueParamEscapeWalker w{ctx_, nullptr, nullptr, nullptr, nullptr};
             w.trackReceiver = true;
             w.receiverOwner = ms->parent;
+            // fix #9587 (§25 / §28.3 / §28.9, v0.360): the OPERATOR arm's
+            // hook — a user operator's operand is a by-value call argument
+            // (§25 / §28.3), so its verdict is the ordinary call argument's
+            // verdict.
+            w.operatorArgNonEscaping = [this](const sema::MethodSymbol* opm,
+                                              size_t i) {
+                return userOperatorOperandNonEscaping(opm, i);
+            };
             w.receiverMethodNonEscaping = [this](const sema::MethodSymbol* m) {
                 return isCalleeValueReceiverNonEscaping(m);
             };
@@ -23075,6 +23150,48 @@ bool Emitter::valueArgToUserCallNonEscaping(
 }
 
 
+// fix #9587 (§25 / §28.3 / §28.9, v0.360): is the OPERAND at `paramIdx` of
+// the user operator overload `opm` a call-bounded read — i.e. does the
+// operator's own parameter at that position provably not outlive the call?
+//
+// §25 declares an operator overload a `public static` METHOD, so `a + b` at
+// such an overload is a CALL: the operands are passed exactly like arguments
+// to a method (§28.3), by value, and a by-value pass retains nothing (§9.7 /
+// §35.4) — the callee's copy SHARES the caller's +1. The verdict is
+// therefore the ORDINARY call argument's verdict, read through the same
+// callee-side analysis (`isCalleeValueParamNonEscaping`) — the rule the
+// CALLER side already applies to an operator operand
+// (`StringEscapeWalker::operatorOperandSafe`, #9368).
+//
+// The gates mirror `plainLocalUserCallee`'s (the ordinary CALL arm) and the
+// caller-side operator arm's:
+//   * the symbol must be an OPERATOR with a LOCAL declaration — an imported
+//     operator's body is not compiled here, so nothing proves its parameter
+//     does not outlive the call;
+//   * the operator must not be declared on an INTERFACE — such an operator is
+//     DISPATCHED (§12.1) to an implementation whose body is not this one;
+//   * the operator must not declare its OWN type parameters (the analysis
+//     reads the declared parameter type, and an unspecialized body proves
+//     nothing about a specialized one);
+//   * the parameter at `paramIdx` must be PLAIN (an `owned` parameter is
+//     consumed into the callee; an `out`/`ref` one is a slot, not a pass).
+// A value-shaped parameter is what the callee-side analysis answers; every
+// other parameter type answers "escapes" there, which is the safe direction.
+bool Emitter::userOperatorOperandNonEscaping(const sema::MethodSymbol* opm,
+                                             std::size_t paramIdx) {
+    if (!opm || !opm->isOperator) return false;
+    auto* callee = dynamic_cast<const ast::Member*>(opm->decl);
+    if (!callee || ctx_.isImported(opm)) return false;
+    if (opm->parent && opm->parent->kind == ast::TypeDeclKind::Interface)
+        return false;
+    if (!opm->genericParams.empty()) return false;
+    if (paramIdx >= opm->params.size()) return false;
+    auto* ps = dynamic_cast<sema::ParameterSymbol*>(opm->params[paramIdx]);
+    if (!ps || !ps->modifier.empty()) return false;
+    return isCalleeValueParamNonEscaping(callee, paramIdx);
+}
+
+
 // fix #5855 (§8.6 / §9.7 / §28.3, v0.357): a record argument BOXED into a
 // non-generic callee's `Object`/interface parameter that the #2952 summary
 // proves non-escaping (the relaxation #5853 gave the record-call-result
@@ -23113,7 +23230,10 @@ bool Emitter::recordLocalStrictlyCallBounded(
         return valueArgToUserCallNonEscaping(c.callee.get(), c.args, i) ||
                boxedRecordArgNonEscaping(c.callee.get(), c.args, i);
     };
-    ValueParamEscapeWalker w{ctx_, nullptr, captures, synth, onward};
+    ValueParamEscapeWalker w{ctx_, nullptr, captures, synth, onward,
+                             [this](const sema::MethodSymbol* opm, size_t i) {
+                                 return userOperatorOperandNonEscaping(opm, i);
+                             }};
     w.targetLocalDecl = ld;
     for (auto& s : body) {
         w.stmt(s.get());

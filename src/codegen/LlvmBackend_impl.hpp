@@ -14559,6 +14559,14 @@ private:
     bool valueArgToUserCallNonEscaping(
         const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
         std::size_t i);
+    // fix #9587 (§25 / §28.3 / §28.9, v0.360): is the OPERAND at `paramIdx`
+    // of the user operator overload `opm` a call-bounded read — i.e. does the
+    // operator's own parameter at that position provably not outlive the
+    // call? §25: an operator overload is a `public static` method, so its
+    // operands are by-value call arguments (§28.3), and the verdict is the
+    // ordinary call argument's verdict (`isCalleeValueParamNonEscaping`).
+    bool userOperatorOperandNonEscaping(const sema::MethodSymbol* opm,
+                                         std::size_t paramIdx);
     // fix #6149 (§8.6 / §14.1 / §28.3, v0.357): a box argument the callee
     // provably does not let outlive the call, for a generic callee answered
     // for this call's instantiation.
