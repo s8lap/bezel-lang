@@ -20882,7 +20882,7 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                 // for the producer question — see the call-bounded arm's own
                 // note.
                 if (!argExprs[ai] ||
-                    !isPlusOneClosureProducerPeelingBang(argExprs[ai]))
+                    !isClosureArgTemporaryPeelingBang(argExprs[ai]))
                     continue;
                 const std::size_t pi = ai - (args.size() - mdIt->params.size());
                 if (pi >= mdIt->params.size()) continue;
@@ -21479,7 +21479,7 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                 // own per-arm retain was stranded: issue #9479, 12800 B /
                 // 200 allocations over 200 iterations).
                 if (!argExprs[ai] ||
-                    !isPlusOneClosureProducerPeelingBang(argExprs[ai]))
+                    !isClosureArgTemporaryPeelingBang(argExprs[ai]))
                     continue;
                 if (isPlainAsyncCallee)
                     rel.callBoundedAsync.push_back(args[ai]);
@@ -21528,7 +21528,7 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                     // transparent for the producer question — see the call-
                     // bounded arm's own note.
                     if (!argExprs[ai] ||
-                        !isPlusOneClosureProducerPeelingBang(argExprs[ai]))
+                        !isClosureArgTemporaryPeelingBang(argExprs[ai]))
                         continue;
                     const sema::TypeRef* argTy = ctx_.exprType(*argExprs[ai]);
                     if (!argTy || argTy->kind != sema::TypeRef::Kind::Function)
@@ -21686,7 +21686,7 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                 // for the producer question — see the call-bounded arm's own
                 // note.
                 if (argExprs[ai] &&
-                    isPlusOneClosureProducerPeelingBang(argExprs[ai]))
+                    isClosureArgTemporaryPeelingBang(argExprs[ai]))
                     rel.scoped.push_back(args[ai]);
             }
         }
@@ -21720,7 +21720,7 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                 // for the producer question — see the call-bounded arm's own
                 // note.
                 if (argExprs[ai] &&
-                    isPlusOneClosureProducerPeelingBang(argExprs[ai]))
+                    isClosureArgTemporaryPeelingBang(argExprs[ai]))
                     rel.scoped.push_back(args[ai]);
             }
         }

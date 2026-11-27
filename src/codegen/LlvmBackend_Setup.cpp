@@ -42068,6 +42068,35 @@ bool Emitter::isPlusOneClosureProducerPeelingBang(const ast::Expr* e) const {
     return isPlusOneClosureProducer(e);
 }
 
+// fix #9553 (§28.9 / §28.3.11 / §28.14, v0.360): the ARGUMENT-position
+// question "does this argument expression mint a fresh +1 closure cell that
+// the CALL SITE must give back once the call returns?". It is the union of
+// the producer predicate (a lambda literal, a method reference, a producer
+// conditional/join — `isPlusOneClosureProducerPeelingBang`) and the two
+// closure-RETURNING-CALL recognizers (`isUserMethodClosureReturnCall`, a call
+// to a user method whose declared return is a function type, and its lambda
+// twin `isLambdaClosureReturnCall`) — the same union the closure-local bind
+// walk and `exprMintsClosureCell` already read, minus the awaited family
+// (its own discharge, #9547).
+//
+// WHY THE CALL RESULT IS THE CALLER'S TO DROP. A closure-returning call's
+// callee transfers its single +1 to the caller (§27.5 / §28.9), exactly as a
+// lambda literal's formation does; used directly as an argument it is bound to
+// nothing, so it is an unbound owned temporary (§28.3.11) that no scope-end
+// release will ever see. The call-bounded, `scoped`, and iterator-callee arms
+// of `prepareCallClosureArgRelease` already drop a PRODUCER argument's +1 on
+// the grounds that the callee keeps no reference of its own (§28.14: a
+// call-bounded callee may not store or return the callback; a `scoped` store
+// takes its own retain; an iterator frame takes its own retain), and none of
+// those grounds depends on HOW the argument's +1 was minted. A NAMED local is
+// an IdentifierExpr, never a CallExpr, so a bound closure is not matched here
+// and the local's own scope-end release keeps sole ownership.
+bool Emitter::isClosureArgTemporaryPeelingBang(const ast::Expr* e) const {
+    e = peelPostfixBang(e);
+    return isPlusOneClosureProducer(e) || isUserMethodClosureReturnCall(e) ||
+           isLambdaClosureReturnCall(e);
+}
+
 bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
     if (!init) return false;
     if (dynamic_cast<const ast::LambdaExpr*>(init)) return true;

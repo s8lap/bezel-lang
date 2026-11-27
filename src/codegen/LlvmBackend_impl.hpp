@@ -25018,6 +25018,12 @@ private:
     // drift apart in the one thing they must agree on (the #5672 "sibling
     // trap" the codebase's own notes warn about).
     bool isPlusOneClosureProducerPeelingBang(const ast::Expr* e) const;
+    // fix #9553 (§28.9 / §28.3.11 / §28.14, v0.360): the argument-position
+    // union of `isPlusOneClosureProducerPeelingBang` and the closure-
+    // returning-CALL recognizers (`isUserMethodClosureReturnCall`,
+    // `isLambdaClosureReturnCall`): an unbound +1 closure temporary the call
+    // site must release after the call. See the definition.
+    bool isClosureArgTemporaryPeelingBang(const ast::Expr* e) const;
     // fix #8763 (follow-up, §27.5 / §28.9, v0.359): true when a READ of this
     // property hands the reader a +1 closure reference — the FUNCTION-TYPED
     // block getter's own protocol (#8763): the getter's `return` either
