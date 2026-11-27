@@ -3364,6 +3364,23 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         ce.envValue = boxLocalSlot(slot, newSlot, /*forLoopVar=*/forceFresh,
                                    &wasGuardedLocal, declaredOutsideLoop,
                                    localOutsideEveryLoop);
+        // fix #9691 (§22.3 / §27.5 / §28.9, v0.360): the first capture of an
+        // inline-`out` recipient of a `string` / function type MOVES the
+        // slot's reference into the fresh cell it just seeded: the env
+        // destructor gives the cell's content back, and the next execution of
+        // the introducing call releases whatever the pre-boxing slot still
+        // names (the callee's release-of-prior), so a slot left naming the
+        // value is a second owner — the string spelling released it twice.
+        // `inlineOutVarSlots_` carries the reasoning.
+        bool outVarRefMovedIntoCell = false;
+        if (!alreadyBoxed && !wasGuardedLocal && inlineOutVarSlots_.count(slot) &&
+            declSym && declSym->declType &&
+            (declSym->declType->kind == sema::TypeRef::Kind::Function ||
+             isStringTypeRefNonNull(declSym->declType)) &&
+            slot->getAllocatedType()->isPointerTy()) {
+            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
+            outVarRefMovedIntoCell = true;
+        }
         // A case-arm binding's source slot is written by pattern matching each
         // time the arm is entered. Guarded boxing intentionally reuses one
         // holder, so refresh its cell from the newly-bound slot on every arm
@@ -4264,6 +4281,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // FORWARDED BIND: the slot holds the SOURCE's reference and owns none.
         const bool capturedLocalOwnsRef = [&]() -> bool {
             if (closureAliasOwned_.count(static_cast<const void*>(decl)))
+                return true;
+            // fix #9691: (3) an inline-`out` recipient whose reference the
+            // capture moved into the cell (above): the callee's +1 is the one
+            // the cell now holds.
+            if (outVarRefMovedIntoCell)
                 return true;
             LocalDeclInitView dv = localDeclInitView(decl);
             // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the ONE producer

@@ -1967,6 +1967,44 @@ private:
     // compilation because the one path that takes a slot out of a function
     // (retirePromotedSlot, fix #8848) drops it from here and never frees it.
     std::unordered_set<llvm::AllocaInst*> loopBodyDeclaredSlots_;
+    // fix #9691 (§22.4 / §27.5, v0.360): an inline `out var` / `out using
+    // var` / `out owned var` recipient DECLARES a local (§22.4: "`out var name`
+    // declares a new variable inline"), so inside a loop body each execution of
+    // the introducing call binds a fresh variable exactly as a `var` statement
+    // does (§27.5: "every local declared inside a loop's body ... each
+    // execution of its declaration binds a fresh variable"). The recipient's
+    // slot is written by the CALLEE through the hidden reference, so no store
+    // into it sits in the capture site's block and boxLocalSlot's current-BB
+    // heuristic never sees a re-initialisation: it chose the GUARDED cell,
+    // seeded once on the first pass, and every later pass's call wrote the
+    // pre-boxing alloca the closure no longer reads (a stale value; a
+    // use-after-free once the callee's release-of-prior freed what the cell
+    // still named). Called by every inline-`out` slot creator right after it
+    // maps the slot (ensureOutVarSlots, ensureCtorOutVarSlots).
+    //
+    // Recorded OUTSIDE a loop too (as #8864's per-invocation slots are): one
+    // execution of the declaration is one fresh variable either way, and the
+    // fresh cell is what lets the capture MOVE the slot's reference into the
+    // cell (`inlineOutVarSlots_`, below) instead of leaving two owners.
+    void noteInlineOutVarSlot(llvm::AllocaInst* slot) {
+        if (!slot) return;
+        loopBodyDeclaredSlots_.insert(slot);
+        inlineOutVarSlots_.insert(slot);
+    }
+    // fix #9691 (§22.3 / §27.5 / §28.9, v0.360): the inline-`out` recipient
+    // slots (noteInlineOutVarSlot). A `string` / function-typed recipient's
+    // slot holds the reference the CALLEE stored through the hidden reference,
+    // and the next execution of the introducing call releases whatever the
+    // slot still names before it stores (the callee's release-of-prior, §22.3
+    // copy-out). Once a lambda captures the recipient, the env destructor
+    // gives the CELL's content back (§28.9), so the slot's reference must
+    // become the cell's: the capture MOVES it (the slot is nulled right after
+    // the fresh cell is seeded) rather than leaving the slot naming a value
+    // the envdtor also releases — the string spelling's over-release, and the
+    // function-typed spelling's per-capture retain whose twin was never given
+    // back (a constant one-closure leak). Read by the local-capture arm of
+    // lowerLambda.
+    std::unordered_set<llvm::AllocaInst*> inlineOutVarSlots_;
     // fix #2975 (§29.7 / §28.3 / §28.2, v0.240): the decl nodes whose
     // pure-`IEnumerable<T>`/`IOwningEnumerable<T>` local-decl coercion
     // (lowerLocalDecl) ACTUALLY built an iterator-format value — one whose
