@@ -22365,6 +22365,49 @@ struct ValueParamEscapeWalker {
             return;
         expr(e);
     }
+    // fix #9612 (§27.6 / §27.5 / §28.9 / §9 "Value receivers are borrows",
+    // v0.360): the nesting depth of the RECEIVER-mode LAMBDA bodies the walk
+    // is inside. A lambda formed over the receiver is walked at
+    // `receiverLambdaNest == 1` under the ordinary receiver rules (the body
+    // runs against the CAPTURED copy of the receiver — §9.4: "captures the
+    // fixed receiver value by copy"); a lambda inside such a body is refused
+    // (see `receiverLambdaDisciplined`).
+    int receiverLambdaNest = 0;
+    // fix #9612 (§27.6 / §28.9, v0.360): may the RECEIVER-mode walk read a
+    // LAMBDA in the callee body as a disciplined capture of the receiver —
+    // the lambda spelling of the §27.6 method reference #9492 admits?
+    //
+    // A lambda over the receiver captures it BY COPY into its heap capture
+    // cell (§9.4), and that capture is a NEW HOLDER of the receiver's
+    // runtime-managed payload (§28.9): it takes its own +1 at the formation
+    // and the cell's env disposer drops it when the cell dies — the same pair
+    // the method reference's capture has (#9442). So the lambda leaves no
+    // UNOWNED alias of the caller's +1 behind by being formed. The two other
+    // channels are the ones #9492's fix-forwards closed for the reference:
+    //
+    //   * what INVOKING the closure hands back — the lambda must produce no
+    //     alias of the captured payload, so its result is unit, a scalar or a
+    //     non-null `string` (a returned string carries its own reference,
+    //     #429/#1747); a value-shaped or reference-typed result is a raw copy
+    //     of the captured receiver (the #9542 shape) and ESCAPES;
+    //   * what INVOKING it DOES — its BODY runs with `this` bound to the
+    //     captured copy, so the body must itself mention the receiver only in
+    //     the ways the receiver walk admits (it is walked below under the
+    //     same rules, so a `this` handed to a field, a static, an outer list
+    //     or an onward call is an ESCAPE as in any member body).
+    //
+    // An ASYNC lambda keeps the receiver in its frame and a lambda nested in
+    // an admitted lambda's body is a capture of a capture: both ESCAPE, the
+    // leak direction.
+    bool receiverLambdaDisciplined(const ast::LambdaExpr& lam) const {
+        if (receiverLambdaNest != 0 || lambdaDepth != 0 || lam.isAsync)
+            return false;
+        const sema::TypeRef* fn = ctx.exprType(lam);
+        if (!fn || fn->kind != sema::TypeRef::Kind::Function) return false;
+        const sema::TypeRef* r = fn->funcReturn;
+        return !r || r->kind == sema::TypeRef::Kind::Unit || isScalar(r) ||
+               (isString(r) && !r->nullable);
+    }
     // fix-forward 2 #9492: a function-typed local's declaration — no
     // annotation (the initializer's type is inferred) or a function-type
     // annotation — is a direct-read position for its initializer.
@@ -22778,10 +22821,22 @@ struct ValueParamEscapeWalker {
             // LAMBDA in the callee body captures the receiver (§9 "Value
             // receivers are borrows": "a closure formed in the body — a lambda
             // that names `this` …"), and the closure's capture cell may
-            // outlive the call, so the conservative ESCAPE stands here (the
-            // narrow rule the receiver mode implements admits only the §27.6
-            // method reference over the receiver).
-            if (trackReceiver) { escaped = true; return; }
+            // outlive the call, so the conservative ESCAPE stands here —
+            // except for the §27.6 method reference over the receiver and,
+            // fix #9612, the lambda `receiverLambdaDisciplined` admits (its
+            // capture takes its own +1 like the reference's, and its body is
+            // walked below under the receiver rules).
+            if (trackReceiver) {
+                if (!receiverLambdaDisciplined(*lam)) {
+                    escaped = true;
+                    return;
+                }
+                ++receiverLambdaNest;
+                expr(lam->exprBody.get());
+                for (auto& s : lam->stmts) stmt(s.get());
+                --receiverLambdaNest;
+                return;
+            }
             // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY
             // mode does NOT treat a capture of the parameter as an escape:
             // the capture cell takes a reference of its OWN (the
@@ -23138,10 +23193,13 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
 // leak of issue #9492).
 //
 // THE VERDICT. The callee leaves none iff its body mentions the receiver ONLY
-// through a §27.6 METHOD REFERENCE over it: each such capture is disciplined
-// (its own +1, the cell's env disposer), so nothing the callee leaves behind
-// is an unowned alias of the caller's +1. ANY other mention of the receiver —
-// a field read, a call on it, the receiver value itself, a lambda over it, an
+// through a §27.6 METHOD REFERENCE over it (or, fix #9612, through a LAMBDA
+// over it whose result carries no alias of the captured payload and whose
+// body is itself receiver-non-escaping — `receiverLambdaDisciplined`): each
+// such capture is disciplined (its own +1, the cell's env disposer), so
+// nothing the callee leaves behind is an unowned alias of the caller's +1.
+// ANY other mention of the receiver — a field read, a call on it, the
+// receiver value itself, a lambda that hands the receiver back or out, an
 // iterator's frame — is an ESCAPE: the conservative direction (the
 // leak-over-UAF default).
 //
