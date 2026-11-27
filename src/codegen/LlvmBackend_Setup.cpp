@@ -45472,6 +45472,37 @@ static bool aliasReturnBodyFormal(const ast::MethodDecl& md,
 // caller's `main` carried ZERO `bz_closure_release` call sites, so the 64 B
 // cell leaked once per scope ("SUMMARY: AddressSanitizer: 64 byte(s) leaked in
 // 1 allocation(s)" over the issue's 200 iterations).
+//
+// fix #9593 (§28.9 / §28.3 / §28.3.5, v0.360): the RETURN SLOT may also be the
+// NULLABLE form of the formal's own type parameter — `T?` — the same
+// pass-through, because the PROOF is the CALLEE'S BODY and not the return
+// slot's declared type: a callee whose whole body is the formal hands the
+// argument back and keeps NOTHING of it past the call, whatever its return
+// slot is declared to be.
+//
+// THE READING, RECORDED (lane contract §13). §28.3's *Set-erasing positions*
+// reads "a … return slot … whose declared, pre-substitution type … is a bare
+// type parameter, at an instantiation substituting a function type or `Object`,
+// nullable or not, for it". Whether the "nullable or not" clause qualifies
+// the SUBSTITUTION (the position's declared type is then `T?`, which is not a
+// "bare type parameter" in the spec's own vocabulary — §28.3.8's depth-one
+// bound names "a type parameter, bare, nullable or within a type argument") or
+// the POSITION's declared type is NOT settled by this fix and is left to the
+// next spec pass; THIS FIX DOES NOT DEPEND ON IT. Two readings that support
+// the NULLABLE form are recorded for that pass: §28.3.5's announcement-table
+// *Keying* strips nullability and names `T?` explicitly ("`Task?`,
+// `IEnumerable<T>?`, `T?` qualify as their unstripped kinds"), and the
+// compiler's own set-erasing classification (`MethodOwnership::
+// queueSetErasingPosition`, src/ownership/Ownership_Checks.cpp) tests the
+// RESOLVED type's kind and declaration, not its nullability.
+//
+// MEASURED on the base (r30-c1 @ 8af7f548b), the issue's own repro over 200
+// iterations: "SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1
+// allocation(s)." — one 64 B cell, the method-reference cell `var r: (int) ->
+// int := P;`, with the program's OUTPUT correct throughout. FROM THE IR:
+// `main` never calls `bz$M.Program$GenN` (the expression-bodied generic is
+// lowered inline, so the call mints no reference of its own) and `main`
+// carried ZERO `bz_closure_release` call sites.
 inline const ast::Expr* closureIdentityCallForwardedArg(
         const sema::SemaContext& ctx, const ast::CallExpr& call) {
     if (!call.callee) return nullptr;
@@ -45513,6 +45544,17 @@ inline const ast::Expr* closureIdentityCallForwardedArg(
             if (gp.name == t.name->parts.front()) return gp.name;
         return {};
     };
+    // fix #9593 (§28.9 / §28.3 / §28.3.5, v0.360): the RETURN SLOT may be the
+    // NULLABLE form of the formal's own type parameter (`T?`); the FORMAL
+    // itself stays a BARE type parameter (the base's rule, unchanged).
+    auto ownTypeParam = [&](const ast::Type& t) -> std::string_view {
+        if (t.kind != ast::TypeKind::Named || !t.name ||
+            t.name->parts.size() != 1 || !t.genericArgs.empty())
+            return {};
+        for (const auto& gp : md->genericParams)
+            if (gp.name == t.name->parts.front()) return gp.name;
+        return {};
+    };
     std::size_t pidx = md->params.size();
     for (std::size_t j = 0; j < md->params.size(); ++j)
         if (md->params[j].name == returnedName) { pidx = j; break; }
@@ -45520,7 +45562,7 @@ inline const ast::Expr* closureIdentityCallForwardedArg(
     const ast::Param& p = md->params[pidx];
     if (!p.modifier.empty() || !p.type) return nullptr;
     const std::string_view tp = bareOwnParam(*p.type);
-    if (tp.empty() || tp != bareOwnParam(*md->returnType)) return nullptr;
+    if (tp.empty() || tp != ownTypeParam(*md->returnType)) return nullptr;
     // fix #9592: the alias local's DECLARED type, when it carries one, must be
     // the formal's own type parameter — the alias names the SAME value, so a
     // local declared at another type is not this shape (declined).
