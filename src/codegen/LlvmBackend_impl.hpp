@@ -27694,10 +27694,16 @@ private:
     // captured local is declared OUTSIDE the innermost loop the capture sits
     // in, so one cell is the right answer (the variable is ONE variable across
     // the iterations): the current-BB-store freshness heuristic is skipped.
+    // fix #9652 (§27.5, v0.360): `localOutsideEveryLoop` says the captured
+    // local is a `var` this body declared OUTSIDE EVERY loop it is inside —
+    // ONE variable for the activation, exactly as a parameter is — so a store
+    // into its slot in the capture site's block is a reassignment, not a
+    // fresh binding, and #9648's one-cell (guarded) choice applies to it.
     llvm::Value* boxLocalSlot(llvm::AllocaInst* slot, llvm::AllocaInst*& newSlot,
                               bool forLoopVar = false,
                               bool* wasGuardedBoxing = nullptr,
-                              bool declaredOutsideLoop = false);
+                              bool declaredOutsideLoop = false,
+                              bool localOutsideEveryLoop = false);
 
     // fix #9004 (§27.5, v0.359): the address a captured local's VALUE is read
     // from and written to once the capture site has been lowered: the cell the

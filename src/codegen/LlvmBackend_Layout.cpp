@@ -7225,7 +7225,8 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
                                    llvm::AllocaInst*& newSlot,
                                    bool forLoopVar,
                                    bool* wasGuardedBoxing,
-                                   bool declaredOutsideLoop) {
+                                   bool declaredOutsideLoop,
+                                   bool localOutsideEveryLoop) {
     auto it = cellVars_.find(slot);
     if (it != cellVars_.end()) {
         //
@@ -7398,8 +7399,21 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         // parameter an INLINED body binds inside the caller's loop (an
         // inlined constructor's, an indexer's) is not mistaken for one. A
         // state machine keeps the choice above (no redirection there).
-        bool ownParamInLoop = false;
-        if (!loopStack_.empty() && !smStateStruct_ && currentFn_) {
+        //
+        // fix #9652 (§27.5, v0.360): the LOCAL twin. A `var` declared OUTSIDE
+        // every loop of this body is bound once per activation too, so the
+        // loop's `s := "ab" + i.ToString()` is a reassignment of that one
+        // variable and the same snapshot cell made the same use-after-free.
+        // A local has no prologue marker, so the caller says so
+        // (`localOutsideEveryLoop`: the declaration's recorded scope depth is
+        // at or outside the OUTERMOST loop's, in this body). A local declared
+        // INSIDE a loop body is a fresh binding per pass (§27.5's freshness
+        // sentence) and never reaches here — `loopBodyDeclaredSlots_` above
+        // already chose the fresh cell for it.
+        bool oneVariableInLoop =
+            localOutsideEveryLoop && !loopStack_.empty() && !smStateStruct_;
+        if (!oneVariableInLoop && !loopStack_.empty() && !smStateStruct_ &&
+            currentFn_) {
             llvm::BasicBlock* entryBB = &currentFn_->getEntryBlock();
             for (llvm::Use& u : slot->uses()) {
                 auto* si = llvm::dyn_cast<llvm::StoreInst>(u.getUser());
@@ -7409,12 +7423,12 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
                 auto* arg =
                     llvm::dyn_cast<llvm::Argument>(si->getValueOperand());
                 if (arg && arg->getParent() == currentFn_) {
-                    ownParamInLoop = true;
+                    oneVariableInLoop = true;
                     break;
                 }
             }
         }
-        if (!ownParamInLoop &&
+        if (!oneVariableInLoop &&
             ((reInitialises && !accumulates) ||
              ((reInitialises || accumulates) && smStateStruct_)))
             freshEachIteration = true;

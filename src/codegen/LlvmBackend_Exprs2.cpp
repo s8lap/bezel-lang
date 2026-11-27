@@ -3295,6 +3295,24 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 dd != declScopeDepth_.end() &&
                 dd->second <= loopStack_.back().scopeDepth;
         }
+        // fix #9652 (§27.5, v0.360): a `var` this body declared OUTSIDE EVERY
+        // loop it is inside is ONE variable for the activation — the local twin
+        // of #9648's parameter — whatever the lambda's escape class. Read off
+        // the declaration's recorded scope depth against the OUTERMOST loop's
+        // (both of THIS body: `declScopeDepthFn_`), so a local an inlined body
+        // declares inside the caller's loop, and every local declared inside a
+        // loop body, keeps its per-pass binding.
+        bool localOutsideEveryLoop = false;
+        if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
+            !loopStack_.empty() && dynamic_cast<const ast::LocalDecl*>(decl) &&
+            !(declSym && declSym->isCatchBinding)) {
+            auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
+            auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
+            localOutsideEveryLoop =
+                ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
+                dd != declScopeDepth_.end() &&
+                dd->second <= loopStack_.front().scopeDepth;
+        }
         // fix #9004 (§27.5, v0.359): the slot's users as they stand BEFORE the
         // capture's own instructions are emitted — the redirection below acts on
         // exactly these, and the capture's own instructions (the allocation
@@ -3303,7 +3321,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         std::vector<llvm::User*> preCaptureUsers;
         for (llvm::User* u : slot->users()) preCaptureUsers.push_back(u);
         ce.envValue = boxLocalSlot(slot, newSlot, /*forLoopVar=*/forceFresh,
-                                   &wasGuardedLocal, declaredOutsideLoop);
+                                   &wasGuardedLocal, declaredOutsideLoop,
+                                   localOutsideEveryLoop);
         // A case-arm binding's source slot is written by pattern matching each
         // time the arm is entered. Guarded boxing intentionally reuses one
         // holder, so refresh its cell from the newly-bound slot on every arm
