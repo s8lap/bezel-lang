@@ -23953,7 +23953,7 @@ private:
     // fix #9601 (§28.3 *Unbound owned temporaries*, §28.5, §28.9, stdlib §4.1 /
     // §4.3 / §4.4, v0.360): the FREE of an unbound owned temporary whose
     // DECLARED head is a BORROWING LIST INTERFACE (`IList<T>` /
-    // `IReadOnlyList<T>`) — the array's own interface views (stdlib §4.4).
+    // `IReadOnlyList<T>`) — the array's own interface views (stdlib §4.1).
     // The backing is erased by the interface, so the decision is made on the
     // value's RUNTIME REPRESENTATION: a user class implementing the interface
     // keeps its OWN disposal (§28.5's runtime dispatch), an array-backed
