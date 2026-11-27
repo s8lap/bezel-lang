@@ -49063,16 +49063,99 @@ void Emitter::collectClosureReleaseEligible(
                         static_cast<const void*>(s));
                 } else if (lt && !lt->nullable &&
                     lt->kind == sema::TypeRef::Kind::Function) {
-                    borrowCandidates.push_back(s);
-                    closureBorrowAll_.insert(static_cast<const void*>(s));
-                    // fix #2714 follow-up: a borrow-initialized closure
-                    // local also belongs to THIS body — extend
-                    // closureLocalCandidates_ so returnedClosureLocalOwnsPlusOne
-                    // recognizes the borrow side the same way it recognizes
-                    // the producer side (mirrors #2817's parallel extension
-                    // of stringLocalCandidates_ to stringBorrowAll_).
-                    closureLocalCandidates_.insert(
-                        static_cast<const void*>(s));
+                    // fix #9529 (§28.3.4 / §28.9 / §27.5, v0.360): a
+                    // FORWARDED BIND that the body REASSIGNS is an OWNED
+                    // ALIAS, not a forwarded bind — the #8440 shape.
+                    //
+                    // WHAT THE DOCUMENTS REQUIRE.
+                    //   * §28.3.4 (v0.360) *Producers*, the `a ?? b` row:
+                    //     the `??` result is "the MEET of the ownership states
+                    //     of `a` and `b`" — "borrowed ⊓ borrowed = **borrowed**
+                    //     with the union of sources" — and the `??` operands
+                    //     are BORROWING POSITIONS (§28.3.4's *Consuming
+                    //     positions for an owned-local read*): "the join
+                    //     consumes neither binding". So a local bound from a
+                    //     join of two borrows (two field reads) holds the
+                    //     SOURCE's reference and takes NONE of its own.
+                    //   * §28.9 (v0.360): every holder gives back exactly the
+                    //     reference IT took. A REASSIGNMENT releases the
+                    //     value it displaces as the SLOT's own reference
+                    //     (`lowerClosureLocalReassign` / its captured-cell
+                    //     twin), so a slot that owns no reference must not
+                    //     release one.
+                    //   * §27.5 (v0.360): the capture cell owns one reference
+                    //     to the captured value and its destructor gives it
+                    //     back.
+                    //
+                    // THE DEFECT (issue #9529, MEASURED on the base
+                    // `r30-c1` @ 22033d2e3 with `--sanitize=address`, the
+                    // issue's own repro over 200 iterations):
+                    //
+                    //     var d := hn?.F ?? h.F;
+                    //     var k := lambda(x: int): int => d(x);
+                    //     d := h.G;
+                    //
+                    //   ⇒ heap-use-after-free in `main` — the write's
+                    //     `bz_closure_release` dropped the FIELD's reference
+                    //     (the join's source), and the next read of `h.F`
+                    //     read the freed closure cell. The emitted IR shows
+                    //     the write as `bz_closure_retain(new)` /
+                    //     `bz_closure_release(old)` — the release of a
+                    //     reference the slot never took.
+                    //
+                    // WHY THE ALIAS ARM IS THE RIGHT REPAIR (and not a
+                    // narrower "skip the release"). The slot's ownership
+                    // must be the SAME on both edges of the reassignment:
+                    // the write releases the displaced value and takes the
+                    // new one, so the slot must own the value it displaces.
+                    // A forwarded bind owns none — so the write's release
+                    // drops the SOURCE's reference, and the source's own
+                    // release then drops it a second time. #8440 established
+                    // exactly this rule for the alias of another function
+                    // value ("a closure local aliased from another function
+                    // value owns its own reference once it is reassigned",
+                    // §28.9, v0.357): the alias takes its OWN reference at
+                    // the bind (`closureAliasOwned_` → `lowerLocalDecl`'s
+                    // `bz_closure_retain`), and every later owner of the
+                    // value — the write, the scope end, the capture cell's
+                    // destructor — releases its own reference and never the
+                    // source's. #9317 and #9472 admitted further borrowed
+                    // reads to the same arm for the same reason.
+                    //
+                    // So a forwarded bind the body REASSIGNS is admitted to
+                    // the OWNED-ALIAS arm: the bind retains, the write's
+                    // release is the slot's own, and the scope-end release
+                    // gives the last value back. A forwarded bind the body
+                    // does NOT reassign keeps the forwarded-bind model
+                    // unchanged (the #9370 rows: the capture of such a local
+                    // takes a reference of its own).
+                    //
+                    // The COMPOUND form (`d ??= e;`) lowers as a plain store
+                    // (no release, no retain), so it is EXCLUDED — the alias
+                    // arm's bind-time retain would have no matching release
+                    // (the same exclusion the #9327 arm makes).
+                    const bool reassignedByStore =
+                        assignedLocals.count(static_cast<const void*>(s)) &&
+                        !compoundAssignedLocals.count(
+                            static_cast<const void*>(s));
+                    if (reassignedByStore) {
+                        closureAliasOwned_.insert(static_cast<const void*>(s));
+                        candidates.push_back(s);
+                        closureLocalCandidates_.insert(
+                            static_cast<const void*>(s));
+                    } else {
+                        borrowCandidates.push_back(s);
+                        closureBorrowAll_.insert(static_cast<const void*>(s));
+                        // fix #2714 follow-up: a borrow-initialized closure
+                        // local also belongs to THIS body — extend
+                        // closureLocalCandidates_ so
+                        // returnedClosureLocalOwnsPlusOne recognizes the
+                        // borrow side the same way it recognizes the producer
+                        // side (mirrors #2817's parallel extension of
+                        // stringLocalCandidates_ to stringBorrowAll_).
+                        closureLocalCandidates_.insert(
+                            static_cast<const void*>(s));
+                    }
                 }
             } else if (!v.init && !v.isUsing && v.type) {
                 // fix #2107-follow-up (§27.5 / §28.9, v0.298): the no-init
@@ -49757,9 +49840,32 @@ void Emitter::collectClosureReleaseEligible(
                     const bool mergeFwd =
                         !closureAliasOwned_.count(static_cast<const void*>(s)) &&
                         xw.mergeForwardsItsArms(v.init);
-                    if (xw.forwardsTarget(v.init, /*sawWrap=*/false) ||
-                        mergeFwd ||
-                        xw.bareObjectBind(v.type, v.init))  // fix #8863
+                    // fix #9529 (§28.9 / §28.3.4, v0.360): an OWNED ALIAS
+                    // holds its OWN reference at the bind
+                    // (`closureAliasOwned_` → `lowerLocalDecl`'s
+                    // `bz_closure_retain`), so what the alias does decides
+                    // NOTHING about the source's release: the source keeps
+                    // its own reference and releases it at its own scope end
+                    // (§28.9), and the alias's own reference is given back by
+                    // the alias's own scope end.
+                    //
+                    // So an alias of a `??` join or an `as` cast — the shape
+                    // #9529 admits to the alias arm (a forwarded bind the
+                    // body REASSIGNS) — is NOT a forwarded bind. Treating it
+                    // as one made the pass erase the SOURCE's scope-end
+                    // release (a reassignment is a "kept" escape, level 2)
+                    // while the alias held a reference of its own, so the
+                    // source's cell was never reclaimed: MEASURED, `var o :=
+                    // lambda(x: int): int => x + 7; var d := hn?.F ?? o;` with
+                    // `d` captured and reassigned — "SUMMARY:
+                    // AddressSanitizer: 12800 byte(s) leaked in 200
+                    // allocation(s)" (the source's 64 B cell, once per
+                    // iteration). The same guard the `if`-MERGE arm above
+                    // already carries for an owned alias of a merge.
+                    if (!closureAliasOwned_.count(static_cast<const void*>(s)) &&
+                        (xw.forwardsTarget(v.init, /*sawWrap=*/false) ||
+                         mergeFwd ||
+                         xw.bareObjectBind(v.type, v.init)))  // fix #8863
                         fb.sources.push_back(x);
                 }
                 // fix #8743 (§9.1 / §9.7 / §28.9, v0.359): `var rb := new
@@ -49774,7 +49880,11 @@ void Emitter::collectClosureReleaseEligible(
                 // confined `rb` dies no later than g's scope-end release:
                 // that release is the last holder's. Any escape keeps g
                 // (level 2). A source the body reassigns is not admitted.
-                if (fb.sources.empty() && !v.isUsing) {
+                if (fb.sources.empty() && !v.isUsing &&
+                    // fix #9529: an OWNED ALIAS holds its own reference, so
+                    // it is not a record holder either (the same guard the
+                    // source-collection arm above carries).
+                    !closureAliasOwned_.count(static_cast<const void*>(s))) {
                     for (const void* x : fwdSources) {
                         if (x == static_cast<const void*>(s) ||
                             assignedLocals.count(x))
