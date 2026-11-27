@@ -48,30 +48,48 @@
 //
 // THE FIX. The capture takes a reference of its OWN on the rebuilt Key its
 // cell holds — #2689's rule for this shape — so the envdtor discharges
-// exactly that reference and the caller's +1 is untouched. The retain is taken
-// under EXACTLY the predicate the envdtor's arm tests (`ce.freeCellInEnvdtor`
-// — this envdtor is the cell's free site — plus the string-keyed
-// `DictionaryEntry` type and the PARAMETER shape), so the retain and the
-// release agree one for one.
+// exactly that reference and the caller's +1 is untouched.
 //
-// THE RESIDUAL — NOT THIS FIX'S. The caller's own +1 is still never
-// discharged: the escape walk declines the caller's scope-end Key release
-// because the argument is "passed elsewhere" (#9400's filed defect, which
-// needs no capture at all — the ordinary call-argument position leaks the same
-// 35 B per call). MEASURED: the issue's repro, 200 calls, 7000 B / 400
-// allocations after the fix, and the capture-free twin leaks exactly the same
-// 35 B / 1 call on the BASE. The fix therefore does not introduce a leak; it
-// removes the CRASH that used to mask #9400's already-filed one. Relaxing the
-// escape walk here is #9400's relief, and it is not sound on its own: a
-// callee that STORES or RETURNS the parameter would alias the caller's +1
-// without minting one (the raw-aggregate-copy channel #4254 / #2115 record).
+// fix-forward #9533: the retain and the discharge are now gated on ONE
+// predicate — a PARAMETER capture of a string-keyed `DictionaryEntry`
+// (`ce.sym != nullptr` plus the type), NOT on `ce.freeCellInEnvdtor` (this
+// envdtor is the CELL's free site). That flag is false for a parameter
+// captured by MORE THAN ONE lambda, by a lambda inside a LOOP, and by a
+// not-definitely-escaping lambda — and in exactly those shapes the capture
+// held a RAW copy of the caller's Key while the caller's own discharge freed
+// it (a heap-use-after-free; the review's b1/b2/b3 probes). The `string`
+// parameter twin (#2689 / #9069) already worked that way — "N captures ⇒ N
+// retains ⇒ N envdtor releases, leaving the caller's +1 untouched" — and
+// this shape now follows it.
 //
-// ORACLE. `runAotCheckedLenient` — the AOT path with the AddressSanitizer
-// pass over the GENERATED module, leak detection OFF. The leak detection has
-// to be off for this shape (the caller's rebuilt Key leaks, #9400), while the
-// AddressSanitizer leg — the one that sees the use-after-free — stays ON, so
-// the row pins the CRASH shape: a fix that left the envdtor discharging the
-// caller's reference would die here with a heap-use-after-free.
+// THE RESIDUAL — NOW CLOSED FOR THIS SHAPE, BY THE FIX-FORWARD. The caller's
+// own +1 — the rebuilt Key's reference, which the caller owns (§28.11's
+// indexer-get row) — was never discharged: the escape walk declined the
+// caller's scope-end Key release because the argument is "passed elsewhere"
+// (#9400's filed defect, which needs no capture at all). That leak is
+// PRE-EXISTING and the BASE masked it by OVER-RELEASING the caller's
+// reference in the envdtor, so it was invisible until the capture took a
+// reference of its own. The fix-forward #9533 closes it for a callee whose
+// body the compiler can see: the callee-body walk proves the parameter does
+// not outlive the call (a capture is not an escape — the capture holds a
+// reference of its own — and a `.Key` / `.Value` read is a read), so the
+// caller's scope-end release is armed and the caller's +1 is discharged.
+// MEASURED: this row's program, 200 calls, 0 bytes / 0 allocations leaked
+// after the fix-forward; 7000 bytes / 400 allocations before it.
+//
+// The residual that REMAINS is the callee whose body the compiler cannot see
+// (an IMPORTED library's method, an INTERFACE-dispatched call): there the
+// callee may keep the entry past the call, so the caller's +1 must stay —
+// the leak direction, never a crash. That shape has its own rows in
+// tests/codegen/dict_entry_param_capture_multi_9533_test.cpp.
+//
+// ORACLE. `runAotChecked` — the AOT path with the AddressSanitizer pass over
+// the GENERATED module AND LeakSanitizer at exit. The leak detection has to
+// be ON: the row now pins that the caller's own +1 is discharged (the
+// fix-forward's caller-side half), and the AddressSanitizer leg — the one
+// that sees the use-after-free — pins that the capture holds a reference of
+// its own. A fix that left the envdtor discharging the caller's reference
+// would die here with a heap-use-after-free.
 //
 // The two boundary controls run on the CHECKED oracle (`runAotChecked`,
 // LeakSanitizer included) and must stay CLEAN: the captured LOCAL twin and
@@ -89,7 +107,7 @@
 
 using bezel::test::JitResult;
 using bezel::test::runAotChecked;
-using bezel::test::runAotCheckedLenient;
+
 
 namespace {
 
@@ -254,17 +272,17 @@ std::string stringParamTwin() {
 // ("freed by thread T0 here: ... in bz$lam$0$envdtor ... READ of size 8 ...
 // in main"), so the program aborts under the AddressSanitizer leg and the row
 // fails on `r.ran` and on the sanitizer text.
-// GREEN with the fix: the capture holds a reference of its own, the envdtor
-// discharges exactly that, and the caller's read is of live memory.
-//
-// The row runs on the LENIENT oracle (leak detection off) because the
-// caller's rebuilt Key leaks 35 B per call — #9400's filed defect, which
-// needs no capture at all (MEASURED on the base: the capture-free twin of the
-// same call leaks exactly the same 35 B / 1 call).
+// RED on the first #9533 commit (16baea7d9) as well, for the OTHER reason:
+// the capture now holds a reference of its own, so the envdtor no longer
+// over-releases the caller's, and the caller's own +1 — never discharged —
+// leaks 7000 byte(s) in 400 allocation(s) over the 200 calls.
+// GREEN with the fix-forward: the capture holds a reference of its own, the
+// envdtor discharges exactly that, the caller's own +1 is discharged at the
+// caller's scope end, and the caller's read is of live memory.
 BEZEL_TEST(dict_entry_param_capture_envdtor_uaf_9533,
            escaping_captured_dictentry_param_leaves_the_callers_key_alive) {
-    JitResult r = runAotCheckedLenient(issueRepro());
-    didNotCrash(r, 0, "2200 2\n");
+    JitResult r = runAotChecked(issueRepro());
+    expectClean(r, 0, "2200 2\n");
 }
 
 // ---------------------------------------------------------------------------

@@ -35964,6 +35964,36 @@ struct StringEscapeWalker {
     // NOT outlive the call (the callee-body analysis behind
     // `valueArgNonEscaping`).
     bool valueLikeChoiceReleaseMode = false;
+    // fix-forward #9533 (§28.9 / §28.11 / §27.5, v0.360): OPT-IN gate for the
+    // DICTIONARY-ENTRY walk's by-value argument pass (the relaxation in
+    // walkCallArgs below). Set ONLY by `collectBorrowingArrayFreeEligible`'s
+    // `dictEntryKeyCandidates` loop — the walk that decides whether a
+    // `DictionaryEntry<string,V>` local's rebuilt Key is released at its scope
+    // end — and only there, so every other reuse of this walker (string /
+    // dict-materializer / grouping / borrowing-Array / record-call-result /
+    // choice) keeps its conservative ESCAPE for a by-value argument.
+    //
+    // WHAT THIS ADMITS. A `DictionaryEntry<string,V>` local passed BY VALUE
+    // to a plain parameter of a locally compiled method whose parameter
+    // provably does not outlive the call. §28.1 makes `owned` a compile error
+    // on such a parameter, so it is an unmodified BORROW: the callee's copy is
+    // a RAW aggregate copy (no retain of its own) and shares the CALLER's
+    // +1 on the rebuilt Key (§28.11's indexer-get row: the copy holds the
+    // runtime-managed reference). The caller's scope-end release is therefore
+    // sound only if nothing the callee leaves behind still points at that
+    // Key — and that is exactly what the callee-body analysis behind
+    // `valueArgNonEscaping` answers, with the DICTIONARY-ENTRY rules: a
+    // capture of the parameter is NOT an escape (the capture takes a
+    // reference of its own and its envdtor discharges exactly that one), a
+    // `.Key` / `.Value` read is a read, and a store / a return / an onward
+    // pass IS an escape (those copies mint no reference of their own — the
+    // #4254 / #2115 raw-aggregate-copy channel).
+    //
+    // This is the caller-side half of #9533 ("the pair has to land together:
+    // the capture's retain AND the caller-side release"): without it the
+    // caller's +1 has no owner and the rebuilt Key leaks 35 B per call
+    // (#9400's filed defect).
+    bool dictEntryKeyReleaseMode = false;
     // fix #9372 (§28.9 / §28.11, v0.359): the DictionaryEntry-KEY walk's
     // hook — the Emitter's `isFreshDictEntryKeyReleaseTerminalLocal` applied
     // to an ARBITRARY expression (a reassignment's RHS) rather than to a
@@ -37285,6 +37315,38 @@ struct StringEscapeWalker {
             // other reuse of this walker keeps its conservative ESCAPE for a
             // by-value argument (leak-over-UAF, the safe default).
             if (valueLikeChoiceReleaseMode && valueArgNonEscaping && !safeArg &&
+                a.modifier.empty() && a.name.empty() && !a.isDiscard &&
+                a.value && isTargetIdent(a.value.get()) &&
+                (*valueArgNonEscaping)(callee, args, i))
+                safeArg = true;
+            // fix-forward #9533 (§28.9 / §28.11 / §27.5, v0.360): the
+            // DICTIONARY-ENTRY twin of the relaxation above — the caller-side
+            // half of the fix (the caller's scope-end release of the rebuilt
+            // Key). Gated on `dictEntryKeyReleaseMode`, set ONLY by the
+            // DictionaryEntry-Key walk, so every other reuse of this walker
+            // keeps its conservative ESCAPE.
+            //
+            // WHY IT IS SOUND. The callee's copy of the entry is a RAW
+            // aggregate copy — it mints no reference of its own — so the
+            // callee's parameter ALIASES the caller's +1 on the rebuilt Key
+            // (§28.11's indexer-get row). Releasing the caller's +1 at the
+            // caller's scope end is therefore sound only if nothing the
+            // callee leaves behind still points at that Key, and that is what
+            // `valueArgNonEscaping` answers by walking the callee's body with
+            // the DICTIONARY-ENTRY rules:
+            //   * a CAPTURE of the parameter is not an escape — the capture
+            //     cell takes a reference of its own (the captured-PARAMETER
+            //     retain) and its envdtor discharges exactly that one;
+            //   * a `.Key` / `.Value` read is a read of the entry's fields,
+            //     not a copy of the entry;
+            //   * a store into a field, a return, and an onward pass ARE
+            //     escapes — those copies mint no reference of their own (the
+            //     #4254 / #2115 channel), so the callee keeps the caller's
+            //     +1 alive and the caller's scope-end release must not fire.
+            // A callee with no body here (imported, dispatched, an operator,
+            // an extension, a generic method) answers "escapes" — the leak
+            // direction, which is the safe one.
+            if (dictEntryKeyReleaseMode && valueArgNonEscaping && !safeArg &&
                 a.modifier.empty() && a.name.empty() && !a.isDiscard &&
                 a.value && isTargetIdent(a.value.get()) &&
                 (*valueArgNonEscaping)(callee, args, i))
@@ -56405,6 +56467,23 @@ void Emitter::collectBorrowingArrayFreeEligible(
             v.init = e;
             return isFreshDictEntryKeyReleaseTerminalLocal(v);
         };
+    // fix-forward #9533 (§28.9 / §28.11 / §27.5, v0.360): the
+    // callee-side summary the DictionaryEntry-Key walk's by-value argument
+    // pass consults — the Emitter's `valueArgToUserCallNonEscaping`: is the
+    // argument at `i` handed to a parameter the callee provably does not let
+    // outlive the call? Held by value so it outlives every walker in the
+    // loops below; the walker stores a pointer to it. The walk behind it
+    // answers with the DICTIONARY-ENTRY rules (a capture is not an escape, a
+    // `.Key`/`.Value` read is a read, a store / a return / an onward pass
+    // is).
+    const std::function<bool(const ast::Expr*,
+                             const std::vector<ast::CallArgument>&,
+                             std::size_t)>
+        valueArg = [this](const ast::Expr* callee,
+                           const std::vector<ast::CallArgument>& args,
+                           std::size_t i) {
+            return valueArgToUserCallNonEscaping(callee, args, i);
+        };
     std::vector<const ast::Node*> candidates;
     std::vector<const ast::Node*> dictCandidates;  // #1028
     std::vector<const ast::Node*> groupingCandidates;  // #1930
@@ -56809,6 +56888,16 @@ void Emitter::collectBorrowingArrayFreeEligible(
     // identical to groupingFreeEligible_ just above).
     for (const ast::Node* ld : dictEntryKeyCandidates) {
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
+        // fix-forward #9533 (§28.9 / §28.11 / §27.5, v0.360): the
+        // caller-side half of the fix — the caller's scope-end release of the
+        // rebuilt Key is armed when the callee provably lets no copy of its
+        // by-value parameter outlive the call (`valueArgToUserCallNonEscaping`,
+        // the callee-body walk with the DICTIONARY-ENTRY rules). Without it
+        // the caller's +1 has no owner and the Key leaks 35 B per call
+        // (#9400's filed defect, which the base masked by over-releasing it
+        // in the envdtor).
+        w.dictEntryKeyReleaseMode = true;
+        w.valueArgNonEscaping = &valueArg;
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
         if (!w.escaped)
             dictEntryKeyReleaseEligible_.insert(static_cast<const void*>(ld));

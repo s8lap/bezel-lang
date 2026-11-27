@@ -2694,7 +2694,30 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // The retain is on the CELL's field 0, the rebuilt Key: the cell holds
         // the `{ptr Key, V Value}` struct BY VALUE and field 0 is at offset 0
         // — the same load the envdtor's arm below performs.
-        if (ce.freeCellInEnvdtor && !ce.suppressContentRcInEnvdtor &&
+        //
+        // fix-forward #9533 (review r43-rev-m231-9533, FINDING 1): the gate is
+        // NOT `ce.freeCellInEnvdtor`. That flag says the ENVDTOR is the CELL's
+        // free site (the sole-holder proof: one env, and it outlives the
+        // frame); it says nothing about the CONTENT's ownership, and it is
+        // FALSE for a parameter captured by MORE THAN ONE lambda, by a lambda
+        // inside a LOOP, and by a not-definitely-escaping lambda. In those
+        // shapes the envdtor below still discharges the content (a PARAMETER
+        // capture discharges the reference the capture took, whether or not
+        // this env frees the CELL) — so with the retain gated on the same
+        // flag, the capture held a RAW copy of the caller's Key while the
+        // envdtor gave back a reference the capture never took: the
+        // caller's release then freed memory the closure still read
+        // (heap-use-after-free; the review's b1/b2/b3 probes).
+        //
+        // The gate is now EXACTLY the envdtor arm's own: a PARAMETER capture
+        // (`ce.sym != nullptr`) of a string-keyed `DictionaryEntry` takes a
+        // reference of its own and its envdtor gives exactly that one back —
+        // one predicate, two sides, "the retain and the release agree one for
+        // one" (#9069's own note). A captured LOCAL keeps the transfer model
+        // (the envdtor gives back the LOCAL's +1, and the local's scope-end
+        // release stays declined) — the local's arm is unchanged, and the
+        // retain above is a PARAMETER-only one.
+        if (!ce.suppressContentRcInEnvdtor &&
             ce.sym != nullptr && isDictEntryStringKeyTypeRef(ce.semaTy)) {
             llvm::Value* key =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "dictek.pcap");
@@ -6317,7 +6340,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     llvm::Value* box =
                         builder_.CreateLoad(ptrTy(), cell, "box");
                     emitBoxRelease(box);
-                } else if (ce.freeCellInEnvdtor &&
+                } else if ((ce.sym != nullptr || ce.freeCellInEnvdtor) &&
                            isDictEntryStringKeyTypeRef(ce.semaTy)) {
                     // fix #4127 (§27.5/§28.9, stdlib §4.8, v0.295): a
                     // string-keyed `DictionaryEntry<string,V>` local (bound
@@ -6349,6 +6372,24 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     // retain-balancing concern either: singleCaptureLocals_
                     // guarantees no OTHER capture of this local exists to
                     // share the +1 with.
+                    //
+                    // fix-forward #9533 (review r43-rev-m231-9533, FINDING 1):
+                    // a PARAMETER capture (`ce.sym != nullptr`) is discharged
+                    // UNCONDITIONALLY here, not only when this env is the
+                    // cell's free site. The capture took a reference of its
+                    // own (the retain at the capture site, which is gated on
+                    // the same two terms), so this envdtor gives exactly that
+                    // one back — in EVERY shape, including a parameter
+                    // captured by two lambdas, by a lambda inside a loop, or
+                    // by a not-definitely-escaping lambda. Gating the release
+                    // on `freeCellInEnvdtor` alone left those captures
+                    // holding a RAW copy of the caller's Key while the
+                    // caller's own release freed it (the review's b1/b2/b3
+                    // heap-use-after-free). A captured LOCAL keeps the
+                    // `freeCellInEnvdtor` gate — its discharge is a TRANSFER
+                    // of the local's own +1 (the local's scope-end release is
+                    // declined), and that transfer is sound only when this
+                    // env is the cell's one free site.
                     llvm::Value* key =
                         builder_.CreateLoad(ptrTy(), cell, "dictek.envdtor");
                     emitStringRelease(key);
