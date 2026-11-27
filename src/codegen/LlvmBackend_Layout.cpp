@@ -8545,6 +8545,40 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
                             returnedClosureLocalOwnsPlusOne(body))))
             emitClosureRetain(result);
     }
+    // fix #9721 (§27.6 / §14.1 / §28.9, v0.360): the GENERIC-METHOD twin of
+    // the mint above. A reference to a method that DECLARES a bare type
+    // parameter result (`Id<T>(p: T): T`, `Id<T>(p: T?): T?`) at a `string`
+    // binding is called through a function value whose result the caller
+    // releases as a +1 (isPlusOneStringProducer's closure-call arm, #2196
+    // "nullable OR non-nullable", and inside a generic its fix #9007 / #9120
+    // substitution through mintedBareTypeParamResult). The inlined body does
+    // not mint: a declared `T` / `T?` return mints nothing in the body (the
+    // DIRECT call mints at its own call site instead, fix #5300 / #5301 in
+    // lowerCallDispatch), so the thunk handed back a +0 the caller released —
+    // MEASURED on r30-c1 @ 6cc8f04a3, `var f: (string?) -> string? :=
+    // Program.Id<string>; f(s)` aborts "refcount over-release (string)",
+    // while the non-generic `IdS(p: string?): string?` twin, whose own
+    // `return` mints (#2196), is clean. So the thunk takes the mint the
+    // direct call takes, which is the contract the non-generic thunk
+    // inherits from its callee. The decision is the SAME predicate the
+    // closure-call site reads (mintedBareTypeParamResult), asked of the
+    // method's DECLARED result under the reference's own substitution
+    // (installed above), so the two verdicts cannot drift apart. The
+    // callee-own set a lambda pre-pass of an ENCLOSING call may hold names
+    // that call's callee, not this method, so it is set aside for the
+    // question. Only the `string` verdict mints here: a function-typed `T`
+    // cannot be formed at a reference (§28.14 set-erasing position), and a
+    // class, value or collection binding is not in the §28.9 tier.
+    if (!extBlock && result && result->getType()->isPointerTy() &&
+        emitted && !diverged_ && methodReturnsBareTypeParam(ctx_, ms)) {
+        auto savedOwnTParams = std::move(lambdaCalleeOwnTParams_);
+        lambdaCalleeOwnTParams_.clear();
+        const sema::TypeRef* minted = mintedBareTypeParamResult(
+            sema::methodReturnResolvedType(*ms, ctx_));
+        lambdaCalleeOwnTParams_ = std::move(savedOwnTParams);
+        if (closureResultMint(minted) == ClosureResultMint::String)
+            emitStringRetain(result);
+    }
     genericSubst_ = std::move(savedSubst);
     genericSubstSemaTy_ = std::move(savedSema);
 

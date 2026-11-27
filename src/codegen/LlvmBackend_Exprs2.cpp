@@ -5150,8 +5150,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // belongs to the lambda's CALLEE is left alone (lambdaCalleeOwnTParams_).
     const sema::TypeRef* retRcSemaTy = retSemaTy;
     // fix #9007: the predicate is mintedBareTypeParamResult, shared with the
-    // consumers so the mint and the releases agree exactly (a `T?` is never
-    // minted).
+    // consumers so the mint and the releases agree exactly (a declared `T?`
+    // is minted only at a `string` / `string?` binding, fix #9120).
     if (const sema::TypeRef* minted = mintedBareTypeParamResult(retSemaTy))
         retRcSemaTy = minted;
     // fix #9622: the lambda literal at a target-typed slot whose return slot is

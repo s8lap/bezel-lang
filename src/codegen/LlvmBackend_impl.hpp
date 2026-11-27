@@ -30110,10 +30110,12 @@ private:
     // collectStringReleaseEligible's copy arm). A producer/consumer
     // disagreement is a leak (consumer misses a mint) or an over-release
     // (consumer releases an unminted reference). Returns the concrete type the
-    // result substitutes to when, and only when, `t` is a NON-nullable bare
-    // `T` (a DECLARED `T?` is never minted), `T` is bound here, is not a type
+    // result substitutes to when, and only when, `t` is a bare `T` (NON-
+    // nullable, except that a DECLARED `T?` qualifies at a `string` /
+    // `string?` binding, fix #9120 below), `T` is bound here, is not a type
     // parameter of the lambda's own callee, and its binding is a `string` or a
-    // function type. Otherwise nullptr.
+    // function type. Otherwise nullptr. The generic-method reference thunk
+    // (makeGenericMethodThunk, fix #9721) reads it too, for its `string` mint.
     // A lookup only, so const predicates may call it.
     //
     // fix #9118 (§14.1, §27.5, §28.9, v0.359): the binding may be a NULLABLE
