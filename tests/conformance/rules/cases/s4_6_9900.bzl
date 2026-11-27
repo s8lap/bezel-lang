@@ -1,15 +1,13 @@
-//! case: s27_5_9963
+//! case: s4_6_9900
 //! doc: spec
-//! section: 27.5
+//! section: 4.6
 //! title: a key returned from a dictionary-entry parameter outlives the entry and the dictionary
-//! rule: Captured variables are heap-allocated in a closure object
-//! cites: 27.5, 28.9, 28.11
+//! rule: `string` is **runtime-managed**: its memory is reclaimed automatically.
+//! cites: 28.9, 28.11
 //! expect: run
 //! stdout: 1780 xy0 xy199 20
 //! notes: Harvested from the #9533 review (r43-rev-m231-9533, r2/probes/c12_keyret_outlives). A dictionary entry is a
-//!   record value (stdlib DictionaryEntry) whose key is a runtime-managed string; a closure that
-//!   captures the entry parameter holds its key and value for the closure's own lifetime (27.5), and the
-//!   runtime-managed key is discharged exactly once (28.9). Two keys per j are kept, each "xy" + j: lengths sum over j in 0..199 is 200 x 2 + (10 x 1 + 90 x 2 + 100 x 3) = 890, doubled 1780; the first kept key is xy0, the last (index 399) xy199; the junk key has 20 characters.
+//!   record value (stdlib DictionaryEntry) whose key is a runtime-managed string (4.6, 28.9): the key's memory is reclaimed automatically, so a key read out of the entry stays valid after the entry and the dictionary are gone. No closure is involved. Two keys per j are kept, each "xy" + j: lengths sum over j in 0..199 is 200 x 2 + (10 x 1 + 90 x 2 + 100 x 3) = 890, doubled 1780; the first kept key is xy0, the last (index 399) xy199; the junk key has 20 characters.
 module Conf;
 
 public class Program

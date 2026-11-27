@@ -5,7 +5,7 @@
 //! rule: public readonly property Step: long;             // default 1; signed to support descending
 //! cites: 9.8, 23.1
 //! expect: reject
-//! diagnostic: readonly
+//! diagnostic: read-only property
 //! notes: Harvested from the #9497 review (r43-rev-m242-9497, m1_write_step). Stdlib 9.8 declares `Step` as
 //!   a `readonly property`, and spec 23.1 admits an assignment to a `readonly` auto-property only in a
 //!   field initializer or a constructor; `Main` is neither, so `r.Step := 5` is a compile error. The

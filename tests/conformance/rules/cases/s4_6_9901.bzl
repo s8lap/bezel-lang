@@ -1,15 +1,13 @@
-//! case: s27_5_9964
+//! case: s4_6_9901
 //! doc: spec
-//! section: 27.5
+//! section: 4.6
 //! title: a key stored into a class field from a dictionary-entry parameter outlives the entry
-//! rule: Captured variables are heap-allocated in a closure object
-//! cites: 27.5, 28.9, 28.11
+//! rule: `string` is **runtime-managed**: its memory is reclaimed automatically.
+//! cites: 28.9, 28.11
 //! expect: run
 //! stdout: 1780 xy199 xy199 20
 //! notes: Harvested from the #9533 review (r43-rev-m231-9533, r2/probes/c13_keystore_outlives). A dictionary entry is a
-//!   record value (stdlib DictionaryEntry) whose key is a runtime-managed string; a closure that
-//!   captures the entry parameter holds its key and value for the closure's own lifetime (27.5), and the
-//!   runtime-managed key is discharged exactly once (28.9). Each of two PutKey calls per j returns the key length (2 + digits of j), so 1780 over 200; both fields end holding xy199; the junk key has 20 characters.
+//!   record value (stdlib DictionaryEntry) whose key is a runtime-managed string (4.6, 28.9): the key's memory is reclaimed automatically, so a key read out of the entry stays valid after the entry and the dictionary are gone. No closure is involved. Each of two PutKey calls per j returns the key length (2 + digits of j), so 1780 over 200; both fields end holding xy199; the junk key has 20 characters.
 module Conf;
 
 public class Program

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.5
 //! title: closures made in a for-in body over each dictionary entry see that iteration's entry
-//! rule: For `for` loop variables, every pass produces a fresh binding. A lambda captured inside the body sees that iteration's value.
+//! rule: For `for` loop variables, each iteration produces a fresh binding. A lambda captured inside the body sees that iteration's value.
 //! cites: 27.5, 28.9, 28.11
 //! expect: run
 //! stdout: 4000 3000
