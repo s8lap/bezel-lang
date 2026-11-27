@@ -295,3 +295,37 @@ end Program;
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("True\nTrue\n5\n"));
 }
+
+// ===========================================================================
+// Defect 4: `var m := Json.Parse<Msg>(...)` on a value-like CHOICE leaked its
+// string payload, while the agent spelling it is defined as
+// (`var m := Msg.Deserialize(d);`) releases it. Stdlib §2.15 *Ownership at the
+// facade*: "The results are fresh productions"; `Parse<T>` reads "a record,
+// enum, or value-like choice". Spec §9.8, §28.9, v0.360.
+// ===========================================================================
+
+BEZEL_TEST(codegen_json_binary_facade_ff1_2349, json_parse_value_like_choice_bound_local_no_leak_spec_2_15_28_9) {
+    JitResult r = runAotChecked(R"BZ(module M;
+
+import System.Serialization;
+
+public choice Msg: ISerializable, IDeserializable
+  Text(s: string),
+  Empty;
+end Msg;
+
+public class Program
+  public static method Main()
+    var total := 0;
+    for var i in 0..<200 do
+      var m := Json.Parse<Msg>("{\"$case\": \"Text\", \"s\": \"hello\"}");
+      total := total + (case m of Text(var s) => s.Length, Empty => 0);
+    end;
+    Console.WriteLine(total);
+  end Main;
+end Program;
+)BZ");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("1000\n"));
+}

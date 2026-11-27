@@ -54496,6 +54496,37 @@ bool Emitter::isSynthesizedValueLikeChoiceDeserializeCall(
 }
 
 
+// #2349 / stdlib §2.15 (v0.360) *Ownership at the facade* ("the results are
+// fresh productions"): is `call` a `Json.Parse<C>` / `Binary.Parse<C>` facade
+// read (a member of the driver's System.Serialization prelude) whose target
+// `C` is a non-generic value-like choice with a SYNTHESIZED §9.8 factory? The
+// facade body returns that factory's value untouched, so the caller's bound
+// local holds the production's +1, exactly as `var m := C.Deserialize(d);`
+// does. The choice twin of isProvablyFreshRecordFactoryMethod's facade-`Parse`
+// arm, restricted to the synthesized factory (the only choice factory this
+// file proves fresh, as isSynthesizedValueLikeChoiceDeserializeCall admits for
+// the direct spelling); admitted beside it by
+// collectValueLikeChoiceCallResultReleaseEligible. // per §2.15, §9.8, §28.9
+static bool isFacadeParseOfSynthesizedChoiceCall(const ast::CallExpr* call,
+                                                 sema::SemaContext& ctx) {
+    if (!call || !call->callee) return false;
+    auto* ms = dynamic_cast<const sema::MethodSymbol*>(
+        ctx.exprSymbol(*call->callee));
+    if (!ms || ms->name != "Parse" || !ms->parent ||
+        !ms->parent->isSynthesizedPrelude ||
+        (ms->parent->name != "Json" && ms->parent->name != "Binary"))
+        return false;
+    const sema::TypeRef* rt = ctx.exprType(*call);
+    if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named)
+        return false;
+    const sema::TypeSymbol* ts = rt->declaration;
+    return ts && ts->kind == ast::TypeDeclKind::Choice &&
+           ts->genericParams.empty() &&
+           sema::declaresBuiltinInterface(ts, "IDeserializable") &&
+           !sema::declaresDeserializeMethod(ts);
+}
+
+
 // fix #2448 / §9.7 / §28.9 (v0.235): is `call` a call to record `recTs`'s
 // own SYNTHESIZED `Deserialize` factory? See
 // resolveSynthesizedDeserializeCallTarget just above for the recognition
@@ -54540,7 +54571,10 @@ void Emitter::collectValueLikeChoiceCallResultReleaseEligible(
             if (v.init && !v.isUsing) {
                 if (auto* call =
                         dynamic_cast<const ast::CallExpr*>(v.init)) {
-                    if (isSynthesizedValueLikeChoiceDeserializeCall(call)) {
+                    // #2349 / stdlib §2.15: `var m := Json.Parse<Msg>(t);`
+                    // is the same fresh production, through the facade.
+                    if (isSynthesizedValueLikeChoiceDeserializeCall(call) ||
+                        isFacadeParseOfSynthesizedChoiceCall(call, ctx_)) {
                         // The resolved local type (declared annotation, or
                         // — for an inferred `var v := Msg.Deserialize(d)` —
                         // the initializer's exprType) must be the SAME
