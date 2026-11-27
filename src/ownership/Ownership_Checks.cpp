@@ -1481,6 +1481,37 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
                             return;
                         }
                     }
+                    // fix #9698 (§28.8, §28.11, §28.3.7, v0.360): the
+                    // iteration variable of a for-in over a BORROWING source
+                    // (`Array<T>`, `OwningArray<T>`, ...) is "a default-
+                    // iteration variable" — an element borrow, whose owner
+                    // (the collection) disposes the element. It is not in
+                    // `states_` (only an owning-enumerable loop's variable is
+                    // seeded Owned), so neither this walk nor the `var y :=
+                    // move x` classifier saw a borrow, and `[move x]` / `var
+                    // y := move x` marked it moved-from and handed the element
+                    // to a second owner (double dispose). The call-argument
+                    // spelling `Take(move x)` already rejects it through the
+                    // same predicate (`ownedArgSourceIsBorrow`, #5279).
+                    if (auto* loc = dynamic_cast<sema::LocalSymbol*>(sym)) {
+                        if (loc->decl &&
+                            dynamic_cast<const ast::ForStmt*>(loc->decl) &&
+                            ownedArgSourceIsBorrow(*un)) {
+                            reportOnce(
+                                Severity::Error, id->span.begin,
+                                std::string("`move` is not admitted on a "
+                                            "borrow: `") +
+                                    std::string(id->name) +
+                                    "` is the iteration variable of a loop "
+                                    "over a borrowing source, an element "
+                                    "borrow that carries no obligation to "
+                                    "transfer; the collection still owns the "
+                                    "element (\xc2\xa7""28.3.7, \xc2\xa7""28.8, "
+                                    "\xc2\xa7""28.11, v0.360). Take an owned "
+                                    "copy, or iterate an owning enumerable");
+                            return;
+                        }
+                    }
                 }
                 // §28.8.1 / #825: a bare `move _field` is syntactically
                 // identical to `move this._field` — both leave the field in
