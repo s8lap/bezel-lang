@@ -190,3 +190,108 @@ end Program;
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "is the recognized factory"));
 }
+
+// ===========================================================================
+// Defect 3: the facade prelude is prepended into the user's unit, so its
+// bodies resolved `JsonOptions`, `JsonDeserializer`, ... in the USER's module
+// scope, where a user declaration of that name wins (spec §2.2: "imports make
+// names visible, locals win"). A program that declares such a type and never
+// names the facade stopped compiling, with errors citing prelude lines. The
+// facade must bind the standard library's types whatever the user declares.
+// Spec §2.2, stdlib §2.15, v0.360.
+// ===========================================================================
+
+// A user `record JsonOptions` beside `import System.Serialization;`, no facade
+// use (review c4a): compiles and runs exactly as it does without the facade.
+BEZEL_TEST(codegen_json_binary_facade_ff1_2349, user_jsonoptions_record_does_not_capture_facade_prelude_spec_2_2_2_15) {
+    JitResult r = runAot(R"BZ(module M;
+
+import System.Serialization;
+
+public record JsonOptions(Depth: int);
+
+public record P(Name: string, Age: int): ISerializable, IDeserializable;
+
+public class Program
+  public static method Main()
+    var o := new JsonOptions(3);
+    using var s := new JsonSerializer();
+    var p := new P("a", 1);
+    p.Serialize(s);
+    Console.WriteLine(s.ToString());
+    Console.WriteLine(o.Depth);
+  end Main;
+end Program;
+)BZ");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText,
+                    std::string("{\"Name\":\"a\",\"Age\":1}\n3\n"));
+}
+
+// A user `class JsonDeserializer` beside the import (review c4c).
+BEZEL_TEST(codegen_json_binary_facade_ff1_2349, user_jsondeserializer_class_does_not_capture_facade_prelude_spec_2_2_2_15) {
+    JitResult r = runAot(R"BZ(module M;
+
+import System.Serialization;
+
+public class JsonDeserializer
+  public property N: int;
+  public constructor(n: int)
+    N := n;
+  end constructor;
+end JsonDeserializer;
+
+public class Program
+  public static method Main()
+    var d := new JsonDeserializer(4);
+    Console.WriteLine(d.N);
+  end Main;
+end Program;
+)BZ");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("4\n"));
+}
+
+// The facade itself still works beside user types named like every agent and
+// option type its bodies spell: `Json.ToText` / `Json.Parse` and
+// `Binary.ToBytes` / `Binary.Parse` bind the standard library's types.
+BEZEL_TEST(codegen_json_binary_facade_ff1_2349, facade_round_trips_beside_user_types_named_like_its_agents_spec_2_2_2_15) {
+    JitResult r = runAot(R"BZ(module M;
+
+import System.Serialization;
+
+public record JsonOptions(Depth: int);
+public class JsonSerializer
+  public property N: int;
+end JsonSerializer;
+public class JsonDeserializer
+  public property N: int;
+end JsonDeserializer;
+public class BinarySerializer
+  public property N: int;
+end BinarySerializer;
+public class BinaryDeserializer
+  public property N: int;
+end BinaryDeserializer;
+
+public record Point(X: int, Y: int): ISerializable, IDeserializable;
+
+public class Program
+  public static method Main()
+    var p := new Point(3, 4);
+    var text := Json.ToText(p);
+    var q := Json.Parse<Point>(text);
+    Console.WriteLine(q = p);
+    using var bytes := Binary.ToBytes(p);
+    var b := Binary.Parse<Point>(bytes.AsReadOnlySpan());
+    Console.WriteLine(b = p);
+    Console.WriteLine(new JsonOptions(5).Depth);
+  end Main;
+end Program;
+)BZ");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("True\nTrue\n5\n"));
+}

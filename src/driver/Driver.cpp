@@ -316,6 +316,76 @@ public static class Binary
 end Binary;
 )BZ";
 
+// stdlib §2.15 (v0.360, #2349): the built-in types the System.Serialization
+// facade prelude's signatures and bodies spell. The prelude is prepended into
+// the USER's unit, so a bare name in it would resolve in the user's module
+// scope, where a user declaration of the same name wins (§2.2: "imports make
+// names visible, locals win") — a user `record JsonOptions` or `class
+// JsonDeserializer` then captured the facade bodies and broke a program that
+// never names the facade. Each such spelling is stamped
+// `aliasQualifiedBuiltin` (fix #4698's mark: "the type then always names the
+// BUILT-IN: scope lookup ... must not capture it"), so the prelude binds the
+// standard library's types in its own scope whatever the user declares.
+const std::unordered_set<std::string_view>& serializationFacadeBuiltinNames() {
+    static const std::unordered_set<std::string_view> kNames = {
+        "JsonSerializer",   "JsonDeserializer",   "JsonOptions",
+        "BinarySerializer", "BinaryDeserializer", "OwningBuffer",
+        "ReadOnlySpan",     "ReadOnlyArraySpan",
+    };
+    return kNames;
+}
+
+void pinPreludeBuiltinType(ast::Type* t,
+                           const std::unordered_set<std::string_view>& names) {
+    if (!t) return;
+    if (t->kind == ast::TypeKind::Named && t->name &&
+        t->name->parts.size() == 1 && names.count(t->name->parts.front()))
+        t->aliasQualifiedBuiltin = true;
+    for (auto& ga : t->genericArgs) pinPreludeBuiltinType(ga.get(), names);
+}
+
+void pinPreludeBuiltinExpr(ast::Expr* e,
+                           const std::unordered_set<std::string_view>& names) {
+    if (!e) return;
+    if (auto* ne = dynamic_cast<ast::NewExpr*>(e)) {
+        pinPreludeBuiltinType(ne->type.get(), names);
+        for (auto& a : ne->args) pinPreludeBuiltinExpr(a.value.get(), names);
+    } else if (auto* ce = dynamic_cast<ast::CallExpr*>(e)) {
+        pinPreludeBuiltinExpr(ce->callee.get(), names);
+        for (auto& a : ce->args) pinPreludeBuiltinExpr(a.value.get(), names);
+    } else if (auto* ma = dynamic_cast<ast::MemberAccessExpr*>(e)) {
+        pinPreludeBuiltinExpr(ma->target.get(), names);
+    }
+}
+
+// The facade prelude's statement shapes: `using var` / `var` locals,
+// expression statements and `return`.
+void pinPreludeBuiltinNames(ast::SourceFile& prelude,
+                            const std::unordered_set<std::string_view>& names) {
+    for (auto& td : prelude.topDecls) {
+        auto* decl = dynamic_cast<ast::TypeDecl*>(td.get());
+        if (!decl) continue;
+        for (auto& m : decl->members) {
+            auto* md = dynamic_cast<ast::MethodDecl*>(m.get());
+            if (!md) continue;
+            for (auto& p : md->params) pinPreludeBuiltinType(p.type.get(), names);
+            pinPreludeBuiltinType(md->returnType.get(), names);
+            pinPreludeBuiltinExpr(md->exprBody.get(), names);
+            for (auto& st : md->stmts) {
+                if (auto* ld = dynamic_cast<ast::LocalDecl*>(st.get())) {
+                    pinPreludeBuiltinType(ld->type.get(), names);
+                    pinPreludeBuiltinExpr(ld->initializer.get(), names);
+                } else if (auto* es =
+                               dynamic_cast<ast::ExpressionStmt*>(st.get())) {
+                    pinPreludeBuiltinExpr(es->expr.get(), names);
+                } else if (auto* rs = dynamic_cast<ast::ReturnStmt*>(st.get())) {
+                    pinPreludeBuiltinExpr(rs->value.get(), names);
+                }
+            }
+        }
+    }
+}
+
 // Parse ONE auto-imported stdlib prelude source and PREPEND its top-level
 // declarations to `unit`. The prelude sources are program-lifetime constants,
 // so the AST string_views into them stay valid for the whole compilation;
@@ -323,13 +393,16 @@ end Binary;
 // diagnostics sink absorbs any prelude parse diagnostic (the prelude is
 // known-valid — a diagnostic here would be an internal compiler defect, never
 // the user's fault).
-void injectOnePrelude(ast::SourceFile& unit, const std::string& preludeSrc) {
+void injectOnePrelude(
+        ast::SourceFile& unit, const std::string& preludeSrc,
+        const std::unordered_set<std::string_view>* pinnedBuiltins = nullptr) {
     DiagnosticEngine preludeDiags;
     Lexer preludeLexer(preludeSrc, preludeDiags);
     Parser preludeParser(preludeLexer, preludeDiags);
     std::unique_ptr<ast::SourceFile> preludeUnit =
         preludeParser.parseCompilationUnit();
     if (!preludeUnit || preludeDiags.hasErrors()) return;  // defensive: no-op
+    if (pinnedBuiltins) pinPreludeBuiltinNames(*preludeUnit, *pinnedBuiltins);
     // #2047 follow-up 2 / #2131 / §2.3 v0.226: an auto-imported prelude type
     // is SHADOWED by a user top-level declaration of the same name (standard
     // auto-import shadowing — §2.3's paragraph "the other always-available
@@ -390,7 +463,7 @@ void injectStdlibPrelude(ast::SourceFile& unit) {
     }
     if (importsSerialization) {
         static const std::string facadeSrc(kSerializationFacadePreludeSource);
-        injectOnePrelude(unit, facadeSrc);
+        injectOnePrelude(unit, facadeSrc, &serializationFacadeBuiltinNames());
     }
 }
 
