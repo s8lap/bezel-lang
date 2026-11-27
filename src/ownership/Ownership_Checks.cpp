@@ -36162,6 +36162,20 @@ sema::ParameterSymbol* MethodOwnership::callBoundedSourceOf(
                 return s;
         return cd->elseValue ? callBoundedSourceOf(*cd->elseValue) : nullptr;
     }
+    if (auto* cx = dynamic_cast<const ast::CaseExpr*>(&e)) {
+        // fix #9675 (§19.2, §28.14, v0.360): an expression-position `case`
+        // follows the if-expression's arm-meet rule, so a `case` whose arm
+        // result is the callback (or a closure capturing it) CARRIES it
+        // exactly as the `if` spelling does — and its return / store is the
+        // same §28.14 sink. A block-body arm is not structurally inspectable
+        // here (admitting direction, as in callBoundedMixedMergeSource).
+        for (const auto& arm : cx->arms)
+            if (arm.bodyKind == ast::CaseArmBodyKind::Expression &&
+                arm.exprBody)
+                if (sema::ParameterSymbol* s = callBoundedSourceOf(*arm.exprBody))
+                    return s;
+        return nullptr;
+    }
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
         // A local collection literal holding the callback is a local binding;
         // the CARRIER classification makes its later escape the sink.
@@ -36820,8 +36834,8 @@ void MethodOwnership::callBoundedWalkExpr(const ast::Expr& e) {
             // conditional's merge — an OWNED function value that CARRIES the
             // parameter's reference. Read at the store site: the value is
             // either the conditional itself or a local bound from one (the
-            // carrier map). The `case` spelling is not in
-            // `callBoundedSourceOf`'s arms, so it is read HERE — the merge
+            // carrier map). The merge is read HERE, off `callBoundedSourceOf`
+            // (which also follows the `case` spelling since #9675) — the merge
             // sink must not depend on the alias map following it.
             sema::ParameterSymbol* mergeSrc =
                 callBoundedMixedMergeSourceOf(*a.value);
@@ -36913,10 +36927,10 @@ void MethodOwnership::callBoundedWalkExpr(const ast::Expr& e) {
                 // retention), or a terminal/eager builtin — the callback is not
                 // retained past the call. // per §28.14 v0.177
             } else if (mergeSrc && builtinCollectionStoreCallee(callee)) {
-                // fix #9506: the MIXED merge stored into a collection, in the
-                // spelling `callBoundedSourceOf` does not follow (the
-                // expression-position `case`). Same sink, same diagnostic as
-                // the arm above.
+                // fix #9506: the MIXED merge stored into a collection, reached
+                // when `callBoundedSourceOf` does not follow the value (a LOCAL
+                // bound from a mixed merge). Same sink, same diagnostic as the
+                // arm above.
                 reportCallBoundedHolderStore(*a.value, mergeSrc->name,
                                              "stored into a collection");
                 continue;
