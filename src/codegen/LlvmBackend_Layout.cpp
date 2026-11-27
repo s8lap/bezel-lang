@@ -3343,7 +3343,26 @@ llvm::Value* Emitter::coerceThisRecordValue(llvm::Value* v,
                                             llvm::Type* expectedTy) {
     if (!v || v != currentThis_ || !v->getType()->isPointerTy() || !expectedTy)
         return v;
-    if (const sema::TypeSymbol* rec = currentReceiverRecordType()) {
+    const sema::TypeSymbol* rec = currentReceiverRecordType();
+    // fix #9611 (§14.1, §9.4, v0.360): a LAMBDA body inside a GENERIC record's
+    // (or choice's) ERASED TEMPLATE has no live receiver substitution, so
+    // `currentReceiverRecordType` declines (#8127) and the closure's `ret`
+    // carried the receiver cell's POINTER where its declared return type is
+    // the record STRUCT (IR verification failure). The erased template's
+    // closure return type IS the unsubstituted `recordStruct`, so the
+    // identity guard below still decides: the load fires only when
+    // `expectedTy` is exactly that struct, giving the closure the same
+    // by-value convention the specialization (and the non-generic #9560
+    // shape) already uses.
+    if (!rec && lambdaFnEnclosingType_.count(currentFn_)) {
+        const ThisReceiverOwner o = thisReceiverOwner();
+        if (o.type && !o.genericLayoutLive &&
+            !sema::genericParamNames(o.type).empty() &&
+            (o.type->kind == ast::TypeDeclKind::Record ||
+             o.type->kind == ast::TypeDeclKind::Choice))
+            rec = o.type;
+    }
+    if (rec) {
         // fix #357 (§35.7, v0.334): the receiver may be a CHOICE, whose
         // value-type sum layout is `choiceStruct`, not `recordStruct`. The
         // identity guard below is what keeps this sound: the load fires only
