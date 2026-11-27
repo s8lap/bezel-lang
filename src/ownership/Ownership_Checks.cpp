@@ -20141,6 +20141,39 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
             if (part.expr) recordBorrowUseExpr(*part.expr, attr);
         return;
     }
+    // issue #9576 (§28.3.9, v0.360): this walk had NO arm for the expression-
+    // position `case`, so a read of a borrow holder that appears ONLY inside a
+    // `case` expression's scrutinee, an arm guard or an arm result was never
+    // recorded: `keep := (case j of 0 => b, _ => b);` stored the borrow `b`
+    // in an outer binding while the consume-site freeze saw no use of `b` at
+    // all, and the owner was reassigned under the holder (ASan heap-use-after-
+    // free on the later read of `keep`). The `if` expression twin
+    // (ConditionalExpr above) records its condition and both branches, so the
+    // `case` form records scrutinee, guards and every arm body the same way.
+    // Patterns are not walked. // per §28.3.9
+    if (auto* cx = dynamic_cast<const ast::CaseExpr*>(&e)) {
+        recordBorrowUseCaseParts(cx->scrutinee.get(), cx->arms, attributeOffset);
+        return;
+    }
+    if (auto* wx = dynamic_cast<const ast::WithExpr*>(&e)) {
+        if (wx->source) recordBorrowUseExpr(*wx->source, attributeOffset);
+        for (const auto& ia : wx->assigns)
+            if (ia.value) recordBorrowUseExpr(*ia.value, attributeOffset);
+        return;
+    }
+    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+        for (const auto& k : cl->keys)
+            if (k) recordBorrowUseExpr(*k, attributeOffset);
+        for (const auto& el : cl->elements)
+            if (el) recordBorrowUseExpr(*el, attributeOffset);
+        return;
+    }
+    if (auto* rx = dynamic_cast<const ast::RangeExpr*>(&e)) {
+        if (rx->lo) recordBorrowUseExpr(*rx->lo, attributeOffset);
+        if (rx->hi) recordBorrowUseExpr(*rx->hi, attributeOffset);
+        if (rx->step) recordBorrowUseExpr(*rx->step, attributeOffset);
+        return;
+    }
     if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
         // A borrow read inside a lambda body is still a use of that borrow when
         // the lambda value is later invoked; descend so such reads are counted.
@@ -20190,6 +20223,39 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
             }
         return;
     }
+}
+
+// issue #9576 (§28.3.9, v0.360): the shared walk of a `case`'s reads for the
+// freeze's use pre-scan: the scrutinee, then per arm the guard, the
+// expression body and the block body's statements. Shared by the
+// expression-position (recordBorrowUseExpr) and statement-position
+// (collectBorrowUsesStmt) arms so the two forms cannot drift. Only the
+// selected arm runs, so the arm bodies are walked one conditional level
+// deeper, exactly as the IfStmt walk does.
+void MethodOwnership::recordBorrowUseCaseParts(
+        const ast::Expr* scrutinee, const std::vector<ast::CaseArm>& arms,
+        std::uint32_t attributeOffset) {
+    // The §35.5 form-2 owning-match marker `case move w of …` is the match's
+    // own K3.4 consume of `w`, not a read of `w` by a holder, and its operand
+    // is a bare identifier (nothing else to walk). It stays unrecorded, as it
+    // was before #9576: recording it would make the NEXT thing the freeze
+    // asks of `w` ("is `w` read after its source was consumed?") fire on the
+    // construction `var w := W1<Own>.Ok(w0); case move w of …`, an admitted
+    // §35.3 program that owning_choice_argument_move_6182 pins. The same
+    // imprecision already rejects the equivalent `var w2 := move w;`
+    // (filed separately), which is why the marker alone is left out here.
+    const auto* mv = dynamic_cast<const ast::UnaryExpr*>(scrutinee);
+    const bool ownMatchMarker = mv && mv->op == "move" &&
+                                owningMatchScrutineeForm(scrutinee);
+    if (scrutinee && !ownMatchMarker)
+        recordBorrowUseExpr(*scrutinee, attributeOffset);
+    ++borrowUseCondDepth_;
+    for (const auto& arm : arms) {
+        if (arm.guard) recordBorrowUseExpr(*arm.guard, attributeOffset);
+        if (arm.exprBody) recordBorrowUseExpr(*arm.exprBody, attributeOffset);
+        collectBorrowUses(arm.stmts);
+    }
+    --borrowUseCondDepth_;
 }
 
 void MethodOwnership::collectBorrowUses(
@@ -20390,13 +20456,27 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         collectBorrowUses(dob->body);
         return;
     }
+    // issue #9576 (§28.3.9, v0.360): the statement-position `case` had no arm
+    // either, so `case j of 0 => lst.Add(b), _ => lst.Add(b) end case;` stored
+    // the borrow `b` with no use of it recorded, and the owner's reassignment
+    // after the case was admitted (ASan heap-use-after-free). Same walk as the
+    // expression form: scrutinee, guards, arm bodies.
+    if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
+        recordBorrowUseCaseParts(cs->scrutinee.get(), cs->arms, 0);
+        return;
+    }
     if (auto* ts = dynamic_cast<const ast::TryStmt*>(&s)) {
         // §28.3 (#1741): try / catch / finally bodies may execute partially or
         // not at all — conditional, so raise the depth (sound over-rejection).
         ++borrowUseCondDepth_;
         collectBorrowUses(ts->body);
-        for (const auto& arm : ts->catches)
+        for (const auto& arm : ts->catches) {
+            // issue #9576 (§28.3.9, v0.360): a catch arm's `when` guard is an
+            // ordinary operand read and was never walked (only the arm body
+            // was), so a borrow stored by the guard went unseen.
+            if (arm.guard) recordBorrowUseExpr(*arm.guard);
             if (arm.body) collectBorrowUsesStmt(*arm.body);
+        }
         collectBorrowUses(ts->finallyBody);
         --borrowUseCondDepth_;
         return;

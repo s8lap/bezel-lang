@@ -4510,6 +4510,9 @@ private:
     // dataflow. Called once at the start of run(). // per §28.3
     void collectBorrowUses(const std::vector<std::unique_ptr<ast::Stmt>>& body);
     void collectBorrowUsesStmt(const ast::Stmt& s);
+    void recordBorrowUseCaseParts(const ast::Expr* scrutinee,
+                                  const std::vector<ast::CaseArm>& arms,
+                                  std::uint32_t attributeOffset);
     // §28.3 (v0.186, #1726): if `ld` declares a local whose initializer produces
     // a borrow-bearing record / builtin span view (isBorrowBearingRecordOrSpan),
     // record the source binding(s) it carries into recordBorrowLocalSource_ (the
