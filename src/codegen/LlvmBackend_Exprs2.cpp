@@ -4180,9 +4180,26 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // holder's lifetime (the local at depth `declScopeDepth`)
         // ends before its `+1` content would otherwise die.
         // fix #8723 / #8747: a kept capture has no deferred release either.
+        //
+        // fix #9720 (§27.5 / §28.9, v0.360): nor has a `string` PATTERN
+        // BINDING over a payload-LENDING scrutinee (`borrowedPayloadBindings_`,
+        // #9706). The deferred release is "the local's single +1", and such a
+        // binding owns none: the matcher extracts the payload RAW, and the
+        // scrutinee's owner (`this`'s caller, a `string` parameter's caller, a
+        // field) releases its reference on its own schedule. Deferring it here
+        // also SUPPRESSED the envdtor's release, which in turn switched off
+        // the #9706 first-capture retain below — so a NON-escaping lambda in a
+        // deeper scope of the arm (`N2(n) => do var g := lambda() =>
+        // n.Length; k := g(); end`) gave back, at the arm's end, a reference
+        // nobody took: "refcount over-release (string)". Such a binding is
+        // captured the way a captured PARAMETER is (#2689): every capture
+        // retains and its envdtor releases, whichever scope the env dies in.
+        const bool borrowedPatternString =
+            contentIsString && isPatternBinding &&
+            borrowedPayloadBindings_.count(static_cast<const void*>(decl));
         bool contentDeferredToOwner = false;
         if ((contentIsString || contentIsClosure) &&
-            !capturedLocalKeptWithoutReference &&
+            !capturedLocalKeptWithoutReference && !borrowedPatternString &&
             !alreadyBoxed && !isForVar && declScopeDepth > 0 &&
             currentFn_ == cellFreeEligibleFn_ &&
             cellFreeEligible_.count(static_cast<const void*>(decl)) &&
