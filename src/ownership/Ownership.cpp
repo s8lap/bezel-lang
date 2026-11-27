@@ -8401,8 +8401,8 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
         // defect 2, not this issue's owned half.)
         bool ownedLocal = false;
         if (const auto* ls = dynamic_cast<sema::LocalSymbol*>(sym)) {
-            const auto* ld =
-                dynamic_cast<const ast::LocalDecl*>(ls->decl);
+            // LOCALDECL-ONLY: only an OWNED tracked local reaches here, and a `const` local can never hold an owned value (§21.1)
+            const auto* ld = dynamic_cast<const ast::LocalDecl*>(ls->decl);
             ownedLocal = ld && !ld->isUsing && isOwnedTrackedLocal(sym);
         }
         if (!ownedParam && !ownedLocal) continue;
