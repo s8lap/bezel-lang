@@ -51946,16 +51946,25 @@ void Emitter::collectClosureReleaseEligible(
     auto bareReturnUnderBranch = [&](const ast::Node* ld) -> bool {
         using StmtList = std::vector<std::unique_ptr<ast::Stmt>>;
         const void* key = static_cast<const void*>(ld);
-        std::function<bool(const ast::Stmt*)> hasReturn =
-                [&](const ast::Stmt* st) -> bool {
+        // `exits` false: a bare `return <ld>;` below `st`. `exits` true: ANY
+        // way out of the statement's path (fix #9704: a `return` of something
+        // else, `throw`, `break`, `continue`), which a later direct
+        // `return <ld>;` of the declaring list can then be bypassed by.
+        std::function<bool(const ast::Stmt*, bool)> hasReturn =
+                [&](const ast::Stmt* st, bool exits) -> bool {
             if (!st) return false;
             if (auto* r = dynamic_cast<const ast::ReturnStmt*>(st)) {
+                if (exits) return true;
                 ClosureEscapeWalker rw{ctx_, key, &slotPolicy};
                 return r->value && rw.isTargetIdent(r->value.get());
             }
+            if (exits && (dynamic_cast<const ast::ThrowStmt*>(st) ||
+                          dynamic_cast<const ast::BreakStmt*>(st) ||
+                          dynamic_cast<const ast::ContinueStmt*>(st)))
+                return true;
             auto any = [&](const StmtList& l) {
                 for (auto& x : l)
-                    if (hasReturn(x.get())) return true;
+                    if (hasReturn(x.get(), exits)) return true;
                 return false;
             };
             if (auto* is = dynamic_cast<const ast::IfStmt*>(st)) {
@@ -51971,7 +51980,7 @@ void Emitter::collectClosureReleaseEligible(
             } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st)) {
                 if (any(ts->body) || any(ts->finallyBody)) return true;
                 for (auto& c : ts->catches)
-                    if (hasReturn(c.body.get())) return true;
+                    if (hasReturn(c.body.get(), exits)) return true;
             } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st)) {
                 for (auto& arm : cs->arms)
                     if (any(arm.stmts)) return true;
@@ -51985,10 +51994,24 @@ void Emitter::collectClosureReleaseEligible(
                 [&](const StmtList& l) -> std::optional<bool> {
             for (std::size_t i = 0; i < l.size(); ++i) {
                 if (static_cast<const void*>(l[i].get()) == key) {
+                    // fix #9704 (§28.9, §27.5, v0.360): a direct `return
+                    // <ld>;` is reached on every path only when no earlier
+                    // statement after the declaration can leave the list
+                    // first (an early `return g;`, `throw`, `break`,
+                    // `continue`): that path never reaches the transfer, so
+                    // it holds the slot's reference with nothing to give it
+                    // back.
+                    bool earlierExit = false;
                     for (std::size_t j = i + 1; j < l.size(); ++j) {
                         const ast::Stmt* st = l[j].get();
-                        if (dynamic_cast<const ast::ReturnStmt*>(st)) continue;
-                        if (hasReturn(st)) return true;
+                        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(st)) {
+                            ClosureEscapeWalker rw{ctx_, key, &slotPolicy};
+                            if (r->value && rw.isTargetIdent(r->value.get()))
+                                return earlierExit;
+                            return false;  // the list ends here for ld
+                        }
+                        if (hasReturn(st, false)) return true;
+                        if (hasReturn(st, true)) earlierExit = true;
                     }
                     return false;
                 }
