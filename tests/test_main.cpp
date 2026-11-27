@@ -184,11 +184,12 @@ static void atomicWriteShardSummary(const std::string& path,
 // command line (the lesson build_token.sh's header records for compiles). The
 // one place every test run passes through is this main().
 //
-// The holder is scripts/test_token.sh, which takes the token through
-// scripts/build_token.sh unchanged: a launcher-aware daemon hands out a FIFO
-// token and the holder reads as `bzl-tok-held` (counted by the daemon's
-// audit, so a test-held token is never re-minted as lost), with no daemon one
-// of the flock slots is taken, and BEZEL_JOBSERVER=off (gate.sh) skips it.
+// The holder is scripts/test_token.sh. Since #9595 it takes one slot of a
+// pool reserved for test runs (BEZEL_TEST_SLOTS flock slots, granted in
+// arrival order), NOT a token from the compiles' FIFO: on 2026-11-27 ~28 test
+// runs waited ~50 min for a FIFO token while lane builds ran. Its comm is
+// `bzl-test-held` (`bzl-test-wait` while queued), and BEZEL_JOBSERVER=off
+// (gate.sh) skips it. The "token" below is that slot.
 //
 // It is spawned as a CHILD rather than re-exec'ing this binary under the
 // launcher. Under a re-exec the pid a caller holds would be the bash holder,

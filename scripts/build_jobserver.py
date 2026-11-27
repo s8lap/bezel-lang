@@ -62,11 +62,16 @@ Everything the daemon reports is now an OBSERVED quantity, never a guess:
              build nests several make levels and each level has its own
              implicit slot; a plain `make` build has one.
   build_jobs the running jobs under the joined builds.
-  tests      (`status` only) live bezel_tests_* processes, box-wide, and
-             tests_holding / tests_wait of them holding / queued for a token.
-             Every test process takes one through scripts/test_token.sh
-             (tests/test_main.cpp); its holder is a `bzl-tok-held` launcher,
-             so it is already in tok_held and the audit needs no change.
+  tests      (`status` only) live bezel_tests_* processes, box-wide.
+             Every test process takes one slot of its OWN pool through
+             scripts/test_token.sh (tests/test_main.cpp), NOT a FIFO token
+             (#9595): test_slots / test_held / test_wait are that pool's
+             size and its holders and queued waiters (comm `bzl-test-held` /
+             `bzl-test-wait`). They never hold the FIFO, so the audit does
+             not see them and needs no change. tests_holding / tests_wait
+             are the test processes still holding / queued for a FIFO token
+             through an older tree's test_token.sh (part of tok_held /
+             tok_wait); they fall to 0 as those runs end.
 
 The audit re-mints a token only when the deficit is PROVABLE: the pool is
 short by more than the launchers hold AND more than any joined build could be
@@ -287,11 +292,12 @@ def test_pids() -> set[int]:
 
 
 def test_census(fifo: str, self_pid: int) -> tuple[int, int, int]:
-    """(live test processes, those holding a pool token, those queued for one).
+    """(live test processes, those holding a FIFO token, those queued for one).
 
-    CLIENT SIDE ONLY (`status`): the daemon's audit does not need it, because
-    a test's token is held by a `bzl-tok-held` child (scripts/test_token.sh,
-    spawned by tests/test_main.cpp) that the audit already counts in tok_held.
+    CLIENT SIDE ONLY (`status`). Since #9595 a test takes a slot of its own
+    pool (`test_pool_census`), not a FIFO token, so the two FIFO counts are
+    only the runs of an older tree's scripts/test_token.sh, whose holder is a
+    `bzl-tok-held` child that the audit counts in tok_held.
 
     A test process is a process whose comm starts with `bezel_tests` and whose
     parent's does not: the fork-isolated `Driver::compileFile` children carry
@@ -309,6 +315,57 @@ def test_census(fifo: str, self_pid: int) -> tuple[int, int, int]:
             if parent in tests:
                 (holding if comm == LAUNCHER_HOLDING else waiting).add(parent)
     return len(tests), len(holding), len(waiting)
+
+
+TEST_SLOT_HOLDING = "bzl-test-held"
+TEST_SLOT_WAITING = "bzl-test-wait"
+DEFAULT_TEST_SLOTS = 6
+
+
+def test_slots_dir(d: str) -> str:
+    """The test pool's directory (scripts/test_token.sh: BEZEL_TEST_SLOTS_DIR,
+    default <jobserver dir>/test-slots)."""
+    return os.environ.get("BEZEL_TEST_SLOTS_DIR") or os.path.join(d, "test-slots")
+
+
+def test_slots_size() -> int:
+    """The test pool's size as test_token.sh reads it from the same variable."""
+    v = os.environ.get("BEZEL_TEST_SLOTS", "")
+    return int(v) if v.isdigit() and int(v) > 0 else DEFAULT_TEST_SLOTS
+
+
+def test_pool_census(slots_dir: str) -> tuple[int, int]:
+    """(holders of a test slot, waiters queued for one) in `slots_dir`.
+
+    A test slot's holder is a scripts/test_token.sh process (comm
+    `bzl-test-held`, or `bzl-test-wait` while queued) with a descriptor open
+    on a file under `slots_dir`: a slot file once it holds one, its queue file
+    while it waits. Scoping by the directory keeps one pool's census out of
+    another's (the gate self-tests run scratch pools next to the live one)."""
+    root = os.path.realpath(slots_dir) + os.sep
+    held = waiting = 0
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        comm = _comm(int(name))
+        if comm not in (TEST_SLOT_HOLDING, TEST_SLOT_WAITING):
+            continue
+        try:
+            fds = os.listdir(f"/proc/{name}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{name}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith(root):
+                if comm == TEST_SLOT_HOLDING:
+                    held += 1
+                else:
+                    waiting += 1
+                break
+    return held, waiting
 
 
 def _count_procs(names: tuple[str, ...]) -> int:
@@ -504,20 +561,26 @@ def status(d: str) -> int:
     # gap between them (clang far above held + #builds) is the leak signature
     # this field exists to make visible immediately.
     clang = _count_procs(("clang", "clang++", "cc1plus"))
-    # `tests` / `tests_holding` / `tests_wait`: test processes (bezel_tests_*)
-    # alive, how many hold a token and how many are queued for one. They are
-    # part of tok_held / tok_wait, so the compiles' share is tok_held -
-    # tests_holding (and tok_wait - tests_wait). A gap between tests and tests_holding
-    # is a test run that is NOT rationed (BEZEL_JOBSERVER=off, a gate, or a
-    # binary built before test_main took a token) -- which is the measurement
-    # this field exists for: before tests took tokens the pool read
+    # `tests`: test processes (bezel_tests_*) alive. `test_slots` /
+    # `test_held` / `test_wait`: the tests' OWN pool (scripts/test_token.sh,
+    # #9595) -- its size, the slots held and the tests queued for one. A
+    # test slot is not a FIFO token, so none of these is in tok_held /
+    # tok_wait. A gap between tests and test_held is a test run that is NOT
+    # rationed (BEZEL_JOBSERVER=off, a gate, a binary built before test_main
+    # took a token, or an older tree's run on the FIFO) -- the measurement
+    # this field exists for: before tests were rationed the pool read
     # `available=20 held=0` with ~20 test processes running.
+    # `tests_holding` / `tests_wait`: tests on the FIFO through an older
+    # tree's test_token.sh. They ARE part of tok_held / tok_wait, so the
+    # compiles' share is tok_held - tests_holding (tok_wait - tests_wait).
     tests, tests_holding, tests_wait = test_census(p["fifo"], os.getpid())
+    test_held, test_wait = test_pool_census(test_slots_dir(d))
     print(f"build_jobserver: available={obs.available} held={obs.held} "
           f"tok_held={obs.tok_held} tok_wait={obs.tok_wait} "
           f"builds={obs.builds} jobs={int(n) + obs.builds} "
-          f"clang={clang} tests={tests} tests_holding={tests_holding} "
-          f"tests_wait={tests_wait} "
+          f"clang={clang} tests={tests} test_slots={test_slots_size()} "
+          f"test_held={test_held} test_wait={test_wait} "
+          f"tests_holding={tests_holding} tests_wait={tests_wait} "
           f"tokens={n} pid={pid} fifo={p['fifo']}")
     return 0
 

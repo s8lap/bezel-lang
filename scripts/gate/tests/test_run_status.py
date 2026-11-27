@@ -123,8 +123,8 @@ class RunStatusTest(unittest.TestCase):
         self.assertNotIn("ACTION: jobserver", out)
 
     def test_jobserver_row_shows_compiles_and_tests_separately(self):
-        # Tests hold pool tokens too (tests/test_main.cpp, 2026-11-04), so the
-        # row splits tok_held into a compiles part and a tests part.
+        # Tests are rationed too (tests/test_main.cpp, 2026-11-04), since #9595
+        # by a slot pool of their own, so the row shows compiles and tests apart.
         import sys
         import time
         fake = self.d / "fakebin"
@@ -148,7 +148,8 @@ class RunStatusTest(unittest.TestCase):
             daemon.wait(timeout=10)
         self.assertIn("pool 3/3 free, held 0", js)
         self.assertIn("compiles: held 0 wait 0 builds 0", js)
-        self.assertRegex(js, r"tests: \d+ running, 0 holding, 0 waiting")
+        self.assertRegex(js, r"tests: \d+ running, 0/\d+ slots held, 0 waiting")
+        self.assertNotIn("on the FIFO", js)
 
     def test_bad_arguments_exit_64_instead_of_looping(self):
         for argv in (["--target"], ["--staging"], ["--target", "abc"], ["--target", "-1"],

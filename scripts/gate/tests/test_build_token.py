@@ -23,16 +23,20 @@ Pin groups:
   5. Crash safety: a SIGKILLed launcher's token is restored by the audit; a
      job never inherits the FIFO; a waiter whose daemon dies falls back to
      the slots instead of hanging.
-  6. Test runs take a token (scripts/test_token.sh, spawned by
-     tests/test_main.cpp). MEASURED 2026-11-04 ~19:30: the pool read
-     `available=20 held=0` while ~20 bezel_tests_* processes ran. A fake test
-     process speaks the same descriptor protocol test_main.cpp does: one token
-     is held while it runs and comes home when it exits (also on SIGKILL of
-     the test); the daemon never re-mints it; a nested run does not take a
-     second one; BEZEL_JOBSERVER=off bypasses; a SIGKILLed holder's token is
-     restored by the audit; `status` counts the test and its token. When a
-     hooked bezel_tests_support is built, the same is checked on the real
-     binary, plus the enumeration bypass.
+  6. Test runs take a slot of their OWN pool (scripts/test_token.sh, spawned
+     by tests/test_main.cpp), not a FIFO token. MEASURED 2026-11-04 ~19:30:
+     the pool read `available=20 held=0` while ~20 bezel_tests_* processes
+     ran, so tests are rationed; MEASURED 2026-11-27 (#9595): 28 test runs
+     waited ~50 min for a FIFO token while builds ran, so they ration among
+     themselves. Every row runs with the FIFO drained. A fake test process
+     speaks the same descriptor protocol test_main.cpp does: one slot is held
+     while it runs and is released when it exits (also on SIGKILL of the test
+     or of the holder); the cap holds at N; slots are granted in arrival
+     order, also past a waiter that died queued; a queued test that exits
+     leaves the queue; a nested run does not take a second slot;
+     BEZEL_JOBSERVER=off bypasses; `status` reports the pool and keeps it out
+     of tok_held. When a hooked bezel_tests_support is built, the same is
+     checked on the real binary, plus the enumeration bypass.
 Everything runs in a TemporaryDirectory; nothing touches the production pool.
 """
 
@@ -350,9 +354,11 @@ TEST_TOKEN = os.path.abspath(os.path.join(SCRIPTS, "test_token.sh"))
 
 # A stand-in for a bezel_tests_<area> process: the descriptor protocol of
 # tests/test_main.cpp's holdTestToken, verbatim. Prints `held` / `none` to the
-# marker once the holder has answered, then sleeps argv[2] seconds. With
-# argv[3] it starts a NESTED fake test (with this process's environment, as a
-# test binary started by a test would) and waits for it.
+# marker once the holder has answered (and appends its own name to
+# $FAKE_ORDER_LOG, if set, in the order the slots were granted), then sleeps
+# argv[2] seconds. With argv[3] it starts a NESTED fake test (with this
+# process's environment, as a test binary started by a test would) and waits
+# for it.
 FAKE_TEST = r"""
 import os, sys, time
 marker, secs = sys.argv[1], float(sys.argv[2])
@@ -377,6 +383,9 @@ else:
     got = os.read(ready_r, 1)
     if got:
         os.environ["BEZEL_TEST_TOKEN_HELD"] = "1"
+if got and os.environ.get("FAKE_ORDER_LOG"):
+    with open(os.environ["FAKE_ORDER_LOG"], "a") as f:
+        f.write(os.path.basename(marker) + "\n")
 with open(marker, "w") as f:
     f.write("held" if got else "none")
 if len(sys.argv) > 3:
@@ -387,8 +396,13 @@ else:
 """
 
 
-class TestRunTakesATokenTest(LauncherTestBase):
-    """Group 6: the test-run token (scripts/test_token.sh)."""
+class TestRunTakesATestSlotTest(LauncherTestBase):
+    """Group 6: the test-run slot (scripts/test_token.sh, #9595).
+
+    Every row runs with the compiles' FIFO DRAINED (every token held by a
+    compile launcher), the state measured on 2026-11-27 when ~28 test runs
+    waited ~50 min for a FIFO token: a test slot must not depend on it."""
+    SLOTS = 2
 
     def setUp(self):
         super().setUp()
@@ -396,8 +410,17 @@ class TestRunTakesATokenTest(LauncherTestBase):
         with open(self.fake, "w") as f:
             f.write(FAKE_TEST)
         self.env["FAKE_TEST_TOKEN_SCRIPT"] = TEST_TOKEN
-        self.env.pop("BEZEL_TEST_TOKEN_HELD", None)
+        self.env["BEZEL_TEST_SLOTS"] = str(self.SLOTS)
+        for k in ("BEZEL_TEST_TOKEN_HELD", "BEZEL_TEST_SLOTS_DIR"):
+            self.env.pop(k, None)
+        # The default: <BEZEL_JOBSERVER_DIR>/test-slots.
+        self.sdir = os.path.join(self.dir, "test-slots")
         self.procs = []
+        self.hogs = [subprocess.Popen([LAUNCHER, "sleep", "120"], env=self.env,
+                                      stderr=subprocess.DEVNULL, start_new_session=True)
+                     for _ in range(self.TOKENS)]
+        self.procs.extend(self.hogs)
+        self.assertTrue(_wait_for(lambda: self.avail() == 0), "could not drain the FIFO")
 
     def tearDown(self):
         for p in self.procs:
@@ -424,9 +447,25 @@ class TestRunTakesATokenTest(LauncherTestBase):
 
     def holder_of(self, pid):
         for c in self.children(pid):
-            if _slurp(f"/proc/{c}/comm").strip().startswith("bzl-tok-"):
+            if _slurp(f"/proc/{c}/comm").strip().startswith("bzl-"):
                 return c
         return None
+
+    def slots_held(self):
+        """How many of this pool's slot files are flocked right now (probed
+        from outside with flock -n, so it does not rely on the census)."""
+        n = 0
+        for i in range(self.SLOTS):
+            path = os.path.join(self.sdir, f"slot.{i}")
+            if not os.path.exists(path):
+                continue
+            r = subprocess.run([FLOCK, "-n", path, "true"])
+            n += r.returncode != 0
+        return n
+
+    def pool(self):
+        """(test slots held, tests queued) by the census `status` reports."""
+        return bj.test_pool_census(self.sdir)
 
     def script(self, env, stdin, ready):
         """test_token.sh with `stdin` on fd 0 and `ready` on fd 3, the way
@@ -435,70 +474,152 @@ class TestRunTakesATokenTest(LauncherTestBase):
             ["bash", "-c", f'exec bash "$0" 3>&{ready} {ready}>&-', TEST_TOKEN],
             env=env, stdin=stdin, pass_fds=(ready,), start_new_session=True)
 
-    def census(self, pid):
-        """(is `pid` counted as a test, tests holding a token of THIS pool,
-        tests queued for one). `tests` itself is box-wide, so other lanes'
-        test runs are in it; the holding/waiting counts are per pool."""
-        _, holding, waiting = bj.test_census(os.path.join(self.dir, "fifo"), os.getpid())
-        return pid in bj.test_pids(), holding, waiting
+    def test_a_drained_fifo_does_not_block_a_test(self):
+        # THE #9595 repro: every FIFO token is held by a compile, and the test
+        # still gets its slot at once, without taking a token.
+        p, marker = self.fake_test("t0", 1.0)
+        self.assertTrue(_wait_for(lambda: _slurp(marker) == "held", timeout=10),
+                        "a test waited for a FIFO token")
+        self.assertEqual(self.avail(), 0)
+        self.assertEqual(p.wait(timeout=20), 0)
 
-    def test_one_token_held_while_the_test_runs_and_returned_on_exit(self):
-        # Runs across ~15 audits (interval 0.2 s, confirm 2): a daemon that did
-        # not count the test's holder would re-mint its token (avail back to N).
-        p, marker = self.fake_test("t1", 3.0)
-        self.assertTrue(_wait_for(lambda: _slurp(marker) == "held"), "no token taken")
-        seen = []
-        while p.poll() is None:
-            seen.append(self.avail())
-            time.sleep(0.1)
-            if len(seen) == 10:
-                holder = self.holder_of(p.pid)
-                self.assertIsNotNone(holder, "no holder child under the test")
-                self.assertEqual(_slurp(f"/proc/{holder}/comm").strip(), "bzl-tok-held")
-                self.assertEqual(self.census(p.pid), (True, 1, 0))
-        self.assertEqual(p.wait(), 0)
-        self.assertGreaterEqual(len(seen), 15)
-        self.assertEqual(set(seen[:-2]), {self.TOKENS - 1},
-                         "the test's token was re-minted or never taken")
-        self.assertTrue(_wait_for(lambda: self.avail() == self.TOKENS),
-                        "the test's token never came home")
-        repaired = [line.split("\t")[-1].strip()
-                    for line in _slurp(os.path.join(self.dir, "samples.tsv")).splitlines()
-                    if not line.startswith("epoch")]
-        self.assertTrue(repaired and set(repaired) == {"0"},
-                        f"the audit repaired the pool while a test held a token: {repaired}")
+    def test_one_slot_held_while_the_test_runs_and_released_on_exit(self):
+        p, marker = self.fake_test("t1", 2.0)
+        self.assertTrue(_wait_for(lambda: _slurp(marker) == "held"), "no slot taken")
+        holder = self.holder_of(p.pid)
+        self.assertIsNotNone(holder, "no holder child under the test")
+        # Not `bzl-tok-held`: the daemon counts that comm as a FIFO holder.
+        self.assertEqual(_slurp(f"/proc/{holder}/comm").strip(), "bzl-test-held")
+        self.assertFalse(any(os.path.realpath(os.path.join(self.dir, "fifo")) ==
+                             os.path.realpath(f"/proc/{holder}/fd/{fd}")
+                             for fd in os.listdir(f"/proc/{holder}/fd")),
+                         "the test holder holds the FIFO open")
+        self.assertEqual(self.slots_held(), 1)
+        self.assertEqual(self.pool(), (1, 0))
+        self.assertEqual(p.wait(timeout=20), 0)
+        self.assertTrue(_wait_for(lambda: self.slots_held() == 0, timeout=5),
+                        "the slot was not released when the test exited")
+        self.assertTrue(_wait_for(lambda: not os.path.exists(f"/proc/{holder}"), timeout=5))
 
-    def test_a_sigkilled_test_returns_its_token(self):
+    def test_a_sigkilled_test_releases_its_slot(self):
         # The holder's stdin is a pipe only the test writes: SIGKILL of the
-        # test is EOF for the holder, which then hands the token back itself.
+        # test is EOF for the holder, which then exits and drops its flock.
         p, marker = self.fake_test("t2", 60)
         self.assertTrue(_wait_for(lambda: _slurp(marker) == "held"))
         holder = self.holder_of(p.pid)
         self.assertIsNotNone(holder)
         os.kill(p.pid, signal.SIGKILL)
         p.wait(timeout=10)
-        self.assertTrue(_wait_for(lambda: self.avail() == self.TOKENS, timeout=5),
-                        "a SIGKILLed test's token never came home")
+        self.assertTrue(_wait_for(lambda: self.slots_held() == 0, timeout=5),
+                        "a SIGKILLed test's slot was never released")
         self.assertTrue(_wait_for(lambda: not os.path.exists(f"/proc/{holder}"), timeout=5),
                         "the holder outlived its test")
 
-    def test_a_nested_test_does_not_take_a_second_token(self):
-        # With a pool of 1, a nested run that queued for a second token while
-        # its parent held the only one would deadlock.
-        drain = os.open(os.path.join(self.dir, "fifo"), os.O_RDWR | os.O_NONBLOCK)
-        try:
-            os.read(drain, self.TOKENS - 1)  # leave exactly one token
-            p, marker = self.fake_test("outer", 0.5, nested="inner")
-            self.assertEqual(p.wait(timeout=30), 0, "the nested run deadlocked")
-            self.assertEqual(_slurp(marker), "held")
-            self.assertEqual(_slurp(os.path.join(self.dir, "inner")), "none")
-        finally:
-            os.write(drain, b"+" * (self.TOKENS - 1))
-            os.close(drain)
-        self.assertTrue(_wait_for(lambda: self.avail() == self.TOKENS))
+    def test_a_sigkilled_holder_releases_its_slot(self):
+        # flock(2) is dropped by the kernel: no audit is involved.
+        p, marker = self.fake_test("t4", 60)
+        self.assertTrue(_wait_for(lambda: _slurp(marker) == "held"))
+        holder = self.holder_of(p.pid)
+        self.assertIsNotNone(holder)
+        os.kill(holder, signal.SIGKILL)
+        self.assertTrue(_wait_for(lambda: self.slots_held() == 0, timeout=5),
+                        "a SIGKILLed holder's slot was never released")
+        self.assertIsNone(p.poll(), "killing the holder killed the test")
+
+    def test_the_cap_holds_at_n_and_a_waiter_proceeds_when_one_exits(self):
+        runs = [self.fake_test(f"c{i}", 60) for i in range(self.SLOTS + 2)]
+        self.assertTrue(_wait_for(lambda: sum(_slurp(m) == "held" for _, m in runs)
+                                  == self.SLOTS, timeout=10), "the slots were not taken")
+        self.assertTrue(_wait_for(lambda: self.pool() == (self.SLOTS, 2), timeout=10),
+                        f"the census does not read the full pool: {self.pool()}")
+        time.sleep(2)
+        self.assertEqual(sum(_slurp(m) == "held" for _, m in runs), self.SLOTS,
+                         "more tests than slots are running")
+        self.assertEqual(self.slots_held(), self.SLOTS)
+        first = next(p for p, m in runs if _slurp(m) == "held")
+        os.killpg(first.pid, signal.SIGKILL)
+        first.wait(timeout=10)
+        self.assertTrue(_wait_for(lambda: sum(_slurp(m) == "held" for _, m in runs)
+                                  == self.SLOTS + 1, timeout=10),
+                        "a queued test did not take the slot that freed")
+        self.assertEqual(self.pool(), (self.SLOTS, 1))
+
+    def test_slots_are_granted_in_arrival_order(self):
+        # One slot; a holder; five tests arrive in a known order. Each runs
+        # briefly once it has the slot, so the order the slot passes between
+        # them is the order the queue grants it.
+        env = dict(self.env, BEZEL_TEST_SLOTS="1",
+                   FAKE_ORDER_LOG=os.path.join(self.dir, "order.log"))
+        self.SLOTS = 1
+        first, fm = self.fake_test("w0", 60, env=env)
+        self.assertTrue(_wait_for(lambda: _slurp(fm) == "held"))
+        names = [f"w{i}" for i in range(1, 6)]
+        for n in names:
+            before = self.pool()[1]
+            self.fake_test(n, 0.3, env=env)
+            self.assertTrue(_wait_for(lambda: self.pool()[1] == before + 1, timeout=10),
+                            f"{n} never queued")
+        os.killpg(first.pid, signal.SIGKILL)
+        first.wait(timeout=10)
+        self.assertTrue(_wait_for(lambda: len(_slurp(env["FAKE_ORDER_LOG"]).split()) == 6,
+                                  timeout=30), "the queue stalled")
+        self.assertEqual(_slurp(env["FAKE_ORDER_LOG"]).split(), ["w0"] + names)
+
+    def test_a_waiter_that_dies_queued_keeps_the_order(self):
+        # w2 dies while queued: w3 must wait for w1 (w2's predecessor), not
+        # jump ahead of it.
+        env = dict(self.env, BEZEL_TEST_SLOTS="1",
+                   FAKE_ORDER_LOG=os.path.join(self.dir, "order.log"))
+        self.SLOTS = 1
+        first, fm = self.fake_test("w0", 60, env=env)
+        self.assertTrue(_wait_for(lambda: _slurp(fm) == "held"))
+        runs = {}
+        for n in ("w1", "w2", "w3"):
+            before = self.pool()[1]
+            runs[n], _ = self.fake_test(n, 0.5, env=env)
+            self.assertTrue(_wait_for(lambda: self.pool()[1] == before + 1, timeout=10))
+        os.killpg(runs["w2"].pid, signal.SIGKILL)
+        runs["w2"].wait(timeout=10)
+        self.assertTrue(_wait_for(lambda: self.pool()[1] == 2, timeout=10))
+        time.sleep(0.5)
+        self.assertEqual(_slurp(env["FAKE_ORDER_LOG"]).split(), ["w0"],
+                         "a test passed the slot holder")
+        os.killpg(first.pid, signal.SIGKILL)
+        first.wait(timeout=10)
+        self.assertTrue(_wait_for(lambda: len(_slurp(env["FAKE_ORDER_LOG"]).split()) == 3,
+                                  timeout=30), "the queue stalled behind a dead waiter")
+        self.assertEqual(_slurp(env["FAKE_ORDER_LOG"]).split(), ["w0", "w1", "w3"])
+
+    def test_a_queued_test_that_exits_leaves_the_queue(self):
+        env = dict(self.env, BEZEL_TEST_SLOTS="1")
+        self.SLOTS = 1
+        first, fm = self.fake_test("q0", 60, env=env)
+        self.assertTrue(_wait_for(lambda: _slurp(fm) == "held"))
+        p, _ = self.fake_test("q1", 60, env=env)
+        self.assertTrue(_wait_for(lambda: self.pool() == (1, 1), timeout=10))
+        holder = self.holder_of(p.pid)
+        self.assertIsNotNone(holder)
+        os.kill(p.pid, signal.SIGKILL)
+        p.wait(timeout=10)
+        self.assertTrue(_wait_for(lambda: not os.path.exists(f"/proc/{holder}"), timeout=10),
+                        "a waiter whose test exited stayed queued")
+        self.assertEqual(self.pool(), (1, 0))
+
+    def test_a_nested_test_does_not_take_a_second_slot(self):
+        # BEZEL_TEST_TOKEN_HELD pass-through: with ONE slot, a nested run that
+        # queued for a second slot while its parent held the only one would
+        # deadlock.
+        env = dict(self.env, BEZEL_TEST_SLOTS="1")
+        p, marker = self.fake_test("outer", 0.5, env=env, nested="inner")
+        self.assertEqual(p.wait(timeout=30), 0, "the nested run deadlocked")
+        self.assertEqual(_slurp(marker), "held")
+        self.assertEqual(_slurp(os.path.join(self.dir, "inner")), "none")
 
     def test_script_honours_token_held_by_itself(self):
-        # test_token.sh's own guard (test_main.cpp checks it first, too).
+        # test_token.sh's own guard (test_main.cpp checks it first, too),
+        # with every slot taken: it must answer without queueing.
+        held = [self.fake_test(f"h{i}", 60) for i in range(self.SLOTS)]
+        self.assertTrue(_wait_for(lambda: all(_slurp(m) == "held" for _, m in held)))
         r, w = os.pipe()
         lr, lw = os.pipe()
         env = dict(self.env, BEZEL_TEST_TOKEN_HELD="1")
@@ -506,64 +627,48 @@ class TestRunTakesATokenTest(LauncherTestBase):
         os.close(w); os.close(lr)
         self.assertEqual(os.read(r, 1), b"T")
         self.assertEqual(p.wait(timeout=10), 0)
-        self.assertEqual(self.avail(), self.TOKENS)
+        self.assertEqual(self.pool(), (self.SLOTS, 0))
         os.close(r); os.close(lw)
 
     def test_jobserver_off_takes_nothing(self):
+        # With every slot taken, too: off runs straight through.
+        held = [self.fake_test(f"h{i}", 60) for i in range(self.SLOTS)]
+        self.assertTrue(_wait_for(lambda: all(_slurp(m) == "held" for _, m in held)))
         env = dict(self.env, BEZEL_JOBSERVER="off",
-                   BEZEL_BUILD_TOKEN_SLOTS_DIR=os.path.join(self.dir, "unused"))
+                   BEZEL_TEST_SLOTS_DIR=os.path.join(self.dir, "unused"))
         p, marker = self.fake_test("t3", 1.0, env=env)
         self.assertTrue(_wait_for(lambda: _slurp(marker) == "none"))
-        self.assertEqual(self.avail(), self.TOKENS)
         self.assertIsNone(self.holder_of(p.pid))
-        self.assertEqual(self.census(p.pid), (True, 0, 0))
         self.assertEqual(p.wait(timeout=10), 0)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "unused")))
 
     def test_jobserver_off_through_the_script_itself(self):
-        # build_token.sh case 1: the script runs straight through, no token.
+        # The script's own case 2: it answers at once and takes no slot.
+        held = [self.fake_test(f"h{i}", 60) for i in range(self.SLOTS)]
+        self.assertTrue(_wait_for(lambda: all(_slurp(m) == "held" for _, m in held)))
         r, w = os.pipe()
         lr, lw = os.pipe()
-        env = dict(self.env, BEZEL_JOBSERVER="off")
+        env = dict(self.env, BEZEL_JOBSERVER="off",
+                   BEZEL_TEST_SLOTS_DIR=os.path.join(self.dir, "unused"))
         p = self.script(env, lr, w)
         os.close(w); os.close(lr)
         self.assertEqual(os.read(r, 1), b"T")
-        self.assertEqual(self.avail(), self.TOKENS)
         os.close(lw)  # the "test" exits
         self.assertEqual(p.wait(timeout=10), 0)
         os.close(r)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "unused")))
 
-    def test_a_sigkilled_holder_token_is_restored_by_the_audit(self):
-        p, marker = self.fake_test("t4", 60)
-        self.assertTrue(_wait_for(lambda: _slurp(marker) == "held"))
-        holder = self.holder_of(p.pid)
-        self.assertIsNotNone(holder)
-        os.kill(holder, signal.SIGKILL)
-        self.assertTrue(_wait_for(lambda: self.avail() == self.TOKENS, timeout=10),
-                        "a SIGKILLed holder's token was never restored")
-        self.assertEqual(p.poll(), None, "killing the holder killed the test")
-
-    def test_a_test_queues_when_the_pool_is_drained(self):
-        holders = [subprocess.Popen([LAUNCHER, "sleep", "30"], env=self.env,
-                                    stderr=subprocess.DEVNULL, start_new_session=True)
-                   for _ in range(self.TOKENS)]
-        self.procs.extend(holders)
-        self.assertTrue(_wait_for(lambda: self.avail() == 0))
-        p, marker = self.fake_test("t5", 0.2)
-        self.assertTrue(_wait_for(lambda: self.census(p.pid) == (True, 0, 1)),
-                        "the queued test is not reported as waiting")
-        self.assertEqual(_slurp(marker), "", "the test ran without a token")
-        os.killpg(holders[0].pid, signal.SIGTERM)
-        self.assertTrue(_wait_for(lambda: _slurp(marker) == "held"))
-        self.assertEqual(p.wait(timeout=10), 0)
-
-    def test_status_line_reports_tests_separately(self):
-        p, marker = self.fake_test("t6", 3.0)
-        self.assertTrue(_wait_for(lambda: _slurp(marker) == "held"))
+    def test_status_line_reports_the_test_pool(self):
+        runs = [self.fake_test(f"s{i}", 30) for i in range(self.SLOTS + 1)]
+        self.assertTrue(_wait_for(lambda: self.pool() == (self.SLOTS, 1), timeout=10))
         out = subprocess.run([sys.executable, DAEMON, "status", "--dir", self.dir],
                              env=self.env, capture_output=True, text=True, timeout=20).stdout
-        self.assertIn("tok_held=1 ", out)
-        self.assertRegex(out, r" tests=[1-9]\d* tests_holding=1 tests_wait=0 ")
+        # The compiles' FIFO counts only the hogs: no test is in tok_held.
+        self.assertIn(f"tok_held={self.TOKENS} tok_wait=0 ", out)
+        self.assertRegex(out, rf" tests=[1-9]\d* test_slots={self.SLOTS} "
+                              rf"test_held={self.SLOTS} test_wait=1 "
+                              r"tests_holding=0 tests_wait=0 ")
+        self.assertEqual(len(runs), self.SLOTS + 1)
 
 
 def _hooked_test_binary():
@@ -583,45 +688,68 @@ HOOKED = _hooked_test_binary()
 
 
 @unittest.skipUnless(HOOKED, "no bezel_tests_support built with the test-token hook")
-class RealTestBinaryTakesATokenTest(LauncherTestBase):
-    """Group 6 on the real binary (tests/test_main.cpp holdTestToken)."""
+class RealTestBinaryTakesATestSlotTest(LauncherTestBase):
+    """Group 6 on the real binary (tests/test_main.cpp holdTestToken). The
+    binary runs its OWN tree's scripts/test_token.sh, so this tree's script
+    is what it runs. The compiles' FIFO is drained throughout, as in #9595."""
     TOKENS = 1
     # Fast and always registered: the harness's own shard/registry tests.
     FILTER = os.environ.get("BEZEL_TOKEN_TEST_FILTER", "")
 
     def setUp(self):
         super().setUp()
-        self.env.pop("BEZEL_TEST_TOKEN_HELD", None)
+        for k in ("BEZEL_TEST_TOKEN_HELD", "BEZEL_TEST_SLOTS_DIR"):
+            self.env.pop(k, None)
         self.env["BEZEL_SHARD_COUNT"] = "1"
+        self.env["BEZEL_TEST_SLOTS"] = "1"
         names = subprocess.run([HOOKED], env=dict(self.env, BEZEL_TEST_ENUMERATE="1"),
                                capture_output=True, text=True, timeout=60).stdout.split()
         self.assertTrue(names, "the binary enumerated nothing")
         self.env["BEZEL_TEST_LIST"] = os.path.join(self.dir, "one.txt")
         with open(self.env["BEZEL_TEST_LIST"], "w") as f:
             f.write((self.FILTER or names[0]) + "\n")
-        # Drain the pool: a run that takes a token must now wait.
         self.hog = subprocess.Popen([LAUNCHER, "sleep", "120"], env=self.env,
                                     stderr=subprocess.DEVNULL, start_new_session=True)
         self.assertTrue(_wait_for(lambda: self.avail() == 0))
+        self.slot_hog = None
 
     def tearDown(self):
-        if self.hog.poll() is None:
-            os.killpg(self.hog.pid, signal.SIGKILL)
-            self.hog.wait(timeout=10)
+        for h in (self.hog, self.slot_hog):
+            if h is not None and h.poll() is None:
+                os.killpg(h.pid, signal.SIGKILL)
+                h.wait(timeout=10)
         super().tearDown()
+
+    def take_the_only_slot(self):
+        """Hold the pool's one slot through test_token.sh itself."""
+        r, w = os.pipe()
+        self.slot_life_r, self.slot_life_w = os.pipe()
+        self.slot_hog = subprocess.Popen(
+            ["bash", "-c", f'exec bash "$0" 3>&{w} {w}>&-', TEST_TOKEN],
+            env=self.env, stdin=self.slot_life_r, pass_fds=(w,), start_new_session=True)
+        os.close(w); os.close(self.slot_life_r)
+        self.assertEqual(os.read(r, 1), b"T", "could not take the test slot")
+        os.close(r)
 
     def run_bin(self, env, timeout):
         return subprocess.run([HOOKED], env=env, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE, text=True, timeout=timeout)
 
-    def test_a_run_waits_for_a_token_and_returns_it(self):
+    def test_a_drained_fifo_does_not_block_a_run(self):
+        r = self.run_bin(self.env, 120)
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn("waiting for a build token", r.stderr)
+        self.assertNotIn("without", r.stderr)
+
+    def test_a_run_waits_for_a_slot_and_releases_it(self):
+        self.take_the_only_slot()
         p = subprocess.Popen([HOOKED], env=self.env, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
             with self.assertRaises(subprocess.TimeoutExpired):
                 p.wait(timeout=3)
-            os.killpg(self.hog.pid, signal.SIGTERM)
-            self.hog.wait(timeout=10)
+            os.close(self.slot_life_w)  # the slot's "test" exits
+            self.slot_hog.wait(timeout=10)
             self.assertEqual(p.wait(timeout=120), 0)
             self.assertIn("waiting for a build token", p.stderr.read())
         finally:
@@ -629,19 +757,24 @@ class RealTestBinaryTakesATokenTest(LauncherTestBase):
                 os.killpg(p.pid, signal.SIGKILL)
                 p.wait()
             p.stderr.close()
-        self.assertTrue(_wait_for(lambda: self.avail() == self.TOKENS))
+        path = os.path.join(self.dir, "test-slots", "slot.0")
+        self.assertTrue(_wait_for(lambda: subprocess.run([FLOCK, "-n", path, "true"])
+                                  .returncode == 0), "the run never released its slot")
 
-    def test_enumeration_takes_no_token(self):
+    def test_enumeration_takes_no_slot(self):
+        self.take_the_only_slot()
         r = self.run_bin(dict(self.env, BEZEL_TEST_ENUMERATE="1"), 60)
         self.assertEqual(r.returncode, 0)
         self.assertNotIn("waiting for a build token", r.stderr)
 
-    def test_jobserver_off_takes_no_token(self):
+    def test_jobserver_off_takes_no_slot(self):
+        self.take_the_only_slot()
         r = self.run_bin(dict(self.env, BEZEL_JOBSERVER="off"), 120)
         self.assertEqual(r.returncode, 0)
         self.assertNotIn("waiting for a build token", r.stderr)
 
-    def test_token_already_held_takes_no_second_one(self):
+    def test_token_already_held_takes_no_second_slot(self):
+        self.take_the_only_slot()
         r = self.run_bin(dict(self.env, BEZEL_TEST_TOKEN_HELD="1"), 120)
         self.assertEqual(r.returncode, 0)
         self.assertNotIn("waiting for a build token", r.stderr)

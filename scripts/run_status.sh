@@ -120,10 +120,13 @@ probe_jobserver() {
   if [ -x "$HERE/jobserver_ctl.sh" ]; then
     line="$(timeout 5 "$HERE/jobserver_ctl.sh" status 2>/dev/null | head -n 1)"
   fi
-  # Compiles and tests separately. Both kinds of job hold tokens (tests since
-  # test_main.cpp took one, 2026-11-04), and a single tok_held hid which was
-  # which; `tests` above `tests_holding` is a test run the pool does not ration.
-  # A line without the fields (an older build_jobserver.py) is shown as it was.
+  # Compiles and tests separately. Tests are rationed by a slot pool of their
+  # own (scripts/test_token.sh, #9595: test_slots / test_held / test_wait), not
+  # by FIFO tokens; tests_holding / tests_wait are only an older tree's test
+  # runs still on the FIFO, which ARE in tok_held / tok_wait and so are taken
+  # out of the compiles' share. `tests` above the held slots is a test run
+  # nothing rations. A line without the fields (an older build_jobserver.py)
+  # is shown as it was.
   local f v w
   declare -A kv=()
   for f in $line; do
@@ -134,7 +137,13 @@ probe_jobserver() {
     w=$(( ${kv[tok_wait]:-0} - ${kv[tests_wait]:-0} ))
     line="pool ${kv[available]}/${kv[tokens]:-?} free, held ${kv[held]:-?}"
     line+=" | compiles: held $v wait $w builds ${kv[builds]:-?} clang ${kv[clang]:-?}"
-    line+=" | tests: ${kv[tests]} running, ${kv[tests_holding]:-0} holding, ${kv[tests_wait]:-0} waiting"
+    if [ -n "${kv[test_slots]:-}" ]; then
+      line+=" | tests: ${kv[tests]} running, ${kv[test_held]:-0}/${kv[test_slots]} slots held, ${kv[test_wait]:-0} waiting"
+      (( ${kv[tests_holding]:-0} + ${kv[tests_wait]:-0} > 0 )) &&
+        line+=" (on the FIFO: ${kv[tests_holding]:-0} holding, ${kv[tests_wait]:-0} waiting)"
+    else
+      line+=" | tests: ${kv[tests]} running, ${kv[tests_holding]:-0} holding, ${kv[tests_wait]:-0} waiting"
+    fi
   else
     line="$(printf '%s' "$line" | cut -c1-80)"
   fi
