@@ -12337,7 +12337,47 @@ Emitter::classifyBuiltinForInSource(const ast::ForStmt& fs) {
     bool isArrayBacked = true;  // default: array protocol
     const ast::Expr* srcCore = peelForInSourceBang(fs.iterable.get());
     if (dynamic_cast<const ast::CallExpr*>(srcCore)) {
-        isArrayBacked = false;  // iterator method call → vtable
+        // fix #9617 (§29.2 / stdlib §4.1 / §4.4, v0.360): a CALL is NOT
+        // by itself an iterator-frame producer. §29.2 says the protocol is
+        // chosen by the SOURCE'S STATIC TYPE ("The choice is made by the
+        // static type of `source`"), and the same section licenses the
+        // elision of the `IEnumerable`/`IEnumerator` protocol "whenever [the
+        // compiler] can prove that the observable behavior is identical to the
+        // desugared form". So the protocol follows the SOURCE'S HEAD — the
+        // same head the named-source arms below read — and the head decides
+        // the RUNTIME REPRESENTATION:
+        //
+        //   * `IEnumerable<T>` / `IOwningEnumerable<T>` (the two
+        //     ITERATOR-FORMAT heads, `isSyncIterFormatEnumerableHead`) are the
+        //     heads whose value IS an iterator frame — a vtable-backed
+        //     enumerator whose slot 4 is `GetEnumerator` — so the vtable
+        //     protocol is right for them, unchanged;
+        //   * the four RICHER heads (`IList<T>` / `IReadOnlyList<T>` /
+        //     `ICollection<T>` / `IReadOnlyCollection<T>`, stdlib §4.1) are
+        //     VIEWS of a backing collection: the value behind the view is the
+        //     backing's own representation — a `bz_array_t*` (stdlib §4.4:
+        //     "`Array<T>: IList<T>`"), a `bz_llist_t*` / `bz_dict_t*`
+        //     (stdlib §4.6 / §4.10) — NOT an iterator frame — so the ARRAY
+        //     protocol is right, exactly as it is for a NAMED source of the
+        //     same type (the `IdentifierExpr` arm below, whose richer
+        //     interfaces "keep the array-backed protocol", and #853's
+        //     collection-interface lowering, whose indexer access the richer
+        //     heads require).
+        //
+        // The pre-fix heuristic read the SOURCE EXPRESSION'S SHAPE and
+        // mistook the view for the frame ("if the iterable is a CallExpr →
+        // assume iterator (vtable-backed)"). The vtable lowering then read
+        // word 1 of the value as the interface map and called its slot 4
+        // (`GetEnumerator`), but word 1 of a `bz_array_t` header is the
+        // per-instantiation type descriptor — NOT a map — so the generated
+        // code called a wild pointer. MEASURED (issue #9617): `for var g in
+        // p.MkList()` over an `owned IList<(int) -> int>` producer SEGVs under
+        // `bezelc --sanitize=address` ("SEGV on unknown address 0x10", a READ
+        // access), while the BOUND twin of the same producer
+        // (`var xs := p.MkList(); for var g in xs do`) runs to completion —
+        // the two spellings differ only in the source's SHAPE, which is
+        // exactly the inconsistency the named-source arms already resolved.
+        isArrayBacked = !common::isSyncIterFormatEnumerableHead(n);
     } else if (dynamic_cast<const ast::NewExpr*>(srcCore)) {
         isArrayBacked = false;  // new C() → vtable
     } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(srcCore)) {
@@ -13074,6 +13114,97 @@ bool Emitter::lowerIEnumerableBuiltinFor(const ast::ForStmt& fs) {
                 builder_.CreateCall(
                     arrFreeFn,
                     {matArr, llvm::ConstantPointerNull::get(ptrTy())});
+            }
+        }
+        // fix #9617 (§28.3.11 / §28.5 / §28.9 / §28.11 / §29.2, stdlib §4.1,
+        // v0.360): the SOURCE of this loop — a CALL whose result is an
+        // interface-typed collection VIEW — is a FRESH OWNED TEMPORARY that
+        // nobody else owns, so the loop owns it and owes it a disposal
+        // exactly once, here at the loop's end.
+        //
+        // §29.2 gives the OBLIGATION to the loop: "When `source` is a fresh
+        // class-typed expression — an iterable-family-returning call at any
+        // callee kind (calls mint, §28.3); the `owned`-marked spellings
+        // included) ... the wrapping `using var` assumes the disposal
+        // obligation and ensures the iterable is disposed when the loop ends.
+        // This closes the leak that would arise from `for var x in
+        // GetThings() do ... end` when `GetThings()` returns a heap-allocated
+        // state-machine iterable." §28.3.11 is the same obligation read as an
+        // UNBOUND OWNED TEMPORARY: such a temporary "is disposed at the end
+        // of the full expression in which it is produced", and "the full
+        // expression boundary ... includes desugared bindings such as §29.2's
+        // `__source`" — the for statement is that full expression, so the
+        // boundary is the loop's end.
+        //
+        // The `owned Array<T>`-typed call twin has had that disposal since
+        // #1055 (the concrete path's `freeUnboundOwnedBorrowingArrayTemp`
+        // call, `lowerArrayFor`), and the interface-typed VIEW of the very
+        // same producer had NONE: this array-backed branch emitted no free of
+        // the source at all, so the producer's backing, its element storage
+        // and the element references the collection co-owned all leaked, once
+        // per iteration.
+        //
+        // THE PREDICATE. The source is the loop's to free only when it is
+        //   * a CALL — a NAMED local/param/field source is disposed at ITS OWN
+        //     lifetime end (§28.9), and a property read is a LEND ("a getter
+        //     never transfers a reclamation obligation to its reader", §28.9),
+        //     so neither is the loop's to free (and freeing either would be a
+        //     double free); and
+        //   * an `owned`-RETURNING call (`common::calleeReturnsOwned`) — a
+        //     call whose result is a BORROW of the receiver's storage mints no
+        //     obligation, and freeing that would free a value somebody else
+        //     owns (a use-after-free).
+        //
+        // THE RELEASE is decided at RUN TIME (§28.5: "runtime dispatch
+        // resolves disposal to the underlying class's Dispose()"; stdlib
+        // §4.1: an owned value held at one of the four collection heads "is
+        // disposed at its discharge points — scope end, `using var`, the
+        // discard — by dispatch to the runtime type"). The
+        // interface view erases the backing, and the backing may be a
+        // `bz_array_t` (stdlib §4.4's `Array<T>: IList<T>`), a `bz_llist_t` /
+        // `bz_dict_t` (stdlib §4.6 / §4.10) or a USER CLASS implementing the
+        // interface (§8.1 makes `class MyL: IList<int>` legal) — and a user
+        // class keeps its OWN disposal, so freeing it as an array would be a
+        // WILD FREE. `Disposal::collIfaceRuntimeKind` is the runtime-split
+        // release the owned-parameter site already uses for these very heads
+        // (LlvmBackend_Disposal.cpp): a REGISTERED user vtable takes the
+        // class's own disposal, and every other backing takes the runtime
+        // kind's own free (`bz_runtime_dispose`, #3026's dispatcher).
+        //
+        // ⚠ THE ELEMENT DISCHARGE is the borrowing family's co-owned +1 per
+        // slot (§28.11): the `string` element's release thunk and the
+        // function element's release thunk (the PAIRED array-backed kinds,
+        // `isFunctionElementSlotPaired` — `IList<T>` / `IReadOnlyList<T>` are
+        // in that set, so a store through the view takes the reference the
+        // array's free gives back). A value / class-borrow element has no
+        // slot reference to give back, so its disposer is null.
+        {
+            const ast::Expr* srcExpr = peelForInSourceBang(fs.iterable.get());
+            const auto* srcCall = dynamic_cast<const ast::CallExpr*>(srcExpr);
+            if (srcCall && common::calleeReturnsOwned(*srcCall, ctx_)) {
+                llvm::AllocaInst* srcSlot = entryAllocaNullPtr();
+                builder_.CreateStore(enumObj, srcSlot);
+                Disposal ds{srcSlot, nullptr};
+                ds.collection = true;
+                llvm::Value* elemDisp = nullptr;
+                const sema::TypeRef* el =
+                    (!iterTy->genericArgs.empty()) ? iterTy->genericArgs[0]
+                                                   : nullptr;
+                if (el) {
+                    ElementPolicy ep = elementPolicyFor(el, /*owningFamily=*/false);
+                    elemDisp = ep.disposerThunk;
+                    if (!elemDisp && !el->nullable &&
+                        el->kind == sema::TypeRef::Kind::Primitive &&
+                        el->primitive == sema::PrimitiveType::String &&
+                        ep.cat == ElementPolicy::Category::RuntimeManaged)
+                        elemDisp = stringElementReleaseThunk();
+                    if (!elemDisp && isFunctionElementSlotPaired(iterTy, el))
+                        elemDisp = functionElementReleaseThunk();
+                }
+                ds.collectionElemDisposer = elemDisp;
+                ds.collIfaceRuntimeKind = true;
+                std::vector<Disposal> srcScope{ds};
+                emitDisposals(srcScope, /*isUnwind=*/false);
             }
         }
         return true;
