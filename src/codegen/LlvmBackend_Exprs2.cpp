@@ -2848,7 +2848,72 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // case keeps its own suppression and stays declined: its
                 // content release is suppressed on BOTH sides, so the
                 // contents' accounting there is the frame's, not the envs'.)
-                const bool pSharedCell = multiCaptureLocals_.count(pkey) != 0;
+                // fix #9556 (§27.5 / §28.9, v0.360): a cell SHARED BY A LOOP.
+                // `multiCaptureLocals_` counts lambda NODES, so it cannot see
+                // the sharing ONE node creates when its capture site sits
+                // inside a loop: the guarded cell is allocated on the first
+                // pass and REUSED, so every iteration's closure holds the SAME
+                // cell. That is a shared cell, and the counted-cell protocol
+                // is the route for a shared cell.
+                //
+                // WHY THE ENVDTOR ROUTE CANNOT TAKE IT. #694's route needs a
+                // SOLE holder (`singleCaptureLocals_`) and #4261-FORWARD's
+                // needs a sole ESCAPING one; a guarded cell shared by a loop's
+                // iterations has NEITHER — the envdtor that freed it would
+                // free a cell the other iterations' closures still read. Both
+                // routes therefore DECLINE a parameter captured inside a loop
+                // (their `loopStack_.empty()` proof: no backward edge above
+                // the capture site), and the exclusion below ("a sole
+                // escaping capture is the envdtor route's business") declined
+                // the counted-cell protocol along with them, so the cell was
+                // reclaimed by NOBODY.
+                //
+                // MEASURED (issue #9556's own repro, r30-c1 @ d24a87262): the
+                // cell is allocated by the null-guarded `calloc` in the
+                // method's own frame and freed by nobody — 1600 B in 200
+                // allocations over 200 calls (8 B per call, the `{ ptr }`
+                // cell the capture holds), the program's output correct
+                // throughout (890). The `int` twin leaks the same way (4 B
+                // per call): the difference between the twins is the
+                // CONTENTS, not the shape.
+                //
+                // The counted-cell protocol is order-free by construction
+                // (#4509): the frame holds ONE counted reference (dropped in
+                // the scope the parameter is declared in — the ROOT scope,
+                // which every exit drains, the `return` inside the loop
+                // included) and each env holds one (dropped in its envdtor),
+                // and the LAST holder out frees the cell. So it is the route
+                // for a cell shared by N envs, which is exactly what a loop
+                // makes of ONE capture site.
+                //
+                // The CONTENTS are not an obstacle for a PARAMETER (#8929's
+                // argument, above): the captured reference is the CALLER's
+                // borrow, #2689's per-capture retain takes ONE reference per
+                // ENV and that env's envdtor drops it, so the contents'
+                // accounting is per ENV and does not depend on WHEN the
+                // cell's own memory is freed. The envdtor drops the contents
+                // BEFORE it drops its cell reference, so a holder never reads
+                // through a freed cell and the contents are never released
+                // twice.
+                const bool pLoopSharedCell =
+                    currentFn_ == boxCaptureLocalsFn_ && wasGuardedParam &&
+                    !loopStack_.empty();
+                const bool pSharedCell =
+                    multiCaptureLocals_.count(pkey) != 0 || pLoopSharedCell;
+                // The #694/#4261-FORWARD envdtor route owns the cell for a
+                // SOLE escaping capture — UNLESS it declined it, which for a
+                // parameter it does exactly when the capture site is inside a
+                // LOOP (the guarded cell is shared by the loop's iterations,
+                // so no single envdtor may free it). That decline used to
+                // leave the cell reclaimed by NOBODY (fix #9556): the
+                // counted-cell protocol took the exclusion at its word and
+                // declined as well. The exclusion now applies only where the
+                // envdtor route actually ARMED — which `!ce.freeCellInEnvdtor`
+                // above already reads.
+                const bool pSoleEscapingCapture =
+                    singleCaptureLocals_.count(pkey) &&
+                    definitelyEscapingLambdas_.count(
+                        static_cast<const void*>(&lam));
                 pArmed = (!pContentsAlsoManaged ||
                           (pSharedCell && !ce.suppressContentRcInEnvdtor)) &&
                          !ce.freeCellInEnvdtor &&
@@ -2856,9 +2921,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                          declsCapturedByEscaping_.count(pkey) &&
                          !cellFreeEligible_.count(pkey) &&
                          !sharedCellEnvdtorFreeOwner_.count(pkey) &&
-                         !(singleCaptureLocals_.count(pkey) &&
-                           definitelyEscapingLambdas_.count(
-                               static_cast<const void*>(&lam)));
+                         !(pSoleEscapingCapture && !pLoopSharedCell);
                 if (!pArmed) cellRefcountDeclined_.insert(pkey);
             }
             if (pArmed) {
