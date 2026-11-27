@@ -28252,6 +28252,14 @@ void MethodOwnership::checkDeferredActivationTempSitesExpr(const ast::Expr& e,
         // selector's body is visible HERE, at the instantiation. // per §28.3 /
         // stdlib §5 (#9374)
         checkMinMaxMintingSelectorThroughParam(*ce);
+        // §28.3 / stdlib §5 (#9540): the same laundering class reached through
+        // a CALL THROUGH A FUNCTION VALUE — the §5 selector is an inline lambda
+        // that forwards to one of the callee's own parameters
+        // (`a.Max(lambda(x) => f(x))`), so the #1915 gate (which reads the
+        // selector's body at the `Min`/`Max` call site) sees a call, not a
+        // mint. The CALLBACK's body is visible HERE, at the instantiation.
+        // // per §28.3 / stdlib §5 (#9540)
+        checkMinMaxMintingSelectorThroughCallback(*ce);
         // §28.3 / stdlib §5 (#7201): the same laundering class for the §5
         // COMBINER — a lazy `Zip(other, combine)` whose combiner mints a fresh
         // cleanup-bearing value per pair leaks every minted combination (the
@@ -28748,6 +28756,17 @@ struct MinMaxSelectorParamScan {
     const sema::SemaContext& ctx;
     // The parameter index the scan found, or -1. // per §28.3 (#9374)
     int found = -1;
+    // fix #9540 (§28.3 / stdlib §5, v0.360): the scan's SECOND shape — the §5
+    // selector spelled as an INLINE LAMBDA that FORWARDS to one of the callee's
+    // own parameters (`a.Max(lambda(x) => f(x))`). The selector lambdas the
+    // scan met, in source order.
+    std::vector<const ast::LambdaExpr*> selectorLambdas{};
+    // fix #9540: the scan's MODE. The two shapes are collected by SEPARATE
+    // scans — one per gate — so that neither gate's early stop can hide the
+    // other's finding. The identifier shape stops at the FIRST parameter
+    // selector it finds (the #9374 behaviour, unchanged); the lambda shape
+    // collects EVERY selector lambda it meets and never stops early.
+    bool collectSelectorLambdas = false;
 
     int paramIndexOf(std::string_view name) const {
         for (size_t i = 0; i < params.size(); ++i)
@@ -28755,12 +28774,18 @@ struct MinMaxSelectorParamScan {
         return -1;
     }
 
+    // fix #9540: the scan is finished once the shape it collects is in hand.
+    // // per §28.3 (#9540)
+    bool done() const {
+        return !collectSelectorLambdas && found >= 0;
+    }
+
     void considerExpr(const ast::Expr& e);
     void considerStmt(const ast::Stmt& s);
 };
 
 void MinMaxSelectorParamScan::considerExpr(const ast::Expr& e) {
-    if (found >= 0) return;
+    if (done()) return;
     if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
         // The §5 selector form `Min<U>/Max<U>(selector)` is the SINGLE-argument
         // one; the no-selector `Min()`/`Max()` (§5.1) and `Math.Min`/`Max`
@@ -28777,6 +28802,18 @@ void MinMaxSelectorParamScan::considerExpr(const ast::Expr& e) {
                 // selector's ownership is governed by its declared parameter
                 // modifier (the #1915 gate's own `calleeMethodDecl` gate).
                 if (!common::calleeMethodDecl(*ce, ctx)) {
+                    // fix #9540 (§28.3 / stdlib §5, v0.360): the LAMBDA shape —
+                    // the §5 selector spelled as an inline lambda
+                    // (`a.Max(lambda(x) => f(x))`). Collected in source order; the
+                    // gate that reads them decides whether a selector FORWARDS to
+                    // one of the callee's own parameters (a call through a
+                    // function value). // per §28.3 (#9540)
+                    if (collectSelectorLambdas) {
+                        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(
+                                ce->args[0].value.get()))
+                            selectorLambdas.push_back(lam);
+                        return;
+                    }
                     auto* id = dynamic_cast<const ast::IdentifierExpr*>(
                         ce->args[0].value.get());
                     if (id) {
@@ -28846,7 +28883,7 @@ void MinMaxSelectorParamScan::considerExpr(const ast::Expr& e) {
 }
 
 void MinMaxSelectorParamScan::considerStmt(const ast::Stmt& s) {
-    if (found >= 0) return;
+    if (done()) return;
     if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
         if (ld->initializer) considerExpr(*ld->initializer);
         return;
@@ -29121,6 +29158,158 @@ const ast::Expr* MethodOwnership::selectorLambdaMintingReturn(
     }
     return mintingReturnInStmts(lam.stmts,
         [this](const ast::Expr& e) { return lazySelectSelectorReturnMints(e); });
+}
+
+namespace {
+
+// §28.3 / stdlib §5 (#9540): the §5 selector lambda's FORWARDED CALLBACK.
+//
+// The selector of a §5 `Min<U>`/`Max<U>(selector)` aggregation may be spelled
+// as an inline lambda whose body is a CALL THROUGH A FUNCTION VALUE — one of
+// the enclosing method's own parameters (`lambda(x) => f(x))`, `f: (T) -> U`).
+// The callback's result is then the §5 PROJECTION, so the callback's own mint
+// (a fresh string, a fresh class) reaches the borrow-typed `U` and leaks.
+//
+// The shape is recognised SYNTACTICALLY and narrowly: the selector's return
+// path must be the callback invocation ITSELF (`f(x)`), not an expression that
+// CONSUMES the callback's result — `f(x).Length` reads the fresh string and
+// releases it (no laundering), and `f(x) + "!"` is already a mint the #1915
+// gate rejects at the `Min`/`Max` call site.
+//
+// Returns the index of the parameter the selector forwards to, or -1;
+// `forwardedCall` receives the invocation. // per §28.3 / stdlib §5 (#9540)
+int selectorForwardedCallbackParam(const ast::LambdaExpr& sel,
+                                   const std::vector<ast::Param>& params,
+                                   const sema::SemaContext& ctx,
+                                   const ast::Expr** forwardedCall) {
+    *forwardedCall = nullptr;
+    int paramIndex = -1;
+    // The callback invocation: a call whose callee is a plain identifier naming
+    // one of the CALLEE'S own parameters, of FUNCTION type.
+    auto isForwardedCall = [&](const ast::Expr& e) {
+        auto* ce = dynamic_cast<const ast::CallExpr*>(&e);
+        if (!ce || !ce->callee) return false;
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(ce->callee.get());
+        if (!id) return false;
+        // The selector's OWN parameters must not shadow the name.
+        for (const ast::Param& p : sel.params)
+            if (p.name == id->name) return false;
+        int idx = -1;
+        for (size_t i = 0; i < params.size(); ++i)
+            if (params[i].name == id->name) { idx = static_cast<int>(i); break; }
+        if (idx < 0) return false;
+        // The parameter must be a FUNCTION value: both the invocation's callee
+        // type and the parameter's DECLARED type are function types. (A
+        // parameter of another kind is not a callback, and the shape is left
+        // alone — the "cannot prove" direction.) // per §28.3 (#9540)
+        const sema::TypeRef* calleeTy = ctx.exprType(*ce->callee);
+        if (!calleeTy || calleeTy->kind != sema::TypeRef::Kind::Function)
+            return false;
+        const ast::Param& p = params[static_cast<size_t>(idx)];
+        if (!p.type) return false;
+        const sema::TypeRef* paramTy = ctx.resolvedType(*p.type);
+        if (!paramTy || paramTy->kind != sema::TypeRef::Kind::Function)
+            return false;
+        paramIndex = idx;
+        *forwardedCall = &e;
+        return true;
+    };
+    if (sel.exprBody) {
+        if (isForwardedCall(*sel.exprBody)) return paramIndex;
+        return -1;
+    }
+    // A block body: the callback invocation is the value of a `return`
+    // statement (the same return-path walk the mint predicate uses).
+    if (mintingReturnInStmts(sel.stmts, isForwardedCall)) return paramIndex;
+    return -1;
+}
+
+}  // namespace
+
+// §28.3 / stdlib §5 (#9540): the §5 `Min<U>`/`Max<U>(selector)` aggregation
+// whose SELECTOR is an inline lambda that FORWARDS to one of the CALLEE'S OWN
+// PARAMETERS — a call through a function value. See the declaration comment for
+// the full contract. // per §28.3 / stdlib §5 (#9540)
+void MethodOwnership::checkMinMaxMintingSelectorThroughCallback(
+    const ast::CallExpr& ce) {
+    // The callee must be a USER method with a body in this compilation unit:
+    // the helper whose body reaches the §5 aggregation through one of its
+    // parameters. // per §28.3 (#9540)
+    const ast::MethodDecl* md = common::calleeMethodDecl(ce, ctx_);
+    if (!md) return;
+    // Find the §5 `Min`/`Max` call(s) in the callee's own body whose selector
+    // is an INLINE LAMBDA. // per §28.3 (#9540)
+    MinMaxSelectorParamScan scan{md->params, ctx_};
+    scan.collectSelectorLambdas = true;
+    if (md->bodyKind == ast::MethodBodyKind::Expression) {
+        if (md->exprBody) scan.considerExpr(*md->exprBody);
+    } else if (md->bodyKind == ast::MethodBodyKind::Block) {
+        for (const auto& s : md->stmts)
+            if (s) scan.considerStmt(*s);
+    }
+    for (const ast::LambdaExpr* sel : scan.selectorLambdas) {
+        // The selector must FORWARD to one of the callee's parameters: the
+        // callback's result is then the §5 projection, and only then does the
+        // callback's own mint reach the aggregation. // per §28.3 (#9540)
+        const ast::Expr* forwarded = nullptr;
+        int paramIndex =
+            selectorForwardedCallbackParam(*sel, md->params, ctx_, &forwarded);
+        if (paramIndex < 0 || !forwarded) continue;
+        // Map the callee's parameter to the ARGUMENT at this call site: a named
+        // argument by name, else the positional argument at the parameter's index
+        // (only when no argument is named — a named argument reorders the
+        // positional ones, and this map would then be wrong; the "cannot prove"
+        // direction leaves the shape admitted). // per §28.3 (#9540)
+        const ast::Param& p = md->params[static_cast<size_t>(paramIndex)];
+        const ast::CallArgument* arg = nullptr;
+        for (const auto& a : ce.args) {
+            if (!a.name.empty() && a.name == p.name) {
+                arg = &a;
+                break;
+            }
+        }
+        if (!arg) {
+            bool anyNamed = false;
+            for (const auto& a : ce.args)
+                if (!a.name.empty()) anyNamed = true;
+            if (anyNamed) continue;
+            if (static_cast<size_t>(paramIndex) >= ce.args.size()) continue;
+            arg = &ce.args[static_cast<size_t>(paramIndex)];
+        }
+        if (!arg || arg->isDiscard || !arg->value || !arg->modifier.empty())
+            continue;
+        // The argument must be an INLINE lambda — the CALLBACK, spelled out. A
+        // method-group or a variable holding a function value is not classified
+        // here (the "cannot prove it mints" direction). // per §28.3 (#9540)
+        auto* callback = dynamic_cast<const ast::LambdaExpr*>(arg->value.get());
+        if (!callback) continue;
+        // The CALLBACK's own body decides: does it mint a fresh owned /
+        // runtime-managed value per call? The same predicate the #1915 gate
+        // reads, applied at the one place the callback is spelled out.
+        // // per §28.3 (#9540)
+        const ast::Expr* mintingReturn = selectorLambdaMintingReturn(*callback);
+        if (!mintingReturn) continue;
+        report(
+            Severity::Error, mintingReturn->span.begin,            "a `Min`/`Max` selector that mints a fresh owned value per element "
+            "(a `new` of a class, an `owned`-returning call, or a fresh string "
+            "such as a `+` concatenation or an interpolation) launders that value "
+            "out through the aggregation result — stdlib §5 classifies the selector "
+            "`Min<U>`/`Max<U>`'s result `U` as a receiver-sourced borrow, so the "
+            "aggregation takes no disposal obligation on any projected value and "
+            "every minted projection leaks (the selector runs on every element to "
+            "find the extremum — winner and losers alike — and nothing reclaims the "
+            "minted values) — §28.3 *Bare-type-parameter returns* (v0.194), the same "
+            "launder the `Aggregate` minted-seed rejection forbids; project a borrow "
+            "of the element (a field, or the element itself), or compute the extremum "
+            "over a borrowed key and pick the owning element separately "
+            "— here the selector projects the result of a CALL THROUGH A FUNCTION "
+            "VALUE (the method's own parameter), so the laundering is only visible "
+            "at this instantiation, where the callback is spelled out");
+        // One diagnostic per CALL SITE: two selectors forwarding to the SAME
+        // callback would otherwise report the same minting expression twice
+        // (the #4784 duplicate-report shape). // per §28.3 (#9540)
+        break;
+    }
 }
 
 // §28.3 / stdlib §5 (#7201): the METHOD-REFERENCE half of the callback return

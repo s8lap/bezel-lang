@@ -7445,6 +7445,34 @@ private:
     // every minted projection leaks (winner and losers alike). // per §28.3 /
     // stdlib §5 (#9374)
     void checkMinMaxMintingSelectorThroughParam(const ast::CallExpr& ce);
+    // §28.3 / stdlib §5 (#9540): the SAME laundering class as
+    // checkMinMaxMintingSelector, reached through a CALL THROUGH A FUNCTION
+    // VALUE instead of through an inline lambda.
+    //
+    // The #1915 gate classifies the selector by its BODY, and a body that is a
+    // call through a FUNCTION VALUE is not in its mint set — the gate reads the
+    // selector's own body, and a function value's body is a value, not an
+    // expression it can read. The shape is
+    //     static method S(a: Array<Box>, f: (Box) -> string): string
+    //         => a.Max(lambda(x) => f(x));
+    // — the §5 selector is an inline lambda whose body FORWARDS to one of the
+    // enclosing method's own parameters, so the callback's result is the §5
+    // PROJECTION. When that callback MINTS a fresh owned / runtime-managed
+    // value per call, every projection leaks: stdlib §5 ("Ownership at
+    // class-typed substitutions", v0.194) classifies the selector
+    // `Min<U>`/`Max<U>`'s result `U` as a receiver-sourced borrow, so the
+    // aggregation takes no disposal obligation on any projected value (winner
+    // and losers alike) and nothing reclaims them.
+    //
+    // The callback's body is visible only at the INSTANTIATION — the call site
+    // of `S`, where the argument is an inline lambda again — so this check
+    // runs THERE: it finds the `Min`/`Max` call in the callee's own body,
+    // recognises the selector lambda that forwards to one of the callee's
+    // parameters, maps that parameter to the argument at this call site, and
+    // rejects when the CALLBACK MINTS — the same predicate the #1915 gate
+    // reads, at the one place the callback is spelled out. // per §28.3 /
+    // stdlib §5 (#9540)
+    void checkMinMaxMintingSelectorThroughCallback(const ast::CallExpr& ce);
     // §28.3 / stdlib §5 (#7201): a lazy LINQ `Zip<U,R>(other, combine)` whose
     // combiner MINTS a fresh cleanup-bearing value per PAIR — an inline lambda
     // combiner (`lambda(a, b) => a + b`) or a METHOD-REFERENCE combiner whose
