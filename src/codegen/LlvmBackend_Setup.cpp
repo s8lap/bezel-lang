@@ -42438,7 +42438,22 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
             const sema::TypeRef* t = ctx_.exprType(*e);
             return t && !t->nullable;
         };
-        if (isPlusOneClosureProducer(lhs)) {
+        // fix #9577 (§28.9 / §28.3.4 / §7.7, v0.360): the LEFT arm's producer
+        // test is the UNION the discharge sites already read — the codegen
+        // producer predicate OR a closure-RETURNING CALL (a user method whose
+        // declared return is a function type, or a call of a lambda-typed
+        // local, whose callee transferred its single +1 to the caller,
+        // §27.5). The join was classified with `isPlusOneClosureProducer`
+        // ALONE, so `Mk() ?? G` was not a producer: the local receiving it
+        // never armed its scope-end release and the call's 64 B cell leaked
+        // (12800 B / 200 iterations). A closure-returning call's declared
+        // type is a function type, so `neverNull` below answers by its
+        // NON-NULLABLE static type and the RIGHT arm is dead code (§7.7); a
+        // call whose declared type is nullable is admitted only with a
+        // producer RIGHT arm, exactly as a `?.` read is. The awaited family
+        // is not admitted here (its own discharge, #9547).
+        if (isPlusOneClosureProducer(lhs) || isUserMethodClosureReturnCall(lhs) ||
+            isLambdaClosureReturnCall(lhs)) {
             // A LEFT producer that is never null makes the RIGHT arm dead
             // code (§7.7), so the join is the LEFT's +1. A LEFT producer that
             // MAY be null hands the join to the RIGHT arm on the null path:
