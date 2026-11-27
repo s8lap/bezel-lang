@@ -4712,6 +4712,26 @@ static bool isBuiltinSerializerTypeRef(const sema::TypeRef* rt) {
 // handled by tryLowerSerializationCall.  This is a lightweight pre-check that
 // avoids complex dispatch in lowerCall's hot path.
 // ---------------------------------------------------------------------------
+// The TYPE a `X.Deserialize(d)` factory call names: the type-name receiver's
+// own TypeSymbol or, for the recognized factory reached through a type
+// parameter (`T.Deserialize(d)`, stdlib §2.14, in the §2.15 facade read bodies,
+// v0.360, #2349), the declaration T is substituted with at this specialization. Null
+// when the receiver names no type (or T is unbound / not a declared type).
+const sema::TypeSymbol* Emitter::serializationFactoryTarget(
+    const ast::MemberAccessExpr& ma) const {
+    if (!ma.target) return nullptr;
+    const sema::Symbol* sym = ctx_.exprSymbol(*ma.target);
+    if (auto* ts = dynamic_cast<const TypeSymbol*>(sym)) return ts;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
+    if (!id || !dynamic_cast<const sema::GenericParamSymbol*>(sym))
+        return nullptr;
+    auto sit = genericSubstSemaTy_.find(id->name);
+    if (sit == genericSubstSemaTy_.end() || !sit->second ||
+        sit->second->kind != sema::TypeRef::Kind::Named)
+        return nullptr;
+    return sit->second->declaration;
+}
+
 bool Emitter::isSerializationCall(const ast::CallExpr& call,
                                   const ast::MemberAccessExpr& ma) {
     const std::string_view mn = ma.member;
@@ -4742,7 +4762,9 @@ bool Emitter::isSerializationCall(const ast::CallExpr& call,
 
     // Synthesized Serialize on record/enum/class.
     if (mn == "Serialize" && call.args.size() == 1) {
-        auto* recvTy2 = ctx_.exprType(*ma.target);
+        // stdlib §2.15 (v0.360, #9511 / #2349): a bare-T receiver under
+        // `where T: ISerializable` resolves through the active substitution.
+        auto* recvTy2 = resolveTypeParamRef(ctx_.exprType(*ma.target));
         if (recvTy2 && recvTy2->declaration) {
             const TypeSymbol* ts = recvTy2->declaration;
             if ((ts->kind == ast::TypeDeclKind::Record ||
@@ -4764,8 +4786,7 @@ bool Emitter::isSerializationCall(const ast::CallExpr& call,
 
     // Synthesized static Deserialize on record/enum/class type name.
     if (mn == "Deserialize" && call.args.size() == 1) {
-        const sema::Symbol* sym = ctx_.exprSymbol(*ma.target);
-        if (auto* ts = dynamic_cast<const TypeSymbol*>(sym)) {
+        if (auto* ts = serializationFactoryTarget(ma)) {
             if ((ts->kind == ast::TypeDeclKind::Record ||
                  ts->kind == ast::TypeDeclKind::Enum ||
                  ts->kind == ast::TypeDeclKind::Choice) &&  // §9.8 v0.200 #2046
@@ -5044,6 +5065,45 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
 //
 // Returns lowered value or nullptr if not a serialization call.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Emitter::lowerFacadeExhaustionAssert  stdlib §2.15 *Facade faults* (#2349)
+//
+// The one-shot facades' document-exhaustion assertion. The facade read bodies
+// (the driver's System.Serialization prelude, `kSerializationFacadePrelude
+// Source`) spell it as a call of the reserved member `__bezel_assert_exhausted`
+// on their own JsonDeserializer / BinaryDeserializer, after the recognized
+// `T.Deserialize(d)` factory returns. No §2.14 vocabulary member spells it
+// (stdlib §2.15: "the exhaustion assertion, which no §2.14 vocabulary member
+// spells"), and the agent path never runs it. Lowered to
+// bz_binder_assert_exhausted, then the pending-exception check, so the raise
+// unwinds the facade body (disposing its deserializer) to the caller.
+//
+// Its twin `__bezel_begin_document` (kFacadeBeginDocumentMember), spelled
+// before the factory call by the value-target `Parse` bodies, arms the
+// runtime so the same fault is raised when the ROOT object/array closes —
+// inside the synthesized Deserialize, whose component-disposal scope then
+// reclaims the strings it has read (the bound result of a record read has no
+// unwind release). Lowered to bz_binder_begin_document; it never raises.
+// Returns true iff `methodName` was one of the reserved members.
+// ---------------------------------------------------------------------------
+bool Emitter::lowerFacadeExhaustionAssert(llvm::Value* der,
+                                          std::string_view methodName,
+                                          const ast::CallExpr& call) {
+    if (!call.args.empty()) return false;
+    if (methodName == kFacadeBeginDocumentMember) {
+        auto* fn = declareC("bz_binder_begin_document",
+                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        builder_.CreateCall(fn, {der});
+        return true;
+    }
+    if (methodName != kFacadeExhaustionMember) return false;
+    auto* fn = declareC("bz_binder_assert_exhausted",
+                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    builder_.CreateCall(fn, {der});
+    emitPendingCheck();
+    return true;
+}
+
 llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
     if (!call.callee) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
@@ -5088,6 +5148,8 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
         if (rcn == "BinaryDeserializer") {
             llvm::Value* der = lowerExpr(*ma->target);
             if (!der) return nullptr;
+            if (lowerFacadeExhaustionAssert(der, methodName, call))
+                return nullptr;
 
             // Dispose() → bz_binder_free(der)
             if (methodName == "Dispose" && call.args.empty()) {
@@ -5137,6 +5199,8 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
         if (rcn == "JsonDeserializer") {
             llvm::Value* der = lowerExpr(*ma->target);
             if (!der) return nullptr;
+            if (lowerFacadeExhaustionAssert(der, methodName, call))
+                return nullptr;
 
             // Dispose() → bz_binder_free(der)
             if (methodName == "Dispose" && call.args.empty()) {
@@ -5189,7 +5253,8 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
     // Synthesized Serialize(s: ISerializer) on a record, enum, or class.
     // -----------------------------------------------------------------------
     if (methodName == "Serialize" && call.args.size() == 1 && call.args[0].value) {
-        auto* recvTy2 = ctx_.exprType(*ma->target);
+        // stdlib §2.15 (v0.360, #9511 / #2349): see isSerializationCall.
+        auto* recvTy2 = resolveTypeParamRef(ctx_.exprType(*ma->target));
         if (recvTy2 && recvTy2->kind == sema::TypeRef::Kind::Named &&
             recvTy2->declaration) {
             const TypeSymbol* ts = recvTy2->declaration;
@@ -5253,8 +5318,7 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
     if (methodName == "Deserialize" && call.args.size() == 1 && call.args[0].value) {
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
         if (id) {
-            const sema::Symbol* sym = ctx_.exprSymbol(*ma->target);
-            const TypeSymbol* ts = dynamic_cast<const TypeSymbol*>(sym);
+            const TypeSymbol* ts = serializationFactoryTarget(*ma);
             if (ts && declaresConformance(ts, "IDeserializable") &&
                 !hasHandWrittenMethod(ts, "Deserialize")) {
                 if (ts->kind == ast::TypeDeclKind::Record ||

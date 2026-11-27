@@ -26779,6 +26779,19 @@ const sema::TypeSymbol* Emitter::unwindOwnedLocalClass(const ast::LocalDecl* ld)
             // allowlist (usingVarOwnsClassObjectDynamically b2).
             if (!ms && isBuiltinOwnedTransferCall(*call)) {
                 const sema::TypeRef* initTy = ctx_.exprType(*ld->initializer);
+                // #2349 / stdlib §2.15 (v0.360): the `ParseOwned<T>` facade
+                // body binds `var v := T.Deserialize(d);` (`where T: class`),
+                // whose sema type is the bare parameter. Read it through the
+                // active substitution, as the using-var twin
+                // (usingVarOwnsClassObjectDynamically) already does, so the
+                // instantiation's class result is an owned local — disposed
+                // on the exhaustion fault's unwind. Restricted to the factory:
+                // the owning-collection removals keep their reading.
+                // // per §2.15, §28.3, §14.2
+                if (auto* cma = dynamic_cast<const ast::MemberAccessExpr*>(
+                        call->callee.get());
+                    cma && cma->member == "Deserialize")
+                    initTy = resolveTypeParamRef(initTy);
                 if (isClassOrInterfaceRef(initTy)) {
                     if (initTy->kind == sema::TypeRef::Kind::Named &&
                         initTy->declaration &&
@@ -54221,6 +54234,28 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
         const sema::MethodSymbol* ms, const sema::TypeSymbol* recTs,
         bool admitThisPassthrough, bool admitFactoryParamPassthrough) const {
     if (!ms || !recTs) return false;
+    // #2349 / stdlib §2.15 (v0.360) *Ownership at the facade*: a
+    // `Json.Parse<T>` / `Binary.Parse<T>` facade read returns the value its
+    // recognized `T.Deserialize(d)` factory produced — "results are fresh
+    // productions". Its body (the driver's System.Serialization prelude) has
+    // more statements than the one/two-statement shapes below can read, so the
+    // facade is recognized by identity: a synthesized-prelude member of the
+    // facade classes. Fresh when the record's factory is synthesized (§9.8,
+    // always a +1 construction) or a hand-written factory this predicate
+    // proves fresh on its own. // per §2.15, §9.8, §28.9
+    if (ms->name == "Parse" && ms->parent && ms->parent->isSynthesizedPrelude &&
+        (ms->parent->name == "Json" || ms->parent->name == "Binary") &&
+        recTs->kind == ast::TypeDeclKind::Record) {
+        for (const sema::Symbol* m : recTs->members) {
+            auto* hw = dynamic_cast<const sema::MethodSymbol*>(m);
+            if (hw && hw->name == "Deserialize")
+                return hw != ms &&
+                       isProvablyFreshRecordFactoryMethod(
+                           hw, recTs, admitThisPassthrough,
+                           admitFactoryParamPassthrough);
+        }
+        return true;
+    }
     // fix #3645 (§9.7 / §28.9 / §2.8.3 rule 4, v0.286): `ms->decl` is no
     // longer null for an imported method that returns a record class — the
     // exporter (ModuleMetadataBuilder.cpp MethodDecl arm) now ships
@@ -54239,6 +54274,48 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
     // signature-only sibling that previously sat alongside it is gone). #3152
     const auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md) return false;
+    // #2349 / stdlib §2.15 (v0.360) *Ownership at the facade* — the spec's own
+    // LoadPoint shape (`using var blob := ...; return Json.Parse<Point>(blob
+    // .AsReadOnlySpan());`): a FORWARDING factory whose final statement returns
+    // a call that is itself a fresh record production — a synthesized §9.8
+    // `Deserialize` or a factory this predicate proves fresh — after nothing but
+    // `using var` locals (whose disposal never touches the returned value). The
+    // forwarded +1 passes straight through, so the caller owns it. The inner
+    // proof runs without the parameter-passthrough admission (the inner call's
+    // arguments are this body's locals, not the caller's), and is depth-bounded
+    // against mutually forwarding factories. // per §2.15, §9.8, §28.9
+    {
+        const ast::Expr* fwd = nullptr;
+        if (md->bodyKind == ast::MethodBodyKind::Expression) {
+            fwd = md->exprBody.get();
+        } else if (md->bodyKind == ast::MethodBodyKind::Block &&
+                   !md->stmts.empty()) {
+            bool usingPrefix = true;
+            for (std::size_t i = 0; i + 1 < md->stmts.size(); ++i) {
+                LocalDeclInitView v = localDeclInitView(md->stmts[i].get());
+                if (!v.init || !v.isUsing) { usingPrefix = false; break; }
+            }
+            if (usingPrefix)
+                if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(
+                        md->stmts.back().get()))
+                    fwd = rs->value.get();
+        }
+        if (auto* fc = dynamic_cast<const ast::CallExpr*>(fwd);
+            fc && fc->callee) {
+            if (isSynthesizedRecordDeserializeCall(fc, recTs)) return true;
+            static thread_local int forwardDepth = 0;
+            auto* cms = dynamic_cast<const sema::MethodSymbol*>(
+                ctx_.exprSymbol(*fc->callee));
+            if (cms && cms != ms && forwardDepth < 8) {
+                ++forwardDepth;
+                bool fresh = isProvablyFreshRecordFactoryMethod(
+                    cms, recTs, /*admitThisPassthrough=*/false,
+                    /*admitFactoryParamPassthrough=*/false);
+                --forwardDepth;
+                if (fresh) return true;
+            }
+        }
+    }
     if (md->bodyKind == ast::MethodBodyKind::Expression) {
         // fix #4295: `ms` threaded through as the enclosing factory — see
         // isFreshRecordConstructionOfExactType's header comment. Every

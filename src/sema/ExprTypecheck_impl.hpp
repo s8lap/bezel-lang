@@ -3903,6 +3903,15 @@ private:
     // one — or "" when none does.
     std::string_view typeParamBuiltinExceptionBase(std::string_view paramName);
 
+    // stdlib §2.14 / §2.15 (v0.360, #9511 / #2349): does the enclosing
+    // declaration's constraint set bound `paramName` by the DECLARATION-LESS
+    // built-in interface `iface` (`ISerializable`, `IDeserializable`) —
+    // directly, through a declared type that declares it, or through a
+    // `where T: U` chain (§14.2)? `forEachConstraintBound` yields only bounds
+    // that carry a declaration, so the built-in is found here by name.
+    bool typeParamHasBuiltinInterfaceBound(std::string_view paramName,
+                                           std::string_view iface);
+
     // §5.1 (issue #738): fold `e` to a compile-time integer constant, resolving
     // `const` identifiers through the typecheck scope. Used to decide whether an
     // int initializer/value may implicitly narrow to a narrower integer target

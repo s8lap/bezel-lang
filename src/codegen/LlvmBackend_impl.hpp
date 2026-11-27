@@ -7659,6 +7659,10 @@ private:
     // Returns true iff the call should be handled by tryLowerSerializationCall.
     bool isSerializationCall(const ast::CallExpr& call,
                              const ast::MemberAccessExpr& ma);
+    // The type a `X.Deserialize(d)` factory call names, through the active
+    // substitution for a `T.Deserialize(d)` receiver (stdlib §2.14, §2.15, #2349).
+    const sema::TypeSymbol* serializationFactoryTarget(
+        const ast::MemberAccessExpr& ma) const;
 
     // fix #1397 / §2.14: the ISerializer write/structure surface, forwarded to
     // the bz_binser_* runtime.  Shared by the concrete BinarySerializer /
@@ -7680,6 +7684,17 @@ private:
                                              std::string_view methodName,
                                              const ast::CallExpr& call,
                                              bool& handled);
+    // stdlib §2.15 *Facade faults* (#2349): the facades' document-exhaustion
+    // assertion, spelled in the System.Serialization facade prelude as the
+    // reserved deserializer member `kFacadeExhaustionMember`. Returns true
+    // iff `methodName` was that member (and lowers it).
+    static constexpr std::string_view kFacadeExhaustionMember =
+        "__bezel_assert_exhausted";
+    static constexpr std::string_view kFacadeBeginDocumentMember =
+        "__bezel_begin_document";
+    bool lowerFacadeExhaustionAssert(llvm::Value* der,
+                                     std::string_view methodName,
+                                     const ast::CallExpr& call);
 
     // Helpers for synthesized Serialize / Deserialize bodies.
     // Emit the Serialize body for a positional record value and a serializer ptr.

@@ -870,6 +870,18 @@ struct bz_binder_t {
     // of 0 honoured: when set, the next bz_binder_begin_object returns
     // poly_preread_count (possibly 0) without re-reading the object header.
     int8_t   poly_preread_active;  // 0 = unset; 1 = preread_count is authoritative
+
+    // #2349 / stdlib §2.15 (v0.360) *Facade faults*: a facade read is "driven
+    // over a whole document", so remaining input after the root value raises
+    // the document-exhaustion fault.  `whole_doc` is set only by the facade
+    // (bz_binder_begin_document); the agent path never sets it and keeps its
+    // multi-value idiom.  When set, the fault is raised the moment the ROOT
+    // object/array closes -- inside the synthesized Deserialize, whose own
+    // component-disposal scope then reclaims what it has read -- rather than
+    // after the value has been bound.  `bin_depth` is the binary format's
+    // container depth (JSON uses json_depth above).
+    int8_t   whole_doc;
+    int32_t  bin_depth;
 };
 
 static int bz_binder_read_byte_impl(bz_binder_t* d, uint8_t* out) {
@@ -1914,6 +1926,54 @@ void bz_binder_free(void* derp) {
     free(d);
 }
 
+// stdlib §2.15 *Facade faults* (v0.360, #2349): the one-shot facades'
+// DOCUMENT-EXHAUSTION assertion: "after the root value completes, remaining
+// non-whitespace input raises SerializationException from the facade read
+// itself". It is the facade's own condition, and the agent path never runs
+// it ("its cursor may rest mid-stream for a subsequent read"). Only the
+// facade bodies (`Json.Parse`/`ParseOwned`, `Binary.Parse`/`ParseOwned`)
+// call it, after the recognized `T.Deserialize(d)` factory returns.
+//
+// JSON skips the RFC 8259 whitespace (space, HT, LF, CR: bz_jder_skip_ws)
+// before it looks. The binary format has no whitespace, so any byte left
+// over is trailing data. A read that has already raised is not
+// re-raised over: bz_ser_throw would orphan the exception in flight (the
+// #8128 leak shape).
+void bz_binder_assert_exhausted(void* derp) {
+    extern thread_local void* bz_exc;
+    if (!derp || bz_exc) return;
+    auto* d = static_cast<bz_binder_t*>(derp);
+    d->whole_doc = 0;  // the check below is the last one this read makes
+    if (d->kind >= 1) {
+        bz_jder_skip_ws(d);
+        if (d->pos < d->len)
+            bz_ser_throw_at_json(
+                "Trailing data after the JSON document (§2.15)", d);
+        return;
+    }
+    if (d->pos < d->len)
+        bz_ser_throw_at_binary(
+            "Trailing data after the binary document (§2.15)",
+            d->pos);
+}
+
+// #2349 / stdlib §2.15 (v0.360): arm the whole-document check for a facade
+// read (see bz_binder_t::whole_doc).  The facade still calls
+// bz_binder_assert_exhausted after the root value, which covers a scalar
+// root (no container to close) and is a no-op once the root's close has
+// already checked.
+void bz_binder_begin_document(void* derp) {
+    if (!derp) return;
+    static_cast<bz_binder_t*>(derp)->whole_doc = 1;
+}
+
+// The ROOT container of an armed facade read has just closed: assert
+// exhaustion now, while the synthesized Deserialize that is reading it can
+// still reclaim its components on the fault (§2.15 *Facade faults*).
+static void bz_binder_root_closed(bz_binder_t* d, int32_t depth) {
+    if (d->whole_doc && depth == 0) bz_binder_assert_exhausted(d);
+}
+
 // fix #8533 (§28.4 step 2 / §28.5 / §28.11, v0.357): bz_binder_vtable's
 // Dispose slot — bz_binder_free minus the struct's own free, which the
 // caller's reclaim step owns.
@@ -2161,6 +2221,8 @@ int32_t bz_binder_begin_object(void* derp) {
         if (d->kind >= 1) {
             d->json_obj_preread = 0;  // already cleared (we return n directly)
             ++d->json_depth;          // fix #8129: the object is open
+        } else {
+            ++d->bin_depth;           // #2349: the object is open
         }
         return n;
     }
@@ -2204,6 +2266,7 @@ int32_t bz_binder_begin_object(void* derp) {
         return -1;
     }
     d->in_object = true;
+    ++d->bin_depth;  // #2349: the object is open
     return (int32_t)cnt;
 }
 
@@ -2334,6 +2397,7 @@ void bz_binder_end_object(void* derp) {
             ++d->pos;
             d->in_object = false;
             if (d->json_depth > 0) --d->json_depth;
+            bz_binder_root_closed(d, d->json_depth);  // #2349
             return;
         }
         // fix #8129 / stdlib §2.15: the object must be closed by '}'.  A member
@@ -2355,6 +2419,8 @@ void bz_binder_end_object(void* derp) {
     }
     d->in_object = false;
     d->fields_remaining = 0;
+    if (d->bin_depth > 0) --d->bin_depth;
+    bz_binder_root_closed(d, d->bin_depth);  // #2349
 }
 
 int32_t bz_binder_begin_array(void* derp) {
@@ -2371,6 +2437,7 @@ int32_t bz_binder_begin_array(void* derp) {
     }
     uint32_t cnt = 0;
     if (!bz_binder_read_le32_impl(d, &cnt)) return -1;
+    ++d->bin_depth;  // #2349: the array is open
     return (int32_t)cnt;
 }
 
@@ -2407,9 +2474,12 @@ void bz_binder_end_array(void* derp) {
         }
         if (d->pos < d->len && d->data[d->pos] == ']') ++d->pos;
         if (d->json_depth > 0) --d->json_depth;   // fix #8129: the array is closed
+        bz_binder_root_closed(d, d->json_depth);  // #2349
         return;
     }
     /* no trailer */
+    if (d->bin_depth > 0) --d->bin_depth;
+    bz_binder_root_closed(d, d->bin_depth);  // #2349
 }
 
 // ---------------------------------------------------------------------------

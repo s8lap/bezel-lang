@@ -8862,6 +8862,33 @@ static bool isStdlibLinqLazyTierOperatorName(std::string_view n);
 static bool isStdlibLinqRemainingTierOperatorName(std::string_view n);
 static std::string owningDictionaryStdlib49Rejection(std::string_view n);
 
+// stdlib §2.15 (v0.360, #2349): is `ms` the one-shot facade member `name`
+// (`Json.Parse`, `Binary.ParseOwned`, ...) — a member of the driver's
+// System.Serialization prelude class `Json` / `Binary`, not a user type of
+// that name (a user declaration shadows the prelude and is not synthesized).
+static bool isSerializationFacadeMember(const MethodSymbol* ms,
+                                        std::string_view name) {
+    return ms && ms->name == name && ms->parent &&
+           ms->parent->isSynthesizedPrelude &&
+           (ms->parent->name == "Json" || ms->parent->name == "Binary");
+}
+
+// stdlib §2.14 (v0.360): the declared type's own hand-written static
+// one-parameter `Deserialize` (the recognized factory), or null when the
+// factory is synthesized (§9.8) or absent.
+static const MethodSymbol* handWrittenStaticDeserialize(const TypeSymbol* t) {
+    if (!t) return nullptr;
+    for (const Symbol* m : t->members) {
+        auto* f = dynamic_cast<const MethodSymbol*>(m);
+        if (!f || f->isOperator || f->name != "Deserialize" ||
+            f->params.size() != 1)
+            continue;
+        for (auto mod : f->modifiers)
+            if (mod == "static") return f;
+    }
+    return nullptr;
+}
+
 void ExprTC::typeCall(const ast::CallExpr& ce) {
     if (!ce.callee) return;
     // §22.16 (v0.250, #3038): `old(E)` — the callee is the contextual
@@ -11573,6 +11600,70 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     openClassArgMarked = true;
                                 }
                             }
+                            // stdlib §2.14 / §2.15, §14.2 (v0.360, #2349):
+                            // the DECLARATION-LESS serialization capability
+                            // interfaces. A declared type conforms exactly
+                            // when it (or, for a class, a base) lists the
+                            // interface (§9.8: synthesis "for a type that
+                            // declares conformance"), so a user declaration
+                            // that does not is refused at the instantiation —
+                            // `Json.ToText(new NotSer(1))`, `Json.Parse<
+                            // NotSer>(t)` — where the pre-fix walk deferred
+                            // silently to a codegen with nothing to emit. A
+                            // primitive or an opaque type parameter keeps the
+                            // defer below. On the facades' ParseOwned, the
+                            // shared-node factory shape is refused too: "A
+                            // class whose factory has the third §2.14 shape —
+                            // `Deserialize(d): owned Shared<C>` — has no facade
+                            // form ...; `ParseOwned<C>` over such a class is a
+                            // compile-time error".
+                            if (bound && !bound->declaration &&
+                                !bound->isResolvedTypeParam() &&
+                                (bound->headName() == "ISerializable" ||
+                                 bound->headName() == "IDeserializable")) {
+                                const std::string iface(bound->headName());
+                                if (argRef->kind == TypeRef::Kind::Named &&
+                                    argDecl &&
+                                    argDecl->kind !=
+                                        ast::TypeDeclKind::Interface &&
+                                    !inheritsBuiltinInterface(argDecl,
+                                                              iface)) {
+                                    report(iface);
+                                    continue;
+                                }
+                                if (argDecl && iface == "IDeserializable" &&
+                                    isSerializationFacadeMember(ms,
+                                                                "ParseOwned")) {
+                                    if (const MethodSymbol* f =
+                                            handWrittenStaticDeserialize(
+                                                argDecl);
+                                        f) {
+                                        const TypeRef* rt =
+                                            methodReturnResolvedType(*f, ctx_);
+                                        if (rt && rt->kind ==
+                                                      TypeRef::Kind::Named &&
+                                            rt->headName() == "Shared") {
+                                            ctx_.diagnostics().report(
+                                                Severity::Error, ce.span.begin,
+                                                "`" + std::string(
+                                                          ms->parent->name) +
+                                                ".ParseOwned<" +
+                                                argNameOf(argRef) +
+                                                ">`: `" + argNameOf(argRef) +
+                                                ".Deserialize` returns `owned "
+                                                "Shared<...>` (the shared-node "
+                                                "factory), which has no facade "
+                                                "form; read `" +
+                                                argNameOf(argRef) +
+                                                "` through a deserializer agent "
+                                                "(stdlib \xC2\xA7""2.15, "
+                                                "v0.360)");
+                                            continue;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             // #1867 / §14.2 clause 5 + §28.2/§9.7: a
                             // PRIMITIVE argument against `IDisposable`/
                             // `IAsyncDisposable` — which only classes
@@ -11868,8 +11959,28 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             // though its TypeRef is a class symbol; mirrors the
                             // `class` arm and the instantiation site.
                             if (argRef->nullable ||
-                                (r == 1 && !isStdlibValueBuiltinType(argRef)))
-                                report("value");
+                                (r == 1 && !isStdlibValueBuiltinType(argRef))) {
+                                // stdlib §2.15 (v0.360, #2349): the facades'
+                                // `Parse<T>` "rejects a class-typed `T` at
+                                // compile time with a diagnostic directing to
+                                // `ParseOwned<T>`". Its `value` bound is the
+                                // prelude's spelling of that rule.
+                                if (r == 1 && !argRef->nullable &&
+                                    isSerializationFacadeMember(ms, "Parse")) {
+                                    const std::string cls(ms->parent->name);
+                                    ctx_.diagnostics().report(
+                                        Severity::Error, ce.span.begin,
+                                        "`" + cls + ".Parse<T>` reads a "
+                                        "value-type target, and `" +
+                                        argNameOf(argRef) +
+                                        "` is a class; use `" + cls +
+                                        ".ParseOwned<" + argNameOf(argRef) +
+                                        ">`, whose result arrives owned "
+                                        "(stdlib \xC2\xA7""2.15, v0.360)");
+                                } else {
+                                    report("value");
+                                }
+                            }
                         } else if (item.kind == "notnull") {
                             if (argRef->nullable) report("notnull");
                         } else if (item.kind == "sendable") {
@@ -14912,6 +15023,19 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     ed->genericConstraints);
                         if (refConstrained) isObjectMember = true;
                     }
+                    // fix #9511 (stdlib §2.14 / §2.15, §14.2, v0.360): a
+                    // `where T: ISerializable` bound establishes ISerializable's
+                    // one member, `Serialize(s: ISerializer)` — "ToText/ToBytes
+                    // reach `value.Serialize(s)` through their constraint". The
+                    // built-in interface has no TypeSymbol, so tryConstraints
+                    // cannot resolve it; codegen lowers it at the instantiation
+                    // (the synthesized §9.8 body, or the type's hand-written
+                    // Serialize). It returns unit, so the call stays untyped.
+                    if (!isObjectMember && mbr == "Serialize" &&
+                        ce.args.size() == 1 &&
+                        typeParamHasBuiltinInterfaceBound(paramName,
+                                                          "ISerializable"))
+                        isObjectMember = true;
                     if (!isObjectMember) {
                         // fix #3617-family drain (R10): same missing
                         // extension arm as `scanRefConstraint` just above,
@@ -43561,6 +43685,20 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                                     break;
                             }
                         }
+                        // fix #9511 (stdlib §2.14 / §2.15, §14.2, v0.360):
+                        // a `where T: ISerializable` bound establishes the
+                        // interface's one member, `Serialize(s: ISerializer)`
+                        // ("ToText/ToBytes reach `value.Serialize(s)` through
+                        // their constraint and are user-writable Bezel").
+                        // ISerializable carries no TypeSymbol, so the walk
+                        // above cannot see it. In the CALLEE position typeCall
+                        // owns the call's typing and checks; the
+                        // method-reference form stays refused below.
+                        if (ma.member == "Serialize" &&
+                            &ma == calleeOfCallCtx_ &&
+                            typeParamHasBuiltinInterfaceBound(
+                                paramName, "ISerializable"))
+                            return;
                         ctx_.diagnostics().report(
                             Severity::Error, ma.span.begin,
                             "no member `" + std::string(ma.member) +
@@ -43629,6 +43767,24 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                             member = cm;
                             return true;
                         });
+                }
+                // stdlib §2.15 (v0.360, #2349): the facades' read family is
+                // COMPILER-KNOWN — "IDeserializable is a marker interface with
+                // no members, so no generic body can reach the recognized
+                // `T.Deserialize(d)` factory through a constraint, and
+                // Parse<T>/ParseOwned<T> are compiler-known generics". The
+                // compiler's own facade bodies (the driver's
+                // System.Serialization prelude, isSynthesizedPrelude) are the
+                // one place the factory is reached through T: typed as T
+                // here, lowered at the instantiation to T's synthesized or
+                // hand-written factory. User code keeps the §11.8 refusal
+                // below, as the stdlib sentence requires.
+                if (!member && ma.member == "Deserialize" && currentType_ &&
+                    currentType_->isSynthesizedPrelude &&
+                    typeParamHasBuiltinInterfaceBound(gps->name,
+                                                      "IDeserializable")) {
+                    ctx_.setExprType(&ma, typeParamTypeRef(gps->name));
+                    return;
                 }
                 if (!member) {
                     ctx_.diagnostics().report(

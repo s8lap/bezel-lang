@@ -2526,6 +2526,10 @@ void* bz_jder_alloc_str_opts(char* utf8z, int64_t len,
 void* bz_binder_alloc(const uint8_t* data, int64_t len, int8_t ignore_unknown);
 // Free the deserializer.
 void  bz_binder_free(void* der);
+// stdlib §2.15 Facade faults (#2349): the facades' document-exhaustion
+// assertion; raises SerializationException on trailing non-whitespace input.
+void  bz_binder_assert_exhausted(void* der);
+void  bz_binder_begin_document(void* der);
 
 // IDeserializer interface methods on the BinaryDeserializer.
 int64_t bz_binder_read_int(void* der);

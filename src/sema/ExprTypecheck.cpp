@@ -20983,6 +20983,60 @@ std::string_view ExprTC::typeParamBuiltinExceptionBase(
     return {};
 }
 
+// stdlib §2.14 / §2.15 (v0.360, #9511 / #2349): see ExprTypecheck_impl.hpp.
+// The walk is `typeParamBuiltinExceptionBase`'s, with the built-in interface
+// in place of the exception base. §14.2: "Inside the generic body, T's
+// surface includes IFoo's members"; ISerializable's member is `Serialize`
+// (stdlib §2.14), and the facades' read bodies key the recognized
+// `T.Deserialize(d)` factory on an IDeserializable bound.
+bool ExprTC::typeParamHasBuiltinInterfaceBound(std::string_view paramName,
+                                               std::string_view iface) {
+    const ast::TypeDecl* typeDecl =
+        (currentType_ && currentType_->decl)
+            // SEAM-ACCESSOR: as in `typeParamBuiltinExceptionBase` — the type
+            // being checked is never an import, and an extension over an
+            // imported target is covered by `extDecl` below (#3152).
+            ? dynamic_cast<const ast::TypeDecl*>(currentType_->decl)
+            : nullptr;
+    const ast::ExtensionDecl* extDecl =
+        (currentExtension_ && currentExtension_->decl)
+            ? dynamic_cast<const ast::ExtensionDecl*>(currentExtension_->decl)
+            : nullptr;
+    std::unordered_set<std::string_view> visited;
+    std::vector<std::string_view> work{paramName};
+    while (!work.empty()) {
+        std::string_view nm = work.back();
+        work.pop_back();
+        if (!visited.insert(nm).second) continue;
+        auto scan = [&](const std::vector<ast::GenericConstraint>& gcs) -> bool {
+            for (const auto& gc : gcs) {
+                if (gc.typeParam != nm) continue;
+                for (const auto& item : gc.items) {
+                    if (item.kind != "type" || !item.typeArg) continue;
+                    TypeRef* b = ctx_.resolvedType(*item.typeArg);
+                    if (!b || b->kind != TypeRef::Kind::Named) continue;
+                    if (b->declaration) {
+                        if (declaresBuiltinInterface(b->declaration, iface))
+                            return true;
+                        continue;
+                    }
+                    std::string_view bn = namedRefSimpleName(b);
+                    if (bn == iface) return true;
+                    // `where nm: U` — follow the chain (§14.2).
+                    if (!bn.empty() && isEnclosingTypeParamName(bn))
+                        work.push_back(bn);
+                }
+            }
+            return false;
+        };
+        if (currentMethodDecl_ && scan(currentMethodDecl_->genericConstraints))
+            return true;
+        if (typeDecl && scan(typeDecl->genericConstraints)) return true;
+        if (extDecl && scan(extDecl->genericConstraints)) return true;
+    }
+    return false;
+}
+
 void ExprTC::checkThrowableType(const ast::Expr& value) {
     TypeRef* vt = ctx_.exprType(value);
     if (!vt) return;  // unresolved type — don't false-positive

@@ -7239,6 +7239,25 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
         if (!calleeMs && common::isBuiltinOwnedTransferCall(*ce, ctx_) &&
             isClassOrInterfaceResult(ctx_.exprType(e)))
             return OwnershipState::Owned;
+        // #2349 / stdlib §2.15 (v0.360): the `Json`/`Binary` facades read
+        // `T.Deserialize(d)` inside a generic body whose `T` is `where T:
+        // class` (`ParseOwned<T>`). The result is the type parameter itself
+        // (declaration-less), so the class/interface gate above cannot see it,
+        // yet §14.2's `class` constraint settles the category at the
+        // declaration: every substitution is a class, and the factory hands
+        // the caller a fresh +1 object. Restricted to `Deserialize` so the
+        // owning-collection removals keep their present classification.
+        // // per §2.15, §14.2, §28.3
+        if (!calleeMs) {
+            auto* dma = dynamic_cast<const ast::MemberAccessExpr*>(ce->callee.get());
+            const sema::TypeRef* rt = ctx_.exprType(e);
+            if (dma && dma->member == "Deserialize" &&
+                common::isBuiltinOwnedTransferCall(*ce, ctx_) && rt &&
+                rt->kind == sema::TypeRef::Kind::Named && !rt->declaration &&
+                rt->typeParam == sema::TypeRef::TypeParamBinding::Param &&
+                owningElemParamIsClassForced(rt->headName()))
+                return OwnershipState::Owned;
+        }
         // #1415 / §28.10 / §28.3: an IMPORTED method returning `owned T` (T a
         // class/interface). For an imported method ModuleLoader attaches no AST
         // MethodDecl, so `ms->decl` — and thus calleeMethodDecl above — is null;

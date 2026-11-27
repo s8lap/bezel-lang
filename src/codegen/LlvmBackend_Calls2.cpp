@@ -14741,6 +14741,45 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     }
                 }
             }
+            // stdlib §2.14 / §2.15 (v0.360, #9511 / #2349): the §9.8
+            // serialization members reached through a constrained type
+            // parameter — `value.Serialize(s)` under `where T: ISerializable`
+            // (the facades' write family is "ordinary generic code") and the
+            // recognized `T.Deserialize(d)` factory (the facades' read family).
+            // Sema binds no symbol (ISerializable has no TypeSymbol, and
+            // IDeserializable is a marker interface). A SYNTHESIZED member at
+            // this substitution was already lowered by tryLowerSerializationCall;
+            // reaching here means the concrete type HAND-WRITES it, so call the
+            // concrete type's own one-parameter method directly.
+            if (!calleeSym && cma->target && call.args.size() == 1 &&
+                (cma->member == "Serialize" || cma->member == "Deserialize")) {
+                const sema::TypeRef* concrete = nullptr;
+                if (cma->member == "Serialize") {
+                    const sema::TypeRef* rt = ctx_.exprType(*cma->target);
+                    const sema::TypeRef* res = resolveTypeParamRef(rt);
+                    if (res != rt) concrete = res;
+                } else if (auto* tid = dynamic_cast<const ast::IdentifierExpr*>(
+                               cma->target.get());
+                           tid && dynamic_cast<sema::GenericParamSymbol*>(
+                                      ctx_.exprSymbol(*tid))) {
+                    auto sit = genericSubstSemaTy_.find(tid->name);
+                    if (sit != genericSubstSemaTy_.end()) concrete = sit->second;
+                }
+                if (concrete && concrete->kind == sema::TypeRef::Kind::Named &&
+                    concrete->declaration) {
+                    const bool wantStatic = cma->member == "Deserialize";
+                    for (sema::Symbol* m : concrete->declaration->members) {
+                        auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
+                        if (!cand || cand->isOperator ||
+                            cand->name != cma->member ||
+                            cand->params.size() != 1 ||
+                            isStaticMethod(cand) != wantStatic)
+                            continue;
+                        calleeSym = cand;
+                        break;
+                    }
+                }
+            }
         }
     }
     auto* ms = dynamic_cast<sema::MethodSymbol*>(calleeSym);
@@ -17704,8 +17743,16 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // Shape 2: bare type parameter in the dead template body
                     // (no monomorphization binding for this type parameter) —
                     // the abstract-generic-body form per #2477's analysis.
+                    // #2349 / #9511 (stdlib §2.15, spec §14.2, v0.360):
+                    // `value.Serialize(s)` on a bare `T` is admitted by sema
+                    // only under a `where T: ISerializable` bound (a
+                    // declaration-less built-in interface, so the abstract
+                    // template has no member to bind); each instantiation
+                    // dispatches it concretely. The dead template is not an
+                    // undefined-member site.
                     bool isBareTypeParamInDeadTemplate =
                         emittingGenericTemplateBody_ &&
+                        ma->member != "Serialize" &&
                         recvTy && recvTy->kind == K::Named &&
                         !recvTy->declaration && recvTy->astNode &&
                         recvTy->astNode->name &&
