@@ -4552,7 +4552,57 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // about a for-var and are not consulted for one; its scope-end
             // route is lowerForBody's #793 free, which `cellFreeEligible_`
             // already gates.
-            armed = !isInlineOwnedArray && !contentsAlsoManaged &&
+            //
+            // fix #9631 (§27.5 / §28.9, v0.360): a LOCAL's cell SHARED BY A
+            // LOOP — the local twin of #9556, which opened only the
+            // captured-PARAMETER arm above.
+            //
+            // THE DEFECT. A local declared before a loop and captured by a
+            // lambda formed inside it is boxed GUARDED (`boxLocalSlot`: one
+            // cell, allocated on the first pass and REUSED by every
+            // iteration's closure). The #694 / #4261-FORWARD envdtor
+            // cell-free declines a guarded capture inside a loop (no single
+            // envdtor may free a cell the other iterations' closures still
+            // read), the scope-end free declines an ESCAPING capture, and
+            // this arm took the exclusion "a sole escaping capture is the
+            // envdtor route's business" at its word — so the cell was
+            // reclaimed by NOBODY. MEASURED (#9631's own repro, r30-c1 @
+            // 1c8de405f): "SUMMARY: AddressSanitizer: 1600 byte(s) leaked in
+            // 200 allocation(s)" over 200 calls, the `int` twin 800 B / 200,
+            // output correct throughout.
+            //
+            // THE FIX, as #9556's: a loop-shared cell is a SHARED cell, and
+            // the counted-cell protocol (the frame and every env hold one
+            // counted reference; the LAST holder out frees it) is the route
+            // for a shared cell. The sole-escape exclusion applies only where
+            // the envdtor route could actually arm, and `!ce.freeCellInEnvdtor`
+            // already reads that.
+            //
+            // THE CONTENTS. A `string` content, or one whose envdtor release
+            // is SUPPRESSED (#2706), is not entangled with the cell's
+            // lifetime: an envdtor drops the content BEFORE it drops its cell
+            // reference, the counted cell outlives every holder that reads it,
+            // and a suppressed release does not read the cell at all — so
+            // counting the CELL leaves the CONTENT's accounting exactly where
+            // it was (#9625's argument). A boxed (`releaseBoxInEnvdtor`) or
+            // closure / function-typed content stays declined: this fix does
+            // not reason about those routes. (A string content released by N
+            // envs of ONE capture site is a separate, pre-existing
+            // over-release, #9666; the counted cell neither causes nor cures
+            // it.)
+            const bool lLoopSharedCell =
+                currentFn_ == boxCaptureLocalsFn_ && wasGuardedLocal &&
+                !loopStack_.empty() && !isForVar && !isPatternBinding &&
+                !(declSym && declSym->isCatchBinding);
+            const bool lContentsGateOpen =
+                !contentsAlsoManaged ||
+                (lLoopSharedCell && !isInlineOwnedArray &&
+                 !ce.releaseBoxInEnvdtor && !ce.closureContent &&
+                 (ce.suppressContentRcInEnvdtor ||
+                  (ce.semaTy &&
+                   ce.semaTy->kind == sema::TypeRef::Kind::Primitive &&
+                   ce.semaTy->primitive == sema::PrimitiveType::String)));
+            armed = !isInlineOwnedArray && lContentsGateOpen &&
                     !ce.freeCellInEnvdtor &&
                     currentFn_ == cellFreeEligibleFn_ &&
                     declsCapturedByEscaping_.count(dkey) &&
@@ -4561,7 +4611,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                      (!sharedCellEnvdtorFreeOwner_.count(dkey) &&
                       !(singleCaptureLocals_.count(dkey) &&
                         definitelyEscapingLambdas_.count(
-                            static_cast<const void*>(&lam)))));
+                            static_cast<const void*>(&lam)) &&
+                        !lLoopSharedCell)));
             // fix #8463 (§27.5 / §28.9 / §28.14, v0.359): the SECOND route —
             // the capture cell of a local captured by a `TaskScope.Spawn` child.
             //
