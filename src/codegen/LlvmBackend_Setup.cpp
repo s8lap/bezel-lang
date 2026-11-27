@@ -41787,6 +41787,31 @@ bool Emitter::isLambdaClosureReturnCall(const ast::Expr* init) const {
     // isPlusOneClosureProducer's own MethodSymbol arm, not here. A call to a
     // method (any MethodSymbol callee) is handled by
     // isUserMethodClosureReturnCall above.
+    // fix #9632 (§27.5 / §28.9, v0.360): the FIELD-CALLEE shape —
+    // `b.mk()` (or a bare `mk()` / `this.mk()` inside the class) where `mk`
+    // is a function-typed FIELD whose declared result is itself a function
+    // type. The invoked closure's body is the SAME lambda body a lambda-typed
+    // local would run, so it mints (or transfers) exactly one +1 for the
+    // returned cell and the CALLER owns it. The field's OWN reference is a
+    // different one: lowerCall takes and gives back a reference of its own
+    // around the call (#9096), so it is never the value released here.
+    // Only a plain `FieldSymbol` callee whose call-site field type is a
+    // NON-nullable function type with a NON-nullable function result is
+    // admitted; a property, or a bare type-parameter result, is declined,
+    // which leaks rather than over-releases.
+    {
+        const ast::Expr* callee = call->callee.get();
+        if (dynamic_cast<const ast::MemberAccessExpr*>(callee) ||
+            dynamic_cast<const ast::IdentifierExpr*>(callee)) {
+            if (dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*callee))) {
+                const sema::TypeRef* ft = ctx_.exprType(*callee);
+                return ft && !ft->nullable &&
+                       ft->kind == sema::TypeRef::Kind::Function &&
+                       ft->funcReturn && !ft->funcReturn->nullable &&
+                       ft->funcReturn->kind == sema::TypeRef::Kind::Function;
+            }
+        }
+    }
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(call->callee.get());
     if (!id) {
         // fix #9525 (§27.5 / §28.9, v0.360): the CHAIN-CALL shape — the callee
