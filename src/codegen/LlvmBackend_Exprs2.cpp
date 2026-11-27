@@ -4304,6 +4304,54 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 builder_.CreateLoad(ptrTy(), ce.envValue, "cl.pcap0");
             emitClosureRetain(cl);
         }
+        // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): the `string` twin of the
+        // #9370 arm above, for a PATTERN BINDING. The note above says a
+        // captured string local "always owns the reference its envdtor
+        // drops" because its bind retains (`stringBorrowAll_`) — but that is
+        // a fact about a `LocalDecl`'s bind. A pattern binding (a `case`
+        // arm's naked slot `Named(n)`, a typed slot `Named(var n)`, a
+        // record slot, a whole-value `var t =>` arm) is bound by the
+        // pattern matcher, which extracts the payload RAW: a plain store of
+        // the scrutinee's field into the binding's slot, no retain (see the
+        // `choice.case.field` extract in `patternMatches`, and the #9588
+        // note in `ValueParamEscapeWalker`). The slot ALIASES the
+        // scrutinee's reference and owns none, and the binding has no
+        // scope-end release for an env to take over.
+        //
+        // The envdtor nevertheless releases the cell's non-null `string`
+        // content on the sema type (its string branch), so the FIRST capture
+        // gave back a reference it never took: the scrutinee's owner (the
+        // caller's `sh`, the receiver's caller) released it a second time —
+        // "refcount over-release (string)" (exit 134) on the issue's
+        //     case this of Named(n) => xs.Add(lambda() => n.Length), …
+        // §27.5 makes the closure a holder of the captured variable, and
+        // §28.9 releases a runtime-managed reference once, when its last
+        // holder lets go — so the capture must take the reference it later
+        // gives back.
+        //
+        // The capture therefore retains at its FIRST capture too, exactly as
+        // a captured PARAMETER does (#2689): the later captures already
+        // retain in the `alreadyBoxed` arm above, so N captures ⇒ N
+        // references ⇒ N envdtor releases, and the scrutinee's own reference
+        // is untouched. The predicate is the envdtor's own string branch for
+        // a local (`!suppressContentRcInEnvdtor` and a non-null `string`),
+        // so the retain and the release agree one for one.
+        //
+        // ONLY for a binding whose scrutinee LENDS its payload
+        // (`borrowedPayloadBindings_`: `this`, a field / indexer read, a
+        // `string` parameter, …). Over a LOCAL or a by-value record / choice
+        // PARAMETER the escape walks already WITHHOLD the source's release
+        // when an arm binding is captured, and the first env inherits that
+        // withheld reference — retaining there too would leak it (see
+        // `caseScrutineeLendsBorrowedPayload`).
+        if (!alreadyBoxed && isPatternBinding &&
+            borrowedPayloadBindings_.count(static_cast<const void*>(decl)) &&
+            !ce.suppressContentRcInEnvdtor &&
+            isStringTypeRefNonNull(ce.semaTy)) {
+            llvm::Value* str =
+                builder_.CreateLoad(ptrTy(), ce.envValue, "str.pbcap0");
+            emitStringRetain(str);
+        }
         // #694: free the 8-byte capture cell in the envdtor when this local is
         // captured by exactly ONE env (singleCaptureLocals_) and THIS lambda
         // DEFINITELY escapes (definitelyEscapingLambdas_ — directly returned). The
@@ -4657,9 +4705,31 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 currentFn_ == boxCaptureLocalsFn_ && wasGuardedLocal &&
                 !loopStack_.empty() && !isForVar && !isPatternBinding &&
                 !(declSym && declSym->isCatchBinding);
+            // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): a PATTERN BINDING's
+            // cell with a `string` content joins the same admission. Its
+            // content is the env's reference — the first-capture retain above
+            // over a LENDING scrutinee, else the source's withheld release the
+            // first env inherits — which every env drops in its envdtor
+            // BEFORE its cell reference — #9625's argument, unchanged — so
+            // counting the cell leaves the content's accounting where it is.
+            //
+            // Without the count the guarded cell was reclaimed by NOBODY and,
+            // because nothing nulled its holder, it was never REPLACED either:
+            // a `case` inside a loop reused one cell for every pass (the
+            // refresh above rewrites it on each arm entry), so every pass's
+            // closure read the LAST pass's payload and every one of their
+            // envdtors released that one string — wrong output and an
+            // over-release, against §27.5's "each execution of its
+            // declaration binds a fresh variable". The `int` twin was already
+            // counted (its content is not managed), so the frame's release
+            // at the arm scope's end nulled its holder and the next pass
+            // allocated its own cell. A string binding now gets the same.
+            const bool lPatternStringCell =
+                isPatternBinding && !ce.suppressContentRcInEnvdtor &&
+                isStringTypeRefNonNull(ce.semaTy);
             const bool lContentsGateOpen =
                 !contentsAlsoManaged ||
-                (lLoopSharedCell && !isInlineOwnedArray &&
+                ((lLoopSharedCell || lPatternStringCell) && !isInlineOwnedArray &&
                  !ce.releaseBoxInEnvdtor && !ce.closureContent &&
                  (ce.suppressContentRcInEnvdtor ||
                   (ce.semaTy &&
@@ -17176,7 +17246,90 @@ void Emitter::bindCaseArmSlot(const ast::BindingPattern* bp, llvm::Value* scrut,
     }
 }
 
+// fix #9706 (§19.3 / §27.5 / §28.9, v0.360): does this `case` scrutinee LEND
+// its payload — is it storage this frame neither owns nor withholds a release
+// for? A pattern binding extracts the payload RAW (no retain), so it aliases
+// whatever reference the scrutinee's storage holds. When a closure captures
+// such a binding, the env destructor gives a reference back; WHICH reference
+// that is depends on the scrutinee:
+//   * a LOCAL (`case sh of`, `case s of var t`): the escape walks that decide
+//     the local's scope-end release treat a captured payload binding as an
+//     escape (StringEscapeWalker's `armsBindingsSafe`, the value-like choice
+//     and record walks), so the local's release is WITHHELD and the env
+//     inherits it — the base accounting, kept;
+//   * a by-value RECORD / CHOICE PARAMETER (`case p of`): the #9588
+//     parameter-mode walk scores the capture an escape, so the CALLER
+//     withholds its release and the env inherits it — kept;
+//   * a temporary (a call, a construction, `move x`): kept as it is;
+//   * `this` (the value receiver, §9.4 "Value receivers are borrows"), a
+//     field, property, static or indexer read, a `string` / reference-typed
+//     parameter, a `for` loop variable, or a binding of an enclosing arm that
+//     itself lends: the source's owner releases its reference on its own
+//     schedule and nothing is withheld, so the env gave back a reference the
+//     capture never took — the issue's "refcount over-release (string)" over
+//     `case this of Named(n) => xs.Add(lambda() => n.Length)`, and a
+//     use-after-free over a field or a `string` parameter. These LEND.
+bool Emitter::caseScrutineeLendsBorrowedPayload(const ast::Expr* e) const {
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+        e = pb->operand.get();
+    if (!e) return false;
+    if (dynamic_cast<const ast::MemberAccessExpr*>(e) ||
+        dynamic_cast<const ast::IndexExpr*>(e))
+        return true;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+    if (!id) return false;
+    if (id->name == "this") return true;
+    sema::Symbol* sym = ctx_.exprSymbol(*id);
+    if (!sym) return false;
+    if (auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym)) {
+        if (!ls->decl) return false;
+        if (dynamic_cast<const ast::ForStmt*>(ls->decl)) return true;
+        return borrowedPayloadBindings_.count(
+                   static_cast<const void*>(ls->decl)) != 0;
+    }
+    if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym)) {
+        const sema::TypeRef* t = ctx_.exprType(*id);
+        const bool valueShaped =
+            t && t->kind == sema::TypeRef::Kind::Named && t->declaration &&
+            (t->declaration->kind == ast::TypeDeclKind::Record ||
+             t->declaration->kind == ast::TypeDeclKind::Choice);
+        return !(valueShaped && ps->modifier.empty());
+    }
+    // A field, property or static read through the implicit receiver.
+    return true;
+}
+
+// fix #9706: record the bindings every arm's pattern introduces when the
+// scrutinee lends its payload (see `caseScrutineeLendsBorrowedPayload`).
+void Emitter::noteBorrowedPayloadBindings(
+    const ast::Expr* scrutinee, const std::vector<ast::CaseArm>& arms) {
+    if (!scrutinee || !caseScrutineeLendsBorrowedPayload(scrutinee)) return;
+    std::function<void(const ast::Pattern*)> collect =
+        [&](const ast::Pattern* pat) {
+            if (!pat) return;
+            if (auto* dp = dynamic_cast<const ast::DestructuringPattern*>(pat)) {
+                for (const auto& sp : dp->subPatterns) {
+                    if (!sp.nakedBinding.empty() && sp.nakedAnchor)
+                        borrowedPayloadBindings_.insert(
+                            static_cast<const void*>(sp.nakedAnchor.get()));
+                    collect(sp.pattern.get());
+                }
+                return;
+            }
+            if (auto* bp = dynamic_cast<const ast::BindingPattern*>(pat)) {
+                borrowedPayloadBindings_.insert(static_cast<const void*>(bp));
+                return;
+            }
+            if (auto* ap = dynamic_cast<const ast::AltPattern*>(pat))
+                for (const auto& m : ap->members) collect(m.get());
+        };
+    for (const auto& arm : arms) collect(arm.pattern.get());
+}
+
 llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
+    // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): see
+    // `noteBorrowedPayloadBindings`.
+    noteBorrowedPayloadBindings(ce.scrutinee.get(), ce.arms);
     // §19 / §A (#727): a scrutinee-less `case cond => ... end` is an ordered
     // boolean-condition chain — each arm's "pattern" is a bool expression and
     // `_` is the catch-all — evaluated like an if/elif chain. It reuses the same
@@ -20541,6 +20694,8 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                         vbp, fv, recordMemberTypeResolved(fields[i]));
                     llvm::AllocaInst* slot = entryAlloca(sb.bound->getType());
                     builder_.CreateStore(sb.bound, slot);
+                    if (!disposeStack_.empty())
+                        recordDeclScopeDepth(vbp);  // fix #9706, as #4523
                     locals_[vbp] = slot;
                     mapSuspendLocalSlot(vbp, slot);  // §29.3 (#6976)
                     if (sb.test)
@@ -20654,6 +20809,14 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                 llvm::AllocaInst* slot = entryAlloca(fieldVal->getType());
                 builder_.CreateStore(fieldVal, slot);
                 const auto* key = sp.nakedAnchor.get();  // #1271 real Node anchor
+                // fix #9706 (§19.3 / §27.5, v0.360): a record-destructuring
+                // binding owns its capture-cell lifetime at the arm scope, as
+                // the choice-case binding above does (#4523). Without the
+                // recorded depth the counted-cell protocol never armed its
+                // cell, nothing nulled the holder, and a `case` inside a loop
+                // shared ONE cell across passes: every pass's closure read
+                // the last pass's field.
+                if (!disposeStack_.empty()) recordDeclScopeDepth(key);
                 locals_[key] = slot;
                 mapSuspendLocalSlot(key, slot);  // §29.3 (#6976)
             } else if (auto* vbp = dynamic_cast<const ast::BindingPattern*>(
@@ -20667,6 +20830,8 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     vbp, fieldVal, recordMemberTypeResolved(fields[i]));
                 llvm::AllocaInst* slot = entryAlloca(sb.bound->getType());
                 builder_.CreateStore(sb.bound, slot);
+                if (!disposeStack_.empty())
+                    recordDeclScopeDepth(vbp);  // fix #9706, as #4523
                 locals_[vbp] = slot;
                 mapSuspendLocalSlot(vbp, slot);  // §29.3 (#6976)
                 if (sb.test)

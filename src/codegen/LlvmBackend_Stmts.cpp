@@ -15328,6 +15328,10 @@ bool Emitter::caseScrutRereadable(const ast::Expr* e, int depth) {
 }
 
 bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
+    // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): record the arm bindings a
+    // payload-LENDING scrutinee binds (see `noteBorrowedPayloadBindings`), so
+    // a capture of one takes a reference of its own.
+    noteBorrowedPayloadBindings(cs.scrutinee.get(), cs.arms);
     // §19 / §A (#727): a scrutinee-less `case cond => ... end` statement is an
     // ordered boolean-condition chain (like if/elif); each arm's pattern is a
     // bool condition and `_` is the catch-all.

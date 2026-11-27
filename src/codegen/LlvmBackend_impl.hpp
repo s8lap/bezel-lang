@@ -24899,6 +24899,19 @@ private:
     // for such a local, as for capturedLocalReturnedByName. Keyed and
     // rewritten like closureEscapingScopeEndRelease_.
     std::unordered_set<const void*> closureKeptCaptureLocals_;
+    // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): the PATTERN BINDINGS (their
+    // `BindingPattern` anchors, the keys `locals_` uses) bound from a `case`
+    // scrutinee that LENDS its payload — storage this frame neither owns nor
+    // withholds a release for (`caseScrutineeLendsBorrowedPayload`). A
+    // capture of such a binding takes a reference of its OWN, because no
+    // scope-end release of the source is suppressed for the env to inherit.
+    // Recorded by `noteBorrowedPayloadBindings` as each `case` is lowered;
+    // INSERT-ONLY and keyed by the AST node, so it answers the same way in
+    // every body that lowers the arm.
+    std::unordered_set<const void*> borrowedPayloadBindings_;
+    bool caseScrutineeLendsBorrowedPayload(const ast::Expr* scrutinee) const;
+    void noteBorrowedPayloadBindings(const ast::Expr* scrutinee,
+                                     const std::vector<ast::CaseArm>& arms);
     // fix #8753 (§28.9 / §27.5, v0.359): the donor pass's reaching-definition
     // analysis (end of collectClosureReleaseEligible) for a reassigned
     // closure local whose value a store keeps without a reference.
