@@ -5085,12 +5085,41 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // counts, as the reclaim releases it.
         bool valIsString = !hasValueSel &&
             isUnboundTempStringElement(ctx_.exprType(*ma->target), elemRef);
+        // fix #9590 / §28.11 / §28.9 (v0.360): the FUNCTION-typed twin of the
+        // `valIsString` decline. §28.11's *runtime-managed reference* row puts
+        // a function type in the SAME row as `string`, so a source array whose
+        // element is a function type co-owns a reference per slot, and
+        // `bz_lazy_to_dict` stores the element pointer into the dict's value
+        // slot the same way it stores a string's — WITHOUT retaining it (the
+        // dict's per-value slot is a raw void* that ALIASES the source
+        // array's element). Releasing that slot in the source reclaim below
+        // would drop the cell's refcount to 0 and leave every dict value a
+        // dangling pointer — the same use-after-free the string decline above
+        // avoids.
+        //
+        // So the source reclaim keeps the FREE (the source's own backing is
+        // reclaimed) and withholds only the per-element DISCHARGE
+        // (`fnElementSlotEscapes`) — the same discipline the
+        // `dictValueColumnEscapes` parameter carries in
+        // `freeUnboundOwnedBorrowingArrayTemp`. The cell's reference is
+        // stranded and the cell leaks, which is §28.3's safe direction; the
+        // sound remedy (minting the caller's +1 before the free) is #6393.
+        //
+        // The predicate is the SAME `isFunctionElementSlotPaired` the reclaim's
+        // release half reads (`freeUnboundOwnedBorrowingArrayTemp`,
+        // LlvmBackend_Setup.cpp), so the decline and the release it declines
+        // cannot drift.
+        bool valIsFunction = !hasValueSel &&
+            isFunctionElementSlotPaired(ctx_.exprType(*ma->target), elemRef);
         // #2151 / §28.3: reclaim an unbound fresh-materializer receiver array
         // here (the lazy is already consumed/disposed by bz_lazy_to_dict). See
         // the matching comment at the ToDictionary entry above for rationale
         // and the no-double-free gate.
-        if (recvArr && !valIsString) freeUnboundOwnedBorrowingArrayTemp(
-                ma->target.get(), recvArr, ctx_.exprType(*ma->target));
+        if (recvArr && !valIsString)
+            freeUnboundOwnedBorrowingArrayTemp(
+                ma->target.get(), recvArr, ctx_.exprType(*ma->target),
+                /*dictValueColumnEscapes=*/false,
+                /*fnElementSlotEscapes=*/valIsFunction);
         // Release the inline-lambda / primitive-intrinsic-method-ref key/value
         // closures if we own them (eager materialization — the closures are
         // fully consumed during bz_lazy_to_dict, same as eager LINQ terminals

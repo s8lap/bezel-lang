@@ -39,7 +39,7 @@
 //
 // Half 1 alone is a use-after-free; Half 2 alone is a leak. The fix takes the
 // alternative both #6419 and the `Array<string>` sibling
-// (`freeFreshInputTempUnlessStringElementEscapes`) recorded as NOT taken:
+// (`freeFreshInputTempForEscapingSlot`) recorded as NOT taken:
 // the terminal MINTS the +1 (`emitStringRetain`, before the table free) so the
 // returned entry's Value is the CALLER's own reference, the reclaim passes
 // `dictValueColumnEscapes=false` so the table free discharges the column in

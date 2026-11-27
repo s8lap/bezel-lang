@@ -4753,7 +4753,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     // produced", and on this path that boundary is the terminal's own return;
     // §28.9's runtime-managed tier is EXHAUSTIVE and names no collection, so the
     // obligation is a real disposal, not an optimization.
-    auto freeFreshInputTemp = [&]() {
+    auto freeFreshInputTemp = [&](bool fnElementSlotEscapes = false) {
         if (lazyTempArr) return;  // the lazy-terminal path frees via freeLazyTemp
         // stdlib §5 (#755): `recv` is an IGrouping's element array — the GROUPING
         // owns it (bz_grouping_free), and `ma->target` is the grouping, not a
@@ -4767,7 +4767,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // the same null/string-release element disposer) reclaims the intermediate
         // at end-of-full-expression. A bound/`move`d/returned/owned-arg receiver is
         // not a chained-receiver CallExpr of this shape → not freed → no UAF.
-        freeUnboundOwnedBorrowingArrayTemp(ma->target.get(), recv, recvTy);
+        // fix #9590 (§28.11 / §28.9, v0.360): `fnElementSlotEscapes` says the
+        // receiver's element slot is about to be handed to the CALLER, so the
+        // collection must not give that slot's reference back — the helper keeps
+        // the free and withholds only the per-element discharge (the
+        // `dictValueColumnEscapes` discipline, the same function).
+        freeUnboundOwnedBorrowingArrayTemp(ma->target.get(), recv, recvTy,
+                                           /*dictValueColumnEscapes=*/false,
+                                           fnElementSlotEscapes);
     };
 
     // §28.11 (element slot policy), RuntimeManaged row: a `string` element slot
@@ -4833,15 +4840,43 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     const bool recvElemIsString = isUnboundTempStringElement(recvTy,
         (recvTy && !recvTy->genericArgs.empty()) ? recvTy->genericArgs[0]
                                                 : nullptr);
+    // fix #9590 / §28.11 / §28.9 (v0.360): the FUNCTION-typed twin of the
+    // `recvElemIsString` decline. §28.11's *runtime-managed reference* row
+    // puts a function type in the SAME row as `string`, so a receiver whose
+    // element is a function type co-owns a reference per slot — and a
+    // terminal that returns one of `recv`'s own slots hands the CALLER the
+    // bare cell pointer. Releasing that slot here would free the cell under
+    // the caller (the cell's environment destructor runs at the last drop,
+    // §28.9), so the per-element DISCHARGE must be withheld.
+    //
+    // The predicate is the SAME `isFunctionElementSlotPaired` the reclaim's
+    // release half reads (`freeUnboundOwnedBorrowingArrayTemp`,
+    // LlvmBackend_Setup.cpp), so the decline and the release it declines
+    // cannot drift — and, because it is the PAIRED-kind gate, it is FALSE for
+    // the kinds whose store takes no function reference at all (the
+    // DICTIONARY / LINKED LIST — issue #9076, OPEN): for those the reclaim
+    // releases nothing, so there is nothing to withhold.
+    //
+    // The safe direction is §28.3's one ("else it leaks"): the reclaim still
+    // frees the BACKING (so the temporary's own allocation is reclaimed and
+    // the leak does not grow), and only the slot's reference is stranded, so
+    // the cell leaks instead of being freed under the caller. The sound
+    // remedy — minting the caller's +1 BEFORE the free and suppressing the
+    // consumer's mint — is #6393 and is not taken here.
+    const bool recvElemIsFunction = isFunctionElementSlotPaired(recvTy,
+        (recvTy && !recvTy->genericArgs.empty()) ? recvTy->genericArgs[0]
+                                                : nullptr);
 
     // The element-returning sibling of `freeFreshInputTemp`. Every terminal
     // return site in the `isArr` block whose RESULT may be one of `recv`'s own
     // slots calls THIS; the sites whose result is a scalar (bool / int / double /
     // decimal) call `freeFreshInputTemp` directly, because nothing they hand
     // back aliases the backing.
-    auto freeFreshInputTempUnlessStringElementEscapes = [&]() {
+    auto freeFreshInputTempForEscapingSlot = [&]() {
         if (recvElemIsString) return;  // §28.11 — the result borrows a slot; see above
-        freeFreshInputTemp();
+        // fix #9590: the FUNCTION-typed twin — the slot's reference is
+        // withheld (the free still reclaims the backing).
+        freeFreshInputTemp(/*fnElementSlotEscapes=*/recvElemIsFunction);
     };
 
     // -----------------------------------------------------------------------
@@ -5405,7 +5440,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     builder_.CreateCall(freeFn, {keyPtr});
                     // fix #6394: this arm is the ONE element-returning member of
                     // the dict-backed Set block, so it takes the sibling
-                    // `freeFreshInputTempUnlessStringElementEscapes` discipline
+                    // `freeFreshInputTempForEscapingSlot` discipline
                     // rather than the unconditional reclaim its neighbours take.
                     // `bz_dict_min_key_gen`/`_max_key_gen` hand back a COPY of the
                     // key BYTES, so freeing `keyPtr` disposes the copy — but the
@@ -6591,7 +6626,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.SetInsertPoint(endBB);
             if (relCl) emitClosureRelease(foldCl);  // #422: inline-lambda transient
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return builder_.CreateLoad(accTy, accSlot, "agg.r");
         }
         // per §5/§5.1 LINQ: .Average(fn: (T)->numeric): double  /  .Average(): double
@@ -7010,7 +7045,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateBr(condBB);
                 builder_.SetInsertPoint(endBB);
                 freeLazyTemp();
-                freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                 return builder_.CreateLoad(decTy, accSlot, "mm.r");
             }
 
@@ -7093,7 +7128,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.SetInsertPoint(endBB);
                 if (relClMM) emitClosureRelease(closure);
                 freeLazyTemp();
-                freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                 return builder_.CreateLoad(decTy, accSlot, "mm.r");
             }
 
@@ -7377,7 +7412,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     builder_.CreateBr(condBB);
                     builder_.SetInsertPoint(endBB);
                     freeLazyTemp();
-                    freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                    freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     return builder_.CreateLoad(ptrTy(), accSlot, "mm.r");
                 }
                 // fix #8049 (stdlib §2.5 / §5.1 / §2.8, spec §14.2, v0.353):
@@ -7510,7 +7545,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     builder_.CreateBr(condBB);
                     builder_.SetInsertPoint(endBB);
                     freeLazyTemp();
-                    freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                    freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     return builder_.CreateLoad(elemTy, accSlot, "mm.r");
                 }
                 // fix #8323 / #8264 (stdlib §2.6 / §2.8 / §5.1, spec §14.2,
@@ -7631,7 +7666,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     builder_.CreateBr(condBB);
                     builder_.SetInsertPoint(endBB);
                     freeLazyTemp();
-                    freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                    freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     return builder_.CreateLoad(elemTy, accSlot, "mm.r");
                 }
                 // fix #8092 (stdlib §5.1 / §2.8, spec §14.2, v0.355): a USER
@@ -7754,7 +7789,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     builder_.CreateBr(condBB);
                     builder_.SetInsertPoint(endBB);
                     freeLazyTemp();
-                    freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                    freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     return builder_.CreateLoad(elemTy, accSlot, "mmr.r");
                 }
                 // fix #9443 (stdlib §5.1 / §2.8, spec §10.5 *Ordering* /
@@ -7893,7 +7928,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     builder_.CreateBr(condBB);
                     builder_.SetInsertPoint(endBB);
                     freeLazyTemp();
-                    freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                    freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     return builder_.CreateLoad(elemTy, accSlot, "mme.r");
                 }
                 // fix #2770: a REFERENCE element (class or interface — both
@@ -8174,7 +8209,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     builder_.SetInsertPoint(endBB);
                     if (relCl) emitClosureRelease(closureP);  // #422 inline-lambda
                     freeLazyTemp();
-                    freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                    freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     return builder_.CreateLoad(ptrTy(), accSlot, "mm.r");
                 }
                 // fix #9367 (stdlib §5 / §2.8, spec §14.2, v0.360): a USER
@@ -8358,7 +8393,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     builder_.SetInsertPoint(endBB);
                     if (relCl) emitClosureRelease(closureP);  // #422 inline-lambda
                     freeLazyTemp();
-                    freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                    freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     return builder_.CreateLoad(recLLTy, accSlot, "mmr.r");
                 }
                 // fix #9459 (stdlib §5 / §2.8, spec §14.2 *Interface
@@ -8517,7 +8552,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         builder_.SetInsertPoint(endBB);
                         if (relCl) emitClosureRelease(closureP);  // #422 inline-lambda
                         freeLazyTemp();
-                        freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                        freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                         return builder_.CreateLoad(enumLLTy, accSlot, "mme.r");
                     }
                 }
@@ -8777,7 +8812,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.SetInsertPoint(endBB);
             if (relCl && closure) emitClosureRelease(closure);  // #422: inline-lambda
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return builder_.CreateLoad(accLLTy, accSlot, "mm.r");
         }
         // fix #2783 (stdlib §5.1, v0.240): .MinOrNull() / .MaxOrNull() —
@@ -9184,7 +9219,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ptrPhi->addIncoming(exitVal, condBB);
                 ptrPhi->addIncoming(nullResult, emptyBB);
                 freeLazyTemp();
-                freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                 resultV = ptrPhi;
             }
             return resultV;
@@ -9236,7 +9271,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             emitGuardThrow(notFound, "InvalidOperationException");
             llvm::Value* fstv = builder_.CreateLoad(elemTy, resultSlot, "fst.r");
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return fstv;
         }
         // per §5 LINQ (#789): .Last(pred: (T)->bool): T — the LAST element
@@ -9284,7 +9319,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             emitGuardThrow(notFound, "InvalidOperationException");
             llvm::Value* lstv = builder_.CreateLoad(elemTy, resultSlot, "lstp.r");
             freeLazyTemp();
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return lstv;
         }
         // per §5 LINQ (#789): .Single(pred): T — the sole element satisfying the
@@ -9345,7 +9380,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             emitGuardThrow(notOne, "InvalidOperationException");
             llvm::Value* sglv = builder_.CreateLoad(elemTy, resultSlot, "sgl.r");
             freeLazyTemp();
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return sglv;
         }
         // per §5 LINQ (#789): .LastOrNull(pred): T? — the LAST element satisfying
@@ -9433,7 +9468,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Constant::getNullValue(elemTy), loadedV, "lon.ptr");
             }
             freeLazyTemp();
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return resultV;
         }
         // per §5 LINQ element access (no-predicate forms): First()/Single()
@@ -9470,7 +9505,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // #1930: over a bare GroupBy this returns a live grouping — keep it,
             // free its siblings + the array spine (else free the borrow snapshot).
             freeLazyTemp(keepGroupByGrouping ? fstv : nullptr);
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return fstv;
         }
         if (m == "Last" && call.args.empty()) {
@@ -9487,7 +9522,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
             llvm::Value* lstv = builder_.CreateLoad(retTy, out, "lst.r");
             freeLazyTemp(keepGroupByGrouping ? lstv : nullptr);  // #1930: keep the returned grouping
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return lstv;
         }
         if (m == "ElementAt" && call.args.size() == 1 && call.args[0].value) {
@@ -9508,7 +9543,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
             llvm::Value* eav = builder_.CreateLoad(retTy, out, "elemat.r");
             freeLazyTemp(keepGroupByGrouping ? eav : nullptr);  // #1930: keep the returned grouping
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return eav;
         }
         // stdlib §5: FirstOrNull() / FirstOrNull(predicate): return the first
@@ -9654,7 +9689,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // free its siblings + the array spine; a runtime-null ptrPhi (empty)
                 // makes _except free all (correct, nothing is returned).
                 freeLazyTemp(keepGroupByGrouping ? ptrPhi : nullptr);  // Free AFTER the PHI node.
-                freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+                freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                 resultV = ptrPhi;
             }
             return resultV;
@@ -9755,7 +9790,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     "fon.ptr");
             }
             freeLazyTemp();
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return resultV;
         }
         // stdlib §5 (#661): SingleOrNull(predicate: (T)->bool): T? — return the
@@ -9879,7 +9914,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     "son.ptr");
             }
             freeLazyTemp();
-            freeFreshInputTempUnlessStringElementEscapes();  // §28.11: a `string` slot's reference escapes — see the lambda
+            freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return resultV;
         }
         // per §5 LINQ: .Skip / .Take are LAZY — see tryLowerLazyLinqCall.
@@ -14352,7 +14387,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // is only sound because of the mint above and the matching
             // `dictEntryValueRelease` discharge, and the two must not be
             // separated. (The `Array<string>` element terminals one function
-            // over, in `freeFreshInputTempUnlessStringElementEscapes`, still
+            // over, in `freeFreshInputTempForEscapingSlot`, still
             // decline outright — they are the Array family, tracked separately
             // as #6393.)
             freeUnboundOwnedBorrowingArrayTemp(ma->target.get(), recv, recvTy,

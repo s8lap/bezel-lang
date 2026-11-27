@@ -55805,9 +55805,17 @@ bool Emitter::isUnboundOwnedBuiltinCollectionNewExpr(const ast::Expr* e) const {
 // method-receiver sites (`freeFreshInputTemp`) and the `.Length`/`.Count` borrow-
 // position property read; the CALLER must already have fully read the result it
 // derives from `recvVal` BEFORE calling this (the backing is released here).
+// The PER-ELEMENT DISCHARGE is this helper's decision too (§28.11's
+// element-slot policy): the `string` release thunk for a string element, the
+// `function` release thunk for a function-typed element of a paired kind
+// (fix #9590), and none for a value / class element. A slot whose reference
+// ESCAPES to the caller (`dictValueColumnEscapes` / `fnElementSlotEscapes`)
+// gets no discharge — the free still reclaims the backing, and the slot's
+// reference is stranded (the safe direction, §28.3).
 void Emitter::freeUnboundOwnedBorrowingArrayTemp(
         const ast::Expr* recvExpr, llvm::Value* recvVal,
-        const sema::TypeRef* recvTy, bool dictValueColumnEscapes) {
+        const sema::TypeRef* recvTy, bool dictValueColumnEscapes,
+        bool fnElementSlotEscapes) {
     if (!recvExpr || !recvVal) return;
     // #1013: a fresh unbound `Dictionary<K,V>` materializer temp (`a.ToDictionary
     // (k).Count()`) is dict-backed — reclaim it with bz_dict_free (the struct AND
@@ -55960,6 +55968,55 @@ void Emitter::freeUnboundOwnedBorrowingArrayTemp(
         if (ep.cat == ElementPolicy::Category::RuntimeManaged)
             elemDisp = stringElementReleaseThunk();
     }
+    // fix #9590 / §28.11 / §28.9 (v0.360): the FUNCTION-typed twin of the
+    // string arm above — the GIVE-BACK half of the function row's element-slot
+    // PAIR. §28.11's *runtime-managed reference* row puts a function type in
+    // the SAME row as `string` (whose borrowing-family column reads "shared
+    // references"), so the collection co-owns ONE reference per slot: the
+    // TAKE half is the store (`Add` / `Insert` / the indexer set), and the
+    // GIVE-BACK half is the collection's free — this call.
+    //
+    // THE NAMED-LOCAL TWIN OF THIS RELEASE IS THE SAME PREDICATE AND THE SAME
+    // THUNK: the scope-end disposal a NAMED `owned Array<Fn>` local gets
+    // (registerUsingDisposal's collection branch, this file — its
+    // `isFunctionElementSlotPaired` arm) reads `isFunctionElementSlotPaired`
+    // and installs `functionElementReleaseThunk`, so the temporary path and
+    // the named path cannot drift. Before this, the temporary's free passed a
+    // NULL element disposer, so the slot's reference was stranded and the
+    // closure cell outlived the collection.
+    //
+    // MEASURED (issue #9590): `p.Mk().Count` over 200 iterations, `Mk():
+    // owned Array<(int) -> int>` — 14400 B / 400 allocations leaked (the §28.9
+    // closure cell, 64 B, plus its environment, 8 B, per iteration), while the
+    // `Array<int>` control is clean. The named-local twin (`var a := p.Mk();`)
+    // was already clean — the asymmetry that identifies this defect.
+    //
+    // The kind gate is the PAIRED one (`isFunctionElementSlotPaired`), so this
+    // reaches exactly the kinds whose slot lifecycle is paired: the array-
+    // backed family (`Array` / `IList` / `IReadOnlyList` / `FrozenArray`).
+    // The DICTIONARY and the LINKED LIST are NOT in it: their store takes NO
+    // reference for a function-typed element (issue #9076, OPEN), so there is
+    // no co-owned reference here to give back — releasing one would be an
+    // over-release of a cell the collection only ALIASES.
+    //
+    // `fnElementSlotEscapes` — the receiver's element slot is ABOUT TO BE
+    // HANDED TO THE CALLER (an element-returning terminal, or the LINQ
+    // `ToDictionary`'s value column, which ALIASES the source array's slot).
+    // The collection must then NOT give the slot's reference back, or the
+    // cell would be freed under the caller. This is the SAME discipline the
+    // `dictValueColumnEscapes` parameter already carries in this function for
+    // the Dictionary's VALUE column: the FREE still happens (the backing is
+    // reclaimed) and only the per-element DISCHARGE is withheld — so the
+    // slot's reference is stranded and the cell leaks, which is §28.3's safe
+    // direction ("else it leaks"). The sound remedy — minting the caller's +1
+    // BEFORE the free and suppressing the consumer's mint — is #6393.
+    //
+    // The guard compares against the NULL CONSTANT, not against a null
+    // POINTER: `elemDisp` holds the null constant (a valid pointer), so a
+    // `!elemDisp` test would never be true and this arm would never run.
+    if (elemDisp == llvm::ConstantPointerNull::get(ptrTy()) &&
+        !fnElementSlotEscapes && isFunctionElementSlotPaired(recvTy, el))
+        elemDisp = functionElementReleaseThunk();
     // fix #6419 (§28.11 *Collection element ownership*, §28.9, stdlib §4.8 /
     // §4.17, v0.338): the Dictionary-family VALUE column. §28.11's
     // "Collection element ownership" places a borrowed `Dictionary<K, string>`'s

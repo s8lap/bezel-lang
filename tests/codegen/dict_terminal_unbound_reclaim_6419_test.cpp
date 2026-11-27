@@ -674,7 +674,7 @@ BEZEL_TEST(dict_terminal_unbound_reclaim_6419,
 // not a gap it found. The three rows below pin all three reachable shapes, and
 // `for_in_..._without_a_capture_still_discharges_each_reference_once` is the
 // control that keeps the remedy from being the blunt one (declining the whole
-// reclaim, which `freeFreshInputTempUnlessStringElementEscapes` does one block
+// reclaim, which `freeFreshInputTempForEscapingSlot` does one block
 // over for an `Array<string>` element terminal): that control would give back
 // the leak fix for the common, non-capturing loop.
 // ===========================================================================

@@ -11343,7 +11343,7 @@ void Emitter::registerFreshOwnedVtablelessBuiltinReceiverTempK8(
 //     one the `Array<string>` family uses.
 //
 // THE ELEMENT-RETURNING TERMINAL over a string-keyed KEYS view is DECLINED
-// (§28.11, the same reason `freeFreshInputTempUnlessStringElementEscapes`
+// (§28.11, the same reason `freeFreshInputTempForEscapingSlot`
 // declines the ToArray family): the terminal hands the caller one of the
 // snapshot's own strings, and the snapshot's free would release it — a
 // use-after-free on the caller's reference. The test is the RESULT type (the

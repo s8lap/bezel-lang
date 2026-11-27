@@ -23851,7 +23851,8 @@ private:
     void freeUnboundOwnedBorrowingArrayTemp(const ast::Expr* recvExpr,
                                             llvm::Value* recvVal,
                                             const sema::TypeRef* recvTy,
-                                            bool dictValueColumnEscapes = false);
+                                            bool dictValueColumnEscapes = false,
+                                            bool fnElementSlotEscapes = false);
     // fix #1909 / §17.13 / §28.3 / §28.11: dispose an UNBOUND owned temporary
     // whose type is an OWNING collection (OwningArray/OwningDictionary/
     // OwningSet/OwningStack/OwningQueue/OwningLinkedList) — the discard

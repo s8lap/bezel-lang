@@ -103,7 +103,7 @@
 // (bezel_runtime_strings.cpp:1250). An earlier form of this commit reached that
 // population — it was REJECTED for it — and the fix-forward DECLINES the reclaim
 // on the element-returning terminals for a `string`-element receiver
-// (`freeFreshInputTempUnlessStringElementEscapes`, Calls.cpp:2895), so the
+// (`freeFreshInputTempForEscapingSlot`, Calls.cpp:2895), so the
 // temporary leaks exactly as it did before. The sound fix is to mint the +1
 // HERE and suppress the consumer's mint via `isPlusOneStringProducer`, which is
 // a producer-side decision with its own issue; the rows below pin the SAFETY of
