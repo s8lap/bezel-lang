@@ -21995,6 +21995,27 @@ struct ValueParamEscapeWalker {
     std::function<bool(const ast::CallExpr&, size_t)> argNonEscaping;
     bool escaped = false;
     int lambdaDepth = 0;
+    // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY mode
+    // — the walk is over a `DictionaryEntry<string,V>` PARAMETER, whose
+    // rebuilt Key is a runtime-managed reference (§28.9) that the entry's
+    // copy HOLDS (§28.11's indexer-get row). Two rules differ from the
+    // record/choice rules above:
+    //
+    //   * A CAPTURE of the parameter is NOT an escape: the capture cell takes
+    //     a reference of its OWN (the captured-PARAMETER retain, #2689's
+    //     rule, which the `DictionaryEntry` shape now follows), and the
+    //     envdtor discharges exactly that reference. The closure therefore
+    //     holds a reference of its own and the CALLER's +1 is free to be
+    //     discharged by the caller (§28.3's plain-parameter borrow).
+    //   * A `.Key` / `.Value` READ of the parameter is a read of the entry's
+    //     FIELDS, not a copy of the entry: it hands back the Key pointer
+    //     itself, which the caller still owns.
+    //
+    // Everything else keeps the strict verdict — a bare occurrence of the
+    // parameter (a store, a return, an onward pass) is an ESCAPE, because
+    // those copies are RAW aggregate copies that mint no reference of their
+    // own (the #4254 / #2115 channel).
+    bool dictEntryMode = false;
     // fix #9442 (§27.6 / §28.9, v0.360): true while walking the CALLEE of a
     // call. A member access in that position is a METHOD CALL — user code
     // runs with `this` pointing at the parameter's storage and may copy the
@@ -22451,6 +22472,20 @@ struct ValueParamEscapeWalker {
             if (!inCallCallee && !trackReceiver &&
                 isTarget(m->target.get()) && isValueShapedMethodRef(m))
                 return;
+            // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY
+            // mode's FIELD READ — `fe.Key` / `fe.Value` on a
+            // `DictionaryEntry<string,V>` PARAMETER. A read of the entry's
+            // fields hands back the rebuilt Key POINTER, which the CALLER
+            // still owns (§28.11's indexer-get row: the copy holds the
+            // runtime-managed reference), so it is not a copy of the entry
+            // and mints no reference of its own — a READ, not an escape.
+            // Before this arm the storage-read rule below would have
+            // answered "escapes" for the Key column (a `string` field, not a
+            // scalar), which would have suppressed the caller's own
+            // scope-end release of the Key for every callee that reads it.
+            if (dictEntryMode && isTarget(m->target.get()) &&
+                (m->member == "Key" || m->member == "Value"))
+                return;
             if (const sema::TypeRef* t = storageReadType(m)) {
                 if (isScalar(t)) return;
                 escaped = true;
@@ -22583,7 +22618,15 @@ struct ValueParamEscapeWalker {
             // narrow rule the receiver mode implements admits only the §27.6
             // method reference over the receiver).
             if (trackReceiver) { escaped = true; return; }
-            if (lambdaCaptures) {
+            // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY
+            // mode does NOT treat a capture of the parameter as an escape:
+            // the capture cell takes a reference of its OWN (the
+            // captured-PARAMETER retain) and the envdtor discharges exactly
+            // that one, so the closure holds a reference of its own and the
+            // caller's +1 is the caller's to discharge. The record/choice
+            // verdict (a capture IS an escape there — the closure's env holds
+            // the payload with no +1 of its own) is unchanged.
+            if (lambdaCaptures && !dictEntryMode) {
                 std::unordered_set<const sema::Symbol*> caps;
                 lambdaCaptures(*lam, caps);
                 for (const sema::Symbol* sym : caps) {
@@ -22864,21 +22907,37 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         const ast::Param& p = params[i];
         if (!p.type || !p.modifier.empty()) continue;
         const sema::TypeRef* pt = ctx_.resolvedType(*p.type);
-        if (!pt || pt->nullable || pt->kind != sema::TypeRef::Kind::Named ||
-            !pt->declaration)
-            continue;
-        // fix #9442 (§27.6 / §28.9, v0.360): the VALUE-SHAPED parameters — a
-        // record's or a choice's — are the ones whose by-value pass copies the
-        // payload without retaining it (§9.7 / §35.4), so they are the ones
-        // the caller may not release while the callee still holds them. (A
-        // choice that is not copyable is not admitted here: the analysis
-        // below would answer "escapes" for it anyway, because the walker's
-        // rules are the copyable-value ones — the leak direction, which is
-        // the safe one.)
-        if (pt->declaration->kind != ast::TypeDeclKind::Record &&
-            pt->declaration->kind != ast::TypeDeclKind::Choice)
-            continue;
+        // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY
+        // PARAMETER — a `DictionaryEntry<string,V>` passed BY VALUE. It is a
+        // value-shaped parameter of the same kind the record/choice ones are
+        // (the callee's copy is a raw aggregate copy — it mints no reference
+        // of its own), and the Key it holds is a runtime-managed reference
+        // (§28.11's indexer-get row). It is walked with the
+        // DICTIONARY-ENTRY rules: a capture of the parameter is not an escape
+        // (the capture takes a reference of its own) and a `.Key`/`.Value`
+        // read is a read — while every other occurrence (a store, a return,
+        // an onward pass) stays an escape, the conservative (leak-over-UAF)
+        // direction.
+        const bool dictEntryParam = pt && !pt->nullable &&
+                                    isDictEntryStringKeyTypeRef(pt);
+        if (!dictEntryParam) {
+            if (!pt || pt->nullable ||
+                pt->kind != sema::TypeRef::Kind::Named || !pt->declaration)
+                continue;
+            // fix #9442 (§27.6 / §28.9, v0.360): the VALUE-SHAPED parameters — a
+            // record's or a choice's — are the ones whose by-value pass copies the
+            // payload without retaining it (§9.7 / §35.4), so they are the ones
+            // the caller may not release while the callee still holds them. (A
+            // choice that is not copyable is not admitted here: the analysis
+            // below would answer "escapes" for it anyway, because the walker's
+            // rules are the copyable-value ones — the leak direction, which is
+            // the safe one.)
+            if (pt->declaration->kind != ast::TypeDeclKind::Record &&
+                pt->declaration->kind != ast::TypeDeclKind::Choice)
+                continue;
+        }
         ValueParamEscapeWalker w{ctx_, p.type.get(), captures, synth, onward};
+        w.dictEntryMode = dictEntryParam;
         if (bodyKind == ast::MethodBodyKind::Expression)
             w.expr(exprBody);
         else if (bodyKind == ast::MethodBodyKind::Block)

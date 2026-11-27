@@ -2655,6 +2655,51 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             isSharedCellEnvdtorFreeOwner(static_cast<const void*>(sym), &lam)) {
             ce.freeCellInEnvdtor = true;
         }
+        // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): a captured
+        // `DictionaryEntry<string,V>` PARAMETER takes a reference of its OWN on
+        // the rebuilt Key its capture cell holds — #2689's captured-PARAMETER
+        // rule, which the `string` parameter twin already follows (#2689 /
+        // #9069): "N captures => N retains => N envdtor releases, leaving the
+        // caller's +1 untouched".
+        //
+        // THE DEFECT. #4127's envdtor arm (the `ce.freeCellInEnvdtor &&
+        // isDictEntryStringKeyTypeRef(ce.semaTy)` one, further down) discharges
+        // the Key of a captured `DictionaryEntry<string,V>`, but that arm was
+        // written for a captured LOCAL, where the discharge is a TRANSFER: the
+        // local's own scope-end `dictEntryKeyRelease` is never registered (the
+        // escape walk treats ANY capture as an escape), so the closure takes
+        // over the local's single +1 and the envdtor gives it back. A PARAMETER
+        // holds no +1 of its own: §28.1 makes `owned` a compile error on such
+        // a parameter, so it is an unmodified BORROW whose Key reference
+        // belongs to the CALLER, and the CALLER's frame outlives the closure.
+        // The envdtor therefore discharged the CALLER's reference, and the
+        // caller read freed memory — issue #9533's heap-use-after-free
+        // ("freed by thread T0 here: ... in bz$lam$0$envdtor ... READ of size
+        // 8 ... in main"). §28.11's indexer-get row is what makes the rebuilt
+        // Key a runtime-managed reference the COPY holds, so every copy of the
+        // entry — the caller's local, the callee's parameter, and the capture
+        // cell's by-value copy — holds a reference of its own.
+        //
+        // THE GATE. The retain is taken under EXACTLY the predicate the
+        // envdtor's arm tests (`ce.freeCellInEnvdtor` — this envdtor is the
+        // cell's free site — and the string-keyed DictionaryEntry type), so
+        // the retain and the release agree one for one ("agreement between the
+        // retain and release predicates is the invariant", #9069's own note).
+        // A capture whose cell is NOT freed by its envdtor (a NON-escaping
+        // closure: the cell is freed at scope end instead) takes NO reference:
+        // the envdtor would not discharge one, and an unpaired retain would
+        // leak. In that shape the closure is invoked within the call, so the
+        // caller's reference is alive for every read the closure makes.
+        //
+        // The retain is on the CELL's field 0, the rebuilt Key: the cell holds
+        // the `{ptr Key, V Value}` struct BY VALUE and field 0 is at offset 0
+        // — the same load the envdtor's arm below performs.
+        if (ce.freeCellInEnvdtor && !ce.suppressContentRcInEnvdtor &&
+            ce.sym != nullptr && isDictEntryStringKeyTypeRef(ce.semaTy)) {
+            llvm::Value* key =
+                builder_.CreateLoad(ptrTy(), ce.envValue, "dictek.pcap");
+            emitStringRetain(key);
+        }
         // fix #7611 (§27.5 / §28.9, v0.359): #4509's refcounted cell for a
         // captured PARAMETER, the shape that note below excluded because a
         // parameter has no `declScopeDepth_` entry. Every route above declines

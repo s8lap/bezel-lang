@@ -20482,6 +20482,71 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 continue;
             emitStringRelease(args[ai]);
         }
+        // fix #9533 (§28.9 / §28.11 / §27.5, v0.360): the DICTIONARY-ENTRY
+        // twin of the release above — the UNBOUND TEMPORARY's rebuilt Key.
+        //
+        // WHAT THIS DISCHARGES. A `DictionaryEntry<string,V>` produced by a
+        // dict terminal (`d.First()` / `d.Last()` / `d.Single()` /
+        // `d.ElementAt(i)`) mints its Key as a FRESH, independently-owned
+        // `bz_string*` with ONE +1 (§28.11's indexer-get row: the copy-out
+        // keeps §28.9's unbounded lifetime). When that entry is passed
+        // DIRECTLY as an argument it is an unbound temporary: it has no
+        // binding, so nothing releases its +1, and the Key leaks 35 B per
+        // call (issue #8267).
+        //
+        // WHY IT IS SAFE HERE, AND ONLY HERE. The callee's parameter is a
+        // PLAIN borrow (§28.1 makes `owned` a compile error on it), so the
+        // callee's copy of the entry is a RAW aggregate copy — it mints no
+        // reference of its own. Releasing the temporary's +1 after the call
+        // is therefore sound only if the callee lets no copy of the
+        // parameter OUTLIVE the call:
+        //   * a capture of the parameter takes a reference of its OWN (the
+        //     captured-PARAMETER retain, #2689's rule as the
+        //     `DictionaryEntry` shape now follows), so the closure keeps the
+        //     Key alive on its own account and the envdtor discharges exactly
+        //     that reference;
+        //   * a store into a field or a return would leave a RAW copy behind,
+        //     which the release below would strand.
+        // `valueArgToUserCallNonEscaping` — the callee-BODY walk behind
+        // `isCalleeValueParamNonEscaping` — answers exactly that second
+        // question, with the DICTIONARY-ENTRY rules (a capture is not an
+        // escape; a `.Key`/`.Value` read is a read; a store, a return and an
+        // onward pass are escapes). A callee that answers "escapes" keeps
+        // the temporary's +1 — the leak, which is the safe direction.
+        //
+        // The release happens AFTER the call, so the capture's own retain
+        // (taken during the call) is already in place.
+        for (std::size_t ai = argOffset; ai < args.size() && ai < argExprs.size();
+             ++ai) {
+            if (!argExprs[ai]) continue;
+            const sema::TypeRef* at = ctx_.exprType(*argExprs[ai]);
+            if (!at || at->nullable || !isDictEntryStringKeyTypeRef(at))
+                continue;
+            LocalDeclInitView av;
+            av.init = argExprs[ai];
+            if (!isFreshDictEntryKeyReleaseTerminalLocal(av)) continue;
+            const std::size_t pos = ai - argOffset;
+            if (pos >= ms->params.size()) continue;
+            auto* ps = dynamic_cast<sema::ParameterSymbol*>(ms->params[pos]);
+            if (!ps || !ps->modifier.empty()) continue;
+            if (!valueArgToUserCallNonEscaping(call.callee.get(), call.args,
+                                                pos))
+                continue;
+            llvm::Value* keyVal = nullptr;
+            llvm::Type* aty = args[ai]->getType();
+            // The entry is a `{ ptr, i32 }` struct passed BY VALUE (§28.11's
+            // indexer-get row: field 0 is the rebuilt Key, field 1 the
+            // Value). Any other shape (an opaque pointer to a struct) is
+            // left alone — the temporary's +1 then leaks, which is the safe
+            // direction.
+            if (auto* st = llvm::dyn_cast<llvm::StructType>(aty)) {
+                if (st->getNumElements() >= 1 &&
+                    st->getElementType(0)->isPointerTy())
+                    keyVal = builder_.CreateExtractValue(args[ai], 0,
+                                                         "dictek.argkey");
+            }
+            if (keyVal) emitStringRelease(keyVal);
+        }
     }
 
     // fix #7841 (§26.7, §28.9, v0.355): a `string` +1 producer used as the
