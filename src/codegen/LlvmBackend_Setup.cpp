@@ -41462,8 +41462,25 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
     // `var g := hn?.EP;` over `property EP: (int) -> int => lambda(x: int)
     // => x + 2;`: "SUMMARY: AddressSanitizer: 14400 byte(s) leaked in 400
     // allocation(s)" — the same 72 B per read as the `.` spelling.
-    if (dynamic_cast<const ast::NullCondMemberExpr*>(init))
+    if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(init)) {
+        // fix #9602 (§7.5 / §27.6, v0.360): `hn?.M`, M an instance method of
+        // a nullable CLASS receiver, forms the §27.6 cell in the non-null arm
+        // (the `ncmref` arm of `lowerExprInner`) — a fresh +1 production,
+        // null for a null receiver (`bz_closure_release` is null-safe). The
+        // gate is that arm's own.
+        if (auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*init))) {
+            sema::MethodSymbol* chosen = ctx_.methodRefSelectedOverload(*init);
+            sema::MethodSymbol* emit = chosen ? chosen : ms;
+            const sema::TypeRef* rt =
+                ncm->target ? ctx_.exprType(*ncm->target) : nullptr;
+            return !isStaticMethod(emit) && !isExtensionMethod(emit) && rt &&
+                   rt->kind == sema::TypeRef::Kind::Named && rt->declaration &&
+                   rt->declaration->kind == ast::TypeDeclKind::Class &&
+                   emit->parent &&
+                   emit->parent->kind == ast::TypeDeclKind::Class;
+        }
         return propertyReadMintsClosureRef(init);
+    }
     // §27.6 (v0.184, #1758): a bare reference to a primitive-intrinsic static
     // method (`int.Parse`, `char.IsDigit`, …) ALSO lowers to a fresh calloc'd
     // rc=1 closure cell — via makePrimIntrinsicThunk (the CG60 path,

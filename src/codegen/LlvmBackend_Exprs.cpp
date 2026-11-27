@@ -6583,6 +6583,69 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 return ncIroPhi;
             }
         }
+        // fix #9602 (§7.5 / §7.7 / §27.6, v0.360): `hn?.M` where M is an
+        // INSTANCE METHOD of a nullable CLASS receiver — a method reference
+        // through `?.`. §7.5: the access is `null` when the receiver is null,
+        // and otherwise the §27.6 reference to `M` bound to the receiver
+        // (class receivers are captured by reference), lifted to nullable.
+        //
+        // THE DEFECT. A `?.` access is a distinct AST node, so the
+        // MemberAccessExpr arm's method-reference formation (CG60) never ran
+        // for it; this arm had no MethodSymbol case, the access fell through to
+        // the storage-field path and the whole expression lowered to NOTHING
+        // (the #2434 zero-init degradation). A local bound from `hn?.M` was
+        // therefore a NULL function value whatever the receiver was, and a
+        // `??` join over it read the left operand's cell through null —
+        // `hn?.M ?? G` segfaulted at offset 8 on a null receiver (§7.7 selects
+        // the right operand there).
+        //
+        // The formation runs only in the non-null arm (§7.5 evaluates the
+        // member only for a non-null receiver); the nullable function value is
+        // a plain pointer, null for the null receiver.
+        if (auto* ncMrefMs =
+                dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(e))) {
+            const sema::TypeRef* ncMrefRecvTy = ctx_.exprType(*nm->target);
+            sema::MethodSymbol* ncMrefChosen =
+                ctx_.methodRefSelectedOverload(e);
+            sema::MethodSymbol* ncMrefEmit =
+                ncMrefChosen ? ncMrefChosen : ncMrefMs;
+            if (!isStaticMethod(ncMrefEmit) && !isExtensionMethod(ncMrefEmit) &&
+                ncMrefRecvTy && ncMrefRecvTy->kind == sema::TypeRef::Kind::Named &&
+                ncMrefRecvTy->declaration &&
+                ncMrefRecvTy->declaration->kind == ast::TypeDeclKind::Class &&
+                ncMrefEmit->parent &&
+                ncMrefEmit->parent->kind == ast::TypeDeclKind::Class) {
+                llvm::Value* ncMrefRecv = lowerExpr(*nm->target);
+                if (!ncMrefRecv || !ncMrefRecv->getType()->isPointerTy())
+                    return nullptr;
+                auto* ncMrefEntry = builder_.GetInsertBlock();
+                auto* ncMrefAcc = llvm::BasicBlock::Create(
+                    llvm_, "ncmref.access", currentFn_);
+                auto* ncMrefEnd = llvm::BasicBlock::Create(
+                    llvm_, "ncmref.end", currentFn_);
+                builder_.CreateCondBr(
+                    builder_.CreateICmpEQ(
+                        ncMrefRecv, llvm::ConstantPointerNull::get(ptrTy())),
+                    ncMrefEnd, ncMrefAcc);
+                builder_.SetInsertPoint(ncMrefAcc);
+                llvm::Value* ncMrefCell = makeMethodThunk(
+                    ncMrefEmit, ncMrefRecv, ncMrefRecvTy, &e);
+                if (!ncMrefCell) {
+                    // Unrecognised shape: close the CFG, keep the old result.
+                    builder_.CreateBr(ncMrefEnd);
+                    builder_.SetInsertPoint(ncMrefEnd);
+                    return nullptr;
+                }
+                auto* ncMrefAccEnd = builder_.GetInsertBlock();
+                builder_.CreateBr(ncMrefEnd);
+                builder_.SetInsertPoint(ncMrefEnd);
+                auto* ncMrefPhi = builder_.CreatePHI(ptrTy(), 2);
+                ncMrefPhi->addIncoming(
+                    llvm::ConstantPointerNull::get(ptrTy()), ncMrefEntry);
+                ncMrefPhi->addIncoming(ncMrefCell, ncMrefAccEnd);
+                return ncMrefPhi;
+            }
+        }
         // fix #3015 (§7.5 / §23.2 / §23.3, v0.240): `q?.P` on a nullable class
         // receiver, where P is a NON-VIRTUAL computed property getter —
         // expression-bodied `=> expr` (§23.2) or block-form `get => do … end;`
