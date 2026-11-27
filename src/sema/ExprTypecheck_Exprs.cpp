@@ -8305,6 +8305,46 @@ void ExprTC::visitExpr(const ast::Expr& e) {
         // `.` spelling's commitment uses (its note is built after the
         // restore).
         rule1Hide.restore();
+        // fix #9651 (§22.12, §7.5, v0.360; completes #9615): the `?.` spelling
+        // of the static-through-an-instance refusal above. §7.5: `x?.M`
+        // performs the SAME access `x.M` does, and §22.12 requires a static
+        // member to be accessed through the type name, not an instance; the
+        // `?.` spelling was accepted and lowered to nothing. Same diagnostic
+        // text as the `.` spelling.
+        if (nm->target &&
+            ctx_.diagnostics().errorCount() == errorsBeforeNullCond) {
+            sema::Symbol* mem = ctx_.exprSymbol(e);
+            auto isStaticMod = [](const sema::MemberSymbol* m) {
+                for (auto md : m->modifiers)
+                    if (md == "static") return true;
+                return false;
+            };
+            bool memStatic = false;
+            if (auto* fs = dynamic_cast<sema::FieldSymbol*>(mem))
+                memStatic = isStaticMod(fs);
+            else if (auto* ms = dynamic_cast<sema::MethodSymbol*>(mem))
+                memStatic = isStaticMod(ms) && !ms->isOperator &&
+                            ms->extensionDecl == nullptr;
+            else if (auto* ps = dynamic_cast<sema::PropertySymbol*>(mem))
+                memStatic = isStaticMod(ps);
+            if (memStatic && ctx_.exprType(*nm->target)) {
+                sema::Symbol* recv = ctx_.exprSymbol(*nm->target);
+                const bool recvIsType =
+                    dynamic_cast<sema::TypeSymbol*>(recv) != nullptr ||
+                    dynamic_cast<sema::GenericParamSymbol*>(recv) != nullptr ||
+                    dynamic_cast<sema::TypeAliasSymbol*>(recv) != nullptr ||
+                    dynamic_cast<sema::NestedTypeSymbol*>(recv) != nullptr;
+                if (!recvIsType) {
+                    auto loc = nm->span.begin;
+                    if (loc.line == 0) loc = nm->target->span.begin;
+                    ctx_.diagnostics().report(
+                        Severity::Error, loc,
+                        "static member `" + std::string(nm->member) +
+                        "` must be accessed through the type name, not an "
+                        "instance (§22.12)");
+                }
+            }
+        }
         // fix #9223 (§26.5 rule 2, §7.5, stdlib §2.1 / §7.4, v0.359): the
         // `?.` spelling of the #9184 check. §26.5 rule 2 reads a `?.`
         // receiver "at its underlying non-nullable type", so the NULL-
