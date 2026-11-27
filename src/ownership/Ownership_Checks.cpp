@@ -3661,6 +3661,19 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
                     // 2750 below, keyed on tracked-local STATE, not on
                     // move-only-ness); nothing here should narrow that.
                     checkRead(*a.value, /*selfTarget=*/false);
+                    // fix #9670 (§22.3, §28.3 K3.1, §15.4, v0.360): a `move p`
+                    // ELEMENT of a collection-literal argument is an explicit
+                    // consume (§22.3: the marker is a consume wherever it is
+                    // written), so `p` is moved-from for every later statement.
+                    // The LocalDecl-initializer path reaches this through
+                    // `recordMovesInArgs`' `recordMovesIn(*a.value)`; this
+                    // bare-statement path only read-checked the literal, so
+                    // `Two2([move p], 3); p.v` was accepted (ASan SEGV on the
+                    // nulled slot). AFTER checkRead, which must see the
+                    // pre-call state. Same walk, no second mechanism.
+                    if (dynamic_cast<const ast::CollectionLiteralExpr*>(
+                            a.value.get()))
+                        recordMovesIn(*a.value);
                     // fix #4677 (§15.3 "Parameter passing", v0.307): see the
                     // `discFormals` comment above — a plain, unmarked
                     // bare-identifier argument bound to a move-only-typed
@@ -4132,6 +4145,19 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
                     // checkRead first, unconditionally — see the CallExpr
                     // arm's identical comment above for why.
                     checkRead(*a.value, /*selfTarget=*/false);
+                    // fix #9670 (§22.3, §28.3 K3.1, §15.4, v0.360): a `move p`
+                    // ELEMENT of a collection-literal argument is an explicit
+                    // consume (§22.3: the marker is a consume wherever it is
+                    // written), so `p` is moved-from for every later statement.
+                    // The LocalDecl-initializer path reaches this through
+                    // `recordMovesInArgs`' `recordMovesIn(*a.value)`; this
+                    // bare-statement path only read-checked the literal, so
+                    // `Two2([move p], 3); p.v` was accepted (ASan SEGV on the
+                    // nulled slot). AFTER checkRead, which must see the
+                    // pre-call state. Same walk, no second mechanism.
+                    if (dynamic_cast<const ast::CollectionLiteralExpr*>(
+                            a.value.get()))
+                        recordMovesIn(*a.value);
                     // fix #4677 (§15.3 "Parameter passing", v0.307): the
                     // bare-statement-`new T(a)` twin of this file's other
                     // three move-only-argument additions (recordMovesInArgs,
