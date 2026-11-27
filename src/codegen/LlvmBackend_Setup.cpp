@@ -34107,7 +34107,7 @@ bool Emitter::lowerStringRefParamStore(const ast::Expr& target,
 
 // fix #9457 (§22.3 / §28.3 / §28.3.1 rule 5 / §28.9, v0.360): the CLOSURE
 // twin of lowerStringRefParamStore — REASSIGNMENT through a FUNCTION-typed
-// `ref` PARAMETER (the `out` spelling is declined: see below).
+// `ref` PARAMETER (and, fix #9551, a plain `out` one: see below).
 //
 // THE DEFECT. §22.3 (v0.360) makes a `ref` argument naming a mutable local or
 // a writable field a TRUE ALIAS: "callee writes are visible through the
@@ -34173,19 +34173,24 @@ bool Emitter::lowerClosureRefParamStore(const ast::Expr& target,
     sema::Symbol* sym = ctx_.exprSymbol(target);
     if (!sym) return false;
     if (refParams_.find(sym) == refParams_.end()) return false;
-    // fix #9457 (v0.360): the `out` SPELLING is NOT admitted here. An `out`
-    // formal's slot is the CALLEE's own copy (§22.3's copy-out), and the
-    // value the callee stores into it is discharged by the CALLER's own
-    // recipient slot — a local, a field, a copy-in bracket — which must own
-    // that value (a `+1` of its own) for the store to balance. That
-    // discharge does not exist for a function-typed value yet (the `out`
-    // family's leak is #9111's), so retaining here would hand the recipient
-    // a reference nobody gives back: a leak. The `out` twin of this defect
-    // (a callee that replaces the source while it runs, through an `out`
-    // formal) is filed with the campaign label; the `ref` spelling — the
-    // issue's own shape — is what this helper admits.
+    // fix #9551 (§22.3 / §28.3 / §28.9, v0.360): the `out` SPELLING is
+    // admitted too. §28.3 (v0.360) lists "a location reached through a `ref`
+    // or `out` parameter" among the holders of a function value, so the
+    // value the callee leaves in an `out` slot is the one the CALLER's
+    // recipient holds after the call, and it must be a reference of the
+    // recipient's own: a BORROW stored there (`x := src.F`) names freed
+    // memory as soon as the callee replaces the source (the issue's
+    // heap-use-after-free), and an owning recipient (a class field) releases
+    // it a second time when it is disposed (the over-release abort). The
+    // CALLER makes every recipient able to hold that reference: the slot it
+    // passes holds either a value the slot owns (a field, a local, a
+    // forwarded by-ref formal that fires) or null (an `out _` discard, an
+    // indexer / property bracket, an `out var` / uninitialised local), so
+    // the release-old below gives back exactly the reference the slot held.
+    // Whether the discipline fires is the ONE predicate both sides ask
+    // (`closureRefParamStoreDisciplineFires`), as for `ref`.
     if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym)) {
-        if (ps->modifier != "ref") return false;
+        if (ps->modifier != "ref" && ps->modifier != "out") return false;
     }
     // The slot must hold a FUNCTION value (§28.3's function-typed holder). A
     // bare type parameter is NOT admitted: its substitution decides the slot's
@@ -34425,11 +34430,11 @@ void Emitter::publishLocalRefParamStoreMasks() {
 //
 // THE RULES (each one is a case where the caller CANNOT see the callee's real
 // body, or where the caller's own transfer already owns the store):
-//   1. the formal is a `ref` (not `out`) of FUNCTION type, read through sema's
-//      both-sources formal accessors (#3176: `formalParamModifier`,
-//      `formalParamDeclType` / `formalParamResolvedType`) — the same source
-//      `refClosureParamStoresOnlyArgFieldBorrows` reads, so the two agree; the
-//      `out` spelling's recipient discharge is #9111's family;
+//   1. the formal is a `ref` or (fix #9551) a plain `out` of FUNCTION type,
+//      read through sema's both-sources formal accessors (#3176:
+//      `formalParamModifier`, `formalParamDeclType` /
+//      `formalParamResolvedType`) — the same source
+//      `refClosureParamStoresOnlyArgFieldBorrows` reads, so the two agree;
 //   2. the callee is LOCALLY compiled — an imported callee's choice is the
 //      LIBRARY's, and the library records it in its metadata (the
 //      `refParamStoreMask` bit), which the importer reads;
@@ -34481,10 +34486,12 @@ bool Emitter::closureRefParamOwnRulesAllow(const sema::MethodSymbol* m,
     // owns (the shipped call-site flag excluded operators too — both sides
     // must exclude them alike).
     if (m->isOperator) return false;
-    // Rule 1: the formal's declared modifier and type. The `out` spelling is
-    // NOT admitted (the callee's own store helper declines it too, and the
-    // two must agree).
-    if (sema::formalParamModifier(*m, idx) != "ref") return false;
+    // Rule 1: the formal's declared modifier and type. fix #9551 (§22.3 /
+    // §28.3 / §28.9, v0.360): the plain `out` spelling is admitted with the
+    // `ref` one (the callee's own store helper admits both, and the two must
+    // agree); `out owned` is not a function-typed holder's spelling.
+    const std::string_view mod = sema::formalParamModifier(*m, idx);
+    if (mod != "ref" && mod != "out") return false;
     const sema::TypeRef* pt = resolvedFormalType(m, idx);
     if (!pt || pt->kind != sema::TypeRef::Kind::Function) return false;
     // Rule 3: the caller must be able to see the body it mirrors.
@@ -34495,7 +34502,11 @@ bool Emitter::closureRefParamOwnRulesAllow(const sema::MethodSymbol* m,
     // not re-derived).
     CallableInfo ci;
     if (!callableInfo(m, ci) || !ci.methodDecl) return false;
-    if (refClosureParamStoresOnlyArgFieldBorrows(ci.methodDecl, idx))
+    // fix #9551: the caller-side transfer (`recordClosureFieldRefArg`) is
+    // made for a `ref` argument only, so it covers nothing of an `out`
+    // formal, and the callee's own discipline is the only one there.
+    if (mod == "ref" &&
+        refClosureParamStoresOnlyArgFieldBorrows(ci.methodDecl, idx))
         return false;
     return true;
 }
@@ -34560,7 +34571,12 @@ struct RefFormalForwardScan {
             // argument written without a modifier is passed by value — a
             // read.
             if (a.modifier.empty()) continue;
-            if (a.modifier != "ref" || !callee || named) {
+            // fix #9551 (§22.3 / §28.3 / §28.9, v0.360): a plain `out`
+            // forward (`G(out x)`) hands the same slot on exactly as a `ref`
+            // one does, so it is an edge too; the graph resolves it to `G`'s
+            // formal and asks that formal's own answer.
+            if ((a.modifier != "ref" && a.modifier != "out") || !callee ||
+                named) {
                 fail = true;
                 continue;
             }
@@ -34783,9 +34799,9 @@ struct RefFormalForwardScan {
 // THE ANSWER: a formal fires only when NO formal reachable from it through
 // forwards fails — its own rules (1-4) allow it, every use of it was
 // classified (`RefFormalForwardScan`), and every forward out of it resolves
-// to a local method's function-typed `ref` formal or to an IMPORTED one whose
-// library recorded "fires". A forward the graph cannot resolve (a function
-// value, a lambda, an `out` formal, a named argument) fails its formal: the
+// to a local method's function-typed `ref` or `out` formal (fix #9551) or to
+// an IMPORTED one whose library recorded "fires". A forward the graph cannot
+// resolve (a function value, a lambda, a named argument) fails its formal: the
 // base protocol, never an over-release. Reachability needs no cycle guard (a
 // recursive forwarder fires exactly when its exits do) and is
 // order-independent. The REVERSE mismatch — a formal that does not fire
@@ -34863,7 +34879,8 @@ void Emitter::buildClosureRefParamForwardGraph() {
             // the way a method's does; it is not resolved.
             if (!callee || callee->extensionDecl ||
                 e.argIdx >= sema::formalParamCount(*callee) ||
-                sema::formalParamModifier(*callee, e.argIdx) != "ref") {
+                (sema::formalParamModifier(*callee, e.argIdx) != "ref" &&
+                 sema::formalParamModifier(*callee, e.argIdx) != "out")) {
                 closureRefFwdOk_[id] = 0;
                 continue;
             }
@@ -34933,7 +34950,9 @@ void Emitter::closureRefFormalForwardBackstop(
     sema::Symbol* sym = ctx_.exprSymbol(arg);
     if (!sym || refParams_.find(sym) == refParams_.end()) return;
     auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym);
-    if (!ps || ps->modifier != "ref") return;
+    // fix #9551: an `out` formal forwarded (`G(out x)`, or `G(ref x)` once
+    // assigned) is the same slot handed on, so the same two mismatches apply.
+    if (!ps || (ps->modifier != "ref" && ps->modifier != "out")) return;
     const sema::TypeRef* ty = ctx_.exprType(arg);
     if (!ty || ty->kind != sema::TypeRef::Kind::Function) return;
     // The owner's answer is the one `lowerClosureRefParamStore` acts on: an
@@ -46767,6 +46786,16 @@ struct ClosureSlotPolicy {
     // own block, so the merge owns a reference of its own and the arm's
     // SOURCE keeps its own (a safe read of the source).
     std::function<bool(const ast::CaseExpr*, const ast::Expr*)> caseBorrowArm;
+    // fix #9551 (§22.3 / §28.3 / §28.9, v0.360): the SIXTH slot fact — "does
+    // the callee's store into the plain `out` function-typed formal at this
+    // argument position take the slot's OWN reference?". The Emitter answers
+    // it with the ONE predicate both sides of that store ask
+    // (`closureRefParamStoreDisciplineFires`, or the library's recorded bit
+    // for an imported callee), so the walker's relief (the local's slot owns
+    // what the call leaves in it, exactly as after a `:=` reassignment) and
+    // the callee's release-old / retain-new store cannot drift apart. Null
+    // on the walks that do not consult it.
+    std::function<bool(const ast::CallExpr&, std::size_t)> outArgSlotOwns;
 };
 
 struct ClosureEscapeWalker {
@@ -46781,6 +46810,13 @@ struct ClosureEscapeWalker {
     // twin of StringEscapeWalker's own `targetSym` (fix #5253). Null for
     // every LocalDecl-keyed walk, leaving them bit-identical.
     const sema::Symbol* targetSym = nullptr;
+    // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): the `out var` RECIPIENT mode
+    // (`targetSym` names the recipient). A fill of the target through a
+    // plain `out` formal whose callee store takes the slot's own reference
+    // (`ClosureSlotPolicy::outArgSlotOwns`, the `out var` intro site among
+    // them) is then neither a read nor an escape: the slot owns what the call
+    // leaves in it, and every OTHER escape still sets `escaped`.
+    bool outFillIsNotEscape = false;
     bool escaped = false;
     // fix #2107-follow-up (§27.5 / §28.9, v0.298): true when the ONLY escape
     // observed for `target` came from a direct reassignment to `target`
@@ -48205,6 +48241,41 @@ struct ClosureEscapeWalker {
             exprCallee(c->callee.get());  // fix #8058 (member-access receiver)
             for (std::size_t ai = 0; ai < c->args.size(); ++ai) {
                 bool safeArg = getOrAddFactoryTargetSafe && ai == 1;
+                // fix #9551 (§22.3 / §28.3 / §28.9, v0.360): the target passed
+                // as a plain `out` argument to a callee whose store through
+                // that formal takes the slot's OWN reference
+                // (`ClosureSlotPolicy::outArgSlotOwns`). The call is then a
+                // REASSIGNMENT of the target, not a read of it: the callee's
+                // store releases the value the slot held and leaves the slot
+                // owning the one it stored (§22.3's copy-out hands the
+                // caller the formal's value; §28.3 lists the `out` location
+                // among its holders). So it is classified exactly as the
+                // AssignmentStmt arm classifies `target := e` — an escape
+                // "due to reassign", which the post-walk override re-arms —
+                // and, because the callee may also have handed the value on
+                // to a holder that outlives this scope (a field store that
+                // retains), the closure may outlive the scope: its capture
+                // cells stay with its env destructor (`mayOutliveScope_`).
+                // Before this the position read as an ESCAPE, so the local's
+                // scope-end release was never armed and the reference the
+                // callee's store took leaked.
+                // The `out var` recipient mode (`outFillIsNotEscape`) admits
+                // the recipient's intro site too and records no escape.
+                if (!inLambda && slotPolicy && slotPolicy->outArgSlotOwns &&
+                    (c->args[ai].modifier == "out" ||
+                     (outFillIsNotEscape &&
+                      c->args[ai].modifier == "out var")) &&
+                    c->args[ai].value &&
+                    isTargetIdent(c->args[ai].value.get()) &&
+                    slotPolicy->outArgSlotOwns(*c, ai)) {
+                    if (!outFillIsNotEscape) {
+                        escaped = true;
+                        escapedDueToReassign = true;
+                    }
+                    reassignSeen_ = true;
+                    mayOutliveScope_ = true;
+                    continue;
+                }
                 // narrow #5129 (§27.5 / §28.3 / §28.14, v0.313): a bare
                 // target identifier bound to a method-own type-param formal
                 // of an invocation-only callee is a non-consuming read (see
@@ -49429,6 +49500,16 @@ struct ClosureLocalAssignScan {
     // e.g. `g ??= lambda() => 2;`.
     std::unordered_set<const void*>* fromProducer = nullptr;
     std::function<bool(const ast::Expr*)> isProducer;
+    // fix #9551 (§22.3 / §28.9, v0.360): the locals a call fills through a
+    // plain `out` argument whose callee store takes the slot's own reference
+    // (`outArgSlotOwns`, the walker's sixth slot fact). Such a call
+    // populates the slot exactly as a `:=` reassignment does, so a
+    // no-initializer closure local it fills is a release candidate.
+    std::unordered_set<const void*>* outFilled = nullptr;
+    std::function<bool(const ast::CallExpr&, std::size_t)> outArgSlotOwns;
+    // ... and the `out var` intro sites such a call declares (the recipient
+    // identifiers), for the recipient's own scope-end release.
+    std::vector<const ast::IdentifierExpr*>* outVarFills = nullptr;
 
     void target(const ast::Expr* e) {
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
@@ -49469,6 +49550,25 @@ struct ClosureLocalAssignScan {
         if (auto* m = dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
             expr(m->target.get()); return; }
         if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (outFilled && outArgSlotOwns) {
+                for (std::size_t ai = 0; ai < c->args.size(); ++ai) {
+                    const auto& a = c->args[ai];
+                    auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                        a.value.get());
+                    if (!id) continue;
+                    if (a.modifier == "out var" && outVarFills &&
+                        outArgSlotOwns(*c, ai)) {
+                        outVarFills->push_back(id);
+                        continue;
+                    }
+                    if (a.modifier != "out" || !outArgSlotOwns(*c, ai))
+                        continue;
+                    auto* loc =
+                        dynamic_cast<sema::LocalSymbol*>(ctx.exprSymbol(*id));
+                    if (loc && loc->decl)
+                        outFilled->insert(static_cast<const void*>(loc->decl));
+                }
+            }
             expr(c->callee.get()); args(c->args); return; }
         if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
             expr(c->callee.get()); args(c->args); return; }
@@ -50741,6 +50841,28 @@ void Emitter::collectClosureReleaseEligible(
         const ast::Type* rtn = returnReprTypeNode();
         slotPolicy.returnTy = rtn ? ctx_.resolvedType(*rtn) : nullptr;
     }
+    // fix #9551 (§22.3 / §28.3 / §28.9, v0.360): the sixth slot fact (see
+    // `ClosureSlotPolicy::outArgSlotOwns`). POSITIONAL arguments only — the
+    // shape in which the syntactic index is the PARAMETER index (a named
+    // argument anywhere in the call declines) — and a NON-nullable
+    // function-typed formal (a nullable local's overwrite has its own
+    // ownership model, so it keeps the base verdict: a leak at worst).
+    slotPolicy.outArgSlotOwns = [this](const ast::CallExpr& call,
+                                       std::size_t ai) {
+        if (!call.callee) return false;
+        for (const auto& a : call.args)
+            if (!a.name.empty()) return false;
+        auto* ms =
+            dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee));
+        if (!ms || ms->isOperator) return false;
+        if (ai >= sema::formalParamCount(*ms)) return false;
+        if (sema::formalParamModifier(*ms, ai) != "out") return false;
+        const sema::TypeRef* pt = resolvedFormalType(ms, ai);
+        if (!pt || pt->kind != sema::TypeRef::Kind::Function || pt->nullable)
+            return false;
+        return ctx_.isImported(ms) ? importedClosureRefParamStoreFires(ms, ai)
+                                   : closureRefParamStoreDisciplineFires(ms, ai);
+    };
     // fix #4434 (§27.5 / §28.9, v0.298): `closureLocalCapturedCell_` and
     // `closureLocalCapturedCellReassigned_` are NOT cleared here — those
     // sets are populated by `collectCapturedCellClosureLocals` (called from
@@ -50939,8 +51061,13 @@ void Emitter::collectClosureReleaseEligible(
     std::unordered_set<const void*> compoundAssignedLocals;
     std::unordered_set<const void*> arrayReadAssignedLocals;
     std::unordered_set<const void*> producerAssignedLocals;
+    std::unordered_set<const void*> outFilledLocals;  // fix #9551
+    std::vector<const ast::IdentifierExpr*> outVarFills;  // fix #9551
     {
         ClosureLocalAssignScan as{ctx_, assignedLocals};
+        as.outFilled = &outFilledLocals;
+        as.outArgSlotOwns = slotPolicy.outArgSlotOwns;
+        as.outVarFills = &outVarFills;
         as.compound = &compoundAssignedLocals;
         as.fromArrayRead = &arrayReadAssignedLocals;
         as.fromProducer = &producerAssignedLocals;
@@ -50951,6 +51078,34 @@ void Emitter::collectClosureReleaseEligible(
                    isAwaitedClosureReturnCall(e);
         };
         for (auto& s : body) as.stmt(s.get());
+    }
+    // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): an `out var` closure
+    // recipient a firing callee store fills owns the reference that store
+    // took, and nothing released it: the recipient is no LocalDecl, so no
+    // candidate arm above ever sees it. Its scope-end release is armed
+    // (`closureOutVarReleaseEligible_`, read where the intro site lowers)
+    // iff the recipient never escapes — every read of it is a safe read, no
+    // capture, no return, no store, no bind, no non-firing by-reference
+    // pass, no reassignment. Anything else keeps the base verdict (the
+    // reference leaks: the safe direction). The verdict is rewritten for
+    // each intro site this body declares, and a nested lambda's own re-scan
+    // leaves the enclosing body's entries alone (distinct keys).
+    for (const ast::IdentifierExpr* id : outVarFills) {
+        const void* key = static_cast<const void*>(id);
+        closureOutVarReleaseEligible_.erase(key);
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        if (!loc) continue;
+        ClosureEscapeWalker ow{ctx_, key, &slotPolicy};
+        ow.targetSym = loc;
+        ow.outFillIsNotEscape = true;
+        ow.scrutineeBorrowMode = true;
+        for (auto& s : body) {
+            ow.stmt(s.get());
+            if (ow.escaped) break;
+        }
+        if (!ow.escaped && !ow.isCapturedCellSlot_ && !ow.isReturned_ &&
+            !ow.storedIntoSharedRefSlot_)
+            closureOutVarReleaseEligible_.insert(key);
     }
     // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): the ARM of a `case`
     // expression that carries a VALUE is either a borrowed read (a local /
@@ -51556,6 +51711,14 @@ void Emitter::collectClosureReleaseEligible(
                         }
                     };
                     for (auto& ss : body) sub(ss.get());
+                    // fix #9551 (§22.3 / §28.9, v0.360): a call that fills
+                    // the slot through a plain `out` argument whose callee
+                    // store takes the slot's own reference populates it as
+                    // a reassignment does (see `outFilledLocals`). Not for
+                    // a nullable local: `outArgSlotOwns` declines those.
+                    if (!reassigned && outFilledLocals.count(
+                                           static_cast<const void*>(s)))
+                        reassigned = true;
                     if (reassigned) {
                         candidates.push_back(s);
                         closureLocalCandidates_.insert(

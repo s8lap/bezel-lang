@@ -4686,6 +4686,21 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         if (loc && loc->decl) locals_[loc->decl] = slot;
         registerOutVarStringRelease(*id, loc, ms, pos, slot);
         if (!ms) registerBuiltinOutVarStringRelease(call, *id, pos, slot);
+        // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): a closure recipient
+        // filled through a firing callee store owns the reference that store
+        // took (see `closureOutVarReleaseEligible_`); release it at scope end
+        // and null the slot (the entry-block slot is reused by the next
+        // iteration's store, which releases what it displaces). Not across a
+        // suspend point: there the slot is per-activation (a leak at worst).
+        if (ms && !smStateStruct_ && !disposeStack_.empty() &&
+            currentFn_ == closureReleaseEligibleFn_ &&
+            closureOutVarReleaseEligible_.count(
+                static_cast<const void*>(id))) {
+            Disposal d{slot, nullptr};
+            d.closureRelease = true;
+            d.nullSlotAfterRelease = true;
+            disposeStack_.back().push_back(d);
+        }
         // fix #3842 (§22.4, v0.289 L2; §28.3, §28.11): `out owned var x` is
         // RETIRED, and `out var x` is now the sole inline owned form — it
         // ADOPTS the classification the callee's declaration announces, so at
@@ -19111,6 +19126,25 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             }
                         }
                     }
+                    // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): `out _`
+                    // against a plain `out` formal of FUNCTION type — the
+                    // imported twin of buildOrderedArgs's discard: null-init
+                    // the scratch, and give back the reference the library's
+                    // firing store took (the bracket sink, both edges).
+                    if (formalMod == "out" && slotTy == ptrTy() && formalTy &&
+                        formalTy->kind == sema::TypeRef::Kind::Function) {
+                        builder_.CreateStore(
+                            llvm::ConstantPointerNull::get(ptrTy()), scratch);
+                        if (smStateStruct_)
+                            asyncHandlerSpillSlots_.push_back(scratch);
+                        if (importedClosureRefParamStoreFires(ms, pi)) {
+                            AccessorRefArg rec;
+                            rec.slot = scratch;
+                            rec.valueTy = ptrTy();
+                            rec.calleeStoreOwnsSlot = true;
+                            accessorRefArgs.push_back(std::move(rec));
+                        }
+                    }
                     ordered[pi] = scratch;
                     continue;
                 }
@@ -19133,7 +19167,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     v = lvalueAddr(*a.value, et);
                     // fix-forward #9457 (second, §22.3 / §28.9, v0.360): the
                     // forward backstop (see `buildOrderedArgs`).
-                    if (v && formalMod == "ref")
+                    if (v && (formalMod == "ref" || formalMod == "out"))
                         closureRefFormalForwardBackstop(*a.value, v, ms, pi,
                                                         &accessorRefArgs);
                     // fix #2462 (§22.3/§2.8.2 clause 1/§2.8.3 rule 4,
@@ -19174,7 +19208,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // base; the non-author review measured it as
                         // REGRESSION R1.
                         bool calleeStoreOwnsSlot = false;
-                        if (formalMod == "ref")
+                        // fix #9551: the plain `out` spelling too.
+                        if (formalMod == "ref" || formalMod == "out")
                             calleeStoreOwnsSlot =
                                 importedClosureRefParamStoreFires(ms, pi);
                         // fix #9606 (§22.3 / §28.9, v0.360): a `string`
@@ -31475,7 +31510,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                 v = lvalueAddr(*a.value, et);
                 // fix-forward #9457 (second): the forward backstop, the `?.`
                 // twin.
-                if (v && formalMod == "ref")
+                if (v && (formalMod == "ref" || formalMod == "out"))
                     closureRefFormalForwardBackstop(*a.value, v, ms, pi,
                                                     &accessorRefArgs);
                 if (!v && (formalMod == "ref" || formalMod == "out")) {
@@ -31486,7 +31521,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                     // must mirror it exactly (§28.9: one reference in, one
                     // out). See the `.` form's comment above.
                     bool calleeStoreOwnsSlot = false;
-                    if (formalMod == "ref")
+                    // fix #9551: the plain `out` spelling too.
+                    if (formalMod == "ref" || formalMod == "out")
                         calleeStoreOwnsSlot =
                             importedClosureRefParamStoreFires(ms, pi);
                     // fix #9606: the `?.` twin of the string formal above.

@@ -24794,6 +24794,12 @@ private:
     // `collectClosureReleaseEligible` walks the declaring body, and a nested
     // lambda's own re-scan leaves the enclosing body's entries alone.
     std::unordered_set<const void*> closureEscapingScopeEndRelease_;
+    // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): the `out var` closure
+    // recipients (keyed by the intro-site IdentifierExpr) whose fill through
+    // a firing callee store leaves their slot owning a reference, and which
+    // never escape: their scope-end release is armed where the intro site
+    // lowers. Written by `collectClosureReleaseEligible`, per intro site.
+    std::unordered_set<const void*> closureOutVarReleaseEligible_;
     // fix #8723 / #8747 (§28.9 / §27.5, v0.359): closure locals a lambda
     // captures whose one reference DONATES to a site that keeps the value
     // without taking a reference (`fs.Add(g)` beside `lambda(z) => g(z, 1)`;
@@ -28854,8 +28860,10 @@ private:
         // setter has taken the element's own — one reference in, one out
         // (§28.9). False for the base bracket protocol (the slot holds a
         // BORROW of the element's value: the element's holder owns it), which
-        // is what an `out` argument, an IMPORTED callee and a summarised
-        // callee (one the caller-side transfer of #9249 covers) get.
+        // is what a callee whose discipline does not fire gets (an IMPORTED
+        // callee whose library recorded none, a summarised callee the
+        // caller-side transfer of #9249 covers). fix #9551: an `out` slot of
+        // function type owns the callee's value the same way when it fires.
         bool calleeStoreOwnsSlot = false;
         // fix-forward #9457 (second, §22.3 / §28.9, v0.360): a forwarded
         // function-typed `ref` formal's slot whose value must be RETAINED

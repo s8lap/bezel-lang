@@ -63,11 +63,8 @@
 //   6, 12. fix-forward #9457 (second): the FORWARDED `ref` formal — see the
 //      block above row 6's program.
 //
-// The `out` spelling of the same store is NOT here: the `out` recipient's
-// discharge (the caller's slot taking ownership of the value the callee
-// stored) does not exist for function-typed values yet — that is #9111's
-// family, and the `out` twin of this defect is filed with the campaign
-// label.
+// The `out` spelling of the same store is #9551's, pinned in
+// out_param_closure_store_9551_test.cpp.
 
 #include <cstdio>
 #include <cstdlib>

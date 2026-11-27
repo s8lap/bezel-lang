@@ -12381,6 +12381,13 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             if (isUnwind && it->closureReleaseSkipOnUnwind) continue;
             llvm::Value* c = builder_.CreateLoad(ptrTy(), it->slot, "cl.rel");
             emitClosureRelease(c);
+            // fix #9551 (§22.4 / §28.9, v0.360): an inline `out var`
+            // recipient's slot is read back after this release — the next
+            // loop iteration's callee store loads it to release what it
+            // displaces — so null it (the string twin above, #2641).
+            if (it->nullSlotAfterRelease)
+                builder_.CreateStore(
+                    llvm::ConstantPointerNull::get(ptrTy()), it->slot);
             continue;
         }
         // fix-forward #9061 (§28.9 / §8.1, v0.359): see

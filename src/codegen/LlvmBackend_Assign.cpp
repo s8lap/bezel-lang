@@ -18823,11 +18823,13 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
     // fix #9606: an `out` STRING slot starts null (no getter, §22.3) and the
     // callee's store hands it a +1 string (`lowerStringRefParamStore`), so
     // the slot owns that value too and the write-back gives it back after the
-    // setter has taken the element's own. The closure `out` spelling stays
-    // declined (the closure store helper declines `out`).
-    rec.calleeStoreOwnsSlot =
-        calleeStoreOwnsSlot &&
-        (!isOut || isStringTypeRef(ctx_.exprType(target)));
+    // setter has taken the element's own.
+    // fix #9551 (§22.3 / §28.9, v0.360): an `out` slot of FUNCTION type owns
+    // what the callee left in it too, when the callee's discipline fires
+    // (the caller passed `calleeStoreOwnsSlot` from the ONE predicate): the
+    // slot starts null (no getter call for `out`, §22.3), the callee's store
+    // takes the slot's own reference, and the write-back gives it back.
+    rec.calleeStoreOwnsSlot = calleeStoreOwnsSlot;
     sink.push_back(std::move(rec));
     return slot;
 }
@@ -19320,7 +19322,8 @@ void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
                                                 "refacc.slotown");
             // fix #9606: a `string` slot gives its reference back with the
             // string helper (null- and sentinel-safe).
-            if (isStringTypeRef(ctx_.exprType(*r.target))) {
+            // (fix #9551: an `out _` scratch has no target — a function value.)
+            if (r.target && isStringTypeRef(ctx_.exprType(*r.target))) {
                 emitStringRelease(v);
                 // Null the slot: the scope entry `emitAccessorRefArgCopyIn`
                 // registered for the exception edge is then a no-op here.
@@ -19916,6 +19919,41 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
     // leaked in 200 allocation(s)" — one 64 B cell per iteration, for both the
     // method-call and the constructor-argument-list spellings.
     ClosureCellArm closureArm(this);
+    // fix-forward #9457 / fix #9551 (§22.3 / §28.3 / §28.9, v0.360): THE ONE
+    // PLACE decides whether the CALLEE's own store discipline fires for the
+    // function-typed `ref` / `out` formal at `idx` —
+    // `closureRefParamStoreDisciplineFires` — and the callee side asks the
+    // SAME question, so the caller's slot protocol and the callee's store can
+    // never disagree. The shipped #9457 commit (4f4a34741) decided the
+    // bracket's protocol at the CALL SITE and the callee's discipline in the
+    // CALLEE BODY, and the two disagreed wherever the caller could not see the
+    // real body: the non-author review measured an IMPORTED callee (R1) and an
+    // INTERFACE-dispatched callee (R2) aborting with "refcount over-release"
+    // on the tip while clean on the base.
+    //
+    // So: a LOCAL callee is asked directly (the predicate reads the callee's
+    // own declaration, so the answer does not depend on which call site asks
+    // first); an IMPORTED callee's choice is the LIBRARY's, and the library
+    // recorded it in its metadata (the `refParamStoreMask` bit) — a library
+    // compiled before the fix records nothing, and the importer then uses the
+    // base protocol, which is what that library does.
+    //
+    // The `ci.params == &params` guard is the shipped one (the callee's
+    // DECLARATION must be the one whose formal list this loop is walking):
+    // `currentCalleeSym_` is the callee of the innermost call, and a nested
+    // call inside an argument expression can leave it describing a DIFFERENT
+    // method. `callableInfo` has already made the one `dynamic_cast` that
+    // answers "is this a method or an operator?", and its result is handed on.
+    auto calleeClosureStoreFires = [&](std::size_t idx) -> bool {
+        if (params[idx].modifier != "ref" && params[idx].modifier != "out")
+            return false;
+        sema::MethodSymbol* ms = currentCalleeSym_;
+        if (!ms) return false;
+        if (ctx_.isImported(ms)) return importedClosureRefParamStoreFires(ms, idx);
+        CallableInfo ci;
+        return callableInfo(ms, ci) && ci.params == &params &&
+               closureRefParamStoreDisciplineFires(ms, idx);
+    };
     for (const auto& a : args) {
         std::size_t idx = params.size();
         if (a.name.empty()) {
@@ -20169,6 +20207,27 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                     }
                 }
             }
+            // fix #9551 (§22.3 / §22.4 / §28.3 / §28.9, v0.360): `out _`
+            // against a plain `out` formal of FUNCTION type. The scratch is
+            // null-initialised (an entry alloca is uninitialised stack), so a
+            // callee whose store discipline fires (`calleeClosureStoreFires`)
+            // releases null, not garbage, as the slot's old value; and when it
+            // fires, the reference its store took is the scratch's own, given
+            // back after the call on both edges through the bracket sink (the
+            // discard binds the value to nothing, §22.4).
+            if (params[idx].modifier == "out" && slotTy == ptrTy() && pt &&
+                pt->kind == sema::TypeRef::Kind::Function) {
+                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                     scratch);
+                if (smStateStruct_) asyncHandlerSpillSlots_.push_back(scratch);
+                if (accessorRefArgs && calleeClosureStoreFires(idx)) {
+                    AccessorRefArg rec;
+                    rec.slot = scratch;
+                    rec.valueTy = ptrTy();
+                    rec.calleeStoreOwnsSlot = true;
+                    accessorRefArgs->push_back(std::move(rec));
+                }
+            }
             ordered[idx] = scratch;
             orderedExprs[idx] = nullptr;
             continue;
@@ -20214,7 +20273,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             // fix-forward #9457 (second, §22.3 / §28.9, v0.360): a FORWARDED
             // function-typed `ref` formal whose owner and callee answer
             // differently is turned into a leak, never an over-release.
-            if (v && params[idx].modifier == "ref") {
+            if (v && (params[idx].modifier == "ref" ||
+                      params[idx].modifier == "out")) {
                 const sema::MethodSymbol* fwdCallee = nullptr;
                 if (sema::MethodSymbol* ms = currentCalleeSym_) {
                     CallableInfo ci;
@@ -20255,54 +20315,15 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                     if (const sema::TypeRef* pt =
                             ctx_.resolvedType(*params[idx].type))
                         paramTy = lowerTypeRef(pt);
-                // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): THE ONE
-                // PLACE decides whether the CALLEE's own store discipline
-                // fires for this argument —
-                // `closureRefParamStoreDisciplineFires` — and the callee side
-                // asks the SAME question, so the bracket's copy-in /
-                // write-back protocol and the callee's store can never
-                // disagree. The shipped commit (4f4a34741) decided the
-                // bracket's protocol at the CALL SITE and the callee's
-                // discipline in the CALLEE BODY, and the two disagreed
-                // wherever the caller could not see the real body: the
-                // non-author review measured an IMPORTED callee (R1) and an
-                // INTERFACE-dispatched callee (R2) aborting with "refcount
-                // over-release" on the tip while clean on the base.
-                //
-                // So: a LOCAL callee is asked directly (the predicate reads
-                // the callee's own declaration, so the answer does not depend
-                // on which call site asks first); an IMPORTED callee's choice
-                // is the LIBRARY's, and the library recorded it in its
-                // metadata (the `refParamStoreMask` bit) — a library compiled
-                // before this fix records nothing, and the importer then uses
-                // the base protocol, which is what that library does.
-                //
-                // The `ci.params == &params` guard is the shipped one (the
-                // callee's DECLARATION must be the one whose formal list this
-                // loop is walking): `currentCalleeSym_` is the callee of the
-                // innermost call, and a nested call inside an argument
-                // expression can leave it describing a DIFFERENT method. The
-                // guard is kept — but it no longer needs a `decl` cast:
-                // `callableInfo` has already made the one
-                // `dynamic_cast` that answers "is this a method or an
-                // operator?", and its result is handed on.
-                bool calleeStoreOwnsSlot = false;
-                if (params[idx].modifier == "ref" && paramTy &&
-                    paramTy->isPointerTy()) {
-                    sema::MethodSymbol* ms = currentCalleeSym_;
-                    if (ms) {
-                        if (ctx_.isImported(ms)) {
-                            calleeStoreOwnsSlot =
-                                importedClosureRefParamStoreFires(ms, idx);
-                        } else {
-                            CallableInfo ci;
-                            if (callableInfo(ms, ci) && ci.params == &params)
-                                calleeStoreOwnsSlot =
-                                    closureRefParamStoreDisciplineFires(ms,
-                                                                        idx);
-                        }
-                    }
-                }
+                // fix-forward #9457 / fix #9551: the ONE PLACE
+                // (`calleeClosureStoreFires`, above) decides whether the
+                // callee's own store discipline fires for this `ref` / `out`
+                // argument. When it fires for `out`, the callee's store into
+                // the (null-initialised) slot takes the slot's own reference,
+                // so the write-back gives that reference back after the
+                // setter has taken the element's.
+                bool calleeStoreOwnsSlot = paramTy && paramTy->isPointerTy() &&
+                                           calleeClosureStoreFires(idx);
                 // fix #9606 (§22.3 / §28.9, v0.360): a `string` formal. The
                 // callee's store through it is `lowerStringRefParamStore`
                 // whatever the callee is (a dispatched, imported or
