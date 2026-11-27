@@ -8438,6 +8438,220 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
     return buildMethodClosureCell(thunk, instMethod, receiverVal, kind);
 }
 
+// fix #9505 (§27.6 / §14.1, v0.360): the §27.6 method reference over a
+// receiver whose type is a GENERIC INSTANTIATION.
+//
+// THE DEFECT (MEASURED on r30-c1 @ 59e15c44f, the issue's own repro).
+// `record Box<T>(V: T, K: int)` with `Key(): int`; the reference `o.Key` over
+// a `Box<string>` receiver, formed in a callee that takes the receiver BY
+// VALUE and returns the reference. The capture's env block held the
+// INSTANTIATION's value (`%"record.Box$spec0"` = {ptr, i32} — the `string`
+// field is a pointer-sized slot, so `K`'s offset differs from the erased
+// template's), but the thunk LOADED it with the ERASED template's layout
+// (`%record.Box` = {i32, i32}) and CALLED the ERASED template body
+// (`bz$M.Box$Key`, whose `this.K` GEPs the erased layout too). `K` was read at
+// offset 4 — the HIGH half of the string pointer: 0 for a literal (a static
+// address) and garbage for a heap string. The `Box<int>` twin was right only
+// because the erased `{i32, i32}` and the instantiated layout COINCIDE there.
+//
+// THE RULE. §14.1 (v0.360): a generic type's members are formed at the type
+// arguments the use site names. The DIRECT call already does that — the call
+// site's `parentIsGeneric` arm monomorphizes the body under the receiver's
+// instantiation (LlvmBackend_Calls2.cpp's emitMethodCall) — and §27.6
+// (v0.360) forms a reference "the same way" a call does. So the thunk must
+// carry the instantiation's LAYOUT and call the instantiation's BODY.
+//
+// WHAT THIS BUILDS. The same shape as `makeGenericMethodThunk` (the #5814
+// generic-method thunk): the substitution is the RECEIVER's own type
+// arguments (§14.1), the thunk's slots are the MEMBER's own parameters and
+// return type resolved through that substitution, and the body is emitted
+// under it by `emitInlineGenericMethod` — the very path the direct call takes.
+//
+// THE CACHE. One thunk per (member, instantiation), in `genericMethodThunks_`
+// — the same map the generic-method thunk uses, keyed the same way (the
+// method symbol plus the identity keys of the substitution) and disjoint from
+// it by construction: a member with its OWN type parameters takes the
+// generic-method path, a member of a generic TYPE takes this one. §27.7.1
+// wants a STABLE fn pointer for a named reference (`event += OnTick` /
+// `event -= OnTick` match by value), and two instantiations of one member are
+// two different bodies, so the instantiation is part of the key.
+llvm::Value* Emitter::makeGenericReceiverMRefThunk(
+        sema::MethodSymbol* ms, llvm::Value* receiverVal,
+        const sema::TypeRef* recvStaticTy) {
+    // §14.1: the receiver's own type arguments bind the declaring type's
+    // parameters. The guard installs them for the WHOLE construction below,
+    // so the record's / choice's / class's layout (`recordStruct` /
+    // `choiceStruct` / `classStruct`) and every type lowered here are the
+    // INSTANTIATION's, not the erased template's.
+    //
+    // A record / choice receiver takes the Record/Choice guard; a class
+    // receiver takes its kind-agnostic twin (the Record/Choice guard is
+    // gated on those two kinds — a class receiver would get NO substitution
+    // and the erased class layout, which is the same defect one kind over).
+    std::unique_ptr<RecordSubstGuard> valueGuard;
+    std::unique_ptr<GenericRecvSubstGuard> classGuard;
+    if (ms->parent->kind == ast::TypeDeclKind::Class)
+        classGuard =
+            std::make_unique<GenericRecvSubstGuard>(this, recvStaticTy);
+    else
+        valueGuard =
+            std::make_unique<RecordSubstGuard>(this, recvStaticTy);
+
+    // The instantiation's identity — the cache key's second element.
+    std::vector<std::string> idKeys;
+    idKeys.push_back("recv:" + typeRefIdentityKey(recvStaticTy));
+
+    const FnValKind kind = closureKindForMethod(ms, /*extRef=*/false);
+
+    auto cit = genericMethodThunks_.find({ms, idKeys});
+    if (cit != genericMethodThunks_.end())
+        return buildMethodClosureCell(cit->second, /*instMethod=*/true,
+                                      receiverVal, kind);
+
+    // The captured receiver: the receiver's VALUE, BY COPY (§27.6: "by copy
+    // for value-shaped receivers — a record, an enum, a copyable choice, …").
+    // A record / choice receiver's env holds the struct bytes — the
+    // INSTANTIATION's bytes, so the layout is the specialized one. A class
+    // receiver's env holds the object pointer (§27.6: "by reference for
+    // class- or interface-typed receivers").
+    const bool isRecord = ms->parent->kind == ast::TypeDeclKind::Record;
+    const bool isChoice = ms->parent->kind == ast::TypeDeclKind::Choice;
+    const bool valueRecv = isRecord || isChoice;
+    llvm::StructType* recvSt = isRecord  ? recordStruct(ms->parent)
+                             : isChoice ? choiceStruct(ms->parent)
+                                        : nullptr;
+    if (valueRecv && receiverVal && receiverVal->getType()->isPointerTy())
+        receiverVal = builder_.CreateLoad(recvSt, receiverVal);
+
+    // The thunk's slots: the MEMBER's own parameters and return type,
+    // resolved through the receiver's substitution (§14.1). The member's own
+    // ABI is the callee's — §27.6's formation-site adapter (#5208) is not
+    // needed here, because the thunk IS the callee's own calling convention.
+    struct Slot {
+        std::string_view modifier;
+        const sema::TypeRef* type = nullptr;
+    };
+    std::vector<Slot> slots;
+    for (auto* psym : ms->params) {
+        auto* par = dynamic_cast<const sema::ParameterSymbol*>(psym);
+        if (!par) continue;
+        const sema::TypeRef* pt =
+            par->declType ? ctx_.resolvedType(*par->declType) : nullptr;
+        if (!pt) pt = par->resolvedDeclType;
+        if (!pt) return nullptr;
+        slots.push_back({par->modifier, pt});
+    }
+    const sema::TypeRef* retSema = nullptr;
+    if (const sema::TypeRef* rt = sema::methodReturnResolvedType(*ms, ctx_))
+        retSema = rt;
+    std::vector<llvm::Type*> thunkParamTys{ptrTy()};  // env
+    for (const Slot& sl : slots)
+        thunkParamTys.push_back(
+            sl.modifier.empty() ? lowerTypeRef(sl.type) : ptrTy());
+    llvm::Type* retTy = (!retSema ||
+                         retSema->kind == sema::TypeRef::Kind::Unit)
+                            ? llvm::Type::getVoidTy(llvm_)
+                            : lowerTypeRef(retSema);
+
+    auto* thunkFnTy = llvm::FunctionType::get(retTy, thunkParamTys, false);
+    auto* thunk = llvm::Function::Create(
+        thunkFnTy, llvm::Function::InternalLinkage,
+        "grthunk$" + std::to_string(synthSeq_.genericThunk++), module_.get());
+
+    // Save emitter state — the thunk is a separate function (the #2281 /
+    // §31.2 discipline `makeMethodThunk` follows).
+    llvm::Function* savedFn = currentFn_;
+    llvm::Value* savedThis = currentThis_;
+    llvm::BasicBlock* savedBB = builder_.GetInsertBlock();
+    auto savedLocals = locals_;
+    auto savedParams = paramSlots_;
+    auto savedRefParams = refParams_;
+    auto savedDisposeStack = disposeStack_;
+    PendingLambdaCellsScope pendingLambdaCells(*this);  // fix #8827 (§27.5 / §28.3, v0.359)
+    auto savedLoopStack = loopStack_;
+    auto savedFinallyStack = finallyStack_;
+    auto savedFinallyBodies = finallyBodyStack_;
+    llvm::BasicBlock* savedUnwind = unwindTarget_;
+    llvm::BasicBlock* savedProp = propagateBB_;
+    llvm::Value* savedCaught = currentCaughtExc_;
+    std::size_t savedUnwindDepth = unwindScopeDepth_;
+    bool savedDiverged = diverged_;
+
+    currentFn_ = thunk;
+    currentThis_ = nullptr;
+    locals_.clear(); paramSlots_.clear(); refParams_.clear();
+    disposeStack_.clear(); loopStack_.clear(); finallyStack_.clear();
+    finallyBodyStack_.clear();
+    unwindTarget_ = nullptr; propagateBB_ = nullptr;
+    currentCaughtExc_ = nullptr; unwindScopeDepth_ = 0; diverged_ = false;
+    builder_.SetInsertPoint(llvm::BasicBlock::Create(llvm_, "entry", thunk));
+
+    auto argIt = thunk->args().begin();
+    llvm::Value* envPtrArg = &*argIt++;
+    std::vector<llvm::Value*> callArgs;
+    if (valueRecv) {
+        // The env holds the receiver's VALUE: load it and hand the body a
+        // pointer to a fresh spill (§26.1 / #433 — a record's `this` is a
+        // pointer to a spilled copy; a choice's is the same shape, §35.2 /
+        // #2047).
+        llvm::AllocaInst* tmp = entryAlloca(recvSt);
+        builder_.CreateStore(builder_.CreateLoad(recvSt, envPtrArg), tmp);
+        callArgs.push_back(tmp);
+    } else {
+        // A class receiver's env holds the object pointer.
+        callArgs.push_back(builder_.CreateLoad(ptrTy(), envPtrArg));
+    }
+    for (; argIt != thunk->args().end(); ++argIt) callArgs.push_back(&*argIt);
+
+    // §14.1: the body is emitted under the receiver's instantiation — the
+    // same path the DIRECT call takes (emitMethodCall's `parentIsGeneric`
+    // arm), so the member's field offsets are the instantiation's.
+    bool emitted = false;
+    llvm::Value* result = emitInlineGenericMethod(ms, callArgs, &emitted);
+
+    if (retTy->isVoidTy()) {
+        builder_.CreateRetVoid();
+    } else if (result && result->getType() == retTy) {
+        builder_.CreateRet(result);
+    } else {
+        // The body did not lower to the member's declared result at this
+        // instantiation: a located error beats a silent wrong answer (the
+        // #5009 discipline).
+        builder_.CreateUnreachable();
+        emitted = false;
+    }
+
+    // Restore emitter state.
+    currentFn_ = savedFn;
+    currentThis_ = savedThis;
+    locals_ = std::move(savedLocals); paramSlots_ = std::move(savedParams);
+    refParams_ = std::move(savedRefParams);
+    disposeStack_ = std::move(savedDisposeStack);
+    pendingLambdaCells.restore();  // fix #8827
+    loopStack_ = std::move(savedLoopStack);
+    finallyStack_ = std::move(savedFinallyStack);        // #2281 / §31.2
+    finallyBodyStack_ = std::move(savedFinallyBodies);   // #2281 / §29.7
+    unwindTarget_ = savedUnwind; propagateBB_ = savedProp;
+    currentCaughtExc_ = savedCaught; unwindScopeDepth_ = savedUnwindDepth;
+    diverged_ = savedDiverged;
+    if (savedBB) builder_.SetInsertPoint(savedBB);
+
+    if (!emitted && !retTy->isVoidTy()) {
+        ctx_.diagnostics().report(
+            Severity::Error, SourceLocation{},
+            "the reference to `" + std::string(ms->name) +
+                "` over a generic receiver could not be formed at the "
+                "receiver's instantiation, so calling it would read the "
+                "wrong field (\xC2\xA7""27.6 / \xC2\xA7""14.1, v0.360; "
+                "fix #9505)");
+        return nullptr;
+    }
+    genericMethodThunks_[{ms, idKeys}] = thunk;
+    return buildMethodClosureCell(thunk, /*instMethod=*/true, receiverVal,
+                                  kind);
+}
+
+
 llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                              llvm::Value* receiverVal,
                              const sema::TypeRef* recvStaticTy,
@@ -8457,6 +8671,47 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         if (const auto* ma =
                 dynamic_cast<const ast::MemberAccessExpr*>(refExpr))
             noteMethodGroupBorrow(ma->target.get());
+    // fix #9505 (§27.6 / §14.1, v0.360): a §27.6 method reference over a
+    // receiver whose type is a GENERIC INSTANTIATION forms the member at THAT
+    // instantiation (§14.1) — never at the erased template.
+    //
+    // MEASURED on r30-c1 @ 59e15c44f (the issue's own repro): `record Box<T>(V:
+    // T, K: int)` with `Key(): int`; a reference `o.Key` over a `Box<string>`
+    // receiver, formed in a callee that takes the receiver BY VALUE and
+    // returns the reference. The capture's env block held the INSTANTIATION's
+    // value (`%"record.Box$spec0"` = {ptr, i32} — the `string` field is a
+    // pointer-sized slot, so `K`'s offset differs from the erased template's),
+    // but the THUNK loaded it with the ERASED template's layout (`%record.Box`
+    // = {i32, i32}) and called the ERASED template body (`bz$M.Box$Key`,
+    // whose `this.K` GEPs the erased layout too). So `K` was read at offset 4
+    // — the HIGH half of the string pointer: 0 for a literal (a static
+    // address) and garbage for a heap string. The `Box<int>` twin was right
+    // only because the erased `{i32, i32}` and the instantiated layout
+    // COINCIDE there.
+    //
+    // §14.1 (v0.360): a generic type's members are formed at the type
+    // arguments the use site names. The DIRECT call already does that (the
+    // call site's `parentIsGeneric` arm monomorphizes the body under the
+    // receiver's instantiation, LlvmBackend_Calls2.cpp's emitMethodCall), and
+    // §27.6 (v0.360) forms a reference "the same way" a call does — so the
+    // thunk must carry the instantiation's LAYOUT and call the
+    // instantiation's BODY, not the erased template's.
+    //
+    // The shape: an INSTANCE member of a generic RECORD / CHOICE / CLASS
+    // whose receiver's static type names type arguments. A member of a
+    // generic EXTENSION BLOCK is the #8121 path below; a member with its own
+    // method-level type parameters is the #5814 path below; a virtual or
+    // interface member dispatches dynamically and keeps its own body.
+    if (recvStaticTy && recvStaticTy->kind == sema::TypeRef::Kind::Named &&
+        recvStaticTy->declaration && ms->parent &&
+        recvStaticTy->declaration == ms->parent &&
+        !recvStaticTy->genericArgs.empty() &&
+        sema::genericParamCount(ms->parent) != 0 &&
+        ms->genericParams.empty() && !isExtensionMethod(ms) &&
+        !ms->extensionDecl &&
+        ifaceMethodIndex_.find(ms) == ifaceMethodIndex_.end() &&
+        vtableSlot_.find(ms) == vtableSlot_.end())
+        return makeGenericReceiverMRefThunk(ms, receiverVal, recvStaticTy);
     // per §27.6 (v0.338; #5814): a reference over a generic method forms the
     // method at the type arguments it names, never the erased template.
     if (!ms->genericParams.empty() && refExpr)

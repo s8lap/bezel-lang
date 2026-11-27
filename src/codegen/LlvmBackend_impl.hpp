@@ -27570,6 +27570,22 @@ private:
     std::map<std::pair<sema::MethodSymbol*, std::vector<std::string>>,
              llvm::Function*> genericMethodThunks_;
 
+    // fix #9505 (§27.6 / §14.1, v0.360): the thunk for a §27.6 method
+    // reference over a receiver whose type is a GENERIC INSTANTIATION — the
+    // member is formed at the instantiation (§14.1), never at the erased
+    // template: the env carries the INSTANTIATION's layout and the thunk
+    // calls the INSTANTIATION's body.
+    //
+    // Cached per (method, instantiation identity) in `genericMethodThunks_`
+    // — the same cache the generic-method thunk uses, keyed the same way
+    // (the method symbol plus the identity keys of the substitution), and
+    // disjoint from it by construction: a method with its own type parameters
+    // takes the generic-method path, a member of a generic type takes this
+    // one.
+    llvm::Value* makeGenericReceiverMRefThunk(
+        sema::MethodSymbol* ms, llvm::Value* receiverVal,
+        const sema::TypeRef* recvStaticTy);
+
     // fix #5208 (§27.6 / §5.1, v0.313): how one function-type slot of a
     // method-reference formation is bridged. `from` is the type the value
     // arrives as, `to` the type the other side expects (parameter slots:
