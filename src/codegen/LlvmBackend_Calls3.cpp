@@ -3945,6 +3945,21 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
     return ownWrappedSource(lazy, recv);
 }
 
+// fix-forward #9491 (spec §26.5 rule 1; stdlib §5, §4.12, v0.360): see the
+// declaration in LlvmBackend_impl.hpp. A user class implementing
+// `IEnumerable<T>` gains the §5 operators only for names it does not itself
+// declare; sema binds a call its own member answers to that MethodSymbol.
+bool Emitter::isUserEnumerableSourceOperatorCall(const ast::CallExpr& call,
+                                                 const sema::TypeRef* recvTy,
+                                                 std::string_view m) {
+    if (!sema::userEnumerableClassElemType(recvTy)) return false;
+    if (call.callee)
+        if (auto* ms =
+                dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee)))
+            if (!isExtensionMethod(ms)) return false;
+    return common::isUserEnumerableSourceOperatorName(m);
+}
+
 llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
     if (!call.callee) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
@@ -4093,25 +4108,22 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
     // MethodSymbol; the §5 operators carry none), so the discriminator here is
     // SEMA'S CHOSEN CALLEE, exactly as the #7969 extension-member guard
     // below reads it — not the NAME.
-    if (userEnumRecv) {
-        if (auto* msU =
-                dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee)))
-            if (!isExtensionMethod(msU)) return nullptr;
-        // fix-forward #9491 (stdlib §5 / §4.12, v0.360): a USER source is
-        // lowered only for the §5 names the SHARED table lists
-        // (`common::isUserEnumerableSourceOperatorName`) — the SAME list
-        // sema's admission gate reads, so an admitted name is a lowered name
-        // and the two cannot drift. Any other §5 name never reaches here:
-        // sema refuses it on a user source with the §11.3 / §12.1 "no
-        // member" wording (a real diagnostic, never an internal warning).
-        //
-        // MEASURED (this fix-forward's review): sema used to admit EVERY
-        // §5 name on a user class while codegen lowered only the lazy
-        // subset, so the terminals compiled with "internal: codegen cannot
-        // dispatch member 'Count' on receiver of type 'Source'" and printed
-        // 0 / False. The admission and the lowering are ONE question again.
-        if (!common::isUserEnumerableSourceOperatorName(m)) return nullptr;
-    }
+    //
+    // fix-forward #9491 (stdlib §5 / §4.12, v0.360): a USER source is
+    // lowered only for the §5 names the SHARED table lists
+    // (`common::isUserEnumerableSourceOperatorName`) — the SAME list sema's
+    // admission gate reads, so an admitted name is a lowered name and the two
+    // cannot drift. Any other §5 name never reaches here: sema refuses it on
+    // a user source with the §11.3 / §12.1 "no member" wording (a real
+    // diagnostic, never an internal warning).
+    //
+    // Both questions are ONE predicate (`isUserEnumerableSourceOperatorCall`),
+    // which the eager-terminal path in `tryLowerCollectionInstanceCall` reads
+    // too: its first version had no user-member guard, so a user class
+    // declaring its own `Count()` / `First()` / `Contains(v)` was silently
+    // answered by §5's operator instead (#9491's second review).
+    if (userEnumRecv && !isUserEnumerableSourceOperatorCall(call, recvTy, m))
+        return nullptr;
     if (!collRecv && !lazyRecv && !llRecv && !rangeRecv && !vtRecv && !strRecv &&
         !dictRecv && !igrpRecv && !orderedEnumRecv && !userEnumRecv)
         return nullptr;

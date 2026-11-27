@@ -4075,17 +4075,23 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     // `GetEnumerator` on the receiver's own TypeSymbol, and a user INTERFACE
     // declares none — sema refuses that shape with a real diagnostic before
     // codegen is reached.
-    bool userEnumRecv = sema::userEnumerableClassElemType(recvTy) != nullptr;
-    // fix-forward #9491 (stdlib §5 / §4.12, v0.360): only the names
-    // CODEGEN lowers on a user source take this path — the SAME list sema's
-    // admission gate reads (`common::isUserEnumerableSourceOperatorName`), so
-    // the two cannot drift: a name sema admits is a name this path lowers,
-    // and a name it does not admit never reaches codegen.
+    //
+    // fix-forward #9491 (spec §26.5 rule 1; stdlib §5, §4.12, v0.360): only
+    // the names CODEGEN lowers on a user source take this path — the SAME
+    // list sema's admission gate reads — and never a call the user class's
+    // OWN member answers: §26.5 rule 1 commits instance resolution to a name
+    // the receiver's type declares, so `m.Count()` on a class declaring its
+    // own `Count()` calls THAT member. The discriminator is sema's chosen
+    // callee, read through the ONE predicate the lazy arm
+    // (`tryLowerLazyLinqCall`) uses. MEASURED before this guard: a class
+    // implementing `IEnumerable<int>` and declaring `First()` / `Count()` /
+    // `Any()` / `Sum()` / `Contains(v)` printed the §5 values over its
+    // snapshot (5, 1, True, 5, True) instead of its own (77, 42, False, 1000,
+    // False), with no diagnostic.
+    bool userEnumRecv = isUserEnumerableSourceOperatorCall(call, recvTy, m);
     bool lazyTerminal =
         (lazyRecv || isLinkedList || isRangeRecv || vtIEnum ||
-         isStringRecvTerm || setRecvTerm || dictRecvTerm ||
-         (userEnumRecv &&
-          common::isUserEnumerableSourceOperatorName(m))) &&
+         isStringRecvTerm || setRecvTerm || dictRecvTerm || userEnumRecv) &&
         isArrTerminal;
 
     // fix #853 / stdlib §4.1–§4.3: a built-in collection member invoked through a

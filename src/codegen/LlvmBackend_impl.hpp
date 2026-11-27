@@ -10835,6 +10835,26 @@ private:
     static bool isExtensionMethod(const sema::MethodSymbol* ms) {
         return ms && ms->extensionDecl != nullptr;
     }
+    // fix-forward #9491 (spec §26.5 rule 1; stdlib §5, §4.12, v0.360): is
+    // `call` — `recv.m(...)` with `recv` of type `recvTy` — a stdlib §5
+    // OPERATOR over a user class that implements `IEnumerable<T>`, rather
+    // than a call of the class's OWN member? §26.5 rule 1: "If `x`'s
+    // declared type declares any instance member named `Foo`, of any arity,
+    // applicability, or accessibility — instance resolution is committed and
+    // extension blocks are **never consulted** for that name on that
+    // receiver". Sema binds a call the user's own member answers to that
+    // member's MethodSymbol (the §5 operators carry none), so the
+    // discriminator is SEMA'S CHOSEN CALLEE, not the name. A user EXTENSION
+    // member is not the receiver's own member and does not decline here (the
+    // #7969 guard in `tryLowerLazyLinqCall` decides it). Only the names the
+    // shared table lists (`common::isUserEnumerableSourceOperatorName`, the
+    // set sema admits) qualify. ONE predicate for the lazy pipeline
+    // (`tryLowerLazyLinqCall`) and the eager terminals
+    // (`tryLowerCollectionInstanceCall`), so the two arms cannot drift.
+    // Defined in LlvmBackend_Calls3.cpp beside `tryLowerLazyLinqCall`.
+    bool isUserEnumerableSourceOperatorCall(const ast::CallExpr& call,
+                                            const sema::TypeRef* recvTy,
+                                            std::string_view m);
     // fix #7841 (§26.7, §28.9, §30.1, v0.355): is `ms` a member of an
     // `extension string` block, so that its `this` is a borrowed reference to
     // a runtime-managed `string`? Such a receiver is the twin of a borrowed

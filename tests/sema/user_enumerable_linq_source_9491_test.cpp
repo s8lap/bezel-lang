@@ -434,3 +434,107 @@ end Program;
 )BZL"),
         0, "2\n");
 }
+
+// ── THE SECOND FIX-FORWARD ROWS (review r43-rev-m195-9491-ff1) ────────────
+//
+// spec §26.5 rule 1 (v0.360): "If `x`'s declared type declares any instance
+// member named `Foo`, of any arity, applicability, or accessibility —
+// instance resolution is committed and extension blocks are **never
+// consulted** for that name on that receiver." stdlib §5's operators are an
+// `extension IEnumerable<T>` block, so a user class that implements
+// `IEnumerable<int>` AND declares its own `First()` / `Count()` / `Any()` /
+// `Sum()` / `Contains(v)` is answered by ITS OWN members, never by §5's.
+//
+// MEASURED on 3eb3ea710 (the review's `t16b` probe): the eager-terminal
+// path in `tryLowerCollectionInstanceCall` had no user-member guard (the
+// lazy arm did), so `First` / `Count` / `Any` / `Sum` / `Contains` ran §5's
+// operator over the snapshot and printed 5, 1, True, 5, True — exit 0, no
+// diagnostic — where the base (and this fix) print the user's 77, 42, False,
+// 1000, False. Every member below returns a value no §5 operator over the
+// one-element source can produce, so each line names its own meaning.
+BEZEL_TEST(enumerable_user_own_members_win_9491,
+           user_enumerable_own_members_win_by_spec_26_5_rule_1) {
+    expectClean(runAotChecked(R"BZL(
+module P9491;
+import System;
+import System.Collections;
+)BZL" + kSourceDecls + R"BZL(
+public class My: IEnumerable<int>
+  public constructor() end constructor;
+  public method Where(n: int): int return n + 100; end Where;
+  public method First(): int return 77; end First;
+  public method Count(): int return 42; end Count;
+  public method Any(): bool return false; end Any;
+  public method Sum(): int return 1000; end Sum;
+  public method Reverse(): int return -1; end Reverse;
+  public method Contains(v: int): bool return false; end Contains;
+  public method ToArray(): int return 3; end ToArray;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new OneShot();
+  end GetEnumerator;
+end My;
+public class Program
+  public static method Main(): int
+    using var m := new My();
+    Console.WriteLine(m.Where(1));
+    Console.WriteLine(m.First());
+    Console.WriteLine(m.Count());
+    Console.WriteLine(m.Any());
+    Console.WriteLine(m.Sum());
+    Console.WriteLine(m.Reverse());
+    Console.WriteLine(m.Contains(5));
+    Console.WriteLine(m.ToArray());
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+        0, "101\n77\n42\nFalse\n1000\n-1\nFalse\n3\n");
+}
+
+// The MIXED receiver, 200x: one user `IEnumerable<int>` class that declares
+// its own `Count()` (42) and `Contains(v)` (always false) but NOT `Sum` /
+// `First` / `Any` / `Where`. §26.5 rule 1 decides per NAME: the declared
+// names call the user's members, the undeclared ones are §5 operators over
+// the one-element source (`Sum()` = 5, `First()` = 5, `Any()` = True,
+// `Where(..).Count()` = 1 — the `Count` there is §5's, on the lazy result,
+// not the user's). Per iteration 42 + 5 + 5 + 0 + 1 + 1 = 54, so 10800.
+//
+// RED on 3eb3ea710: `m.Count()` answered §5's 1 and `m.Contains(5)` §5's
+// True, so each iteration summed 1 + 5 + 5 + 1000 + 1 + 1 = 1013 (202600).
+// The loop also pins the materialisations of the §5 calls on the same
+// receiver as leak-free while the user's members (no materialisation) sit
+// between them.
+BEZEL_TEST(enumerable_user_own_members_mixed_with_section_5_9491,
+           user_enumerable_own_members_and_section_5_operators_on_one_receiver) {
+    expectClean(runAotChecked(R"BZL(
+module P9491;
+import System;
+import System.Collections;
+)BZL" + kSourceDecls + R"BZL(
+public class Mixed: IEnumerable<int>
+  public constructor() end constructor;
+  public method Count(): int return 42; end Count;
+  public method Contains(v: int): bool return false; end Contains;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new OneShot();
+  end GetEnumerator;
+end Mixed;
+public class Program
+  public static method Main(): int
+    var acc := 0;
+    for var i in 0..<200 do
+      using var m := new Mixed();
+      acc := acc + m.Count();
+      acc := acc + m.Sum();
+      acc := acc + m.First();
+      if m.Contains(5) then acc := acc + 1000; end;
+      if m.Any() then acc := acc + 1; end;
+      acc := acc + m.Where(lambda(x) => x > 0).Count();
+    end for;
+    Console.WriteLine(acc);
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+        0, "10800\n");
+}
