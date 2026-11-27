@@ -30040,6 +30040,30 @@ private:
     llvm::Value* materializeVtableIEnumerableToArray(const ast::Expr& recvExpr,
                                                      sema::TypeRef*& elemRef);
 
+    // fix #9491 (stdlib §5 / §4.12 / §29.11, v0.360): materialize a USER
+    // class or interface that IMPLEMENTS `IEnumerable<T>` into a fresh owned
+    // `Array<T>` (a bz_array_t* of element bytes), so the §5 operators take
+    // it as a source (as the receiver, or as the `other` argument of
+    // `Concat` / `Union` / `Intersect` / `Except` / `Zip`).
+    //
+    // The user's own `GetEnumerator` is called through the §29.11 wrapper the
+    // compiler already builds for this exact purpose
+    // (`wrapUserClassAsIEnumerable` — the same wrapper the `for`-in path and
+    // the `IEnumerable<T>`-typed local path use), and the wrapper's vtable
+    // ([0]=td, [1]=Dispose, [2]=MoveNext, [3]=Current, [4]=GetEnumerator) is
+    // driven ONCE here. The wrapper is disposed at the end of the drain,
+    // which disposes the per-consumption enumerator and — when the wrapper
+    // owns it — the source.
+    //
+    // `src` is the already-lowered source value (the caller lowers the
+    // receiver expression exactly once — §22.5); `recvTy` its static type.
+    // `elemRef` receives the element TypeRef. Returns the array, or null when
+    // the receiver is not a user `IEnumerable<T>` (or the wrapper declined).
+    llvm::Value* materializeUserEnumerableToArray(const ast::Expr& recvExpr,
+                                                  llvm::Value* src,
+                                                  const sema::TypeRef* recvTy,
+                                                  sema::TypeRef*& elemRef);
+
     // stdlib §5: lower a deferred LINQ operator call (Where/Select/Take/Skip/
     // Distinct/OrderBy[Descending]) or ToArray. Operators return a lazy
     // enumerator (bz_lazy_*); ToArray materializes it. The receiver may be a

@@ -1,6 +1,8 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
+#include "sema/EnumerableElem.hpp"  // fix #9491: sema::userEnumerableElemType — the ONE
+                                    // "user type implements IEnumerable<T>" recognizer
 #include "common/OwnershipFacts.hpp"  // §30.11: isFreshOwnedClassProducer — the false-path operand gate
 #include "common/AwaitScan.hpp"  // forEachSyncSubExpr — F5 #4694 stored-GroupBy use walk
 
@@ -3017,6 +3019,164 @@ llvm::Value* Emitter::lowerDictOwnedKeysView(const ast::Expr& recvExpr,
     return builder_.CreateCall(arrayFn, {phi}, "dkv.arr");
 }
 
+// fix #9491 (stdlib §5 / §4.12 / §29.11, v0.360): materialize a USER class or
+// interface that IMPLEMENTS `IEnumerable<T>` into a fresh owned `Array<T>`.
+//
+// stdlib §4.12 declares `public interface IEnumerable<out T>` and stdlib §5
+// declares the `public extension IEnumerable<T>` block, so a class that
+// implements `IEnumerable<int>` IS a sequence of `int` — as a §5 receiver and
+// as the `other` argument of `Concat` / `Union` / `Intersect` / `Except` /
+// `Zip` alike. MEASURED at the base (r30-c1 @ db83b5679): sema REFUSED that
+// very class with the false claim "which is not a sequence" (issue #9491), and
+// the compiler's own `for`-in path already enumerated it — so this is the ONE
+// place the two layers disagreed.
+//
+// THE MECHANISM IS THE COMPILER'S OWN. `wrapUserClassAsIEnumerable` is the
+// wrapper the compiler already builds for a user class that implements
+// `IEnumerable<T>` (the `for`-in path's `lowerIEnumerableFor`, the
+// `IEnumerable<T>`-typed local path's `lowerLocalDecl`, and the
+// property-read path's `wrapPropertyArrayAsIEnumerable` all use it): a
+// type-specific vtable-backed adapter
+//     struct { ptr vtable, ptr enumerator, ptr source, i1 ownsSrc }
+// whose vtable is §29.11's five slots
+//     [0]=td, [1]=Dispose, [2]=MoveNext, [3]=Current, [4]=GetEnumerator
+// and which calls the user's own `GetEnumerator` (or, for a `yield`-bearing
+// one, drives the compiler-generated state machine through the `$ad` family —
+// the wrapper picks the family PER INSTANCE at run time). So driving THAT
+// vtable here is the same protocol the `for`-in path drives, and the
+// enumerator class is found by the SAME structural scan.
+//
+// The drain below is the `materializeVtableIEnumerableToArray` drain with two
+// differences: it starts at the wrapper's OWN enumerator (slot 2 / slot 3 —
+// the wrapper has already fetched the enumerator, so slot 4 is not needed),
+// and it disposes the WRAPPER (slot 1), which disposes the enumerator and —
+// when the wrapper owns it — the source.
+//
+// THE SOURCE'S OWNERSHIP. `ownsSrc` is true only when NOTHING else owns the
+// source: a named local / parameter / field / property read is disposed at its
+// own scope end (§28.2), so the wrapper must not dispose it (that would be a
+// double free). A fresh temporary (`new Source()`) has no other owner, so the
+// wrapper owns it and disposes it here — the same rule
+// `materializeVtableIEnumerableToArray` applies to the vtable-backed source.
+//
+// THE STRING ELEMENT. A `string` element is a §28.11 *runtime-managed
+// reference*: the materialize takes a +1 on it (`emitStringRetain`, the same
+// take the vtable-backed drain takes) and the lazy source releases it at its
+// own dispose (`bz_lazy_from_owned_str_dict_array` — the same helper the
+// string-keyed dictionary snapshot uses; it releases the element at slot
+// offset 0, which for an `Array<string>` IS the string). Without the take the
+// source's own release would leave the snapshot's slot dangling.
+llvm::Value* Emitter::materializeUserEnumerableToArray(
+    const ast::Expr& recvExpr, llvm::Value* src, const sema::TypeRef* recvTy,
+    sema::TypeRef*& elemRef) {
+    if (!src || !recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
+        !recvTy->declaration)
+        return nullptr;
+    sema::TypeRef* elem = sema::userEnumerableElemType(recvTy);
+    if (!elem) return nullptr;
+    elemRef = elem;
+    // The element type at THIS instantiation (spec §14.1) — a type parameter
+    // element resolves to its concrete substitution here, and the array's
+    // stride must agree with the element's real width (the #8240 lesson the
+    // vtable-backed drain records).
+    llvm::Type* elemTy = lowerTypeRef(resolveTypeParamRef(elem));
+    if (!elemTy) return nullptr;
+
+    // The `IEnumerable<T>` view the wrapper needs: only its element argument
+    // is read (the wrapper's `elemTy`).
+    auto* iEnumTy = ctx_.makeTypeRef();
+    iEnumTy->kind = sema::TypeRef::Kind::Named;
+    iEnumTy->declaration = nullptr;
+    iEnumTy->genericArgs.push_back(elem);
+
+    // The wrapper owns the source only when nothing else does — the SAME
+    // named-vs-temporary rule `materializeVtableIEnumerableToArray` applies
+    // to the vtable-backed source.
+    bool sourceIsNamed = false;
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&recvExpr)) {
+        sema::Symbol* sym = ctx_.exprSymbol(*id);
+        sourceIsNamed = dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
+                        dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr;
+    } else if (dynamic_cast<const ast::MemberAccessExpr*>(&recvExpr)) {
+        // A field/property read (`this.seq`, `obj.seq`) is owned by the
+        // object, not by this expression.
+        sourceIsNamed = true;
+    }
+    const bool ownsSrc = !sourceIsNamed;
+
+    llvm::Value* wrapped = wrapUserClassAsIEnumerable(
+        src, recvTy->declaration, iEnumTy, ownsSrc);
+    // The wrapper DECLINES by returning its input unchanged (no
+    // `GetEnumerator`, no concrete enumerator class, no vtable) — the same
+    // signal `wrapPropertyArrayAsIEnumerable`'s caller reads.
+    if (!wrapped || wrapped == src) return nullptr;
+
+    // The wrapper's §29.11 vtable slots.
+    llvm::Value* vt = builder_.CreateLoad(ptrTy(), wrapped);
+    auto slotFn = [&](unsigned slot) -> llvm::Value* {
+        llvm::Value* addr =
+            builder_.CreateGEP(ptrTy(), vt, {builder_.getInt32(slot)});
+        return builder_.CreateLoad(ptrTy(), addr);
+    };
+    llvm::Value* moveNextFn = slotFn(2);
+    llvm::Value* currentFn = slotFn(3);
+    llvm::Value* disposeFn = slotFn(1);
+
+    // The element byte size (mirrors lazyElemSize / collectionElemSize).
+    const llvm::DataLayout& dl = module_->getDataLayout();
+    int64_t esz = lazyElemSize(elemTy, dl);
+
+    auto* allocFn = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
+    llvm::Value* arr = builder_.CreateCall(
+        allocFn, {builder_.getInt64(esz), builder_.getInt64(8)}, "ue.arr");
+    auto* addFn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                           {ptrTy(), ptrTy(), i64()});
+    auto* moveNextTy = llvm::FunctionType::get(i1(), {ptrTy()}, false);
+    auto* currentTy = llvm::FunctionType::get(elemTy, {ptrTy()}, false);
+
+    // The drain loop: while MoveNext(wrapper) { append Current(wrapper) }.
+    auto* condBB = llvm::BasicBlock::Create(llvm_, "ue.cond", currentFn_);
+    auto* bodyBB = llvm::BasicBlock::Create(llvm_, "ue.body", currentFn_);
+    auto* endBB = llvm::BasicBlock::Create(llvm_, "ue.end", currentFn_);
+    builder_.CreateBr(condBB);
+
+    builder_.SetInsertPoint(condBB);
+    llvm::Value* moved =
+        builder_.CreateCall(moveNextTy, moveNextFn, {wrapped}, "ue.moved");
+    // §29.2 / §31 (#630): MoveNext runs the enumerator's body; an exception
+    // thrown there sets bz$exc and returns false — surface it (the standard
+    // post-call gate) instead of silently ending the drain.
+    emitPendingCheck();
+    builder_.CreateCondBr(moved, bodyBB, endBB);
+
+    builder_.SetInsertPoint(bodyBB);
+    llvm::Value* curVal =
+        builder_.CreateCall(currentTy, currentFn, {wrapped}, "ue.cur");
+    emitPendingCheck();
+    // The §28.11 string-element take — the same one the vtable-backed drain
+    // takes (see the header's "THE STRING ELEMENT" note).
+    const sema::TypeRef* strRef = resolveTypeParamRef(elem);
+    if (strRef && strRef->kind == sema::TypeRef::Kind::Primitive &&
+        strRef->primitive == sema::PrimitiveType::String &&
+        elemTy->isPointerTy())
+        emitStringRetain(curVal);
+    // Spill the by-value element to a stack slot and append its bytes.
+    auto* elemSlot = entryAlloca(elemTy);
+    builder_.CreateStore(curVal, elemSlot);
+    builder_.CreateCall(addFn, {arr, elemSlot, builder_.getInt64(esz)});
+    builder_.CreateBr(condBB);
+
+    builder_.SetInsertPoint(endBB);
+    // Dispose the wrapper: it disposes the per-consumption enumerator and —
+    // when it owns it — the source, and it frees itself.
+    {
+        auto* dispTy = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
+                                               {ptrTy()}, false);
+        builder_.CreateCall(dispTy, disposeFn, {wrapped});
+    }
+    return arr;
+}
+
 llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
                                             sema::TypeRef*& elemRef,
                                             bool ownFreshGroupings,
@@ -3515,6 +3675,47 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
         elemRef = recvTy->genericArgs[0];
         return recv;
     }
+    // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class or interface that
+    // IMPLEMENTS the builtin `IEnumerable<T>` is a §5 SOURCE. stdlib §4.12
+    // declares `IEnumerable<out T>` and §5 declares the
+    // `extension IEnumerable<T>` block, so such a type is a SEQUENCE — as this
+    // receiver and as the `other` argument of `Concat` / `Union` /
+    // `Intersect` / `Except` / `Zip` alike. The compiler's own `for`-in path
+    // already enumerates it (`lowerIEnumerableFor`), so this arm makes the §5
+    // path agree with it.
+    //
+    // MEASURED at the base (r30-c1 @ db83b5679): sema REFUSED the very class
+    // with the false claim "which is not a sequence" (issue #9491), and no
+    // §5 lowering reached this receiver at all.
+    //
+    // The recognizer is the shared one (`sema/EnumerableElem.hpp`), so this
+    // site, sema's `linqSourceElementType` (the §5 argument-admission
+    // predicate) and sema's LINQ lambda-parameter seeding cannot drift.
+    if (sema::userEnumerableElemType(recvTy)) {
+        sema::TypeRef* userElem = nullptr;
+        llvm::Value* userArr =
+            materializeUserEnumerableToArray(recvExpr, recv, recvTy, userElem);
+        if (!userArr) return nullptr;
+        elemRef = userElem;
+        llvm::Type* et = lowerTypeRef(resolveTypeParamRef(userElem));
+        if (!et) et = i32();
+        int64_t esz = lazyElemSize(et, module_->getDataLayout());
+        // A `string` element is a §28.11 runtime-managed reference: the
+        // materialize took a +1 on it, so the lazy source OWNS it and
+        // releases it at its dispose (`bz_lazy_from_owned_str_dict_array`
+        // releases the element at slot offset 0 — for an `Array<string>` that
+        // IS the string). Every other element type is an inline value or a
+        // borrow, and the plain owning-array wrap is right for it.
+        const sema::TypeRef* strRef = resolveTypeParamRef(userElem);
+        const bool strElem =
+            strRef && strRef->kind == sema::TypeRef::Kind::Primitive &&
+            strRef->primitive == sema::PrimitiveType::String;
+        auto* ownFn = declareC(strElem ? "bz_lazy_from_owned_str_dict_array"
+                                        : "bz_lazy_from_owned_array",
+                               ptrTy(), {ptrTy(), i64()});
+        return builder_.CreateCall(ownFn, {userArr, builder_.getInt64(esz)},
+                                   "lazy.userenum");
+    }
     // issue #389 / stdlib §5 / §4.10: a dict-backed Set<T> is IEnumerable<T>
     // (Set: ICollection<T>: IEnumerable<T>) but its backing pointer is a
     // bz_dict_t*, not a bz_array_t* — wrap it via the Set lazy source, which
@@ -3838,8 +4039,20 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
     bool revRecv = (collRecv || llRecv) &&
                    common::isLazyReverseDirectReceiverHead(
                        builtinTypeName(recvTy));
+    // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class or interface that
+    // IMPLEMENTS `IEnumerable<T>` is a §5 receiver — stdlib §4.12 declares
+    // `IEnumerable<out T>` and §5's `extension IEnumerable<T>` block reaches
+    // it, so `s.Concat(a)` / `s.Where(..)` over such a class are the §5
+    // operators. The receiver is materialized by `lowerToLazyEnumerator`'s
+    // user-class arm (the same wrapper the `for`-in path drives), so the whole
+    // lazy pipeline composes uniformly over it.
+    //
+    // The recognizer is the shared one (`sema/EnumerableElem.hpp`), so this
+    // site, sema's `linqSourceElementType` and sema's LINQ
+    // lambda-parameter seeding cannot drift.
+    bool userEnumRecv = sema::userEnumerableElemType(recvTy) != nullptr;
     if (!collRecv && !lazyRecv && !llRecv && !rangeRecv && !vtRecv && !strRecv &&
-        !dictRecv && !igrpRecv && !orderedEnumRecv)
+        !dictRecv && !igrpRecv && !orderedEnumRecv && !userEnumRecv)
         return nullptr;
 
     // fix #7969 (§26.5 rules 1-2 / §26.5.1, v0.355): every arm of this

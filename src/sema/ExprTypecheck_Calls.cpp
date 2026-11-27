@@ -25,6 +25,8 @@
 #include "sema/GenericParams.hpp"   // sema::hasVariantGenericParam — §12.9 variance read from BOTH
                                    // sources (#3143; an AST-only read answers invariant for an import)
 #include "sema/GroupingElem.hpp"    // fix #8542: sema::iGroupingElemTypeRef — the ONE IGrouping
+#include "sema/EnumerableElem.hpp"  // fix #9491: sema::userEnumerableElemType — the ONE
+                                    // "user type implements IEnumerable<T>" recognizer
                                    // element-type recognizer (stdlib §5), shared with
                                    // `ExprTypecheck.cpp`'s for-in inference
 
@@ -2499,7 +2501,28 @@ static bool isLinqEnumerableReceiver(const TypeRef* recvTy) {
     // A USER's own type (a class or an interface) is not §5's surface:
     // the built-in generic interfaces carry NO TypeSymbol (§2.5 / #495),
     // so `declaration` is null for the built-ins and set for the user's.
-    if (recvTy->declaration) return false;
+    //
+    // fix #9491 (stdlib §5 / §4.12, v0.360): EXCEPT a user type that
+    // CONFORMS to the builtin `IEnumerable<T>` — stdlib §4.12 declares
+    // `public interface IEnumerable<out T>` and stdlib §5 declares the
+    // `public extension IEnumerable<T>` block over it, so a class declaring
+    // `: IEnumerable<int>` is a §5 receiver (spec §14.2 *Interface
+    // conformance*). The answer is the shared recognizer's — the same one
+    // `linqSourceElementType` and codegen's §5 source materializer read —
+    // so the §5 `other`-argument machinery (the #8450 collection-literal
+    // refusal and the #9451 element-type check) sees the SAME element type
+    // for a user receiver as for an `IEnumerable<T>` annotation.
+    //
+    // The BUILTIN heads that carry a declaration (`Range<T>`,
+    // `FrozenArray<T>`) are excluded: each has its own §5 arm, and their
+    // conformance is a builtin-interface fact rather than a user declaration.
+    if (recvTy->declaration) {
+        if (recvTy->declaration->moduleName.empty() &&
+            (recvTy->declaration->name == "Range" ||
+             recvTy->declaration->name == "FrozenArray"))
+            return false;
+        return userEnumerableElemType(recvTy) != nullptr;
+    }
     const std::string_view head =
         recvTy->aliasResolvedHead.empty()
             ? recvTy->headName()
@@ -2604,6 +2627,14 @@ static void reportLinqEnumerableLiteralArg(SemaContext& ctx,
         recvTy->primitive == PrimitiveType::String) {
         // stdlib §9.6's `String` is `IEnumerable<char>` — T = char.
         elem = ctx.primitiveTypeRef(PrimitiveType::Char);
+    } else if (recvTy->declaration) {
+        // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class that
+        // IMPLEMENTS `IEnumerable<T>` carries its element type at NO
+        // generic argument of its own — it is the `T` of the interface it
+        // implements, read by the shared recognizer (the same answer the
+        // §5 argument-admission predicate and codegen's §5 source
+        // materializer read).
+        elem = userEnumerableElemType(recvTy);
     } else {
         elem = recvTy->genericArgs.empty() ? nullptr : recvTy->genericArgs[0];
     }
@@ -16789,6 +16820,49 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                      (!recvTy->declaration &&
                       (recvTy->headName() == "IList" ||
                        recvTy->headName() == "IReadOnlyList")));
+                // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class or
+                // interface that IMPLEMENTS the builtin `IEnumerable<T>` is a
+                // §5 RECEIVER — the same surface the `IEnumerable<T>`
+                // annotation reaches.
+                //
+                // stdlib §4.12 declares `public interface IEnumerable<out T>`
+                // and stdlib §5 declares the `public extension IEnumerable<T>`
+                // block whose members are `Concat(other: IEnumerable<T>)`,
+                // `Zip<U, R>(other: IEnumerable<U>, combine)`, `Union` /
+                // `Intersect` / `Except(other: IEnumerable<T>)` and the whole
+                // element-access / aggregation surface. A class that declares
+                // `: IEnumerable<int>` therefore CONFORMS to §5's block
+                // (spec §14.2 *Interface conformance*), so `s.Concat(a)` /
+                // `s.Count()` on it are §5 calls, not unknown members.
+                //
+                // MEASURED at the base (r30-c1 @ db83b5679): the receiver
+                // half of issue #9491 was refused with "no member `Concat` on
+                // type `Source` (§11.3, §12.1)" — the member-lookup catch-all
+                // — because a user type carries a `declaration` and was
+                // excluded from `isLinqEnumerableReceiver` outright.
+                //
+                // The ELEMENT type comes from the ONE shared recognizer
+                // (`sema/EnumerableElem.hpp`'s `userEnumerableElemType`) — the
+                // same answer the §5 ARGUMENT-admission predicate reads
+                // (`checkLinqEnumerableOtherArg` via `linqSourceElementType`)
+                // and codegen's §5 source materializer sizes its array by — so
+                // the receiver half and the argument half cannot disagree
+                // about what a user `IEnumerable<T>` class IS.
+                //
+                // The BUILTIN heads that carry a declaration (`Range<T>`,
+                // `FrozenArray<T>`) are EXCLUDED: each has its own §5 arm
+                // (the lazy/Range arm above and the concrete-collection arm
+                // below), and their conformance is a builtin-interface fact
+                // rather than a user declaration — admitting them here would
+                // type the same call twice.
+                TypeRef* userEnumElem = nullptr;
+                if (recvTy && recvTy->kind == TypeRef::Kind::Named &&
+                    recvTy->declaration &&
+                    !(recvTy->declaration->moduleName.empty() &&
+                      (recvTy->declaration->name == "Range" ||
+                       recvTy->declaration->name == "FrozenArray")))
+                    userEnumElem = userEnumerableElemType(recvTy);
+                const bool userEnumRecv = userEnumElem != nullptr;
                 // fix-forward #7544 (silent-acceptance inversion): codegen
                 // lowers only a CLOSED set of §5 operators on a borrowing
                 // `IList<T>` / `IReadOnlyList<T>` receiver (the array-backed
@@ -16864,8 +16938,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         listIfaceSkip = true;
                     }
                 }
-                if (ienumRecv && !listIfaceSkip) {
-                    TypeRef* srcElem2 = recvTy->genericArgs[0];
+                if ((ienumRecv || userEnumRecv) && !listIfaceSkip) {
+                    // fix #9491 (stdlib §5 / §4.12, v0.360): the source
+                    // element type of a §5 receiver. The `IEnumerable<T>`
+                    // annotation carries it at `genericArgs[0]`; a USER class
+                    // that implements `IEnumerable<T>` carries NO generic
+                    // argument of its own — its element type is the `T` of the
+                    // interface it implements, read by the shared recognizer.
+                    TypeRef* srcElem2 = ienumRecv ? recvTy->genericArgs[0]
+                                                  : userEnumElem;
                     // fix #3331 (C5, stdlib §5 + proposal 0116 D9): the
                     // unspecialized-extension `this`-typed receiver carries
                     // the block's type-parameter T as `srcElem2`. When T is
@@ -16911,9 +16992,21 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // builtin-interface list), so a receiver that HAS a
                     // declaration is the user's, and the stdlib §1 register
                     // says nothing about it.
-                    if (!recvTy->declaration &&
+                    //
+                    // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class
+                    // that IMPLEMENTS `IEnumerable<T>` is a §5 receiver, and
+                    // the `*OrNull` tier forms its `T?` at the ELEMENT type —
+                    // the same position the `IEnumerable<T>` annotation forms
+                    // it at. The user class carries no generic argument of
+                    // its own, so the position is read from the shared
+                    // recognizer's element type; the clause names the user's
+                    // own head ("a `Source` of an inline array").
+                    const TypeRef* orNullFormedAt =
+                        userEnumRecv ? userEnumElem
+                                      : nullableOrNullFormedTypeArg(recvTy, m);
+                    if ((userEnumRecv || !recvTy->declaration) &&
                         reportOrNullInlineArrayDiag(
-                            ctx_, nullableOrNullFormedTypeArg(recvTy, m), m,
+                            ctx_, orNullFormedAt, m,
                             orNullElementClause(recvTy->headName()),
                             ce.span.begin))
                         ;  // §15.1 rejection reported; skip typing
@@ -36530,8 +36623,7 @@ TypeRef* ExprTC::linqSourceElementType(TypeRef* recvTy) {
     if (recvTy->kind == TypeRef::Kind::Primitive &&
         recvTy->primitive == PrimitiveType::String)
         return ctx_.primitiveTypeRef(PrimitiveType::Char);
-    if (recvTy->kind != TypeRef::Kind::Named ||
-        recvTy->genericArgs.empty() || !recvTy->genericArgs[0])
+    if (recvTy->kind != TypeRef::Kind::Named)
         return nullptr;
     // fix #8542 (stdlib §5 / spec §27.4, v0.359): an `IGrouping<TKey, T>`
     // receiver's LINQ element type is T — the SECOND generic argument. §5
@@ -36552,6 +36644,40 @@ TypeRef* ExprTC::linqSourceElementType(TypeRef* recvTy) {
     // exception below already had to admit.
     if (TypeRef* grpElem = iGroupingElemTypeRef(recvTy))
         return grpElem;
+    // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class or interface that
+    // IMPLEMENTS the builtin `IEnumerable<T>` IS a §5 source, and its ELEMENT
+    // type is T. stdlib §4.12 declares `IEnumerable<out T>` and stdlib §5
+    // declares the `extension IEnumerable<T>` block, so a class implementing
+    // `IEnumerable<int>` is a SEQUENCE OF `int` — as the §5 `other` argument
+    // and as the §5 receiver alike — and the compiler's own `for`-in
+    // machinery already enumerates it (codegen's `lowerIEnumerableFor`).
+    //
+    // MEASURED at the base (r30-c1 @ db83b5679): this site answered null for
+    // such a class, so the §5 argument-admission predicate
+    // (`checkLinqEnumerableOtherArg`) read "not a sequence" and REFUSED the
+    // argument with that false claim — "the argument to `Concat` has type
+    // `Source`, which is not a sequence" (issue #9491).
+    //
+    // The recognizer is the shared one (`sema/EnumerableElem.hpp`), so this
+    // site, the §5 argument-admission predicate, the LINQ lambda-parameter
+    // seeding (`linqLambdaElementType`) and codegen's §5 source materialiser
+    // cannot drift — they are the SAME question ("what is the element type of
+    // this enumerable-shaped TypeRef?").
+    //
+    // The USER branch is read BEFORE the `genericArgs[0]` guard below,
+    // because a user class carries NO generic arguments of its own — its
+    // element type comes from the `IEnumerable<T>` it implements, not from
+    // its own argument list.
+    if (recvTy->declaration) {
+        // `Range<T>` keeps its own answer (issue #775): the builtin Range
+        // class declaration carries the element at genericArgs[0].
+        if (recvTy->declaration->name == "Range" &&
+            !recvTy->genericArgs.empty() && recvTy->genericArgs[0])
+            return recvTy->genericArgs[0];
+        return userEnumerableElemType(recvTy);
+    }
+    if (recvTy->genericArgs.empty() || !recvTy->genericArgs[0])
+        return nullptr;
     // A collection (Array/Set/… — Named with astNode, no declaration) or a lazy
     // IEnumerable sentinel (Named with neither). Either carries the element
     // type as genericArgs[0]. A user class/interface (has declaration) is not
@@ -36621,8 +36747,6 @@ TypeRef* ExprTC::linqSourceElementType(TypeRef* recvTy) {
     // The refusal the user reads is stdlib §4.9's own (the `.` spelling's
     // `OwningDictionary` block), not a diagnostic that names the KEY type.
     if (concreteCollectionReceiverHead(recvTy) == "OwningDictionary")
-        return nullptr;
-    if (recvTy->declaration && recvTy->declaration->name != "Range")
         return nullptr;
     return recvTy->genericArgs[0];
 }
@@ -49884,9 +50008,47 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
             }
             return;
         }
+        // fix #9491 (stdlib §5 / §4.12, v0.360): a USER class or interface
+        // that IMPLEMENTS the builtin `IEnumerable<T>` carries stdlib §5's
+        // OPERATOR surface — stdlib §4.12 declares `public interface
+        // IEnumerable<out T>` and stdlib §5 declares the `public extension
+        // IEnumerable<T>` block over it, so a class declaring
+        // `: IEnumerable<int>` CONFORMS to that block (spec §14.2 *Interface
+        // conformance*). `s.Concat(other)` / `s.Count()` / `s.Where(..)` on
+        // such a class are §5 CALLS, not unknown members.
+        //
+        // MEASURED at the base (r30-c1 @ db83b5679): the receiver half of
+        // issue #9491 was refused here with "no member `Concat` on type
+        // `Source` (§11.3, §12.1)" — the §11.3 / §12.1 unknown-member
+        // catch-all, which fires for every member of a KNOWN-COMPLETE user
+        // type that the member walk did not find.
+        //
+        // The recognizer is the shared one (`sema/EnumerableElem.hpp`'s
+        // `userEnumerableElemType`) — the same answer the §5
+        // argument-admission predicate reads and codegen's §5 source
+        // materializer sizes its array by — so the receiver half and the
+        // argument half cannot disagree about what a user `IEnumerable<T>`
+        // class IS. The §5 CALL is then typed by `typeCall`'s user-class
+        // receiver arm.
+        //
+        // The gate is narrow: only a DOCUMENTED stdlib §5 operator NAME
+        // (`isDocumentedStdlibLinqOperatorName` — the §5 name set read from
+        // the same table the §5 arity gate reads) is exempted, and only on a
+        // receiver that actually implements `IEnumerable<T>`. Every other
+        // member name on such a class is still refused here — a user class
+        // that implements `IEnumerable<int>` does NOT gain `Foo()`.
+        bool isStdlibLinqOperatorOnEnumerableUserType = false;
+        if (knownCompleteUserType && isDocumentedStdlibLinqOperatorName(mm)) {
+            if (ma.target) {
+                if (TypeRef* recvTyForGate = ctx_.exprType(*ma.target))
+                    isStdlibLinqOperatorOnEnumerableUserType =
+                        userEnumerableElemType(recvTyForGate) != nullptr;
+            }
+        }
         if (knownCompleteUserType && !isUniversalObjectMember &&
                 !isBuiltinExInheritedMember &&
-                !isSerializationSynthesizedMember) {
+                !isSerializationSynthesizedMember &&
+                !isStdlibLinqOperatorOnEnumerableUserType) {
             // #1307 / #2496: a degenerate-callee MemberAccessExpr can carry a
             // zero span (the parser synthesizes `Type<args>.Member` without a
             // usable span on the access itself); fall back to the target's span

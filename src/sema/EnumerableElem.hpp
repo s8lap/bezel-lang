@@ -1,0 +1,149 @@
+#pragma once
+
+// stdlib §5 / §4.12 (v0.360): the ELEMENT type of a USER class or interface
+// that IMPLEMENTS the builtin `IEnumerable<T>`.
+//
+// stdlib §4.12 declares `public interface IEnumerable<out T>`, and stdlib §5
+// declares the `public extension IEnumerable<T>` block whose members are
+// `Concat(other: IEnumerable<T>)`, `Zip<U, R>(other: IEnumerable<U>, …)`,
+// `Union(other: IEnumerable<T>)`, `Intersect(other: IEnumerable<T>)` and
+// `Except(other: IEnumerable<T>)`. A user type that implements
+// `IEnumerable<int>` is therefore a SEQUENCE OF `int` — as the §5 `other`
+// argument and as the §5 receiver alike — and the compiler's own `for`-in
+// machinery already treats it as iterable (codegen's `lowerIEnumerableFor`).
+//
+// WHY THIS PREDICATE IS SHARED. Two layers ask the SAME question — "is this
+// user type an `IEnumerable<T>`, and what is T?" — and must answer it
+// identically:
+//
+//   * sema — `ExprTypecheck_Calls.cpp`'s `linqSourceElementType`, the ONE
+//     element-type answer the §5 argument-admission predicate
+//     (`checkLinqEnumerableOtherArg`) and the LINQ lambda-parameter seeding
+//     (`linqLambdaElementType`) both read;
+//   * codegen — `LlvmBackend_Calls3.cpp`'s §5 source materialiser, which
+//     sizes the materialized element array by T.
+//
+// Spelling the recognizer twice is how those two drift, and #9491 is that
+// drift MEASURED: sema answered "not a sequence" for a user `IEnumerable<int>`
+// class, so §5's `Concat` / `Union` / `Zip` refused the very class the
+// compiler's `for`-in path already enumerated.
+//
+// THE WALK. A user type's conformance to a builtin interface is recorded
+// NOMINALLY (spec §14.2 *Interface conformance*): the class lists the
+// interface among its declared bases. A builtin base carries NO user
+// `TypeSymbol`, so it is not in `baseTypes`/`baseTypeRefs` — it is in the
+// side list `nonSymbolBaseRefsOf` (Symbol.hpp's own note names `IEnumerable<T>`
+// as one of its members), and a USER base (a class or an interface extending
+// `IEnumerable<T>`) is in `baseTypeRefs`. The walk therefore reads BOTH
+// lists, at every level, until it reaches the builtin `IEnumerable<T>`.
+//
+// The element type T is read at the level where the `IEnumerable<T>` base
+// sits, and that level's OWN instantiation arguments are applied to it
+// (spec §14.1): a generic base `Base<T>: IEnumerable<T>` reached as
+// `Base<int>` yields the element `int`, not the parameter `T`.
+
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "sema/BuiltinInterfaceAncestors.hpp"  // namedTypeSimpleName
+#include "sema/Symbol.hpp"                    // TypeSymbol, nonSymbolBaseRefsOf
+#include "sema/TypeRef.hpp"
+
+namespace bezel::sema {
+
+// The ELEMENT type T of `rt` when `rt` is a USER class or interface that
+// implements the builtin `IEnumerable<T>`; nullptr for every other type —
+// including a builtin collection (whose element is at `genericArgs[0]`, read
+// by its own path) and a USER's own type named `IEnumerable` (a real user
+// type carries a `declaration`, and the builtin interface carries none).
+//
+// `rt` must be a Named TypeRef WITH a declaration: the caller has already
+// decided the type is a user type. The answer is the element type as
+// declared, or nullptr when the conformance is absent, when the element is a
+// type parameter this walk cannot resolve to a concrete type, or when the
+// base closure cannot be walked to an answer.
+//
+// `rt` is taken by CONST pointer: the walk only READS the type (a user
+// type's base closure), and the callers hold the receiver's type in a
+// `const TypeRef*` half the time.
+inline TypeRef* userEnumerableElemType(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named || !rt->declaration)
+        return nullptr;
+
+    // One walk LEVEL: a type in the base closure, plus the instantiation
+    // arguments of the type that NAMED it (keyed by the named type's own
+    // parameter names — spec §14.1), which substitute a bare type parameter
+    // in the level's own bases.
+    struct Level {
+        const TypeRef* ref = nullptr;
+        std::unordered_map<std::string_view, TypeRef*> subst;
+    };
+
+    std::vector<Level> frontier;
+    frontier.push_back({rt, {}});
+    std::unordered_set<const TypeSymbol*> seen;
+    const std::size_t kMaxLevels = 512;  // defensive bound; base sets are shallow
+
+    while (!frontier.empty() && seen.size() < kMaxLevels) {
+        Level lvl = frontier.back();
+        frontier.pop_back();
+        const TypeRef* cur = lvl.ref;
+        if (!cur || cur->kind != TypeRef::Kind::Named) continue;
+
+        // A BUILTIN node (no user TypeSymbol): the builtin `IEnumerable<T>`
+        // is the one that answers the question. Every other builtin base is
+        // a collection head, which is not a user type's `IEnumerable`
+        // conformance.
+        if (!cur->declaration) {
+            if (namedTypeSimpleName(cur) != "IEnumerable") continue;
+            if (cur->genericArgs.size() != 1 || !cur->genericArgs[0])
+                return nullptr;
+            // The element may be a bare type parameter of the level that
+            // named this base — resolve it through that level's
+            // instantiation arguments (spec §14.1).
+            TypeRef* elem = cur->genericArgs[0];
+            if (elem->kind == TypeRef::Kind::Named && !elem->declaration) {
+                auto it = lvl.subst.find(namedTypeSimpleName(elem));
+                if (it == lvl.subst.end()) return nullptr;  // unresolvable
+                elem = it->second;
+            }
+            return elem;
+        }
+
+        const TypeSymbol* ts = cur->declaration;
+        if (!seen.insert(ts).second) continue;
+
+        // The instantiation arguments of THIS level, keyed by its own
+        // parameter names (spec §14.1).
+        std::unordered_map<std::string_view, TypeRef*> subst;
+        for (std::size_t i = 0;
+             i < ts->genericParams.size() && i < cur->genericArgs.size(); ++i) {
+            Symbol* gp = ts->genericParams[i];
+            TypeRef* ga = cur->genericArgs[i];
+            if (gp && ga) subst[gp->name] = ga;
+        }
+
+        auto push = [&](TypeRef* base) {
+            if (!base || base->kind != TypeRef::Kind::Named) return;
+            // A base that is a bare type parameter cannot be walked.
+            if (!base->declaration && base->genericArgs.empty() &&
+                namedTypeSimpleName(base) == "IEnumerable")
+                return;  // `IEnumerable` with no argument: not a sequence
+            frontier.push_back({base, subst});
+        };
+        // The USER bases (a class, or an interface extending `IEnumerable<T>`)
+        // — `baseTypeRefs` (Symbol.hpp: parallel to `baseTypes`, carrying the
+        // generic args).
+        for (TypeRef* b : ts->baseTypeRefs) push(b);
+        // The BUILTIN bases — `nonSymbolBaseRefsOf` (Symbol.hpp's own note:
+        // "the compiler-provided interfaces (ISerializable, IDeserializable,
+        // IFormattable, `IEnumerable<T>` and the rest of the §4 collection
+        // family)").
+        for (TypeRef* b : nonSymbolBaseRefsOf(ts)) push(b);
+    }
+    return nullptr;
+}
+
+}  // namespace bezel::sema
