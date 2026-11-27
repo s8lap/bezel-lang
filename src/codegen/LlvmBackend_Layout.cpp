@@ -7124,6 +7124,36 @@ bool storeValueReadsSlot(llvm::StoreInst* si, llvm::Value* slot) {
 }
 }  // namespace
 
+// fix #9569 (§27.5 / §28.9, v0.360): `bz_cell_born` for the refcounted cells.
+// See `cellHolderAllocs_` (LlvmBackend_impl.hpp) and the #9569 note above
+// `g_cell_rc` (bezel_runtime_refcounting.cpp) for the false over-release it
+// prevents.
+void Emitter::emitCellBornAfter(llvm::Instruction* cellAlloc) {
+    llvm::IRBuilder<> b(cellAlloc->getParent(),
+                        std::next(cellAlloc->getIterator()));
+    b.SetCurrentDebugLocation(cellAlloc->getDebugLoc());
+    b.CreateCall(declareC("bz_cell_born", llvm::Type::getVoidTy(llvm_),
+                          {ptrTy()}),
+                 {cellAlloc});
+}
+
+void Emitter::noteCellHolderAlloc(llvm::AllocaInst* holder,
+                                  llvm::Value* cell) {
+    auto* inst = llvm::dyn_cast_or_null<llvm::Instruction>(cell);
+    if (!holder || !inst) return;
+    cellHolderAllocs_[holder].emplace_back(inst);
+    if (cellBornHolders_.count(holder)) emitCellBornAfter(inst);
+}
+
+void Emitter::markCellHolderBorn(llvm::AllocaInst* holder) {
+    if (!holder || !cellBornHolders_.insert(holder).second) return;
+    auto it = cellHolderAllocs_.find(holder);
+    if (it == cellHolderAllocs_.end()) return;
+    for (const llvm::WeakVH& vh : it->second)
+        if (auto* inst = llvm::dyn_cast_or_null<llvm::Instruction>(vh))
+            emitCellBornAfter(inst);
+}
+
 
 // §27.5: promote a local/param slot to a shared heap cell so that the
 // enclosing function and any capturing closure access the same storage.
@@ -7206,6 +7236,7 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
             i64());
         llvm::Value* cell = builder_.CreateCall(
             callocFn(), {builder_.getInt64(1), cellSize});
+        noteCellHolderAlloc(newSlot, cell);  // fix #9569
         // Read the original slot's value (tracked in cellVarSyncSlot_) to
         // initialise the cell. If the sync entry is missing for any reason,
         // the cell stays at its calloc zero (the safe default for a value
@@ -7339,6 +7370,7 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         // LeakSanitizer row quoted at that site.
         newSlot = prevHolder ? prevHolder : entryAlloca(ptrTy());
         builder_.CreateStore(cell, newSlot);
+        noteCellHolderAlloc(newSlot, cell);  // fix #9569
         cellVars_[newSlot] = valTy;
         // fix #3484: the fresh path stores unconditionally, so the holder is
         // non-null from here on through this block. The block is recorded so
@@ -7421,6 +7453,7 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
     builder_.CreateStore(cur, cell);
     emitCellSeedRetain(slot, cur);  // fix #9025: see cellSeedRetainSlots_
     builder_.CreateStore(cell, newSlot);
+    noteCellHolderAlloc(newSlot, cell);  // fix #9569
     builder_.CreateBr(doneBB);
 
     // Done: cell ptr is in *newSlot.

@@ -2581,6 +2581,26 @@ private:
     // `refcountedCellDecls_`, it is a property of the CELL, not of the body
     // being analysed, and the holder alloca it names belongs to one body.
     std::unordered_set<llvm::AllocaInst*> refcountedCellSlots_;
+    // fix #9569 (§27.5 / §28.9, v0.360): every cell `calloc` `boxLocalSlot`
+    // emitted for a holder (`cellHolderAllocs_`), and the holders whose cells
+    // are refcounted (`cellBornHolders_`, set where the frame's
+    // `Disposal::cellRelease` is registered). Each such calloc is followed by
+    // `bz_cell_born`, which clears the tombstone a dead cell left at the
+    // recycled address — without it the frame's release of a cell that no env
+    // retained on this path (a `for` variable's per-iteration cell, captured
+    // on one arm of a conditional only) read the old cell's tombstone as an
+    // over-release and aborted. The calloc may be emitted before the holder is
+    // classed (the loop body's entry) or after it (a second capture site's
+    // guarded re-alloc); `markCellHolderBorn` covers the first,
+    // `noteCellHolderAlloc` the second. Weak handles, so a calloc a later
+    // cleanup erased is skipped. A `bz_cell_born` on a cell that is never
+    // retained is harmless: it only ever drops a tombstone.
+    std::unordered_map<llvm::AllocaInst*, std::vector<llvm::WeakVH>>
+        cellHolderAllocs_;
+    std::unordered_set<llvm::AllocaInst*> cellBornHolders_;
+    void noteCellHolderAlloc(llvm::AllocaInst* holder, llvm::Value* cell);
+    void markCellHolderBorn(llvm::AllocaInst* holder);
+    void emitCellBornAfter(llvm::Instruction* cellAlloc);
     // CG6: emitted LLVM function for each static method symbol.
     // fix #3550 (§23.3 / §23.4 / §30.5 / §28.4, v0.286): MapVector, NOT
     // unordered_map. The NestedBodyScope comment (LlvmBackend_Assign.cpp ~4665)

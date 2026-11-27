@@ -1760,8 +1760,17 @@ void bz_closure_release(void* c);
 // a dead cell's address constantly), and a bounded ring evicts old tombstones
 // so a correct program's table does not grow. See the block comment above
 // `g_cell_rc` in bezel_runtime_refcounting.cpp for the full argument.
+//
+// fix #9569 (§27.5 / §28.9, v0.360): `bz_cell_born` is emitted right after the
+// `calloc` of a cell whose holder codegen has classed as refcounted. It clears
+// a tombstone a DEAD cell left at the recycled address, so the frame's release
+// of a NEW cell that no env retained on this path (a per-iteration cell boxed
+// at the loop body's entry, captured on a conditional path only) takes the
+// "never tracked" arm instead of reading the old cell's tombstone as an
+// over-release. null is a no-op.
 void bz_cell_retain(void* cell);
 void bz_cell_release(void* cell);
+void bz_cell_born(void* cell);
 // #4475 (§28.2): closure-as-object use-after-dispose guard. Set/read the
 // per-instance disposed flag (offset 40, see layout above). bz_closure_mark_disposed
 // is idempotent (subsequent calls no-op). bz_closure_is_disposed returns 0 for

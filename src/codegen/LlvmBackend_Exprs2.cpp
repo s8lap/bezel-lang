@@ -2797,6 +2797,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 ce.retainCellInEnv = true;
                 refcountedCellDecls_.insert(pkey);
                 if (pInDeclaringFrame) {
+                    // fix #9569 (§27.5 / §28.9, v0.360): every calloc of this
+                    // holder's cell is followed by `bz_cell_born` — see
+                    // `cellHolderAllocs_`.
+                    markCellHolderBorn(newSlot);
                     bool alreadyRegistered = false;
                     for (const auto& existing : disposeStack_[pOwnerIdx])
                         if (existing.slot == newSlot && existing.cellRelease) {
@@ -4221,6 +4225,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // method re-lowered per specialization re-registers in each
                 // specialization's own frame, which is why this is keyed on the
                 // holder and not on `refcountedCellDecls_`.
+                //
+                // fix #9569 (§27.5 / §28.9, v0.360): the frame's release can
+                // run on a path where no env retained the cell (a `for`
+                // variable's per-iteration cell is boxed at the body's entry,
+                // its capture may sit on one arm of a conditional), so every
+                // calloc of this holder's cell is followed by `bz_cell_born`,
+                // which clears a dead cell's tombstone at a recycled address —
+                // see `cellHolderAllocs_`.
+                markCellHolderBorn(newSlot);
                 bool alreadyRegistered = false;
                 for (const auto& existing : disposeStack_[ownerIdx])
                     if (existing.slot == newSlot && existing.cellRelease) {

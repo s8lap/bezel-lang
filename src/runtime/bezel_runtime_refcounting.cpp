@@ -1327,6 +1327,27 @@ extern "C" int8_t bz_cd_may_free(void* obj) {
 // (per-iteration cell, one cell shared by N envs, env outliving its frame):
 // 504 releases, of which 0 took the untracked arm. The untracked arm is kept
 // exactly as it was for the cells that legitimately never enter the table.
+//
+// fix #9569 (§27.5 / §28.9, v0.360): THAT PREMISE IS FALSE for one shape, and
+// the abort above was a false positive on a correct program. A `for` loop
+// variable's per-iteration cell is boxed at the loop BODY's entry
+// (`boxLocalSlot`'s fresh-each-iteration path), not at the capture site, so
+// when the capturing lambda sits on a CONDITIONAL path (one arm of an
+// if-expression), an iteration that takes the other arm allocates a cell, never
+// retains it, and still runs the frame's `Disposal::cellRelease`. MEASURED
+// (gdb on #9569's repro): iteration 0 retains cell A and releases it twice
+// (env, frame) -> tombstone; iteration 1's never-retained cell lands on A's
+// address and its single frame release hit the tombstone -> rc 134. Under
+// AddressSanitizer the allocator's quarantine never recycles A, so the
+// sanitized oracle cannot see it (`ASAN_OPTIONS=quarantine_size_mb=0` makes
+// the ASan build abort the same way).
+//
+// The fix keeps the detection and restores the premise: codegen emits
+// `bz_cell_born` right after every `calloc` of a cell whose holder is classed
+// as refcounted (`Emitter::markCellHolderBorn`), and that clears a tombstone at
+// the recycled address. A never-retained new cell then finds no entry and takes
+// the untracked arm, exactly as a never-recycled one does, while a release past
+// a LIVE cell's last drop still finds its tombstone.
 // ---------------------------------------------------------------------------
 static std::unordered_map<void*, int64_t> g_cell_rc;
 static std::mutex                         g_cell_rc_mtx;
@@ -1366,6 +1387,18 @@ extern "C" void bz_cell_retain(void* cell) {
     // address, not a dead cell coming back — re-arm at frame + this env.
     else if (it->second == BZ_CELL_TOMBSTONE) it->second = 2;
     else ++it->second;
+}
+
+// fix #9569 (§27.5 / §28.9, v0.360): a NEW cell at `cell`'s address. A
+// tombstone there belongs to a dead cell this address used to hold, not to
+// this one, so it is dropped; a live count cannot be there (calloc never hands
+// out a live block) and is left alone. See the #9569 note above `g_cell_rc`.
+extern "C" void bz_cell_born(void* cell) {
+    if (!cell) return;
+    std::lock_guard<std::mutex> lk(g_cell_rc_mtx);
+    auto it = g_cell_rc.find(cell);
+    if (it != g_cell_rc.end() && it->second == BZ_CELL_TOMBSTONE)
+        g_cell_rc.erase(it);
 }
 
 extern "C" void bz_cell_release(void* cell) {
