@@ -41099,9 +41099,11 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
     // fresh +1 and nothing else, on every path (the RIGHT arm never runs),
     // so the reference the consumer discharges is the producer's own, once.
     // The RIGHT arm's state is deliberately NOT consulted: it is dead code.
-    // The ONE exception is the `?.` producer read, whose value can be null —
-    // there the RIGHT arm's state IS consulted, and the join is admitted only
-    // when that arm is a producer too, so the join is +1 on every path.
+    // The exception is a LEFT producer whose value MAY BE NULL (a `?.` read,
+    // a nested `??` join, a "null or +1" conditional — fix-forward #9531,
+    // the recursive `neverNull` below): there the RIGHT arm's state IS
+    // consulted, and the join is admitted only when that arm is a producer
+    // too, so the join is +1 on every path.
     //
     // THE `null` LEFT ARM. A `null` LITERAL is §28.3.4's absorbing arm
     // (K7.5 — "a `null`-literal or bottom-typed (`throw`) arm absorbs to the
@@ -41117,17 +41119,60 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
         // `!` is the producer it wraps — and a `!`-checked value is never
         // null (it raises instead), so the RIGHT arm never runs after it.
         const ast::Expr* lhs = peelPostfixBang(bin->left.get());
+        // fix-forward #9531 (§7.7 / §28.3.4 / §28.9, v0.360): "may the LEFT
+        // arm evaluate to null?" is a RECURSIVE question, not a
+        // `NullCondMemberExpr` test of the direct arm. A +1 producer can be
+        // null in more than one spelling: the `?.` read (#8981), a nested
+        // `??` join whose both arms may be null (`n1?.EP ?? n2?.EP`,
+        // `null ?? hn?.EP`), and a producer conditional with a `null`, a
+        // nullable-borrow or a `?.` arm (#9257's "null or +1" merge). When
+        // the LEFT is null, §7.7 runs the RIGHT, and the join's value IS the
+        // RIGHT arm's — so a BORROWED right arm (`h.F`, a local `g`) would be
+        // released by the consumer as if it were +1. MEASURED on 23191a3ef:
+        // `var r := (n1?.EP ?? n2?.EP) ?? h.F;` (both receivers null) and
+        // `(null ?? hn?.EP) ?? g` abort with "refcount over-release
+        // (closure)" (plain and ASan), where the base ran clean.
+        //
+        // So a value is NEVER NULL only when it is one by construction: a
+        // `!`-checked value (§17.12 raises on null), a lambda literal, a
+        // method reference (§27.6 callocs the cell), a diverging `throw`,
+        // a conditional whose BOTH arms are never null, a `??` join with
+        // EITHER arm never null (§7.7: the join is null only when both
+        // are) — or, for any other read, a NON-NULLABLE static type. A `?.`
+        // read and a `null` literal may always be null; an unknown type is
+        // treated as "may be null" (the conservative answer: the join is
+        // then not admitted, which can leak but never over-release).
+        auto neverNull = [this](auto& self, const ast::Expr* e) -> bool {
+            if (!e) return false;
+            if (dynamic_cast<const ast::PostfixBangExpr*>(e)) return true;
+            if (dynamic_cast<const ast::LambdaExpr*>(e)) return true;
+            if (dynamic_cast<const ast::ThrowExpr*>(e)) return true;
+            if (dynamic_cast<const ast::NullLiteralExpr*>(e)) return false;
+            if (dynamic_cast<const ast::NullCondMemberExpr*>(e)) return false;
+            if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e))
+                return self(self, c->thenValue.get()) &&
+                       self(self, c->elseValue.get());
+            if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+                if (b->op == "??")
+                    return self(self, b->left.get()) ||
+                           self(self, b->right.get());
+            }
+            if (dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*e)) &&
+                (dynamic_cast<const ast::MemberAccessExpr*>(e) ||
+                 dynamic_cast<const ast::IdentifierExpr*>(e)))
+                return true;
+            const sema::TypeRef* t = ctx_.exprType(*e);
+            return t && !t->nullable;
+        };
         if (isPlusOneClosureProducer(lhs)) {
-            // The ONE producer whose value can be NULL is the `?.`
-            // safe-navigation read of an EXPRESSION-bodied function-typed
-            // property (#8981): its getter body is INLINED in the reader's
-            // frame, so the cell is minted only when the receiver is
-            // non-null, and the read yields null otherwise — so the RIGHT
-            // arm MAY run there. Admit that arm only when the RIGHT arm is a
-            // producer too, so the join is +1 on EVERY path.
-            if (dynamic_cast<const ast::NullCondMemberExpr*>(lhs))
-                return isPlusOneClosureProducer(bin->right.get());
-            return true;
+            // A LEFT producer that is never null makes the RIGHT arm dead
+            // code (§7.7), so the join is the LEFT's +1. A LEFT producer that
+            // MAY be null hands the join to the RIGHT arm on the null path:
+            // admit it only when the RIGHT arm is a producer too, so the
+            // join is "+1" (or "null or +1", which the null-safe release
+            // discharges) on EVERY path.
+            if (neverNull(neverNull, bin->left.get())) return true;
+            return isPlusOneClosureProducer(bin->right.get());
         }
         // A `null` LITERAL is the absorbing arm (K7.5 — see the header): the
         // LEFT is null, so the RIGHT always runs and the RIGHT's fresh +1 is

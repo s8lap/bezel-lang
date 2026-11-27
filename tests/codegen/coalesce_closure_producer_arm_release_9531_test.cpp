@@ -253,3 +253,131 @@ BEZEL_TEST(coalesce_closure_producer_arm_release_9531,
                            "var r: ((int) -> int)? := g1 ?? g2;"))),
                 0, "200\n");
 }
+
+// ===========================================================================
+// fix-forward #9531 — a LEFT producer that MAY BE NULL.
+//
+// The first fix admitted a `??` join as +1 when its LEFT arm was a +1
+// producer, and consulted the RIGHT arm only when that LEFT arm was a DIRECT
+// `?.` read. But a NESTED `??` join is a producer too, and it can be null:
+// `n1?.EP ?? n2?.EP` is null when both receivers are, and `null ?? hn?.EP`
+// is null when `hn` is. §7.7 (v0.360) then runs the OUTER join's RIGHT arm,
+// and the join's value IS that arm's — so a BORROWED right arm (a field
+// read `h.F`, a local `g`) was released by the consumer as if it were +1.
+// §28.9 (v0.360) gives every reference back exactly once, so the borrow's
+// owner then released it a second time: "refcount over-release (closure)",
+// an abort, deterministically, in plain AND ASan AOT.
+//
+// MEASURED on 23191a3ef (the first fix, 200 iterations): both programs below
+// exit 134 with "bezel: fatal: refcount over-release (closure) — two releases
+// for one reference; terminating per §28.9". On the base (no `??` arm) both
+// ran clean. With the fix-forward ("may the LEFT be null?" is answered
+// recursively, and a may-be-null LEFT requires a producer RIGHT) both run
+// clean again.
+// ===========================================================================
+
+// A class with an EXPRESSION-bodied function-typed property `EP` (its `?.`
+// read mints a fresh cell only when the receiver is non-null, #8981) and a
+// function-typed FIELD `F` (a read of it is a BORROW of the object's own
+// reference).
+namespace {
+
+const char* kHxClass = R"BZL(
+module M;
+public class Hx
+  public property EP: (int) -> int => lambda(x: int) => x + 2;
+  public F: (int) -> int;
+  public constructor() F := lambda(x: int): int => x + 100; end constructor;
+end Hx;
+public class Program
+  static method P(i: int): int => i;
+  static method G(i: int): int => i + 1;
+  static method H(i: int): int => i + 2;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      using var h := new Hx();
+)BZL";
+
+const char* kLoopEnd = R"BZL(
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+}  // namespace
+
+// ===========================================================================
+// ROW 5 — the reviewer's a25: a nested join of two `?.` reads, BOTH receivers
+// null, then a BORROWED field read. The inner join is null, so the outer
+// join's value is `h.F` — `h`'s own reference, which the local `r` must NOT
+// release. `h.F(1)` = 101, so the program prints 200 x 101 = 20200.
+//
+// RED on 23191a3ef (exit 134, refcount over-release). GREEN on the base and
+// with the fix-forward.
+// ===========================================================================
+BEZEL_TEST(coalesce_closure_producer_arm_release_9531,
+           ff_nested_null_safenav_join_then_borrowed_field_is_not_released_spec_7_7) {
+    expectClean(runAotChecked(std::string(kHxClass) +
+                              "      var n1: Hx? := null; var n2: Hx? := null;\n"
+                              "      var r := (n1?.EP ?? n2?.EP) ?? h.F; t := t + r(1);" +
+                              kLoopEnd),
+                0, "20200\n");
+}
+
+// ===========================================================================
+// ROW 6 — the reviewer's a14: `(null ?? hn?.EP) ?? g` with `hn` null and `g`
+// a BORROWED function-typed local. The inner join (`null` absorbing to the
+// `?.` read) is null, so the outer join's value is `g` — `g`'s own reference.
+// `G(1)` = 2, so the program prints 200 x 2 = 400.
+//
+// RED on 23191a3ef (exit 134, refcount over-release). GREEN on the base and
+// with the fix-forward.
+// ===========================================================================
+BEZEL_TEST(coalesce_closure_producer_arm_release_9531,
+           ff_null_absorbing_join_then_borrowed_local_is_not_released_spec_7_7) {
+    expectClean(runAotChecked(std::string(kHxClass) +
+                              "      var hn: Hx? := null; var g: ((int) -> int)? := G;\n"
+                              "      var r: ((int) -> int)? := (null ?? hn?.EP) ?? g; t := t + r!(1);" +
+                              kLoopEnd),
+                0, "400\n");
+}
+
+// ===========================================================================
+// ROW 7 — the "null or +1" producer CONDITIONAL on the left: `if c then P else
+// null` is #9257's mixed merge, a producer whose value is null when `c` is
+// false. With `c` false on every iteration the outer join's value is the
+// BORROWED field read `h.F`, which must not be released. Prints 20200.
+//
+// RED on 23191a3ef (exit 134, refcount over-release). GREEN on the base and
+// with the fix-forward.
+// ===========================================================================
+BEZEL_TEST(coalesce_closure_producer_arm_release_9531,
+           ff_null_or_producer_conditional_then_borrowed_field_is_not_released_spec_7_7) {
+    expectClean(runAotChecked(std::string(kHxClass) +
+                              "      var c := i < 0;\n"
+                              "      var r: ((int) -> int)? := (if c then P else null) ?? h.F; t := t + r!(1);" +
+                              kLoopEnd),
+                0, "20200\n");
+}
+
+// ===========================================================================
+// ROW 8 — the NESTED PRODUCER join stays a producer: `(P ?? G) ?? H`. The
+// inner join's LEFT is a method reference, which is never null (§27.6
+// callocs the cell), so the inner join is never null either and the outer
+// join is the inner's +1 — the fix-forward must not demote it (the
+// over-conservative fix this row catches would leak `P`'s cell again).
+// `P(1)` = 1, so the program prints 200.
+//
+// RED on the base (12800 B / 200 allocations leaked). GREEN on 23191a3ef and
+// with the fix-forward.
+// ===========================================================================
+BEZEL_TEST(coalesce_closure_producer_arm_release_9531,
+           ff_nested_producer_join_stays_a_producer_spec_28_3_4) {
+    expectClean(runAotChecked(std::string(kHxClass) +
+                              "      var r: ((int) -> int)? := (P ?? G) ?? H; t := t + r!(1);" +
+                              kLoopEnd),
+                0, "200\n");
+}
