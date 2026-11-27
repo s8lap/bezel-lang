@@ -143,3 +143,141 @@ BEZEL_TEST(stream_shape_ff_1394_7_1, stream_receiver_bound_to_a_generic_subclass
             refused = true;
     BEZEL_EXPECT_TRUE(refused);
 }
+
+// ---------------------------------------------------------------------------
+// Fix-forward 2 rows (review r43-rev-c128-f9-ff1, F3 and F4): the
+// three-argument form's arguments are BOUND and CHECKED.
+//
+// On `Stream`, stdlib §7.1 declares
+//
+//   public abstract method Read(buffer: Array<byte>, offset: int, count: int): int;
+//
+// Spec §22.5 (v0.360): "Named arguments may appear in any order after
+// positional arguments. Each supplied argument binds exactly one parameter";
+// spec §5.1: an argument must convert implicitly to its parameter's type.
+// Each row is red on the F9 fix-forward-1 tip: F4's rows printed `0 0` (the
+// arguments were lowered by position), F3's compiled and printed `0`.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A user `Stream` subclass holding up to 1024 bytes (the review's `Mem`).
+const char* kMemClass =
+    "public class Mem: Stream "
+    "  private owned _data: Array<byte> := new Array<byte>(1024, byte(0)); "
+    "  private _len: int := 0; "
+    "  private _pos: int := 0; "
+    "  public override property CanRead: bool => true; "
+    "  public override property CanWrite: bool => true; "
+    "  public override property CanSeek: bool => true; "
+    "  public override method Read(buffer: Array<byte>, offset: int, count: int): int "
+    "    var n := 0; "
+    "    while n < count and _pos < _len do "
+    "      buffer[offset + n] := _data[_pos]; _pos += 1; n += 1; "
+    "    end; "
+    "    return n; "
+    "  end Read; "
+    "  public override method Write(buffer: Array<byte>, offset: int, count: int) "
+    "    var i := 0; "
+    "    while i < count do "
+    "      _data[_len] := buffer[offset + i]; _len += 1; i += 1; "
+    "    end; "
+    "  end Write; "
+    "  public override method Flush() "
+    "  end Flush; "
+    "  public override method Seek(offset: long, origin: SeekOrigin): long "
+    "    _pos := int(offset); "
+    "    return offset; "
+    "  end Seek; "
+    "  public override property Length: long => long(_len); "
+    "  public override property Position: long "
+    "    get => long(_pos); "
+    "    set => do _pos := int(value); end; "
+    "  end; "
+    "end Mem; ";
+
+// `s: Stream` bound to `Mem` (memStream) or to a FileStream, holding 4 bytes
+// of value 7 at position 0, then `readStmt` on `s` into the 4-Count `b`,
+// printing `n` and `b[0]`.
+std::string filledStreamProg(bool memStream, const std::string& tag,
+                             const std::string& readStmt) {
+    std::string open = memStream
+        ? std::string("    using var m := new Mem(); "
+                      "    var s: Stream := m; ")
+        : std::string("    using var m := new FileStream(\"@DATA@/bzt1394g_") +
+              tag +
+              ".bin\", FileMode.Create, FileAccess.ReadWrite); "
+              "    var s: Stream := m; ";
+    return std::string("module M; import System.IO; "
+                       "class C "
+                       "  public static method Main(): int ") +
+           open +
+           "    using var a := new Array<byte>(4, byte(7)); "
+           "    m.Write(a, 0, 4); "
+           "    m.Seek(0L, SeekOrigin.Begin); "
+           "    using var b := new Array<byte>(4, byte(0)); "
+           "    " + readStmt + " "
+           "    Console.WriteLine(n); "
+           "    Console.WriteLine(int(b[0])); "
+           "    return 0; "
+           "  end Main; "
+           "end C; " +
+           (memStream ? std::string(kMemClass) : std::string());
+}
+
+// True when the program is rejected at compile time by the §5.1 argument
+// check naming the `offset` parameter of `Stream.Read`, and not by the
+// generic "no dispatch arm emitted any code" backstop.
+bool rejectedAsBadOffset(const std::string& program) {
+    auto r = runAot(bezel::test::spliceDataPaths(program, "bzt1394g"));
+    if (r.ran) return false;
+    bool sawNeedle = false;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        if (d.severity != bezel::Severity::Error) continue;
+        if (d.message.find("no dispatch arm emitted any code") != std::string::npos)
+            return false;
+        if (d.message.find("argument `offset` to call to `Stream.Read`") !=
+            std::string::npos)
+            sawNeedle = true;
+    }
+    return sawNeedle;
+}
+
+}  // namespace
+
+// q12 (F4): named arguments in reverse order on a `Stream` bound to a user
+// subclass. §22.5 binds each by name, so the override reads 4 bytes.
+BEZEL_TEST(stream_shape_ff_1394_7_1, stream_receiver_named_reordered_read_binds_by_name_on_a_user_subclass) {
+    auto r = runAotChecked(filledStreamProg(
+        true, "q12",
+        "var n := s.Read(count := 4, offset := 0, buffer := b);"));
+    BEZEL_EXPECT_TRUE(r.ran);
+    if (!r.ran) return;
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("4\n7\n"));
+}
+
+// q12b (F4): the same call on a `Stream` bound to a FileStream.
+BEZEL_TEST(stream_shape_ff_1394_7_1, stream_receiver_named_reordered_read_binds_by_name_on_a_filestream) {
+    auto r = runAotChecked(bezel::test::spliceDataPaths(
+        filledStreamProg(false, "q12b",
+                         "var n := s.Read(count := 4, offset := 0, buffer := b);"),
+        "bzt1394g"));
+    BEZEL_EXPECT_TRUE(r.ran);
+    if (!r.ran) return;
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("4\n7\n"));
+}
+
+// q02e (F3): a `string` offset on a `Stream` bound to a FileStream holding 4
+// bytes. §5.1 gives `string` no implicit conversion to `int`.
+BEZEL_TEST(stream_shape_ff_1394_7_1, stream_receiver_read_with_a_string_offset_is_rejected_on_a_filestream) {
+    BEZEL_EXPECT_TRUE(rejectedAsBadOffset(filledStreamProg(
+        false, "q02e", "var n := s.Read(b, \"x\", 4);")));
+}
+
+// q02f (F3): the same call on a `Stream` bound to a user subclass.
+BEZEL_TEST(stream_shape_ff_1394_7_1, stream_receiver_read_with_a_string_offset_is_rejected_on_a_user_subclass) {
+    BEZEL_EXPECT_TRUE(rejectedAsBadOffset(filledStreamProg(
+        true, "q02f", "var n := s.Read(b, \"x\", 4);")));
+}

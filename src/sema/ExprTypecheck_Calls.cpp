@@ -21392,6 +21392,104 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 " (stdlib \xC2\xA7""7.1, v0.360; #1394)");
                             return;
                         }
+                        // narrow #1394 (spec §22.5, §5.1, §22.3; stdlib §7.1,
+                        // v0.360): the supplied arguments bind §7.1's declared
+                        // parameters by POSITION AND NAME, through the binder
+                        // a user method's call goes through, and each bound
+                        // argument must convert implicitly (§5.1) to its
+                        // parameter's type:
+                        //
+                        //   Read/Write(buffer: Array<byte>, offset: int, count: int)
+                        //   Read(buffer: Span<byte>) / Write(buffer: ReadOnlySpan<byte>)
+                        //
+                        // (the span form's argument type is
+                        // `checkStreamSpanOverloadArg`'s). Before this, only the
+                        // ARITY was checked: `s.Read(b, "x", 4)` was typed
+                        // `int` and codegen, finding no integer offset,
+                        // zero-filled the result; and a legal reordered
+                        // `s.Read(count := 4, offset := 0, buffer := b)` was
+                        // lowered by POSITION, so it also yielded 0. A user
+                        // `Stream` subclass receiver binds the same call by
+                        // name (its `checkCallArity`), so the two receivers of
+                        // one override now agree.
+                        static const std::vector<std::string_view>
+                            kWindowedNames{"buffer", "offset", "count"};
+                        static const std::vector<std::string_view>
+                            kSpanNames{"buffer"};
+                        const std::vector<std::string_view>& names =
+                            spanForm ? kSpanNames : kWindowedNames;
+                        const std::string desc =
+                            "call to `Stream." + std::string(m) + "`";
+                        BindResult sb = bindArgsToParams(
+                            sema::FormalsView::ofNames(names, names.size()),
+                            ce.args, ce.span.begin, desc, /*emit=*/true);
+                        if (!sb.ok) return;  // the binder reported
+                        bool argsOk = true;
+                        for (std::size_t j = 0; j < names.size(); ++j) {
+                            const int ai = sb.paramToArg[j];
+                            if (ai < 0) { argsOk = false; continue; }
+                            const ast::CallArgument& a =
+                                ce.args[static_cast<std::size_t>(ai)];
+                            if (!a.value || a.isDiscard) {
+                                argsOk = false;
+                                continue;
+                            }
+                            // §22.3: none of §7.1's parameters declares a
+                            // modifier, so a call-site `ref`/`out`/`owned`/
+                            // `scoped` matches no parameter.
+                            if (!a.modifier.empty()) {
+                                ctx_.diagnostics().report(
+                                    Severity::Error, a.value->span.begin,
+                                    "argument `" + std::string(names[j]) +
+                                    "` to " + desc + " carries the `" +
+                                    std::string(a.modifier) +
+                                    "` modifier, but the parameter declares "
+                                    "none (\xC2\xA7""22.3; stdlib \xC2\xA7""7.1, "
+                                    "v0.360)");
+                                argsOk = false;
+                                continue;
+                            }
+                            if (spanForm) continue;  // checked above
+                            TypeRef* at = ctx_.exprType(*a.value);
+                            // An untyped argument already drew its error.
+                            if (!at || at->kind == TypeRef::Kind::Error) {
+                                argsOk = false;
+                                continue;
+                            }
+                            TypeRef* pt = nullptr;
+                            if (j == 0) {
+                                TypeRef* el = ctx_.makeTypeRef();
+                                el->kind = TypeRef::Kind::Primitive;
+                                el->primitive = P::Byte;
+                                pt = ctx_.makeTypeRef();
+                                pt->kind = TypeRef::Kind::Named;
+                                // A built-in collection carries no TypeSymbol:
+                                // its head name identifies it.
+                                pt->declaration = nullptr;
+                                pt->importedName = "Array";
+                                pt->genericArgs.push_back(el);
+                            } else {
+                                pt = ctx_.primitiveTypeRef(P::Int);
+                            }
+                            const std::size_t before =
+                                ctx_.diagnostics().errorCount();
+                            checkAssignable(at, pt, a.value->span.begin,
+                                            "argument `" +
+                                                std::string(names[j]) +
+                                                "` to " + desc,
+                                            a.value.get());
+                            if (ctx_.diagnostics().errorCount() != before)
+                                argsOk = false;
+                        }
+                        if (!argsOk) return;
+                        // Codegen lowers the arguments in textual order and
+                        // hands each to the parameter it binds (§22.5).
+                        bool identity = true;
+                        for (std::size_t j = 0; j < names.size(); ++j)
+                            if (sb.paramToArg[j] != static_cast<int>(j))
+                                identity = false;
+                        if (!identity)
+                            ctx_.setBuiltinCallBinding(&ce, sb.paramToArg);
                         // §7.1: both Read forms → int (bytes read).
                         if (m == "Read")
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Int));

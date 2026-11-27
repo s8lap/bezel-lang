@@ -24066,13 +24066,12 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             }
             return false;
         };
-        auto argI32 = [&](size_t i) -> llvm::Value* {
-            llvm::Value* v = lowerExpr(*call.args[i].value);
+        // The already-lowered argument `call.args[i]` as an `int` slot,
+        // widened by the SOURCE's signedness (§5.1: a `byte` 200 is the
+        // `int` 200, never -56; `fitToI32`).
+        auto argI32 = [&](size_t i, llvm::Value* v) -> llvm::Value* {
             if (!v || !v->getType()->isIntegerTy()) return nullptr;
-            if (v->getType()->isIntegerTy(32)) return v;
-            return v->getType()->getIntegerBitWidth() < 32
-                ? builder_.CreateSExt(v, i32())
-                : builder_.CreateTrunc(v, i32());
+            return fitToI32(call.args[i].value.get(), v);
         };
         // The user override `ms` called on `obj` over the staged span
         // `(src, start, len)`: Read copies the override's bytes back (its
@@ -24216,10 +24215,26 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 off = spanStart(sp);
                 cnt = spanLength(sp);
             } else {
-                buf = lowerExpr(*call.args[0].value);
-                off = argI32(1);
-                cnt = argI32(2);
-                if (!buf || !off || !cnt) return nullptr;
+                // narrow #1394 (spec §22.5, v0.360): the supplied arguments
+                // run in TEXTUAL order, and each reaches the parameter sema
+                // bound it to (`setBuiltinCallBinding`, published only for a
+                // non-identity binding): `s.Read(count := 4, offset := 0,
+                // buffer := b)` passes `b` as the buffer, never `4`.
+                const auto* bnd = ctx_.builtinCallBinding(call);
+                std::array<llvm::Value*, 3> vals{};
+                for (size_t i = 0; i < 3; ++i) {
+                    vals[i] = lowerExpr(*call.args[i].value);
+                    if (!vals[i]) return nullptr;
+                }
+                auto argOf = [&](size_t p) -> size_t {
+                    return bnd && bnd->size() == 3 && (*bnd)[p] >= 0
+                        ? static_cast<size_t>((*bnd)[p]) : p;
+                };
+                buf = vals[argOf(0)];
+                off = argI32(argOf(1), vals[argOf(1)]);
+                cnt = argI32(argOf(2), vals[argOf(2)]);
+                if (!buf || !buf->getType()->isPointerTy() || !off || !cnt)
+                    return nullptr;
             }
             auto* endBB = llvm::BasicBlock::Create(llvm_, "strm.end", currentFn_);
             std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> results;
