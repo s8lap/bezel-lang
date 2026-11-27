@@ -3028,8 +3028,68 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     singleCaptureLocals_.count(pkey) &&
                     definitelyEscapingLambdas_.count(
                         static_cast<const void*>(&lam));
-                pArmed = (!pContentsAlsoManaged ||
-                          (pSharedCell && !ce.suppressContentRcInEnvdtor)) &&
+                // fix #9625 (§27.5 / §28.9, v0.360): the CONTENTS gate, and a
+                // cell SHARED BY A LOOP whose CONTENT release is SUPPRESSED.
+                //
+                // THE DEFECT. A parameter that the body WRITES and that a
+                // lambda RETURNED from inside a LOOP captures is #2706's
+                // "mutated shared capture cell": `mutatedSharedCaptureCell`
+                // sees the write (`assignedCaptureVars_`) and the loop (one
+                // guarded cell, N closures), so the per-capture retain AND
+                // the envdtor's content release are suppressed TOGETHER (the
+                // #2718 trade: a bounded leak instead of an over-release).
+                // That suppression ALSO closed this gate, and with it the
+                // last route that could reclaim the CELL: #694's and
+                // #4261-FORWARD's envdtor cell-free decline a capture site
+                // inside a loop (one cell, N closures — no single envdtor may
+                // free it), the scope-end free declines an ESCAPING capture,
+                // and the counted-cell protocol declined on the contents. The
+                // cell was therefore reclaimed by NOBODY.
+                //
+                // MEASURED (issue #9625's own repro, r30-c1 @ 4ea592799): the
+                // cell is the null-guarded `calloc` in the method's own frame
+                // and freed by nobody — "SUMMARY: AddressSanitizer: 1600
+                // byte(s) leaked in 200 allocation(s)" over the issue's own
+                // 200 calls (8 B per call, the `{ ptr }` cell), the program's
+                // output correct throughout (600). The `int` twin of the same
+                // shape is CLEAN on the base (a value-typed capture's
+                // contents are not managed, so the counted-cell route arms
+                // for it), and so is the sibling whose WRITE sits inside the
+                // `if` just before the return (there the write's store is in
+                // the capture site's own block, so `boxLocalSlot` takes the
+                // FRESH path, the cell is NOT shared, and #4261-FORWARD's
+                // envdtor cell-free arms).
+                //
+                // WHY THE SUPPRESSED CONTENT IS NO OBSTACLE HERE. The
+                // counted-cell protocol counts the CELL, and the cell's
+                // CONTENTS are a separate object: freeing the cell does not
+                // touch the content's reference count. The #8929 argument
+                // above — the content's accounting is per ENV, so it does not
+                // depend on WHEN the cell's own memory is freed — is what
+                // makes the envdtor's content release safe next to the cell's
+                // free. When the content release is SUPPRESSED the envdtor
+                // does not read the cell at all (it loads the content only to
+                // release it), so no holder can read through a freed cell:
+                // the contents are not entangled with the cell's lifetime AT
+                // ALL. The count is the same count either way — one
+                // reference for the frame, one per env — and the LAST holder
+                // out frees the cell (§27.5 / §28.9).
+                //
+                // WHAT THIS DOES NOT FIX. The suppressed content release
+                // leaves the CONTENT's own reference where it was: a captured
+                // `string` parameter that the body WRITES keeps the frame's
+                // bind-time +1 (#5253) with no drop site (the scope-end
+                // release is declined for an escaping parameter — #2696's
+                // bounded per-call leak), so the content leaks too. That is
+                // PRE-EXISTING and independent of the loop (it reproduces
+                // with no loop at all, and in #9556's own sibling shape), so
+                // it is filed separately; this commit reclaims the CELL,
+                // which is what #9625 reports.
+                const bool pContentsGateOpen =
+                    !pContentsAlsoManaged ||
+                    (pSharedCell &&
+                     (!ce.suppressContentRcInEnvdtor || pLoopSharedCell));
+                pArmed = pContentsGateOpen &&
                          !ce.freeCellInEnvdtor &&
                          currentFn_ == cellFreeEligibleFn_ &&
                          declsCapturedByEscaping_.count(pkey) &&
