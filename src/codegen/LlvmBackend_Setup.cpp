@@ -54284,7 +54284,24 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
     // proof runs without the parameter-passthrough admission (the inner call's
     // arguments are this body's locals, not the caller's), and is depth-bounded
     // against mutually forwarding factories. // per §2.15, §9.8, §28.9
-    {
+    //
+    // The arm reads ONE body per method, so it holds only where that body is
+    // the one that runs. A virtual / abstract / override method, or an
+    // interface member, is dispatched on the receiver's run-time class (§12.1,
+    // §14.2 clause 1), and an override's body may return a borrowed field the
+    // caller must not release (#2349 review p1c/p1d: heap-use-after-free).
+    // So the arm answers only for a statically bound forwarder (`ms`) whose
+    // forwarded callee (`cms`) is statically bound too; the pre-existing
+    // direct shapes below keep their own reading (#9584 tracks that one).
+    auto dispatchesDynamically = [](const sema::MethodSymbol* m) {
+        if (m->parent && m->parent->kind == ast::TypeDeclKind::Interface)
+            return true;
+        for (std::string_view mod : m->modifiers)
+            if (mod == "virtual" || mod == "abstract" || mod == "override")
+                return true;
+        return false;
+    };
+    if (!dispatchesDynamically(ms)) {
         const ast::Expr* fwd = nullptr;
         if (md->bodyKind == ast::MethodBodyKind::Expression) {
             fwd = md->exprBody.get();
@@ -54306,7 +54323,8 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
             static thread_local int forwardDepth = 0;
             auto* cms = dynamic_cast<const sema::MethodSymbol*>(
                 ctx_.exprSymbol(*fc->callee));
-            if (cms && cms != ms && forwardDepth < 8) {
+            if (cms && cms != ms && !dispatchesDynamically(cms) &&
+                forwardDepth < 8) {
                 ++forwardDepth;
                 bool fresh = isProvablyFreshRecordFactoryMethod(
                     cms, recTs, /*admitThisPassthrough=*/false,
