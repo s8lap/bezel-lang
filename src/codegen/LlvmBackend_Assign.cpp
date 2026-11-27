@@ -19146,6 +19146,18 @@ void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
         // fix #9249: a class-field alias has no bracket to write back; its
         // reference transfer was made by `finishClosureFieldRefArgs`.
         if (r.closureFieldAddr) continue;
+        // fix-forward #9457 (second, §22.3 / §28.9, v0.360): a forwarded
+        // function-typed `ref` formal whose owner fires and whose callee does
+        // not. The callee's plain store may have left the owner's OWNING slot
+        // holding a borrow; the retain gives the slot the reference it is
+        // owed — a leak of the displaced value at worst, never an
+        // over-release. On every edge (`emit` false included): a callee that
+        // stored and then threw leaves the same borrow behind.
+        if (r.retainAfterAddr) {
+            emitClosureRetain(builder_.CreateLoad(ptrTy(), r.retainAfterAddr,
+                                                  "clrp.fwd.own"));
+            continue;
+        }
         if (emit && r.slot && r.valueTy && r.target) {
             llvm::Value* v = builder_.CreateLoad(r.valueTy, r.slot, "refacc.wb");
             bool done = false;
@@ -20084,6 +20096,20 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             if (v && accessorRefArgs)
                 recordClosureFieldRefArg(params, idx, *a.value, v,
                                          *accessorRefArgs);
+            // fix-forward #9457 (second, §22.3 / §28.9, v0.360): a FORWARDED
+            // function-typed `ref` formal whose owner and callee answer
+            // differently is turned into a leak, never an over-release.
+            if (v && params[idx].modifier == "ref") {
+                const sema::MethodSymbol* fwdCallee = nullptr;
+                if (sema::MethodSymbol* ms = currentCalleeSym_) {
+                    CallableInfo ci;
+                    if (ctx_.isImported(ms) ||
+                        (callableInfo(ms, ci) && ci.params == &params))
+                        fwdCallee = ms;
+                }
+                closureRefFormalForwardBackstop(*a.value, v, fwdCallee, idx,
+                                                accessorRefArgs);
+            }
             // fix #1302 / §22.3: `lvalueAddr` covers exactly the categories
             // that ALIAS — "a `ref` argument naming a mutable local or writable
             // field is a true alias" (plus §15.1's inline-array element, which

@@ -34384,13 +34384,33 @@ void Emitter::publishLocalRefParamStoreMasks() {
 //   4. the callee is not one the CALLER-side transfer of #9249 covers
 //      (`refClosureParamStoresOnlyArgFieldBorrows`) — for that shape the
 //      caller's transfer owns the store and the callee's discipline stands
-//      down, so that one store is never counted twice (§28.9).
+//      down, so that one store is never counted twice (§28.9);
+//   5. (fix-forward #9457, second) every formal the callee FORWARDS this one
+//      to (`G(ref x)`), transitively, fires too — the store that lands in
+//      the slot may be any of theirs (`buildClosureRefParamForwardGraph`).
 //
 // The answer is asked of the METHOD (not of a call site), so it does not
 // depend on the order in which the callee's body and its call sites are
 // lowered.
 bool Emitter::closureRefParamStoreDisciplineFires(const sema::MethodSymbol* m,
                                                    std::size_t idx) {
+    if (!m) return false;
+    // Rule 2: an imported callee's body was compiled in another module; the
+    // LIBRARY's choice is the metadata bit. It is the answer for BOTH sides:
+    // the importer's bracket and an inlined imported generic body's own
+    // store (`lowerClosureRefParamStore` asks this predicate of the owner)
+    // read the same bit, so the two cannot disagree.
+    if (ctx_.isImported(m)) return importedClosureRefParamStoreFires(m, idx);
+    if (!closureRefParamOwnRulesAllow(m, idx)) return false;
+    // Rule 5 (fix-forward #9457, second): the forwards agree.
+    return closureRefParamForwardsAgree(m, idx);
+}
+
+
+// fix-forward #9457 (second, §22.3 / §28.9, v0.360): rules 1-4 above, the
+// callee's OWN rules — the facts about its declaration alone.
+bool Emitter::closureRefParamOwnRulesAllow(const sema::MethodSymbol* m,
+                                           std::size_t idx) {
     if (!m) return false;
     // The formal's arity, modifier and DECLARED type, read through sema's
     // both-sources accessors (#3176): the AST param for a local method, the
@@ -34400,8 +34420,6 @@ bool Emitter::closureRefParamStoreDisciplineFires(const sema::MethodSymbol* m,
     // is needed (the imported-symbol seam #3152 counts those).
     const std::size_t np = sema::formalParamCount(*m);
     if (idx >= np) return false;
-    // Rule 2: an imported callee's body was compiled in another module; the
-    // LIBRARY's choice is the metadata bit, not this predicate.
     if (ctx_.isImported(m)) return false;
     // An operator's `ref` formal is not a §22.3 alias target the discipline
     // owns (the shipped call-site flag excluded operators too — both sides
@@ -34424,6 +34442,463 @@ bool Emitter::closureRefParamStoreDisciplineFires(const sema::MethodSymbol* m,
     if (refClosureParamStoresOnlyArgFieldBorrows(ci.methodDecl, idx))
         return false;
     return true;
+}
+
+
+namespace {
+// fix-forward #9457 (second, §22.3 / §28.9, v0.360): every use of ONE
+// function-typed by-reference formal (identified by its declared type node,
+// `ParameterSymbol::declType`, as `refClosureParamStoresOnlyArgFieldBorrows`
+// identifies it) in its method's body, classified:
+//   * a READ (any position the walk reaches that is not one below) — it does
+//     not change what the slot holds;
+//   * the method's OWN store `x := e` — the store `lowerClosureRefParamStore`
+//     disciplines, inside a lambda that captured the formal too (§27.5: a
+//     captured `ref` formal is written through, and the helper resolves the
+//     capture to the same formal);
+//   * a FORWARD `G(ref x)` — an edge: the SAME slot is handed to `G`'s formal
+//     (§22.3: "a `ref` argument naming a mutable local or writable field is a
+//     true alias"), so `G`'s store lands in the slot this method's caller
+//     bracketed;
+//   * anything else that can change the slot — a compound store, an `out`,
+//     named or `ref` argument whose callee is not a method call's, a `move` —
+//     FAILS the formal.
+// The walk need not know every node kind: the uses it found are COUNTED, and
+// a count short of sema's own (every expression whose symbol is the formal)
+// fails the formal too, so a use the walk did not reach can never be read as
+// harmless.
+struct RefFormalForwardScan {
+    const sema::SemaContext& ctx;
+    const ast::Type* key;
+    std::size_t found = 0;
+    bool fail = false;
+    struct Edge {
+        const sema::Symbol* callee;
+        std::size_t argIdx;
+    };
+    std::vector<Edge> edges;
+
+    bool isTarget(const ast::Expr* e) const {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return false;
+        auto* ps =
+            dynamic_cast<const sema::ParameterSymbol*>(ctx.exprSymbol(*id));
+        return ps && ps->declType == key;
+    }
+    // An argument list. `callee` is the call's callee expression, or null
+    // where the list is not a method call's (`new`, an index).
+    void args(const std::vector<ast::CallArgument>& as,
+              const ast::Expr* callee) {
+        bool named = false;
+        for (const auto& a : as)
+            if (!a.name.empty()) named = true;
+        for (std::size_t i = 0; i < as.size(); ++i) {
+            const ast::CallArgument& a = as[i];
+            if (!a.value) continue;
+            if (!isTarget(a.value.get())) {
+                expr(a.value.get());
+                continue;
+            }
+            ++found;
+            // §22.3: "The caller writes `ref` at the call site", so an
+            // argument written without a modifier is passed by value — a
+            // read.
+            if (a.modifier.empty()) continue;
+            if (a.modifier != "ref" || !callee || named) {
+                fail = true;
+                continue;
+            }
+            edges.push_back({ctx.exprSymbol(*callee), i});
+        }
+    }
+    void expr(const ast::Expr* e) {
+        if (!e || fail) return;
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+            if (isTarget(id)) ++found;
+            return;
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            expr(c->callee.get());
+            args(c->args, c->callee.get());
+            return;
+        }
+        if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
+            expr(c->callee.get());
+            args(c->args, c->callee.get());
+            return;
+        }
+        if (auto* n = dynamic_cast<const ast::NewExpr*>(e)) {
+            args(n->args, nullptr);
+            return;
+        }
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+            expr(ix->target.get());
+            args(ix->indices, nullptr);
+            return;
+        }
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
+            if (u->op == "move" && isTarget(u->operand.get())) {
+                ++found;
+                fail = true;
+                return;
+            }
+            expr(u->operand.get());
+            expr(u->replacement.get());
+            return;
+        }
+        if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e)) {
+            expr(t->operand.get());
+            return;
+        }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            expr(b->left.get());
+            expr(b->right.get());
+            return;
+        }
+        if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+            expr(p->operand.get());
+            return;
+        }
+        if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+            expr(c->condition.get());
+            expr(c->thenValue.get());
+            expr(c->elseValue.get());
+            return;
+        }
+        if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            expr(m->target.get());
+            return;
+        }
+        if (auto* m = dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
+            expr(m->target.get());
+            return;
+        }
+        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e)) {
+            expr(lam->exprBody.get());
+            for (const auto& s : lam->stmts) stmt(s.get());
+            return;
+        }
+        if (auto* w = dynamic_cast<const ast::WithExpr*>(e)) {
+            expr(w->source.get());
+            for (const auto& a : w->assigns) expr(a.value.get());
+            return;
+        }
+        if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+            for (const auto& el : cl->elements) expr(el.get());
+            for (const auto& k : cl->keys) expr(k.get());
+            return;
+        }
+        if (auto* is = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
+            for (const auto& part : is->parts) expr(part.expr.get());
+            return;
+        }
+        if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
+            expr(ce->scrutinee.get());
+            for (const auto& arm : ce->arms) {
+                expr(arm.guard.get());
+                expr(arm.exprBody.get());
+                for (const auto& s : arm.stmts) stmt(s.get());
+            }
+            return;
+        }
+        if (auto* b = dynamic_cast<const ast::BindExpr*>(e)) {
+            for (const auto& cl : b->clauses) stmt(cl.get());
+            expr(b->body.get());
+            return;
+        }
+        if (auto* t = dynamic_cast<const ast::ThrowExpr*>(e)) {
+            expr(t->operand.get());
+            return;
+        }
+        if (auto* r = dynamic_cast<const ast::RangeExpr*>(e)) {
+            expr(r->lo.get());
+            expr(r->hi.get());
+            expr(r->step.get());
+            return;
+        }
+        // Any other node is not walked: a use inside it is not counted, and
+        // the count check fails the formal.
+    }
+    void stmts(const std::vector<std::unique_ptr<ast::Stmt>>& ss) {
+        for (const auto& s : ss) stmt(s.get());
+    }
+    void stmt(const ast::Stmt* s) {
+        if (!s || fail) return;
+        if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            if (isTarget(as->target.get())) {
+                ++found;
+                // The method's own `x := e`, disciplined by
+                // `lowerClosureRefParamStore`.
+                if (as->op != ":=") fail = true;
+            } else {
+                expr(as->target.get());
+            }
+            expr(as->value.get());
+            return;
+        }
+        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
+            expr(ld->initializer.get());
+            return;
+        }
+        if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
+            expr(lc->value.get());
+            return;
+        }
+        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            expr(r->value.get());
+            return;
+        }
+        if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
+            expr(es->expr.get());
+            return;
+        }
+        if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(s)) {
+            expr(ts->value.get());
+            return;
+        }
+        if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            expr(is->ifBranch.condition.get());
+            stmts(is->ifBranch.body);
+            for (const auto& br : is->elifBranches) {
+                expr(br.condition.get());
+                stmts(br.body);
+            }
+            stmts(is->elseBody);
+            return;
+        }
+        if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            expr(ws->condition.get());
+            stmts(ws->body);
+            return;
+        }
+        if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            expr(fs->iterable.get());
+            expr(fs->withExpr.get());
+            stmts(fs->body);
+            return;
+        }
+        if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            stmts(d->body);
+            return;
+        }
+        if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            stmts(ts->body);
+            for (const auto& c : ts->catches) {
+                expr(c.guard.get());
+                stmt(c.body.get());
+            }
+            stmts(ts->finallyBody);
+            return;
+        }
+        if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            expr(cs->scrutinee.get());
+            for (const auto& arm : cs->arms) {
+                expr(arm.guard.get());
+                expr(arm.exprBody.get());
+                stmts(arm.stmts);
+            }
+            return;
+        }
+        if (auto* d = dynamic_cast<const ast::DiscardStmt*>(s)) {
+            expr(d->value.get());
+            return;
+        }
+        if (auto* y = dynamic_cast<const ast::YieldStmt*>(s)) {
+            expr(y->value.get());
+            return;
+        }
+        // Any other statement is not walked (see `expr`).
+    }
+};
+}  // namespace
+
+
+// fix-forward #9457 (second, §22.3 / §28.9, v0.360): THE FORWARD GRAPH.
+//
+// WHY. The callee-side discipline and the caller's bracket agree only if the
+// store that actually LANDS in the bracketed slot is the disciplined one. A
+// callee whose own body never stores, but forwards its `ref` formal to a
+// second callee (`G(ref x)`), hands the SAME slot on (§22.3's true alias): the
+// store that lands is `G`'s. The first fix-forward asked rules 1-4 of the
+// first callee alone, so the bracket took a reference while `G`'s plain store
+// landed and the write-back over-released (`G` covered by #9249, `G` an
+// interface or virtual method, `G` itself a forwarder to one of those).
+//
+// THE ANSWER: a formal fires only when NO formal reachable from it through
+// forwards fails — its own rules (1-4) allow it, every use of it was
+// classified (`RefFormalForwardScan`), and every forward out of it resolves
+// to a local method's function-typed `ref` formal or to an IMPORTED one whose
+// library recorded "fires". A forward the graph cannot resolve (a function
+// value, a lambda, an `out` formal, a named argument) fails its formal: the
+// base protocol, never an over-release. Reachability needs no cycle guard (a
+// recursive forwarder fires exactly when its exits do) and is
+// order-independent. The REVERSE mismatch — a formal that does not fire
+// (say a `virtual` method's) forwarding to one that does — is left to the
+// call site (`closureRefFormalForwardBackstop`), which turns it into a leak:
+// failing the firing callee instead would take the discipline away from its
+// own direct callers, which is #9457 itself.
+//
+// The graph is built ONCE, from every local method (plus the forward
+// targets it reaches), so the answer never depends on which call site asked
+// first, and the metadata mask (`closureRefParamStoreMask`) publishes the
+// same answer to importers.
+void Emitter::buildClosureRefParamForwardGraph() {
+    if (closureRefFwdBuilt_) return;
+    closureRefFwdBuilt_ = true;
+    // Sema's own count of every use of each formal.
+    std::unordered_map<const ast::Type*, std::size_t> uses;
+    for (const auto& entry : ctx_.allExprSymbols())
+        if (auto* ps =
+                dynamic_cast<const sema::ParameterSymbol*>(entry.second))
+            if (ps->declType) ++uses[ps->declType];
+    struct Pending {
+        const ast::MethodDecl* md;
+        std::size_t idx;
+    };
+    std::vector<Pending> work;
+    std::vector<std::vector<std::size_t>> forwardedFrom;  // reverse edges
+    constexpr std::size_t npos = static_cast<std::size_t>(-1);
+    // The node of formal `idx` of local method `m`, or npos when that formal
+    // is not a function-typed by-reference formal of a local method.
+    auto nodeOf = [&](const sema::MethodSymbol* m, std::size_t idx) {
+        if (!m || ctx_.isImported(m)) return npos;
+        CallableInfo ci;
+        if (!callableInfo(m, ci) || !ci.methodDecl) return npos;
+        const ast::MethodDecl* md = ci.methodDecl;
+        if (idx >= md->params.size() ||
+            !isByRefMod(md->params[idx].modifier))
+            return npos;
+        const sema::TypeRef* pt = resolvedFormalType(m, idx);
+        if (!pt || pt->kind != sema::TypeRef::Kind::Function) return npos;
+        const bool own = closureRefParamOwnRulesAllow(m, idx);
+        auto key = std::make_pair(md, idx);
+        auto it = closureRefFwdNode_.find(key);
+        if (it != closureRefFwdNode_.end()) {
+            if (!own) closureRefFwdOk_[it->second] = 0;
+            return it->second;
+        }
+        const std::size_t id = closureRefFwdOk_.size();
+        closureRefFwdNode_.emplace(key, id);
+        closureRefFwdOk_.push_back(own ? 1 : 0);
+        forwardedFrom.emplace_back();
+        work.push_back({md, idx});
+        return id;
+    };
+    for (const auto& sym : ctx_.symbols()) {
+        auto* ms = dynamic_cast<const sema::MethodSymbol*>(sym.get());
+        if (!ms || ctx_.isImported(ms)) continue;
+        const std::size_t np = sema::formalParamCount(*ms);
+        for (std::size_t i = 0; i < np; ++i)
+            if (isByRefMod(sema::formalParamModifier(*ms, i))) nodeOf(ms, i);
+    }
+    for (std::size_t w = 0; w < work.size(); ++w) {
+        const Pending p = work[w];
+        const std::size_t id = closureRefFwdNode_[{p.md, p.idx}];
+        const ast::Type* key = p.md->params[p.idx].type.get();
+        RefFormalForwardScan scan{ctx_, key};
+        scan.expr(p.md->exprBody.get());
+        scan.stmts(p.md->stmts);
+        auto it = uses.find(key);
+        const std::size_t total = it == uses.end() ? 0 : it->second;
+        if (scan.fail || scan.found != total) closureRefFwdOk_[id] = 0;
+        for (const auto& e : scan.edges) {
+            auto* callee = dynamic_cast<const sema::MethodSymbol*>(e.callee);
+            // An extension member's argument list does not index its formals
+            // the way a method's does; it is not resolved.
+            if (!callee || callee->extensionDecl ||
+                e.argIdx >= sema::formalParamCount(*callee) ||
+                sema::formalParamModifier(*callee, e.argIdx) != "ref") {
+                closureRefFwdOk_[id] = 0;
+                continue;
+            }
+            if (ctx_.isImported(callee)) {
+                // The library's recorded answer is fixed.
+                if (!importedClosureRefParamStoreFires(callee, e.argIdx))
+                    closureRefFwdOk_[id] = 0;
+                continue;
+            }
+            const std::size_t t = nodeOf(callee, e.argIdx);
+            if (t == npos) {
+                closureRefFwdOk_[id] = 0;
+                continue;
+            }
+            forwardedFrom[t].push_back(id);
+        }
+    }
+    // A failing formal fails every formal that reaches it.
+    std::vector<std::size_t> stack;
+    for (std::size_t i = 0; i < closureRefFwdOk_.size(); ++i)
+        if (!closureRefFwdOk_[i]) stack.push_back(i);
+    while (!stack.empty()) {
+        const std::size_t t = stack.back();
+        stack.pop_back();
+        for (std::size_t from : forwardedFrom[t])
+            if (closureRefFwdOk_[from]) {
+                closureRefFwdOk_[from] = 0;
+                stack.push_back(from);
+            }
+    }
+}
+
+
+// fix-forward #9457 (second): the graph's answer for formal `idx` of the
+// local method `m` (false when the formal is not in the graph).
+bool Emitter::closureRefParamForwardsAgree(const sema::MethodSymbol* m,
+                                           std::size_t idx) {
+    buildClosureRefParamForwardGraph();
+    CallableInfo ci;
+    if (!m || !callableInfo(m, ci) || !ci.methodDecl) return false;
+    auto it = closureRefFwdNode_.find({ci.methodDecl, idx});
+    if (it == closureRefFwdNode_.end()) return false;
+    return closureRefFwdOk_[it->second] != 0;
+}
+
+
+// fix-forward #9457 (second, §22.3 / §28.9, v0.360): the backstop at a
+// FORWARD call site, `G(ref x)` with `x` a function-typed `ref` formal of the
+// method being emitted (its OWNER). The forward graph guarantees only one
+// direction (an owner that fires forwards only to callees that fire), so the
+// two can differ: an owner that does not fire for a reason of its own (a
+// `virtual` method, an interface implementation) forwarding to one that does,
+// or a callee the call site resolved differently from sema. Each mismatch is
+// turned into a LEAK:
+//   * the owner does not fire (its slot holds a BORROW) and `G` does: `G`'s
+//     release-old would release the borrowed value, so the slot's value is
+//     RETAINED before the call — the reference `G` releases is that one;
+//   * the owner fires (its slot owns its value) and `G` does not: `G`'s
+//     plain store would leave the owning slot holding a borrow, which the
+//     owner's caller then releases, so the slot's value is RETAINED after the
+//     call (`AccessorRefArg::retainAfterAddr`, on every edge).
+void Emitter::closureRefFormalForwardBackstop(
+    const ast::Expr& arg, llvm::Value* addr, const sema::MethodSymbol* callee,
+    std::size_t calleeIdx, std::vector<AccessorRefArg>* recs) {
+    if (!addr || diverged_) return;
+    if (!dynamic_cast<const ast::IdentifierExpr*>(&arg)) return;
+    sema::Symbol* sym = ctx_.exprSymbol(arg);
+    if (!sym || refParams_.find(sym) == refParams_.end()) return;
+    auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym);
+    if (!ps || ps->modifier != "ref") return;
+    const sema::TypeRef* ty = ctx_.exprType(arg);
+    if (!ty || ty->kind != sema::TypeRef::Kind::Function) return;
+    // The owner's answer is the one `lowerClosureRefParamStore` acts on: an
+    // owner it cannot resolve does not fire there, so it does not here.
+    sema::MethodSymbol* owner = nullptr;
+    std::size_t oidx = 0;
+    const bool ownerFires = closureRefParamOwner(sym, &owner, &oidx) &&
+                            closureRefParamStoreDisciplineFires(owner, oidx);
+    const bool calleeFires =
+        callee && closureRefParamStoreDisciplineFires(callee, calleeIdx);
+    if (ownerFires == calleeFires) return;
+    if (calleeFires) {
+        emitClosureRetain(
+            builder_.CreateLoad(ptrTy(), addr, "clrp.fwd.borrow"));
+        return;
+    }
+    if (recs) {
+        AccessorRefArg rec;
+        rec.retainAfterAddr = addr;
+        recs->push_back(std::move(rec));
+    }
 }
 
 

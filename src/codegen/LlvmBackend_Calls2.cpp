@@ -19131,6 +19131,11 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (byRef) {
                     llvm::Type* et = nullptr;
                     v = lvalueAddr(*a.value, et);
+                    // fix-forward #9457 (second, §22.3 / §28.9, v0.360): the
+                    // forward backstop (see `buildOrderedArgs`).
+                    if (v && formalMod == "ref")
+                        closureRefFormalForwardBackstop(*a.value, v, ms, pi,
+                                                        &accessorRefArgs);
                     // fix #2462 (§22.3/§2.8.2 clause 1/§2.8.3 rule 4,
                     // v0.235): `lvalueAddr` only resolves a true-alias
                     // location (local/field/static/inline-array element);
@@ -31462,6 +31467,11 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             if (byRef) {
                 llvm::Type* et = nullptr;
                 v = lvalueAddr(*a.value, et);
+                // fix-forward #9457 (second): the forward backstop, the `?.`
+                // twin.
+                if (v && formalMod == "ref")
+                    closureRefFormalForwardBackstop(*a.value, v, ms, pi,
+                                                    &accessorRefArgs);
                 if (!v && (formalMod == "ref" || formalMod == "out")) {
                     // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): the
                     // `?.` twin of the `.` form's imported-callee bracket —

@@ -24192,6 +24192,26 @@ private:
     // interface walk is not free, and the answer is asked per call site).
     std::unordered_map<const sema::MethodSymbol*, bool>
         closureRefParamDynamicDispatch_;
+    // fix-forward #9457 (second, §22.3 / §28.9, v0.360): the callee's OWN
+    // rules (rules 1-4 of `closureRefParamStoreDisciplineFires`), before the
+    // forward graph below is consulted.
+    bool closureRefParamOwnRulesAllow(const sema::MethodSymbol* m,
+                                      std::size_t idx);
+    // fix-forward #9457 (second): THE FORWARD GRAPH. A callee that passes
+    // its own function-typed `ref` formal on as a `ref` argument (`G(ref x)`)
+    // hands the SAME slot to `G`, so the store that lands in it is `G`'s. A
+    // formal fires only when its own rules allow it, every use of it was
+    // classified, and every formal REACHABLE from it through such forwards
+    // fires too (a forward the graph cannot resolve does not). Built once,
+    // from every local method, so the answer does not depend on which call
+    // site asks first.
+    bool closureRefParamForwardsAgree(const sema::MethodSymbol* m,
+                                      std::size_t idx);
+    void buildClosureRefParamForwardGraph();
+    bool closureRefFwdBuilt_ = false;
+    std::map<std::pair<const ast::MethodDecl*, std::size_t>, std::size_t>
+        closureRefFwdNode_;
+    std::vector<char> closureRefFwdOk_;  // per node: does the formal fire?
     // #429 / §4.6 / §28.9: the set of `var` string LocalDecl nodes whose
     // initializer is a BORROW (NOT a +1 producer) and which the escape walk
     // proved non-escaping — these are RETAINED at bind and RELEASED at scope end
@@ -28814,6 +28834,13 @@ private:
         // is what an `out` argument, an IMPORTED callee and a summarised
         // callee (one the caller-side transfer of #9249 covers) get.
         bool calleeStoreOwnsSlot = false;
+        // fix-forward #9457 (second, §22.3 / §28.9, v0.360): a forwarded
+        // function-typed `ref` formal's slot whose value must be RETAINED
+        // after the call, because the owner's discipline fires and the
+        // callee's does not (`closureRefFormalForwardBackstop`): the callee's
+        // plain store would otherwise leave an owning slot holding a borrow.
+        // No bracket (`slot` stays null), no write-back.
+        llvm::Value* retainAfterAddr = nullptr;
     };
 
     // fix #9249 (§22.3 / §28.3 / §28.9, v0.359): a `ref` argument naming a
@@ -28922,6 +28949,19 @@ private:
                                           llvm::Type* paramTy, bool isOut,
                                           std::vector<AccessorRefArg>& sink,
                                           bool calleeStoreOwnsSlot = false);
+
+    // fix-forward #9457 (second): the backstop at a forward call site
+    // (`G(ref x)`, `x` a function-typed `ref` formal of the method being
+    // emitted). Where the owner's answer and the callee's answer still differ
+    // (an imported callee, or a forward the graph could not see), the
+    // mismatch is turned into a LEAK, never an over-release: the slot's value
+    // is retained before the call (owner does not fire, callee does) or after
+    // it (owner fires, callee does not).
+    void closureRefFormalForwardBackstop(const ast::Expr& arg,
+                                         llvm::Value* addr,
+                                         const sema::MethodSymbol* callee,
+                                         std::size_t calleeIdx,
+                                         std::vector<AccessorRefArg>* recs);
 
     // #1302 / §22.3: emit the copy-OUT half — "on **normal return** the setter
     // is called once with the slot's final value", in argument textual order.

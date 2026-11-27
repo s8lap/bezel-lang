@@ -43,12 +43,12 @@
 // included by EVERY test translation unit (through `sema/ExprTypecheck.hpp` ->
 // `SemaContext.hpp`), so a field there rebuilds the whole 2782-file codegen
 // test area — hours of build time for one bit. This header is included by
-// three translation units (the codegen backend and the two module-layer
-// ones), so it costs three.
+// four translation units (the codegen backend, the two module-layer ones
+// and the driver, which resets it), so it costs four.
 //
 // THREAD-SAFETY. One compilation is single-threaded (the AOT test harness
 // forks a child per compile, so each child has its own table), and the table
-// lives for one compilation only.
+// lives for one compilation only (`reset`, called by the driver).
 
 #include <cstdint>
 #include <unordered_map>
@@ -91,5 +91,13 @@ inline Mask maskOf(const bezel::sema::MethodSymbol* ms) {
     auto it = detail::table().find(ms);
     return it == detail::table().end() ? Mask(0) : it->second;
 }
+
+// fix-forward #9457 (second, §2.5 / §2.6): empty the table. The driver calls
+// it as each compilation creates its `SemaContext`, BEFORE the module loader
+// publishes the imported masks — so a mask published for a symbol of an
+// earlier compilation in the same process (keyed by an address that a later
+// compilation's symbol may reuse) can never be read back as the later
+// symbol's.
+inline void reset() { detail::table().clear(); }
 
 }  // namespace bezel::refstore

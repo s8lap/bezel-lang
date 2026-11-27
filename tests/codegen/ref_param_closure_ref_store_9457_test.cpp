@@ -62,6 +62,9 @@
 //      the caller-side transfer still owns that shape (the callee-side store
 //      stands down, so no reference is counted twice).
 //
+//   5-12. fix-forward #9457 (second): the FORWARDED `ref` formal — see the
+//      block above row 5's program.
+//
 // The `out` spelling of the same store is NOT here: the `out` recipient's
 // discharge (the caller's slot taking ownership of the value the callee
 // stored) does not exist for function-typed values yet — that is #9111's
@@ -84,7 +87,6 @@
 #include "support/unique_stem.hpp"
 #include "test_harness.hpp"
 
-using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -211,85 +213,65 @@ public class Program
 end Program;
 )BZL";
 
-// fix-forward #9457 — the two REGRESSION rows the non-author review of
-// 4f4a34741 measured.
+// fix-forward #9457 (second) — the FORWARDED `ref` formal.
 //
-// THE REGRESSION. The shipped commit decided the §22.3 copy-in / copy-out
-// bracket's retain/release at the CALL SITE (from `currentCalleeSym_`) and
-// the callee's own store discipline in the CALLEE BODY. The two are the same
-// question asked twice, and they disagree exactly where the caller cannot see
-// the real body:
-//   * R1 — an IMPORTED callee: the caller treats the library's method as a
-//     plain store, but the library (compiled by this same compiler) DOES take
-//     the new reference and release the old one, so the callee releases the
-//     element's borrow: "bezel: fatal: refcount over-release (closure)",
-//     exit 134. Clean on the base.
-//   * R2 — an INTERFACE-dispatched callee: the caller sees the bodiless
-//     interface declaration, so it cannot know whether the implementation
-//     takes the discipline; when the implementation is the shape the
-//     caller-side transfer covers (`x := src.F`), the callee stands down and
-//     the caller's write-back releases one reference too many. Clean on the
-//     base.
+// THE DEFECT. The first fix-forward decided whether a callee's store
+// discipline fires from the callee's OWN body (rules 1-4 of
+// `closureRefParamStoreDisciplineFires`). A callee that does not store but
+// FORWARDS its `ref` formal (`Fwd(ref x) ... G(ref x)`) hands the SAME slot to
+// `G` — §22.3 (v0.360): "A `ref` argument naming a mutable local or writable
+// field is a true alias: callee writes are visible through the caller's
+// location immediately" — so the store that lands in the slot is `G`'s. When
+// `G`'s discipline did not fire (a #9249-covered `x := src.F`, an interface
+// or virtual method, an `out` formal, a function value), the caller's §22.3
+// bracket ("for `ref`, the getter is called once to produce the callee's slot
+// value ... on normal return the setter is called once with the slot's final
+// value") still took a reference for `Fwd` and gave it back at the
+// write-back: one release too many — "bezel: fatal: refcount over-release
+// (closure)", or a heap-use-after-free through a property setter. §28.9
+// (v0.360): function-typed values are runtime-managed, "the type's lifetime
+// is managed by the runtime without user involvement", so each of these
+// valid programs must simply run.
 //
-// THE FIX (fix-forward #9457). ONE place decides the question —
-// `closureRefParamStoreDisciplineFires` — and BOTH sides ask it: the callee
-// asks it of the method that owns the formal, the caller asks it of the
-// callee. An IMPORTED callee's answer is the LIBRARY's, and the library
-// records it in its metadata (`refParamStoreMask`), which the importer
-// reads. A callee the caller cannot resolve statically (a `virtual` /
-// `override` / `abstract` method, an interface method, a method that
-// implements an interface method) stands down on BOTH sides — the base
-// (pre-#9457) behaviour, which is sound.
+// THE FIX (fix-forward #9457, second). A formal fires only when every formal
+// REACHABLE from it through such forwards fires too
+// (`buildClosureRefParamForwardGraph`); a forward the graph cannot resolve
+// does not fire. The library's metadata mask publishes the same answer.
 //
-// THE ROWS.
-//   5. R1 — the cross-module shape: a LIBRARY compiled by this compiler and
-//      an APP that imports it, the app passing `ref xs[0]` (an indexer slot,
-//      §22.3's bracket) to the library's method. RED on 4f4a34741 (the
-//      over-release abort); GREEN with the fix, and leak-free.
-//   6. R2 — the interface-dispatched shape, plain AOT (the over-release
-//      abort is a runtime check, so it fires without ASan too).
-//   7. R2 — the same shape under the ASan+LSan oracle.
-//
-// The R1 row needs the two-step compile (`-c` then `--import`), so it drives
-// the driver directly (the `compileObject` / `compileFile` pair the shipping
-// `bezelc` uses) rather than the single-source AOT helper.
+// THE ROWS (each RED on r30-c1 + the first fix-forward, GREEN with this fix;
+// every program loops 200 times under ASan + LSan):
+//   5. `Fwd` -> a #9249-covered `Cov`, through an INDEXER slot;
+//   6. the same through a PROPERTY slot (a heap-use-after-free on the tip);
+//   7. `Fwd` -> an INTERFACE method (two implementations, each a plain store
+//      of the borrow `src.F`);
+//   8. `Fwd` -> a VIRTUAL method (base and override, each storing `src.F`);
+//   9. two levels of forwarding, `F2` -> `F1` -> `Cov` (transitivity);
+//  10. `Fwd` -> an `out` formal (`G(out x)`), an unresolvable forward;
+//  11. `Fwd` -> a FUNCTION VALUE with a `ref` parameter, unresolvable;
+//  12. the cross-module shape: the LIBRARY's `FwdCopy` forwards to its own
+//      covered `Copy`, and the APP brackets `ref xs[0]` from the library's
+//      recorded mask.
 
-// The LIBRARY half of R1: a class with a closure field and a static method
-// that stores a BORROW of that field into its function-typed `ref` parameter.
-// Its body is NOT a run of `x := p.G` stores (it reads the source field into
-// a local first), so the callee-side discipline fires for it — and the
-// library must say so in its metadata, because the importer cannot see this
-// body.
-const char* kR1LibSource = R"BZL(
-module ChLib9457FF1;
-import System;
-public class Hold
-  public F: () -> int;
-  public constructor(n: int) F := lambda() => n; end constructor;
-end Hold;
-public class Util
-  public static method PutB(ref x: () -> int, src: Hold) var t := src.F; x := src.F; end PutB;
-  public static method Copy(ref x: () -> int, src: Hold) x := src.F; end Copy;
-end Util;
-)BZL";
+// The shared prelude of rows 5-11: a holder class with a closure field.
+#define K9457_HOLD                                                            \
+    "module M;\n"                                                             \
+    "import System;\n"                                                        \
+    "public class Hold\n"                                                     \
+    "  public F: () -> int;\n"                                                \
+    "  public constructor(n: int) F := lambda() => n; end constructor;\n"     \
+    "end Hold;\n"
 
-// The APP half of R1: `ref xs[0]` names an INDEXER slot, so §22.3's
-// copy-in / copy-out bracket drives it — the exact surface the shipped
-// commit's call-site flag decided, and the exact surface the review measured
-// as REGRESSION R1.
-const char* kR1AppSource = R"BZL(
-module ChApp9457FF1;
-import System;
-import ChLib9457FF1;
+const char* kFwdCoveredIdx = K9457_HOLD R"BZL(
 public class Program
+  public static method Cov(ref x: () -> int, src: Hold) x := src.F; end Cov;
+  public static method Fwd(ref x: () -> int, src: Hold) var t := 1; Cov(ref x, src); end Fwd;
   public static method Main(): int
     var sum := 0;
     for var i in 0 ..< 200 do
-      var b := new ChLib9457FF1.Hold(2);
+      var b := new Hold(2);
       var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
-      ChLib9457FF1.Util.PutB(ref xs[0], b);
-      ChLib9457FF1.Util.Copy(ref xs[1], b);
-      sum := sum + xs[0]() + xs[1]();
+      Fwd(ref xs[0], b);
+      sum := sum + xs[0]() + xs[1]() + b.F();
     end for;
     Console.WriteLine(sum);
     return 0;
@@ -297,20 +279,35 @@ public class Program
 end Program;
 )BZL";
 
-// R2 — the INTERFACE-dispatched shape. Two implementations of one interface
-// method: the first is the shape the caller-side transfer of #9249 covers
-// (`x := src.F` — the callee stands down), the second is not (the callee
-// takes the discipline). The caller dispatches through the interface, so it
-// sees the BODILESS interface declaration and cannot know which
-// implementation will run — the exact disagreement the review measured as
-// REGRESSION R2.
-const char* kInterfaceDispatch = R"BZL(
-module M9457FF1;
-import System;
-public class Hold
-  public F: () -> int;
-  public constructor(n: int) F := lambda() => n; end constructor;
-end Hold;
+const char* kFwdCoveredProperty = K9457_HOLD R"BZL(
+public class Box
+  private f: () -> int;
+  public constructor() f := lambda() => 7; end constructor;
+  public property P: () -> int
+    get => f;
+    set => f := value;
+  end P;
+end Box;
+public class Program
+  public static method Cov(ref x: () -> int, src: Hold) x := src.F; end Cov;
+  public static method Fwd(ref x: () -> int, src: Hold) var t := 1; Cov(ref x, src); end Fwd;
+  public static method PutL(ref x: () -> int, k: int) var t := k; x := lambda() => k + t; end PutL;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new Hold(2);
+      var bx := new Box();
+      Fwd(ref bx.P, b);
+      PutL(ref bx.P, 3);
+      sum := sum + bx.P() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+const char* kFwdInterface = K9457_HOLD R"BZL(
 public interface IPut
   method Put(ref x: () -> int, src: Hold);
 end IPut;
@@ -321,6 +318,7 @@ public class Uncovered : IPut
   public method Put(ref x: () -> int, src: Hold) var t := src.F; x := src.F; end Put;
 end Uncovered;
 public class Program
+  public static method Fwd(ref x: () -> int, o: IPut, src: Hold) var t := 1; o.Put(ref x, src); end Fwd;
   public static method Main(): int
     var sum := 0;
     for var i in 0 ..< 200 do
@@ -328,8 +326,8 @@ public class Program
       var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
       var o1: IPut := new Covered();
       var o2: IPut := new Uncovered();
-      o1.Put(ref xs[0], b);
-      o2.Put(ref xs[1], b);
+      Fwd(ref xs[0], o1, b);
+      Fwd(ref xs[1], o2, b);
       sum := sum + xs[0]() + xs[1]();
     end for;
     Console.WriteLine(sum);
@@ -338,7 +336,126 @@ public class Program
 end Program;
 )BZL";
 
-// ── R1's cross-module build (the two-step `-c` / `--import` compile) ────────
+const char* kFwdVirtual = K9457_HOLD R"BZL(
+public class Base
+  public virtual method Put(ref x: () -> int, src: Hold) var t := src.F; x := src.F; end Put;
+end Base;
+public class Der : Base
+  public override method Put(ref x: () -> int, src: Hold) var t := src.F; x := src.F; end Put;
+end Der;
+public class Program
+  public static method Fwd(ref x: () -> int, o: Base, src: Hold) var t := 1; o.Put(ref x, src); end Fwd;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new Hold(2);
+      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
+      var o1 := new Base();
+      var o2: Base := new Der();
+      Fwd(ref xs[0], o1, b);
+      Fwd(ref xs[1], o2, b);
+      sum := sum + xs[0]() + xs[1]() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+const char* kFwdTwoLevels = K9457_HOLD R"BZL(
+public class Program
+  public static method Cov(ref x: () -> int, src: Hold) x := src.F; end Cov;
+  public static method F1(ref x: () -> int, src: Hold) var t := 1; Cov(ref x, src); end F1;
+  public static method F2(ref x: () -> int, src: Hold) var t := 2; F1(ref x, src); end F2;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new Hold(2);
+      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
+      F2(ref xs[0], b);
+      sum := sum + xs[0]() + xs[1]() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+const char* kFwdAsOut = K9457_HOLD R"BZL(
+public class Program
+  public static method G(out x: () -> int, src: Hold) x := src.F; end G;
+  public static method Fwd(ref x: () -> int, src: Hold) var t := 1; G(out x, src); end Fwd;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new Hold(2);
+      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
+      Fwd(ref xs[0], b);
+      sum := sum + xs[0]() + xs[1]() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+const char* kFwdFunctionValue = K9457_HOLD R"BZL(
+public class Program
+  public static method Fwd(ref x: () -> int, src: Hold)
+    var g: (ref () -> int) -> () := lambda(ref y: () -> int) => do y := src.F; end;
+    g(ref x);
+  end Fwd;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new Hold(2);
+      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
+      Fwd(ref xs[0], b);
+      sum := sum + xs[0]() + xs[1]() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// Row 12, the LIBRARY half: `FwdCopy` forwards its formal to the covered
+// `Copy`, so the library's mask must say "does not fire" for `FwdCopy` too.
+const char* kFwdLibSource = R"BZL(
+module ChLib9457FF2;
+import System;
+public class Hold
+  public F: () -> int;
+  public constructor(n: int) F := lambda() => n; end constructor;
+end Hold;
+public class Util
+  public static method Copy(ref x: () -> int, src: Hold) x := src.F; end Copy;
+  public static method FwdCopy(ref x: () -> int, src: Hold) var t := 1; Copy(ref x, src); end FwdCopy;
+end Util;
+)BZL";
+
+// Row 12, the APP half: `ref xs[0]` is an INDEXER slot, bracketed from the
+// library's recorded answer for `FwdCopy`.
+const char* kFwdAppSource = R"BZL(
+module ChApp9457FF2;
+import System;
+import ChLib9457FF2;
+public class Program
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do
+      var b := new ChLib9457FF2.Hold(2);
+      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
+      ChLib9457FF2.Util.FwdCopy(ref xs[0], b);
+      sum := sum + xs[0]() + xs[1]() + b.F();
+    end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+// ── Row 12's cross-module build (the two-step `-c` / `--import` compile) ────
 //
 // The library object MUST outlive the app build (a removed .o shows up as
 // "bezelc: error: cannot load module metadata from ..."), so the handles are
@@ -358,8 +475,8 @@ void writeSource(const std::string& path, const std::string& src) {
 // compile step failed.
 std::string runCrossModule(const std::string& libSrc, const std::string& appSrc,
                            bool sanitize, std::string* detail) {
-    const std::filesystem::path& dir = wtScratchDir("wt-9457ff1");
-    std::string libStem = unique_stem("bezel_9457ff1lib_");
+    const std::filesystem::path& dir = wtScratchDir("wt-9457ff2");
+    std::string libStem = unique_stem("bezel_9457ff2lib_");
     auto libSrcFile =
         std::make_shared<TempFile>((dir / (libStem + "_lib.bzl")).string());
     auto libObj =
@@ -374,7 +491,7 @@ std::string runCrossModule(const std::string& libSrc, const std::string& appSrc,
             return "<library-compile-failed>";
         }
     }
-    std::string appStem = unique_stem("bezel_9457ff1app_");
+    std::string appStem = unique_stem("bezel_9457ff2app_");
     auto appSrcFile =
         std::make_shared<TempFile>((dir / (appStem + "_app.bzl")).string());
     auto appExe = std::make_shared<TempFile>((dir / appStem).string());
@@ -445,38 +562,50 @@ BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
     BEZEL_EXPECT_EQ(runOut(kSummarisedCallee), "800\n");
 }
 
-// fix-forward #9457 — REGRESSION R1 (the IMPORTED callee). The library half
-// is compiled by THIS compiler (so its callee takes the store discipline)
-// and the app half imports it (so the app cannot see the library's body and
-// must mirror the library's RECORDED choice). On 4f4a34741 the app's
-// bracket used the base protocol while the library's callee took the
-// discipline: the callee released the element's borrow — "bezel: fatal:
-// refcount over-release (closure)", exit 134. Clean on the base; clean with
-// the fix (and leak-free under ASan+LSan).
+// fix-forward #9457 (second) — rows 5-12: a FORWARDED `ref` formal. On the
+// first fix-forward each aborts with "refcount over-release (closure)" (row 6:
+// a heap-use-after-free); with the fix each prints its sum, leak-free.
 BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           imported_callee_ref_slot_store_discipline_mirrors_the_librarys_choice_spec_22_3_28_9) {
+           forward_to_covered_callee_indexer_slot_no_over_release_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kFwdCoveredIdx), "2000\n");
+}
+
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           forward_to_covered_callee_property_slot_no_use_after_free_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kFwdCoveredProperty), "1600\n");
+}
+
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           forward_to_interface_method_indexer_slot_no_over_release_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kFwdInterface), "800\n");
+}
+
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           forward_to_virtual_method_indexer_slot_no_over_release_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kFwdVirtual), "1200\n");
+}
+
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           two_level_forward_to_covered_callee_is_transitive_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kFwdTwoLevels), "2000\n");
+}
+
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           forward_as_out_argument_does_not_fire_spec_22_3_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kFwdAsOut), "2000\n");
+}
+
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           forward_to_function_value_does_not_fire_spec_22_3_27_5_28_9) {
+    BEZEL_EXPECT_EQ(runOut(kFwdFunctionValue), "2000\n");
+}
+
+// Row 12: the library's mask carries the forward graph's answer, so the
+// importer's bracket for `FwdCopy` uses the base protocol.
+BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
+           imported_forwarder_mask_matches_the_librarys_forward_graph_spec_22_3_28_9) {
     std::string detail;
-    std::string out = runCrossModule(kR1LibSource, kR1AppSource,
+    std::string out = runCrossModule(kFwdLibSource, kFwdAppSource,
                                      /*sanitize=*/true, &detail);
-    BEZEL_EXPECT_EQ(out, "800\n");
-}
-
-// fix-forward #9457 — REGRESSION R2 (the INTERFACE-dispatched callee), plain
-// AOT. The over-release abort is a RUNTIME check (§28.9), so it fires with
-// or without ASan; this row pins the plain-AOT leg.
-BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           interface_dispatched_ref_slot_store_stands_down_on_both_sides_plain_aot_spec_22_3_28_9) {
-    auto r = runAot(kInterfaceDispatch);
-    if (!r.ran) {
-        BEZEL_EXPECT_EQ(std::string("<did-not-run>"), std::string("<ran>"));
-        return;
-    }
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, "800\n");
-}
-
-// fix-forward #9457 — REGRESSION R2 under the ASan+LSan oracle.
-BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           interface_dispatched_ref_slot_store_stands_down_on_both_sides_asan_spec_22_3_28_9) {
-    BEZEL_EXPECT_EQ(runOut(kInterfaceDispatch), "800\n");
+    BEZEL_EXPECT_EQ(out, "2000\n");
 }

@@ -25,6 +25,7 @@
 #include "sema/DefiniteAssignment.hpp"
 #include "sema/EntryPoint.hpp"
 #include "sema/PureChecker.hpp"
+#include "sema/RefParamStoreSummary.hpp"
 #include "sema/StaticInitCycles.hpp"
 #include "sema/ExprTypecheck.hpp"
 #include "sema/SemaContext.hpp"
@@ -1094,6 +1095,8 @@ CompileResult Driver::compileExecutableObject(
         // type resolution, expression typecheck. Each pass annotates
         // the AST via side-tables on SemaContext.
         sema::SemaContext semaCtx(diagnostics);
+        // fix-forward #9457 (second): one compilation's ref-store masks only.
+        refstore::reset();
         // §28.3 *Diagnostics* trust-admission report mode (v0.307, #4605).
         // Off by default; set before any pass runs so every admission site in
         // the ownership pass can consult it.
@@ -1304,6 +1307,8 @@ CompileResult Driver::compileObject(const std::string& path,
         // (the library/object path mirrors compileFile).
         injectStdlibPrelude(*unit);
         sema::SemaContext semaCtx(diagnostics);
+        // fix-forward #9457 (second): one compilation's ref-store masks only.
+        refstore::reset();
         // §28.3 *Diagnostics* trust-admission report mode (v0.307, #4605).
         // Off by default; set before any pass runs so every admission site in
         // the ownership pass can consult it.
