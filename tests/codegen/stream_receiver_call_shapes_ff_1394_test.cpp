@@ -139,7 +139,8 @@ BEZEL_TEST(stream_shape_ff_1394_7_1, stream_receiver_bound_to_a_generic_subclass
         if (d.severity == bezel::Severity::Error &&
             d.message.find("`Stream.Write` on a `Stream`-typed receiver cannot yet "
                            "dispatch to the generic `Stream` subclass `G`") !=
-                std::string::npos)
+                std::string::npos &&
+            d.message.find("implementation limit (#9641)") != std::string::npos)
             refused = true;
     BEZEL_EXPECT_TRUE(refused);
 }

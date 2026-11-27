@@ -24158,7 +24158,9 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // each instantiation its own descriptor and its own override
                 // specialization (#1843), which this per-class dispatch does
                 // not enumerate. Refuse the call at compile time rather than
-                // let such a receiver reach a dead-end edge at run time.
+                // let such a receiver reach a dead-end edge at run time. The
+                // refusal is an IMPLEMENTATION LIMIT (#9641), not a §7.1
+                // rule: §7.1 admits a generic subclass of `Stream`.
                 const sema::TypeSymbol* generic = nullptr;
                 unsigned guard = 0;
                 for (const sema::TypeSymbol* cur = ts; cur && guard < 256u;
@@ -24183,10 +24185,12 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         "` on a `Stream`-typed receiver cannot yet dispatch to "
                         "the generic `Stream` subclass `" +
                         std::string(generic->name) +
-                        "` this program declares (stdlib \xC2\xA7""7.1, "
-                        "v0.360; #1394): each instantiation has its own "
-                        "override, and this call site does not enumerate "
-                        "them. Call `" + std::string(ma2->member) +
+                        "` this program declares: this is an implementation "
+                        "limit (#9641), not a stdlib rule (stdlib "
+                        "\xC2\xA7""7.1, v0.360, lets user code derive from "
+                        "`Stream`). Each instantiation has its own override, "
+                        "and this call site does not enumerate them. Call `" +
+                        std::string(ma2->member) +
                         "` through a receiver typed as the subclass");
                     // The call's result type (`Read` -> int), so the
                     // dispatch stops here; the compile has failed.
@@ -24313,7 +24317,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     "\"`Stream." + std::string(ma2->member) +
                         "` reached a `Stream` subclass this call site does "
                         "not know (declared in a module compiled after it); "
-                        "its override cannot be dispatched (#1394)\"",
+                        "its override cannot be dispatched (implementation "
+                        "limit, #9641)\"",
                     false)});
             builder_.CreateUnreachable();
             builder_.SetInsertPoint(endBB);
