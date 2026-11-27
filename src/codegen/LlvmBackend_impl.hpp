@@ -30097,8 +30097,24 @@ private:
     // binding stays excluded: the closure mint's consumer
     // (`isLambdaClosureReturnCall`) requires a non-nullable function type, so
     // admitting one here would make the producer mint without its release.
+    //
+    // fix #9120 staging regression (§7.1, §14.1, §28.9, v0.360): a DECLARED
+    // `T?` result whose `T` binds to `string` / `string?` is minted too. At
+    // that binding `T?` is the same nullable `string` reference (§7.1), and
+    // the CALL SITE outside the generic sees only the instantiated
+    // `() -> string?` and releases its result like any `string?` closure
+    // result (isPlusOneStringProducer's closure-call arm, #2196 "nullable OR
+    // non-nullable"), so a +0 borrow from `lambda(): T? => p` was dropped
+    // twice ("refcount over-release (string)"). The over-release was masked
+    // only while the §17.13 discard `_ := r;` disarmed the bound local's
+    // release; fix #9538 made that discard a read, which exposed it. The
+    // consumers inside the generic read the same predicate, so a declared
+    // `T?` at a `string` binding now takes exactly the verdicts the
+    // non-nullable `T` twin takes there (fix #8946). A declared `T?` over any
+    // other binding (a value type's tagged carrier, a nullable function)
+    // stays unminted, exactly as before.
     const sema::TypeRef* mintedBareTypeParamResult(const sema::TypeRef* t) const {
-        if (!t || t->nullable || genericSubstSemaTy_.empty() ||
+        if (!t || genericSubstSemaTy_.empty() ||
             !isBareTypeParamRef(t) ||
             lambdaCalleeOwnTParams_.count(t->headName()))
             return nullptr;
@@ -30110,6 +30126,7 @@ private:
             sub->kind == sema::TypeRef::Kind::Primitive &&
             sub->primitive == sema::PrimitiveType::String;
         if (isString) return sub;  // the NULLABLE form included (fix #9118)
+        if (t->nullable) return nullptr;  // only a `string` binding (above)
         if (sub->nullable) return nullptr;
         return sub->kind == sema::TypeRef::Kind::Function ? sub : nullptr;
     }

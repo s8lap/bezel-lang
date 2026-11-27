@@ -23,17 +23,17 @@
 // over many iterations (a closure that captures a runtime-built string,
 // released once per iteration).
 //
-// THE CONSUMER SPELLING (why the string rows bind the result and do not
-// `??`-coalesce it): a closure result typed by a DECLARED `T?` takes no +1
-// mint — `mintedBareTypeParamResult` declines a nullable type parameter — so
-// the result is a BORROW of the captured argument. A consumer that RELEASES
-// the result (the `??` operator's left operand, or a discarded call result)
-// therefore releases a reference the producer never minted and the program
-// aborts with "refcount over-release (string)" (§28.9). That is a SEPARATE,
-// PRE-EXISTING defect (it reproduces on the base through the block-bodied
-// twin, which compiled there) and is filed separately; the rows below consume
-// the closure's result AS A BORROW, so they measure this lane's lowering fix
-// and not that one.
+// THE CONSUMER SPELLING (why rows (b) / (d) bind the result and discard it
+// with `_ := r;`): when they were written a closure result typed by a
+// DECLARED `T?` took no +1 mint, and the discard happened to disarm the bound
+// local's release, so those rows measured only the lowering. Fix #9538 made
+// the §17.13 discard a read (the local's release is armed), which exposed the
+// missing mint as "refcount over-release (string)" in both rows. The staging
+// fix-forward mints the declared `T?` result at a `string` / `string?`
+// binding (`mintedBareTypeParamResult`, §7.1 / §28.9), exactly as the
+// non-nullable `T` twin is minted (#8946); rows (i) and (j) pin the two
+// consumer spellings that released an unminted reference without any
+// discard: a bound local, and the `??` operator's left operand.
 //
 // The two controls are the twins the issue records as already correct: the
 // NON-generic method (`() -> string?` over a plain nullable parameter) and the
@@ -258,6 +258,55 @@ const char* kControlBlockBody =
     "  end Main;\n"
     "end Program;\n";
 
+// (i) The BIND-ONLY consumer (#9120 staging regression): the `string`
+// instantiation with a runtime-built argument, the result bound to a local
+// that is read and goes out of scope — no discard. The bound local releases
+// the closure's result at scope end, so the closure must hand it a +1.
+const char* kStringBindOnly =
+    "module M; import System;\n"
+    "public class Program\n"
+    "  public static method M<T>(p: T): () -> T?\n"
+    "    return lambda(): T? => p;\n"
+    "  end M;\n"
+    "  public static method Main(): int\n"
+    "    var tot := 0;\n"
+    "    var i := 0;\n"
+    "    while i < 200 do\n"
+    "      var s := \"v\" + (40 + i mod 10).ToString();\n"
+    "      var f := Program.M<string>(s);\n"
+    "      var r := f();\n"
+    "      if r <> null then tot := tot + r!.Length; end if;\n"
+    "      i := i + 1;\n"
+    "    end;\n"
+    "    Console.WriteLine(tot);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// (j) The `??` consumer over the BLOCK-bodied twin at `string`, with a
+// runtime-built argument: the operator's left operand is a released call
+// result, and the block body's `return p;` mints through `emitReturn`'s
+// lambda arm (`currentLambdaReturnSemaTy_`, the same predicate).
+const char* kBlockBodyCoalesce =
+    "module M; import System;\n"
+    "public class Program\n"
+    "  public static method M<T>(p: T): () -> T?\n"
+    "    return lambda(): T? => do return p; end;\n"
+    "  end M;\n"
+    "  public static method Main(): int\n"
+    "    var tot := 0;\n"
+    "    var i := 0;\n"
+    "    while i < 200 do\n"
+    "      var s := \"v\" + (40 + i mod 10).ToString();\n"
+    "      var f := Program.M<string>(s);\n"
+    "      tot := tot + (f() ?? \"none\").Length;\n"
+    "      i := i + 1;\n"
+    "    end;\n"
+    "    Console.WriteLine(tot);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
 // `n` copies of `line` — the 200-iteration rows that print one line each.
 std::string repeatedLines(int n, const std::string& line) {
     std::string out;
@@ -384,4 +433,27 @@ BEZEL_TEST(ownership_generic_fn_type_nullable_type_param_9120,
 BEZEL_TEST(ownership_generic_fn_type_nullable_type_param_9120,
            control_block_body_twin_unchanged_spec_22_2) {
     expectClean(kControlBlockBody, "hi\n");
+}
+
+// ---------------------------------------------------------------------------
+// (i) #9120 staging regression — the BIND-ONLY consumer: a declared `T?`
+// closure result at `string` bound to a local, no discard. RED on r30-c1 @
+// 1e3b1be52 ("refcount over-release (string)": the local released a
+// reference the closure never minted); GREEN with the declared-`T?` mint.
+// ---------------------------------------------------------------------------
+
+BEZEL_TEST(ownership_generic_fn_type_nullable_type_param_9120,
+           string_bind_only_consumer_takes_the_minted_result_spec_28_9) {
+    expectClean(kStringBindOnly, "600\n");
+}
+
+// ---------------------------------------------------------------------------
+// (j) #9120 staging regression — the `??` consumer over the block-bodied
+// twin at `string`, runtime-built argument. RED on r30-c1 @ 1e3b1be52 (the
+// same over-release); GREEN with the declared-`T?` mint.
+// ---------------------------------------------------------------------------
+
+BEZEL_TEST(ownership_generic_fn_type_nullable_type_param_9120,
+           block_body_coalesce_consumer_takes_the_minted_result_spec_28_9) {
+    expectClean(kBlockBodyCoalesce, "600\n");
 }
