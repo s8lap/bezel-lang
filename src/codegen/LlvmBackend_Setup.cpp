@@ -51936,6 +51936,94 @@ void Emitter::collectClosureReleaseEligible(
 
     // fix #8479: the candidates a `return` names bare (see the alias-source
     // pass after this loop).
+    // fix #9674 (§28.9, §27.5, v0.360): does a `return <ld>;` of the local
+    // sit BELOW a branch of the statement list that declares the local — under
+    // an `if` / `else` / `case` arm, a loop body, a `try` / `catch` / `finally`
+    // or a `do` block nested in it — so that some path out of the local's
+    // scope does not take it? A `return` that is a direct statement of the
+    // declaring list is reached on every path that gets past it (the locals
+    // declared after the return cannot run), so the slot's reference
+    // transferring out there leaves no path holding one.
+    auto bareReturnUnderBranch = [&](const ast::Node* ld) -> bool {
+        using StmtList = std::vector<std::unique_ptr<ast::Stmt>>;
+        const void* key = static_cast<const void*>(ld);
+        std::function<bool(const ast::Stmt*)> hasReturn =
+                [&](const ast::Stmt* st) -> bool {
+            if (!st) return false;
+            if (auto* r = dynamic_cast<const ast::ReturnStmt*>(st)) {
+                ClosureEscapeWalker rw{ctx_, key, &slotPolicy};
+                return r->value && rw.isTargetIdent(r->value.get());
+            }
+            auto any = [&](const StmtList& l) {
+                for (auto& x : l)
+                    if (hasReturn(x.get())) return true;
+                return false;
+            };
+            if (auto* is = dynamic_cast<const ast::IfStmt*>(st)) {
+                if (any(is->ifBranch.body) || any(is->elseBody)) return true;
+                for (auto& br : is->elifBranches)
+                    if (any(br.body)) return true;
+            } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st)) {
+                return any(ws->body);
+            } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(st)) {
+                return any(fs->body);
+            } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(st)) {
+                return any(d->body);
+            } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st)) {
+                if (any(ts->body) || any(ts->finallyBody)) return true;
+                for (auto& c : ts->catches)
+                    if (hasReturn(c.body.get())) return true;
+            } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st)) {
+                for (auto& arm : cs->arms)
+                    if (any(arm.stmts)) return true;
+            }
+            return false;
+        };
+        // Find the list that holds the declaration, then ask whether any
+        // statement of it AFTER the declaration returns the local below a
+        // branch.
+        std::function<std::optional<bool>(const StmtList&)> inList =
+                [&](const StmtList& l) -> std::optional<bool> {
+            for (std::size_t i = 0; i < l.size(); ++i) {
+                if (static_cast<const void*>(l[i].get()) == key) {
+                    for (std::size_t j = i + 1; j < l.size(); ++j) {
+                        const ast::Stmt* st = l[j].get();
+                        if (dynamic_cast<const ast::ReturnStmt*>(st)) continue;
+                        if (hasReturn(st)) return true;
+                    }
+                    return false;
+                }
+            }
+            auto sub = [&](const StmtList& c) -> std::optional<bool> {
+                return inList(c);
+            };
+            for (auto& st : l) {
+                std::optional<bool> r;
+                if (auto* is = dynamic_cast<const ast::IfStmt*>(st.get())) {
+                    r = sub(is->ifBranch.body);
+                    for (auto& br : is->elifBranches)
+                        if (!r) r = sub(br.body);
+                    if (!r) r = sub(is->elseBody);
+                } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st.get())) {
+                    r = sub(ws->body);
+                } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(st.get())) {
+                    r = sub(fs->body);
+                } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(st.get())) {
+                    r = sub(d->body);
+                } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st.get())) {
+                    r = sub(ts->body);
+                    if (!r) r = sub(ts->finallyBody);
+                } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st.get())) {
+                    for (auto& arm : cs->arms)
+                        if (!r) r = sub(arm.stmts);
+                }
+                if (r) return r;
+            }
+            return std::nullopt;
+        };
+        return inList(body).value_or(false);
+    };
+
     std::unordered_set<const void*> returnedByName;
     for (const ast::Node* ld : candidates) {
         ClosureEscapeWalker w{ctx_, static_cast<const void*>(ld), &slotPolicy};
@@ -52146,6 +52234,36 @@ void Emitter::collectClosureReleaseEligible(
                 if (w.escapedDueToReassign && !leavesFrame)
                     w.escaped = false;
                 else if (!w.returnedByTransfer_)
+                    closureEscapingScopeEndRelease_.insert(ldKey);
+            } else if (w.isReturned_ && !w.returnedByTransfer_ &&
+                       !w.mayOutliveScope_ && bareReturnUnderBranch(ld)) {
+                // fix #9674 (§28.9, §27.5, v0.360): the local's ONLY way out
+                // of the frame is a `return` of its bare name that sits under
+                // a branch of its scope (`if i = 1 then return f; end if;`).
+                // A return TRANSFERS the slot's reference, and the paths that
+                // do not take the branch (a loop body's other passes, the
+                // fall-through) have no release armed at all, so each leaked
+                // the closure (MEASURED on r30-c1, 200 iterations: one 64 B
+                // object per un-returned pass). Arm the scope-end release
+                // like an assigned-to local's (`closureEscapingScopeEndRelease_`,
+                // fix #8480): the `return` then MINTS the caller's reference
+                // and the slot's own is given back on every exit, the
+                // returning one included. The second walk, with a bare
+                // `return` of the target ignored, proves the return is the
+                // ONLY escape - a field / collection store or a capture keeps
+                // the pre-existing no-release verdict.
+                ClosureEscapeWalker tw{ctx_, static_cast<const void*>(ld),
+                                       &slotPolicy};
+                tw.coalesceReturnTransfers = coalesceReturnTransfers;
+                tw.ownedAliasDecls = &sourceSafeAliases;
+                tw.assignBinds = &assignBinds;
+                tw.scrutineeBorrowMode = true;
+                tw.reassignedLocals = &assignedLocals;
+                tw.walkWholeBody = true;
+                tw.ignoreBareReturn_ = true;
+                for (auto& st : body) tw.stmt(st.get());
+                if (tw.sawIgnoredBareReturn_ && !tw.escaped &&
+                    !tw.mayOutliveScope_ && !tw.isCapturedCellSlot_)
                     closureEscapingScopeEndRelease_.insert(ldKey);
             }
         }
