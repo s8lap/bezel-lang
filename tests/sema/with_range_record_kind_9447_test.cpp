@@ -22,13 +22,20 @@
 // stdlib), not by the compiler's representation of it: `src/sema/
 // WithFamily.hpp`'s `withSourceKind` reads a built-in source's kind from the
 // name the spec / stdlib declares it under, so `Range<T>` is record-typed.
-// The §9.5 copy of an intrinsic record's storage is not minted by this
-// compiler yet, so the diagnostic states the source's REAL kind — it must
-// never report a record-typed source as class-typed.
+// A record-typed source is ADMITTED by §9.5, so the program compiles and
+// runs; the kind is never reported as class-typed.
 //
-// THE ROWS. The row below is RED on the base (09c810252): there the
-// diagnostic says "class-typed".  The CONTROL row is green on the base by
-// design (it pins what the fix must NOT change) and is red under the
+// SINCE #9473 (394ebecaf, #9528). When #9447 landed, the compiler did not yet
+// mint the §9.5 copy of an intrinsic record's storage, so the row asserted
+// the honest "record-typed ... does not yet copy this built-in record's
+// storage" decline.  #9473 minted the `Range<T>` copy, so that decline no
+// longer fires and the row now pins what §9.5 decides for a record-typed
+// source: the `with` compiles and the copy carries the named component
+// (§9.5: "`with` produces a copy with the named fields replaced").
+//
+// THE ROWS. The row below is RED on the pre-#9447 base (09c810252): there the
+// source was rejected as "class-typed".  The CONTROL row is green on the base
+// by design (it pins what the fix must NOT change) and is red under the
 // plausible wrong fix the commit body names.
 
 #include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
@@ -50,7 +57,7 @@ const char* kRangeSource =
     "  public static method Main(): int "
     "    var r := 1..5; "
     "    var s := r with(End := 9); "
-    "    Console.WriteLine(s.End); "
+    "    Console.WriteLine($\"{s.End}\"); "
     "    return 0; "
     "  end Main; "
     "end Program;";
@@ -58,23 +65,20 @@ const char* kRangeSource =
 } // namespace
 
 // ---------------------------------------------------------------------------
-// THE ISSUE'S REPRO. The diagnostic must state the source's REAL kind —
-// record-typed — and must NOT call a record-typed source class-typed.
+// THE ISSUE'S REPRO. §9.5: the source must be record-typed; `Range<T>` is a
+// record (§16.3), so the `with` is ADMITTED and the copy carries `End := 9`.
+// It must NOT be rejected as a class-typed source.
 //
-// RED on the base: the base says "class-typed".
+// RED on the pre-#9447 base: there the program is rejected as "class-typed".
 // ---------------------------------------------------------------------------
 BEZEL_TEST(with_range_record_kind_9447,
            with_over_a_range_source_is_not_reported_class_typed_9_5) {
     auto r = runAot(kRangeSource);
-    BEZEL_EXPECT_FALSE(r.ran);
-    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    // The source's REAL kind (spec §16.3: `public record Range<T>`).
-    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "`with` requires a record-typed source; this source is "
-           "record-typed"));
-    // ... and NEVER the class-source wording for a record-typed source.
-    BEZEL_EXPECT_FALSE(bezel::test::diagnosticMessageContains(
-        r, "this source is class-typed"));
+    // Compiles and runs: a record-typed source is admitted (§9.5, §16.3).
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    // The copy carries the named component (§9.5).
+    BEZEL_EXPECT_EQ(r.stdoutText, "9\n");
 }
 
 // ---------------------------------------------------------------------------
