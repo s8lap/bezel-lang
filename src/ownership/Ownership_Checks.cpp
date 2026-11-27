@@ -10781,8 +10781,115 @@ const ast::IdentifierExpr* MethodOwnership::findReceiverCapture(
     return nullptr;
 }
 
+// fix #9710 (§19.3, §35.5, §28.3.8 provenance clause 1, v0.360): see the
+// declaration. §35.5 *The borrowing match*: "a pattern binding is a borrow
+// whose source is the scrutinee's source … for borrow-bearing and owning
+// choices, class-typed payload bindings are borrows, and a binding of a
+// payload of move-only value type … is likewise a borrow". §19.3 gives the
+// same reading to a record destructure and to a binding beneath a nested
+// pattern. The owning match's transferred whole-slot bindings are the one
+// exception (§35.5: "an owned local of the arm body's scope"), and the
+// pre-pass that decided the transfer recorded them.
+bool MethodOwnership::isBorrowedPatternBinding(const sema::Symbol* sym) const {
+    auto* loc = dynamic_cast<const sema::LocalSymbol*>(sym);
+    if (!loc || !loc->decl ||
+        !dynamic_cast<const ast::BindingPattern*>(loc->decl))
+        return false;
+    if (isOwningMatchTransferredArmBinding(loc)) return false;
+    const sema::TypeRef* bt = loc->declType;
+    if (!bt) return false;
+    if (bt->kind == sema::TypeRef::Kind::Named) {
+        if (bt->declaration) {
+            if (!bt->declaration->isValueBuiltin &&
+                (bt->declaration->kind == ast::TypeDeclKind::Class ||
+                 bt->declaration->kind == ast::TypeDeclKind::Interface))
+                return true;
+        } else if (isBorrowableOwnedSinkType(bt)) {
+            // A declaration-less builtin class (a collection, `StringBuilder`,
+            // an exception). A bare type parameter is not one.
+            return true;
+        }
+    }
+    // A binding of a borrow-bearing record, span or choice (§28.3.8 clause 1:
+    // "a captured local or parameter of a value type that holds borrows (§3.6)
+    // the sources of the borrows it carries") is NOT judged here: the §9.7
+    // carried-source legs (#2180) already resolve that binding's carried
+    // sources and report at the capture, so a second leg here would report
+    // the same capture twice.
+    return borrowOnlyMoveOnlyArmBindings_.count(loc) != 0;
+}
+
+const ast::IdentifierExpr* MethodOwnership::findBorrowedPatternBindingCapture(
+    const ast::Expr& e) const {
+    std::vector<const ast::LambdaExpr*> lambdas;
+    std::function<void(const ast::Expr&)> findLambdas =
+        [&](const ast::Expr& x) {
+            if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&x)) {
+                lambdas.push_back(lam);
+                return;
+            }
+            if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&x)) {
+                if (cd->thenValue) findLambdas(*cd->thenValue);
+                if (cd->elseValue) findLambdas(*cd->elseValue);
+                return;
+            }
+            // `(case s of Has(b) => lambda() => b.v, …)`: each expression arm
+            // is the construct's value, so a lambda there stands at the sink.
+            if (auto* ce = dynamic_cast<const ast::CaseExpr*>(&x)) {
+                for (const ast::CaseArm& arm : ce->arms)
+                    if (arm.bodyKind == ast::CaseArmBodyKind::Expression &&
+                        arm.exprBody)
+                        findLambdas(*arm.exprBody);
+            }
+        };
+    findLambdas(e);
+    for (const ast::LambdaExpr* lam : lambdas) {
+        std::vector<const ast::IdentifierExpr*> ids;
+        deepCaptureWalk_ = true;
+        collectLambdaIdentifiers(*lam, ids);
+        deepCaptureWalk_ = false;
+        for (const ast::IdentifierExpr* id : ids) {
+            sema::Symbol* sym = ctx_.exprSymbol(*id);
+            if (!isBorrowedPatternBinding(sym)) continue;
+            // A binding declared inside the lambda (`lambda(s: Slot) =>
+            // (case s of Has(b) => b.v, …)`) is the lambda's own local, re-
+            // bound per invocation: not a capture.
+            const std::uint32_t at =
+                static_cast<const sema::LocalSymbol*>(sym)
+                    ->decl->span.begin.offset;
+            if (at >= lam->span.begin.offset && at <= lam->span.end.offset)
+                continue;
+            return id;
+        }
+    }
+    return nullptr;
+}
+
 void MethodOwnership::reportReceiverCaptureAtSink(
     const ast::IdentifierExpr& id, const std::string& what) {
+    // The sink rule's own words, shared by both legs below.
+    static const char* const kSinkTail =
+        ", so the closure's source set is non-empty, and a function value "
+        "with a non-empty source set may not be stored in a field, in any "
+        "collection, in a property or indexer, or through an `out` or "
+        "`ref` parameter, nor returned from the enclosing method (§28.3 "
+        "sink rule, v0.340; copy the data the closure needs into a local "
+        "and capture that, or pass the closure to a `scoped` parameter, "
+        "§28.14)";
+    // fix #9710 (§19.3, §35.5, §28.3.8 provenance clause 1, v0.360): the
+    // captured binding is a borrowed `case` pattern binding, not the
+    // receiver.
+    if (isBorrowedPatternBinding(ctx_.exprSymbol(id))) {
+        report(Severity::Error, id.span.begin,
+               std::string("closure ") + what + " captures `" +
+               std::string(id.name) +
+               "` — a pattern binding that the match does not transfer is a "
+               "borrow whose source is the scrutinee's source (§19.3, "
+               "§35.5), and a captured borrowed local contributes that "
+               "source (§28.3.8 provenance clause 1)" +
+               kSinkTail);
+        return;
+    }
     const bool explicitThis = id.name == "this" || id.name == "base";
     std::string kind;
     switch (receiverType_->kind) {
@@ -10813,13 +10920,7 @@ void MethodOwnership::reportReceiverCaptureAtSink(
                           "holds (§9.4, §9.7)"
                         : ", `this` is a borrow whose source is the caller's "
                           "object") +
-           ", so the closure's source set is non-empty, and a function value "
-           "with a non-empty source set may not be stored in a field, in any "
-           "collection, in a property or indexer, or through an `out` or "
-           "`ref` parameter, nor returned from the enclosing method (§28.3 "
-           "sink rule, v0.340; copy the data the closure needs into a local "
-           "and capture that, or pass the closure to a `scoped` parameter, "
-           "§28.14)");
+           kSinkTail);
 }
 
 // fix #6767 (§9.4, §3.6 rule 2, v0.359): see GenericReceiverCaptureObligation
@@ -10839,14 +10940,25 @@ void setActiveGenericReceiverCaptureObligations(
     tlGenericReceiverCaptureObligations = sink;
 }
 
-void MethodOwnership::checkReceiverCaptureAtSink(const ast::Expr& e,
+bool MethodOwnership::checkReceiverCaptureAtSink(const ast::Expr& e,
                                                  const std::string& what) {
-    if (!receiverType_) return;
-    if (receiverCarriesBorrowForSink()) {
-        if (const ast::IdentifierExpr* cap = findReceiverCapture(e))
+    if (receiverType_ && receiverCarriesBorrowForSink()) {
+        if (const ast::IdentifierExpr* cap = findReceiverCapture(e)) {
             reportReceiverCaptureAtSink(*cap, what);
-        return;
+            return true;
+        }
     }
+    // fix #9710 (§19.3, §35.5, §28.3.8 provenance clause 1, v0.360): a lambda
+    // that captures a borrowed `case` pattern binding has a non-empty source
+    // set as surely as one that captures the receiver it was matched out of
+    // (`case this of Has(b) => xs.Add(lambda() => b.v)`), and as one over a
+    // binding matched out of a field, a parameter or a local. Judged in every
+    // body, a static one included.
+    if (const ast::IdentifierExpr* pb = findBorrowedPatternBindingCapture(e)) {
+        reportReceiverCaptureAtSink(*pb, what);
+        return true;
+    }
+    if (!receiverType_ || receiverCarriesBorrowForSink()) return false;
     // §9.4 (v0.359): "For a generic value kind both counts are read at each
     // instantiation (§3.6 rule 2)". A generic RECORD whose declaration holds
     // no borrow — the components typed by a type parameter read as holding
@@ -10858,14 +10970,14 @@ void MethodOwnership::checkReceiverCaptureAtSink(const ast::Expr& e,
     // recorded residual.)
     if (receiverType_->kind != ast::TypeDeclKind::Record ||
         receiverType_->genericParams.empty())
-        return;
+        return false;
     std::vector<GenericReceiverCaptureObligation>* sink =
         activeGenericReceiverCaptureObligations();
-    if (!sink) return;
+    if (!sink) return false;
     const ast::IdentifierExpr* cap = findReceiverCapture(e);
-    if (!cap) return;
+    if (!cap) return false;
     for (const GenericReceiverCaptureObligation& o : *sink)
-        if (o.id == cap && o.what == what) return;
+        if (o.id == cap && o.what == what) return false;
     GenericReceiverCaptureObligation o;
     o.record = receiverType_;
     o.member = receiverMemberName_;
@@ -10874,6 +10986,7 @@ void MethodOwnership::checkReceiverCaptureAtSink(const ast::Expr& e,
     o.loc = cap->span.begin;
     o.id = cap;
     sink->push_back(std::move(o));
+    return false;  // recorded, decided at the instantiation sites
 }
 
 // The receiverCarriesBorrowForSink record walk, read under the
@@ -11171,7 +11284,9 @@ void MethodOwnership::checkGenericReceiverCaptureInstantiations(
 
 void MethodOwnership::checkReceiverCaptureOnStore(
     const ast::AssignmentStmt& as) {
-    if (!receiverType_ || as.op != ":=" || !as.target || !as.value) return;
+    // fix #9710: no receiver needed — the pattern-binding leg of
+    // checkReceiverCaptureAtSink judges every body.
+    if (as.op != ":=" || !as.target || !as.value) return;
     // §28.3 *Function-typed holders* (v0.339): "a field (a `scoped` field
     // excepted)" — a `scoped` field stores under §28.14's storage-bounded
     // admission instead, judged by that section's own checks.
@@ -11204,7 +11319,8 @@ void MethodOwnership::checkReceiverCaptureOnStore(
 
 void MethodOwnership::checkReceiverCaptureCollectionStore(
     const ast::CallExpr& call) {
-    if (!receiverType_ || !call.callee) return;
+    // fix #9710: no receiver needed (see checkReceiverCaptureOnStore).
+    if (!call.callee) return;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return;
     const std::string_view m = ma->member;
@@ -11226,14 +11342,10 @@ void MethodOwnership::checkReceiverCaptureCollectionStore(
         if (!a.value) continue;
         const std::string what = std::string("stored in a collection (`.") +
                                  std::string(m) + "(...)`)";
-        if (const ast::IdentifierExpr* cap = receiverCaptureIn(*a.value)) {
-            reportReceiverCaptureAtSink(*cap, what);
-            return;
-        }
-        // fix #6767: a generic record's capture is decided per instantiation
-        // (a no-op for a receiver judged at its declaration, just above).
-        if (!receiverCarriesBorrowForSink())
-            checkReceiverCaptureAtSink(*a.value, what);
+        // The receiver leg, the #9710 pattern-binding leg, and #6767's
+        // per-instantiation record (a generic record's capture is decided at
+        // each instantiation). One diagnostic per call.
+        if (checkReceiverCaptureAtSink(*a.value, what)) return;
     }
 }
 
@@ -26442,6 +26554,22 @@ const ast::IdentifierExpr* MethodOwnership::fnValueSourceCapture(
                       "`, a plain (borrowing) parameter — its source is this "
                       "call";
                 return id;
+            }
+            // fix #9710 (§19.3, §35.5, §28.3.8 provenance clause 1, v0.360):
+            // a borrowed `case` pattern binding declared outside the lambda —
+            // its source is the scrutinee's source.
+            if (isBorrowedPatternBinding(sym)) {
+                const std::uint32_t at =
+                    static_cast<const sema::LocalSymbol*>(sym)
+                        ->decl->span.begin.offset;
+                if (at < lam->span.begin.offset ||
+                    at > lam->span.end.offset) {
+                    why = std::string("it captures `") +
+                          std::string(sym->name) +
+                          "`, a pattern binding that is a borrow whose source "
+                          "is the scrutinee's source (§19.3, §35.5)";
+                    return id;
+                }
             }
             // §28.14 v0.177 (#1419) / §28.3.8: a closure CAPTURING a
             // call-bounded function-typed parameter has a non-empty source

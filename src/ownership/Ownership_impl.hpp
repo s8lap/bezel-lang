@@ -6042,8 +6042,28 @@ private:
     // sink `e` (`what` names it). A receiver that carries a borrow at its
     // declaration is rejected here; a GENERIC record's is recorded as a
     // GenericReceiverCaptureObligation, decided at each instantiation.
-    void checkReceiverCaptureAtSink(const ast::Expr& e,
+    // fix #9710: also rejects a lambda that captures a borrowed pattern
+    // binding (findBorrowedPatternBindingCapture), receiver or not. Returns
+    // true when it reported.
+    bool checkReceiverCaptureAtSink(const ast::Expr& e,
                                     const std::string& what);
+    // fix #9710 (§19.3, §35.5, §28.3.8 provenance clause 1, v0.360): true
+    // when `sym` is a `case` pattern binding that is a BORROW — every binding
+    // the construct does not transfer into (isOwningMatchTransferredArmBinding
+    // is the complement) whose type carries a borrow: a class or interface
+    // reference (a declaration-less builtin class included), or a move-only
+    // value payload the match does not transfer
+    // (`borrowOnlyMoveOnlyArmBindings_`). §35.5: "for borrow-bearing and
+    // owning choices, class-typed payload bindings are borrows". A bare
+    // type-parameter binding is not judged here, nor a borrow-bearing record,
+    // span or choice binding, whose carried sources the §9.7 legs judge.
+    bool isBorrowedPatternBinding(const sema::Symbol* sym) const;
+    // fix #9710: the pattern-binding twin of findReceiverCapture — the first
+    // identifier, in a lambda literal standing at `e` (directly, as an arm of
+    // a conditional, or as an expression arm of a `case`), that reads a
+    // borrowed pattern binding declared OUTSIDE that lambda; or null.
+    const ast::IdentifierExpr* findBorrowedPatternBindingCapture(
+        const ast::Expr& e) const;
     // fix #6767: does the constructed record type `inst` (a Named TypeRef
     // whose genericArgs are the instantiation's) hold a borrow — the
     // receiverCarriesBorrowForSink walk, under the instantiation's

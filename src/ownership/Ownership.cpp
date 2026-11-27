@@ -13755,8 +13755,11 @@ void MethodOwnership::handleReturn(const ast::Expr& e) {
         ctx_.diagnostics().diagnostics().size();
     checkClosureEscapesOnReturn(e);       // D1: §28.9 closure capture escape
     // fix #6634 (§28.3 sink rule, §9.4, v0.340): a returned lambda that
-    // captures the receiver. Inert for a lambda body's own `return` (a
-    // lambda-body run never has a receiver type set).
+    // captures the receiver — or, fix #9710, a borrowed `case` pattern
+    // binding. Only a method body's `return` reaches here: a lambda body's
+    // own statements are walked by the narrow lambda-body checks, never by
+    // handleReturn (§28.3.8: a `return` inside a lambda body leaves only
+    // that lambda).
     checkReceiverCaptureAtSink(e, "returned from the method");
     // fix #8852 (§9.7 / §28.3.8, v0.359): a record component whose declared
     // type is a function type admits only a capture-free function value — so
