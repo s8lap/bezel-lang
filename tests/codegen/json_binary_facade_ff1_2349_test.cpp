@@ -115,3 +115,78 @@ end Program;
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("3380\n"));
 }
+
+// ===========================================================================
+// Defect 2: the facade's `T.Deserialize(d)` binder took the FIRST
+// one-parameter static `Deserialize`. Stdlib §2.14 recognizes the factory by
+// its shape, `public static method Deserialize(d: IDeserializer): T`; another
+// overload (`Deserialize(s: string)`) is an ordinary method. Binding it passed
+// the deserializer as a string (type confusion). Stdlib §2.14, §2.15, v0.360.
+// ===========================================================================
+
+// The string overload is declared FIRST; `Json.Parse<P>` must still read
+// through the recognized `Deserialize(d: IDeserializer)` factory.
+BEZEL_TEST(codegen_json_binary_facade_ff1_2349, json_parse_selects_recognized_factory_over_earlier_string_overload_spec_2_14_2_15) {
+    JitResult r = runAot(R"BZ(module M;
+
+import System.Serialization;
+
+public class Holder
+  public static readonly S: string := "c" + 7.ToString();
+end Holder;
+
+public record P(Name: string, Age: int): ISerializable, IDeserializable
+  public static method Deserialize(s: string): P => new P(s + "!", 1);
+  public static method Deserialize(d: IDeserializer): P
+    d.BeginObject();
+    _ := d.ReadFieldName();
+    var n := d.ReadString();
+    _ := d.ReadFieldName();
+    var a := d.ReadInt();
+    d.EndObject();
+    return new P(Holder.S, n.Length + int(a));
+  end Deserialize;
+end P;
+
+public class Program
+  public static method Main()
+    var total := 0;
+    for var i in 0..<200 do
+      var p := Json.Parse<P>("{\"Name\": \"Zoe\", \"Age\": 30}");
+      total := total + p.Name.Length + p.Age;
+    end;
+    Console.WriteLine(total);
+    Console.WriteLine(Holder.S);
+  end Main;
+end Program;
+)BZ");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("7000\nc7\n"));
+}
+
+// A type whose only hand-written `Deserialize` is NOT the recognized shape
+// has no factory for the facade to call: a compile-time error at the
+// facade call, not a miscompile.
+BEZEL_TEST(codegen_json_binary_facade_ff1_2349, json_parse_without_recognized_factory_rejected_spec_2_14_2_15) {
+    JitResult r = runAot(R"BZ(module M;
+
+import System.Serialization;
+
+public record P(Name: string, Age: int): ISerializable, IDeserializable
+  public static method Deserialize(s: string): P => new P(s + "!", 1);
+end P;
+
+public class Program
+  public static method Main()
+    var p := Json.Parse<P>("{\"Name\": \"Zoe\", \"Age\": 30}");  // BAD
+    Console.WriteLine(p.Name);
+  end Main;
+end Program;
+)BZ");
+    BEZEL_EXPECT_TRUE(!r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":11:"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "is the recognized factory"));
+}

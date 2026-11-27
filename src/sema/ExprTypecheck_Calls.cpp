@@ -14,6 +14,7 @@
                                         // value record (fix #8237; shared with
                                         // codegen's comparator choice)
 #include "sema/EnumValues.hpp"  // enumDeclaresValue — §5.4's checked enum cast (#3044)
+#include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
                                    // vocabulary predicate (fix #7333)
 #include "sema/LinqStdlibOverloads.hpp"  // fix #3726: shared stdlib §5 overload table (name + arity + where)
@@ -8873,22 +8874,6 @@ static bool isSerializationFacadeMember(const MethodSymbol* ms,
            (ms->parent->name == "Json" || ms->parent->name == "Binary");
 }
 
-// stdlib §2.14 (v0.360): the declared type's own hand-written static
-// one-parameter `Deserialize` (the recognized factory), or null when the
-// factory is synthesized (§9.8) or absent.
-static const MethodSymbol* handWrittenStaticDeserialize(const TypeSymbol* t) {
-    if (!t) return nullptr;
-    for (const Symbol* m : t->members) {
-        auto* f = dynamic_cast<const MethodSymbol*>(m);
-        if (!f || f->isOperator || f->name != "Deserialize" ||
-            f->params.size() != 1)
-            continue;
-        for (auto mod : f->modifiers)
-            if (mod == "static") return f;
-    }
-    return nullptr;
-}
-
 void ExprTC::typeCall(const ast::CallExpr& ce) {
     if (!ce.callee) return;
     // §22.16 (v0.250, #3038): `old(E)` — the callee is the contextual
@@ -11631,12 +11616,41 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     report(iface);
                                     continue;
                                 }
+                                // stdlib §2.14 (v0.360): the facade reads
+                                // through the RECOGNIZED factory, matched by
+                                // its exact shape (recognizedDeserializeFactory).
+                                // A type that hand-writes `Deserialize` has no
+                                // synthesized one (§9.8 suppression, as this
+                                // implementation reads it), so with no
+                                // recognized overload among its `Deserialize`
+                                // methods the facade has no factory to call.
+                                if (argDecl && iface == "IDeserializable" &&
+                                    (isSerializationFacadeMember(ms, "Parse") ||
+                                     isSerializationFacadeMember(
+                                         ms, "ParseOwned")) &&
+                                    declaresDeserializeMethod(argDecl) &&
+                                    !recognizedDeserializeFactory(argDecl,
+                                                                  ctx_)) {
+                                    ctx_.diagnostics().report(
+                                        Severity::Error, ce.span.begin,
+                                        "`" + std::string(ms->parent->name) +
+                                        "." + std::string(ms->name) + "<" +
+                                        argNameOf(argRef) + ">`: `" +
+                                        argNameOf(argRef) +
+                                        "` declares `IDeserializable` but none "
+                                        "of its `Deserialize` methods is the "
+                                        "recognized factory `public static "
+                                        "method Deserialize(d: IDeserializer)` "
+                                        "(stdlib \xC2\xA7""2.14, "
+                                        "\xC2\xA7""2.15, v0.360)");
+                                    continue;
+                                }
                                 if (argDecl && iface == "IDeserializable" &&
                                     isSerializationFacadeMember(ms,
                                                                 "ParseOwned")) {
                                     if (const MethodSymbol* f =
-                                            handWrittenStaticDeserialize(
-                                                argDecl);
+                                            recognizedDeserializeFactory(
+                                                argDecl, ctx_);
                                         f) {
                                         const TypeRef* rt =
                                             methodReturnResolvedType(*f, ctx_);

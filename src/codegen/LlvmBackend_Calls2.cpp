@@ -7,6 +7,7 @@
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/ConstFold.hpp"  // fix #7285: §17.14 constant folding for the radix argument (§5.1)
 #include "sema/LinqStdlibOverloads.hpp"  // fix #8445: stdlib §5's operator overload table (§5 / §4.1)
+#include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 
 #include <cerrno>  // ERANGE — stdlib §9.1's 64-bit parse range failure (fix #8540)
 
@@ -14766,14 +14767,24 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     if (sit != genericSubstSemaTy_.end()) concrete = sit->second;
                 }
                 if (concrete && concrete->kind == sema::TypeRef::Kind::Named &&
-                    concrete->declaration) {
-                    const bool wantStatic = cma->member == "Deserialize";
+                    concrete->declaration && cma->member == "Deserialize") {
+                    // stdlib §2.14: the recognized factory by its exact shape,
+                    // never merely the first one-parameter static
+                    // `Deserialize` (a `Deserialize(s: string)` overload is an
+                    // ordinary method; binding it passed the deserializer as
+                    // a string — #2349 review o5).
+                    calleeSym = const_cast<sema::MethodSymbol*>(
+                        sema::recognizedDeserializeFactory(
+                            concrete->declaration, ctx_));
+                } else if (concrete &&
+                           concrete->kind == sema::TypeRef::Kind::Named &&
+                           concrete->declaration) {
+                    // `Serialize`: the instance one-parameter method.
                     for (sema::Symbol* m : concrete->declaration->members) {
                         auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
                         if (!cand || cand->isOperator ||
                             cand->name != cma->member ||
-                            cand->params.size() != 1 ||
-                            isStaticMethod(cand) != wantStatic)
+                            cand->params.size() != 1 || isStaticMethod(cand))
                             continue;
                         calleeSym = cand;
                         break;

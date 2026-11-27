@@ -5,6 +5,7 @@
 #include "common/OwnershipFacts.hpp"  // classifyChoiceType — §35.7 hashable choice edge (#2083/#2087)
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
+#include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory (#2349)
 #include "sema/TypeRef.hpp"
 
 #include <unordered_set>  // inheritsBuiltinInterface's cycle guard (#3139)
@@ -972,6 +973,46 @@ TypeRef* methodReturnResolvedType(const MethodSymbol& ms,
     // hand-written copies already treated as "no constraint" / default-to-
     // unit — the accessor preserves that interpretation.
     return ctx.importedReturnType(&ms);
+}
+
+// stdlib §2.14 / §2.15 (v0.360, #2349): see Symbol.hpp. The parameter's type
+// is read both-sources: the loader's `resolvedDeclType` for an import, the
+// resolved `declType` annotation for a local formal.
+const MethodSymbol* recognizedDeserializeFactory(const TypeSymbol* t,
+                                                 const SemaContext& ctx) {
+    if (!t) return nullptr;
+    for (const Symbol* m : t->members) {
+        auto* f = dynamic_cast<const MethodSymbol*>(m);
+        if (!f || f->isOperator || f->name != "Deserialize" ||
+            f->params.size() != 1)
+            continue;
+        bool isStatic = false;
+        for (std::string_view mod : f->modifiers)
+            if (mod == "static") isStatic = true;
+        if (!isStatic) continue;
+        auto* ps = dynamic_cast<const ParameterSymbol*>(f->params[0]);
+        if (!ps || !ps->modifier.empty()) continue;
+        const TypeRef* pt = ps->resolvedDeclType;
+        // SEAM-ACCESSOR: the local half — a local formal's annotation.
+        if (!pt && ps->declType) pt = ctx.resolvedType(*ps->declType);
+        if (!pt || pt->nullable || pt->kind != TypeRef::Kind::Named ||
+            pt->headName() != "IDeserializer")
+            continue;
+        // The built-in agent interface, not a user type of that name (§2.3:
+        // a local declaration shadows it, and is then a different type).
+        if (pt->declaration && !pt->declaration->isSynthesizedBuiltinInterface)
+            continue;
+        return f;
+    }
+    return nullptr;
+}
+
+bool declaresDeserializeMethod(const TypeSymbol* t) {
+    if (!t) return false;
+    for (const Symbol* m : t->members)
+        if (m->name == "Deserialize" && dynamic_cast<const MethodSymbol*>(m))
+            return true;
+    return false;
 }
 
 // fix #5042 (§24 / stdlib §6.5, v0.313; #4968 seam debt, umbrella #3152): the

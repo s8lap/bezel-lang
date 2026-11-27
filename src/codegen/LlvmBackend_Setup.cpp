@@ -6,6 +6,7 @@
 #include "codegen/LlvmBackend_TextReader.hpp"  // fix #9199: the ONE built-in `TextReader.ReadToEnd()` classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 
 #include "common/DisposalKind.hpp"   // §28.9/§28.12: the shared disposal anchor
 #include "common/OwnershipFacts.hpp"  // #1414 stage 4: shared ownership-facts core
@@ -54246,15 +54247,16 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
     if (ms->name == "Parse" && ms->parent && ms->parent->isSynthesizedPrelude &&
         (ms->parent->name == "Json" || ms->parent->name == "Binary") &&
         recTs->kind == ast::TypeDeclKind::Record) {
-        for (const sema::Symbol* m : recTs->members) {
-            auto* hw = dynamic_cast<const sema::MethodSymbol*>(m);
-            if (hw && hw->name == "Deserialize")
-                return hw != ms &&
-                       isProvablyFreshRecordFactoryMethod(
-                           hw, recTs, admitThisPassthrough,
-                           admitFactoryParamPassthrough);
-        }
-        return true;
+        // The facade calls the RECOGNIZED factory (stdlib §2.14, matched by
+        // its exact shape — the one matcher sema and the facade binder use);
+        // a record that hand-writes any `Deserialize` has no synthesized one.
+        if (const sema::MethodSymbol* hw =
+                sema::recognizedDeserializeFactory(recTs, ctx_))
+            return hw != ms &&
+                   isProvablyFreshRecordFactoryMethod(
+                       hw, recTs, admitThisPassthrough,
+                       admitFactoryParamPassthrough);
+        return !sema::declaresDeserializeMethod(recTs);
     }
     // fix #3645 (§9.7 / §28.9 / §2.8.3 rule 4, v0.286): `ms->decl` is no
     // longer null for an imported method that returns a record class — the
