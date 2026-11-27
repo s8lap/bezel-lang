@@ -1831,6 +1831,26 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         retSemaTy = expectedRetSema;
         retTy = lowerTypeRef(retSemaTy);
     }
+    // fix #9622 (§27.3 *Admission at a target-typed non-call position*, §27.1.1,
+    // §5.1, §8.6, v0.360): an UNASCRIBED lambda whose body is a VALUE-typed
+    // result (a record, or any by-value representation) at an `Object` /
+    // interface return slot: "its inferred return type must equal the target's
+    // return slot or implicitly convert to it (§5.1)", and §8.6 states the
+    // conversion — "When a value type is used where `Object` (or an interface
+    // implemented by the value type) is expected, the value is **boxed**". The
+    // body-derived retTy is the by-value struct while every caller of the
+    // `() -> IShow` value reads a `ptr` (SEGV on the first call through it).
+    // The target's slot is authoritative here, as for the carrier and Range
+    // cases above; the body's value is boxed to it where it is returned
+    // (`boxForTarget`, below and in the ReturnStmt arm). A reference-typed body
+    // keeps its own pointer representation (a class converts by reference
+    // conversion, no representation change), so it is left alone.
+    if (!lam.retType && retSemaTy && expectedRetSema && retSemaTy != expectedRetSema &&
+        targetSlotLambda_ == &lam && isObjectOrInterfaceTarget(expectedRetSema) &&
+        !retTy->isPointerTy() && !retTy->isVoidTy()) {
+        retSemaTy = expectedRetSema;
+        retTy = lowerTypeRef(retSemaTy);
+    }
     // fix #8794 (§7.4 *Narrowing inside a lambda body*, §22.6, §27.3, v0.359):
     // an expression body that is a §7.4-narrowed read of a nullable value type
     // (`const k: int? := 5; var f: () -> int := lambda() => k;`) has the
@@ -4870,6 +4890,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // minted).
     if (const sema::TypeRef* minted = mintedBareTypeParamResult(retSemaTy))
         retRcSemaTy = minted;
+    // fix #9622: the lambda literal at a target-typed slot whose return slot is
+    // `Object` / an interface boxes a value-typed body (§8.6).
+    const bool boxBodyToSlot = targetSlotLambda_ == &lam && retSemaTy &&
+                               isObjectOrInterfaceTarget(retSemaTy);
+    const bool savedLambdaBoxToSlot = currentLambdaBoxToSlot_;
+    currentLambdaBoxToSlot_ = boxBodyToSlot;
     const sema::TypeRef* savedLambdaRetSemaTy = currentLambdaReturnSemaTy_;
     currentLambdaReturnSemaTy_ = retRcSemaTy;
     // fix #9138: a BLOCK body's `return` hands off by the same slot test as
@@ -6169,6 +6195,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                         /*srcOwnedByCallee=*/
                         returnSourceIsCalleeOwnedCollection(
                             lam.exprBody.get()));
+                // fix #9622 (§8.6 / §27.3, v0.360): a value-typed body at an
+                // `Object` / interface return slot is boxed, as a method's
+                // arrow body is (emitMethodBody). Only a non-pointer value can
+                // need the box, and `boxForTarget` declines everything else.
+                if (boxBodyToSlot && !v->getType()->isPointerTy())
+                    v = boxForTarget(v, retSemaTy, lam.exprBody.get());
                 if (v->getType() != retTy)
                     v = coerceExprValueToSlot(
                         v, retTy, lam.exprBody.get(),
@@ -6347,6 +6379,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     stringReleaseAnalyzedExpr_ = savedStringReleaseAnalyzedExpr;  // fix #4044
     currentReturnTypeNode_ = savedCurrentReturnTypeNode;  // #2515
     currentLambdaReturnSemaTy_ = savedLambdaRetSemaTy;    // fix #2688
+    currentLambdaBoxToSlot_ = savedLambdaBoxToSlot;       // fix #9622
     lambdaParamTypeHint_ = std::move(savedLambdaParamHints);
     // fix #4813 (§14.1 / §14.5, v0.307): a hint-injected type belongs to THIS
     // specialization of the enclosing generic body (it was resolved through

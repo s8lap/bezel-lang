@@ -4711,6 +4711,18 @@ private:
     // sees the right-hand side's slot.
     const ast::LambdaExpr* assignRhsLambda_ = nullptr;
     const sema::TypeRef* assignRhsLambdaFnTy_ = nullptr;
+    // fix #9622 (§27.3 *Admission at a target-typed non-call position*, v0.360):
+    // the lambda LITERAL a `return`, an arrow body or a declared function-typed
+    // local's initializer hands `expectedFunctionType_` to — the one literal
+    // whose body's value converts to that target's return slot (the §8.6 box).
+    // A lambda bound to a GENERIC callee's formal is not one: its slot is
+    // judged by the call-argument path.
+    const ast::LambdaExpr* targetSlotLambda_ = nullptr;
+    // fix #9622: set while this lambda's body is lowered when the body's value
+    // is boxed to an `Object` / interface return slot (see `lowerLambda`);
+    // read by the block body's `return e;`, saved and restored with
+    // `currentLambdaReturnSemaTy_`.
+    bool currentLambdaBoxToSlot_ = false;
     // lambdaParamTypeHint_: maps ParameterSymbol* → sema TypeRef* for lambda
     // params whose type is inferred from expectedFunctionType_ (no declType AST
     // node).  Used in identifier lookup to supply the missing sema type so that

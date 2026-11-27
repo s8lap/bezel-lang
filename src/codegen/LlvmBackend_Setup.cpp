@@ -12514,10 +12514,29 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         // Nor when the method returns a BORROW (`borrowReturnFns_`, set at
         // this function's entry): the caller never disposes it, so the CG60
         // registration stays the value's only disposal.
+        // fix #9622 (§27.3 *Admission at a target-typed non-call position*,
+        // §5.1, v0.360): the arrow body IS a `return <exprBody>;`, so a lambda
+        // literal it spells is at a `return` against a declared function-typed
+        // return type — the same target the ReturnStmt arm threads. See there.
+        const sema::TypeRef* savedArrowLambdaTarget = expectedFunctionType_;
+        const ast::LambdaExpr* savedArrowTargetLam = targetSlotLambda_;
+        if (!v && currentReturnTypeNode_) {
+            if (const auto* arrowLam =
+                    dynamic_cast<const ast::LambdaExpr*>(ci.exprBody)) {
+                if (const sema::TypeRef* rt =
+                        ctx_.resolvedType(*currentReturnTypeNode_);
+                    rt && rt->kind == sema::TypeRef::Kind::Function) {
+                    expectedFunctionType_ = rt;
+                    targetSlotLambda_ = arrowLam;
+                }
+            }
+        }
         if (!v)
             v = (fn->getReturnType()->isVoidTy() || borrowReturnFns_.count(fn))
                     ? lowerExpr(*ci.exprBody)
                     : lowerChainCallHandedOff(ci.exprBody);
+        expectedFunctionType_ = savedArrowLambdaTarget;
+        targetSlotLambda_ = savedArrowTargetLam;
         // CG40 / §17.12: an expression body whose whole expression diverges
         // (`=> throw E`, or any expr that branches to the unwind/propagate
         // target) has already terminated the current block — lowerExpr returns
@@ -19848,12 +19867,15 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // ahead of `return lambda() => …;` — took that returned function's
     // return type (`ret i32` in a `ptr` function, IR verifier).
     const sema::TypeRef* savedExpectedForLambdaDecl = expectedFunctionType_;
+    const ast::LambdaExpr* savedTargetSlotLambdaForDecl = targetSlotLambda_;
     if (init && dynamic_cast<const ast::LambdaExpr*>(init)) {
         const sema::TypeRef* declTR =
             declType ? ctx_.resolvedType(*declType) : nullptr;
-        if (declTR && declTR->kind == sema::TypeRef::Kind::Function)
+        if (declTR && declTR->kind == sema::TypeRef::Kind::Function) {
             expectedFunctionType_ = declTR;
-        else
+            // fix #9622: this literal is at the declared local's target slot.
+            targetSlotLambda_ = static_cast<const ast::LambdaExpr*>(init);
+        } else
             expectedFunctionType_ = nullptr;
     }
     // fix #4342 (§9.7 / §28.3 / §28.9, v0.298): arm the
@@ -20011,6 +20033,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                                               storedGroupBy))
             : lowerChainCallHandedOff(init, /*handArmsOff=*/false);
     expectedFunctionType_ = savedExpectedForLambdaDecl;
+    targetSlotLambda_ = savedTargetSlotLambdaForDecl;
     // fix #4342: restore the flags (saved above) so a subsequent LocalDecl
     // in the same enclosing scope starts from the right state. The early-
     // return paths below — the `if (diverged_) return;` after the throw-

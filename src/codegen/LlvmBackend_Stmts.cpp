@@ -3837,6 +3837,36 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             builder_.CreateBr(inlinedAccessorEnd_);
             return true;
         }
+        // fix #9622 (§27.3 *Admission at a target-typed non-call position*,
+        // §27.1.1, §5.1, v0.360): a lambda LITERAL returned against a declared
+        // function-typed return type is at a target-typed position — "a
+        // `return` against a declared function-typed return type" — so its
+        // body's inferred return type converts to the target's return slot
+        // (the nullable wrap, the interface box). `lowerLambda` reads the
+        // target as `expectedFunctionType_`; the local-initializer and call-
+        // argument arms thread it, this arm did not, so the closure was
+        // emitted with the BODY's representation while every caller read the
+        // declared slot's (`() -> N?` over a record body: garbage; `() ->
+        // IShow` over a record body: SEGV).
+        struct ReturnLambdaTarget {
+            const sema::TypeRef*& slot;
+            const sema::TypeRef* saved;
+            const ast::LambdaExpr*& lamSlot;
+            const ast::LambdaExpr* savedLam;
+            ~ReturnLambdaTarget() { slot = saved; lamSlot = savedLam; }
+        } returnLambdaTarget{expectedFunctionType_, expectedFunctionType_,
+                             targetSlotLambda_, targetSlotLambda_};
+        if (rs->value) {
+            if (const auto* retLam = dynamic_cast<const ast::LambdaExpr*>(
+                    rs->value.get())) {
+                if (const ast::Type* rn = returnReprTypeNode())
+                    if (const sema::TypeRef* rt = ctx_.resolvedType(*rn);
+                        rt && rt->kind == sema::TypeRef::Kind::Function) {
+                        expectedFunctionType_ = rt;
+                        targetSlotLambda_ = retLam;
+                    }
+            }
+        }
         // The return value is evaluated first, then in-scope `using
         // var`s are disposed (§28.3), then control leaves — so the
         // returned value reflects pre-disposal state.
@@ -4823,6 +4853,14 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             currentLambdaReturnSemaTy_ &&
             isRangeToIEnumerableCoercion(ctx_.exprType(*rs->value),
                                          currentLambdaReturnSemaTy_))
+            v = boxForTarget(v, currentLambdaReturnSemaTy_, rs->value.get());
+        // fix #9622 (§8.6 / §27.3, v0.360): the block-lambda twin of the
+        // expression-body box in lowerLambda — a value-typed `return e;` at an
+        // `Object` / interface return slot is boxed (a pointer value needs no
+        // box; `boxForTarget` declines everything it cannot box).
+        if (!returnReprTypeNode() && rs->value && v &&
+            currentLambdaReturnSemaTy_ && currentLambdaBoxToSlot_ &&
+            !v->getType()->isPointerTy())
             v = boxForTarget(v, currentLambdaReturnSemaTy_, rs->value.get());
         // fix #8289 (§27.3, §5.1, §29.2, v0.355): the block-lambda twin of
         // the expression-body wrap in lowerLambda: `return arr;` at an
