@@ -24132,6 +24132,79 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // (a) a `Stream`-typed receiver.
         if (isRW && (spanArg || windowed) && srt &&
             builtinTypeName(srt) == "Stream") {
+            // The classes whose own declaration introduces the override (the
+            // slot owner); a class that re-overrides it is reached through
+            // its ancestor's slot. Every class of the program is a
+            // candidate: the module's own and (the #5124 scan) the
+            // imported ones.
+            std::vector<const sema::TypeSymbol*> classes;
+            {
+                std::unordered_set<const sema::TypeSymbol*> seen;
+                auto take = [&](const sema::Symbol* sym) {
+                    auto* c = dynamic_cast<const sema::TypeSymbol*>(sym);
+                    if (c && c->kind == ast::TypeDeclKind::Class &&
+                        seen.insert(c).second)
+                        classes.push_back(c);
+                };
+                for (const auto& sym : ctx_.symbols()) take(sym.get());
+                for (const sema::Symbol* sym : ctx_.importedSymbols())
+                    take(sym);
+            }
+            std::vector<std::pair<llvm::GlobalVariable*, sema::MethodSymbol*>>
+                impls;
+            for (const sema::TypeSymbol* ts : classes) {
+                if (!reachesStream(ts)) continue;
+                // fix-forward #1394 (stdlib §7.1, v0.360): a generic link in
+                // the chain (`class G<T>: Stream`, or a subclass of one) gives
+                // each instantiation its own descriptor and its own override
+                // specialization (#1843), which this per-class dispatch does
+                // not enumerate. Refuse the call at compile time rather than
+                // let such a receiver reach a dead-end edge at run time.
+                const sema::TypeSymbol* generic = nullptr;
+                unsigned guard = 0;
+                for (const sema::TypeSymbol* cur = ts; cur && guard < 256u;
+                     ++guard) {
+                    if (!cur->genericParams.empty()) {
+                        generic = cur;
+                        break;
+                    }
+                    const sema::TypeSymbol* next = nullptr;
+                    for (const sema::TypeSymbol* b : cur->baseTypes)
+                        if (b && b != cur &&
+                            b->kind == ast::TypeDeclKind::Class) {
+                            next = b;
+                            break;
+                        }
+                    cur = next;
+                }
+                if (generic) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, call.span.begin,
+                        "`Stream." + std::string(ma2->member) +
+                        "` on a `Stream`-typed receiver cannot yet dispatch to "
+                        "the generic `Stream` subclass `" +
+                        std::string(generic->name) +
+                        "` this program declares (stdlib \xC2\xA7""7.1, "
+                        "v0.360; #1394): each instantiation has its own "
+                        "override, and this call site does not enumerate "
+                        "them. Call `" + std::string(ma2->member) +
+                        "` through a receiver typed as the subclass");
+                    // The call's result type (`Read` -> int), so the
+                    // dispatch stops here; the compile has failed.
+                    return llvm::PoisonValue::get(i32());
+                }
+                sema::MethodSymbol* own = windowedOf(ts, ma2->member, true);
+                if (!own) continue;
+                bool inherited = false;
+                for (const sema::TypeSymbol* b : ts->baseTypes)
+                    if (b && b != ts && b->kind == ast::TypeDeclKind::Class &&
+                        windowedOf(b, ma2->member, false))
+                        inherited = true;
+                if (inherited) continue;
+                auto dit = descArray_.find(ts);
+                if (dit == descArray_.end() || !dit->second) continue;
+                impls.push_back({dit->second, own});
+            }
             llvm::Value* obj = lowerExpr(*ma2->target);
             if (!obj) return nullptr;
             // Every argument is evaluated once, before the dispatch (§22.5).
@@ -24147,28 +24220,6 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 off = argI32(1);
                 cnt = argI32(2);
                 if (!buf || !off || !cnt) return nullptr;
-            }
-            // The classes whose own declaration introduces the override (the
-            // slot owner); a class that re-overrides it is reached through
-            // its ancestor's slot.
-            std::vector<std::pair<llvm::GlobalVariable*, sema::MethodSymbol*>>
-                impls;
-            for (const auto& sym : ctx_.symbols()) {
-                auto* ts = dynamic_cast<const sema::TypeSymbol*>(sym.get());
-                if (!ts || ts->kind != ast::TypeDeclKind::Class ||
-                    !ts->genericParams.empty() || !reachesStream(ts))
-                    continue;
-                sema::MethodSymbol* own = windowedOf(ts, ma2->member, true);
-                if (!own) continue;
-                bool inherited = false;
-                for (const sema::TypeSymbol* b : ts->baseTypes)
-                    if (b && b != ts && b->kind == ast::TypeDeclKind::Class &&
-                        windowedOf(b, ma2->member, false))
-                        inherited = true;
-                if (inherited) continue;
-                auto dit = descArray_.find(ts);
-                if (dit == descArray_.end() || !dit->second) continue;
-                impls.push_back({dit->second, own});
             }
             auto* endBB = llvm::BasicBlock::Create(llvm_, "strm.end", currentFn_);
             std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> results;
@@ -24226,16 +24277,29 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     std::vector<llvm::Value*> margs{obj, buf, off, cnt};
                     r = emitMethodCall(ms, margs, /*baseQualified=*/false);
                 }
+                // A `Read` override that yields no `int` is a sema defect;
+                // decline (the backstop reports it) rather than invent a 0.
                 if (isRead && (!r || !r->getType()->isIntegerTy(32)))
-                    r = builder_.getInt32(0);
+                    return nullptr;
                 finishArm(isRead ? r : nullptr);
                 builder_.SetInsertPoint(missBB);
             }
-            // No implementation this program declares: a `Stream` value is
-            // always one of the above, so this edge is dead; trap rather than
-            // invent a result.
+            // None of the above. A `FileStream` (stdlib §7.2) is the only
+            // built-in stream class, every user subclass of the program is
+            // enumerated above, and a generic one is refused at compile
+            // time, so in an executable this edge is dead. A LIBRARY's call
+            // site cannot see a subclass declared in a module compiled after
+            // it (the #5124 residual); that receiver fails loudly with a
+            // message instead of running a wrong body or inventing a result.
             builder_.CreateCall(
-                declareC("abort", llvm::Type::getVoidTy(llvm_), {}), {});
+                declareC("bz_debug_assert_fail", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
+                {lowerStringLiteralConst(
+                    "\"`Stream." + std::string(ma2->member) +
+                        "` reached a `Stream` subclass this call site does "
+                        "not know (declared in a module compiled after it); "
+                        "its override cannot be dispatched (#1394)\"",
+                    false)});
             builder_.CreateUnreachable();
             builder_.SetInsertPoint(endBB);
             if (!isRead) return nullptr;
