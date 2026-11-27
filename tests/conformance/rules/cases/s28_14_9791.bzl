@@ -13,7 +13,7 @@ module Conf;
 
 public class Program
   public static method Pick(i: int, p: () -> int): () -> int
-    return (case i of n when n > 100 => lambda() => 11, _ => p);
+    return (case i of var n when n > 100 => lambda() => 11, _ => p);
   end Pick;
 
   public static method Main(): int
