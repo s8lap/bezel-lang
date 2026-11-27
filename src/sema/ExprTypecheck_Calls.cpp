@@ -1464,17 +1464,57 @@ bool ExprTC::linqSelectorComparableUnsatisfied(const ast::CallExpr& ce,
 // an order. The verdict is `enumSelfComparable` — the ONE computation the
 // SELECTOR gate reads too.
 //
-// A NULLABLE enum element is not decided here: §14.2 says a type-bound
-// constraint naming a class or interface "implies non-null T", so `T = E?`
-// does not satisfy the bound — but the nullable-element shape has its own
-// refusal elsewhere, so this gate answers only the NON-NULLABLE enum.
+// fix #9537 (stdlib §5.1, spec §14.2, v0.360): the NULLABLE enum element.
+//
+// THE RULE. stdlib §5.1 (v0.360) declares the no-selector form as
+//     public extension IEnumerable<T> where T: IComparable<T>
+//       public method Min(): T;  public method Max(): T;
+//       public method MinOrNull(): T?;  public method MaxOrNull(): T?;
+// and spec §14.2 (v0.360) reads a bound naming an interface as admitting
+// "only non-nullable substitutions": "A type-bound constraint — naming a
+// class or interface — implies non-null T. A nullable type `MyClass?` or
+// `IFoo?` is distinct from its non-nullable form (§7.1) and a `null` value
+// satisfies no interface contract, so a class or interface bound admits only
+// non-nullable substitutions, as `where T: class` does". `T` here is the
+// ELEMENT type, so `T = E?` cannot satisfy the bound — WHATEVER ORDER `E`
+// states: the nullable form of a comparable type is not itself comparable,
+// because a `null` value has no place in an order. §5.1 spells the nullable
+// RESULT of this family `MinOrNull(): T?` / `MaxOrNull(): T?` — the nullable
+// companion of the RESULT, never of the element.
+//
+// THE DEFECT. The gate answered only the NON-NULLABLE enum, so a nullable
+// enum element fell through to CODEGEN, which built the numeric path's
+// `icmp sgt { i8, i32 } %19, i32 %21` — "Both operands to ICmp instruction
+// are not of the same type!" and "IR verification failed" (MEASURED on the
+// base, r30-c1 @ d31be3957). No other layer catches it: the #2770 backstop
+// refuses CLASS / INTERFACE elements only, and an enum is neither; and
+// `linqIComparableProvablyViolated` decides a NULLABLE PRIMITIVE but leaves
+// a NULLABLE Named element undecided ("A nullable element is not decided
+// here"). A compile must never end in an IR verification failure.
+//
+// The nullable element is refused here, in the ONE gate the lazy, the
+// vtable-backed and the concrete-collection receiver arms read, so the three
+// families cannot disagree about it.
 bool ExprTC::linqNoSelectorEnumNotComparable(const ast::CallExpr& ce,
                                              std::string_view m,
                                              const TypeRef* elem) {
-    if (!elem || elem->nullable || elem->kind != TypeRef::Kind::Named ||
-        !elem->declaration ||
+    if (!elem || elem->kind != TypeRef::Kind::Named || !elem->declaration ||
         elem->declaration->kind != ast::TypeDeclKind::Enum)
         return false;
+    if (elem->nullable) {
+        ctx_.diagnostics().report(
+            Severity::Error, ce.span.begin,
+            std::string(m) +
+                "() without a selector requires the element type to implement "
+                "IComparable<T> (stdlib §5.1 / §14.2 / #1198 / #9471 / "
+                "#9537); `" +
+                spellTypeRefForDiag(elem) +
+                "` does not implement IComparable<T> — a class or interface "
+                "bound admits only non-nullable substitutions (spec §14.2). "
+                "Use " +
+                std::string(m) + "(selector: (T) -> U) instead.");
+        return true;
+    }
     if (enumSelfComparable(elem)) return false;
     ctx_.diagnostics().report(
         Severity::Error, ce.span.begin,
