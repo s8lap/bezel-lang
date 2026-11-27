@@ -5245,6 +5245,14 @@ private:
         const std::vector<ast::CallArgument>& args,
         const CalleeFormals& formals,
         std::size_t onlyPos = static_cast<std::size_t>(-1));
+    // fix #9649 (§28.3's consume table K3.1 / §22.5, v0.360): the READ-AFTER-
+    // CONSUME error INSIDE one call's argument list, at the INITIALIZER /
+    // ASSIGNMENT-RHS positions (`recordMovesInArgs`, `recordMovesIn`'s
+    // `new T(...)` arm) — where the whole initializer was read-checked BEFORE
+    // the literal's consume was recorded. Definition and rationale:
+    // Ownership_Checks.cpp.
+    void reportLaterArgReadsOfLiteralConsumed(
+        const std::vector<ast::CallArgument>& args);
     // fix #9579 (§28.3, v0.360): the literal ELEMENTS whose consumed state has
     // already been marked in THIS block visit — the per-visit dedupe that
     // keeps a literal reached through more than one position's walker from

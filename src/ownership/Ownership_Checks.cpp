@@ -752,6 +752,73 @@ void MethodOwnership::recordOwningLiteralConsumesInCallArgs(
     }
 }
 
+// fix #9649 (§28.3's consume table K3.1 / §22.5 / §15.4, v0.360): a LATER
+// argument that reads a binding an EARLIER argument's owning-collection
+// literal consumed.
+//
+// §22.5 evaluates the arguments left to right, and §28.3's consume table, row
+// K3.1, gives the consumed binding the post-state "moved-from — a later read
+// is an error until reassigned". `handleDischarge` (the bare-statement /
+// return-operand path) already enforces it, because it read-checks each
+// argument and records that argument's consume before the next one. The
+// INITIALIZER / ASSIGNMENT-RHS paths (`recordMovesInArgs`, `recordMovesIn`'s
+// `new T(...)` arm) read-check the WHOLE initializer first (`checkRead`, which
+// is non-mutating) and record the consumes afterwards, so a later argument's
+// read of the binding (`Two2([p], p.v)`) was checked while `p` was still Owned
+// and the program was accepted — and codegen then nulled `p`'s slot at the
+// literal, so the later read was a null dereference (measured: SEGV).
+//
+// This applies the same error, with the same text and at the read's own
+// location, without touching the binding's state: it reads back the elements
+// the consume record (`recordOwningLiteralConsumesInCallArgs`) marked, and
+// reports every identifier in a later argument that names the same binding.
+// An EARLIER argument's read stays legal (the consume has not happened yet),
+// as does a read of a different binding. `reportOnce` because the ownership
+// pass visits the statement on every fixpoint pass.
+//
+// per §28.3, §22.5, §15.4, v0.360, #9579, #9623
+void MethodOwnership::reportLaterArgReadsOfLiteralConsumed(
+        const std::vector<ast::CallArgument>& args) {
+    std::unordered_set<const sema::Symbol*> consumed;
+    std::function<void(const ast::CollectionLiteralExpr&)> collect =
+        [&](const ast::CollectionLiteralExpr& cl) {
+            for (const auto& el : cl.elements) {
+                if (!el) continue;
+                if (auto* nested =
+                        dynamic_cast<const ast::CollectionLiteralExpr*>(el.get())) {
+                    collect(*nested);
+                    continue;
+                }
+                if (!owningLiteralConsumedElements_.count(el.get())) continue;
+                if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(el.get()))
+                    if (const sema::Symbol* sym = ctx_.exprSymbol(*id))
+                        consumed.insert(sym);
+            }
+        };
+    for (const auto& a : args) {
+        if (!a.value) continue;
+        // A read in THIS argument, of a binding an EARLIER argument consumed.
+        if (!consumed.empty()) {
+            std::vector<const ast::IdentifierExpr*> ids;
+            const bool saved = deepCaptureWalk_;
+            deepCaptureWalk_ = true;
+            collectIdentifiersIn(*a.value, ids);
+            deepCaptureWalk_ = saved;
+            for (const auto* id : ids) {
+                const sema::Symbol* sym = ctx_.exprSymbol(*id);
+                if (!sym || !consumed.count(sym)) continue;
+                reportOnce(
+                    Severity::Error, id->span.begin,
+                    std::string("owned value in `") + std::string(id->name) +
+                        "` was already moved out at this point (§28.3)");
+            }
+        }
+        if (auto* cl =
+                dynamic_cast<const ast::CollectionLiteralExpr*>(a.value.get()))
+            collect(*cl);
+    }
+}
+
 // fix #3751 (§22.10 / §22.3 / §28.8 / §28.3, v0.286): the formals of a
 // `this(...)` / `base(...)` CONSTRUCTOR CHAIN CALL's target.
 //
@@ -2024,6 +2091,9 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
         // twin of this shape (see markOutOwnedArgs' callee overload). The
         // constructor and method forms are armed together so neither is left as
         // the #1462 partial state.
+        // fix #9649 (§28.3 K3.1 / §22.5, v0.360): the `new T(...)` twin of
+        // `recordMovesInArgs`' final `reportLaterArgReadsOfLiteralConsumed`.
+        reportLaterArgReadsOfLiteralConsumed(ne->args);
         markOutOwnedArgs(ne->args, ctorParams);
         return;
     }
@@ -2570,6 +2640,12 @@ void MethodOwnership::recordMovesInArgs(const std::vector<ast::CallArgument>& ar
     // (so dropping it is flagged by the §28.3 discharge check). Done last so it
     // is not disturbed by the consume walk above; the two directions are
     // disjoint per argument (an arg is either owned-IN or owned-OUT).
+    //
+    // fix #9649 (§28.3 K3.1 / §22.5, v0.360): a LATER argument's read of a
+    // binding an earlier owning literal consumed. AFTER the walk above, so a
+    // read the walk already reported itself (`Take(move p)` -> markMovedByName)
+    // is not reported twice (`reportOnce` skips an identical diagnostic).
+    reportLaterArgReadsOfLiteralConsumed(args);
     markOutOwnedArgs(args, callee);
 }
 
