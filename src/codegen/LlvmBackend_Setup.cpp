@@ -41042,6 +41042,100 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
         return isPlusOneClosureProducer(cond->thenValue.get()) &&
                isPlusOneClosureProducer(cond->elseValue.get());
     }
+    // fix #9531 (§28.3.4 / §28.9 / §7.7, v0.360): a NULL-COALESCING join
+    // (`a ?? b`) whose LEFT operand is a +1 CLOSURE PRODUCER (a method
+    // reference, §27.6) is ITSELF a +1 producer.
+    //
+    // WHAT THE DOCUMENTS REQUIRE.
+    //   * §28.3.4 (v0.360) *Producers*, the `a ?? b` row: the result is "the
+    //     **meet** of the ownership states of `a` and `b`" per K7 — "owned ⊓
+    //     owned = **owned**, exactly one arm's value produced and discharged".
+    //   * §7.7 (v0.360) *Evaluation*: "the right operand is evaluated only
+    //     when the left operand's value is `null` — when the left is
+    //     non-null the right operand expression does not run at all, and none
+    //     of its calls, allocations, side effects, or faults occur … no
+    //     operand's value is ever produced and then discarded … The
+    //     ownership meet above needs no rule about unselected producers for
+    //     that reason — an owned right operand that is not selected was never
+    //     produced."
+    //   * §28.9 (v0.360): a function-typed value is runtime-managed and
+    //     "Runtime management governs the *function value itself* — the
+    //     heap-allocated closure object that backs it" — so every reference
+    //     to that object is given back exactly once, by the holder that took
+    //     it.
+    //
+    // THE DEFECT (issue #9531, MEASURED on the base `r30-c1` @ 577ecfcba, the
+    // issue's own repro over 200 iterations, `bezelc --sanitize=address`):
+    //
+    //     var r: ((int) -> int)? := P ?? G;
+    //
+    // ⇒ "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200
+    // allocation(s)" — one 64 B cell per iteration: the method reference
+    // `P`'s. The program's OUTPUT is correct (`0`).
+    //
+    // WHY THE JOIN CARRIES EXACTLY ONE +1. `lowerCoalesce`
+    // (LlvmBackend_Exprs2.cpp) lowers the LEFT operand and, when it is
+    // non-null, returns THAT value — the producer's own cell. A producer's
+    // cell is never null (§27.6's formation callocs it, rc = 1), so the join
+    // takes the LEFT arm's fresh +1 and the RIGHT arm's cell is NEVER
+    // FORMED: exactly one reference is live at the join, on every path.
+    // That is §28.3.4's `owned ⊓ owned = owned` meet, expressed in §28.9's
+    // reference count — and §7.7's "an owned right operand that is not
+    // selected was never produced" is what makes the unselected arm cost
+    // nothing.
+    //
+    // WHY THE PREDICATE MUST ANSWER TRUE. This predicate is the ONE gate
+    // every discharge site asks ("does this expression mint a fresh +1
+    // closure cell that the consumer must release?"), so a "not a producer"
+    // answer left the cell unowned: the scope-end release of a function-
+    // typed LOCAL (`collectClosureReleaseEligible`'s candidate walk) was
+    // never armed, `lowerClosureFieldStore` retained the field's own
+    // reference ON TOP of the producer's, and the call-site release of a
+    // producer ARGUMENT never fired. Every one of those sites is a
+    // DISCHARGE site: the answer "producer" hands the single +1 to the
+    // consumer, which gives it back exactly once.
+    //
+    // WHY IT CANNOT OVER-RELEASE. The join's value carries the LEFT arm's
+    // fresh +1 and nothing else, on every path (the RIGHT arm never runs),
+    // so the reference the consumer discharges is the producer's own, once.
+    // The RIGHT arm's state is deliberately NOT consulted: it is dead code.
+    // The ONE exception is the `?.` producer read, whose value can be null —
+    // there the RIGHT arm's state IS consulted, and the join is admitted only
+    // when that arm is a producer too, so the join is +1 on every path.
+    //
+    // THE `null` LEFT ARM. A `null` LITERAL is §28.3.4's absorbing arm
+    // (K7.5 — "a `null`-literal or bottom-typed (`throw`) arm absorbs to the
+    // other arm's state"), so `null ?? P` is the producer's own production:
+    // the LEFT is null, the RIGHT always runs, and the RIGHT's fresh +1 is
+    // the join's. A `throw` arm is NOT admitted: it DIVERGES, so the join
+    // produces no value at all and there is nothing to discharge.
+    if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(init)) {
+        if (bin->op != "??") return false;
+        if (!bin->left || !bin->right) return false;
+        // The `!` is TRANSPARENT (§17.12): `e!` yields `e`'s own pointer (a
+        // null-checked borrow of the same reference), so a producer behind a
+        // `!` is the producer it wraps — and a `!`-checked value is never
+        // null (it raises instead), so the RIGHT arm never runs after it.
+        const ast::Expr* lhs = peelPostfixBang(bin->left.get());
+        if (isPlusOneClosureProducer(lhs)) {
+            // The ONE producer whose value can be NULL is the `?.`
+            // safe-navigation read of an EXPRESSION-bodied function-typed
+            // property (#8981): its getter body is INLINED in the reader's
+            // frame, so the cell is minted only when the receiver is
+            // non-null, and the read yields null otherwise — so the RIGHT
+            // arm MAY run there. Admit that arm only when the RIGHT arm is a
+            // producer too, so the join is +1 on EVERY path.
+            if (dynamic_cast<const ast::NullCondMemberExpr*>(lhs))
+                return isPlusOneClosureProducer(bin->right.get());
+            return true;
+        }
+        // A `null` LITERAL is the absorbing arm (K7.5 — see the header): the
+        // LEFT is null, so the RIGHT always runs and the RIGHT's fresh +1 is
+        // the join's.
+        if (dynamic_cast<const ast::NullLiteralExpr*>(lhs))
+            return isPlusOneClosureProducer(bin->right.get());
+        return false;
+    }
     // A method reference used as a VALUE: a bare IdentifierExpr (a method of
     // the current type — static, or an instance one bound to the implicit
     // `this`) or a MemberAccessExpr `T.M` / `obj.M` whose resolved
