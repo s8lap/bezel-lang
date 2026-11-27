@@ -7482,6 +7482,35 @@ TypeRef* ExprTC::buildMethodRefType(const MethodSymbol* ms) {
     return ft;
 }
 
+// fix #9614 (§27.6 / §5.1, v0.360): the `?.` SPELLING of a method reference
+// — `x?.M` in VALUE position — is a DISTINCT AST node
+// (`ast::NullCondMemberExpr`), and it is NEVER TYPED: `resolveNullCondMember`
+// ends at `sema::storageComponentType`, which answers for FIELDS and
+// PROPERTIES only, so a METHOD member leaves the node with a SYMBOL but no
+// TYPE.
+//
+// §27.6 *Method references to overloaded methods*: "When the named method (or
+// property) is overloaded, the reference is resolved using the target function
+// type at the use site." So the `?.` spelling needs the FORMATION the `.`
+// spelling has — the callee's own signature read as a function type, so the
+// target-typed selector has a reference to select FOR — or the selector never
+// runs for the `?.` node, the chosen overload is never PUBLISHED for it, and
+// codegen's `?.` thunk emission falls back to the FIRST-DECLARED overload
+// (issue #9614: an `((string) -> int)` target over `M(i: int)` / `M(s: string)`
+// called the INT thunk with a string).
+//
+// The GATE: a method that declares type parameters of its own is not formed
+// here — the `?.` spelling names no type-argument list (the `?.` resolver and
+// codegen's generic thunk read the list off the `.` node only, #5814), so
+// such a reference is refused where it is refused today, and this formation
+// must not pre-empt that refusal with a different one.
+static bool nullCondMethodRefIsFormable(const ast::Expr* refExpr,
+                                         const MethodSymbol* ms) {
+    auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(refExpr);
+    if (!ncm || !ms) return false;
+    return ms->genericParams.empty() && ncm->typeArgs.empty();
+}
+
 // §27.6 (v0.355) *References to generic methods* / §14.5's list rule: the
 // number of type arguments the reference names on the member name.
 //
@@ -8849,10 +8878,29 @@ void ExprTC::checkAssignable(
     // resolveMemberAccess would, only for a BARE IdentifierExpr (a qualified
     // MemberAccessExpr already arrives with `from` populated, so this is a
     // no-op there).
+    //
+    // fix #9614 (§27.6 / §5.1, v0.360): the `?.` SPELLING of a method
+    // reference is a THIRD spelling that arrives here with no Function
+    // TypeRef: it is a distinct AST node (`ast::NullCondMemberExpr`) and
+    // `resolveNullCondMember` types a FIELD or a PROPERTY member only
+    // (`sema::storageComponentType` answers for those two), so a METHOD member
+    // leaves the node UNTYPED. So `from` arrives null here for it as well, the
+    // whole Function-to-Function block is skipped, and §27.6's target-typed
+    // overload selection never runs for the `?.` node — the reference binds the
+    // FIRST-DECLARED overload whatever the target function type is, and
+    // codegen's `?.` thunk emission (which reads the PUBLISHED selection)
+    // falls back to that same first-declared member. Synthesize the formed
+    // type here — the SAME `buildMethodRefType` the selector mints per
+    // candidate with, so the fallback and the selection are measured in the
+    // same shape — and the selection runs below and publishes its winner on
+    // the `?.` node.
     if (!from && to && to->kind == TypeRef::Kind::Function && fromExpr &&
-        dynamic_cast<const ast::IdentifierExpr*>(fromExpr)) {
+        (dynamic_cast<const ast::IdentifierExpr*>(fromExpr) ||
+         dynamic_cast<const ast::NullCondMemberExpr*>(fromExpr))) {
         if (auto* ms = dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*fromExpr))) {
-            from = buildMethodRefType(ms);
+            if (dynamic_cast<const ast::IdentifierExpr*>(fromExpr) ||
+                nullCondMethodRefIsFormable(fromExpr, ms))
+                from = buildMethodRefType(ms);
         }
     }
     if (!from || !to) return;
@@ -10882,9 +10930,22 @@ void ExprTC::checkAssignable(
     // exactly" — that part is not part of the bridge).
     if (from->kind == TypeRef::Kind::Function &&
         to->kind == TypeRef::Kind::Function) {
+        // fix #9614 (§27.6 / §5.1, v0.360): the `?.` SPELLING of a method
+        // reference takes part in the §27.6 target-typed selection, exactly as
+        // the `.` spelling does — the `?.` node is a DISTINCT AST node, so the
+        // `.` spelling's arm never saw it: the selection never ran for it, the
+        // chosen overload was never PUBLISHED for it, and codegen's `?.` thunk
+        // emission fell back to the first-declared overload (issue #9614).
+        // Only the METHOD spelling is added: a `?.` PROPERTY reference keeps
+        // the §5.1 slot check it has today.
+        const bool nullCondMethodRef =
+            fromExpr &&
+            dynamic_cast<const ast::NullCondMemberExpr*>(fromExpr) &&
+            dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*fromExpr));
         bool freshReferenceFormation = fromExpr &&
             ((dynamic_cast<const ast::IdentifierExpr*>(fromExpr) ||
-              dynamic_cast<const ast::MemberAccessExpr*>(fromExpr)) &&
+              dynamic_cast<const ast::MemberAccessExpr*>(fromExpr) ||
+              nullCondMethodRef) &&
              (dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*fromExpr)) ||
               dynamic_cast<PropertySymbol*>(ctx_.exprSymbol(*fromExpr))));
         // §27.6 / fix #4978 (v0.307): default to `from`; the overload-selector
