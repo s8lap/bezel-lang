@@ -24053,6 +24053,24 @@ static const char* getterFreshOwnedEscapeDiagnostic() {
            "method returning `owned T` (§28.6)";
 }
 
+// fix #9395 (§28.3 / §28.5 / §28.6, v0.360): the ONE wording of the
+// owned-field borrow-store diagnostic, shared by the CONSTRUCTOR-BODY store
+// (`handleOwnedFieldAssignment`) and the field DECLARATION initializer
+// (`checkFieldInitializer`), so the two spellings of the ONE §28.6 rule
+// cannot drift apart — the initializer spelling used to be accepted, so the
+// same program read two different ways depending on where the store was
+// written. A change to this text orphans every `a borrow cannot be stored
+// into an `owned` field` needle (the lit track and the gtest rows that pin
+// it) — grep both tracks before renaming anything here. // per §28.6
+static const char* ownedFieldBorrowStoreDiagnostic() {
+    return "a borrow cannot be stored into an `owned` field: the field's "
+           "owner disposes the value when the object is disposed, but a "
+           "borrow is owned elsewhere and its real owner disposes it too — a "
+           "double-free (§28.3 / §28.5 / §28.8 — store an owned value with "
+           "`new`, `move`, an owned-returning call, or a consumed `owned` "
+           "parameter)";
+}
+
 // #926 / §28.6 (v0.153): a getter may not return a fresh owned value. See header.
 void MethodOwnership::checkGetterFreshOwnedReturn(const ast::Expr& e) {
     if (producerState(e) == OwnershipState::Owned) {
@@ -24084,6 +24102,110 @@ void MethodOwnership::checkFieldInitializer(const ast::FieldDecl& fd,
                                             "an `owned` field");
             break;
         }
+    // fix #9395 (§28.5 / §28.6 / §28.3.4, v0.360): an `owned` field's
+    // DECLARATION initializer is an OWNED storage position, exactly like the
+    // constructor-body store `r := S.P;` — the holder disposes the value when
+    // the object is disposed, so a BORROW stored there is disposed TWICE (by
+    // the field's owner and by the borrow's real owner): a double-free, and a
+    // use-after-free when the real owner reads its value afterwards.
+    //
+    // The constructor-body spelling is refused by `handleOwnedFieldAssignment`
+    // — the ONE authority for the rule — through the shared borrow classifier
+    // `ownedArgSourceIsBorrow` and the shared diagnostic wording. The
+    // DECLARATION spelling never reached that authority: the `owned` arm below
+    // returned before any borrow check, so `private owned r: Widget := S.P;`
+    // compiled clean (MEASURED on the base: no diagnostic), and the holder's
+    // disposal then freed the static the property lends — the issue's ASan
+    // heap-use-after-free on its repro. Route the initializer through the
+    // SAME predicate and the
+    // SAME diagnostic, so the two spellings of the ONE §28.6 rule cannot
+    // drift apart. A BUILTIN static property (`Console.In`, #9329) is NOT
+    // covered here: a builtin member resolves no symbol, so the classifier
+    // cannot see it — that spelling stays with #9329.
+    //
+    // §28.3.4's producers table is what makes the initializer a BORROW:
+    // "Field access `obj.f` … | Borrowed (source: `obj`)", "Property access
+    // `obj.P` (instance getter) | Borrowed (source: `obj`)", "Static property
+    // access `T.P` (class-typed result) | Borrowed (source: the declaring
+    // type's static storage)". An owned production — `new T()`, a factory
+    // returning `owned T`, `move`, a consumed `owned` parameter — is not a
+    // borrow, and is admitted exactly as before.
+    //
+    // A STATIC `owned` field is covered too: §22.13 keeps its value
+    // program-owned (disposed at program exit), so a borrow stored there is
+    // the same double-dispose. // per §28.5, §28.6, §28.3.4
+    //
+    // §22.8 step 0 / §22.9 (v0.360): a CLASS primary-constructor parameter
+    // referenced in an INITIALIZER position is NOT captured into a capture
+    // field — the initializer CONSUMES it ("once its consuming initializer has
+    // run, the owning field's disposal covers it", §22.9; §11.1's
+    // `ResourceHolder` pattern) — so the initializer's read of it is the
+    // PARAMETER's value, not a field read. The shared classifier reads a
+    // tracked binding's state, so seed the parameter's state for the check
+    // (an `owned` primary parameter is an OWNED value there — §28.3's
+    // owned-parameter row; a plain one is a BORROW — §28.3's parameter row)
+    // and restore the table afterwards. That makes the initializer spelling
+    // read the parameter exactly as the CONSTRUCTOR-BODY spelling reads the
+    // same parameter (there it resolves to the ParameterSymbol, tracked by
+    // the dataflow), so the two spellings of the ONE rule cannot drift apart.
+    // A RECORD's positional component (§9.1) is NOT such a parameter — it is
+    // a borrow-bearing record component — so only a CLASS parent's positional
+    // parameter is seeded.
+    //
+    // ONLY THE DECLARING CLASS's parameters are seeded. A primary-constructor
+    // parameter is in scope in its OWN class's initializers and nowhere else,
+    // so the parameter this initializer can read is the declaring class's.
+    // The restriction is not cosmetic: `lookupStateFor` (the classifier's
+    // tracked-binding lookup) FALLS BACK to a NAME scan over `states_` when
+    // the resolved symbol is not in the table, so a seed from ANOTHER class
+    // whose parameter shares a NAME with the symbol this initializer actually
+    // reads would answer that read with the wrong state. MEASURED (on this
+    // lane's tip before the restriction): `class A(owned w: Widget)` seeds
+    // `w` as OWNED, and a SECOND class's `private owned r2: Widget := w;`
+    // — where `w` is that class's own STATIC — then read as an OWNED value
+    // and was ACCEPTED, while the constructor-body twin of the same store
+    // (`r2 := w;`) was REFUSED: the two spellings of the ONE §28.6 rule
+    // disagreed, which is the drift this fix exists to remove.
+    std::vector<sema::Symbol*> seededParams;
+    std::vector<std::pair<sema::Symbol*, LocalOwnership>> savedStates;
+    for (std::string_view m : fd.modifiers) {
+        if (m != "owned") continue;
+        // The declaring type of the field being initialized. Without it the
+        // seed cannot be restricted, and the classifier's name fallback would
+        // again be able to answer this initializer's read with another
+        // class's parameter state — so the check is SKIPPED (the conservative
+        // direction: a borrow is refused) rather than seeded blind.
+        if (!enclosingType) break;
+        for (const auto& sym : ctx_.symbols()) {
+            auto* fs = dynamic_cast<sema::FieldSymbol*>(sym.get());
+            if (!fs || !fs->posParam || !fs->posParamInitRef) continue;
+            if (!fs->parent ||
+                fs->parent->kind != ast::TypeDeclKind::Class) continue;
+            // The parameter's OWN class — the class whose primary-constructor
+            // list declares it — must be the type that declares THIS field.
+            if (fs->decl != static_cast<const ast::Node*>(enclosingType))
+                continue;
+            LocalOwnership lo;
+            lo.state = fs->posParam->modifier == "owned"
+                           ? OwnershipState::Owned
+                           : OwnershipState::Borrowed;
+            auto it = states_.find(fs);
+            if (it != states_.end())
+                savedStates.emplace_back(fs, it->second);
+            else
+                seededParams.push_back(fs);
+            states_[fs] = lo;
+        }
+        const bool initIsBorrow = ownedArgSourceIsBorrow(*fd.initializer);
+        for (sema::Symbol* s : seededParams) states_.erase(s);
+        for (auto& [s, st] : savedStates) states_[s] = st;
+        if (initIsBorrow) {
+            report(Severity::Error, fd.initializer->span.begin,
+                   ownedFieldBorrowStoreDiagnostic());
+            return;
+        }
+        break;
+    }
     // Scope: INSTANCE fields only. A STATIC field follows the §22.13 static-init
     // model (its initializer runs at first-use, its value lives for the program
     // and is not part of any instance's disposal), NOT the instance-field §28.6
@@ -26281,12 +26403,7 @@ void MethodOwnership::handleOwnedFieldAssignment(const ast::AssignmentStmt& as,
                       "owner disposes it too — a double-free (§28.11 / §28.3 — "
                       "store an owned value with `new`, `move`, an owned-"
                       "returning call, or a consumed `owned` parameter)"
-                    : "a borrow cannot be stored into an `owned` field: the "
-                      "field's owner disposes the value when the object is "
-                      "disposed, but a borrow is owned elsewhere and its real "
-                      "owner disposes it too — a double-free (§28.3 / §28.5 / "
-                      "§28.8 — store an owned value with `new`, `move`, an "
-                      "owned-returning call, or a consumed `owned` parameter)");
+                    : ownedFieldBorrowStoreDiagnostic());
         }
         return;
     }
