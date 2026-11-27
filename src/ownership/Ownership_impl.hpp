@@ -2501,6 +2501,15 @@ private:
     void flagPerPathDisposal(const BlockState& before);
     void recordMovesInBinaryOperands(const ast::BinaryExpr& be,
                                      bool skipBareMoves);
+    // fix #9716 (§28.3's consume table K3.1 / K3.3 / K7.4, v0.360): the
+    // move-recording walk of a DISCHARGE-position operand that `handleDischarge`
+    // otherwise only read-checks — a call nested under a member access, an
+    // index, a non-`move` unary, a binary operator or a marker-free
+    // if-/`case`-expression arm (Ownership_Checks.cpp). `isArgument`: the
+    // operand is a call/`new` ARGUMENT (a binary operand is then walked
+    // here too; at the top level `handleDischarge`'s own BinaryExpr arm owns
+    // it). // per §28.3 K3.1/K3.3/K7.4, v0.360
+    void recordDischargeOperandMoves(const ast::Expr& e, bool isArgument);
 
     void recordMovesInArgs(const std::vector<ast::CallArgument>& args,
                            const ast::Expr* callee = nullptr,

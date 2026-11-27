@@ -1468,6 +1468,79 @@ void MethodOwnership::flagPerPathDisposal(const BlockState& before) {
     }
 }
 
+// fix #9716 (§28.3's consume table K3.1 / K3.3 / K7.4, v0.360): record the
+// moves of a DISCHARGE-position operand — an expression statement, a `return`
+// operand, a condition — and of the arguments of a call or `new` written
+// there, where the operand is a form `handleDischarge` only READ-CHECKED: a
+// member access or an index over a call (`Console.WriteLine(Wrap([p]).Count)`,
+// `return Wrap([p]).Count;`), a non-`move` unary or a binary operator over one
+// (`Console.WriteLine(1 + Cnt([p]))`), and a marker-free if- or
+// `case`-expression with such a call in an arm
+// (`Console.WriteLine((if b then Wrap([p]).Count else 0))`).
+//
+// The consume a call there performs is the same consume it performs at an
+// initializer — §28.3's consume table, row K3.1 ("store into an `owned` field
+// or owning-collection slot | none — the declared slot announces (marker-free)
+// | **moved-from**") for an owning literal's element, row K3.3 for a
+// `move x` argument — but nothing recorded it: the owning literal's
+// `elementsConsumed` stayed unset, so codegen never nulled `p`'s slot, and the
+// collection's cascade and `p`'s own scope-end free disposed the same object
+// (measured: an AddressSanitizer heap-use-after-free), and a later read of `p`
+// was accepted. The walk is the initializer position's own (`recordMovesIn`,
+// with its #3990 per-arm walk and K7.4 join), so the two positions cannot
+// disagree about what a nested call consumes.
+//
+// THE PER-PATH DISPOSAL. A consume in ONE arm leaves the binding
+// maybe-consumed after the construct (K7.4: "owned ⊓ moved-from ... =
+// maybe-consumed — unreadable after the join ...; scope-end disposal
+// per-path"; §28.3.3: "after a K7.4 join to maybe-consumed the variable may not
+// be read, borrowed from, or consumed ..., while scope-end auto-drop applies
+// per-path"). Both consumes null the binding's slot on the path that runs them
+// (`nullOwningLiteralConsumedSlots`, the `move` argument lowering), so the
+// per-path disposal is `flagPerPathDisposal`'s null-guarded one — the program
+// the issue measured was accepted before and stays accepted, now without the
+// double free. EXCEPT when the walked operand contains a lambda: there a
+// binding consumed in one arm may be captured in another, and the scope-end
+// rejection the initializer position keeps for that shape is the #3999 guard
+// (`flagPerPathDisposal`'s header), so it is kept here too.
+//
+// A `move x` / `await` unary, a bare identifier and a call or `new` are NOT
+// walked here: the caller's own arms consume those (walking them again would
+// record the same consume twice). A collection literal ARGUMENT keeps #9670's
+// plain walk (no arm join can arise inside it). A marked-arm construct is
+// `processMarkedArmConstruct`'s (`recordMovesIn` returns for it unwalked).
+//
+// per §28.3 K3.1/K3.3/K7.4, §28.3.3, §15.4, §20, v0.360, #9579, #9670
+void MethodOwnership::recordDischargeOperandMoves(const ast::Expr& e,
+                                                  bool isArgument) {
+    if (dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+        if (isArgument) recordMovesIn(e);
+        return;
+    }
+    const auto* be = dynamic_cast<const ast::BinaryExpr*>(&e);
+    const auto* un = dynamic_cast<const ast::UnaryExpr*>(&e);
+    const bool walked =
+        dynamic_cast<const ast::MemberAccessExpr*>(&e) ||
+        dynamic_cast<const ast::NullCondMemberExpr*>(&e) ||
+        dynamic_cast<const ast::PostfixBangExpr*>(&e) ||
+        dynamic_cast<const ast::IndexExpr*>(&e) ||
+        dynamic_cast<const ast::TypeTestExpr*>(&e) ||
+        dynamic_cast<const ast::InterpolatedStringExpr*>(&e) ||
+        dynamic_cast<const ast::ConditionalExpr*>(&e) ||
+        dynamic_cast<const ast::CaseExpr*>(&e) ||
+        (un && un->op != "move" && un->op != "await") ||
+        (be && isArgument);
+    if (!walked) return;
+    BlockState before = states_;
+    if (be)
+        recordMovesInBinaryOperands(*be, /*skipBareMoves=*/true);
+    else
+        recordMovesIn(e);
+    std::vector<const ast::LambdaExpr*> lambdas;
+    collectBodyLambdasExpr(e, lambdas);
+    if (lambdas.empty()) flagPerPathDisposal(before);
+}
+
 void MethodOwnership::recordMovesIn(const ast::Expr& e) {
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
         if (un->op == "move") {
@@ -3757,9 +3830,12 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
                     // `Two2([move p], 3); p.v` was accepted (ASan SEGV on the
                     // nulled slot). AFTER checkRead, which must see the
                     // pre-call state. Same walk, no second mechanism.
-                    if (dynamic_cast<const ast::CollectionLiteralExpr*>(
-                            a.value.get()))
-                        recordMovesIn(*a.value);
+                    // fix #9716 (§28.3 K3.1/K3.3/K7.4, v0.360): and a call
+                    // nested under a member access, an index, an operator or
+                    // a marker-free if-/`case` arm of the argument
+                    // (`F(Wrap([p]).Count)`, `F((if b then Cnt([p]) else 0))`)
+                    // — see `recordDischargeOperandMoves`.
+                    recordDischargeOperandMoves(*a.value, /*isArgument=*/true);
                     // fix #4677 (§15.3 "Parameter passing", v0.307): see the
                     // `discFormals` comment above — a plain, unmarked
                     // bare-identifier argument bound to a move-only-typed
@@ -4241,9 +4317,12 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
                     // `Two2([move p], 3); p.v` was accepted (ASan SEGV on the
                     // nulled slot). AFTER checkRead, which must see the
                     // pre-call state. Same walk, no second mechanism.
-                    if (dynamic_cast<const ast::CollectionLiteralExpr*>(
-                            a.value.get()))
-                        recordMovesIn(*a.value);
+                    // fix #9716 (§28.3 K3.1/K3.3/K7.4, v0.360): and a call
+                    // nested under a member access, an index, an operator or
+                    // a marker-free if-/`case` arm of the argument
+                    // (`F(Wrap([p]).Count)`, `F((if b then Cnt([p]) else 0))`)
+                    // — see `recordDischargeOperandMoves`.
+                    recordDischargeOperandMoves(*a.value, /*isArgument=*/true);
                     // fix #4677 (§15.3 "Parameter passing", v0.307): the
                     // bare-statement-`new T(a)` twin of this file's other
                     // three move-only-argument additions (recordMovesInArgs,
@@ -4318,6 +4397,12 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
     }
     // Fallback: just check the expression as a read.
     checkRead(e, /*selfTarget=*/false);
+    // fix #9716 (§28.3 K3.1/K3.3/K7.4, v0.360): then record the moves of a
+    // call nested under the read (`return Wrap([p]).Count;`, an expression
+    // statement or a `return` of a marker-free if-expression whose arm
+    // consumes) — AFTER the read-check, which must see the pre-statement
+    // state. See `recordDischargeOperandMoves`.
+    recordDischargeOperandMoves(e, /*isArgument=*/false);
 }
 
 // O3b: true if `sym` is an owned-relevant local — a plain `var` (not a
