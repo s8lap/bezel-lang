@@ -11619,11 +11619,16 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 // stdlib §2.14 (v0.360): the facade reads
                                 // through the RECOGNIZED factory, matched by
                                 // its exact shape (recognizedDeserializeFactory).
-                                // A type that hand-writes `Deserialize` has no
-                                // synthesized one (§9.8 suppression, as this
-                                // implementation reads it), so with no
-                                // recognized overload among its `Deserialize`
-                                // methods the facade has no factory to call.
+                                // IMPLEMENTATION LIMIT (#9604), not a stdlib
+                                // rule: spec §9.8 *Suppression and
+                                // interaction* suppresses synthesis only for
+                                // a RECOGNIZED static `Deserialize`, but this
+                                // implementation suppresses it for ANY member
+                                // of that name. A type whose `Deserialize`
+                                // methods are all non-recognized therefore has
+                                // no factory for the facade to call, and is
+                                // declined here instead of miscompiled. This
+                                // refusal is removed when #9604 lands.
                                 if (argDecl && iface == "IDeserializable" &&
                                     (isSerializationFacadeMember(ms, "Parse") ||
                                      isSerializationFacadeMember(
@@ -11637,12 +11642,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                         "." + std::string(ms->name) + "<" +
                                         argNameOf(argRef) + ">`: `" +
                                         argNameOf(argRef) +
-                                        "` declares `IDeserializable` but none "
-                                        "of its `Deserialize` methods is the "
-                                        "recognized factory `public static "
-                                        "method Deserialize(d: IDeserializer)` "
-                                        "(stdlib \xC2\xA7""2.14, "
-                                        "\xC2\xA7""2.15, v0.360)");
+                                        "` hand-writes `Deserialize` but not "
+                                        "the recognized factory `public static "
+                                        "method Deserialize(d: IDeserializer)`; "
+                                        "this compiler does not yet synthesize "
+                                        "the factory beside a non-recognized "
+                                        "`Deserialize` (implementation limit, "
+                                        "#9604: spec \xC2\xA7""9.8 suppresses "
+                                        "synthesis only for a recognized "
+                                        "`Deserialize`)");
                                     continue;
                                 }
                                 if (argDecl && iface == "IDeserializable" &&

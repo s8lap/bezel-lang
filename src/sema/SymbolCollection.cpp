@@ -975,9 +975,9 @@ TypeRef* methodReturnResolvedType(const MethodSymbol& ms,
     return ctx.importedReturnType(&ms);
 }
 
-// stdlib §2.14 / §2.15 (v0.360, #2349): see Symbol.hpp. The parameter's type
-// is read both-sources: the loader's `resolvedDeclType` for an import, the
-// resolved `declType` annotation for a local formal.
+// stdlib §2.14 / §2.15 (v0.360, #2349): see DeserializeFactory.hpp. The
+// parameter's type is read both-sources: the loader's `resolvedDeclType` for
+// an import, the resolved `declType` annotation for a local formal.
 const MethodSymbol* recognizedDeserializeFactory(const TypeSymbol* t,
                                                  const SemaContext& ctx) {
     if (!t) return nullptr;

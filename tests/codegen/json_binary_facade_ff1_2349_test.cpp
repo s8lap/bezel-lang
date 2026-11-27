@@ -165,10 +165,15 @@ end Program;
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("7000\nc7\n"));
 }
 
-// A type whose only hand-written `Deserialize` is NOT the recognized shape
-// has no factory for the facade to call: a compile-time error at the
-// facade call, not a miscompile.
-BEZEL_TEST(codegen_json_binary_facade_ff1_2349, json_parse_without_recognized_factory_rejected_spec_2_14_2_15) {
+// INTERIM PIN of an implementation limit, NOT a spec rule: it flips with
+// #9604. Spec §9.8 *Suppression and interaction* suppresses synthesis only
+// for a RECOGNIZED static `Deserialize`, so this program is valid and should
+// print `Zoe` through the synthesized factory. This implementation suppresses
+// synthesis for ANY member named `Deserialize`, so the type has no factory for
+// the facade to call; the facade call is declined at compile time with an
+// implementation-limit diagnostic citing #9604, instead of miscompiling
+// (review o5). When #9604 lands, this row becomes a `run` row printing `Zoe`.
+BEZEL_TEST(codegen_json_binary_facade_ff1_2349, json_parse_without_recognized_factory_interim_limit_until_9604) {
     JitResult r = runAot(R"BZ(module M;
 
 import System.Serialization;
@@ -188,7 +193,7 @@ end Program;
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":11:"));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "is the recognized factory"));
+        r, "implementation limit, #9604"));
 }
 
 // ===========================================================================
