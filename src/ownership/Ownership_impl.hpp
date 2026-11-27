@@ -5209,14 +5209,26 @@ private:
     // element exactly once. Definition and rationale: Ownership.cpp.
     void recordOwningLiteralElementConsumes(
         const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy);
-    // fix #9460 (§28.3's consume table K3.1 / §28.11, v0.360): the SAME
-    // record, carrying the bindings the literal TREE has already consumed —
-    // a second element reading one of them is the read-after-consume error
-    // ("moved-from — a later read is an error until reassigned"), not a
-    // second consume. Definition and rationale: Ownership.cpp.
-    void recordOwningLiteralElementConsumes(
+    // fix #9460 / fix #9687 (§28.3's consume table K3.1 / §15.4 / §28.11,
+    // v0.360): the WALK over a literal TREE's owning-family element slots —
+    // each bare-identifier element with a resolved symbol, with its literal
+    // and index. Shared by the consume record above and the same-statement
+    // capture scan, so the two cannot disagree. Definition: Ownership.cpp.
+    void forEachOwningLiteralSlotBinding(
         const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy,
-        std::unordered_set<const sema::Symbol*>& consumedHere);
+        const std::function<void(const ast::CollectionLiteralExpr&,
+                                 std::size_t, const ast::IdentifierExpr&,
+                                 sema::Symbol*)>& fn);
+    // fix #9460 / fix #9687 (§28.3's consume table K3.1, v0.360): the
+    // ELIGIBILITY half — an `owned` parameter or a plain-`var` tracked owned
+    // local, which an owning slot consumes when read unmarked.
+    bool owningLiteralSlotConsumesBinding(sema::Symbol* sym);
+    // fix #9687 (§28.3 *Captured owned bindings*, §22.5, K3.1, v0.360):
+    // record, into the same-statement consumed set `reportMovedFromCapturesIn`
+    // drains, every binding an OWNING-family literal at target type `targetTy`
+    // consumes. Non-mutating otherwise. Definition and rationale: Ownership.cpp.
+    void recordStatementOwningLiteralConsumes(const ast::Expr* value,
+                                              const sema::TypeRef* targetTy);
     // fix #9460 (§28.3, v0.360): the literal ELEMENTS an owning slot consumed
     // — the recorded verdicts `owningSlotConsumes` reads back (the binding's
     // own state is already MovedFrom when that predicate is asked at the end
@@ -5248,6 +5260,12 @@ private:
         const std::vector<ast::CallArgument>& args,
         const CalleeFormals& formals,
         std::size_t onlyPos = static_cast<std::size_t>(-1));
+    // fix #9687 (§28.3 *Captured owned bindings*, §22.5, K3.1, v0.360): the
+    // same-statement capture scan's twin — feeds each argument literal's
+    // owning-slot consumes into `stmtConsumedBindings_`. Ownership_Checks.cpp.
+    void recordStatementOwningLiteralConsumesInCallArgs(
+        const std::vector<ast::CallArgument>& args,
+        const CalleeFormals& formals);
     // fix #9649 (§28.3's consume table K3.1 / §22.5, v0.360): the READ-AFTER-
     // CONSUME error INSIDE one call's argument list, at the INITIALIZER /
     // ASSIGNMENT-RHS positions (`recordMovesInArgs`, `recordMovesIn`'s

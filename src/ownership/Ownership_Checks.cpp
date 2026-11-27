@@ -704,6 +704,21 @@ std::string_view boundFormalName(const std::vector<ast::CallArgument>& args,
     const std::size_t j = boundFormalIndex(args, argIdx, f);
     return j < f.size() ? f.name(j) : std::string_view{};
 }
+// fix #9579 / fix #9687 (§15.4, §22.5, v0.360): the BOUND formal's type — a
+// collection literal's target type at a call argument (§15.4: "context-typed
+// by the position it is written in"). The SYNTACTIC node for a local
+// declaration, the already-resolved ref for an imported one (the same
+// two-source split `CalleeFormals::declType` / `resolvedType` document).
+// Null when the argument binds to no formal.
+const sema::TypeRef* boundFormalTypeRef(sema::SemaContext& ctx,
+                                        const std::vector<ast::CallArgument>& args,
+                                        std::size_t argIdx,
+                                        const CalleeFormals& f) {
+    const std::size_t j = boundFormalIndex(args, argIdx, f);
+    if (j >= f.size()) return nullptr;
+    if (const ast::Type* dt = f.declType(j)) return ctx.resolvedType(*dt);
+    return f.resolvedType(j);
+}
 } // namespace
 
 // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row /
@@ -737,18 +752,27 @@ void MethodOwnership::recordOwningLiteralConsumesInCallArgs(
             ++pos;
             continue;
         }
-        const std::size_t boundPos = boundParamIndex(args, pos, formals);
+        const sema::TypeRef* formalTy =
+            boundFormalTypeRef(ctx_, args, pos, formals);
         ++pos;
-        if (boundPos >= formals.size()) continue;
-        // The formal's type: the SYNTACTIC node for a local declaration, the
-        // already-resolved ref for an imported one (the same two-source
-        // split `CalleeFormals::declType` / `resolvedType` document).
-        const sema::TypeRef* formalTy = nullptr;
-        if (const ast::Type* dt = formals.declType(boundPos))
-            formalTy = ctx_.resolvedType(*dt);
-        else
-            formalTy = formals.resolvedType(boundPos);
+        if (!formalTy) continue;
         recordOwningLiteralConsumesAt(a.value.get(), formalTy);
+    }
+}
+
+// fix #9687 (§28.3 *Captured owned bindings*, §22.5, §28.3's consume table
+// K3.1, v0.360): the same-statement capture scan's twin of the record above —
+// each argument's owning-family literal, at its bound formal's type, feeds the
+// bindings its slots consume into `stmtConsumedBindings_`. Same formal binding
+// (`boundFormalTypeRef`), same slot walk, so the two cannot disagree.
+void MethodOwnership::recordStatementOwningLiteralConsumesInCallArgs(
+        const std::vector<ast::CallArgument>& args, const CalleeFormals& formals) {
+    if (!formals.valid()) return;
+    for (std::size_t pos = 0; pos < args.size(); ++pos) {
+        const ast::Expr* v = args[pos].value.get();
+        if (!dynamic_cast<const ast::CollectionLiteralExpr*>(v)) continue;
+        recordStatementOwningLiteralConsumes(
+            v, boundFormalTypeRef(ctx_, args, pos, formals));
     }
 }
 
@@ -7675,6 +7699,15 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                 }
                 ++pos;
             }
+            // fix #9687 (§28.3 *Captured owned bindings*, §22.5, K3.1,
+            // v0.360): the UNMARKED element of an owning-family literal
+            // argument consumes its binding too (the declared slot announces,
+            // marker-free) — `FnB(lambda() => p.v, [p])`. The formals are
+            // the ones `recordMovesInArgs` records that consume against.
+            if (!insideLambda && stmtHasLambda_)
+                recordStatementOwningLiteralConsumesInCallArgs(
+                    call->args,
+                    calleeOrChainFormals(call->callee.get(), call->args));
         }
         if (call->callee) {
             // §27 / §28.3 v0.184 (#1967): an IIFE — `CallExpr` whose callee is
@@ -7767,6 +7800,9 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                 }
                 ++pos;
             }
+            if (!insideLambda && stmtHasLambda_)  // fix #9687, see CallExpr
+                recordStatementOwningLiteralConsumesInCallArgs(
+                    nc->args, calleeOrChainFormals(nc->callee.get(), nc->args));
         }
         if (nc->callee) scanCapturedOwnedConsumeExpr(*nc->callee, insideLambda);
         for (const auto& a : nc->args)
@@ -7794,6 +7830,10 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                     recordStatementConsumedBinding(*a.value);
                 ++rpos;
             }
+            // fix #9687 (§28.3, §22.5, K3.1, v0.360): the constructor twin of
+            // the CallExpr arm's owning-literal argument record.
+            recordStatementOwningLiteralConsumesInCallArgs(ne->args,
+                                                           ctorFormals);
         }
         // Transfer into a constructor `owned` parameter — MARKED
         // `new Holder(owned r)` and UNMARKED `new Holder(r)` alike (#1958).
