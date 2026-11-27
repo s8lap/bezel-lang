@@ -22026,6 +22026,21 @@ struct ValueParamEscapeWalker {
     // receiver-non-escaping (`Emitter::isCalleeValueReceiverNonEscaping`,
     // the same walk, recursively)? Unset answers "escapes".
     std::function<bool(const sema::MethodSymbol*)> receiverMethodNonEscaping;
+    // fix #9588 (§19.3 *Case patterns* / §25 / §28.9 *Runtime-managed types*,
+    // v0.360): the locals the `case` arm being walked binds from the tracked
+    // value's PAYLOAD. A case-arm binding extracts the payload field RAW — no
+    // retain (the codegen's `choice.case.field` extract is a plain store into
+    // the binding's slot) — so the bound local ALIASES the tracked value's
+    // payload: a use that hands that alias out (a store, a return, a capture)
+    // leaves an unowned alias of the caller's +1 behind and ESCAPES; a use
+    // that only reads it (a scalar copy, a string's length) does not.
+    //
+    // The anchors are the binding PATTERNS' AST nodes — the same anchors
+    // sema keys the binding's `LocalSymbol::decl` on (`sp.nakedAnchor` /
+    // the `BindingPattern` itself), so a use is recognised by identity.
+    // Empty unless the walk is inside a `case` arm whose scrutinee is the
+    // tracked value.
+    std::vector<const ast::Node*> payloadAliases;
 
     bool isTargetSym(const sema::Symbol* sym) const {
         if (targetLocalDecl) {
@@ -22044,6 +22059,68 @@ struct ValueParamEscapeWalker {
         // member), so the mode reads the NAME.
         if (trackReceiver) return id->name == "this";
         return isTargetSym(ctx.exprSymbol(*id));
+    }
+    // fix #9588 (§19.3 / §28.9, v0.360): is this symbol one of the `case`
+    // arm's PAYLOAD bindings — a local bound by the arm's pattern from the
+    // tracked value's payload? The anchor is the binding pattern's AST node,
+    // the same node sema keys the binding's `LocalSymbol::decl` on.
+    bool isPayloadAliasSym(const sema::Symbol* sym) const {
+        if (payloadAliases.empty()) return false;
+        auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym);
+        if (!ls) return false;
+        for (const ast::Node* anchor : payloadAliases)
+            if (ls->decl == anchor) return true;
+        return false;
+    }
+    // fix #9588 (§19.3 / §28.9, v0.360): the type of a payload alias use, or
+    // null when `e` is not one. A SCALAR payload copies into its binding (an
+    // `int` is a value), so the binding is a safe read anywhere; a
+    // runtime-managed payload (a `string`) is aliased.
+    const sema::TypeRef* payloadAliasType(const ast::Expr* e) const {
+        if (payloadAliases.empty()) return nullptr;
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return nullptr;
+        sema::Symbol* sym = ctx.exprSymbol(*id);
+        if (!isPayloadAliasSym(sym)) return nullptr;
+        return ctx.exprType(*id);
+    }
+    // fix #9588 (§19.3 / §28.9, v0.360): is this expression a USE of one of
+    // the `case` arm's payload bindings?
+    bool isPayloadAlias(const ast::Expr* e) const {
+        if (payloadAliases.empty()) return false;
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return false;
+        return isPayloadAliasSym(ctx.exprSymbol(*id));
+    }
+    // fix #9588 (§19.3, v0.360): the anchors of the bindings a `case` arm's
+    // PATTERN introduces — the naked slots (`Named(n)`) and the typed
+    // bindings (`Named(var n)`), recursing into a nested destructuring.
+    static void collectPatternBindings(const ast::Pattern* pat,
+                                       std::vector<const ast::Node*>& out) {
+        if (!pat) return;
+        if (auto* dp = dynamic_cast<const ast::DestructuringPattern*>(pat)) {
+            for (auto& sp : dp->subPatterns) {
+                if (!sp.nakedBinding.empty()) {
+                    if (sp.nakedAnchor) out.push_back(sp.nakedAnchor.get());
+                } else if (auto* vbp =
+                               dynamic_cast<const ast::BindingPattern*>(
+                                   sp.pattern.get())) {
+                    out.push_back(vbp);
+                } else if (auto* deeper =
+                               dynamic_cast<const ast::DestructuringPattern*>(
+                                   sp.pattern.get())) {
+                    collectPatternBindings(deeper, out);
+                }
+            }
+            return;
+        }
+        if (auto* vbp = dynamic_cast<const ast::BindingPattern*>(pat))
+            out.push_back(vbp);
+        // An alternative list binds nothing (§19.3: a binding-free set of
+        // membership tests), but its members are walked anyway so a future
+        // binding inside one cannot slip past the alias tracking.
+        if (auto* ap = dynamic_cast<const ast::AltPattern*>(pat))
+            for (auto& m : ap->members) collectPatternBindings(m.get(), out);
     }
     // fix #9492 (§27.6 / §28.9, v0.360): is this member access a §27.6
     // METHOD REFERENCE over a VALUE-SHAPED receiver — a record or a copyable
@@ -22215,6 +22292,11 @@ struct ValueParamEscapeWalker {
     void stringReadPos(const ast::Expr* e) {
         if (const sema::TypeRef* t = storageReadType(e))
             if (isString(t) || isScalar(t)) return;
+        // fix #9588 (§19.3 / §28.9, v0.360): the payload the `case` arm's
+        // pattern bound reads like the tracked value's own storage read — a
+        // string payload compared or concatenated is a read, not a hand-out.
+        if (const sema::TypeRef* t = payloadAliasType(e))
+            if (isString(t) || isScalar(t)) return;
         expr(e);
     }
 
@@ -22222,10 +22304,68 @@ struct ValueParamEscapeWalker {
         for (auto& a : as) expr(a.value.get());
     }
 
+    // fix #9588 (§19.3 *Case patterns* / §25 / §28.9 *Runtime-managed types*,
+    // v0.360): walk a `case`'s arms.
+    //
+    // THE SCRUTINEE. A `case` over the TRACKED value reads its
+    // DISCRIMINANT — the tag — which is a scalar; the arms then select on
+    // that tag and bind the selected case's PAYLOAD. So the scrutinee read
+    // is a SAFE READ, not an escape: the walker's identifier arm would read
+    // any other mention of the tracked value as one, and that blanket
+    // verdict is what kept the caller's copy alive at every read-only
+    // `case` (MEASURED: 7600 B / 400 allocations over 200 iterations, for a
+    // `public static` method and for the operator overload twin alike).
+    //
+    // THE ARM'S BINDINGS. The arm's PATTERN binds the selected payload into
+    // a local, and that binding ALIASES the tracked value's payload: the
+    // case-arm binding extracts the payload field RAW — no retain (§28.9:
+    // the tracked value's payload is the caller's +1, shared). So the bound
+    // local is tracked as a PAYLOAD ALIAS (`payloadAliases`), and a use that
+    // hands it out — a store, a return, a capture, an onward pass — still
+    // ESCAPES: the caller must keep its +1, or the stored copy dangles.
+    //
+    // A SCALAR payload copies into its binding (an `int` is a value), so its
+    // binding is a safe read anywhere; only a runtime-managed payload (a
+    // `string`) is aliased.
+    void caseArms(const ast::Expr* scrutinee,
+                  const std::vector<ast::CaseArm>& arms) {
+        // The RECEIVER mode keeps its conservative verdict: there the walk's
+        // answer gates the §27.6 method-reference admission over a receiver
+        // (the #9492 family), and the receiver's payload ownership is the
+        // #1747 taint — a separate decision, not this fix's. This fix is the
+        // by-value PARAMETER's (and the caller's record local's) case.
+        const bool overTarget = !trackReceiver && isTarget(scrutinee);
+        if (!overTarget) expr(scrutinee);
+        const std::size_t saved = payloadAliases.size();
+        for (auto& arm : arms) {
+            if (overTarget)
+                collectPatternBindings(arm.pattern.get(), payloadAliases);
+            expr(arm.guard.get());
+            expr(arm.exprBody.get());
+            for (auto& s : arm.stmts) stmt(s.get());
+            payloadAliases.resize(saved);
+        }
+    }
+
     void expr(const ast::Expr* e) {
         if (!e || escaped) return;
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
             if (isTarget(id)) { escaped = true; return; }
+            // fix #9588 (§19.3 *Case patterns* / §28.9 *Runtime-managed types*,
+            // v0.360): a PAYLOAD the `case` arm's pattern bound from the
+            // tracked value. The binding ALIASES the payload (the case-arm
+            // binding extracts the payload field RAW — no retain), so a use
+            // that is not a plain read hands the payload out to a longer-lived
+            // place: an ESCAPE. A SCALAR payload copies into its binding (an
+            // `int` is a value), so the binding is a safe read anywhere — the
+            // same rule the tracked value's own scalar field read gets. An
+            // alias whose type the walk cannot read ESCAPES (the leak
+            // direction), never the other way round.
+            if (isPayloadAlias(id)) {
+                const sema::TypeRef* at = ctx.exprType(*id);
+                if (!at || !isScalar(at)) escaped = true;
+                return;
+            }
             // fix #9492 (§27.6 / §28.9, v0.360) + fix-forward 2 (the
             // r43-rev-m208-9492-ff1 review's REJECT): the RECEIVER mode reads
             // a BARE name that resolves to the receiver (§9 "Value receivers
@@ -22319,6 +22459,13 @@ struct ValueParamEscapeWalker {
             // `p.F.Length` on a string storage read reads the string.
             if (m->member == "Length")
                 if (const sema::TypeRef* t = storageReadType(m->target.get()))
+                    if (isString(t)) return;
+            // fix #9588 (§19.3 / §28.9, v0.360): `n.Length` — the length of
+            // the string payload the `case` arm's pattern bound — reads the
+            // payload; it does not hand it out. The same read the tracked
+            // value's own `p.F.Length` admits.
+            if (m->member == "Length")
+                if (const sema::TypeRef* t = payloadAliasType(m->target.get()))
                     if (isString(t)) return;
             expr(m->target.get());
             return;
@@ -22440,7 +22587,10 @@ struct ValueParamEscapeWalker {
                 std::unordered_set<const sema::Symbol*> caps;
                 lambdaCaptures(*lam, caps);
                 for (const sema::Symbol* sym : caps) {
-                    if (isTargetSym(sym)) {
+                    // fix #9588 (§19.3 / §28.9, v0.360): a CAPTURE of the
+                    // payload the `case` arm's pattern bound is a hand-out
+                    // too — the capture cell may outlive the call.
+                    if (isTargetSym(sym) || isPayloadAliasSym(sym)) {
                         escaped = true;
                         return;
                     }
@@ -22453,12 +22603,7 @@ struct ValueParamEscapeWalker {
             return;
         }
         if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
-            expr(ce->scrutinee.get());
-            for (auto& arm : ce->arms) {
-                expr(arm.guard.get());
-                expr(arm.exprBody.get());
-                for (auto& s : arm.stmts) stmt(s.get());
-            }
+            caseArms(ce->scrutinee.get(), ce->arms);
             return;
         }
         if (auto* b = dynamic_cast<const ast::BindExpr*>(e)) {
@@ -22570,12 +22715,7 @@ struct ValueParamEscapeWalker {
             return;
         }
         if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
-            expr(cs->scrutinee.get());
-            for (auto& arm : cs->arms) {
-                expr(arm.guard.get());
-                expr(arm.exprBody.get());
-                for (auto& a : arm.stmts) stmt(a.get());
-            }
+            caseArms(cs->scrutinee.get(), cs->arms);
             return;
         }
         if (auto* d = dynamic_cast<const ast::DiscardStmt*>(s)) {
