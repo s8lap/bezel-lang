@@ -46329,7 +46329,43 @@ struct ClosureEscapeWalker {
             if (skipLambdaLiteral_) return false;
             return true;
         }
-        // Anything else (CaseExpr, MarkedTransferExpr, or a
+        // fix #9596 (§19.2 / §28.3 / §28.9, v0.360): a `case` EXPRESSION.
+        // The default answer below is "NOT PROVEN ABSENT" (= true), and for a
+        // `case` join that answer was a FALSE POSITIVE for every target that
+        // the join does NOT read — and the #8479 demotion reads this
+        // predicate to decide "is this local a SOURCE of that owned alias?".
+        // The demotion then moved EVERY candidate out of
+        // `closureReleaseEligible_`, including the capturing lambda's own
+        // binding, so `collectCellFreeEligible` classified that lambda as
+        // ESCAPING and the CAPTURED local's cell was reclaimed by nobody:
+        // the 8 B capture-cell box leaked on every iteration of issue
+        // #9596's repro (1600 B over 200 iterations). MEASURED: the `if`-
+        // expression and `??` spellings of the same program leak nothing,
+        // and the only difference is that the arms of THOSE two joins are
+        // enumerated above (the ConditionalExpr and BinaryExpr arms) while
+        // the `case` arm was missing.
+        //
+        // §19.2 (v0.360): "In expression position, the ownership of the `case`
+        // result follows the arm-meet rule of §28.3's producers table —
+        // identical to `??` and the `if` expression" — so a `case` join is
+        // read the same way the `if` join is: the scrutinee, each arm's
+        // guard and each arm's RESULT are the expression's own children.
+        //
+        // A BLOCK-form arm carries STATEMENTS, which this helper deliberately
+        // does not walk (no parallel Stmt walker — see the header comment's
+        // bucket (c)), so the target is NOT PROVEN ABSENT there: the
+        // conservative answer is kept for that arm alone.
+        if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
+            if (containsTargetAnywhere(ce->scrutinee.get())) return true;
+            for (const auto& arm : ce->arms) {
+                if (arm.bodyKind != ast::CaseArmBodyKind::Expression)
+                    return true;
+                if (containsTargetAnywhere(arm.guard.get())) return true;
+                if (containsTargetAnywhere(arm.exprBody.get())) return true;
+            }
+            return false;
+        }
+        // Anything else (MarkedTransferExpr, or a
         // kind not yet added to this enumeration) — NOT PROVEN ABSENT.
         return true;
     }
