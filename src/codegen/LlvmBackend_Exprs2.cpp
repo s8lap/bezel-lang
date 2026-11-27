@@ -17762,6 +17762,18 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
                 v->getType()->isPointerTy() &&
                 !isPlusOneStringProducer(arm.exprBody.get()))
                 emitStringRetain(v);
+            // fix #9639 (§19.2 / §28.3.4 / §28.9, v0.360): the closure twin of
+            // the string mint above, and of `lowerConditional`'s #9257 per-arm
+            // retain. A `case` whose arms mix +1 closure producers with
+            // borrows (`isPlusOneClosureProducer` answers true for the
+            // join) carries ONE reference on every path: a producer arm
+            // transfers its fresh cell, every other arm is RETAINED here in
+            // its own block (`bz_closure_retain` is null-safe, so a `null`
+            // arm is a no-op). The same predicate drives the discharge.
+            if (v && v->getType()->isPointerTy() && !diverged_ &&
+                isPlusOneClosureProducer(&ce) &&
+                !isPlusOneClosureProducer(arm.exprBody.get()))
+                emitClosureRetain(v);
             // fix #573 / §19.2 / §7.1 / §7.5: defer the branch-to-endBB so
             // nullable widening can emit into this block after all arms are
             // seen (same discipline as lowerConditional — see Path A/B there).

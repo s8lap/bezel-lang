@@ -42034,6 +42034,10 @@ bool Emitter::isMixedArmClosureConditional(
 // drift apart in the one thing they must agree on.
 bool Emitter::isPlusOneClosureConditionalOperand(const ast::Expr* e) const {
     e = peelPostfixBang(e);
+    // fix #9639 (§19.2 / §28.9, v0.360): a producer `case` join is the same
+    // kind of operand (one merged reference the consumer discharges once).
+    if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e))
+        return isPlusOneClosureProducer(ce);
     auto* cond = dynamic_cast<const ast::ConditionalExpr*>(e);
     return cond && isPlusOneClosureProducer(cond);
 }
@@ -42205,6 +42209,83 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
         }
         return isPlusOneClosureProducer(cond->thenValue.get()) &&
                isPlusOneClosureProducer(cond->elseValue.get());
+    }
+    // fix #9639 (§19.2 / §28.3.4 / §28.9 / §27.6, v0.360): an expression-
+    // position `case` whose arms are +1 closure PRODUCERS (a fresh closure
+    // literal, a method reference) and BORROWS (a closure-typed local /
+    // parameter / field read, an element read of a built-in collection, a
+    // `null` literal, a diverging `throw`) is itself a +1 producer — the
+    // `case` twin of #9257's mixed `if` conditional.
+    //
+    // §19.2: "the ownership of the `case` result follows the arm-meet rule of
+    // §28.3's producers table — identical to `??` and the `if` expression".
+    // The `if` expression's mixed shape is normalized to +1 by a per-arm
+    // retain of its borrow arm (`isMixedArmClosureConditional`), so every
+    // path yields ONE reference the consumer discharges once. The `case`
+    // path had no such answer: a producer arm's fresh 64 B cell was never
+    // discharged (a leak), and a borrow arm's value reached the bound local
+    // as a bare alias that took no reference of its own, so a read after the
+    // source collection's `Clear()` was a heap use-after-free.
+    //
+    // `lowerCaseExpr` retains every non-producer arm in its own block
+    // (the SAME per-arm mint `lowerConditional` applies), and asks THIS
+    // predicate for the decision, so the mint and the discharge cannot drift.
+    // Every arm must be an expression-bodied arm; an arm whose shape is
+    // anything else (a closure-returning call, a property read, a block body)
+    // keeps the whole `case` a non-producer, as before.
+    if (auto* ce = dynamic_cast<const ast::CaseExpr*>(init)) {
+        if (ce->arms.empty()) return false;
+        const sema::TypeRef* rt = ctx_.exprType(*ce);
+        if (!rt || rt->kind != sema::TypeRef::Kind::Function) return false;
+        size_t producers = 0;
+        bool nestedJoinArm = false;
+        for (const auto& arm : ce->arms) {
+            if (arm.bodyKind != ast::CaseArmBodyKind::Expression ||
+                !arm.exprBody)
+                return false;
+            const ast::Expr* body = arm.exprBody.get();
+            if (isPlusOneClosureProducer(body)) {
+                ++producers;
+                if (dynamic_cast<const ast::CaseExpr*>(body) ||
+                    dynamic_cast<const ast::ConditionalExpr*>(body))
+                    nestedJoinArm = true;
+                continue;
+            }
+            // A non-producer arm must carry NO reference of its own, so the
+            // per-arm retain mints exactly the one +1 the merge needs.
+            const ast::Expr* b = peelPostfixBang(body);
+            if (!b) return false;
+            if (dynamic_cast<const ast::ThrowExpr*>(b) ||
+                dynamic_cast<const ast::NullLiteralExpr*>(b))
+                continue;
+            if (isUserMethodClosureReturnCall(b) ||
+                isLambdaClosureReturnCall(b) || isAwaitedClosureReturnCall(b))
+                return false;
+            if (dynamic_cast<const ast::IndexExpr*>(b)) {
+                // An element of a built-in collection; a user indexer is a
+                // call, which mints its own reference.
+                if (ctx_.exprSymbol(*b) != nullptr) return false;
+            } else if (dynamic_cast<const ast::IdentifierExpr*>(b) ||
+                       dynamic_cast<const ast::MemberAccessExpr*>(b)) {
+                sema::Symbol* sym = ctx_.exprSymbol(*b);
+                if (!dynamic_cast<sema::LocalSymbol*>(sym) &&
+                    !dynamic_cast<sema::ParameterSymbol*>(sym) &&
+                    !dynamic_cast<sema::FieldSymbol*>(sym))
+                    return false;
+            } else {
+                return false;
+            }
+            const sema::TypeRef* at = ctx_.exprType(*b);
+            if (!at || at->kind != sema::TypeRef::Kind::Function) return false;
+        }
+        if (producers == 0) return false;
+        // A NULLABLE merge of ONLY producers is not a uniform +1 (the #4040
+        // gate the conditional keeps), except when an arm is itself a
+        // producer join (`case`/`if`) — its "null or +1" shape is what makes
+        // the merge nullable.
+        if (producers == ce->arms.size() && rt->nullable && !nestedJoinArm)
+            return false;
+        return true;
     }
     // fix #9531 (§28.3.4 / §28.9 / §7.7, v0.360): a NULL-COALESCING join
     // (`a ?? b`) whose LEFT operand is a +1 CLOSURE PRODUCER (a method
@@ -46609,6 +46690,12 @@ struct ClosureSlotPolicy {
     // the lowering's per-arm mint (the merge takes a reference of its own)
     // are driven by ONE question and cannot drift apart.
     std::function<bool(const ast::ConditionalExpr*)> mergeOwnsReference;
+    // fix #9639 (§19.2 / §28.9, v0.360): the fifth slot fact — "is `arm` a
+    // NON-producer arm of the producer `case` expression `ce`?" The `case`
+    // twin of `mixedBorrowArm`: `lowerCaseExpr` retains such an arm in its
+    // own block, so the merge owns a reference of its own and the arm's
+    // SOURCE keeps its own (a safe read of the source).
+    std::function<bool(const ast::CaseExpr*, const ast::Expr*)> caseBorrowArm;
 };
 
 struct ClosureEscapeWalker {
@@ -48609,7 +48696,16 @@ struct ClosureEscapeWalker {
                 // whose value escapes the frame (a call argument, a
                 // collection element) still reads as an escape and the
                 // source keeps its reference — the conservative direction.
-                expr(arm.exprBody.get(), /*safeRead=*/safeRead);
+                // fix #9639 (§19.2 / §28.9, v0.360): a NON-producer arm of a
+                // producer `case` is RETAINED in its own block by
+                // `lowerCaseExpr` (the `case` twin of #9458's mixed
+                // conditional relief above), so its read of the source is a
+                // SAFE read: the merge takes a reference of its own and the
+                // source keeps and releases its own.
+                const bool caseBorrow =
+                    slotPolicy && slotPolicy->caseBorrowArm &&
+                    slotPolicy->caseBorrowArm(ce, arm.exprBody.get());
+                expr(arm.exprBody.get(), caseBorrow ? true : safeRead);
                 for (auto& s : arm.stmts) stmt(s.get());
             }
             return;
@@ -50552,6 +50648,14 @@ void Emitter::collectClosureReleaseEligible(
             };
             return armMints(cond->thenValue.get()) ||
                    armMints(cond->elseValue.get());
+        },
+        // fix #9639 (§19.2 / §28.9, v0.360): the fifth slot fact, driven by
+        // the SAME producer predicate `lowerCaseExpr` asks before it retains
+        // a non-producer arm in its own block.
+        [this](const ast::CaseExpr* ce, const ast::Expr* arm) {
+            if (!ce || !arm) return false;
+            return isPlusOneClosureProducer(ce) &&
+                   !isPlusOneClosureProducer(arm);
         }};
     {
         const ast::Type* rtn = returnReprTypeNode();
