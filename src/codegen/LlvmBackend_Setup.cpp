@@ -19243,6 +19243,15 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                     // pointer on resume → SEGV on read / leak on scope-end drop).
                     mapSuspendLocalSlot(declNode, slot);
                     builder_.CreateStore(arr, slot);
+                    // fix #9460 (§28.3's consume table K3.1 / §28.3.4's
+                    // owned-local-read row / §15.4 / §28.11, v0.360): the
+                    // OWNING slot CONSUMED an UNMARKED read of a named owned
+                    // binding — the ownership pass recorded the consume
+                    // (`CollectionLiteralExpr::elementsConsumed`), so the
+                    // binding's slot is nulled here: its own scope-end free
+                    // then finds a null slot and disposes nothing, and the
+                    // collection's cascade frees the element exactly once.
+                    nullOwningLiteralConsumedSlots(cl);
                     // #1871 / §28.9 / §28.11: reclaim the backing of an eligible
                     // borrowing-`Array<T>` LITERAL local at scope end
                     // (bz_array_free(backing, null)). `Array<T>` is trivial-dispose
@@ -19519,6 +19528,17 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                     // must be wired into the async frame's spill/restore too.
                     mapSuspendLocalSlot(declNode, slot);
                     builder_.CreateStore(tbl, slot);
+                    // fix #9460 (§28.3's consume table K3.1 / §28.3.4's
+                    // owned-local-read row / §15.4 / §28.11, v0.360): the
+                    // OWNING value slot CONSUMED an UNMARKED read of a named
+                    // owned binding — the ownership pass recorded the consume
+                    // (`CollectionLiteralExpr::elementsConsumed`), so the
+                    // binding's slot is nulled here. Its own scope-end free
+                    // then finds a null slot and disposes nothing, and the
+                    // dictionary's cascade frees the value exactly once.
+                    // (An owning dictionary owns its VALUES, not its KEYS —
+                    // stdlib §4.9 — so only the value positions are consumed.)
+                    nullOwningLiteralConsumedSlots(cl);
                     // fix #2143 / §28.9 / §28.11 (v0.220): reclaim the backing of
                     // an eligible NON-EMPTY Dictionary-literal local at scope end
                     // (bz_dict_free via buildCollectionTempDisposal, which also

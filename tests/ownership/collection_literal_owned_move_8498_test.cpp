@@ -50,11 +50,14 @@
 //
 // The two OWNING-FAMILY rows at the end are the boundary controls of this
 // suite: they pin the shapes the owning family's owned slot does NOT consume
-// (a borrow element and an unmarked owned local), which the pre-#8498
-// compiler already refused and the tip `22c967f00` admitted (compiling, then
-// a heap-use-after-free under ASan). They use `runAot` — the program must be
-// REFUSED, so there is no binary to check — and assert §28.8's diagnostic
-// text.
+// (a borrow element) and the shape it DOES consume (an unmarked owned local),
+// the latter FLIPPED by issue #9460 from a refusal row to an admission row
+// (§28.3.4's owned-local-read row + §28.3's consume table K3.1: the element
+// position of an owning literal is a marker-free owned-consuming position, so
+// the read transfers ownership out of the binding and the collection's cascade
+// is the element's only disposer). The borrow-element row uses `runAot` — the
+// program must be REFUSED, so there is no binary to check — and asserts
+// §28.8's diagnostic text.
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
@@ -403,21 +406,32 @@ BEZEL_TEST(ownership_collection_literal_owned_move_8498,
 }
 
 // The OWNING-FAMILY half, shape 2: an UNMARKED named owned local in an OWNED
-// slot (§28.3.4's owned-local-read row / K3.13, v0.359). An unmarked read of
-// an owned local is a BORROW of the binding; the owning slot does not consume
-// it, and the collection's cascade frees it — so the local's own scope-end
-// free and the collection's free dispose the same object twice.
+// slot (§28.3.4's owned-local-read row / §28.3's consume table K3.1, v0.360).
 //
-// The literal local therefore keeps the pre-#8498 BORROWED classification and
-// the transfer is refused with §28.8's diagnostic — exactly as on the base.
+// FLIPPED by issue #9460: the owning slot CONSUMES the unmarked read. §28.3.4
+// classifies an owned local's read BY ITS POSITION — "In an **owned-consuming
+// position**, the read transfers ownership out of `x` and `x` takes the consume
+// table's post-state" — and §28.3's consume table, row K3.1, makes "store into
+// an `owned` field or **owning-collection slot**" a marker-free owned-consuming
+// position whose post-state is **moved-from**. §15.4's owning-target sentence
+// names the element position as exactly such a store ("the literal's element
+// expressions must produce owned values; ownership transfers from each
+// expression into the constructed collection"), and §28.11's element-slot
+// policy makes the collection's cascade the element's only disposer.
 //
-// RED on the tip `22c967f00`: the owning-family branch of
-// `isOwnedStateCollectionLiteralLocal` returned true for EVERY owning-family
-// literal, so this program compiled and the transfer was a heap-use-after-free
-// under ASan.
+// So `var arr: OwningArray<Pt> := [p];` CONSUMES `p`: `p` is moved-from (a
+// later read of it is an error), the collection owns the element, and the
+// collection's cascade disposes it exactly once.
+//
+// The row was, before #9460, a REFUSAL row: the base refused the transfer
+// with §28.8's "a borrow cannot be passed where an `owned` value is
+// required", because the owning slot did not consume the element and the
+// literal local therefore kept the pre-#8498 BORROWED classification. The
+// expectation is now the ADMISSION: the program compiles, runs 200
+// iterations, and disposes every element exactly once.
 BEZEL_TEST(ownership_collection_literal_owned_move_8498,
-           owning_family_unmarked_owned_local_element_moved_spec_28_8) {
-    auto r = runAot(program(
+           owning_family_unmarked_owned_local_element_consumed_spec_28_3_4) {
+    auto r = runAotChecked(program(
         kRankTypes,
         "  public static method Take(x: owned OwningArray<Pt>): int "
         "    using var hold := move x; "
@@ -432,7 +446,6 @@ BEZEL_TEST(ownership_collection_literal_owned_move_8498,
         "    end while; "
         "    Console.WriteLine(acc); "
         "    return 0; "));
-    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "a borrow cannot be passed where an `owned` value is required"));
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("200\n"));
 }

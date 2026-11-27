@@ -5193,11 +5193,32 @@ private:
     bool literalElementIsAggregateMember(const ast::Expr* x,
                                           const sema::TypeRef* slot);
     // fix #8498 (§28.3.4 / §28.11 / §15.4 resolution 3, v0.359): true when an
-    // OWNING-family slot CONSUMES the literal element `x` — `null` or an
-    // Owned producer (§28.3.4's producers table). A borrow is not consumed,
-    // and the owning collection's cascade would free it twice. Definition and
+    // OWNING-family slot CONSUMES the literal element `x` — `null`, an
+    // Owned producer (§28.3.4's producers table), or the UNMARKED named owned
+    // binding the slot consumed (fix #9460). A borrow is not consumed, and the
+    // owning collection's cascade would free it twice. Definition and
     // rationale: Ownership.cpp.
     bool owningSlotConsumes(const ast::Expr* x);
+    // fix #9460 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): record the CONSUME an OWNING-family literal's
+    // element slot performs on an UNMARKED read of a named owned binding — the
+    // binding is marked moved-from, and the collection's cascade disposes the
+    // element exactly once. Definition and rationale: Ownership.cpp.
+    void recordOwningLiteralElementConsumes(
+        const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy);
+    // fix #9460 (§28.3's consume table K3.1 / §28.11, v0.360): the SAME
+    // record, carrying the bindings the literal TREE has already consumed —
+    // a second element reading one of them is the read-after-consume error
+    // ("moved-from — a later read is an error until reassigned"), not a
+    // second consume. Definition and rationale: Ownership.cpp.
+    void recordOwningLiteralElementConsumes(
+        const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy,
+        std::unordered_set<const sema::Symbol*>& consumedHere);
+    // fix #9460 (§28.3, v0.360): the literal ELEMENTS an owning slot consumed
+    // — the recorded verdicts `owningSlotConsumes` reads back (the binding's
+    // own state is already MovedFrom when that predicate is asked at the end
+    // of the method) and CODEGEN reads to null the transferred slot.
+    std::unordered_set<const ast::Expr*> owningLiteralConsumedElements_;
 
     // True when `sym` is a tracked local currently in the Owned state — the
     // scope-bound discharge obligation that a borrow may not outlive. Used by

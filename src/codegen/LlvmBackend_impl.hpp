@@ -28575,6 +28575,17 @@ private:
     // parameter of pointer representation. Call AFTER the element is consumed.
     void nullTransferredOwnedLocalSlot(const ast::Expr* argValue);
 
+    // fix #9460 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row /
+    // §15.4 / §28.11, v0.360): null the slot of every element an OWNING-family
+    // collection literal's slot CONSUMED — the ownership pass records the
+    // consume on the literal (`ast::CollectionLiteralExpr::elementsConsumed`),
+    // and this is the runtime half of it: the transferred binding's own
+    // scope-end free then finds a null slot and disposes nothing, so the
+    // collection's cascade is the element's only disposer (§28.11's owned
+    // column). Call AFTER the literal is materialized into its collection.
+    void nullOwningLiteralConsumedSlots(
+        const ast::CollectionLiteralExpr* cl);
+
     // CG29 (§9): build a record value from positional arguments — used by
     // `new Record(a, b, …)` (the spec construction form, §9.5). Positional
     // arguments map to the record's fields in declaration order; the value is

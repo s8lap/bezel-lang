@@ -23211,4 +23211,54 @@ void Emitter::nullTransferredOwnedLocalSlot(const ast::Expr* argValue) {
 }
 
 
+// fix #9460 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row /
+// §15.4 / §28.11, v0.360): null the slot of every element an OWNING-family
+// literal's slot CONSUMED.
+//
+// The OWNERSHIP PASS records the consume on the literal itself
+// (`ast::CollectionLiteralExpr::elementsConsumed`, parallel to `elements`): at
+// an owning-collection slot — a marker-free OWNED-CONSUMING position
+// (§28.3's consume table, row K3.1: "store into an `owned` field or
+// owning-collection slot ... | none — the declared slot announces
+// (marker-free) | **moved-from**") — an UNMARKED read of a named owned binding
+// TRANSFERS ownership out of the binding (§28.3.4's owned-local-read row:
+// "In an **owned-consuming position**, the read transfers ownership out of
+// `x`"), and the collection's cascade disposes the element exactly once
+// (§28.11's element-slot policy, the owned column).
+//
+// The binding's slot must be nulled HERE, because the binding's OWN scope-end
+// free is a free of that slot: with the slot still holding the element, the
+// binding's free and the collection's cascade dispose the same object twice
+// (measured: an AddressSanitizer heap-use-after-free in `bz$elemDispose`, the
+// collection's element disposer reading a block the binding had already
+// freed). With the slot nulled, the binding's free is a no-op and the
+// collection's cascade is the only disposer.
+//
+// The nulling is `nullTransferredOwnedLocalSlot` — the SAME helper the
+// owning-collection `.Add` / `.Insert` / indexer-set paths use for the same
+// K3.1 consume — so the eligibility rules (a plain `var` owned local or an
+// `owned` parameter) and the nulling mechanics are the same. The ownership
+// pass records the consume under the same rules, so the two sides cannot
+// disagree.
+//
+// A NESTED literal is recursed into: its own elements are consumed by ITS
+// slot (§15.4 resolution 3), and the nested literal is materialized inside
+// the outer one.
+//
+// per §28.3, §28.3.4, §15.4, §28.11, v0.360, #9460
+void Emitter::nullOwningLiteralConsumedSlots(
+    const ast::CollectionLiteralExpr* cl) {
+    if (!cl) return;
+    for (std::size_t i = 0; i < cl->elements.size(); ++i) {
+        const ast::Expr* el = cl->elements[i].get();
+        if (!el) continue;
+        if (i < cl->elementsConsumed.size() && cl->elementsConsumed[i])
+            nullTransferredOwnedLocalSlot(el);
+        if (auto* nested =
+                dynamic_cast<const ast::CollectionLiteralExpr*>(el))
+            nullOwningLiteralConsumedSlots(nested);
+    }
+}
+
+
 }  // namespace bezel::codegen

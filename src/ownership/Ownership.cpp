@@ -8255,22 +8255,175 @@ bool MethodOwnership::literalElementIsAggregateMember(const ast::Expr* x,
 //     collection's own cascade frees it exactly once.
 //
 // and NOTHING else. Every other element expression is a BORROW of a value
-// owned elsewhere — a member read, an indexer read, a call result, a cast,
-// or an UNMARKED named owned local (§28.3.4's storage rows; K3.13: an
-// unmarked owned-local read is a borrow of the binding). An owned ingress
-// position does not consume a borrow, and the owning collection's cascade
-// frees every element it holds — so such an element would be freed twice,
-// by its owner and by the collection (#9383). The literal therefore keeps
-// the pre-#8498 Borrowed classification, and its transfer into an `owned`
-// sink is still rejected with §28.8's diagnostic.
+// owned elsewhere — a member read, an indexer read, a call result, or a cast
+// (§28.3.4's storage rows) — and an owned ingress position does not consume a
+// borrow, and the owning collection's cascade frees every element it holds —
+// so such an element would be freed twice, by its owner and by the collection
+// (#9383). The literal therefore keeps the pre-#8498 Borrowed classification,
+// and its transfer into an `owned` sink is still rejected with §28.8's
+// diagnostic.
 //
-// per §28.3.4, §15.4, §28.11, §28.8, v0.359, #8498, #9383
+// fix #9460 (§28.3.4's owned-local-read row / §28.3's consume table K3.1 /
+// §15.4 / §28.11, v0.360): an UNMARKED read of a NAMED OWNED BINDING is NOT a
+// borrow in this position — §28.3.4 classifies an owned local's read BY ITS
+// POSITION, and an owning-collection slot is a marker-free owned-consuming
+// position, so the read transfers ownership out of the binding. The verdict
+// is the RECORDED one (`recordOwningLiteralElementConsumes`), because this
+// predicate is asked at the END of the method (§28.3's scope-exit obligation
+// arm), where the binding's own state is already MovedFrom.
+//
+// per §28.3.4, §15.4, §28.11, §28.8, v0.360, #8498, #9383, #9460
 bool MethodOwnership::owningSlotConsumes(const ast::Expr* x) {
     if (!x) return false;
     // `null` has no value to own (§28.3.4's null row).
     if (dynamic_cast<const ast::NullLiteralExpr*>(x)) return true;
+    // fix #9460: the recorded CONSUME — the owning slot took the binding's
+    // value at the literal's own position (§28.3's consume table, row K3.1).
+    if (owningLiteralConsumedElements_.count(x)) return true;
     // An OWNED producer — the slot consumes it.
     return producerState(*x) == OwnershipState::Owned;
+}
+
+// fix #9460 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row /
+// §15.4 / §28.11, v0.360): record the CONSUME an OWNING-family collection
+// literal's element slot performs on an UNMARKED named owned binding.
+//
+// §28.3.4's producers table classifies an owned local's read BY ITS POSITION:
+// "In an **owned-consuming position**, the read transfers ownership out of
+// `x` and `x` takes the consume table's post-state (see *Move semantics*)".
+// The consume table's row K3.1 is that position for a collection: "store into
+// an `owned` field or owning-collection slot, including through a
+// `set(owned)` accessor | none — the declared slot announces (marker-free) |
+// **moved-from** — a later read is an error until reassigned". §15.4's
+// owning-target sentence names the element position as exactly such a store:
+// "For owning targets, the literal's element expressions must produce owned
+// values; ownership transfers from each expression into the constructed
+// collection." And §17.8's restatement lists "an owning-collection slot"
+// among the marker-free positions at which the read consumes.
+//
+// So `var arr: OwningArray<Pt> := [p];` CONSUMES `p`: `p` is moved-from, the
+// collection owns the element, and the collection's cascade disposes it
+// exactly once (§28.11's element-slot policy, the owned column).
+//
+// The record has two readers, and they cannot disagree: this pass's own
+// classification (`owningSlotConsumes`, above) and CODEGEN's nulling of the
+// transferred binding's slot (`Emitter::nullOwningLiteralConsumedSlots`),
+// which is what makes the binding's scope-end free a no-op.
+//
+// Only an UNMARKED read of a NAMED OWNED BINDING is recorded. Every other
+// element form is either an OWNED producer (the slot already consumes it) or
+// a BORROW (which the slot does NOT consume — §15.4's "must produce owned
+// values" — and which is #9383's defect 2).
+//
+// per §28.3, §28.3.4, §15.4, §28.11, v0.360, #9460
+void MethodOwnership::recordOwningLiteralElementConsumes(
+    const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy) {
+    // The bindings THIS literal's elements have already CONSUMED. §28.3's
+    // consume table, row K3.1, gives the consumed binding the post-state
+    // "moved-from — a later read is an error until reassigned", so a
+    // second element reading the same binding is that error, not a second
+    // consume: the same object would sit in TWO owned slots, and the
+    // collection's cascade would dispose it twice (§28.11's owned column).
+    //
+    // The set is shared by the whole literal TREE (it is passed down into
+    // the nested literals), because a nested literal's elements are consumed
+    // by the NESTED slot (§15.4 resolution 3) — the same binding must
+    // not be consumed twice across the tree either.
+    //
+    // The duplicate check comes BEFORE the eligibility gate, because that
+    // gate asks the LIVE state (`isOwnedTrackedLocal`) — and the first
+    // element's consume has already moved the binding to MovedFrom, so the
+    // gate would (wrongly) classify the second read as a plain borrow and
+    // admit it.
+    std::unordered_set<const sema::Symbol*> consumedHere;
+    recordOwningLiteralElementConsumes(cl, targetTy, consumedHere);
+}
+
+void MethodOwnership::recordOwningLiteralElementConsumes(
+    const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy,
+    std::unordered_set<const sema::Symbol*>& consumedHere) {
+    if (!targetTy || targetTy->kind != sema::TypeRef::Kind::Named) return;
+    if (!common::isOwningPrefixedName(targetTy->headName())) return;
+    // The slot types: a `["k": v]` literal fills K from `keys` and V from
+    // `elements`; an element-list literal fills its head's one element type.
+    const sema::TypeRef* elementSlot = nullptr;
+    if (!targetTy->genericArgs.empty()) {
+        if (cl.isDict) {
+            if (targetTy->genericArgs.size() != 2) return;
+            elementSlot = targetTy->genericArgs[1];
+        } else {
+            elementSlot = targetTy->genericArgs[0];
+        }
+    }
+    for (std::size_t i = 0; i < cl.elements.size(); ++i) {
+        const ast::Expr* el = cl.elements[i].get();
+        if (!el) continue;
+        // A NESTED literal is materialized against the element slot; its own
+        // elements are consumed by ITS slot (§15.4 resolution 3), so recurse
+        // with that slot's type — and with the SAME consumed set, so a
+        // binding the nested slot consumed is not consumed again.
+        if (auto* nested =
+                dynamic_cast<const ast::CollectionLiteralExpr*>(el)) {
+            if (elementSlot)
+                recordOwningLiteralElementConsumes(*nested, elementSlot,
+                                                   consumedHere);
+            continue;
+        }
+        const auto* id = dynamic_cast<const ast::IdentifierExpr*>(el);
+        if (!id) continue;
+        sema::Symbol* sym = ctx_.exprSymbol(*id);
+        if (!sym) continue;
+        // fix #9460 (§28.3's consume table K3.1 / §28.11, v0.360): the
+        // READ-AFTER-CONSUME error — the consumed binding's post-state
+        // is moved-from, so a later read of it is an error until reassigned.
+        // `reportOnce` (not `report`) because the ownership pass visits the
+        // statement on every fixpoint pass.
+        if (consumedHere.count(sym)) {
+            reportOnce(
+                Severity::Error, id->span.begin,
+                std::string("owned value in `") + std::string(id->name) +
+                    "` was already moved out at this point (§28.3)");
+            continue;
+        }
+        const auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
+        const bool ownedParam = ps && ps->modifier == "owned";
+        // A tracked owned LOCAL — a plain `var` holding an owned value.
+        // A `using var` source is EXCLUDED: codegen's nulling of the
+        // transferred slot (`Emitter::nullOwningLiteralConsumedSlots` →
+        // `nullTransferredOwnedLocalSlot`) covers a plain `var` owned local
+        // and an `owned` parameter only, so recording the consume for a
+        // `using var` source would leave the two sides out of step — the
+        // ownership pass would call the binding moved-from while the
+        // binding's own scope-bound disposal still disposed the element.
+        // (A `using var` binding is a PIN (§28.10's axiom A5: "it cannot be
+        // moved out of, only borrowed from"), so its element read is a
+        // borrow — the borrow half of the premise, which is #9383's
+        // defect 2, not this issue's owned half.)
+        bool ownedLocal = false;
+        if (const auto* ls = dynamic_cast<sema::LocalSymbol*>(sym)) {
+            const auto* ld =
+                dynamic_cast<const ast::LocalDecl*>(ls->decl);
+            ownedLocal = ld && !ld->isUsing && isOwnedTrackedLocal(sym);
+        }
+        if (!ownedParam && !ownedLocal) continue;
+        // The AST record is IDEMPOTENT — the flag persists across the
+        // ownership pass's fixpoint passes and is read by CODEGEN. The STATE
+        // marking is NOT idempotent, and must not be: the pass rebuilds
+        // `states_` for every block on every pass, so the moved-from fact
+        // has to be re-recorded on each visit (a guard here would leave the
+        // binding Owned in the FINAL emit pass, and the consume table's
+        // post-state — "a later read is an error until reassigned" —
+        // would not be enforced).
+        auto* mutableLit = const_cast<ast::CollectionLiteralExpr*>(&cl);
+        if (mutableLit->elementsConsumed.size() < cl.elements.size())
+            mutableLit->elementsConsumed.resize(cl.elements.size(), false);
+        if (!mutableLit->elementsConsumed[i]) {
+            mutableLit->elementsConsumed[i] = true;
+            owningLiteralConsumedElements_.insert(el);
+        }
+        consumedHere.insert(sym);
+        markMovedByName(id->name, id->span.begin, id);
+    }
 }
 
 // fix #8498 (§28.3.3 / §28.3.4 / §15.4, v0.359): is `sym` a `var` local
@@ -9547,6 +9700,38 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
         // // per §15.3, §28.7, v0.306, #4587
         if (!ld.initializerHasOwnedMarker)
             noteOwningChoiceWholeMoveRead(*ld.initializer);
+        // fix #9460 (§28.3's consume table K3.1 / §28.3.4's owned-local-read
+        // row / §15.4 / §28.11, v0.360): an OWNING-family literal's element
+        // position is a marker-free OWNED-CONSUMING position, so an UNMARKED
+        // read of a named owned binding there TRANSFERS ownership out of the
+        // binding (§28.3.4: "In an **owned-consuming position**, the read
+        // transfers ownership out of `x` and `x` takes the consume table's
+        // post-state"; §28.3's consume table, row K3.1: "store into an
+        // `owned` field or owning-collection slot ... | none — the declared
+        // slot announces (marker-free) | **moved-from**"; §15.4: "For owning
+        // targets, the literal's element expressions must produce owned
+        // values; ownership transfers from each expression into the
+        // constructed collection"). The binding is therefore moved-from here,
+        // and the collection's cascade disposes the element exactly once
+        // (§28.11's element-slot policy, the owned column).
+        //
+        // BEFORE this, the read stayed a BORROW of the binding (K3.13's
+        // marker economy read out of context): the element sat in an owned
+        // slot as a borrow, the collection's cascade freed it, and the
+        // binding's own scope-end free freed it again — a double free
+        // (measured: an AddressSanitizer heap-use-after-free in
+        // `bz$elemDispose`). Recorded here, BEFORE the local's own state is
+        // classified below, because `isOwnedStateCollectionLiteralLocal` (the
+        // ONE predicate behind that state) reads the record back.
+        // per §28.3, §28.3.4, §15.4, §28.11, v0.360, #9460
+        if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                ld.initializer.get())) {
+            const sema::TypeRef* producedTy =
+                ownedCollectionLiteralProducedType(ld.initializer.get(),
+                                                    lsym->declType);
+            if (producedTy)
+                recordOwningLiteralElementConsumes(*cl, producedTy);
+        }
     }
     LocalOwnership lo;
     lo.obligationOrigin = &ld;

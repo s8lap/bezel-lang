@@ -1370,6 +1370,28 @@ struct CollectionLiteralExpr : Expr {
     std::vector<std::unique_ptr<Expr>> keys;      // dict form: keys (parallel
                                                   // to elements); empty for
                                                   // sequence form
+    // fix #9460 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row /
+    // §15.4 / §28.11, v0.360): the elements an OWNING-family slot CONSUMES.
+    //
+    // An OWNING-family literal's element position is a marker-free
+    // owned-consuming position (§28.3's consume table, row K3.1: "store into
+    // an `owned` field or owning-collection slot ... | none — the declared
+    // slot announces (marker-free) | **moved-from**"), so an UNMARKED read of
+    // a named owned binding there TRANSFERS ownership out of the binding
+    // (§28.3.4's owned-local-read row: "In an **owned-consuming position**,
+    // the read transfers ownership out of `x`"), and the collection's cascade
+    // disposes the element exactly once (§28.11's element-slot policy, the
+    // owned column).
+    //
+    // The OWNERSHIP PASS records the consumed elements here (parallel to
+    // `elements`; a dictionary's KEY slots are borrow slots and are never
+    // consumed), and CODEGEN reads the record to null the transferred
+    // binding's slot — the local's own scope-end free then finds a null slot
+    // and disposes nothing, so the element is freed exactly once, by the
+    // collection. One record, two readers: the ownership pass's own
+    // classification (`owningSlotConsumes`) and codegen's nulling cannot
+    // disagree.
+    std::vector<bool> elementsConsumed;
 };
 
 // A.7 `LambdaExpr ::= "async"? "lambda" "(" LambdaParams? ")" (":" Type)?
