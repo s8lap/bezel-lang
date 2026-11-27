@@ -23946,6 +23946,81 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
     return false;
 }
 
+// fix #9550 (§28.3.4 *Producers* — the "Any **call**" row; §28.3.5 *The
+// announcement table* row 4; §28.6; v0.360): see the header. The CALL face
+// of the owned-location borrow-store rule.
+bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
+    const ast::Expr* e = &e0;
+    // `f()!` over a nullable plain-class return is the same borrow (§17.8:
+    // the `!` asserts non-null; it does not move, copy, or borrow beyond
+    // what reading the operand already does).
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+        if (!pb->operand) return false;
+        e = pb->operand.get();
+    }
+    // An `(if c then A else B)` conditional is a borrow here when every arm
+    // that carries a value is one — borrowed ⊓ borrowed is borrowed (§28.3.1
+    // K7). A `null` or `throw` arm absorbs (K7.5). A MIXED pair (an owned arm
+    // and a borrow arm) is left to the K7.3 mixed-meet rule, which owns that
+    // diagnostic; answering "borrow" here as well would report it twice.
+    if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+        if (!ce->thenValue || !ce->elseValue) return false;
+        const ast::Expr* arms[] = {ce->thenValue.get(), ce->elseValue.get()};
+        bool sawCallBorrow = false;
+        for (const ast::Expr* arm : arms) {
+            if (isAbsorbingCoalesceArm(*arm)) continue;
+            if (callResultIsAnnouncedBorrow(*arm)) {
+                sawCallBorrow = true;
+                continue;
+            }
+            if (!ownedArgSourceIsBorrow(*arm)) return false;
+        }
+        return sawCallBorrow;
+    }
+    auto* call = dynamic_cast<const ast::CallExpr*>(e);
+    if (!call || !call->callee) return false;
+    // The row is keyed on the callee's DECLARED, pre-substitution return
+    // kind, so the callee must be one whose declared return the pass can
+    // read: a user method (instance or extension; a plain class-typed STATIC
+    // return is rejected at its declaration, row 4's static cell) or a
+    // function-value invocation. A builtin stdlib call is not classified
+    // here — several builtin materializers and factories are fresh owned
+    // productions that `producerState` tracks as Borrowed for disposal
+    // bookkeeping only (`isMaterializerCarveOutBorrow`), and an imported
+    // callee without a MethodDecl is left as before (a miss, never an
+    // over-reject).
+    const ast::MethodDecl* md = common::calleeMethodDecl(*call, ctx_);
+    if (md) {
+        if (md->returnOwned) return false;  // row 1
+        // Rows 5–6 (a bare type parameter) classify by substitution and the
+        // potential source set, not by row 4; they are not decided here.
+        if (callDeclaredReturnIsBareTypeParam(*call, *md)) return false;
+    } else {
+        const sema::TypeRef* calleeTy = ctx_.exprType(*call->callee);
+        if (!calleeTy || calleeTy->kind != sema::TypeRef::Kind::Function)
+            return false;
+        if (calleeTy->funcReturnOwned) return false;  // row 1
+    }
+    // The ONE classification of a call's ownership — the authority the
+    // dataflow already uses for `var x := m.Get();` — must say Borrowed: an
+    // owned return, a mint-announcing (`Task` / iterable) return, an owning
+    // choice construction and a recognized fresh-owned factory are Owned
+    // there and are not borrows.
+    if (producerState(*call) != OwnershipState::Borrowed) return false;
+    // Row 4 is the plain concrete CLASS or INTERFACE row (a trivial-dispose
+    // class such as `Array<T>` included). A value, `string` or other
+    // runtime-managed result (row 7), a record, an enum and a choice are not
+    // borrows of anything an owned location could dispose. An unknown type
+    // is NOT classified (the conservative direction for a new rejection).
+    const sema::TypeRef* rt = ctx_.exprType(*call);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    return isBorrowableOwnedSinkType(rt);
+}
+
+bool MethodOwnership::ownedLocationSourceIsBorrow(const ast::Expr& value) {
+    return ownedArgSourceIsBorrow(value) || callResultIsAnnouncedBorrow(value);
+}
+
 bool MethodOwnership::checkOwnedArgSource(const ast::Expr& argValue,
                                           SourceLocation loc) {
     if (!ownedArgSourceIsBorrow(argValue)) return false;
@@ -24532,7 +24607,9 @@ void MethodOwnership::checkFieldInitializer(const ast::FieldDecl& fd,
                 seededParams.push_back(fs);
             states_[fs] = lo;
         }
-        const bool initIsBorrow = ownedArgSourceIsBorrow(*fd.initializer);
+        // fix #9550: the SAME owned-location classifier the constructor-body
+        // store applies, call face included (§28.3.5 row 4). // per §28.6
+        const bool initIsBorrow = ownedLocationSourceIsBorrow(*fd.initializer);
         for (sema::Symbol* s : seededParams) states_.erase(s);
         for (auto& [s, st] : savedStates) states_[s] = st;
         if (initIsBorrow) {
@@ -26728,7 +26805,11 @@ void MethodOwnership::handleOwnedFieldAssignment(const ast::AssignmentStmt& as,
     // owner both dispose it). #386's checkBorrowStoreEscape already diagnoses
     // the *owned-scope-bound-local* borrow store into any field; skip those so
     // the same store is not reported twice. // per §28.3, §28.5, §28.8
-    if (ownedArgSourceIsBorrow(*as.value)) {
+    // fix #9550 (§28.3.4, §28.3.5 row 4, §28.6, v0.360): a CALL whose declared
+    // return is a plain class or interface type is a borrow too
+    // (`ownedLocationSourceIsBorrow`'s call face) — `r := m.Get();` stores the
+    // receiver's value, which the receiver still owns.
+    if (ownedLocationSourceIsBorrow(*as.value)) {
         if (!borrowAlreadyFlagged) {
             report(
                 Severity::Error, as.value->span.begin,

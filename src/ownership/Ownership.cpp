@@ -15511,7 +15511,7 @@ void MethodOwnership::scanLambdaBodyBorrowStores(const ast::Stmt& s) {
             // when the #3565 channel above already reported this store.
             // // per §28.3, §28.5, §28.8, v0.359
             if (!flagged386 && as->value && as->target &&
-                ownedArgSourceIsBorrow(*as->value) &&
+                ownedLocationSourceIsBorrow(*as->value) &&
                 (targetIsOwnedField(*as->target) ||
                  targetIsOwningInlineArraySlot(*as->target)))
                 handleOwnedFieldAssignment(

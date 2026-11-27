@@ -6576,6 +6576,33 @@ private:
     // // per §28.8, §28.3, §28.8.1
     bool ownedArgSourceIsBorrow(const ast::Expr& argValue);
 
+    // fix #9550 (§28.3.4 *Producers*, the "Any **call**" row; §28.3.5 *The
+    // announcement table* row 4; §28.6; v0.360): true when `e` is a CALL whose
+    // result is a BORROW by the announcement table's row 4 — the callee's
+    // declared, pre-substitution return type is a plain concrete class or
+    // interface type ("Instance callee: Borrow, source = the receiver";
+    // extension: the receiver parameter; function-value invocation: Borrow,
+    // "The result is never owned") — optionally `!`-peeled, or a conditional
+    // whose every value-carrying arm is such a borrow (or another borrow, at
+    // least one arm being such a call). The ownership verdict is read from
+    // `producerState`, the authority the dataflow already applies to
+    // `var x := m.Get();`, so a local alias of the call and the direct call
+    // cannot be classified two ways. Only a user-method callee (a
+    // MethodDecl) or a function value is classified: a builtin stdlib call,
+    // an imported callee without a MethodDecl, and a bare-type-parameter
+    // return (rows 5–6) answer false. Kept OUT of `ownedArgSourceIsBorrow`
+    // on purpose: that classifier also feeds the `owned` PARAMETER, `owned`
+    // RETURN and `throw` sinks, whose call-result faces are tracked
+    // separately (#7147 and the issues it names) — this predicate is
+    // consulted at the owned-LOCATION stores only (`ownedLocationSourceIsBorrow`).
+    bool callResultIsAnnouncedBorrow(const ast::Expr& e);
+    // §28.6 (v0.360): "A **borrow** stored into an owned location — an
+    // `owned` field, an owning-collection slot … — is an **error**". The
+    // classifier for a store into an `owned` field (declaration initializer
+    // or assignment) or an owning inline-array slot: `ownedArgSourceIsBorrow`
+    // plus the call face above (#9550). // per §28.6, §28.3.4
+    bool ownedLocationSourceIsBorrow(const ast::Expr& value);
+
     // fix #4042 / #4057 (§21.1 / §28.3 / §28.5 / §28.11, stdlib §5/§4.4/§9.6):
     // true iff `name` is a tracked local currently Borrowed whose LocalDecl
     // initializer is DIRECTLY one of the nine builtin owned-materializer
