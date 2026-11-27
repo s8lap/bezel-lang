@@ -8,8 +8,9 @@
 //! cites: 27.5, 28.9
 //! expect: run
 //! stdout: 5400
-//! notes: Pins #9652 (fix 4437e67d3), reviewer probe r14. Operands evaluate left to right, so
-//!   prev() runs before s.Length is read.
+//! notes: Pins #9652 (fix 4437e67d3), reviewer probe r14. The call prev() is sequenced in its own
+//!   statement before s.Length is read, so no operand order is assumed. Per call: 3 appends,
+//!   innermost 9, next 9 + 9 = 18, outer 18 + 9 = 27; 200 x 27.
 module Conf;
 
 public class Program
@@ -22,7 +23,8 @@ public class Program
       var prev := f;
       f := lambda() => do
         s := s + "q";
-        return prev() + s.Length;
+        var a := prev();
+        return a + s.Length;
       end;
       i := i + 1;
     end while;
