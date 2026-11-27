@@ -10842,9 +10842,11 @@ private:
     // declared type declares any instance member named `Foo`, of any arity,
     // applicability, or accessibility — instance resolution is committed and
     // extension blocks are **never consulted** for that name on that
-    // receiver". Sema binds a call the user's own member answers to that
-    // member's MethodSymbol (the §5 operators carry none), so the
-    // discriminator is SEMA'S CHOSEN CALLEE, not the name. A user EXTENSION
+    // receiver". The discriminator is sema's SYMBOL TABLE, never the AST:
+    // the class (or a base) declaring an instance member of the name — a
+    // method, a field or a property alike (§27.7: a function-typed field or
+    // property is callable), `sema::typeDeclaresInstanceMemberNamed` — or
+    // sema's chosen callee being a non-extension member. A user EXTENSION
     // member is not the receiver's own member and does not decline here (the
     // #7969 guard in `tryLowerLazyLinqCall` decides it). Only the names the
     // shared table lists (`common::isUserEnumerableSourceOperatorName`, the

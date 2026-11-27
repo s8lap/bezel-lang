@@ -3948,15 +3948,29 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
 // fix-forward #9491 (spec §26.5 rule 1; stdlib §5, §4.12, v0.360): see the
 // declaration in LlvmBackend_impl.hpp. A user class implementing
 // `IEnumerable<T>` gains the §5 operators only for names it does not itself
-// declare; sema binds a call its own member answers to that MethodSymbol.
+// declare (§26.5 rule 1: ANY instance member of the name, of any kind).
+//
+// fix-forward #9491 (third review): the first spelling declined only when
+// sema's chosen callee was a user MethodSymbol, so a FUNCTION-TYPED field or
+// property named like a §5 operator (§27.7: callable) was answered by §5.
+// MEASURED on 251870ba7: `readonly Count: () -> int` (42) and
+// `property First: () -> int` (77) printed §5's 1 and 5; `readonly Where:
+// (int) -> int` aborted the compiler at `@bz_lazy_where`. The decline now asks
+// sema's symbol table whether the class or a base DECLARES an instance member
+// of the name (`sema::typeDeclaresInstanceMemberNamed`), and still honours a
+// non-extension member sema itself bound the callee to.
 bool Emitter::isUserEnumerableSourceOperatorCall(const ast::CallExpr& call,
                                                  const sema::TypeRef* recvTy,
                                                  std::string_view m) {
     if (!sema::userEnumerableClassElemType(recvTy)) return false;
+    if (sema::typeDeclaresInstanceMemberNamed(recvTy->declaration, m))
+        return false;
     if (call.callee)
-        if (auto* ms =
-                dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee)))
-            if (!isExtensionMethod(ms)) return false;
+        if (auto* sym = dynamic_cast<sema::MemberSymbol*>(
+                ctx_.exprSymbol(*call.callee))) {
+            auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
+            if (!ms || !isExtensionMethod(ms)) return false;
+        }
     return common::isUserEnumerableSourceOperatorName(m);
 }
 

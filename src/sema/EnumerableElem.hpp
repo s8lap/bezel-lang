@@ -171,4 +171,52 @@ inline TypeRef* userEnumerableClassElemType(const TypeRef* rt) {
     return userEnumerableElemType(rt);
 }
 
+// fix-forward #9491 (spec §26.5 rule 1, §27.7; stdlib §5, v0.360): does the
+// type `ts` — or any of its bases — DECLARE an INSTANCE member named `name`,
+// of ANY kind? §26.5 rule 1: "If `x`'s declared type (or any base type)
+// *declares* any instance member named `Foo` — of any arity, applicability,
+// or accessibility — instance resolution is committed and extension blocks
+// are **never consulted** for that name on that receiver." stdlib §5's
+// operators are an `extension IEnumerable<T>` block, so such a name on a
+// user `IEnumerable<T>` class is NEVER a §5 operator — whether the member is
+// a method, a field or a property (§27.7: a function-typed field or property
+// is callable, `m.Count()` with `readonly Count: () -> int`).
+//
+// The walk is sema's own member lookup (`ExprTC::lookupMember`'s BFS over
+// `TypeSymbol::members` and `baseTypes`), restricted to INSTANCE members: a
+// constructor, destructor, nested type, constant, enum constant or choice case
+// is no instance member, and neither is a `static` member or an operator
+// (§25: always static). It reads the symbol table, never the AST, so a local
+// and an imported class answer alike.
+inline bool typeDeclaresInstanceMemberNamed(const TypeSymbol* ts,
+                                            std::string_view name) {
+    if (!ts) return false;
+    auto isStaticByModifier = [](const MemberSymbol* ms) {
+        for (auto mod : ms->modifiers)
+            if (mod == "static") return true;
+        return false;
+    };
+    std::vector<const TypeSymbol*> frontier{ts};
+    std::unordered_set<const TypeSymbol*> seen;
+    for (std::size_t i = 0; i < frontier.size(); ++i) {
+        const TypeSymbol* t = frontier[i];
+        if (!t || !seen.insert(t).second) continue;
+        for (const Symbol* m : t->members) {
+            if (!m || m->name != name) continue;
+            const auto* ms = dynamic_cast<const MemberSymbol*>(m);
+            if (!ms || isStaticByModifier(ms)) continue;
+            if (const auto* meth = dynamic_cast<const MethodSymbol*>(m)) {
+                if (meth->isOperator || meth->extensionDecl) continue;
+                return true;
+            }
+            if (dynamic_cast<const FieldSymbol*>(m) ||
+                dynamic_cast<const PropertySymbol*>(m) ||
+                dynamic_cast<const EventSymbol*>(m))
+                return true;
+        }
+        for (const TypeSymbol* b : t->baseTypes) frontier.push_back(b);
+    }
+    return false;
+}
+
 }  // namespace bezel::sema

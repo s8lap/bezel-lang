@@ -538,3 +538,90 @@ end Program;
 )BZL"),
         0, "10800\n");
 }
+
+// spec §26.5 rule 1 (v0.360) commits instance resolution to ANY instance
+// member named like the call — "of any arity, applicability, or
+// accessibility" — and §27.7 makes a FUNCTION-TYPED field or property
+// callable, so `m.Count()` with `readonly Count: () -> int` calls the FIELD's
+// value and `m.First()` with `property First: () -> int` the property's; §5's
+// `extension IEnumerable<T>` block is never consulted for either name.
+//
+// The third review's d01b probe, verbatim. MEASURED on 251870ba7 (FF2): the
+// predicate declined only for a user MethodSymbol callee, so both calls were
+// answered by §5's operator over the one-element source and printed 1 and 5
+// (exit 0, no diagnostic); the base and this fix print the members' 42 / 77.
+BEZEL_TEST(enumerable_user_own_function_typed_members_win_9491,
+           user_enumerable_function_typed_field_and_property_win_by_spec_26_5_rule_1) {
+    expectClean(runAotChecked(R"BZL(
+module Conf;
+public class OneShot: IEnumerator<int>
+  private _started: bool := false;
+  public constructor() end constructor;
+  public method MoveNext(): bool
+    if _started then return false; end;
+    _started := true;
+    return true;
+  end MoveNext;
+  public property Current: int => 5;
+end OneShot;
+public class My: IEnumerable<int>
+  public readonly Count: () -> int;
+  public property First: () -> int => lambda() => 77;
+  public constructor() Count := lambda() => 42; end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new OneShot();
+  end GetEnumerator;
+end My;
+public class Program
+  public static method Main()
+    var m := new My();
+    Console.WriteLine(m.Count());
+    Console.WriteLine(m.First());
+  end Main;
+end Program;
+)BZL"),
+        0, "42\n77\n");
+}
+
+// The LAZY arm of the same rule: function-typed FIELDS named `Where` and
+// `ToArray` on a user `IEnumerable<int>` class are the receiver's own
+// instance members (§26.5 rule 1, §27.7), so `m.Where(1)` is the field's
+// `n + 100` (101) and `m.ToArray()` the field's 3.
+//
+// The third review's d04 probe, verbatim. MEASURED on 251870ba7 (FF2): the
+// shared predicate routed `m.Where(1)` to the §5 lazy `Where`, and the
+// COMPILER aborted ("Call parameter type does not match function signature!
+// ... @bz_lazy_where(ptr %lazy.userenum, i32 1, ...)"); the base prints
+// 101 and 3.
+BEZEL_TEST(enumerable_user_own_function_typed_fields_win_lazy_arm_9491,
+           user_enumerable_function_typed_where_toarray_fields_win_by_spec_26_5_rule_1) {
+    expectClean(runAotChecked(R"BZL(
+module Conf;
+public class OneShot: IEnumerator<int>
+  private _started: bool := false;
+  public constructor() end constructor;
+  public method MoveNext(): bool
+    if _started then return false; end;
+    _started := true;
+    return true;
+  end MoveNext;
+  public property Current: int => 5;
+end OneShot;
+public class My: IEnumerable<int>
+  public readonly Where: (int) -> int;
+  public readonly ToArray: () -> int;
+  public constructor() Where := lambda(n) => n + 100; ToArray := lambda() => 3; end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new OneShot();
+  end GetEnumerator;
+end My;
+public class Program
+  public static method Main()
+    var m := new My();
+    Console.WriteLine(m.Where(1));
+    Console.WriteLine(m.ToArray());
+  end Main;
+end Program;
+)BZL"),
+        0, "101\n3\n");
+}
