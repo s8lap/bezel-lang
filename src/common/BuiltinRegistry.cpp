@@ -3345,16 +3345,42 @@ const std::vector<BuiltinPropertyDecl>& builtinPropertyDecls() {
         {"Stopwatch", "IsRunning", "bool", "8.1", false, true},
         {"Stopwatch", "Elapsed", "TimeSpan", "8.1", false, true},
         {"Stopwatch", "ElapsedMilliseconds", "long", "8.1", false, true},
-        // stdlib §9.8 `Range<T>`: `Start` / `End` are the two properties whose
-        // READ is modelled — MEASURED: `r.Start` prints 1 and `r.End` prints 5
-        // on a `1..5` range, and the CALL spellings `r.Start()` / `r.End()`
-        // degrade to nothing (#605 / #3079). The range's other four properties
-        // (`Step`, `IsEmpty`, `IsEndInclusive`, `IsOpenEnded`) have a READ
-        // that is already refused ("`Step` on built-in type `Range` produced
-        // no value"), so they are NOT rows here — their read is not a modelled
-        // spelling, and their call spelling is refused with it.
+        // stdlib §9.8 `Range<T>`: ALL SIX declared properties are rows.
+        //
+        //   public readonly property Start: T?;            // null if open-ended low
+        //   public readonly property End: T?;              // null if open-ended high
+        //   public readonly property Step: long;           // default 1; signed
+        //   public readonly property IsEndInclusive: bool; // true for `..`
+        //   public pure readonly property IsOpenEnded: bool;
+        //   public pure readonly property IsEmpty: bool;
+        //
+        // EVERY one of their READs is modelled — MEASURED on r30-c1
+        // (`27818cb64`): `r.Start` prints 1 and `r.End` prints 5 on a `1..5`
+        // range, and on a `1..10 step 2` range `r.Step` prints 2,
+        // `r.IsEndInclusive` prints True, `r.IsEmpty` prints False and
+        // `r.IsOpenEnded` prints False. So the CALL spelling of each one is
+        // refused by §26.5 rule 1 (the lookup commits to the instance
+        // member, and only a function-typed property can be called — §27.1,
+        // §27.7), and the refusal may offer the READ as the remedy.
+        //
+        // fix #9497 (stdlib §9.8, §26.5 rule 1, §27.1, §27.7, v0.360): the
+        // four rows below (`Step` / `IsEndInclusive` / `IsEmpty` /
+        // `IsOpenEnded`) are NEW.  The comment that stood here said their
+        // READ "is already refused" ("`Step` on built-in type `Range` produced
+        // no value") — that was STALE: the reads are modelled (the `Range`
+        // member-access arm in `src/codegen/LlvmBackend_Exprs.cpp` handles
+        // them), and only the TABLE was missing the four, so the CALL
+        // spelling fell through to codegen's #2457 backstop ("produced no
+        // value … either `Step` is not on that surface (a misspelling), or it
+        // is documented but not implemented by this compiler") — a diagnostic
+        // that sends the reader after a spelling problem that does not exist
+        // (§9.8 declares all six properties).
         {"Range", "Start", "T?", "9.8", false, true},
         {"Range", "End", "T?", "9.8", false, true},
+        {"Range", "Step", "long", "9.8", false, true},
+        {"Range", "IsEndInclusive", "bool", "9.8", false, true},
+        {"Range", "IsEmpty", "bool", "9.8", false, true},
+        {"Range", "IsOpenEnded", "bool", "9.8", false, true},
         {"IntPtr", "Zero", "IntPtr", "10.0", true, true},
         {"UIntPtr", "Zero", "UIntPtr", "10.0", true, true},
         {"CString", "Length", "int", "10.1", false, true},
