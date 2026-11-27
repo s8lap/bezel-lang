@@ -12210,25 +12210,11 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
     // leaves a read whose holder-completion block DOMINATES it untouched, so
     // every unconditional-capture program keeps byte-identical IR (the same
     // discipline #3484 established for the value reads).
-    auto loadCaptureCellHolder =
-        [this](llvm::AllocaInst* holder, const char* name) -> llvm::Value* {
-        llvm::Value* cell = builder_.CreateLoad(ptrTy(), holder, name);
-        // A holder that is not a capture-cell holder (no `cellVars_` entry) is
-        // not this defect's shape: leave the read exactly as it was.
-        if (!cellVars_.count(holder)) return cell;
-        PendingHolderRead p;
-        p.load = llvm::WeakTrackingVH(cell);
-        // NO sync slot: the fall-back is the constant null, not the
-        // pre-boxing storage (see above).
-        p.syncSlot = llvm::WeakTrackingVH();
-        // Snapshot the holder's completion blocks NOW, while `holder` is
-        // certainly live — the capture site was lowered before this scope's
-        // reclaim was emitted.
-        auto rb = cellHolderReadyBlocks_.find(holder);
-        if (rb != cellHolderReadyBlocks_.end()) p.readyBlocks = rb->second;
-        pendingHolderReads_.push_back(std::move(p));
-        return cell;
-    };
+    // fix #9609 (§22.16 / §27.5 / §28.9, v0.360): the funnel load itself is
+    // now the MEMBER `Emitter::loadCaptureCellHolder` (LlvmBackend_Layout.cpp),
+    // so the ENSURES EPILOGUE can drop the frame's counted reference to a
+    // capture cell through the same funnel. The body of the lambda it replaces
+    // moved there verbatim.
     for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
         // fix #3070 / §30.5 + §28.3 *Unbound owned temporaries* (v0.249): an
         // awaited Pattern A `Task<T:class>` temporary produced by an anonymous

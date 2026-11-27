@@ -8086,6 +8086,49 @@ void Emitter::finalizeEnsuresEpilogue() {
     if (invClass) {
         emitInvariantCheck(currentThis_, invClass);
     }
+    // fix #9609 (§22.16 / §27.5 / §28.9, v0.360): drop the DECLARING FRAME's
+    // counted reference to each capture cell whose reclaim belongs AFTER the
+    // clause evaluation.
+    //
+    // §22.16 evaluates an `ensures` clause at the member's NORMAL RETURN
+    // EDGE, and the clause may READ the method's parameters. In THIS compiler
+    // that edge runs the frame's scope-end disposals FIRST — the return site
+    // emits `emitAllDisposals()` before it branches into this epilogue
+    // (MEASURED with `BEZEL_DUMP_IR=1`) — so a frame's release placed in the
+    // body's root scope would run BEFORE that read, and the release NULLS the
+    // holder (as `emitDisposals`'s cell-release arm does), so the clause's
+    // read would find a null holder. So the frame's release goes HERE — after
+    // the clauses (and after the class invariant), immediately before the
+    // frame's `ret`.
+    //
+    // The counted protocol is order-free by construction: the frame holds ONE
+    // counted reference and every env holds one, and the LAST holder out
+    // frees the cell (§27.5 / §28.9). Dropping the frame's reference here
+    // leaves the env's reference standing, so the cell stays alive for the
+    // closure that outlives the frame, and the clause's read above is safe.
+    //
+    // The release NULLs the holder afterwards, exactly as `emitDisposals`'s
+    // `cellRelease` arm does, so a re-entered scope cannot release twice
+    // (`bz_cell_release(null)` is a no-op anyway).
+    for (const auto& entry : ensuresCellReleases_) {
+        if (entry.first != fn) continue;
+        llvm::Value* cell = loadCaptureCellHolder(entry.second, "cell.rc.ptr");
+        builder_.CreateCall(
+            declareC("bz_cell_release", llvm::Type::getVoidTy(llvm_),
+                     {ptrTy()}),
+            {cell});
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                             entry.second);
+    }
+    // Only THIS frame's entries are consumed; a nested frame's entries (a
+    // generic body lowered on demand inside this one) keep their own epilogue.
+    ensuresCellReleases_.erase(
+        std::remove_if(ensuresCellReleases_.begin(),
+                       ensuresCellReleases_.end(),
+                       [fn](const std::pair<llvm::Function*, llvm::AllocaInst*>& e) {
+                           return e.first == fn;
+                       }),
+        ensuresCellReleases_.end());
     // §22.16 (v0.250, #3038): the clauses have all run; clear
     // ensuresResultSlot_ now so the `emitReturn` immediately below
     // does not re-store the result we are about to read back out. Its

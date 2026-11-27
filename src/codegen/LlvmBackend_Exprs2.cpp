@@ -2816,6 +2816,93 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             const bool pInDeclaringFrame =
                 cellOwnerScopeIndex(pkey, pOwnerIdx);
             bool pArmed = refcountedCellDecls_.count(pkey) != 0;
+            // fix #9609 (§22.16 / §27.5 / §28.9, v0.360): the ENSURES twin of
+            // #9556's loop-shared cell — a PARAMETER captured by a lambda
+            // inside a LOOP, in a method that carries an `ensures` clause.
+            //
+            // THE SHAPE. A parameter's slot is written in the method's
+            // prologue, so `boxLocalSlot` takes the GUARDED path: the cell is
+            // allocated on the first pass and REUSED, so every iteration's
+            // closure holds the SAME cell. The cell is therefore SHARED, which
+            // is exactly why the envdtor route (#694 / #4261-FORWARD) declines
+            // it — no single envdtor may free a cell the other iterations'
+            // closures still read — and why the counted-cell protocol (#4509)
+            // is the route that can reclaim it.
+            //
+            // WHY THE `ensures` CLAUSE BLOCKED IT. The counted protocol needs a
+            // SCOPE for the frame's own counted reference, and that scope is
+            // recorded only when the method has no `ensures` clause (the
+            // `cellOwnerScope_` recording above). §22.16 evaluates the clause
+            // at the member's NORMAL RETURN EDGE, and in THIS compiler that
+            // edge runs the frame's scope-end disposals FIRST — the return
+            // site emits `emitAllDisposals()` before it branches into the
+            // ensures epilogue (MEASURED with `BEZEL_DUMP_IR=1` on the issue's
+            // own repro: the `using var` disposal block precedes the branch to
+            // `ens.exit`). The body's root scope therefore does NOT outlive
+            // the clause, and a release placed there would run BEFORE the
+            // clause's read of the parameter. `pInDeclaringFrame` is
+            // therefore false here, the counted route declines, and the cell is
+            // reclaimed by NOBODY —
+            // MEASURED on `r30-c1` @ 8af7f548b (the issue's own repro,
+            // 200 calls): "SUMMARY: AddressSanitizer: 1600 byte(s) leaked in
+            // 200 allocation(s)", the cell the null-guarded `calloc` in the
+            // method's own frame allocated. The program's output was correct
+            // throughout (890).
+            //
+            // THE FIX. The frame's counted reference is dropped in the ENSURES
+            // EPILOGUE — after the clause has run, which is the scope that
+            // outlives it. The counted protocol is otherwise unchanged: every
+            // env announces itself with `bz_cell_retain` at the capture store
+            // and drops that reference in its envdtor, so the LAST holder out
+            // frees the cell (§27.5 / §28.9) — order-free by construction.
+            //
+            // In the DEFAULT (unchecked-contracts) mode the clause is never
+            // evaluated, so there is no read to order against and the release
+            // goes in the body's ROOT scope, exactly as it does for a method
+            // with no `ensures` clause at all.
+            //
+            // THE ARMING CONDITIONS are the counted route's own, with two
+            // differences, both forced by this shape:
+            //   * the SOLE-ESCAPING exclusion is dropped — the envdtor route
+            //     declined this cell (the capture site is inside a loop), so
+            //     "a sole escaping capture is the envdtor route's business"
+            //     does not apply to it (#9556's argument, unchanged);
+            //   * the CONTENTS gate does not apply — the cell's contents are
+            //     the CALLER's borrow (§28.1 makes `owned` a compile error on a
+            //     `string`) and the per-capture retain takes one reference per
+            //     ENV, so a shared cell's contents are not what the envdtor
+            //     route would have reclaimed (#8929's argument, unchanged).
+            if (!pArmed && !alreadyBoxed && !disposeStack_.empty() &&
+                hasEnsuresClause(currentMethod_) && wasGuardedParam &&
+                !loopStack_.empty() && !ce.freeCellInEnvdtor &&
+                currentFn_ == cellFreeEligibleFn_ &&
+                declsCapturedByEscaping_.count(pkey) &&
+                !cellFreeEligible_.count(pkey) &&
+                !sharedCellEnvdtorFreeOwner_.count(pkey)) {
+                pArmed = true;
+                ce.retainCellInEnv = true;
+                refcountedCellDecls_.insert(pkey);
+                // fix #9569 (§27.5 / §28.9, v0.360): every calloc of this
+                // holder's cell is followed by `bz_cell_born` — see
+                // `cellHolderAllocs_`.
+                markCellHolderBorn(newSlot);
+                if (ensuresFn_ == currentFn_) {
+                    // The ENSURES EPILOGUE is armed for THIS function: the
+                    // clause is evaluated there, after the body's disposals
+                    // (the compiler's order — see the note above), so the
+                    // frame's release belongs there too: it must not run
+                    // before the clause's read of the parameter.
+                    ensuresCellReleases_.push_back({currentFn_, newSlot});
+                } else {
+                    // No epilogue (the default, unchecked-contracts mode): the
+                    // clause is never evaluated, so the release goes in the
+                    // body's ROOT scope — the scope the parameter is declared
+                    // in, exactly as for a method with no `ensures` clause.
+                    Disposal dcr{newSlot, nullptr};
+                    dcr.cellRelease = true;
+                    disposeStack_[0].push_back(dcr);
+                }
+            }
             if (!pArmed && pInDeclaringFrame &&
                 !cellRefcountDeclined_.count(pkey)) {
                 // The captured locals' `contentsAlsoManaged`: the envdtor or

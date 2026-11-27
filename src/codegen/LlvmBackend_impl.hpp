@@ -2278,6 +2278,15 @@ private:
     std::vector<PendingHolderRead> pendingHolderReads_;
     // Runs once from run(), before the module verifier.
     void fixupCapturedCellHolderReads();
+    // fix #9609 (§22.16 / §27.5 / §28.9, v0.360): load a capture cell's HOLDER
+    // (the ptr alloca that holds the cell pointer) with the #9210 NULL
+    // FALL-BACK funnel — the same load `emitDisposals`'s cell-free /
+    // cell-release arms use, so a holder whose capture site never ran reads as
+    // the constant null instead of an undefined value. Extracted as a MEMBER
+    // (it was a local lambda in `emitDisposals`) so the ENSURES EPILOGUE can
+    // perform the frame's counted release with the same funnel.
+    llvm::Value* loadCaptureCellHolder(llvm::AllocaInst* holder,
+                                       const char* name);
 
     // fix #8743 (§28.9 / §30.5, v0.359): an `await` whose result is `Object`
     // reads the task's result with bz_task_await_sync, which DISOWNS a
@@ -2598,6 +2607,18 @@ private:
     std::unordered_map<llvm::AllocaInst*, std::vector<llvm::WeakVH>>
         cellHolderAllocs_;
     std::unordered_set<llvm::AllocaInst*> cellBornHolders_;
+    // fix #9609 (§22.16 / §27.5 / §28.9, v0.360): the capture-cell holders
+    // whose DECLARING FRAME's counted reference must be dropped in the
+    // ENSURES EPILOGUE — after the §22.16 clause evaluation. The clause reads
+    // the parameter at the member's normal return edge, and in this compiler
+    // that edge runs the frame's scope-end disposals FIRST, so the release
+    // cannot sit in the body's root scope.
+    //
+    // Keyed by the frame that OWNS the epilogue, so a nested body (a lambda
+    // lowered inside the method) can never claim another frame's release, and
+    // so the epilogue emits exactly the releases its own frame registered.
+    std::vector<std::pair<llvm::Function*, llvm::AllocaInst*>>
+        ensuresCellReleases_;
     void noteCellHolderAlloc(llvm::AllocaInst* holder, llvm::Value* cell);
     void markCellHolderBorn(llvm::AllocaInst* holder);
     void emitCellBornAfter(llvm::Instruction* cellAlloc);

@@ -6940,6 +6940,35 @@ void Emitter::retargetUnobservedObjectAwaitReads() {
     objectAwaitResultReads_.clear();
 }
 
+// fix #9609 (§22.16 / §27.5 / §28.9, v0.360): the capture-cell HOLDER load
+// with the #9210 NULL FALL-BACK funnel, as a MEMBER.
+//
+// It was a local lambda in `emitDisposals` (LlvmBackend_Disposal.cpp); the
+// ENSURES EPILOGUE needs the same load — it drops the frame's counted
+// reference to a capture cell AFTER the §22.16 clause evaluation, and that
+// release has to read the holder through the same funnel, so a holder whose
+// capture site never ran reads as the constant null (and
+// `bz_cell_release(null)` is a no-op) instead of an undefined value.
+llvm::Value* Emitter::loadCaptureCellHolder(llvm::AllocaInst* holder,
+                                           const char* name) {
+    llvm::Value* cell = builder_.CreateLoad(ptrTy(), holder, name);
+    // A holder that is not a capture-cell holder (no `cellVars_` entry) is
+    // not this defect's shape: leave the read exactly as it was.
+    if (!cellVars_.count(holder)) return cell;
+    PendingHolderRead p;
+    p.load = llvm::WeakTrackingVH(cell);
+    // NO sync slot: the fall-back is the constant null, not the
+    // pre-boxing storage (see above).
+    p.syncSlot = llvm::WeakTrackingVH();
+    // Snapshot the holder's completion blocks NOW, while `holder` is
+    // certainly live — the capture site was lowered before this scope's
+    // reclaim was emitted.
+    auto rb = cellHolderReadyBlocks_.find(holder);
+    if (rb != cellHolderReadyBlocks_.end()) p.readyBlocks = rb->second;
+    pendingHolderReads_.push_back(std::move(p));
+    return cell;
+}
+
 void Emitter::fixupCapturedCellHolderReads() {
     if (pendingHolderReads_.empty()) return;
     // Group by function so one DominatorTree serves every read in it.
