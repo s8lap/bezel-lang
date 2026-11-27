@@ -2461,6 +2461,55 @@ private:
         CapturedParamScopeDepth& operator=(const CapturedParamScopeDepth&) =
             delete;
     };
+    // fix #9659 (§27.5 / §28.9, v0.360): the PARAMETER slots of an INLINED
+    // constructor body (a record body constructor, a generic class
+    // constructor, a `this(...)` / base chain target), recorded by the site
+    // that creates them. Such a body is lowered into the CALLER's function,
+    // so its parameters have no prologue bind store of an `llvm::Argument` —
+    // the marker #9648 reads for a compiled body's parameter — and they may
+    // be bound INSIDE a caller loop, where every execution of the binding is
+    // a fresh activation of the constructor. Each entry holds the binding
+    // store and `loopStack_.size()` at the binding: every loop deeper than
+    // that depth belongs to the inlined body and was entered AFTER the
+    // binding, so the parameter is ONE variable across that loop's passes
+    // (§27.5); the loops at or above that depth are the caller's, and each of
+    // their passes re-binds it.
+    //
+    // The store is held by a `WeakVH`, and an entry is believed only while
+    // that store still exists, writes exactly this slot and lives in the
+    // function being emitted — so an entry can never speak for a different
+    // alloca that happens to reuse a freed one's address.
+    struct InlinedParamBind {
+        llvm::WeakVH bindStore;
+        std::size_t loopDepth = 0;
+    };
+    std::unordered_map<const llvm::AllocaInst*, InlinedParamBind>
+        inlinedParamBinds_;
+    // fix #9659: bind one by-value parameter of an inlined constructor body to
+    // a fresh entry-block slot holding `v`, and record it (see above).
+    llvm::AllocaInst* bindInlinedCtorParam(const sema::Symbol* param,
+                                           llvm::Value* v) {
+        auto* slot = entryAlloca(v->getType());
+        llvm::StoreInst* si = builder_.CreateStore(v, slot);
+        paramSlots_[param] = slot;
+        inlinedParamBinds_[slot] = {llvm::WeakVH(si), loopStack_.size()};
+        return slot;
+    }
+    // fix #9659: the binding store and loop depth recorded for `slot`, or
+    // nullptr when `slot` is not a live inlined-constructor parameter slot of
+    // the function being emitted.
+    llvm::StoreInst* inlinedParamBindStore(const llvm::AllocaInst* slot,
+                                           std::size_t* loopDepth) const {
+        auto it = inlinedParamBinds_.find(slot);
+        if (it == inlinedParamBinds_.end()) return nullptr;
+        auto* si = llvm::dyn_cast_or_null<llvm::StoreInst>(
+            static_cast<llvm::Value*>(it->second.bindStore));
+        if (!si || si->getPointerOperand() != slot ||
+            si->getFunction() != currentFn_)
+            return nullptr;
+        if (loopDepth) *loopDepth = it->second.loopDepth;
+        return si;
+    }
     // fix #4523 (§27.5 / §28.9, v0.306): the FUNCTION each `declScopeDepth_`
     // entry is a depth INTO. `declScopeDepth_` is module-wide and never cleared,
     // while `disposeStack_` is cleared per body (lowerLambda, every async resume

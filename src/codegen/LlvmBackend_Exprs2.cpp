@@ -2408,6 +2408,34 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             cellOwnedContentParams_.insert(sym);
         ce.envValue = boxLocalSlot(slot, newSlot, /*forLoopVar=*/false,
                                    &wasGuardedParam);  // the shared cell pointer
+        // fix #9659 (§27.5 / §28.9, v0.360): a parameter of an INLINED
+        // constructor body bound inside a CALLER loop is a fresh variable for
+        // every construction — each pass of that loop re-executes the binding
+        // — but the guarded holder above is an entry-block alloca of the
+        // caller, null-initialised once per CALLER activation. Unless a
+        // reclamation route nulled it at the constructor body's end, the next
+        // construction found the previous construction's cell, its binding
+        // (redirected onto the cell below) overwrote the value a closure kept
+        // from the previous construction still read, and that closure read a
+        // released string (MEASURED: heap-use-after-free in `lam$2`). Null the
+        // holder at the binding itself, so every construction allocates its
+        // own cell at its first capture, seeded from the binding; the binding
+        // store stays on the pre-boxing alloca, which is the parameter's
+        // storage until that capture. A cell no route reclaims then leaks
+        // instead of being shared — the safe direction.
+        if (!alreadyBoxed && wasGuardedParam && newSlot && newSlot != slot) {
+            std::size_t bindLoopDepth = 0;
+            if (llvm::StoreInst* bind =
+                    inlinedParamBindStore(slot, &bindLoopDepth);
+                bind && bindLoopDepth > 0) {
+                llvm::IRBuilder<> rb(bind);
+                rb.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), newSlot);
+                preCaptureUsers.erase(
+                    std::remove(preCaptureUsers.begin(), preCaptureUsers.end(),
+                                static_cast<llvm::User*>(bind)),
+                    preCaptureUsers.end());
+            }
+        }
         // fix #9004 (§27.5, v0.359): a capture site INSIDE A LOOP makes the
         // accesses the enclosing body already emitted against the
         // parameter's pre-boxing alloca run again on the next iteration,
@@ -2829,9 +2857,22 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // abandoned iterator's cell leaks rather than double-releasing.
         {
             const void* pkey = static_cast<const void*>(sym);
+            // fix #9659 (§27.5 / §28.9, v0.360): the scope the parameter is
+            // DECLARED in — the body's root scope (index 0), except inside an
+            // INLINED constructor body, whose parameters are declared in the
+            // scope that body opens in the caller's frame (#8765's
+            // `capturedParamDeclScopeDepthHere`). Index 0 there is the
+            // CALLER's root scope: the frame's counted reference was dropped
+            // once per CALLER activation, so a constructor inlined inside a
+            // caller loop kept one holder — and one cell — for every
+            // construction, and a closure kept from one construction read the
+            // cell the next construction's binding overwrote. Dropped at the
+            // constructor body's own scope end, the `cellRelease` arm nulls
+            // the holder there and the next construction allocates its own.
             if (!alreadyBoxed && !disposeStack_.empty() &&
                 !hasEnsuresClause(currentMethod_))
-                cellOwnerScope_[pkey] = {currentFn_, 0};
+                cellOwnerScope_[pkey] = {currentFn_,
+                                         capturedParamDeclScopeDepthHere() - 1};
             std::size_t pOwnerIdx = 0;
             const bool pInDeclaringFrame =
                 cellOwnerScopeIndex(pkey, pOwnerIdx);
@@ -12965,9 +13006,8 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             ps->declType ? lowerType(ps->declType) : i32();
                         refParams_[cs->params[pi]] = {args[pi + 1], elemTy};
                     } else {
-                        auto* slot = entryAlloca(args[pi + 1]->getType());
-                        builder_.CreateStore(args[pi + 1], slot);
-                        paramSlots_[cs->params[pi]] = slot;
+                        // fix #9659: record the inlined body's binding.
+                        bindInlinedCtorParam(cs->params[pi], args[pi + 1]);
                     }
                 }
                 inlineCtorBody(cs, obj);
@@ -14266,9 +14306,8 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                                             : nullptr,
                                         argUns);
                             }
-                            auto* slot = entryAlloca(argVal->getType());
-                            builder_.CreateStore(argVal, slot);
-                            paramSlots_[cs->params[pi]] = slot;
+                            // fix #9659: record the inlined body's binding.
+                            bindInlinedCtorParam(cs->params[pi], argVal);
                         }
                     }
                     // fix-forward #5262-ff (§4.6 / §28.3 "Exception-path
@@ -16806,9 +16845,8 @@ llvm::Value* Emitter::buildRecordValue(
                     ps->declType ? lowerType(ps->declType) : i32();
                 refParams_[cs->params[pi]] = {av, elemTy};
             } else {
-                auto* pslot = entryAlloca(av->getType());
-                builder_.CreateStore(av, pslot);
-                paramSlots_[cs->params[pi]] = pslot;
+                // fix #9659: record the inlined body's binding.
+                bindInlinedCtorParam(cs->params[pi], av);
             }
         }
         // fix #2712 / §28.1 / §28.9 / §9 (v0.240): the INLINED RECORD-CONSTRUCTOR

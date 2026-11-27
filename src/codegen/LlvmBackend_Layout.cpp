@@ -7410,8 +7410,24 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         // INSIDE a loop body is a fresh binding per pass (§27.5's freshness
         // sentence) and never reaches here — `loopBodyDeclaredSlots_` above
         // already chose the fresh cell for it.
+        //
+        // fix #9659 (§27.5, v0.360): the INLINED constructor body's twin of
+        // #9648. Its parameters are bound to fresh slots at the `new` site, in
+        // the caller's function, so the prologue marker below never sees them.
+        // The binding site records each one (`inlinedParamBinds_`) with the
+        // loop depth it was bound at: a capture inside a loop DEEPER than that
+        // depth sits in a loop of the inlined body, entered after the binding,
+        // so the parameter is one variable across that loop's passes. A
+        // capture whose innermost loop is the CALLER's (the binding is
+        // re-executed by each of its passes) keeps the choice below.
         bool oneVariableInLoop =
             localOutsideEveryLoop && !loopStack_.empty() && !smStateStruct_;
+        if (!oneVariableInLoop && !smStateStruct_) {
+            std::size_t bindLoopDepth = 0;
+            if (inlinedParamBindStore(slot, &bindLoopDepth) &&
+                loopStack_.size() > bindLoopDepth)
+                oneVariableInLoop = true;
+        }
         if (!oneVariableInLoop && !loopStack_.empty() && !smStateStruct_ &&
             currentFn_) {
             llvm::BasicBlock* entryBB = &currentFn_->getEntryBlock();

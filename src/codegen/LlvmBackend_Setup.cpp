@@ -16767,9 +16767,8 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                         ps->declType ? lowerType(ps->declType) : i32();
                     refParams_[target->params[pi]] = {args[pi + 1], elemTy};
                 } else {
-                    auto* slot = entryAlloca(args[pi + 1]->getType());
-                    builder_.CreateStore(args[pi + 1], slot);
-                    paramSlots_[target->params[pi]] = slot;
+                    // fix #9659: record the inlined body's binding.
+                    bindInlinedCtorParam(target->params[pi], args[pi + 1]);
                 }
             }
             inlineCtorBody(target, subObj);
