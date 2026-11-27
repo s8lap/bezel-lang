@@ -35760,6 +35760,61 @@ struct StringEscapeWalker {
     //     caller's scope-end release of the fields stays sound.
     const std::function<bool(const ast::CallExpr&)>* synthesizedRecordValueCall =
         nullptr;
+    // fix #9368 (§25 / §28.3 / §28.9, v0.360): OPT-IN gate for the USER
+    // OPERATOR OVERLOAD's operand pass — the OPERATOR spelling of
+    // `valueArgNonEscaping` above.
+    //
+    // §25 declares an operator overload a `public static` METHOD, so an
+    // operator call is a CALL: its operands are passed exactly like arguments
+    // to a method (§28.3), by value, and a by-value pass RETAINS NOTHING
+    // (§9.7 / §35.4) — the callee's copy SHARES the caller's +1. The
+    // author-written body may RETURN the operand (`operator +(a, b) => a`) or
+    // STORE it, and then the caller's scope-end release frees a payload the
+    // copy still names: a heap-use-after-free (issue #9368).
+    //
+    // The hook is the SAME callee-side analysis the ordinary by-value call
+    // argument uses (`isCalleeValueParamNonEscaping`), reached with the
+    // operator's own declaration — so the rule is the ordinary call
+    // argument's rule, not a second one. The answer is YES (the parameter
+    // provably does not outlive the call) → the operand is a safe read (the
+    // caller's release of its own +1 stays sound); NO → the operand is an
+    // ESCAPE (the caller keeps its +1: a leak, never an early release).
+    //
+    // Set ONLY by the walks that release a value-shaped local's fields — the
+    // record-call-result walk (`recordFieldReleaseMode`) and the
+    // value-like-choice walk (`valueLikeChoiceReleaseMode`) — beside their
+    // `valueArgNonEscaping` hook, so every other reuse of this walker keeps
+    // its pre-#9368 verdict.
+    const std::function<bool(const ast::Member*, std::size_t)>*
+        operatorValueParamNonEscaping = nullptr;
+    // fix #9368: is the OPERAND at `paramIdx` of the user operator overload
+    // `opm` a call-bounded read — i.e. does the operator's parameter at that
+    // position provably not outlive the call? The gates mirror
+    // `plainLocalUserCallee`'s (which answers for an ordinary CALL only and
+    // therefore excludes an operator):
+    //   * the symbol must be an OPERATOR with a LOCAL declaration — an
+    //     imported operator's body is not compiled here, so nothing proves its
+    //     parameter does not outlive the call;
+    //   * the operator must not declare its OWN type parameters (the analysis
+    //     reads the declared parameter type, and an unspecialized body proves
+    //     nothing about a specialized one);
+    //   * the parameter at `paramIdx` must be PLAIN (an `owned` parameter is
+    //     consumed into the callee; an `out`/`ref` one is a slot, not a pass).
+    // A value-shaped parameter is what the hook answers; every other
+    // parameter type answers "escapes" there, which is the safe direction.
+    bool operatorOperandSafe(const sema::MethodSymbol* opm,
+                             std::size_t paramIdx) {
+        if (!operatorValueParamNonEscaping) return true;
+        if (!opm || !opm->isOperator) return true;
+        auto* callee = dynamic_cast<const ast::Member*>(opm->decl);
+        if (!callee || ctx.isImported(opm)) return false;
+        if (!opm->genericParams.empty()) return false;
+        if (paramIdx >= opm->params.size()) return false;
+        auto* ps =
+            dynamic_cast<sema::ParameterSymbol*>(opm->params[paramIdx]);
+        if (!ps || !ps->modifier.empty()) return false;
+        return (*operatorValueParamNonEscaping)(callee, paramIdx);
+    }
     const std::function<bool(const ast::Expr*,
                              const std::vector<ast::CallArgument>&,
                              std::size_t)>* valueArgNonEscaping = nullptr;
@@ -38319,7 +38374,41 @@ struct StringEscapeWalker {
             return;
         }
         // Concat / comparison: both operands are non-consuming reads.
+        //
+        // fix #9368 (§25 / §28.3 / §28.9, v0.360): EXCEPT at a USER OPERATOR
+        // OVERLOAD. §25 declares an operator overload a `public static`
+        // METHOD, so `a + b` at such an overload is a CALL: the operands are
+        // passed exactly like arguments to a method (§28.3), by value, and a
+        // by-value pass retains nothing (§9.7 / §35.4) — the callee's copy
+        // SHARES the caller's +1. The author-written body may RETURN the
+        // operand (`operator +(a, b) => a`) or STORE it, and then the local's
+        // scope-end release frees a payload the copy still names: a
+        // heap-use-after-free (issue #9368; MEASURED on r30-c1 @ a2cd4bf2e —
+        // the record-local, the value-like-choice-local, the operator-stores
+        // and the compound-assignment shapes, each a 200-iteration
+        // `bezelc --sanitize=address` use-after-free in the READ of the copy).
+        //
+        // The rule is the ordinary call argument's rule, not a second one:
+        // `walkCallArgs` reads a by-value value-shaped argument as a safe read
+        // only when the callee provably does not let the parameter outlive the
+        // call (`valueArgNonEscaping` → `isCalleeValueParamNonEscaping`), and
+        // the operator's operand is exactly that argument. So the operand is a
+        // safe read only when the operator's parameter at that position
+        // provably does not outlive the call; otherwise it is an ESCAPE and
+        // the caller keeps its +1 (the leak direction — the same verdict the
+        // plain method-call twin of the repro gets).
         if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            if (operatorValueParamNonEscaping) {
+                if (auto* opm = dynamic_cast<sema::MethodSymbol*>(
+                        ctx.exprSymbol(*b));
+                    opm && opm->isOperator) {
+                    expr(b->left.get(), /*safeRead=*/
+                         operatorOperandSafe(opm, 0));
+                    expr(b->right.get(), /*safeRead=*/
+                         operatorOperandSafe(opm, 1));
+                    return;
+                }
+            }
             expr(b->left.get(), /*safeRead=*/true);
             expr(b->right.get(), /*safeRead=*/true);
             return;
@@ -39430,9 +39519,44 @@ struct StringEscapeWalker {
             // conservative treatment below (its RHS RETAINS a borrow into the slot,
             // so scope-end eligibility there needs a separate soundness argument).
             if (as->op == "+=") {
-                if (!isTargetIdent(as->target.get()))
+                // fix #9368 (§25.1 / §6.6 / §28.3 / §28.9, v0.360): a
+                // compound assignment through a USER OPERATOR OVERLOAD is a
+                // CALL — §25.1: "the compound forms desugar mechanically to
+                // read-modify-write using the underlying binary operator's
+                // overload", and §6.6: "the statement `x op= e` is equivalent
+                // to `x := x op e`". So BOTH operands are the operator's
+                // arguments: the RIGHT-HAND side is the argument at position
+                // 1, and the TARGET's value — the one `x op e` reads — is the
+                // argument at position 0. Each is passed by value with no
+                // retain (§9.7 / §35.4), so the callee's copy SHARES the
+                // caller's +1, and the operator's body may return it or store
+                // it. Each is a safe read only when the operator's parameter
+                // at that position provably does not outlive the call — the
+                // ordinary call argument's rule, the same one the binary arm
+                // above applies (issue #9368).
+                bool rhsSafe = true;
+                bool lhsSafe = true;
+                if (operatorValueParamNonEscaping) {
+                    if (auto* opm = dynamic_cast<sema::MethodSymbol*>(
+                            ctx.stmtOperatorSymbol(*as))) {
+                        rhsSafe = operatorOperandSafe(opm, 1);
+                        lhsSafe = operatorOperandSafe(opm, 0);
+                    }
+                }
+                // The TARGET is the operator's argument at position 0, so an
+                // identifier target is an ESCAPE when that parameter may
+                // outlive the call — the local's own scope-end release would
+                // otherwise free the very value the operator's copy still
+                // names (MEASURED on r30-c1 @ a2cd4bf2e: `s += t` whose
+                // operator stores its FIRST operand and returns it — the
+                // scope-end release of `s` freed the record box the stored
+                // copy names; a heap-use-after-free in the read of the copy).
+                // The intrinsic `+=` (a string concat) keeps the treatment
+                // above: the target's slot keeps exactly one +1 and the
+                // operand is a borrow-read (§4.6 / §28.9).
+                if (!isTargetIdent(as->target.get()) || !lhsSafe)
                     expr(as->target.get(), /*safeRead=*/false);
-                expr(as->value.get(), /*safeRead=*/true);
+                expr(as->value.get(), /*safeRead=*/rhsSafe);
                 return;
             }
             // Plain `:=` reassignment.
@@ -50623,6 +50747,18 @@ std::unordered_set<const void*> Emitter::valueLikeChoiceOwnerFixpoint(
                            std::size_t i) {
             return valueArgToUserCallNonEscaping(callee, args, i);
         };
+    // fix #9368 (§25 / §28.3 / §28.9, v0.360): the OPERATOR spelling of the
+    // by-value argument pass above. §25 declares an operator overload a
+    // `public static` METHOD, so an operator overload's operand is an
+    // ARGUMENT of a call — passed by value, with no retain (§9.7 / §35.4) —
+    // and the operator's body may return it or store it. The answer is the
+    // ordinary call argument's answer, read through the same callee-side
+    // analysis (`isCalleeValueParamNonEscaping`).
+    const std::function<bool(const ast::Member*, std::size_t)>
+        calleeValueParam = [this](const ast::Member* callee,
+                                   std::size_t idx) {
+            return isCalleeValueParamNonEscaping(callee, idx);
+        };
     for (bool changed = true; changed;) {
         changed = false;
         for (const ast::Node* ld : cands) {
@@ -50636,6 +50772,9 @@ std::unordered_set<const void*> Emitter::valueLikeChoiceOwnerFixpoint(
             // callee provably does not let outlive the call.
             w.valueLikeChoiceReleaseMode = true;
             w.valueArgNonEscaping = &valueArg;
+            // fix #9368: the operator overload's operand pass — the same
+            // rule, reached through the operator spelling (§25).
+            w.operatorValueParamNonEscaping = &calleeValueParam;
             for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
             if (w.escaped) {
                 owners.erase(static_cast<const void*>(ld));
@@ -52936,6 +53075,19 @@ void Emitter::collectRecordCallResultReleaseEligible(
             return isCalleeValueReceiverNonEscaping(ms);
         };
 
+    // fix #9368 (§25 / §28.3 / §28.9, v0.360): the OPERATOR spelling of the
+    // by-value argument relaxation above. §25 declares an operator overload a
+    // `public static` METHOD, so an operator overload's operand is an
+    // ARGUMENT of a call — passed by value, with no retain (§9.7 / §35.4) —
+    // and the operator's body may return it or store it. The answer is the
+    // ordinary call argument's answer, read through the same callee-side
+    // analysis (`isCalleeValueParamNonEscaping`).
+    const std::function<bool(const ast::Member*, std::size_t)>
+        calleeValueParam = [this](const ast::Member* callee,
+                                   std::size_t idx) {
+            return isCalleeValueParamNonEscaping(callee, idx);
+        };
+
     for (const ast::Node* ld : candidates) {
         // fix #5855: a record whose construction BORROWS a string local
         // (ctorRecordBorrowDecl_) must not release the fields that local
@@ -52951,6 +53103,11 @@ void Emitter::collectRecordCallResultReleaseEligible(
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
         w.synthesizedRecordValueCall = &synthValue;  // fix #5855
         w.valueArgNonEscaping = &valueArg;             // fix #5855
+        // fix #9368: the operator overload's operand pass — the same
+        // by-value rule, reached through the operator spelling (§25: an
+        // operator overload is a `public static` method, so its operands are
+        // arguments).
+        w.operatorValueParamNonEscaping = &calleeValueParam;
         // recordFieldReleaseMode = true (the gate above); the other modes
         // stay false so the string-release / borrowing-Array / value-like-
         // choice relaxation never affects this pass.
