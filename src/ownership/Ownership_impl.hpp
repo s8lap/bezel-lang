@@ -5219,6 +5219,39 @@ private:
     // own state is already MovedFrom when that predicate is asked at the end
     // of the method) and CODEGEN reads to null the transferred slot.
     std::unordered_set<const ast::Expr*> owningLiteralConsumedElements_;
+    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): record the CONSUME an OWNING-family literal's
+    // element slot performs at a literal position OTHER than the local
+    // declaration — the CALL-ARGUMENT position, the RETURN position, the
+    // FIELD-STORE position. The literal's TARGET TYPE at that position is the
+    // slot's declared type (the formal's type, the method's declared return
+    // type, the field's declared type), and an OWNING-family target is what
+    // makes the element slot a marker-free owned-consuming position (§28.3's
+    // consume table, row K3.1). Definition and rationale: Ownership.cpp.
+    void recordOwningLiteralConsumesAt(const ast::Expr* value,
+                                        const sema::TypeRef* targetTy);
+    // fix #9579 (§28.3's consume table K3.1 / §15.4, v0.360): the SAME
+    // record, applied to every argument of a CALL that binds to a formal — the
+    // call-argument position. The formal's resolved type is the literal's
+    // target type there (§15.4: a collection literal is context-typed by the
+    // position it is written in), so a BORROWING-family formal
+    // (`Show(x: Array<T>)`) consumes nothing, while an OWNING-family one
+    // (`Take(x: owned OwningArray<T>)`) owns its element slots. Definition
+    // and rationale: Ownership.cpp.
+    void recordOwningLiteralConsumesInCallArgs(
+        const std::vector<ast::CallArgument>& args,
+        const CalleeFormals& formals);
+    // fix #9579 (§28.3, v0.360): the literal ELEMENTS whose consumed state has
+    // already been marked in THIS block visit — the per-visit dedupe that
+    // keeps a literal reached through more than one position's walker from
+    // marking the same binding moved-from twice (the second marking would
+    // report the read-after-consume error for the SAME consume). Re-armed per
+    // block visit, exactly as `bindAtomsProcessed_` and
+    // `markedConstructsProcessed_` are: the fixpoint re-runs a block's
+    // transfer functions, and each visit must recompute the consume's state
+    // transition (the pass rebuilds `states_` for every block on every pass,
+    // so the moved-from fact has to be re-recorded on each visit).
+    std::unordered_set<const ast::Expr*> owningLiteralStateMarked_;
 
     // True when `sym` is a tracked local currently in the Owned state — the
     // scope-bound discharge obligation that a borrow may not outlive. Used by

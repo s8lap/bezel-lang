@@ -706,6 +706,47 @@ std::string_view boundFormalName(const std::vector<ast::CallArgument>& args,
 }
 } // namespace
 
+// fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row /
+// §15.4 / §28.11, v0.360): the CALL-ARGUMENT position.
+//
+// §15.4: "a collection literal has no standalone type — it is CONTEXT-TYPED
+// by the position it is written in", so the literal's target type at a call
+// argument is the FORMAL's declared type. An OWNING-family formal
+// (`Take(x: owned OwningArray<T>)`) owns its element slots (§28.11's
+// element-slot policy, the owned column), so the element slot is a
+// marker-free OWNED-CONSUMING position there (§28.3's consume table, row
+// K3.1) and the read transfers ownership out of the binding; a
+// BORROWING-family formal (`Show(x: Array<T>)`) does not own its element
+// slots, so the read there stays a borrow and the binding is NOT consumed.
+//
+// The argument is bound to its formal by NAME as well as by position (§22.5
+// admits a named argument and a reordered argument list), so the formal is
+// read through `boundParamIndex` — the SAME binding the owned-sink
+// classifiers (`recordMovesInArgs` / `isImplicitOwned`) use, so the two
+// cannot disagree about which formal an argument reaches.
+//
+// per §28.3, §28.3.4, §15.4, §28.11, §22.5, v0.360, #9579
+void MethodOwnership::recordOwningLiteralConsumesInCallArgs(
+        const std::vector<ast::CallArgument>& args, const CalleeFormals& formals) {
+    if (!formals.valid()) return;
+    std::size_t pos = 0;
+    for (const auto& a : args) {
+        if (!a.value) { ++pos; continue; }
+        const std::size_t boundPos = boundParamIndex(args, pos, formals);
+        ++pos;
+        if (boundPos >= formals.size()) continue;
+        // The formal's type: the SYNTACTIC node for a local declaration, the
+        // already-resolved ref for an imported one (the same two-source
+        // split `CalleeFormals::declType` / `resolvedType` document).
+        const sema::TypeRef* formalTy = nullptr;
+        if (const ast::Type* dt = formals.declType(boundPos))
+            formalTy = ctx_.resolvedType(*dt);
+        else
+            formalTy = formals.resolvedType(boundPos);
+        recordOwningLiteralConsumesAt(a.value.get(), formalTy);
+    }
+}
+
 // fix #3751 (§22.10 / §22.3 / §28.8 / §28.3, v0.286): the formals of a
 // `this(...)` / `base(...)` CONSTRUCTOR CHAIN CALL's target.
 //
@@ -2176,6 +2217,19 @@ void MethodOwnership::recordMovesInArgs(const std::vector<ast::CallArgument>& ar
     // identifier `this`/`base` and resolves to no symbol — is classified against
     // the target constructor's formals instead of against nothing at all.
     const CalleeFormals formals = calleeOrChainFormals(callee, args);
+    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): the CALL-ARGUMENT position — an OWNING-family
+    // literal's element slot is a marker-free owned-consuming position here
+    // too, so an UNMARKED read of a named owned binding transfers ownership
+    // out of the binding. §15.4: the literal is context-typed by the position
+    // it is written in, so its target type at an argument is the FORMAL's
+    // declared type; an OWNING-family formal owns its element slots (§28.11)
+    // and a BORROWING-family one does not.
+    //
+    // The `handleDischarge` twin (the bare-statement / return-operand call
+    // path) records the same consumes through the SAME helper, so the two
+    // paths cannot disagree.
+    recordOwningLiteralConsumesInCallArgs(args, formals);
     const sema::ChoiceCaseSymbol* calleeChoiceCase =
         callee ? dynamic_cast<sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*callee))
                : nullptr;
@@ -3034,6 +3088,15 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         // that classification alone cannot see it).
         const CalleeFormals discFormals =
             calleeOrChainFormals(call->callee.get(), call->args);
+        // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read
+        // row / §15.4 / §28.11, v0.360): the CALL-ARGUMENT position, the
+        // bare-statement / return-operand twin of `recordMovesInArgs`'s own
+        // call above. An OWNING-family literal's element slot is a
+        // marker-free owned-consuming position at an argument too, so an
+        // UNMARKED read of a named owned binding transfers ownership out of
+        // the binding — the same record, through the same helper, so the two
+        // paths cannot disagree.
+        recordOwningLiteralConsumesInCallArgs(call->args, discFormals);
         // fix #7124 (§22.3, v0.359): a call through a FUNCTION VALUE has no
         // `discFormals`; its slots live on the callee's function type.
         const sema::TypeRef* fnValueTy =

@@ -26245,11 +26245,28 @@ private:
     llvm::Value* materializeHeapCollectionLiteral(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* collTy);
 
+    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): the BODY of `materializeHeapCollectionLiteral`
+    // — the wrapper above adds the ONE nulling of the consumed elements'
+    // slots, which every position the literal is materialized at needs (the
+    // local declaration, a call argument, a `return`, a field store). Every
+    // caller of the materializer goes through the wrapper, so the nulling
+    // cannot be missed at a position.
+    llvm::Value* materializeHeapCollectionLiteralImpl(
+        const ast::CollectionLiteralExpr* cl, const sema::TypeRef* collTy);
+
     // #534 / stdlib §4.8: materialize a dictionary literal `["k1":v1, …]` into a
     // freshly-allocated Dictionary<K,V>, reusing the SAME allocation and .Add
     // codegen as the `new Dictionary<K,V>()` + `.Add(k, v)` paths. Returns a
     // `ptr` to the bz_dict_t (or null if `dictTy` is not a Dictionary family).
     llvm::Value* materializeHeapDictLiteral(
+        const ast::CollectionLiteralExpr* cl, const sema::TypeRef* dictTy);
+
+    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): the BODY of `materializeHeapDictLiteral` —
+    // the wrapper above adds the ONE nulling of the consumed elements' slots
+    // (an owning dictionary owns its VALUES, not its KEYS — stdlib §4.9).
+    llvm::Value* materializeHeapDictLiteralImpl(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* dictTy);
 
     // #999 / §15.4: materialize a collection literal `[…]` against ANY heap

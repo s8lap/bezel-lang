@@ -65798,6 +65798,50 @@ bool Emitter::bindingTakesCollectionDisposal(const ast::LocalDecl* ld) {
 // path); this helper returns null for them so the caller can fall back.
 llvm::Value* Emitter::materializeHeapCollectionLiteral(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* collTy) {
+    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): null the slot of every element an
+    // OWNING-family literal's slot CONSUMED, once the collection is
+    // materialized.
+    //
+    // The OWNERSHIP PASS records the consume on the literal itself
+    // (`ast::CollectionLiteralExpr::elementsConsumed`, parallel to
+    // `elements`): at an owning-collection slot — a marker-free
+    // OWNED-CONSUMING position (§28.3's consume table, row K3.1: "store into
+    // an `owned` field or owning-collection slot ... | none — the declared
+    // slot announces (marker-free) | **moved-from**") — an UNMARKED read of a
+    // named owned binding TRANSFERS ownership out of the binding
+    // (§28.3.4's owned-local-read row: "In an **owned-consuming position**,
+    // the read transfers ownership out of `x`"), and the collection's cascade
+    // disposes the element exactly once (§28.11's element-slot policy, the
+    // owned column).
+    //
+    // The binding's slot must be nulled HERE, because the binding's OWN
+    // scope-end free is a free of that slot: with the slot still holding the
+    // element, the binding's free and the collection's cascade dispose the
+    // same object twice (measured: an AddressSanitizer heap-use-after-free in
+    // `bz$elemDispose`). With the slot nulled, the binding's free is a no-op
+    // and the collection's cascade is the only disposer.
+    //
+    // THIS WRAPPER is the ONE place the nulling happens, for EVERY position
+    // the literal is materialized at — the local declaration, a call argument,
+    // a `return`, a field store — because every one of them materializes the
+    // literal through this function (or through `materializeHeapDictLiteral`,
+    // which has its own wrapper). The ownership pass's record and this
+    // nulling are ONE record with two readers, so they cannot disagree.
+    //
+    // The nulling is `nullOwningLiteralConsumedSlots` — the SAME helper the
+    // owning-collection `.Add` / `.Insert` / indexer-set paths use for the
+    // same K3.1 consume — so the eligibility rules (a plain `var` owned local
+    // or an `owned` parameter) and the nulling mechanics are the same.
+    //
+    // per §28.3, §28.3.4, §15.4, §28.11, v0.360, #9460, #9579
+    llvm::Value* v = materializeHeapCollectionLiteralImpl(cl, collTy);
+    if (v) nullOwningLiteralConsumedSlots(cl);
+    return v;
+}
+
+llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
+        const ast::CollectionLiteralExpr* cl, const sema::TypeRef* collTy) {
     if (!cl || cl->isDict || !collTy) return nullptr;
     noteFnAtObjectLiteral(*cl, collTy);   // #5978: see `fnAtObject_`
 
@@ -67324,6 +67368,20 @@ llvm::Value* Emitter::materializeHeapSetLiteral(
 // Returns a `ptr` to the bz_dict_t.  Returns null when `dictTy` is not a
 // recognized Dictionary/OwningDictionary TypeRef.
 llvm::Value* Emitter::materializeHeapDictLiteral(
+        const ast::CollectionLiteralExpr* cl, const sema::TypeRef* dictTy) {
+    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): the DICTIONARY twin of
+    // `materializeHeapCollectionLiteral`'s wrapper — null the slot of every
+    // element an OWNING-family literal's slot CONSUMED, once the dictionary
+    // is materialized. An owning dictionary owns its VALUES, not its KEYS
+    // (stdlib §4.9), so only the value positions are consumed — the
+    // ownership pass records exactly those.
+    llvm::Value* v = materializeHeapDictLiteralImpl(cl, dictTy);
+    if (v) nullOwningLiteralConsumedSlots(cl);
+    return v;
+}
+
+llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* dictTy) {
     if (!cl || !dictTy) return nullptr;
     noteFnAtObjectLiteral(*cl, dictTy);   // #5978: see `fnAtObject_`

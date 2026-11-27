@@ -2539,6 +2539,28 @@ void MethodOwnership::runExprBodyOwningReturnCheck(
             };
         walkAtoms(&exprBody);
     }
+    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): the `=>` EXPRESSION-BODY position — the
+    // method's `=> E` body IS its `return E;` (the same return position the
+    // block-bodied face uses), so an OWNING-family literal's element slot is a
+    // marker-free owned-consuming position there too, and an UNMARKED read of
+    // a named owned binding transfers ownership out of the binding.
+    //
+    // §15.4: the literal is context-typed by the position it is written in,
+    // so its target type at a `=>` body is the method's DECLARED return type
+    // (`returnType_`) — the same type the block-bodied `return` position uses,
+    // so the two faces of one method cannot disagree.
+    //
+    // A LAMBDA's `=>` body is NOT this position: an expression body has no
+    // declaration of its own, so the only binding it can name is a CAPTURED
+    // one — and a captured owned binding is BORROW-state inside the closure
+    // (§28.3), so the element read there is a borrow, not a consume. That is
+    // the closures-cells family (the captured-local consume), not this
+    // issue's owned half.
+    if (returnType_) {
+        if (const sema::TypeRef* rt = ctx_.resolvedType(*returnType_))
+            recordOwningLiteralConsumesAt(&exprBody, rt);
+    }
 }
 
 namespace {
@@ -3842,6 +3864,13 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
     // §28.3 K3.4 (v0.209, #2080): same re-arming for the marked-arm
     // constructs (their K7.4 joins mutate outer bindings' states).
     markedConstructsProcessed_.clear();
+    // fix #9579 (§28.3's consume table K3.1 / §28.11, v0.360): same
+    // re-arming for the owning-literal element consumes — the moved-from
+    // state transition of a consumed element has to be recomputed on every
+    // visit of the block that holds it (the pass rebuilds `states_` for
+    // every block on every pass), while the per-VISIT dedupe keeps one
+    // element from being marked twice within one visit.
+    owningLiteralStateMarked_.clear();
     // §29.2 (#834) "Iterator yield ownership": when this block is the
     // body-entry of a `for`/`await for` loop whose iterable is an owning
     // enumerable (`IOwningEnumerable<T>` / `IOwningAsyncEnumerable<T>`), the
@@ -8433,6 +8462,18 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
         // binding Owned in the FINAL emit pass, and the consume table's
         // post-state — "a later read is an error until reassigned" —
         // would not be enforced).
+        //
+        // fix #9579 (§28.3's consume table K3.1 / §28.11, v0.360): the
+        // per-VISIT dedupe. The SAME element is reachable from more than one
+        // position's walker — a literal that is a call ARGUMENT is reached
+        // by the argument walk and by the argument's own literal walk — so
+        // the state marking must happen ONCE per visit: a second marking
+        // would ask `markMovedByName` to move an already-moved-from binding
+        // and report the read-after-consume error for the SAME consume.
+        // The dedupe is keyed on the ELEMENT, not on the binding, so a
+        // DIFFERENT literal consuming the same binding still reaches
+        // `markMovedByName` and still reports the read-after-consume error
+        // (§28.3's post-state). Re-armed per block visit in `processBlock`.
         auto* mutableLit = const_cast<ast::CollectionLiteralExpr*>(&cl);
         if (mutableLit->elementsConsumed.size() < cl.elements.size())
             mutableLit->elementsConsumed.resize(cl.elements.size(), false);
@@ -8441,8 +8482,54 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
             owningLiteralConsumedElements_.insert(el);
         }
         consumedHere.insert(sym);
+        if (!owningLiteralStateMarked_.insert(el).second) continue;
         markMovedByName(id->name, id->span.begin, id);
     }
+}
+
+// fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row /
+// §15.4 / §28.11, v0.360): record the CONSUME an OWNING-family literal's
+// element slot performs at a literal position OTHER than the local
+// declaration.
+//
+// §28.3.4's producers table classifies an owned local's read BY ITS POSITION:
+// "In an **owned-consuming position**, the read transfers ownership out of
+// `x` and `x` takes the consume table's post-state (see *Move semantics*)".
+// §28.3's consume table, row K3.1, names the positions: "store into an
+// `owned` field or owning-collection slot, including through a `set(owned)`
+// accessor | none — the declared slot announces (marker-free) | **moved-from**
+// — a later read is an error until reassigned". §15.4's owning-target
+// sentence names the element position as exactly such a store: "For owning
+// targets, the literal's element expressions must produce owned values;
+// ownership transfers from each expression into the constructed collection".
+//
+// So the element slot of an OWNING-family literal is a marker-free
+// owned-consuming position WHEREVER the literal is written — the local
+// declaration (fix #9460), a call argument, a `return`, a field store — and
+// the read of a named owned binding there transfers ownership out of the
+// binding. #9460 implemented the LOCAL-DECLARATION position only; the other
+// positions left the element a BORROW in an owned slot, so the collection's
+// cascade freed it and the binding's own scope-end free freed it again (a
+// double free — measured: an AddressSanitizer heap-use-after-free).
+//
+// `targetTy` is the literal's TARGET TYPE at this position — the formal's
+// type, the method's declared return type, the field's declared type. An
+// OWNING-family target is what makes the element slot owned (§28.11's
+// element-slot policy, the owned column); a BORROWING-family target
+// (`Array<T>`, `Set<T>`, `Dictionary<K, V>`) keeps its element slots
+// borrowed, and the literal's element read there stays a borrow.
+//
+// The record has the SAME two readers as #9460's, and they cannot disagree:
+// this pass's own classification (`owningSlotConsumes`) and CODEGEN's
+// nulling of the transferred binding's slot
+// (`Emitter::nullOwningLiteralConsumedSlots`).
+//
+// per §28.3, §28.3.4, §15.4, §28.11, v0.360, #9460, #9579
+void MethodOwnership::recordOwningLiteralConsumesAt(
+        const ast::Expr* value, const sema::TypeRef* targetTy) {
+    if (!value || !targetTy) return;
+    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(value))
+        recordOwningLiteralElementConsumes(*cl, targetTy);
 }
 
 // fix #8498 (§28.3.3 / §28.3.4 / §15.4, v0.359): is `sym` a `var` local
@@ -11669,6 +11756,32 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // `handleLocalDecl` uses. // per §28.3 K1.3, §28.2, v0.294, #3949
     if (!as.valueHasOwnedMarker && !isTopLevelConsumingForm(*as.value))
         checkRead(*as.value, /*selfTarget=*/false);
+    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): the FIELD-STORE position — an OWNING-family
+    // literal's element slot is a marker-free owned-consuming position there
+    // too, so an UNMARKED read of a named owned binding transfers ownership
+    // out of the binding. §15.4: the literal is context-typed by the position
+    // it is written in, so its target type at a field store is the FIELD's
+    // declared type; an OWNING-family field owns its element slots (§28.11)
+    // and the field's own cascade disposes them exactly once.
+    //
+    // AFTER the RHS read-check above: the read-check walks the literal's
+    // elements (§15.4: "a collection literal's elements ... are ordinary read
+    // positions"), and a consume recorded before it would make that read a
+    // read of a moved-from binding — the consume's own error, reported for
+    // the consume's own element.
+    //
+    // Scoped to a FIELD store (a member-access target): the field's own
+    // cascade disposes the elements (§28.11), so the consumed binding's
+    // scope-end free must find a null slot and dispose nothing. A store into
+    // a plain LOCAL is NOT this position — the local's own disposal
+    // bookkeeping is a separate question, and a local that is not itself
+    // disposed would leak the element rather than double-free it.
+    if (const auto* ma =
+            dynamic_cast<const ast::MemberAccessExpr*>(as.target.get())) {
+        if (const sema::TypeRef* fldTy = ctx_.exprType(*as.target))
+            recordOwningLiteralConsumesAt(as.value.get(), fldTy);
+    }
     // fix #7974 (§28.3 / §28.8.1, v0.355): the ASSIGNMENT twin of the
     // plain-binding / `??` / return twins — a `move` marker on a BORROW-STATE
     // LOCAL is not admitted: the marker asserts an ownership transfer, and a
@@ -13823,6 +13936,30 @@ void MethodOwnership::handleReturn(const ast::Expr& e) {
     // For `move x` return arm: covered by handleDischarge inside
     // the expression — but we also call it here.
     handleDischarge(e);
+    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
+    // / §15.4 / §28.11, v0.360): the RETURN position — an OWNING-family
+    // literal's element slot is a marker-free owned-consuming position here
+    // too, so an UNMARKED read of a named owned binding transfers ownership
+    // out of the binding (§28.3's consume table, row K3.1: "store into an
+    // `owned` field or owning-collection slot ... | none — the declared slot
+    // announces (marker-free) | **moved-from**"; §15.4: "For owning targets,
+    // the literal's element expressions must produce owned values; ownership
+    // transfers from each expression into the constructed collection").
+    //
+    // §15.4: the literal is context-typed by the position it is written in,
+    // so its target type at a `return` is the method's DECLARED return type
+    // (`returnType_`) — the `owned` marker on the return type is the
+    // transfer announcement (§28.3's consume table, row K3.2) and the
+    // head's family decides whether the ELEMENT slots are owned (§28.11).
+    //
+    // AFTER `handleDischarge` above: the discharge walk READS the literal's
+    // elements, and a consume recorded before it would make that read a
+    // read of a moved-from binding — the consume's own error, reported for
+    // the consume's own element.
+    if (returnType_) {
+        if (const sema::TypeRef* rt = ctx_.resolvedType(*returnType_))
+            recordOwningLiteralConsumesAt(&e, rt);
+    }
 }
 
 // §28.3 / §5.11 (#1007): the owning-collection / owning-wrapper type heads. A
