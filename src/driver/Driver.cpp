@@ -331,6 +331,11 @@ const std::unordered_set<std::string_view>& serializationFacadeBuiltinNames() {
         "JsonSerializer",   "JsonDeserializer",   "JsonOptions",
         "BinarySerializer", "BinaryDeserializer", "OwningBuffer",
         "ReadOnlySpan",     "ReadOnlyArraySpan",
+        // The facade methods' `where T: ISerializable` / `where T:
+        // IDeserializable` bounds (§9.8): §2.3 lets a user declaration shadow
+        // these always-available names too, and a user `interface
+        // ISerializable` must not become the prelude's bound.
+        "ISerializable",    "IDeserializable",
     };
     return kNames;
 }
@@ -358,8 +363,9 @@ void pinPreludeBuiltinExpr(ast::Expr* e,
     }
 }
 
-// The facade prelude's statement shapes: `using var` / `var` / `const`
-// locals (§21.1), expression statements and `return`.
+// The facade prelude's signature shapes (parameter and return types, the
+// `where` bounds) and statement shapes: `using var` / `var` / `const` locals
+// (§21.1), expression statements and `return`.
 void pinPreludeBuiltinNames(ast::SourceFile& prelude,
                             const std::unordered_set<std::string_view>& names) {
     for (auto& td : prelude.topDecls) {
@@ -370,6 +376,9 @@ void pinPreludeBuiltinNames(ast::SourceFile& prelude,
             if (!md) continue;
             for (auto& p : md->params) pinPreludeBuiltinType(p.type.get(), names);
             pinPreludeBuiltinType(md->returnType.get(), names);
+            for (auto& gc : md->genericConstraints)
+                for (auto& item : gc.items)
+                    pinPreludeBuiltinType(item.typeArg.get(), names);
             pinPreludeBuiltinExpr(md->exprBody.get(), names);
             for (auto& st : md->stmts) {
                 if (auto* ld = dynamic_cast<ast::LocalDecl*>(st.get())) {
