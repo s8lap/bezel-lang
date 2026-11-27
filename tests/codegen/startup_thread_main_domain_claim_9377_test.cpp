@@ -32,17 +32,34 @@ using bezel::test::runAotChecked;
 
 // =====================================================================
 // §30.13 (v0.360 ruling B on #9377): the 3460 row's kN24 shape, looped 200
-// times in one process with a widening busy window between starting `Fill`
-// and calling `c.Call()`. `Fill`'s continuation (the `this._h := ...` store
-// after `await Task.Delay(0)`) is main-domain code, so it cannot run until the
-// startup thread blocks — here, at `c`'s scope-end borrow wait — and every
-// `c.Call()` returns the initial `_h`, 0. The ruling states this program shape
-// is defined and prints `h=0`.
+// times in one process with a busy window between starting `Fill` and calling
+// `c.Call()`. `Fill`'s continuation (the `this._h := ...` store after the
+// `await`) is main-domain code, so it cannot run until the startup thread
+// blocks — here, at `c`'s scope-end borrow wait — and every `c.Call()`
+// returns the initial `_h`, 0. The ruling states this program shape is
+// defined and prints `h=0`.
 //
-// Fail-without (measured on r30-c1 da39776e2, 10 of 10 runs): the
-// continuation overtakes the startup thread in most iterations, `sum=1057`
-// to `sum=1141`. The checked oracle also carries the ASan leg of the double
-// free the two overlapping threads can produce.
+// THE GATE (#9504). The row used to await `Task.Delay(0)`. On a loaded box
+// the timer thread completes that task BEFORE the awaiting code reaches the
+// await's `bz_task_is_done` pre-test, so the await takes its synchronous
+// fast path and `Fill` continues INLINE on the startup thread: `_h` is then
+// stored before `c.Call()` and the row printed `sum=1022`.. `sum=1400`
+// intermittently. MEASURED (instrumented runtime, 24 busy-loop spinners): the
+// count of nonzero `c.Call()` results equalled the count of `is_done == 1`
+// pre-tests exactly, and no continuation was ever popped by a main-domain
+// drain while the startup thread held the claim — so the failure was the
+// row's own timing assumption ("the Delay is not complete at the await"), not
+// a claim violation. The await now parks on a `TaskCompletionSource`
+// (stdlib §6.6) that the startup code completes explicitly with `c.Open()`
+// AFTER `Fill` has suspended and BEFORE the busy window: the task is incomplete at
+// the await by construction, and the continuation becomes runnable exactly at
+// `Open()`, inside the window the claim must cover.
+//
+// Fail-without (measured with `bz_startup_claim_enter` made a no-op, 10 of 10
+// runs): `sum=1400` — the continuation overtakes the startup thread in EVERY
+// iteration. With the fix: `sum=0` 12 of 12 under the same 24-spinner load.
+// The checked oracle also carries the ASan leg of the double free the two
+// overlapping threads can produce.
 // =====================================================================
 BEZEL_TEST(startup_thread_main_domain_claim_9377,
            startup_code_runs_before_the_continuation_it_started_spec_30_13) {
@@ -50,14 +67,18 @@ BEZEL_TEST(startup_thread_main_domain_claim_9377,
 module M; import System; import System.Threading.Tasks;
 class C
   private _h: () -> int := lambda() => 0;
+  private owned _g: TaskCompletionSource := new TaskCompletionSource();
   public async method Fill(u: int): Task<int>
     var k: int := u;
     var e := lambda() => k;
     var s: int := e();
-    await Task.Delay(0);
+    await this._g.Task;
     this._h := lambda() => k;
     return s;
   end Fill;
+  public method Open()
+    this._g.SetResult();
+  end Open;
   public method Call(): int
     return this._h();
   end Call;
@@ -68,6 +89,7 @@ class D
     for var i in 1..200 do
       using var c := new C();
       var t := c.Fill(7);
+      c.Open();
       var w: int := 0;
       for var j in 1..i * 100 do w := w + j; end;
       sum := sum + c.Call();
