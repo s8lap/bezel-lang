@@ -56509,7 +56509,8 @@ bool Emitter::isDictViewSnapshotExpr(const ast::Expr* e) const {
 //   for disposing the array itself, not its elements") the per-element disposer is
 //   exactly #1004's: null for value/class borrows, the string-release thunk for an
 //   `Array<string>` whose materializer retained a +1/element.
-bool Emitter::isUnboundOwnedBorrowingArrayCallExpr(const ast::Expr* e) const {
+bool Emitter::isUnboundOwnedBorrowingArrayCallExpr(
+        const ast::Expr* e, bool allowListIfaceHead) const {
     if (!e) return false;
     // Result type must be a builtin borrowing COLLECTION (name-head in the
     // stdlib §4.4–§4.11 / §4.17–§4.18 borrowing family, declaration-less) — not
@@ -56544,9 +56545,64 @@ bool Emitter::isUnboundOwnedBorrowingArrayCallExpr(const ast::Expr* e) const {
     // rather than array-backed; `freeUnboundOwnedBorrowingArrayTemp` dispatches
     // on that shape, exactly as its two pre-existing arms already do.
     const sema::TypeRef* rt = ctx_.exprType(*e);
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named)
         return false;
-    if (!common::isPlainBuiltinCollectionHead(builtinTypeName(rt)))
+    // fix #9601 (§28.3 *Unbound owned temporaries*, §28.5, §28.9, stdlib §4.1 /
+    // §4.4 / §4.19, v0.360): the HEAD GATE is widened past the eight plain
+    // collection CLASSES, because the obligation is owed by the RUNTIME
+    // REPRESENTATION and not by the declared head's NAME.
+    //
+    //   * The eight plain heads keep their EXACT population: the
+    //     `!rt->declaration` conjunct is preserved for them (the declaration-
+    //     less annotation shape), so nothing about the #6352 widening changes.
+    //   * The BORROWING LIST INTERFACE heads (`IList<T>` / `IReadOnlyList<T>`,
+    //     stdlib §4.1) are the ARRAY's own interface VIEWS (stdlib §4.4:
+    //     "`Array<T>: IList<T>`") — an `owned IList<T>` producer's unbound
+    //     temporary is an array-backed runtime value, exactly like the
+    //     `owned Array<T>` spelling of the same producer, which this
+    //     predicate already recognized and reclaimed. `isListInterfaceName`
+    //     requires a DECLARATION-LESS head and rejects a user class
+    //     implementing the interface (§8.1's `class MyL: IList<int>` carries
+    //     a real `ast::TypeDecl`), so the user-class population never enters
+    //     here — and the runtime value behind the view is decided at the
+    //     FREE (§28.5's "runtime dispatch resolves disposal to the underlying
+    //     class's Dispose()"), not by this predicate.
+    //
+    //     ⚠ THE INTERFACE HEADS ARE ADMITTED ONLY UNDER `allowListIfaceHead`
+    //     — the INLINE reclaim (`freeUnboundOwnedBorrowingArrayTemp`) asks
+    //     for them; the SCOPE-END registration sites do not. The reason is
+    //     the shape of the two dispositions: the inline reclaim frees the
+    //     value AT THE FULL-EXPRESSION BOUNDARY through the runtime-split
+    //     free (`emitUnboundOwnedBorrowingListIfaceTempFree`), while the
+    //     scope-end sites classify the value with `buildCollectionTempDisposal`,
+    //     whose array-backed arm frees the backing WITHOUT a runtime split —
+    //     and an `IList<T>` view may hold a USER CLASS (word 0 is a class
+    //     vtable, not `arr->data`), so that arm would wild-free it (the
+    //     #6402 measurement: an ASan SEGV in `bz_array_free_dynamic`). The
+    //     scope-end sites therefore keep their pre-existing population, and
+    //     the interface-headed temporary in THOSE positions still leaks — a
+    //     measured, reported gap (the scope-end classifier needs its own
+    //     runtime-split arm), never an over-release.
+    //
+    //   * `FrozenArray<T>` (stdlib §4.19) is the frozen COPY of the same
+    //     `bz_array_t*` storage (#3249), so its unbound owned temporary is an
+    //     array-backed runtime value too. Its result TypeRef carries the
+    //     `builtinClassSym` stub a static-factory result has (the #3907
+    //     shape), so the `!rt->declaration` conjunct does NOT apply to it —
+    //     `builtinTypeName` is the authority that reads BOTH shapes and is
+    //     empty for a user type (a same-module user class carries a real
+    //     `ast::TypeDecl`, an imported one a populated `moduleName`), so a
+    //     user class that took the name is still excluded. A `FrozenArray<T>`
+    //     is always a `bz_array_t` (stdlib §4.19 admits no user subclass), so
+    //     admitting it here is sound for EVERY caller of this predicate.
+    const bool plainHead = !rt->declaration &&
+        common::isPlainBuiltinCollectionHead(builtinTypeName(rt));
+    const bool listIfaceHead = allowListIfaceHead &&
+        isBorrowingListInterfaceName(rt);
+    const bool frozenHead = builtinTypeName(rt) == "FrozenArray" &&
+        (!rt->declaration || (!rt->declaration->decl &&
+                              rt->declaration->moduleName.empty()));
+    if (!plainHead && !listIfaceHead && !frozenHead)
         return false;
     // The expression must be a CALL whose callee OWNS its result. There are two
     // authorities for that, and the callee symbol is keyed on the CallExpr's
@@ -56727,7 +56783,16 @@ void Emitter::freeUnboundOwnedBorrowingArrayTemp(
         return;
     }
     if (!isFreshOwnerlessArrayMaterializerExpr(recvExpr) &&
-        !isUnboundOwnedBorrowingArrayCallExpr(recvExpr) &&
+        // fix #9601: the BORROWING LIST INTERFACE heads are admitted HERE —
+        // the inline reclaim is the one disposition that frees the value at
+        // the full-expression boundary through the RUNTIME-split free
+        // (`emitUnboundOwnedBorrowingListIfaceTempFree`). The scope-end
+        // registration sites keep their pre-existing population: their
+        // classifier (`buildCollectionTempDisposal`) has no runtime-split arm
+        // for the erased interface head and would free a user-class instance
+        // as an array (a wild free — #6402's SEGV). See the predicate's own
+        // comment.
+        !isUnboundOwnedBorrowingArrayCallExpr(recvExpr, /*allowListIfaceHead=*/true) &&
         // fix #6357: the `new`-expression face — `(new Set<int>()).Count`. See
         // `isUnboundOwnedBuiltinCollectionNewExpr` for why the three recognizers
         // above cannot reach it and why this one is narrow enough to be sound.
@@ -56983,12 +57048,112 @@ void Emitter::freeUnboundOwnedBorrowingArrayTemp(
             vEl->primitive == sema::PrimitiveType::String)
             elemDisp = stringElementReleaseThunk();
     }
+    // fix #9601 (§28.3 *Unbound owned temporaries*, §28.5, §28.9, stdlib §4.1 /
+    // §4.3 / §4.4, v0.360): the BORROWING LIST INTERFACE head — the free is
+    // decided on the value's RUNTIME REPRESENTATION, not on the declared head.
+    // An `owned IList<T>` / `owned IReadOnlyList<T>` view may be backed by the
+    // borrowing `Array<T>`, by the owning `OwningArray<T>` (stdlib §4.3: the
+    // read-only list interfaces are the shared ancestors of BOTH hierarchies),
+    // or by a USER CLASS implementing the interface (§8.1) — and a user class
+    // must keep its OWN disposal, so freeing it as an array would be a wild
+    // free. See `emitUnboundOwnedBorrowingListIfaceTempFree`.
+    if (isBorrowingListInterfaceName(recvTy)) {
+        emitUnboundOwnedBorrowingListIfaceTempFree(recvVal, elemDisp);
+        return;
+    }
     const char* freeName = freeIsLlist ? "bz_llist_free"
                               : freeIsDict ? "bz_dict_free"
                                            : "bz_array_free";
     auto* fn = declareC(freeName, llvm::Type::getVoidTy(llvm_),
                         {ptrTy(), ptrTy()});
     builder_.CreateCall(fn, {recvVal, elemDisp});
+}
+
+
+// fix #9601 (§28.3 *Unbound owned temporaries*, §28.5, §28.9, stdlib §4.1 /
+// §4.3 / §4.4, v0.360): the FREE of an unbound owned temporary whose DECLARED
+// head is a BORROWING LIST INTERFACE (`IList<T>` / `IReadOnlyList<T>`) — the
+// array's own interface views (stdlib §4.4: "`Array<T>: IList<T>`").
+//
+// WHY THE DECISION IS A RUNTIME ONE. §28.5: "Interface-typed owned values are
+// admitted because runtime dispatch resolves disposal to the underlying class's
+// Dispose()". The interface view erases the backing, and the erased backing
+// has THREE shapes:
+//   * the BORROWING `Array<T>` — the elements are the caller's (§28.6: a
+//     borrowing collection disposes nothing);
+//   * the OWNING `OwningArray<T>` — for `IReadOnlyList<T>` only (stdlib §4.3:
+//     "IReadOnlyList<T> is the shared read-only view of BOTH the borrowing
+//     array … and the owning array"), and its elements are disposed with it
+//     (stdlib §4.5);
+//   * a USER CLASS implementing the interface — §8.1 makes
+//     `class MyL: IList<int>` legal, and such an instance carries the CLASS
+//     vtable at word 0, not `arr->data`. Freeing it as an array is a WILD FREE
+//     (the #6402 measurement: an ASan SEGV in `bz_array_free_dynamic`).
+// The static head cannot tell them apart, so the reclaim keys on the RUNTIME
+// REPRESENTATION — the same rule §28.9's runtime-managed tier states.
+//
+// THE PROBE is the SAME pair `Disposal::collIfaceRuntimeKind` uses for the
+// polymorphic collection-interface heads (LlvmBackend_Disposal.cpp): a
+// REGISTERED user vtable answers `bz_obj_is_string == 0` ("not a string"),
+// and `bz_obj_is_tagged_builtin == 0` excludes the runtime's own built-in
+// vtables (a `bz_array_t` carries `bz_array_vtable` at word 0 since #6776, so
+// an array-backed built-in takes the array arm). The soundness argument is the
+// one #6402 records: a concrete built-in's word 0 is a runtime-owned built-in
+// vtable or a heap pointer, never a vtable LISTED in this module's table, and
+// a user class's vtable IS listed (user and imported classes alike, with
+// #1843's `finalizeVtableTable` covering lazily-created specialized vtables).
+//
+// THE ARRAY FREE: `bz_array_free(val, disp)` when a STATIC element disposer was
+// derived — the `string` element's release thunk or the function element's
+// release thunk (the borrowing family's co-owned +1 per slot, §28.11) — and
+// `bz_array_free_dynamic(val)` otherwise: the header-consulting free #2608
+// introduced, which picks up the disposer the OWNING backing stamped into its
+// `bz_array_t` header at construction (so an `IReadOnlyList<Cell>` over an
+// `OwningArray<Cell>` cascades its elements) and degenerates EXACTLY to
+// `bz_array_free(val, NULL)` for a borrowing backing (an untagged header).
+// The two are mutually exclusive: an owning collection admits neither a
+// `string` nor a function element (stdlib §4.2 / §4.5), so a static disposer
+// implies a borrowing backing.
+void Emitter::emitUnboundOwnedBorrowingListIfaceTempFree(
+        llvm::Value* v, llvm::Value* elemDisp) {
+    if (!v) return;
+    auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+    llvm::Value* isStr = builder_.CreateCall(
+        isStrFn, {v, vtableTablePtr()}, "ifl.isstr");
+    auto* taggedFn = declareC("bz_obj_is_tagged_builtin", i32(), {ptrTy()});
+    llvm::Value* notTagged = builder_.CreateICmpEQ(
+        builder_.CreateCall(taggedFn, {v}, "ifl.tagged"), builder_.getInt32(0));
+    llvm::Value* isVtable = builder_.CreateAnd(
+        builder_.CreateICmpEQ(isStr, builder_.getInt32(0)), notTagged);
+    llvm::Value* notNull = builder_.CreateICmpNE(
+        v, llvm::ConstantPointerNull::get(ptrTy()));
+    llvm::Value* isUserClass = builder_.CreateAnd(
+        isVtable, notNull, "ifl.userclass");
+    auto* objBB = llvm::BasicBlock::Create(llvm_, "ifl.obj", currentFn_);
+    auto* arrBB = llvm::BasicBlock::Create(llvm_, "ifl.arr", currentFn_);
+    auto* contBB = llvm::BasicBlock::Create(llvm_, "ifl.cont", currentFn_);
+    builder_.CreateCondBr(isUserClass, objBB, arrBB);
+    builder_.SetInsertPoint(objBB);
+    // §28.5's runtime dispatch: the class's OWN disposal (its vtable Dispose
+    // and its own `owned` fields), never an array free.
+    emitDisposeAndReclaim(v);
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(arrBB);
+    // The guard compares against the NULL CONSTANT, not against a null
+    // POINTER: `elemDisp` holds the null constant (a valid pointer), so a
+    // `!elemDisp` test would never be true and the dynamic free would never
+    // be reached.
+    if (elemDisp == llvm::ConstantPointerNull::get(ptrTy())) {
+        auto* fn = declareC("bz_array_free_dynamic",
+                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        builder_.CreateCall(fn, {v});
+    } else {
+        auto* fn = declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
+                            {ptrTy(), ptrTy()});
+        builder_.CreateCall(fn, {v, elemDisp});
+    }
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(contBB);
 }
 
 

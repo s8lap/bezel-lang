@@ -23858,7 +23858,8 @@ private:
     // matched → no UAF, no double-free. Borrowing-array element semantics (stdlib
     // §3/§5) mean the per-element disposer is null (string-release for
     // `Array<string>`), identical to #1004.
-    bool isUnboundOwnedBorrowingArrayCallExpr(const ast::Expr* e) const;
+    bool isUnboundOwnedBorrowingArrayCallExpr(const ast::Expr* e,
+                                               bool allowListIfaceHead = false) const;
     // fix #6357: true if `e` is a `new` EXPRESSION of a plain (borrowing)
     // builtin collection — `(new Set<int>()).Count`, `(new Array<int>()).Length`.
     // The CALL-face recognizers above all require a `CallExpr`, so a `new`
@@ -23949,6 +23950,18 @@ private:
                                             const sema::TypeRef* recvTy,
                                             bool dictValueColumnEscapes = false,
                                             bool fnElementSlotEscapes = false);
+    // fix #9601 (§28.3 *Unbound owned temporaries*, §28.5, §28.9, stdlib §4.1 /
+    // §4.3 / §4.4, v0.360): the FREE of an unbound owned temporary whose
+    // DECLARED head is a BORROWING LIST INTERFACE (`IList<T>` /
+    // `IReadOnlyList<T>`) — the array's own interface views (stdlib §4.4).
+    // The backing is erased by the interface, so the decision is made on the
+    // value's RUNTIME REPRESENTATION: a user class implementing the interface
+    // keeps its OWN disposal (§28.5's runtime dispatch), an array-backed
+    // built-in takes the array free. `elemDisp` is the STATIC element
+    // disposer (the null constant when none was derived) — see the
+    // definition's comment.
+    void emitUnboundOwnedBorrowingListIfaceTempFree(llvm::Value* v,
+                                                     llvm::Value* elemDisp);
     // fix #1909 / §17.13 / §28.3 / §28.11: dispose an UNBOUND owned temporary
     // whose type is an OWNING collection (OwningArray/OwningDictionary/
     // OwningSet/OwningStack/OwningQueue/OwningLinkedList) — the discard

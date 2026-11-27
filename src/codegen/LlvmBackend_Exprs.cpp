@@ -9877,6 +9877,32 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     }
                     auto* fn = declareC("bz_array_len", i64(), {ptrTy()});
                     llvm::Value* len64 = builder_.CreateCall(fn, {obj});
+                    // fix #9601 (§28.3 *Unbound owned temporaries*, §28.5,
+                    // §28.9, stdlib §4.1 / §4.4, v0.360): a `.Count` read on
+                    // a LIST-INTERFACE receiver is a borrow position — the
+                    // scalar count is fully computed above, so an UNBOUND
+                    // `owned IList<T>` / `owned IReadOnlyList<T>` PRODUCER's
+                    // temporary (`p.MkList().Count`) is left unreferenced and
+                    // must be reclaimed HERE, exactly as the array-backed
+                    // `.Length`/`.Count` arm above and the dict arm below do
+                    // (both call `freeUnboundOwnedBorrowingArrayTemp`).
+                    //
+                    // This arm never made that call, and the reclaim's own
+                    // recognizer declined the interface head as well
+                    // (`isUnboundOwnedBorrowingArrayCallExpr` gated on
+                    // `isPlainBuiltinCollectionHead`, which names only the
+                    // eight plain collection CLASSES), so the WHOLE temporary
+                    // leaked — the backing, its element storage and every
+                    // element the collection co-owned. MEASURED on this fix's
+                    // parent (r30-c1): 200 iterations of `p.MkList().Count`
+                    // leaked 59 200 B in 800 allocations, against a clean
+                    // `owned Array<T>` twin of the same producer.
+                    //
+                    // The free is keyed on the value's RUNTIME representation
+                    // (an array-backed built-in vs a user class implementing
+                    // the interface), not on the declared head — see
+                    // `emitUnboundOwnedBorrowingListIfaceTempFree`.
+                    freeUnboundOwnedBorrowingArrayTemp(ma->target.get(), obj, tt);
                     return builder_.CreateTrunc(len64, i32(), "ilist.len");
                 }
             }
