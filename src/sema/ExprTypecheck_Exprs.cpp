@@ -14275,6 +14275,42 @@ void ExprTC::typeUnary(const ast::UnaryExpr& ue) {
             "an owned field or slot with a replacement that is itself a "
             "record-update, parenthesize the replacement: `move loc with (e)`");
     }
+    // fix #9697 (§28.8.1 *The `move` expression* / Appendix A.7 MoveExpr,
+    // v0.360): the operand of `move` "must resolve to one of three things" — an
+    // `owned` field, a slot of an owning collection, or a bare identifier naming
+    // a local binding or `owned` parameter — and "No other operand is admitted
+    // ... a compile error". A parenthesised `if` expression, an expression
+    // `case` or a `??` is none of the three: `move (if c then p else q)` marks
+    // neither arm moved-from and transfers neither, so the selected binding and
+    // the consumer both disposed it (heap-use-after-free). The rule is position-
+    // independent (a binding initializer, an argument, a literal element, a
+    // return); the `!` is transparent (§17.8). The remedy is the marked-arm
+    // spelling §28.8.1's `using var` paragraph names, `(if c then move a else
+    // move b)`.
+    if (op == "move" && ue.operand) {
+        const ast::Expr* mo = ue.operand.get();
+        while (const auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(mo))
+            mo = pb->operand.get();
+        const char* shape = nullptr;
+        if (dynamic_cast<const ast::ConditionalExpr*>(mo))
+            shape = "an `if` expression";
+        else if (dynamic_cast<const ast::CaseExpr*>(mo))
+            shape = "an expression `case`";
+        else if (const auto* be = dynamic_cast<const ast::BinaryExpr*>(mo)) {
+            if (be->op == "??") shape = "a `??` expression";
+        }
+        if (shape) {
+            ctx_.diagnostics().report(
+                Severity::Error, ue.span.begin,
+                std::string("`move` is not admitted on ") + shape +
+                    ": the operand of `move` must be a named binding, an "
+                    "`owned` field or an owning collection's slot, and no "
+                    "other operand is admitted (Appendix A.7 MoveExpr, "
+                    "\xc2\xa7""28.8.1, v0.360). Mark the arms instead: "
+                    "`(if c then move a else move b)`, or `(if a <> null then "
+                    "move a else move b)` for a `??`");
+        }
+    }
     // A.7 MoveExpr `"move" PrimaryExpr ("with" Expression)?` / §28.8.1 *The
     // replacing `move`* (v0.350): the `with` clause is admitted at a field or an
     // owning slot only. At alternative (c) — a bare identifier naming a local

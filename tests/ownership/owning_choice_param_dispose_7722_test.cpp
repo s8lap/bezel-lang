@@ -753,55 +753,34 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
         bezel::test::diagnosticMessageContains(r, "sanitizer fired"));
 }
 
-// Row G — `move (if c then o else OChoice.Empty)`: a CONDITIONAL move of the
-// parameter, as a local's initializer (`T3`), as the argument of an `owned`
-// formal whose callee throws (`T10`) and as a returned value (`T26`). No mark
-// zero-stores the slot behind the if-expression, so the method declines and
-// the taken branch's value is disposed by its receiver only (§28.8.1 /
-// §28.3, v0.359). The untaken branch still LEAKS the parameter, as on
-// r30-c1 — that residual is NOT pinned: the row asserts the repaired
-// named-local shape (`A=200`), a dispose count that never exceeds the 800
-// values constructed, and no memory error. It therefore runs on `runAot`,
-// whose forced-ASan leg reports a use-after-free but not a leak
-// (`runAotChecked` would fail on the residual leak this row does not pin).
-// RED under the wrong fix 9fbdc5699 (heap-use-after-free; lane r42-f35-7722
-// probes f03 / f10 / f26).
+// Row G — `move (if c then o else OChoice.Empty)` is NOT ADMITTED (flipped by
+// #9697; it pinned the opposite, "accepted, the untaken branch leaks", before).
+// §28.8.1 (v0.360): the operand of `move` is a named binding, an `owned` field
+// or an owning slot, "No other operand is admitted ([A.7])", and A.7 MoveExpr
+// says "Any other operand is a compile error". The three spellings the row used
+// — a local's initializer (`T3`), the argument of an `owned` formal (`N10`,
+// via `T10`) and a returned value (`T26`) — are each rejected with the
+// #9697 diagnostic; the marked-arm spelling `(if c then move o else E)` is the
+// admitted one. Each spelling is its own program so the three rejections are
+// independent.
 BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
-           parameter_moved_through_an_if_expression_is_not_disposed_twice) {
-    std::string src = std::string(kFvPrelude) +
-        "class Program "
-        "  public static method TakeA(o: OChoice): int return 1; end TakeA; "
-        "  public static method T3(o: OChoice, c: bool): int var x := move (if c then o else OChoice.Empty); return 1; end T3; "
-        "  public static method N10(owned o: OChoice, t: bool): int if t then throw new InvalidOperationException(\"boom\"); end; return 1; end N10; "
-        "  public static method T10(o: OChoice, t: bool): int return N10(move (if t then o else OChoice.Empty), t); end T10; "
-        "  public static method T26(o: OChoice, t: bool): OChoice return move (if t then o else OChoice.Empty); end T26; "
-        "  public static method Main() "
-        "    var i := 0; "
-        "    while i < 200 do "
-        "      var a := OChoice.Text(new Res()); "
-        "      var ka := TakeA(a); "
-        "      i := i + 1; "
-        "    end while; "
-        "    Console.WriteLine($\"A={Res.N}\"); "
-        "    i := 0; "
-        "    while i < 200 do "
-        "      var k3 := T3(OChoice.Text(new Res()), i mod 2 = 0); "
-        "      try var k10 := T10(OChoice.Text(new Res()), i mod 2 = 0); catch InvalidOperationException => () end try; "
-        "      var k26 := T26(OChoice.Text(new Res()), i mod 2 = 0); "
-        "      i := i + 1; "
-        "    end while; "
-        "    var over := 0; "
-        "    if Res.N > 800 then over := 1; end if; "
-        "    Console.WriteLine($\"over={over}\"); "
-        "  end Main; "
-        "end Program; ";
-    JitResult r = bezel::test::runAot(src);
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_TRUE(r.stdoutText.find("A=200") != std::string::npos);
-    BEZEL_EXPECT_EQ(lastNonEmptyLine(r.stdoutText), "over=0");
-    BEZEL_EXPECT_FALSE(
-        bezel::test::diagnosticMessageContains(r, "sanitizer fired"));
+           move_of_an_if_expression_is_rejected_not_admitted_9697) {
+    const char* bodies[] = {
+        "  public static method T3(o: OChoice, c: bool): int var x := move (if c then o else OChoice.Empty); return 1; end T3; ",
+        "  public static method N10(owned o: OChoice, t: bool): int return 1; end N10; "
+        "  public static method T10(o: OChoice, t: bool): int return N10(move (if t then o else OChoice.Empty), t); end T10; ",
+        "  public static method T26(o: OChoice, t: bool): OChoice return move (if t then o else OChoice.Empty); end T26; ",
+    };
+    for (const char* body : bodies) {
+        std::string src = std::string(kFvPrelude) +
+            "class Program " + body +
+            "  public static method Main() end Main; "
+            "end Program; ";
+        JitResult r = bezel::test::runAot(src);
+        BEZEL_EXPECT_FALSE(r.ran);
+        BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+            r, "`move` is not admitted on an `if` expression"));
+    }
 }
 
 // Row H — THE CALLER'S ARGUMENT IS READ TWICE IN ONE STATEMENT, OR A BORROW
