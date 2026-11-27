@@ -19177,6 +19177,12 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         if (formalMod == "ref")
                             calleeStoreOwnsSlot =
                                 importedClosureRefParamStoreFires(ms, pi);
+                        // fix #9606 (§22.3 / §28.9, v0.360): a `string`
+                        // formal — the library's store through it is the
+                        // same `lowerStringRefParamStore` (always owning),
+                        // `ref` and `out` alike. See buildOrderedArgs.
+                        if (isStringTypeRef(formalTy))
+                            calleeStoreOwnsSlot = true;
                         v = emitAccessorRefArgCopyIn(
                             *a.value, /*paramTy=*/nullptr,
                             /*isOut=*/formalMod == "out", accessorRefArgs,
@@ -31483,6 +31489,9 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                     if (formalMod == "ref")
                         calleeStoreOwnsSlot =
                             importedClosureRefParamStoreFires(ms, pi);
+                    // fix #9606: the `?.` twin of the string formal above.
+                    if (isStringTypeRef(formalTy))
+                        calleeStoreOwnsSlot = true;
                     v = emitAccessorRefArgCopyIn(
                         *a.value, /*paramTy=*/nullptr,
                         /*isOut=*/formalMod == "out", accessorRefArgs,

@@ -18672,6 +18672,64 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
         return nullptr;  // not accessor-mediated — caller reports #1386
     }
 
+    // fix #9606 (§22.3 / §28.9, v0.360): how the copy-in getter hands back a
+    // STRING, which decides what the owning-slot protocol below must do.
+    //   * Borrow — a heap-collection slot, a field-backed accessor: the
+    //     location keeps its own reference, so the copy-in takes one for the
+    //     slot (the callee's release-old gives it back).
+    //   * Fresh — the getter body PRODUCES the string (a user-method call, a
+    //     concatenation): the value arrives with a reference of its own, which
+    //     the slot already owns, so retaining again would leak.
+    //   * Unknown — a dispatched, imported or block-bodied getter whose
+    //     ownership cannot be read off its declaration: the base protocol
+    //     stays, and the leak the issue measures is then the pre-fix leak, the
+    //     safe direction.
+    enum class GetterOwn { Borrow, Fresh, Unknown };
+    auto stringGetterOwn = [&]() -> GetterOwn {
+        auto bodyOwn = [&](const ast::Expr* e) -> GetterOwn {
+            if (!e) return GetterOwn::Unknown;
+            if (dynamic_cast<const ast::IdentifierExpr*>(e))
+                return GetterOwn::Borrow;
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e))
+                return dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*ma))
+                           ? GetterOwn::Borrow : GetterOwn::Unknown;
+            if (isUserMethodStringReturnCall(e) || isPlusOneStringProducer(e))
+                return GetterOwn::Fresh;
+            return GetterOwn::Unknown;
+        };
+        auto propOwn = [&](const sema::PropertySymbol* ps) -> GetterOwn {
+            if (!ps) return GetterOwn::Unknown;
+            const ast::PropertyDecl* pd = propertyDeclOf(ps);
+            if (!pd) return GetterOwn::Unknown;          // imported
+            if (pd->bodyKind == ast::PropertyBodyKind::Auto)
+                return GetterOwn::Borrow;
+            if (pd->bodyKind == ast::PropertyBodyKind::Expression)
+                return bodyOwn(pd->exprBody.get());
+            for (const auto& acc : pd->accessors)
+                if (!acc.isSet)
+                    return acc.bodyKind ==
+                                   ast::PropertyAccessorBodyKind::Expression
+                               ? bodyOwn(acc.exprBody.get())
+                               : GetterOwn::Unknown;
+            return GetterOwn::Unknown;
+        };
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&target)) {
+            const sema::TypeSymbol* recvDecl = indexAccessReceiverDecl(*ix);
+            if (!recvDecl) return GetterOwn::Borrow;  // a built-in collection
+            const sema::PropertySymbol* ps = selectIndexer(recvDecl, *ix);
+            return ps && !isVirtualIndexer(ps) ? propOwn(ps)
+                                               : GetterOwn::Unknown;
+        }
+        auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(target));
+        return ps && !isVirtualProperty(ps) ? propOwn(ps) : GetterOwn::Unknown;
+    };
+    GetterOwn getterOwn = GetterOwn::Borrow;
+    if (calleeStoreOwnsSlot && !isOut &&
+        isStringTypeRef(ctx_.exprType(target))) {
+        getterOwn = stringGetterOwn();
+        if (getterOwn == GetterOwn::Unknown) calleeStoreOwnsSlot = false;
+    }
+
     // --- The callee's slot. Its value type is the LOCATION's type (what the
     //     setter consumes); the alloca is widened if the callee's declared
     //     parameter type is larger, so a callee storing through a wider
@@ -18687,7 +18745,26 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
             module_->getDataLayout().getTypeAllocSize(valueTy))
         slotTy = paramTy;
 
-    llvm::AllocaInst* slot = entryAlloca(slotTy);
+    // fix #9606 (§22.3 / §28.9, v0.360): a `string` slot the callee's store
+    // OWNS needs a reference given back on the EXCEPTION edge too. A callee
+    // that stores a produced string through its formal and then throws leaves
+    // that reference in the slot, and no write-back runs (§22.3: "on an
+    // exception exit no write-back occurs"). So the slot is registered like
+    // `deferExtStringReceiverReleaseToK8`'s: null-initialised in the entry
+    // block (it dominates every path, including one that never ran this
+    // copy-in), released by the scope's walk on an unwind, and nulled by the
+    // write-back's own release on the normal edge so the entry is then a
+    // no-op. Not registered where no scope can take the entry (a disposer
+    // body): the unwind leak is then the pre-fix leak, the safe direction.
+    const bool strOwnedSlot =
+        calleeStoreOwnsSlot && slotTy->isPointerTy() &&
+        isStringTypeRef(ctx_.exprType(target)) && !disposeStack_.empty() &&
+        !emittingDisposerBody_ && currentFn_;
+    llvm::AllocaInst* slot = strOwnedSlot ? entryAllocaNullPtr()
+                                          : entryAlloca(slotTy);
+    // A state-machine body may flush after a suspension: keep the slot in the
+    // frame, as the K8 string receiver temporary does.
+    if (strOwnedSlot && smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
     builder_.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
 
     // --- `ref`: one getter call, into the slot. `out`: no getter (§22.3). ---
@@ -18716,13 +18793,41 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
         // in, one out). In the base protocol the slot holds a BORROW of the
         // element's value — the element's holder owns it — and taking a
         // reference here would leak it.
-        if (calleeStoreOwnsSlot && cur->getType()->isPointerTy())
-            emitClosureRetain(cur);
+        //
+        // fix #9606 (§22.3 / §28.9, v0.360): the STRING twin. A callee's
+        // store through a `string` `ref` formal is `lowerStringRefParamStore`,
+        // which ALWAYS releases the value it displaces (the alias is treated
+        // as an owning slot), so a copy-in that took no reference of its own
+        // left the callee releasing the ELEMENT's reference, and the setter's
+        // own retain-new / release-displaced then counted the produced value
+        // twice: one string lost per bracket. The copy-in therefore retains
+        // with the STRING helper (a `string` cell is never given the closure
+        // pair).
+        if (calleeStoreOwnsSlot && cur->getType()->isPointerTy()) {
+            if (isStringTypeRef(ctx_.exprType(target))) {
+                if (getterOwn != GetterOwn::Fresh) emitStringRetain(cur);
+            } else
+                emitClosureRetain(cur);
+        }
+    }
+
+    if (strOwnedSlot) {
+        Disposal d{slot, nullptr};
+        d.stringRelease = true;
+        d.nullSlotAfterRelease = true;
+        disposeStack_.back().push_back(d);
     }
 
     rec.slot = slot;
     rec.valueTy = valueTy;
-    rec.calleeStoreOwnsSlot = calleeStoreOwnsSlot && !isOut;
+    // fix #9606: an `out` STRING slot starts null (no getter, §22.3) and the
+    // callee's store hands it a +1 string (`lowerStringRefParamStore`), so
+    // the slot owns that value too and the write-back gives it back after the
+    // setter has taken the element's own. The closure `out` spelling stays
+    // declined (the closure store helper declines `out`).
+    rec.calleeStoreOwnsSlot =
+        calleeStoreOwnsSlot &&
+        (!isOut || isStringTypeRef(ctx_.exprType(target)));
     sink.push_back(std::move(rec));
     return slot;
 }
@@ -19213,7 +19318,16 @@ void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
             r.valueTy->isPointerTy()) {
             llvm::Value* v = builder_.CreateLoad(r.valueTy, r.slot,
                                                 "refacc.slotown");
-            emitClosureRelease(v);
+            // fix #9606: a `string` slot gives its reference back with the
+            // string helper (null- and sentinel-safe).
+            if (isStringTypeRef(ctx_.exprType(*r.target))) {
+                emitStringRelease(v);
+                // Null the slot: the scope entry `emitAccessorRefArgCopyIn`
+                // registered for the exception edge is then a no-op here.
+                builder_.CreateStore(llvm::Constant::getNullValue(r.valueTy),
+                                     r.slot);
+            } else
+                emitClosureRelease(v);
         }
 
         // fix #2746 (§22.3 / §28.9 / §23.4, v0.282): release every `+1` string
@@ -20188,6 +20302,19 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                                                                         idx);
                         }
                     }
+                }
+                // fix #9606 (§22.3 / §28.9, v0.360): a `string` formal. The
+                // callee's store through it is `lowerStringRefParamStore`
+                // whatever the callee is (a dispatched, imported or
+                // forwarding callee stores through the same helper: it is
+                // the alias's own store, not a summary of the body), so the
+                // slot owns the value it holds for `ref` AND `out`. A formal
+                // declared by a TYPE PARAMETER bound to `string` is excluded:
+                // its store is the retain-only `tpString` arm, which never
+                // releases the old value.
+                if (paramTy && paramTy->isPointerTy() && params[idx].type) {
+                    const sema::TypeRef* ft = ctx_.resolvedType(*params[idx].type);
+                    if (isStringTypeRef(ft)) calleeStoreOwnsSlot = true;
                 }
                 v = emitAccessorRefArgCopyIn(
                     *a.value, paramTy,

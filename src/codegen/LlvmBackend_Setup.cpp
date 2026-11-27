@@ -16428,10 +16428,18 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             // to alias; emit the copy-IN and record the copy-OUT, restricted
             // to plain ref/out (out owned etc. are not bracket-admitted,
             // §22.3) — exactly the imported-method fallback in lowerCall.
-            if (!v && (formalMod == "ref" || formalMod == "out"))
+            if (!v && (formalMod == "ref" || formalMod == "out")) {
+                // fix #9606 (§22.3 / §28.9, v0.360): a `string` formal — the
+                // chain target's store through it is
+                // `lowerStringRefParamStore` (always owning), `ref` and `out`
+                // alike. See buildOrderedArgs.
+                const bool strFormal = isStringTypeRef(
+                    paramTypeOf(target->params[pi]));
                 v = emitAccessorRefArgCopyIn(
                     *a.value, /*paramTy=*/nullptr,
-                    /*isOut=*/formalMod == "out", accessorRefArgs);
+                    /*isOut=*/formalMod == "out", accessorRefArgs,
+                    /*calleeStoreOwnsSlot=*/strFormal);
+            }
         } else {
             v = lowerExpr(*a.value);
             // fix #3433 (§4.7 / §22.7, v0.283): a unit-typed argument has NO
