@@ -358,8 +358,8 @@ void pinPreludeBuiltinExpr(ast::Expr* e,
     }
 }
 
-// The facade prelude's statement shapes: `using var` / `var` locals,
-// expression statements and `return`.
+// The facade prelude's statement shapes: `using var` / `var` / `const`
+// locals (§21.1), expression statements and `return`.
 void pinPreludeBuiltinNames(ast::SourceFile& prelude,
                             const std::unordered_set<std::string_view>& names) {
     for (auto& td : prelude.topDecls) {
@@ -375,6 +375,10 @@ void pinPreludeBuiltinNames(ast::SourceFile& prelude,
                 if (auto* ld = dynamic_cast<ast::LocalDecl*>(st.get())) {
                     pinPreludeBuiltinType(ld->type.get(), names);
                     pinPreludeBuiltinExpr(ld->initializer.get(), names);
+                } else if (auto* lc =
+                               dynamic_cast<ast::LocalConstDecl*>(st.get())) {
+                    pinPreludeBuiltinType(lc->type.get(), names);
+                    pinPreludeBuiltinExpr(lc->value.get(), names);
                 } else if (auto* es =
                                dynamic_cast<ast::ExpressionStmt*>(st.get())) {
                     pinPreludeBuiltinExpr(es->expr.get(), names);

@@ -299,9 +299,10 @@ end Program;
 // ===========================================================================
 // Defect 4: `var m := Json.Parse<Msg>(...)` on a value-like CHOICE leaked its
 // string payload, while the agent spelling it is defined as
-// (`var m := Msg.Deserialize(d);`) releases it. Stdlib §2.15 *Ownership at the
-// facade*: "The results are fresh productions"; `Parse<T>` reads "a record,
-// enum, or value-like choice". Spec §9.8, §28.9, v0.360.
+// (`var m := Msg.Deserialize(d);`, the stdlib §2.14 factory) releases it.
+// Stdlib §2.15 *Ownership at the facade*: "The results are fresh
+// productions"; `Parse<T>` reads "a record, enum, or value-like choice".
+// Spec §9.8, §28.9, v0.360.
 // ===========================================================================
 
 BEZEL_TEST(codegen_json_binary_facade_ff1_2349, json_parse_value_like_choice_bound_local_no_leak_spec_2_15_28_9) {
