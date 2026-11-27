@@ -66158,6 +66158,45 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         builder_.CreateCall(setFn, {arr, boxDisp});
     }
 
+    // fix #9552 (§28.3.11 / §28.9 / §28.11 / §15.4, v0.360): the literal's
+    // per-element TAKE gates, HOISTED out of the element loop so the loop's
+    // TAKE and the throw edge's GIVE-BACK read the SAME predicate and cannot
+    // drift apart (§28.11's element-slot policy is a PAIR).
+    //
+    // `litIsStrArr` — the STRING half of §28.11's *runtime-managed reference*
+    // row: the literal co-owns a +1 per string element, so the collection
+    // gives it back at its free.
+    //
+    // fix #9064 / §3.6 / §28.9 / §28.11 (v0.359): the `!nullable` gate is
+    // GONE — a `string?` element is the same §28.11 *runtime-managed
+    // reference* row as a `string` one (§3.6's *Nullable forms* rule reads
+    // the element category of `V?` as `V`, nullability stripped), so a
+    // literal-built `Array<string?>` co-owns a +1 per element exactly as
+    // `Array<string>` does (transfer a +1 producer, retain anything else)
+    // and its scope-end free releases each one (`null` is the null-safe
+    // retain/release no-op). The `!nullable` gate was issue #9064 / #8485.
+    // fix #9100 / §3.6 rule 2 / §14.1 / §28.11 (v0.359): the literal's
+    // retain is the TAKE half of the pair (the local's scope-end free is the
+    // release half), so both halves read the SAME element type — the
+    // SUBSTITUTED one for the ARRAY family (the kind whose slot lifecycle
+    // is paired), the declaration-site one for the kinds whose removal path
+    // does not release (the STACK / QUEUE, issue #8453).
+    bool litIsStrArr =
+        isStringElementSlotPaired(name, elemRef) &&
+        elementPolicyFor(elemRef, /*owning=*/false).cat ==
+            ElementPolicy::Category::RuntimeManaged &&
+        (name == "Array" || name == "Stack" || name == "Queue");
+    // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed twin —
+    // a function element is a shared-reference slot (§28.11's *runtime-managed
+    // reference* row), so a literal-built `Array<() -> R>` co-owns a +1 per
+    // cell (the store "stores the reference"; a fresh producer's reference is
+    // transferred, any other value is retained), matching the per-element
+    // release its scope-end free issues. The kind gate is the PAIRED one
+    // (`Array`) — see `isFunctionSlotPairedCollectionName`.
+    // fix-forward #9104: every array-backed head (an `IList<T>` /
+    // `FrozenArray<T>.From` literal target included).
+    bool litIsFnArr = isFunctionElementSlotPaired(name, elemRef);
+
     // Store each element in textual order via bz_array_add (same as `.Add`).
     auto* addFn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
                            {ptrTy(), ptrTy(), i64()});
@@ -66168,11 +66207,16 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
     // element eval through a cleanup that frees `arr` with the element disposer
     // matching this collection's ownership (an owning collection's class elements
     // cascade-dispose; an Array<string> releases its co-owned +1; a value array
-    // just frees the backing — elementDisposerArg mirrors the scope-end choice),
-    // then re-raise. Without this the partial owning array (and its elements)
-    // leaked. On the NORMAL path `arr` is returned to the caller, which disposes
-    // it; the throw path takes this cleanup instead, so there is no double-free.
-    // Installed only around the element-eval loop.
+    // just frees the backing), then re-raise. Without this the partial owning
+    // array (and its elements) leaked. On the NORMAL path `arr` is returned to
+    // the caller, which disposes it; the throw path takes this cleanup instead,
+    // so there is no double-free. Installed only around the element-eval loop.
+    //
+    // fix #9552 (§28.3.11 / §28.9 / §28.11 / §15.4, v0.360): the disposer
+    // this cleanup passes must be the SCOPE-END's own per-element give-back.
+    // It was `elementDisposerArg`, which answers the CLASS row only, so the
+    // runtime-managed row (`string` / function) got a NULL disposer and every
+    // element the literal had already stored leaked. See the block below.
     llvm::BasicBlock* clitSavedUnwind = unwindTarget_;
     std::size_t clitSavedDepth = unwindScopeDepth_;
     {
@@ -66188,9 +66232,57 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         // boxes (the no-op Dispose + tail-free path) or leak them (the NULL
         // disposer path). The same box-release thunk installed in the header
         // above is the correct per-element disposer here.
-        llvm::Value* throwDisp = allBoxesAreBoxable
-            ? llvm::cast<llvm::Value>(boxElementDisposerThunk())
-            : elementDisposerArg(elemRef, clitOwnsElems);
+        //
+        // fix #9552 (§28.3.11 / §28.9 / §28.11 / §15.4, v0.360): and the same
+        // is true of §28.11's *RUNTIME-MANAGED REFERENCE* row — the `string`
+        // and FUNCTION types. `elementDisposerArg` answers the CLASS row only
+        // (`elementPolicyFor` gives a `disposerThunk` for ClassOwned and NULL
+        // for every other row), so for a `string` / function element it
+        // returned a NULL disposer here and the partially built array's free
+        // skipped EVERY element the literal's own insert path had already
+        // taken a reference on (`litIsStrArr` → `emitStringRetain`,
+        // `litIsFnArr` → `emitFunctionElementSlotRetain`): each such element
+        // leaked. The comment above this block claimed "elementDisposerArg
+        // mirrors the scope-end choice" — that was true for the class row and
+        // FALSE for the runtime-managed row, whose scope-end free issues
+        // `bz$strElemRelease` / `bz$fnElemRelease`.
+        //
+        // MEASURED on the base (r30-c1 @ d24a87262), the issue's repro under
+        // `bezelc --sanitize=address` (LeakSanitizer at exit), 200 iterations:
+        // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200
+        // allocation(s)" — one 64 B closure cell per throw (and 7690 B in 400
+        // allocations for the `string` twin).
+        //
+        // THE GIVE-BACK IS THE TAKE'S MIRROR, so the throw edge and the normal
+        // edge discharge the same reference EXACTLY ONCE each:
+        //   * the gates are the literal's OWN insert-path gates (`litIsStrArr`
+        //     / `litIsFnArr`), so a kind whose insert path took no reference
+        //     gets no release here;
+        //   * an element that was NOT yet stored (the one whose evaluation
+        //     threw) is not in `arr` and is not released by it;
+        //   * the partially built array is freed HERE and is never returned to
+        //     the caller, so the caller's scope-end free never sees it — the
+        //     array is freed exactly once, and each stored element's reference
+        //     is given back exactly once.
+        llvm::Function* throwDispFn = nullptr;
+        if (allBoxesAreBoxable) {
+            throwDispFn = boxElementDisposerThunk();
+        } else {
+            // The CLASS row (ClassOwned → the vtable disposer; ClassBorrow →
+            // NULL) — unchanged.
+            throwDispFn =
+                elementPolicyFor(elemRef, clitOwnsElems).disposerThunk;
+            // The RUNTIME-MANAGED REFERENCE row (string / function) — the
+            // per-element release the scope-end free of the same literal
+            // issues.
+            if (!throwDispFn && litIsFnArr)
+                throwDispFn = functionElementReleaseThunk();
+            if (!throwDispFn && litIsStrArr)
+                throwDispFn = stringElementReleaseThunk();
+        }
+        llvm::Value* throwDisp =
+            throwDispFn ? llvm::cast<llvm::Value>(throwDispFn)
+                        : llvm::ConstantPointerNull::get(ptrTy());
         auto* clitCleanup =
             llvm::BasicBlock::Create(llvm_, "clit.elem.cleanup", currentFn_);
         builder_.SetInsertPoint(clitCleanup);
@@ -66200,7 +66292,41 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         builder_.CreateBr(clitEnclosing);
         builder_.SetInsertPoint(clitSavedInsert);
         unwindTarget_ = clitCleanup;
-        unwindScopeDepth_ = disposeStack_.size();
+        // fix #9552 (§28.3 / §28.3.11 / §28.9 / §28.10, v0.360): the unwind
+        // SCOPE is NOT narrowed here.
+        //
+        // The cleanup block above is a NESTED unwind handler: it frees the
+        // partially built array and then re-raises into the ENCLOSING handler
+        // (`clitEnclosing`). It is NOT a scope-establishment point — nothing is
+        // pushed on `disposeStack_` for it — so it must not change
+        // `unwindScopeDepth_`. It used to (`unwindScopeDepth_ =
+        // disposeStack_.size()`), which made the pending check inside the
+        // element loop dispose NOTHING: `emitUnwindDisposals` discharges the
+        // scopes in `[unwindScopeDepth_, disposeStack_.size())`, and the
+        // narrowing emptied that range.
+        //
+        // That broke the try/catch lowering's own invariant (see
+        // LlvmBackend_Stmts.cpp, the try lowering, #2892): "control only
+        // reaches the catch dispatch by an EXCEPTION leaving the try body, and
+        // by then the body scope has already been unwind-disposed AT THE
+        // THROW SITE … and popped". With the narrowing it had NOT been, so the
+        // try body's locals were never discharged and each one leaked — the
+        // `g` / `s` of the issue's borrowed-element spellings.
+        //
+        // MEASURED on the base (r30-c1 @ d24a87262): `var g := lambda(x: int)
+        // => x * 7; var l: Array<(int) -> int> := [g, Boom()];` in a try —
+        // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200
+        // allocation(s)"; and the SAME program with the throw NOT inside a
+        // literal is clean, so the literal's narrowing is what loses the
+        // scope's discharge.
+        //
+        // THE OTHER NESTED-HANDLER SITES DO NOT NARROW EITHER: the `new`
+        // argument cleanup (`newArgUnwindCleanup`, LlvmBackend_Exprs2.cpp) and
+        // the #9516 closure-cell arming (`ClosureCellArm`,
+        // LlvmBackend_Disposal.cpp) both install `unwindTarget_` and leave
+        // `unwindScopeDepth_` alone. This site was the only one that narrowed,
+        // and it is the only one that lost a scope's discharge.
+        unwindScopeDepth_ = clitSavedDepth;
     }
     for (const auto& elemPtr : cl->elements) {
         if (!elemPtr) continue;
@@ -66265,18 +66391,9 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         // and its scope-end free releases each one (`null` is the null-safe
         // retain/release no-op). The `!nullable` gate was issue #9064 / #8485.
         {
-            bool litIsStrArr =
-                // fix #9100 / §3.6 rule 2 / §14.1 / §28.11 (v0.359): the
-                // literal's retain is the TAKE half of the pair (the local's
-                // scope-end free is the release half), so both halves read the
-                // SAME element type — the SUBSTITUTED one for the ARRAY family
-                // (the kind whose slot lifecycle is paired), the
-                // declaration-site one for the kinds whose removal path does
-                // not release (the STACK / QUEUE, issue #8453).
-                isStringElementSlotPaired(name, elemRef) &&
-                elementPolicyFor(elemRef, /*owning=*/false).cat ==
-                    ElementPolicy::Category::RuntimeManaged &&
-                (name == "Array" || name == "Stack" || name == "Queue");
+            // fix #9552: `litIsStrArr` / `litIsFnArr` are HOISTED above this
+            // loop (they are loop-invariant) so the TAKE the loop performs and
+            // the GIVE-BACK the throw edge performs read the same predicate.
             if (litIsStrArr && !isPlusOneStringProducer(elemPtr.get()))
                 emitStringRetain(ev);
             // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed
@@ -66289,7 +66406,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
             // (`Array`) — see `isFunctionSlotPairedCollectionName`.
             // fix-forward #9104: every array-backed head (an `IList<T>` /
             // `FrozenArray<T>.From` literal target included).
-            if (isFunctionElementSlotPaired(name, elemRef))
+            if (litIsFnArr)
                 emitFunctionElementSlotRetain(ev, elemPtr.get());
         }
         // fix #2771 (§8.6, §15.4, v0.240): BOX the element against the declared
