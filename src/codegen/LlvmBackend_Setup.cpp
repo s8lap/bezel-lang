@@ -50843,9 +50843,20 @@ void Emitter::collectClosureReleaseEligible(
     // fix #9551 (§22.3 / §28.3 / §28.9, v0.360): the sixth slot fact (see
     // `ClosureSlotPolicy::outArgSlotOwns`). POSITIONAL arguments only — the
     // shape in which the syntactic index is the PARAMETER index (a named
-    // argument anywhere in the call declines) — and a NON-nullable
-    // function-typed formal (a nullable local's overwrite has its own
-    // ownership model, so it keeps the base verdict: a leak at worst).
+    // argument anywhere in the call declines) — and a function-typed formal,
+    // NULLABLE or not.
+    //
+    // fix #9693 (§22.3 / §28.3 / §28.9, v0.360): the callee half
+    // (`closureRefParamOwnRulesAllow`, rule 1) admits a NULLABLE
+    // function-typed `out` formal, so its store takes the slot's own
+    // reference; this caller half declined `pt->nullable`, so no caller slot
+    // gave that reference back (MEASURED on r30-c1 69cb5b745, 200 passes:
+    // 16800 B / 600 allocations into an `out var` and into a nullable local,
+    // both leak-free before #9551). The two halves now ask the SAME question
+    // (`closureRefParamStoreDisciplineFires` / its imported twin), with no
+    // extra nullability conjunct on either side. Every release the caller
+    // arms is `bz_closure_release`, which is null-safe, so a recipient the
+    // callee left null is given back as a no-op.
     slotPolicy.outArgSlotOwns = [this](const ast::CallExpr& call,
                                        std::size_t ai) {
         if (!call.callee) return false;
@@ -50857,8 +50868,7 @@ void Emitter::collectClosureReleaseEligible(
         if (ai >= sema::formalParamCount(*ms)) return false;
         if (sema::formalParamModifier(*ms, ai) != "out") return false;
         const sema::TypeRef* pt = resolvedFormalType(ms, ai);
-        if (!pt || pt->kind != sema::TypeRef::Kind::Function || pt->nullable)
-            return false;
+        if (!pt || pt->kind != sema::TypeRef::Kind::Function) return false;
         return ctx_.isImported(ms) ? importedClosureRefParamStoreFires(ms, ai)
                                    : closureRefParamStoreDisciplineFires(ms, ai);
     };
@@ -51077,34 +51087,6 @@ void Emitter::collectClosureReleaseEligible(
                    isAwaitedClosureReturnCall(e);
         };
         for (auto& s : body) as.stmt(s.get());
-    }
-    // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): an `out var` closure
-    // recipient a firing callee store fills owns the reference that store
-    // took, and nothing released it: the recipient is no LocalDecl, so no
-    // candidate arm above ever sees it. Its scope-end release is armed
-    // (`closureOutVarReleaseEligible_`, read where the intro site lowers)
-    // iff the recipient never escapes — every read of it is a safe read, no
-    // capture, no return, no store, no bind, no non-firing by-reference
-    // pass, no reassignment. Anything else keeps the base verdict (the
-    // reference leaks: the safe direction). The verdict is rewritten for
-    // each intro site this body declares, and a nested lambda's own re-scan
-    // leaves the enclosing body's entries alone (distinct keys).
-    for (const ast::IdentifierExpr* id : outVarFills) {
-        const void* key = static_cast<const void*>(id);
-        closureOutVarReleaseEligible_.erase(key);
-        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
-        if (!loc) continue;
-        ClosureEscapeWalker ow{ctx_, key, &slotPolicy};
-        ow.targetSym = loc;
-        ow.outFillIsNotEscape = true;
-        ow.scrutineeBorrowMode = true;
-        for (auto& s : body) {
-            ow.stmt(s.get());
-            if (ow.escaped) break;
-        }
-        if (!ow.escaped && !ow.isCapturedCellSlot_ && !ow.isReturned_ &&
-            !ow.storedIntoSharedRefSlot_)
-            closureOutVarReleaseEligible_.insert(key);
     }
     // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): the ARM of a `case`
     // expression that carries a VALUE is either a borrowed read (a local /
@@ -51470,7 +51452,16 @@ void Emitter::collectClosureReleaseEligible(
                            (arrayReadAssignedLocals.count(
                                 static_cast<const void*>(s)) ||
                             producerAssignedLocals.count(
+                                static_cast<const void*>(s)) ||
+                            outFilledLocals.count(
                                 static_cast<const void*>(s)))) {
+                    // fix #9693 (§22.3 / §28.9, v0.360): a local a plain
+                    // `out` argument fills (`NBorrow(out g, b);` over a
+                    // nullable function-typed formal) is admitted too: the
+                    // callee's store took the slot's own reference
+                    // (outArgSlotOwns now admits a nullable formal), so the
+                    // slot owns what the call leaves in it and the
+                    // scope-end release gives it back — exactly once.
                     // fix #9598 (§28.9, §6.6, v0.360): a local some `:=` or
                     // compound `??=` assigns from a +1 PRODUCER (`g ??=
                     // lambda() => 2;`) is admitted too: the producer's +1
@@ -51713,8 +51704,10 @@ void Emitter::collectClosureReleaseEligible(
                     // fix #9551 (§22.3 / §28.9, v0.360): a call that fills
                     // the slot through a plain `out` argument whose callee
                     // store takes the slot's own reference populates it as
-                    // a reassignment does (see `outFilledLocals`). Not for
-                    // a nullable local: `outArgSlotOwns` declines those.
+                    // a reassignment does (see `outFilledLocals`). A
+                    // nullable local too, since fix #9693: the callee store
+                    // takes the slot's reference whatever the formal's
+                    // nullability, and the release is null-safe.
                     if (!reassigned && outFilledLocals.count(
                                            static_cast<const void*>(s)))
                         reassigned = true;
@@ -51931,6 +51924,76 @@ void Emitter::collectClosureReleaseEligible(
             }
         }
         for (const void* key : keptAliases) sourceSafeAliases.erase(key);
+    }
+
+    // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): an `out var` closure
+    // recipient a firing callee store fills owns the reference that store
+    // took, and nothing released it: the recipient is no LocalDecl, so no
+    // candidate arm above ever sees it. Its scope-end release is armed
+    // (`closureOutVarReleaseEligible_`, read where the intro site lowers)
+    // iff the recipient is never captured, never reassigned, and no site
+    // keeps a value of it without taking a reference of its own (fix #9693
+    // below: a bind or assignment into a closure local and a minting bare
+    // return are not such sites). Anything else keeps the base verdict (the
+    // reference leaks: the safe direction). The verdict is rewritten for
+    // each intro site this body declares, and a nested lambda's own re-scan
+    // leaves the enclosing body's entries alone (distinct keys).
+    for (const ast::IdentifierExpr* id : outVarFills) {
+        const void* key = static_cast<const void*>(id);
+        closureOutVarReleaseEligible_.erase(key);
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        if (!loc) continue;
+        ClosureEscapeWalker ow{ctx_, key, &slotPolicy};
+        ow.targetSym = loc;
+        ow.outFillIsNotEscape = true;
+        ow.scrutineeBorrowMode = true;
+        // fix #9693: a bind into an alias that takes its own reference
+        // (`var g := f;`, an owned alias the candidate scan above admits) is
+        // not an escape of the recipient's reference, unless that alias
+        // hands the value on to a site that keeps it without a reference
+        // (sourceSafeAliases, just computed — the reason this verdict now
+        // runs here, after the candidate scan, and not before it).
+        ow.ownedAliasDecls = &sourceSafeAliases;
+        // fix #9693 (§22.3 / §28.3 / §28.9, v0.360): the KEPT walk's
+        // question — "can a value of the recipient be kept by a site that
+        // takes NO reference of its own?" (`keptWithoutReference_`) — instead
+        // of "does it escape at all?". The recipient owns the reference the
+        // callee's store took; a site that takes a reference of its OWN (an
+        // assignment into a closure-typed local, which
+        // `lowerClosureLocalReassign` retains: `g := f;`) leaves that
+        // reference the recipient's to give back. Before this such a site
+        // read as an escape, so no scope-end release was armed and the
+        // reference leaked (#9693 shape D). The whole body is walked so every
+        // site is seen.
+        ow.walkWholeBody = true;
+        ow.closureLocalAssignTakesReference = true;
+        // fix #9693 shape C: a `return f;` of a NON-nullable function-typed
+        // recipient from a synchronous body whose declared return type is a
+        // function type — a method's, or a block-bodied lambda's — MINTS the
+        // caller's reference (the two plain return arms of lowerStmt: the
+        // recipient is no closure-local candidate, so
+        // `returnedClosureLocalOwnsPlusOne` answers false), so the
+        // recipient's own reference is still its to give back on that edge
+        // (lowerStmt keeps its release there: `retKeepsClosureRelease`). Any
+        // other venue (an `Object` return, an async body) keeps the base
+        // verdict (a leak at worst).
+        {
+            const sema::TypeRef* rt = loc->declType;
+            const sema::TypeRef* declRet =
+                currentReturnTypeNode_
+                    ? ctx_.resolvedType(*currentReturnTypeNode_)
+                    : currentLambdaReturnSemaTy_;
+            ow.ignoreBareReturn_ =
+                rt && rt->kind == sema::TypeRef::Kind::Function &&
+                !rt->nullable && isFnTy(declRet) && !asyncResultSemaType_;
+        }
+        for (auto& s : body) ow.stmt(s.get());
+        const bool keptOnlyWithReference =
+            !ow.keptWithoutReference_ && !ow.escapedDueToReassign;
+        if ((!ow.escaped || keptOnlyWithReference) &&
+            !ow.isCapturedCellSlot_ && !ow.isReturned_ &&
+            !ow.storedIntoSharedRefSlot_)
+            closureOutVarReleaseEligible_.insert(key);
     }
 
     // fix #8479: the candidates a `return` names bare (see the alias-source

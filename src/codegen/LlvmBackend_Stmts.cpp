@@ -5489,6 +5489,20 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         loc->decl &&
                         closureEscapingScopeEndRelease_.count(
                             static_cast<const void*>(loc->decl)) != 0;
+                    // fix #9693 (§22.3 / §28.9, v0.360): an `out var`
+                    // recipient whose scope-end release is armed although
+                    // the body returns it (`Borrow(out var f, src); return
+                    // f;`) is one the eligibility walk admitted ONLY because
+                    // this return mints the caller's reference (see
+                    // `ignoreBareReturn_` at the recipient's walk): the
+                    // recipient's own reference, the one the callee's store
+                    // took, is still its to give back on this edge. (A
+                    // LocalSymbol's `decl` for an `out var` is the intro
+                    // site's IdentifierExpr, the set's key.)
+                    if (loc->decl &&
+                        closureOutVarReleaseEligible_.count(
+                            static_cast<const void*>(loc->decl)))
+                        retKeepsClosureRelease = true;
                 }
             }
             // fix #7537 (§15.3 *Return* + *Parameter passing*, §28.1 clause 1,
