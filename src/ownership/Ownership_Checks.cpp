@@ -1886,6 +1886,12 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
         for (const auto& k : cl->keys)
             if (k) recordMovesIn(*k);
+        // fix #9701 (§28.3.7, §28.8, v0.360): a literal element is a transfer
+        // position, so `[move b]` over a borrow-state local hands the value
+        // its real owner still disposes to the literal. Checked BEFORE the
+        // element's move is recorded (the predicate reads the BORROWED state).
+        for (const auto& el : cl->elements)
+            if (el) checkMoveOfBorrowAsLiteralElement(*el);
         for (const auto& el : cl->elements)
             if (el) recordMovesIn(*el);
         return;
@@ -19460,6 +19466,8 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
             // // per §28.3, §28.6
             if (!st.disposeAliasSource && o.disposeAliasSource)
                 st.disposeAliasSource = o.disposeAliasSource;
+            // fix #9701: same asymmetric OR for the element-read borrow fact.
+            if (o.elementReadBorrow) st.elementReadBorrow = true;
             // fix #4246 (§28.3 / §28.6, v0.298): AND (not OR, and not the
             // implicit "keep `st`'s side" this same-state branch otherwise
             // does for every field it does not name) the sticky

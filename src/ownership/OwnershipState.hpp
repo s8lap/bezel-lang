@@ -91,6 +91,17 @@ struct LocalOwnership {
     // radius this fix does not take on; a separate field keeps the change
     // exactly as narrow as the bug it fixes.
     sema::Symbol* disposeAliasSource = nullptr;
+    // fix #9701 (§28.3.7, §28.3 *Indexer access*, §28.8, §28.11, v0.360):
+    // true when this local is BORROWED and was bound from an ELEMENT READ
+    // (`var b := xs[0];`, `var b := dict[k];`) of a class/interface-typed
+    // slot: an element borrow, whose owner is the collection. An element read
+    // names no owner SYMBOL the way `disposeAliasSource` does (the collection
+    // is a projection, not a bare local), so this is the positive
+    // classification the `move`-of-a-borrow rejection reads alongside it
+    // (`moveMarkerBorrowOperand`). Kept a dedicated bool rather than widening
+    // `disposeAliasSource` so the §28.6 `Dispose()`-through-an-alias
+    // diagnostics and every other consumer of that field are unchanged.
+    bool elementReadBorrow = false;
     // fix #7092 (§28.3 "Ownership state of locals" / §15.4 / §28.6,
     // v0.340): true when this local's CURRENT value is an OWNED collection
     // LITERAL — §28.3's producers row: "Collection literal (`[1, 2, 3]`)

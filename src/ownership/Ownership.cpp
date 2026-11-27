@@ -9584,7 +9584,7 @@ const ast::IdentifierExpr* moveMarkerBorrowOperand(
     //     `Dispose()` through such an alias, and §28.3.7 / §28.8.1 reject a
     //     `move` marker on it — "the marker asserts an ownership transfer,
     //     and a local holding a borrow carries no obligation to transfer".
-    if (!st->disposeAliasSource) return nullptr;
+    if (!st->disposeAliasSource && !st->elementReadBorrow) return nullptr;
     // (3) … and is not a MOVE-ONLY VALUE TYPE, whose `move` is a sanctioned
     // transfer (§15.3 / §35.4).
     const sema::TypeRef* t = ctx.exprType(*id);
@@ -9755,6 +9755,36 @@ bool enumeratorFamilyRhsIsBorrow(const ast::Expr& rhs, sema::SemaContext& ctx,
 }
 
 }  // namespace
+
+// fix #9701 (§28.3.7, §28.3 *Indexer access*, §28.8, §28.11, v0.360). §28.3's
+// producers table: "Indexer access `coll[i]` | Borrowed (source: `coll`)". A
+// local bound from an element read of a class/interface-typed slot is an
+// element borrow (§28.11 *No element-borrow disposal*) — the collection owns
+// the element — so `var c := move b;` over it is §28.3.7's "`b` is a borrow;
+// there is nothing to transfer". The ownership pass records no owner SYMBOL
+// for it (`disposeAliasSource` names a bare local / owned field), so
+// `moveMarkerBorrowOperand` let it fall through and the element was handed to
+// a second owner. The slot type gate is the one the owned-sink classifier uses
+// for the same read (`isBorrowableOwnedSinkType`), so a value-typed element
+// (`int`, a record) — a copy, never a borrow — is not flagged. A range slice
+// `arr[r]` is a fresh owned `Array<T>` (producerState Owned) and is excluded.
+bool MethodOwnership::initIsElementReadBorrow(const ast::Expr& init) const {
+    const auto* ix =
+        dynamic_cast<const ast::IndexExpr*>(peelForceUnwraps(&init));
+    if (!ix) return false;
+    if (common::isBuiltinArrayRangeSliceIndex(*ix, ctx_)) return false;
+    return isBorrowableOwnedSinkType(ctx_.exprType(*ix));
+}
+
+void MethodOwnership::checkMoveOfBorrowAsLiteralElement(const ast::Expr& el) {
+    if (const ast::IdentifierExpr* mid = moveMarkerBorrowOperand(
+            el, ctx_,
+            [&](const ast::IdentifierExpr& id) -> const LocalOwnership* {
+                return lookupStateFor(id);
+            }))
+        reportOnce(Severity::Error, mid->span.begin,
+                   moveNotAdmittedOnBorrowMessage(*mid));
+}
 
 void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                                       bool fromLambdaBody) {
@@ -10397,6 +10427,10 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                 // it was taken at — §28.11 scopes the `RemoveAt(i)` leg to "the
                 // borrow was taken as `coll[i]` with the same index expression —
                 // a constant, or a local read not reassigned between".
+                // fix #9701 (§28.3.7, §28.8, §28.11, v0.360): the positive
+                // element-borrow classification `move b` is rejected on.
+                states_[lsym].elementReadBorrow =
+                    initIsElementReadBorrow(*ld.initializer);
                 if (auto* ix = dynamic_cast<const ast::IndexExpr*>(ld.initializer.get())) {
                     if (ix->target) {
                         if (const ast::IdentifierExpr* targetId =
@@ -12919,6 +12953,8 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // fix #4236: mirror the reset/set above for disposeAliasSource.
             st.disposeAliasSource =
                 (aliasSrc && aliasSrc != sym) ? aliasSrc : nullptr;
+            // fix #9701: mirror for the element-read borrow classification.
+            st.elementReadBorrow = initIsElementReadBorrow(*as.value);
             // fix #7092 (§28.3, §15.4, §28.6, v0.340): re-derive the
             // "this local's current value is an OWNED collection LITERAL"
             // fact on every reassignment — SET when the RHS is a collection

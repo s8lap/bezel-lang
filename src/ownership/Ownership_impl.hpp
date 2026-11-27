@@ -3485,6 +3485,19 @@ private:
     // classification.
     static bool isBorrowableOwnedSinkType(const sema::TypeRef* rt);
 
+    // fix #9701 (§28.3.7, §28.3 *Indexer access*, §28.8, §28.11, v0.360):
+    // `init` (every `!` layer peeled, §17.8) is an ELEMENT READ `coll[i]`
+    // whose slot is a class/interface-typed heap object: the value a local
+    // bound from it BORROWS from the collection. Defined in Ownership.cpp.
+    bool initIsElementReadBorrow(const ast::Expr& init) const;
+
+    // fix #9701: a `move` marker written as a COLLECTION-LITERAL ELEMENT
+    // (`[move b]`) over a borrow-state local is not admitted — the literal
+    // element is a transfer position (§28.3.7), and the borrow has nothing to
+    // transfer. Reports with `moveNotAdmittedOnBorrowMessage` through
+    // `reportOnce`. Defined in Ownership.cpp, beside `moveMarkerBorrowOperand`.
+    void checkMoveOfBorrowAsLiteralElement(const ast::Expr& element);
+
     // §28.3 borrow-escape gate: true when the returned expression could
     // be a borrow aliasing into its identifier root (so it must be checked
     // against `using var` scope). False when the returned value is a
