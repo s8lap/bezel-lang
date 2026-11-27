@@ -22288,6 +22288,28 @@ struct ValueParamEscapeWalker {
     // receiver-non-escaping (`Emitter::isCalleeValueReceiverNonEscaping`,
     // the same walk, recursively)? Unset answers "escapes".
     std::function<bool(const sema::MethodSymbol*)> receiverMethodNonEscaping;
+    // fix #9542 (§27.6 / §28.9 / §9 "Value receivers are borrows", v0.360):
+    // the BY-VALUE PARAMETER mode's (and the caller-local mode's) verdict on
+    // a §27.6 reference `p.M` over the tracked value — may INVOKING it leave
+    // an unowned alias of the captured payload behind
+    // (`Emitter::isValueShapedMRefInvocationDisciplined`: the result test and
+    // the named method's own body)? Unset answers "it may" — an ESCAPE.
+    std::function<bool(const sema::MethodSymbol*, const sema::TypeRef*)>
+        mrefInvocationDisciplined;
+    // fix #9542 (§27.6 / §28.9, v0.360): the RECEIVER mode run for the NAMED
+    // METHOD of a §27.6 reference that is INVOKED — the body runs against the
+    // CAPTURED copy, which the capture cell keeps alive for the whole
+    // invocation (its own +1, #9442). Two readings differ from the plain
+    // receiver mode (which gates a member CALL's receiver-taint and is left
+    // as it was):
+    //   * a `case` over the receiver reads its discriminant and tracks the
+    //     arms' payload bindings, exactly as the parameter mode does (#9588);
+    //   * when the method's declared result is a non-null `string`
+    //     (`returnsMintedString`), its top-level RETURNED value is a string
+    //     read: the `return` mints +1 (#429 / #2196), so a returned string
+    //     storage read hands the invoker a reference of its own, not an alias.
+    bool mrefInvocationMode = false;
+    bool returnsMintedString = false;
     // fix #9588 (§19.3 *Case patterns* / §25 / §28.9 *Runtime-managed types*,
     // v0.360): the locals the `case` arm being walked binds from the tracked
     // value's PAYLOAD. A case-arm binding extracts the payload field RAW — no
@@ -22445,11 +22467,8 @@ struct ValueParamEscapeWalker {
                 ms = nullptr;
         }
         if (!ms) return false;
-        const sema::TypeRef* fn = ctx.exprType(*e);
-        if (!fn || fn->kind != sema::TypeRef::Kind::Function) return false;
-        const sema::TypeRef* r = fn->funcReturn;
-        if (!(!r || r->kind == sema::TypeRef::Kind::Unit || isScalar(r) ||
-              (isString(r) && !r->nullable)))
+        // fix #9542: the ONE result test (LlvmBackend_ValueShapedMRef.hpp).
+        if (!valueShapedMRefResultCarriesNoAlias(ctx.exprType(*e)))
             return false;
         return receiverMethodNonEscaping && receiverMethodNonEscaping(ms);
     }
@@ -22493,6 +22512,31 @@ struct ValueParamEscapeWalker {
             return;
         expr(e);
     }
+    // fix #9542 (§27.6 / §28.9, v0.360): the value the walked member RETURNS
+    // (a top-level `return`, or the expression body). In the invoked-
+    // reference mode (`mrefInvocationMode`) of a member whose declared result
+    // is a non-null `string`, the `return` mints +1 (#429 / #2196), so a
+    // returned string storage read of the receiver — the bare `Name` or
+    // `this.Name` — hands the invoker its own reference, and any other string
+    // expression is walked as a string read (`stringReadPos`). Everywhere
+    // else this is `valueOut`.
+    void returnValue(const ast::Expr* e) {
+        if (mrefInvocationMode && returnsMintedString && trackReceiver &&
+            lambdaDepth == 0 && receiverLambdaNest == 0 && e) {
+            if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+                if (isTarget(m->target.get())) {
+                    sema::Symbol* sym = ctx.exprSymbol(*m);
+                    bool storage =
+                        dynamic_cast<sema::FieldSymbol*>(sym) != nullptr ||
+                        (sym && sema::isAutoPropertyStorageSymbol(sym, ctx));
+                    if (storage && isString(ctx.exprType(*m))) return;
+                }
+            }
+            stringReadPos(e);
+            return;
+        }
+        valueOut(e);
+    }
     // fix #9612 (§27.6 / §27.5 / §28.9 / §9 "Value receivers are borrows",
     // v0.360): the nesting depth of the RECEIVER-mode LAMBDA bodies the walk
     // is inside. A lambda formed over the receiver is walked at
@@ -22530,11 +22574,8 @@ struct ValueParamEscapeWalker {
     bool receiverLambdaDisciplined(const ast::LambdaExpr& lam) const {
         if (receiverLambdaNest != 0 || lambdaDepth != 0 || lam.isAsync)
             return false;
-        const sema::TypeRef* fn = ctx.exprType(lam);
-        if (!fn || fn->kind != sema::TypeRef::Kind::Function) return false;
-        const sema::TypeRef* r = fn->funcReturn;
-        return !r || r->kind == sema::TypeRef::Kind::Unit || isScalar(r) ||
-               (isString(r) && !r->nullable);
+        // fix #9542: the ONE result test (LlvmBackend_ValueShapedMRef.hpp).
+        return valueShapedMRefResultCarriesNoAlias(ctx.exprType(lam));
     }
     // fix-forward 2 #9492: a function-typed local's declaration — no
     // annotation (the initializer's type is inferred) or a function-type
@@ -22639,7 +22680,14 @@ struct ValueParamEscapeWalker {
         // (the #9492 family), and the receiver's payload ownership is the
         // #1747 taint — a separate decision, not this fix's. This fix is the
         // by-value PARAMETER's (and the caller's record local's) case.
-        const bool overTarget = !trackReceiver && isTarget(scrutinee);
+        //
+        // fix #9542 (§27.6 / §19.3 / §28.9, v0.360): the INVOKED-REFERENCE
+        // reading of the receiver mode (`mrefInvocationMode`) is the
+        // parameter mode's: the body runs against the CAPTURED copy, which
+        // the capture cell holds its own +1 on for the whole invocation, so
+        // the receiver is a by-value value exactly as a parameter is.
+        const bool overTarget =
+            (!trackReceiver || mrefInvocationMode) && isTarget(scrutinee);
         if (!overTarget) expr(scrutinee);
         const std::size_t saved = payloadAliases.size();
         for (auto& arm : arms) {
@@ -22753,9 +22801,27 @@ struct ValueParamEscapeWalker {
             // be invoked and the invocation hands back a raw copy of the
             // captured receiver, so the walk falls through to the receiver
             // (`this`): an ESCAPE.
+            //
+            // fix #9542 (§27.6 / §28.9 / §9 "Value receivers are borrows",
+            // v0.360): the capture is disciplined, but INVOKING the reference
+            // is a second channel. It runs the named method with `this` bound
+            // to the CAPTURED copy, and a method that returns its receiver
+            // (`Dup(): N => this`), a value-shaped field of it, or stores
+            // `this` somewhere longer-lived hands back or leaves behind a RAW
+            // copy of the captured payload — the caller's payload — which
+            // dangles once the cell and the caller's value are both released
+            // (a heap-use-after-free in the caller). So the reference is
+            // admitted only when invoking it can do neither
+            // (`mrefInvocationDisciplined`); otherwise the walk falls through
+            // to the parameter read below: an ESCAPE, the leak direction.
             if (!inCallCallee && !trackReceiver &&
-                isTarget(m->target.get()) && isValueShapedMethodRef(m))
-                return;
+                isTarget(m->target.get()) && isValueShapedMethodRef(m)) {
+                auto* ms =
+                    dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*m));
+                if (mrefInvocationDisciplined &&
+                    mrefInvocationDisciplined(ms, ctx.exprType(*m)))
+                    return;
+            }
             // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY
             // mode's FIELD READ — `fe.Key` / `fe.Value` on a
             // `DictionaryEntry<string,V>` PARAMETER. A read of the entry's
@@ -23046,7 +23112,9 @@ struct ValueParamEscapeWalker {
             return;
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
-            if (trackReceiver) valueOut(r->value.get());
+            // fix #9542: `returnValue` is `valueOut` outside the invoked-
+            // reference mode.
+            if (trackReceiver) returnValue(r->value.get());
             else expr(r->value.get());
             return;
         }
@@ -23292,6 +23360,13 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         ValueParamEscapeWalker w{ctx_, p.type.get(), captures, synth, onward,
                                  opOnward};
         w.dictEntryMode = dictEntryParam;
+        // fix #9542 (§27.6 / §28.9, v0.360): a §27.6 reference over the
+        // parameter is admitted only when invoking it leaves no unowned alias
+        // of the captured payload behind.
+        w.mrefInvocationDisciplined = [this](const sema::MethodSymbol* m,
+                                             const sema::TypeRef* refType) {
+            return isValueShapedMRefInvocationDisciplined(m, refType);
+        };
         if (bodyKind == ast::MethodBodyKind::Expression)
             w.expr(exprBody);
         else if (bodyKind == ast::MethodBodyKind::Block)
@@ -23336,9 +23411,47 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
 // the same walker, the same rules, the target being the member's implicit
 // receiver instead of a parameter. Cached per callee.
 bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
+    return valueReceiverWalk(ms, /*mrefInvocation=*/false);
+}
+
+// fix #9542 (§27.6 / §28.9 / §9 "Value receivers are borrows", v0.360): may
+// INVOKING a §27.6 reference over a value-shaped receiver — `n.M` / `p.M`, of
+// function type `refType`, `M` the method `ms` — leave an UNOWNED alias of the
+// captured payload behind?
+//
+// THE TWO CHANNELS. The reference's capture is disciplined (its own +1, the
+// cell's env disposer — #9442), but invoking it runs `M` with `this` bound to
+// the CAPTURED copy (§9: a borrow of it), and that copy's payload IS the
+// receiver's (§28.9: a by-copy capture of a value shares its runtime-managed
+// references). So:
+//   * the RESULT must carry no alias of it
+//     (`valueShapedMRefResultCarriesNoAlias`: unit, a scalar or a non-null
+//     `string`). `Dup(): N => this` returns a raw copy of the captured
+//     receiver: kept past the cell and the receiver, it dangles — the
+//     heap-use-after-free of issue #9542;
+//   * `M`'s BODY must leave none behind: `Stash(h: Holder): () => h._n :=
+//     this` stores a raw copy of it into a longer-lived object (the
+//     r43-rev-c102-9492-ff2 review's s1e probe, the same use-after-free).
+//     The body is walked in the receiver mode's INVOKED-REFERENCE reading
+//     (`ValueParamEscapeWalker::mrefInvocationMode`).
+//
+// "Yes, it may" is the leak direction: the caller's record local or by-value
+// parameter is then an escape, and its payload stays with the caller.
+bool Emitter::isValueShapedMRefInvocationDisciplined(
+        const sema::MethodSymbol* ms, const sema::TypeRef* refType) {
+    if (!valueShapedMRefResultCarriesNoAlias(refType)) return false;
+    return valueReceiverWalk(ms, /*mrefInvocation=*/true);
+}
+
+// fix #9542: the ONE receiver-mode walk behind both verdicts above, cached
+// per (callee, reading).
+bool Emitter::valueReceiverWalk(const sema::MethodSymbol* ms,
+                                bool mrefInvocation) {
     if (!ms || ctx_.isImported(ms)) return false;
-    auto it = calleeValueReceiverEscape_.find(ms);
-    if (it != calleeValueReceiverEscape_.end()) return it->second;
+    auto& cache = mrefInvocation ? calleeMRefInvocationEscape_
+                                 : calleeValueReceiverEscape_;
+    auto it = cache.find(ms);
+    if (it != cache.end()) return it->second;
     // fix-forward 3 #9492: the walk recurses through the NAMED METHOD of a
     // §27.6 reference over the receiver (`receiverMethodNonEscaping` below).
     // A cycle back to a callee still being analysed reads the seed
@@ -23347,7 +23460,7 @@ bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
     constexpr int kMaxReceiverWalkDepth = 8;
     thread_local int receiverWalkDepth = 0;
     if (receiverWalkDepth >= kMaxReceiverWalkDepth) return false;
-    calleeValueReceiverEscape_[ms];  // seed: the receiver escapes
+    cache[ms];  // seed: the receiver escapes
     bool ok = false;
     // SEAM-ACCESSOR: local-path cast — `ctx_.isImported(ms)` returns early
     // above; the method BODY is read, which no symbol carries, so an imported
@@ -23379,11 +23492,27 @@ bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
             w.receiverMethodNonEscaping = [this](const sema::MethodSymbol* m) {
                 return isCalleeValueReceiverNonEscaping(m);
             };
+            // fix #9542: the INVOKED-REFERENCE reading (see the walker's
+            // `mrefInvocationMode`). A nested reference's named method keeps
+            // the strict verdict above.
+            if (mrefInvocation) {
+                w.mrefInvocationMode = true;
+                const sema::TypeRef* declRet =
+                    md->returnType ? ctx_.resolvedType(*md->returnType)
+                                   : nullptr;
+                w.returnsMintedString =
+                    declRet &&
+                    declRet->kind == sema::TypeRef::Kind::Primitive &&
+                    declRet->primitive == sema::PrimitiveType::String &&
+                    !declRet->nullable;
+            }
             ++receiverWalkDepth;
             if (md->bodyKind == ast::MethodBodyKind::Expression) {
                 // fix-forward 2 #9492: the expression body is the value the
                 // member returns — a direct-read position (`valueOut`).
-                w.valueOut(md->exprBody.get());
+                // fix #9542: `returnValue` is `valueOut` outside the
+                // invoked-reference reading.
+                w.returnValue(md->exprBody.get());
             } else if (md->bodyKind == ast::MethodBodyKind::Block) {
                 for (auto& s : md->stmts) w.stmt(s.get());
             } else {
@@ -23393,7 +23522,7 @@ bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms) {
             ok = !refused && !w.escaped;
         }
     }
-    calleeValueReceiverEscape_[ms] = ok;
+    cache[ms] = ok;
     return ok;
 }
 
@@ -23588,6 +23717,12 @@ bool Emitter::recordLocalStrictlyCallBounded(
                                  return userOperatorOperandNonEscaping(opm, i);
                              }};
     w.targetLocalDecl = ld;
+    // fix #9542 (§27.6 / §28.9, v0.360): the same §27.6 reference rule as the
+    // parameter mode.
+    w.mrefInvocationDisciplined = [this](const sema::MethodSymbol* m,
+                                         const sema::TypeRef* refType) {
+        return isValueShapedMRefInvocationDisciplined(m, refType);
+    };
     for (auto& s : body) {
         w.stmt(s.get());
         if (w.escaped) return false;

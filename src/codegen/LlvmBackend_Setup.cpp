@@ -36969,6 +36969,15 @@ struct StringEscapeWalker {
     // armed.
     const std::function<bool(const sema::MethodSymbol*)>*
         valueReceiverNonEscaping = nullptr;
+    // fix #9542 (§27.6 / §28.9 / §9 "Value receivers are borrows", v0.360):
+    // OPT-IN hook for the §27.6 METHOD-REFERENCE admission over the tracked
+    // value-shaped local — the Emitter's
+    // `isValueShapedMRefInvocationDisciplined`: may INVOKING the reference
+    // (method, function type) leave an unowned alias of the captured payload
+    // behind? Unset answers "it may" (the receiver-taint stands).
+    const std::function<bool(const sema::MethodSymbol*,
+                             const sema::TypeRef*)>*
+        valueShapedMRefDisciplined = nullptr;
     // fix #9442 (§27.6 / §28.9 / §28.3, v0.360): OPT-IN gate for the
     // VALUE-LIKE CHOICE walk's by-value argument pass (the relaxation in
     // walkCallArgs below). Set ONLY by `valueLikeChoiceOwnerFixpoint` — the
@@ -39682,9 +39691,26 @@ struct StringEscapeWalker {
             // whole value into a longer-lived location — the #1747 rule, which
             // stays. `inCallCallee` is what tells the two apart (the callee of
             // a call is walked with the flag set).
+            //
+            // fix #9542 (§27.6 / §28.9 / §9 "Value receivers are borrows",
+            // v0.360): the capture is disciplined, but INVOKING the reference
+            // runs the method with `this` bound to the CAPTURED copy, whose
+            // payload is the local's. A method returning its receiver (`Dup():
+            // N => this`) or a value-shaped field of it hands the invoker a
+            // RAW copy of that payload, and one storing `this` into a
+            // longer-lived object leaves one behind: once the cell and the
+            // local are both released it dangles (the heap-use-after-free of
+            // issue #9542). So the read is SAFE only when invoking the
+            // reference can do neither (`valueShapedMRefDisciplined`);
+            // otherwise the #1747 receiver-taint below withholds the local's
+            // release — the leak direction, as for the CALL spelling.
             const bool valueShapedRef =
                 recordFieldReleaseMode && !inCallCallee &&
-                isTargetIdent(m->target.get()) && isValueShapedMethodRef(m);
+                isTargetIdent(m->target.get()) && isValueShapedMethodRef(m) &&
+                valueShapedMRefDisciplined &&
+                (*valueShapedMRefDisciplined)(
+                    dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*m)),
+                    ctx.exprType(*m));
             // fix #9492 (§27.6 / §28.9, v0.360): was this member access the
             // CALLEE of a call? The flag tells the receiver-taint below the
             // two spellings apart: a method REFERENCE (value position) is the
@@ -40527,6 +40553,7 @@ struct StringEscapeWalker {
                 // travels with the walk (the copy is walked by the same
                 // rules).
                 w2.valueReceiverNonEscaping = valueReceiverNonEscaping;
+                w2.valueShapedMRefDisciplined = valueShapedMRefDisciplined;  // fix #9542
                 // fix #7804 (§15.1.2 / §26.2, v0.353): the copy is of the
                 // SAME KIND as the tracked local — propagate the INLINE-ARRAY
                 // member-read relaxation to it.
@@ -40686,6 +40713,7 @@ struct StringEscapeWalker {
                 // travels with the walk (the copy is walked by the same
                 // rules).
                 w2.valueReceiverNonEscaping = valueReceiverNonEscaping;
+                w2.valueShapedMRefDisciplined = valueShapedMRefDisciplined;  // fix #9542
                 // fix #7804 (§15.1.2 / §26.2, v0.353): the INLINE-ARRAY
                 // member-read relaxation, propagated to the copy.
                 w2.inlineArrayReleaseMode = inlineArrayReleaseMode;
@@ -55673,6 +55701,14 @@ void Emitter::collectRecordCallResultReleaseEligible(
         valueReceiver = [this](const sema::MethodSymbol* ms) {
             return isCalleeValueReceiverNonEscaping(ms);
         };
+    // fix #9542 (§27.6 / §28.9, v0.360): may INVOKING a §27.6 reference over
+    // the tracked local leave an unowned alias of the captured payload
+    // behind? (See the walker's MemberAccessExpr arm.)
+    const std::function<bool(const sema::MethodSymbol*, const sema::TypeRef*)>
+        valueShapedMRef = [this](const sema::MethodSymbol* ms,
+                                 const sema::TypeRef* refType) {
+            return isValueShapedMRefInvocationDisciplined(ms, refType);
+        };
 
     // fix #9368 (§25 / §28.3 / §28.9, v0.360): the OPERATOR spelling of the
     // by-value argument relaxation above. §25 declares an operator overload a
@@ -55723,6 +55759,9 @@ void Emitter::collectRecordCallResultReleaseEligible(
         // runtime-managed payload behind is a SAFE read, so the receiver's own
         // scope-end release stays armed (the leak of issue #9492).
         w.valueReceiverNonEscaping = &valueReceiver;
+        // fix #9542 (§27.6 / §28.9, v0.360): the §27.6 method-reference
+        // admission's hook (see the walker's MemberAccessExpr arm).
+        w.valueShapedMRefDisciplined = &valueShapedMRef;
         // fix #4266: arm the declare-then-assign exclusion ONLY for a
         // candidate admitted via that path — a map-lookup miss for the
         // ordinary `var p := <call>;` candidates leaves this null, so

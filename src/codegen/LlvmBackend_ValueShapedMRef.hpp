@@ -129,6 +129,38 @@ inline bool isValueShapedMethodSymbol(const sema::MethodSymbol* ms,
 }
 
 
+// fix #9542 (§27.6 / §28.9 / §9 "Value receivers are borrows", v0.360): does
+// INVOKING a §27.6 reference of function type `fnType` hand back NO alias of
+// the payload its capture holds?
+//
+// Invoking the reference runs the named method with `this` bound to the
+// CAPTURED copy (§9: a borrow of it). A result that is unit, a scalar or a
+// non-null `string` carries no alias of that payload (a returned `string`
+// carries its own reference: the method's `return` mints +1, #429 / #2196).
+// A value-shaped or reference-typed result — `Dup(): N => this`, a record
+// field of the receiver — is a RAW copy of the captured payload (§28.9: the
+// copy mints no reference of its own), which IS the receiver's payload: once
+// the capture cell and the receiver are both released, whoever kept the
+// result holds an unowned alias — the heap-use-after-free of issue #9542.
+//
+// The ONE result test, read by every escape analysis that admits a §27.6
+// reference or a lambda over a value-shaped receiver (the receiver, the
+// by-value parameter and the caller's record local), so they cannot drift.
+inline bool valueShapedMRefResultCarriesNoAlias(const sema::TypeRef* fnType) {
+    if (!fnType || fnType->kind != sema::TypeRef::Kind::Function) return false;
+    const sema::TypeRef* r = fnType->funcReturn;
+    if (!r || r->kind == sema::TypeRef::Kind::Unit) return true;
+    if (r->kind == sema::TypeRef::Kind::Primitive) {
+        if (r->primitive == sema::PrimitiveType::String) return !r->nullable;
+        return r->primitive != sema::PrimitiveType::None &&
+               r->primitive != sema::PrimitiveType::Object;
+    }
+    // An ENUM is a scalar: it carries no runtime-managed payload.
+    return r->kind == sema::TypeRef::Kind::Named && r->declaration &&
+           r->declaration->kind == ast::TypeDeclKind::Enum;
+}
+
+
 // fix #9483 (§22.6, v0.360): the NON-NULLABLE form of a receiver's type —
 // the type a §7.4-narrowed read is OF (§22.6: "a read of a binding §7.4 has
 // narrowed non-null is of its non-nullable type"). It is the form the

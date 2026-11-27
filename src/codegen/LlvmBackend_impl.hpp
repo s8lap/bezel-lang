@@ -14611,6 +14611,17 @@ private:
     bool isCalleeValueReceiverNonEscaping(const sema::MethodSymbol* ms);
     std::unordered_map<const sema::MethodSymbol*, bool>
         calleeValueReceiverEscape_;
+    // fix #9542 (§27.6 / §28.9, v0.360): may INVOKING a §27.6 reference over
+    // a value-shaped receiver (method `ms`, function type `refType`) leave an
+    // unowned alias of the captured payload behind — through its result or
+    // through the method's body? The by-value parameter and the caller's
+    // record local admit the reference only when it cannot. Both verdicts
+    // share `valueReceiverWalk`, cached per reading.
+    bool isValueShapedMRefInvocationDisciplined(const sema::MethodSymbol* ms,
+                                                const sema::TypeRef* refType);
+    bool valueReceiverWalk(const sema::MethodSymbol* ms, bool mrefInvocation);
+    std::unordered_map<const sema::MethodSymbol*, bool>
+        calleeMRefInvocationEscape_;
     // fix #5855 (§9.1 / §9.2, v0.357): a record's SYNTHESIZED `Equals(other)`
     // / `GetHashCode()` on a non-nullable, non-generic record value, with a
     // same-typed plain argument — neither operand is kept or boxed.
