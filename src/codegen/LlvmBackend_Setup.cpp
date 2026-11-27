@@ -24863,6 +24863,12 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                     liEl->primitive == sema::PrimitiveType::String &&
                     cp.cat == ElementPolicy::Category::RuntimeManaged)
                     d.collectionElemDisposer = stringElementReleaseThunk();
+                // fix #9616 / §28.11 / §28.9 (v0.360): the FUNCTION-typed twin,
+                // keyed on the RUNTIME slot (the same predicate the take and the
+                // temporary reclaim read), see the sync sibling below.
+                if (!d.collectionElemDisposer && !ifaceIsOwning &&
+                    isFunctionElementSlotPaired(liTy, liEl))
+                    d.collectionElemDisposer = functionElementReleaseThunk();
                 d.collArrayDynamicFree = !d.collectionElemDisposer && !ifaceIsOwning;
                 disposeStack_.back().push_back(d);
                 isAwaitCollection = true;
@@ -25934,6 +25940,20 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                 liEl->primitive == sema::PrimitiveType::String &&
                 cp.cat == ElementPolicy::Category::RuntimeManaged)
             d.collectionElemDisposer = stringElementReleaseThunk();
+        // fix #9616 / §28.11 / §28.9 (v0.360): the FUNCTION-typed twin. A
+        // function element is the same §28.11 *runtime-managed reference* row
+        // as `string`: the array-backed slot co-owns ONE reference (the take
+        // is the store), and the collection's free gives it back. The pair is
+        // a property of the RUNTIME slot, not of the static head's spelling
+        // (#9104), so the borrowing list-interface views are in
+        // `isFunctionSlotPairedCollectionName` and the `Array<Fn>` branch
+        // below installs the very same thunk; without this the view's
+        // scope-end free (`bz_array_free_dynamic`) strands the slot's
+        // reference and the closure cell outlives the collection. The
+        // temporary twin is #9601.
+        if (!d.collectionElemDisposer && !ifaceIsOwning &&
+            isFunctionElementSlotPaired(liTy, liEl))
+            d.collectionElemDisposer = functionElementReleaseThunk();
         // Dynamic-free fallback: a borrowing list interface typed local whose
         // element policy yielded no static disposer — defer to the disposer
         // the owning backing stamped into its bz_array_t header at
