@@ -54,16 +54,14 @@
 //      over-release abort, exit 134); GREEN with the fix. This row is the
 //      issue's shape minus the source replacement — the callee-side store is
 //      what the whole fix is.
-//   3. BOUNDARY CONTROL: the STRING twin of the same store (`ref s: string`,
-//      #2321) — GREEN on r30-c1 and with the fix; it pins that the closure
-//      family now behaves like the string family it was missing.
+//   3. (string-twin control moved to corpus-candidates: base-green, over the cap)
 //   4. BOUNDARY CONTROL: the SUMMARISED callee (a body of nothing but
 //      `x := p.G` stores) — GREEN on r30-c1 and with the fix; it pins that
 //      the caller-side transfer still owns that shape (the callee-side store
 //      stands down, so no reference is counted twice).
 //
-//   5-12. fix-forward #9457 (second): the FORWARDED `ref` formal — see the
-//      block above row 5's program.
+//   6, 12. fix-forward #9457 (second): the FORWARDED `ref` formal — see the
+//      block above row 6's program.
 //
 // The `out` spelling of the same store is NOT here: the `out` recipient's
 // discharge (the caller's slot taking ownership of the value the callee
@@ -166,27 +164,6 @@ public class Program
 end Program;
 )BZL";
 
-// BOUNDARY CONTROL: the STRING twin of the same store (#2321's
-// `lowerStringRefParamStore`) — the closure family was MISSING its twin, so
-// this row pins that the two now agree.
-const char* kStringControl = R"BZL(
-module M;
-import System;
-public class Program
-  public static method Bump(ref s: string, t: string) s := s + t; end Bump;
-  public static method Main(): int
-    var n := 0;
-    for var i in 0 ..< 200 do
-      var s := "a";
-      Bump(ref s, "b");
-      n := n + s.Length;
-    end for;
-    Console.WriteLine(n);
-    return 0;
-  end Main;
-end Program;
-)BZL";
-
 // BOUNDARY CONTROL: the SUMMARISED callee — the shape the CALLER-side
 // transfer (#9249) owns. The callee-side store stands down for it, so the
 // caller's slot still takes its reference exactly once (no leak, no
@@ -238,21 +215,15 @@ end Program;
 // (`buildClosureRefParamForwardGraph`); a forward the graph cannot resolve
 // does not fire. The library's metadata mask publishes the same answer.
 //
-// THE ROWS (each RED on r30-c1 + the first fix-forward, GREEN with this fix;
-// every program loops 200 times under ASan + LSan):
-//   5. `Fwd` -> a #9249-covered `Cov`, through an INDEXER slot;
-//   6. the same through a PROPERTY slot (a heap-use-after-free on the tip);
-//   7. `Fwd` -> an INTERFACE method (two implementations, each a plain store
-//      of the borrow `src.F`);
-//   8. `Fwd` -> a VIRTUAL method (base and override, each storing `src.F`);
-//   9. two levels of forwarding, `F2` -> `F1` -> `Cov` (transitivity);
-//  10. `Fwd` -> an `out` formal (`G(out x)`), an unresolvable forward;
-//  11. `Fwd` -> a FUNCTION VALUE with a `ref` parameter, unresolvable;
-//  12. the cross-module shape: the LIBRARY's `FwdCopy` forwards to its own
+// THE ROWS KEPT (RED on r30-c1, GREEN with this fix; rows 5 and 7-11 were
+// base-green and moved to corpus-candidates, lane contract section 7):
+//   6. a forward to a #9249-covered `Cov` through a PROPERTY slot (a
+//      heap-use-after-free on the tip);
+//  12. (named base-green control) the cross-module shape: the LIBRARY's `FwdCopy` forwards to its own
 //      covered `Copy`, and the APP brackets `ref xs[0]` from the library's
 //      recorded mask.
 
-// The shared prelude of rows 5-11: a holder class with a closure field.
+// The shared prelude of row 6: a holder class with a closure field.
 #define K9457_HOLD                                                            \
     "module M;\n"                                                             \
     "import System;\n"                                                        \
@@ -260,24 +231,6 @@ end Program;
     "  public F: () -> int;\n"                                                \
     "  public constructor(n: int) F := lambda() => n; end constructor;\n"     \
     "end Hold;\n"
-
-const char* kFwdCoveredIdx = K9457_HOLD R"BZL(
-public class Program
-  public static method Cov(ref x: () -> int, src: Hold) x := src.F; end Cov;
-  public static method Fwd(ref x: () -> int, src: Hold) var t := 1; Cov(ref x, src); end Fwd;
-  public static method Main(): int
-    var sum := 0;
-    for var i in 0 ..< 200 do
-      var b := new Hold(2);
-      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
-      Fwd(ref xs[0], b);
-      sum := sum + xs[0]() + xs[1]() + b.F();
-    end for;
-    Console.WriteLine(sum);
-    return 0;
-  end Main;
-end Program;
-)BZL";
 
 const char* kFwdCoveredProperty = K9457_HOLD R"BZL(
 public class Box
@@ -300,118 +253,6 @@ public class Program
       Fwd(ref bx.P, b);
       PutL(ref bx.P, 3);
       sum := sum + bx.P() + b.F();
-    end for;
-    Console.WriteLine(sum);
-    return 0;
-  end Main;
-end Program;
-)BZL";
-
-const char* kFwdInterface = K9457_HOLD R"BZL(
-public interface IPut
-  method Put(ref x: () -> int, src: Hold);
-end IPut;
-public class Covered : IPut
-  public method Put(ref x: () -> int, src: Hold) x := src.F; end Put;
-end Covered;
-public class Uncovered : IPut
-  public method Put(ref x: () -> int, src: Hold) var t := src.F; x := src.F; end Put;
-end Uncovered;
-public class Program
-  public static method Fwd(ref x: () -> int, o: IPut, src: Hold) var t := 1; o.Put(ref x, src); end Fwd;
-  public static method Main(): int
-    var sum := 0;
-    for var i in 0 ..< 200 do
-      var b := new Hold(2);
-      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
-      var o1: IPut := new Covered();
-      var o2: IPut := new Uncovered();
-      Fwd(ref xs[0], o1, b);
-      Fwd(ref xs[1], o2, b);
-      sum := sum + xs[0]() + xs[1]();
-    end for;
-    Console.WriteLine(sum);
-    return 0;
-  end Main;
-end Program;
-)BZL";
-
-const char* kFwdVirtual = K9457_HOLD R"BZL(
-public class Base
-  public virtual method Put(ref x: () -> int, src: Hold) var t := src.F; x := src.F; end Put;
-end Base;
-public class Der : Base
-  public override method Put(ref x: () -> int, src: Hold) var t := src.F; x := src.F; end Put;
-end Der;
-public class Program
-  public static method Fwd(ref x: () -> int, o: Base, src: Hold) var t := 1; o.Put(ref x, src); end Fwd;
-  public static method Main(): int
-    var sum := 0;
-    for var i in 0 ..< 200 do
-      var b := new Hold(2);
-      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
-      var o1 := new Base();
-      var o2: Base := new Der();
-      Fwd(ref xs[0], o1, b);
-      Fwd(ref xs[1], o2, b);
-      sum := sum + xs[0]() + xs[1]() + b.F();
-    end for;
-    Console.WriteLine(sum);
-    return 0;
-  end Main;
-end Program;
-)BZL";
-
-const char* kFwdTwoLevels = K9457_HOLD R"BZL(
-public class Program
-  public static method Cov(ref x: () -> int, src: Hold) x := src.F; end Cov;
-  public static method F1(ref x: () -> int, src: Hold) var t := 1; Cov(ref x, src); end F1;
-  public static method F2(ref x: () -> int, src: Hold) var t := 2; F1(ref x, src); end F2;
-  public static method Main(): int
-    var sum := 0;
-    for var i in 0 ..< 200 do
-      var b := new Hold(2);
-      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
-      F2(ref xs[0], b);
-      sum := sum + xs[0]() + xs[1]() + b.F();
-    end for;
-    Console.WriteLine(sum);
-    return 0;
-  end Main;
-end Program;
-)BZL";
-
-const char* kFwdAsOut = K9457_HOLD R"BZL(
-public class Program
-  public static method G(out x: () -> int, src: Hold) x := src.F; end G;
-  public static method Fwd(ref x: () -> int, src: Hold) var t := 1; G(out x, src); end Fwd;
-  public static method Main(): int
-    var sum := 0;
-    for var i in 0 ..< 200 do
-      var b := new Hold(2);
-      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
-      Fwd(ref xs[0], b);
-      sum := sum + xs[0]() + xs[1]() + b.F();
-    end for;
-    Console.WriteLine(sum);
-    return 0;
-  end Main;
-end Program;
-)BZL";
-
-const char* kFwdFunctionValue = K9457_HOLD R"BZL(
-public class Program
-  public static method Fwd(ref x: () -> int, src: Hold)
-    var g: (ref () -> int) -> () := lambda(ref y: () -> int) => do y := src.F; end;
-    g(ref x);
-  end Fwd;
-  public static method Main(): int
-    var sum := 0;
-    for var i in 0 ..< 200 do
-      var b := new Hold(2);
-      var xs: Array<() -> int> := [lambda() => 5, lambda() => 6];
-      Fwd(ref xs[0], b);
-      sum := sum + xs[0]() + xs[1]() + b.F();
     end for;
     Console.WriteLine(sum);
     return 0;
@@ -548,12 +389,6 @@ BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
     BEZEL_EXPECT_EQ(runOut(kNonReplacingCallee), "800\n");
 }
 
-// BOUNDARY CONTROL: the string twin of the same store (#2321) — unchanged.
-BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           string_typed_ref_slot_control_stays_leak_free_spec_22_3_28_9) {
-    BEZEL_EXPECT_EQ(runOut(kStringControl), "400\n");
-}
-
 // BOUNDARY CONTROL: the summarised callee — the caller-side transfer (#9249)
 // still owns that shape, so the callee-side store stands down and no
 // reference is counted twice.
@@ -562,42 +397,12 @@ BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
     BEZEL_EXPECT_EQ(runOut(kSummarisedCallee), "800\n");
 }
 
-// fix-forward #9457 (second) — rows 5-12: a FORWARDED `ref` formal. On the
+// fix-forward #9457 (second) — rows 6 and 12: a FORWARDED `ref` formal. On the
 // first fix-forward each aborts with "refcount over-release (closure)" (row 6:
 // a heap-use-after-free); with the fix each prints its sum, leak-free.
 BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           forward_to_covered_callee_indexer_slot_no_over_release_spec_22_3_28_9) {
-    BEZEL_EXPECT_EQ(runOut(kFwdCoveredIdx), "2000\n");
-}
-
-BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
            forward_to_covered_callee_property_slot_no_use_after_free_spec_22_3_28_9) {
     BEZEL_EXPECT_EQ(runOut(kFwdCoveredProperty), "1600\n");
-}
-
-BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           forward_to_interface_method_indexer_slot_no_over_release_spec_22_3_28_9) {
-    BEZEL_EXPECT_EQ(runOut(kFwdInterface), "800\n");
-}
-
-BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           forward_to_virtual_method_indexer_slot_no_over_release_spec_22_3_28_9) {
-    BEZEL_EXPECT_EQ(runOut(kFwdVirtual), "1200\n");
-}
-
-BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           two_level_forward_to_covered_callee_is_transitive_spec_22_3_28_9) {
-    BEZEL_EXPECT_EQ(runOut(kFwdTwoLevels), "2000\n");
-}
-
-BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           forward_as_out_argument_does_not_fire_spec_22_3_28_9) {
-    BEZEL_EXPECT_EQ(runOut(kFwdAsOut), "2000\n");
-}
-
-BEZEL_TEST(codegen_ref_param_closure_ref_store_9457,
-           forward_to_function_value_does_not_fire_spec_22_3_27_5_28_9) {
-    BEZEL_EXPECT_EQ(runOut(kFwdFunctionValue), "2000\n");
 }
 
 // Row 12: the library's mask carries the forward graph's answer, so the
