@@ -780,21 +780,69 @@ void MethodOwnership::recordOwningLiteralConsumesInCallArgs(
 void MethodOwnership::reportLaterArgReadsOfLiteralConsumed(
         const std::vector<ast::CallArgument>& args) {
     std::unordered_set<const sema::Symbol*> consumed;
-    std::function<void(const ast::CollectionLiteralExpr&)> collect =
-        [&](const ast::CollectionLiteralExpr& cl) {
-            for (const auto& el : cl.elements) {
+    // fix #9669 (§28.3 K3.1, §22.3, §22.5, v0.360): the three residual
+    // spellings of #9649. (1) A literal reached through a NESTED call / `new`
+    // argument (`TwoW(Wrap([p]), p.v)`): the walk below descends the
+    // argument's own sub-expressions, not just a literal that IS the
+    // argument. (2) A `move p` element: §22.3's marker is an explicit consume
+    // wherever it is written, so the element consumes `p` whether or not the
+    // literal's target family is owning. (3) The bare-statement path calls this
+    // too (its lambda argument is a read `checkRead` does not see).
+    // A lambda body is NOT descended for consumes: a literal inside it runs
+    // when the lambda is invoked, not at this call.
+    std::function<void(const ast::Expr&)> collect = [&](const ast::Expr& e) {
+        if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+            for (const auto& el : cl->elements) {
                 if (!el) continue;
-                if (auto* nested =
-                        dynamic_cast<const ast::CollectionLiteralExpr*>(el.get())) {
-                    collect(*nested);
+                if (dynamic_cast<const ast::CollectionLiteralExpr*>(el.get())) {
+                    collect(*el);
                     continue;
                 }
-                if (!owningLiteralConsumedElements_.count(el.get())) continue;
-                if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(el.get()))
+                const ast::IdentifierExpr* id = nullptr;
+                if (owningLiteralConsumedElements_.count(el.get())) {
+                    id = dynamic_cast<const ast::IdentifierExpr*>(el.get());
+                } else if (auto* un =
+                               dynamic_cast<const ast::UnaryExpr*>(el.get());
+                           un && un->op == "move") {
+                    // `[move p]` of an owned parameter or a plain `var` local.
+                    id = dynamic_cast<const ast::IdentifierExpr*>(
+                        un->operand.get());
+                    if (id) {
+                        const sema::Symbol* s = ctx_.exprSymbol(*id);
+                        bool ownedBinding = false;
+                        if (auto* ps =
+                                dynamic_cast<const sema::ParameterSymbol*>(s))
+                            ownedBinding = ps->modifier == "owned";
+                        else if (auto* ls =
+                                     dynamic_cast<const sema::LocalSymbol*>(s))
+                            // LOCALDECL-ONLY: `move` of a `const` local is not an owned consume (a `const` local never holds an owned value, §21.1)
+                            if (auto* ld = dynamic_cast<const ast::LocalDecl*>(
+                                    ls->decl))
+                                ownedBinding = !ld->isUsing;
+                        if (!ownedBinding) id = nullptr;
+                    }
+                }
+                if (id)
                     if (const sema::Symbol* sym = ctx_.exprSymbol(*id))
                         consumed.insert(sym);
             }
-        };
+            return;
+        }
+        if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
+            for (const auto& a : ce->args)
+                if (a.value) collect(*a.value);
+            return;
+        }
+        if (auto* ne = dynamic_cast<const ast::NewExpr*>(&e)) {
+            for (const auto& a : ne->args)
+                if (a.value) collect(*a.value);
+            return;
+        }
+        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&e)) {
+            if (pb->operand) collect(*pb->operand);
+            return;
+        }
+    };
     for (const auto& a : args) {
         if (!a.value) continue;
         // A read in THIS argument, of a binding an EARLIER argument consumed.
@@ -813,9 +861,7 @@ void MethodOwnership::reportLaterArgReadsOfLiteralConsumed(
                         "` was already moved out at this point (§28.3)");
             }
         }
-        if (auto* cl =
-                dynamic_cast<const ast::CollectionLiteralExpr*>(a.value.get()))
-            collect(*cl);
+        collect(*a.value);
     }
 }
 
@@ -3678,6 +3724,11 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
             recordOwningLiteralConsumesInCallArgs(call->args, discFormals, pos);
             ++pos;
         }
+        // fix #9669 (§28.3 K3.1 / §22.5, v0.360): a LATER argument's read of a
+        // binding an earlier owning literal consumed, through a form
+        // `checkRead` does not see (a lambda capture). Same call as
+        // `recordMovesInArgs`'; `reportOnce` skips what `checkRead` reported.
+        reportLaterArgReadsOfLiteralConsumed(call->args);
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                 call->callee.get())) {
             if (ma->member == "Dispose" || ma->member == "DisposeAsync") {
@@ -4126,6 +4177,9 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
             recordOwningLiteralConsumesInCallArgs(ne->args, ctorParams, pos);
             ++pos;
         }
+        // fix #9669 (§28.3 K3.1 / §22.5, v0.360): the constructor twin of the
+        // CallExpr arm's `reportLaterArgReadsOfLiteralConsumed`.
+        reportLaterArgReadsOfLiteralConsumed(ne->args);
         // §28.3 / §22.4 (fix #2681): mirror the CallExpr branch's
         // `markOutOwnedArgs(call->args, call->callee.get())` call above
         // (the bare-statement-call analog at ~line 1191) — model the
