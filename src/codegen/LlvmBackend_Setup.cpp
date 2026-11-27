@@ -49170,6 +49170,11 @@ struct ClosureLocalAssignScan {
     // fix #9327: when set, the locals assigned (`:=`) from a built-in
     // `Array` element read (`g := arr[i];`).
     std::unordered_set<const void*>* fromArrayRead = nullptr;
+    // fix #9598 (§28.9, §6.6, v0.360): when set, the locals assigned (`:=` or
+    // the compound `??=`) from a +1 closure PRODUCER (`isProducer` decides),
+    // e.g. `g ??= lambda() => 2;`.
+    std::unordered_set<const void*>* fromProducer = nullptr;
+    std::function<bool(const ast::Expr*)> isProducer;
 
     void target(const ast::Expr* e) {
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
@@ -49278,6 +49283,16 @@ struct ClosureLocalAssignScan {
                                 fromArrayRead->insert(
                                     static_cast<const void*>(loc->decl));
                         }
+            if (fromProducer && isProducer &&
+                (as->op == ":=" || as->op == "??=") && as->value &&
+                isProducer(as->value.get()))
+                if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                        as->target.get()))
+                    if (auto* loc = dynamic_cast<sema::LocalSymbol*>(
+                            ctx.exprSymbol(*id)))
+                        if (loc->decl)
+                            fromProducer->insert(
+                                static_cast<const void*>(loc->decl));
             if (compound && as->op != ":=")
                 if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
                         as->target.get()))
@@ -50661,10 +50676,18 @@ void Emitter::collectClosureReleaseEligible(
     std::unordered_set<const void*> assignedLocals;
     std::unordered_set<const void*> compoundAssignedLocals;
     std::unordered_set<const void*> arrayReadAssignedLocals;
+    std::unordered_set<const void*> producerAssignedLocals;
     {
         ClosureLocalAssignScan as{ctx_, assignedLocals};
         as.compound = &compoundAssignedLocals;
         as.fromArrayRead = &arrayReadAssignedLocals;
+        as.fromProducer = &producerAssignedLocals;
+        as.isProducer = [this](const ast::Expr* e) {
+            return isPlusOneClosureProducer(e) ||
+                   isUserMethodClosureReturnCall(e) ||
+                   isLambdaClosureReturnCall(e) ||
+                   isAwaitedClosureReturnCall(e);
+        };
         for (auto& s : body) as.stmt(s.get());
     }
     // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): the ARM of a `case`
@@ -51028,8 +51051,17 @@ void Emitter::collectClosureReleaseEligible(
                 } else if (lt && lt->nullable &&
                            lt->kind == sema::TypeRef::Kind::Function &&
                            dynamic_cast<const ast::NullLiteralExpr*>(v.init) &&
-                           arrayReadAssignedLocals.count(
-                               static_cast<const void*>(s))) {
+                           (arrayReadAssignedLocals.count(
+                                static_cast<const void*>(s)) ||
+                            producerAssignedLocals.count(
+                                static_cast<const void*>(s)))) {
+                    // fix #9598 (§28.9, §6.6, v0.360): a local some `:=` or
+                    // compound `??=` assigns from a +1 PRODUCER (`g ??=
+                    // lambda() => 2;`) is admitted too: the producer's +1
+                    // transfers into the slot (the store arms never retain a
+                    // producer), and the scope-end release gives the last
+                    // value back. Without it the slot's release was never
+                    // armed and the closure cell leaked.
                     // fix #9327 (§28.9, §28.11, v0.359): the ASSIGNED
                     // spelling, `var g: (() -> int)? := null; … g := arr[0];`.
                     // The `null` initializer owns nothing, so the slot owns
