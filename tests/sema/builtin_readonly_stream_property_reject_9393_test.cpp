@@ -67,6 +67,7 @@
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
+#include "support/test_data_paths.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::diagnosticMessageCount;
@@ -80,7 +81,7 @@ const char* kFileStream =
     "module P; import System;\n"
     "public class Program\n"
     "  public static method Main(): int\n"
-    "    using var st := new FileStream(\"/tmp/bezel-9393.txt\", FileMode.Create);\n"
+    "    using var st := new FileStream(\"/tmp/bezel-9393.txt\", FileMode.Create);\n"  // 5230-allow: compile-time reject only; the program is never run, so the path is never opened
     "    %s\n"
     "    return 0;\n"
     "  end Main;\n"
@@ -92,7 +93,7 @@ const char* kStreamTyped =
     "module P; import System;\n"
     "public class Program\n"
     "  public static method Main(): int\n"
-    "    using var st: Stream := new FileStream(\"/tmp/bezel-9393.txt\", FileMode.Create);\n"
+    "    using var st: Stream := new FileStream(\"/tmp/bezel-9393.txt\", FileMode.Create);\n"  // 5230-allow: compile-time reject only; the program is never run, so the path is never opened
     "    %s\n"
     "    return 0;\n"
     "  end Main;\n"
@@ -125,7 +126,7 @@ const char* kStreamPosition =
     "module P; import System;\n"
     "public class Program\n"
     "  public static method Main(): int\n"
-    "    using var st := new FileStream(\"/tmp/bezel-9393-position.txt\", FileMode.Create);\n"
+    "    using var st := new FileStream(\"@DATA@/bezel-9393-position.txt\", FileMode.Create);\n"
     "    st.Position := 5;\n"
     "    Console.WriteLine(st.Position);\n"
     "    return 0;\n"
@@ -250,7 +251,7 @@ BEZEL_TEST(builtin_readonly_stream_property_reject_9393,
 // head's membership, is what decides).
 BEZEL_TEST(builtin_readonly_stream_property_reject_9393,
            stream_position_write_stays_admitted_spec_7_1) {
-    auto r = runAot(kStreamPosition);
+    auto r = runAot(bezel::test::spliceDataPaths(kStreamPosition, "bezel-9393-position"));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     // The store LANDS: §7.1 declares `Position` without `readonly`, so it is
