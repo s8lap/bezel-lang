@@ -16877,7 +16877,16 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
             // fix #9340 (§28.3.11, §19.4, v0.359): the guard runs only when
             // the arm's pattern matched — an operand on SOME paths.
             ++conditionalOperandDepth_;
+            // fix #9530 (§28.3 K8.2 / K8.1 / §28.9, v0.360): the PATTERN
+            // GUARD's own boundary — a guard evaluation is a full expression
+            // (§28.3 K8) and a per-evaluation boundary (K8.2), so a
+            // value-shaped temporary produced by the guard is released at the
+            // END of the guard's evaluation. See `lowerIf`'s comment (the
+            // statement-position twin) for the capture and the discharge.
+            ++condBoundaryDepth_;
             llvm::Value* g = lowerExpr(*arm.guard);
+            --condBoundaryDepth_;
+            emitCondBoundaryValueShapedTempReleases();
             --conditionalOperandDepth_;
             if (!g) return nullptr;
             builder_.CreateCondBr(g, bodyBB, nextBB);

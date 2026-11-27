@@ -5744,7 +5744,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         //   BOUND value's scope-end pass discharges its payload, the
         //   DISCARDED value has no scope and nothing discharged it.
         //
-        // THE GATE is `classifyDiscardedValueShapedTemp` (LlvmBackend_
+        // THE GATE is `classifyFreshValueShapedTemp` (LlvmBackend_
         // Disposal.cpp) — the SAME freshness proof the BOUND positions read
         // (`isFreshRecordConstructionOfExactType` for a record,
         // `isFreshChoiceCaseConstruction` for a choice, the provably-fresh
@@ -5756,8 +5756,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         if (es->expr) {
             const sema::TypeRef* esRt = ctx_.exprType(*es->expr);
             const auto kind =
-                classifyDiscardedValueShapedTemp(es->expr.get(), esRt);
-            if (kind != DiscardedValueShapedTemp::None) {
+                classifyFreshValueShapedTemp(es->expr.get(), esRt);
+            if (kind != FreshValueShapedTemp::None) {
                 llvm::Value* v = lowerExpr(*es->expr);
                 if (!diverged_ && v)
                     emitDiscardedValueShapedTempRelease(kind, v, esRt);
@@ -5975,8 +5975,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // `choice` CONSTRUCTION whose runtime-managed payload the
             // discarded value owns. See the arm that uses it for the gate and
             // the measurement.
-            const DiscardedValueShapedTemp vShape =
-                classifyDiscardedValueShapedTemp(ds->value.get(),
+            const FreshValueShapedTemp vShape =
+                classifyFreshValueShapedTemp(ds->value.get(),
                                                  ctx_.exprType(*ds->value));
             if (ds->discardOutOwnedVar) {
                 // fix #1892 / §17.13 / §28.5: FIRST, an announced-consume discard
@@ -6514,7 +6514,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     emitDisposals(disposeStack_.back());
                     disposeStack_.pop_back();
                 }
-            } else if (vShape != DiscardedValueShapedTemp::None) {
+            } else if (vShape != FreshValueShapedTemp::None) {
                 // fix #9517 (§28.3 / §28.9 / §17.13, v0.360): the DISCARD
                 // spelling `_ := expression;` of a value-shaped TEMPORARY —
                 // a `record` or a copyable `choice` CONSTRUCTION — leaked the
@@ -6532,7 +6532,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 //       → "7600 byte(s) leaked in 400 allocation(s)";
                 //   the BOUND twin (`var s := Shape.Named(...);`) → 0 B.
                 //
-                // THE GATE is `classifyDiscardedValueShapedTemp` — the same
+                // THE GATE is `classifyFreshValueShapedTemp` — the same
                 // freshness proof the bare-statement arm and the BOUND
                 // positions read, so a shape that is released here is released
                 // for the same reason there. A BORROW argument, a borrowed
@@ -8412,7 +8412,16 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
                 currentCaughtExc_ = exc;
                 currentCaughtName_ =
                     arm.hasBinding ? arm.varName : std::string_view{};
+                // fix #9530 (§28.3 K8.2 / K8.1 / §28.9, v0.360): the catch-arm
+                // GUARD's own boundary — a guard evaluation is a full
+                // expression (§28.3 K8) and a per-evaluation boundary (K8.2),
+                // so a value-shaped temporary produced by the guard is
+                // released at the END of the guard's evaluation. See
+                // `lowerIf`'s comment for the capture and the discharge.
+                ++condBoundaryDepth_;
                 llvm::Value* g = lowerExpr(*arm.guard);
+                --condBoundaryDepth_;
+                emitCondBoundaryValueShapedTempReleases();
                 currentCaughtExc_ = savedGuardCaught;
                 currentCaughtName_ = savedGuardCaughtName;
                 // fix #2881: the guard is lowered; restore the enclosing unwind
@@ -9116,8 +9125,28 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
 
     bool allPathsTerminate = true;
     for (const ast::IfStmt::Branch* br : chain) {
-        llvm::Value* cond =
-            br->condition ? lowerExpr(*br->condition) : nullptr;
+        llvm::Value* cond = nullptr;
+        if (br->condition) {
+            // fix #9530 (§28.3 K8.2 / K8.1 / §28.9, v0.360): each EVALUATION
+            // of a condition is its OWN full-expression boundary (§28.3 K8:
+            // "each evaluation of a condition or guard" is an enumerated
+            // full-expression position; K8.2: "Conditions and guards are
+            // per-evaluation boundaries: temporaries never accumulate across
+            // iterations"), so a value-shaped temporary (a `record` or a
+            // copyable `choice` CONSTRUCTION) produced by this condition is
+            // released at the END of this evaluation (K8.1).
+            //
+            // The capture is at the temporary's production point (the
+            // receiver's spill slot — LlvmBackend_Calls2.cpp) and the
+            // discharge is `emitCondBoundaryValueShapedTempReleases`
+            // (LlvmBackend_Disposal.cpp); the freshness proof is #9517's
+            // classifier, so a BORROW argument is never released (that would
+            // be a double free).
+            ++condBoundaryDepth_;
+            cond = lowerExpr(*br->condition);
+            --condBoundaryDepth_;
+            emitCondBoundaryValueShapedTempReleases();
+        }
         // fix #5137 (§7.11, v0.313): the §7.11 'no three-valued logic' gate at
         // if-conditions (src/sema/ExprTypecheck.cpp ~6201) admits a `bool?`
         // condition narrowed non-null by §7.4. Sema returns success and codegen
@@ -9278,7 +9307,21 @@ bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
 
     builder_.CreateBr(condBB);
     builder_.SetInsertPoint(condBB);
-    llvm::Value* cond = ws.condition ? lowerExpr(*ws.condition) : nullptr;
+    llvm::Value* cond = nullptr;
+    if (ws.condition) {
+        // fix #9530 (§28.3 K8.2 / K8.1 / §28.9, v0.360): the while
+        // CONDITION's own boundary — each evaluation of it is a full
+        // expression (§28.3 K8) and a per-evaluation boundary (K8.2), so a
+        // value-shaped temporary produced by it is released at the END of that
+        // evaluation, not at the end of the loop. Without this the temporary
+        // accumulated once per iteration (MEASURED on this fix's base, 200
+        // iterations: "7600 byte(s) leaked in 400 allocation(s)").
+        // See `lowerIf`'s comment for the capture and the discharge.
+        ++condBoundaryDepth_;
+        cond = lowerExpr(*ws.condition);
+        --condBoundaryDepth_;
+        emitCondBoundaryValueShapedTempReleases();
+    }
     // fix #5137 (§7.11, v0.313): the §7.11 'no three-valued logic' gate at
     // while-conditions (src/sema/ExprTypecheck.cpp ~6201) admits a `bool?`
     // condition narrowed non-null by §7.4. Sema returns success and codegen
@@ -15425,7 +15468,19 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
                 llvm_, "casestmt.guard", currentFn_);
             builder_.CreateCondBr(pm, guardBB, nextBB);
             builder_.SetInsertPoint(guardBB);
-            llvm::Value* g = lowerExpr(*arm.guard);
+            // fix #9530 (§28.3 K8.2 / K8.1 / §28.9, v0.360): the PATTERN
+            // GUARD's own boundary — a guard evaluation is a full expression
+            // (§28.3 K8) and a per-evaluation boundary (K8.2), so a
+            // value-shaped temporary produced by the guard is released at the
+            // END of the guard's evaluation. See `lowerIf`'s comment for the
+            // capture and the discharge.
+            llvm::Value* g = nullptr;
+            {
+                ++condBoundaryDepth_;
+                g = lowerExpr(*arm.guard);
+                --condBoundaryDepth_;
+                emitCondBoundaryValueShapedTempReleases();
+            }
             if (!g) return false;
             builder_.CreateCondBr(g, bodyBB, nextBB);
         } else {

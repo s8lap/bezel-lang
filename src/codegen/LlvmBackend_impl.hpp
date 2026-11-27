@@ -26975,7 +26975,7 @@ private:
     bool unboundOwningChoiceTemp(const ast::Expr* e, const sema::TypeRef* rt);
 
     // fix #9517 (§28.3 / §28.9 / §21.9 / §17.13, v0.360): the KIND of
-    // value-shaped temporary a DISCARDED expression is. A value-shaped
+    // value-shaped temporary an expression is. A value-shaped
     // temporary is a `record` or a copyable `choice` VALUE whose
     // runtime-managed payload (a `string`) is owned by the value itself: the
     // construction site's store is a BARE store, so the payload's +1 is the
@@ -26984,19 +26984,28 @@ private:
     // DISCARDED, nothing did — the payload leaked once per discarded
     // construction (issue #9517's 7600 B / 400 allocs over 200 iterations).
     //
+    // fix #9530 (§28.3 K8.2 / §28.9, v0.360): the classifier is POSITION-
+    // INDEPENDENT — it answers ONE question: "does this value-shaped
+    // temporary PROVABLY OWN its runtime-managed payload?" — so the
+    // CONDITION position (K8.2's per-evaluation boundary) reads the SAME
+    // predicate the DISCARD position reads, and the two positions cannot
+    // disagree about which construction owns its payload. The name no longer
+    // names the discard position (it is #9517's predicate, renamed, not
+    // forked).
+    //
     // The three shapes the classifier admits are the ones whose payload the
-    // discarded value provably OWNS: a `new` construction of a record whose
+    // value provably OWNS: a `new` construction of a record whose
     // every string argument is a +1 producer or a literal, a case
     // construction of a copyable choice whose every string payload argument
     // is a +1 producer or a literal, and a call to a PROVABLY-FRESH record
     // factory (one that mints the payload itself — never one that takes it
     // from its own parameter, whose reference the CALLER owns).
-    enum class DiscardedValueShapedTemp {
+    enum class FreshValueShapedTemp {
         None,
         Record,
         Choice,
     };
-    DiscardedValueShapedTemp classifyDiscardedValueShapedTemp(
+    FreshValueShapedTemp classifyFreshValueShapedTemp(
         const ast::Expr* e, const sema::TypeRef* rt);
     // fix #9517: is `e` a CHOICE-CASE construction of `choiceTs` whose every
     // string payload argument is a +1 producer or a literal (and whose nested
@@ -27009,8 +27018,54 @@ private:
     // value-shaped temporary's runtime-managed payload. `v` is the already
     // lowered value; `rt` is its per-instantiation TypeRef.
     void emitDiscardedValueShapedTempRelease(
-        DiscardedValueShapedTemp kind, llvm::Value* v,
+        FreshValueShapedTemp kind, llvm::Value* v,
         const sema::TypeRef* rt);
+
+    // fix #9530 (§28.3 K8.2 / §28.9, v0.360): the CONDITION / PATTERN-GUARD
+    // boundary's value-shaped temporary — the K8.2 counterpart of #9517's
+    // DISCARD boundary.
+    //
+    // §28.3 K8 (v0.360): "A full expression is a maximal expression … at the
+    // enumerated positions (… each EVALUATION of a condition or guard …)", and
+    // K8.1: "Unbound owned temporaries are disposed at their full
+    // expression's end, after their uses, in reverse production order — on
+    // the normal edge as on the exception edge". K8.2: "Conditions and guards
+    // are per-evaluation boundaries: temporaries never accumulate across
+    // iterations." So a value-shaped temporary produced while a CONDITION or a
+    // PATTERN GUARD is evaluated is released at the END of THAT evaluation.
+    //
+    // The captured entry is the TEMPORARY'S OWN SPILL SLOT — the slot the
+    // receiver lowering already made for a value-form `record` / `choice`
+    // receiver (`this` is a pointer to a spilled copy, §35.2) — so the
+    // discharge reads the very bytes the callee read, and the SAME walkers the
+    // BOUND positions use (`emitRecordStringFieldReleases` /
+    // `emitChoiceStringFieldReleases`) discharge it.
+    struct CondBoundaryValueShapedTemp {
+        FreshValueShapedTemp kind;
+        llvm::Value* slot;          // the temporary's own spill slot
+        const sema::TypeRef* rt;    // its per-instantiation TypeRef
+    };
+    // >0 while lowering a condition or a pattern guard — the K8.2 boundary
+    // the capture below is armed for.
+    unsigned condBoundaryDepth_ = 0;
+    // The value-shaped temporaries produced by the CURRENT condition / guard
+    // evaluation, in production order (the discharge runs in reverse, K8.1).
+    std::vector<CondBoundaryValueShapedTemp> condBoundaryTemps_;
+    // fix #9530: capture `e` (the receiver expression of a value-form
+    // `record` / `choice` method call) as a value-shaped temporary of the
+    // CURRENT condition / guard evaluation, when `slot` is the spill the
+    // receiver lowering made for it. The freshness proof is #9517's
+    // classifier — the SAME one the DISCARD position reads — so a BORROW
+    // argument (a local, a parameter, a field read) is never captured: the
+    // source owns that reference and releasing it here would be a DOUBLE
+    // FREE.
+    void registerCondBoundaryValueShapedTemp(const ast::Expr* e,
+                                             llvm::Value* slot);
+    // fix #9530: the K8.2 discharge — release every value-shaped temporary
+    // captured during the CURRENT condition / guard evaluation, at the END of
+    // that evaluation (K8.1's "at their full expression's end, after their
+    // uses, in reverse production order").
+    void emitCondBoundaryValueShapedTempReleases();
 
     // fix #4609 / §35.5 *The owning match* form 2 (v0.306): §35.5's OTHER
     // announcing scrutinee form — "a named owned binding under an explicit

@@ -10521,8 +10521,8 @@ bool Emitter::unboundOwningChoiceTemp(const ast::Expr* e,
 
 
 // fix #9517 (§28.3 / §28.9 / §21.9 / §17.13, v0.360): is `e`, of static type
-// `rt`, a DISCARDED value-shaped temporary whose runtime-managed payload the
-// discarded value PROVABLY OWNS?
+// `rt`, a value-shaped temporary whose runtime-managed payload the value
+// PROVABLY OWNS?
 //
 // THE DEFECT (issue #9517). A `record` or a copyable `choice` VALUE holds no
 // disposer of its own (§9.7: "a record has no disposer"), but its `string`
@@ -10537,6 +10537,14 @@ bool Emitter::unboundOwningChoiceTemp(const ast::Expr* e,
 // expression statement, for the `_ :=` spelling of the same shape, and for
 // `new N("p" + (i + 1000).ToString(), 30);`. The BOUND twins of all three
 // are clean (0 B), which is the asymmetry that identifies the defect.
+//
+// fix #9530 (§28.3 K8.2 / §28.9, v0.360): the predicate is POSITION-
+// INDEPENDENT — it answers "does this value-shaped temporary PROVABLY OWN its
+// runtime-managed payload?" — and the CONDITION position (K8.2's per-
+// evaluation boundary) reads THIS SAME predicate, so the two positions
+// cannot disagree about which construction owns its payload. The classifier
+// is #9517's, renamed (`classifyDiscardedValueShapedTemp` →
+// `classifyFreshValueShapedTemp`), NOT a fork of it.
 //
 // THE GATE. Three admitted shapes, and every one of them must PROVE the
 // payload is the discarded value's own:
@@ -10571,41 +10579,41 @@ bool Emitter::unboundOwningChoiceTemp(const ast::Expr* e,
 //    owning-choice arm (the `unboundOwningChoiceTemp` sibling), which is a
 //    different walk (§35.4's active-case disposal) and must not be doubled;
 //  * a BORROW-BEARING choice: it owns nothing.
-Emitter::DiscardedValueShapedTemp
-Emitter::classifyDiscardedValueShapedTemp(const ast::Expr* e,
+Emitter::FreshValueShapedTemp
+Emitter::classifyFreshValueShapedTemp(const ast::Expr* e,
                                           const sema::TypeRef* rtIn) {
-    if (!e || !rtIn) return DiscardedValueShapedTemp::None;
+    if (!e || !rtIn) return FreshValueShapedTemp::None;
     const sema::TypeRef* rt = resolveTypeParamRef(rtIn);
     if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
         !rt->declaration)
-        return DiscardedValueShapedTemp::None;
+        return FreshValueShapedTemp::None;
     const sema::TypeSymbol* ts = rt->declaration;
     if (ts->kind == ast::TypeDeclKind::Record) {
         // The record must OWN a string somewhere (directly or through a
         // nested record / choice / inline-array component) — otherwise there
         // is no payload to release.
-        if (!recordHasStringFields(rt)) return DiscardedValueShapedTemp::None;
+        if (!recordHasStringFields(rt)) return FreshValueShapedTemp::None;
         if (auto* ne = dynamic_cast<const ast::NewExpr*>(e)) {
             // The `new` construction of EXACTLY this record type, proven
             // fresh by the #2448 gate.
             if (!isFreshRecordConstructionOfExactType(ne, ts))
-                return DiscardedValueShapedTemp::None;
-            return DiscardedValueShapedTemp::Record;
+                return FreshValueShapedTemp::None;
+            return FreshValueShapedTemp::Record;
         }
         if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
-            if (!call->callee) return DiscardedValueShapedTemp::None;
+            if (!call->callee) return FreshValueShapedTemp::None;
             auto* ms = dynamic_cast<const sema::MethodSymbol*>(
                 ctx_.exprSymbol(*call->callee));
-            if (!ms) return DiscardedValueShapedTemp::None;
+            if (!ms) return FreshValueShapedTemp::None;
             // A provably-fresh factory that MINTS its own payload (no
             // factory-parameter passthrough) — see the gate comment above.
             if (!isProvablyFreshRecordFactoryMethod(
                     ms, ts, /*admitThisPassthrough=*/false,
                     /*admitFactoryParamPassthrough=*/false))
-                return DiscardedValueShapedTemp::None;
-            return DiscardedValueShapedTemp::Record;
+                return FreshValueShapedTemp::None;
+            return FreshValueShapedTemp::Record;
         }
-        return DiscardedValueShapedTemp::None;
+        return FreshValueShapedTemp::None;
     }
     if (ts->kind == ast::TypeDeclKind::Choice) {
         // Only a COPYABLE (value-like) choice: an OWNING choice's `owned`
@@ -10613,13 +10621,13 @@ Emitter::classifyDiscardedValueShapedTemp(const ast::Expr* e,
         // choice owns nothing.
         auto verdict = common::classifyChoiceType(rt, ctx_);
         if (!verdict || *verdict != common::ChoiceClassification::ValueLike)
-            return DiscardedValueShapedTemp::None;
-        if (!choiceHasStringFields(ts)) return DiscardedValueShapedTemp::None;
+            return FreshValueShapedTemp::None;
+        if (!choiceHasStringFields(ts)) return FreshValueShapedTemp::None;
         if (!isFreshChoiceCaseConstruction(e, rt, ts))
-            return DiscardedValueShapedTemp::None;
-        return DiscardedValueShapedTemp::Choice;
+            return FreshValueShapedTemp::None;
+        return FreshValueShapedTemp::Choice;
     }
-    return DiscardedValueShapedTemp::None;
+    return FreshValueShapedTemp::None;
 }
 
 
@@ -10734,24 +10742,24 @@ bool Emitter::isFreshChoiceCaseConstruction(const ast::Expr* e,
 // reason (opening it first would RE-HOME every disposal the expression's own
 // lowering pushes onto `disposeStack_.back()` into this statement scope).
 void Emitter::emitDiscardedValueShapedTempRelease(
-        DiscardedValueShapedTemp kind, llvm::Value* v,
+        FreshValueShapedTemp kind, llvm::Value* v,
         const sema::TypeRef* rtIn) {
-    if (kind == DiscardedValueShapedTemp::None || !v) return;
+    if (kind == FreshValueShapedTemp::None || !v) return;
     const sema::TypeRef* rt = resolveTypeParamRef(rtIn);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
         return;
     const sema::TypeSymbol* ts = rt->declaration;
-    if (kind == DiscardedValueShapedTemp::Record &&
+    if (kind == FreshValueShapedTemp::Record &&
         ts->kind != ast::TypeDeclKind::Record)
         return;
-    if (kind == DiscardedValueShapedTemp::Choice &&
+    if (kind == FreshValueShapedTemp::Choice &&
         ts->kind != ast::TypeDeclKind::Choice)
         return;
     disposeStack_.emplace_back();
     llvm::AllocaInst* slot = entryAlloca(v->getType());
     builder_.CreateStore(v, slot);
     Disposal d{slot, ts};
-    if (kind == DiscardedValueShapedTemp::Record) {
+    if (kind == FreshValueShapedTemp::Record) {
         d.recordStringFields = true;
         // fix #3945: the per-instantiation TypeRef, not the bare TypeSymbol —
         // a bare-type-parameter component needs the substitution at release
@@ -10763,6 +10771,94 @@ void Emitter::emitDiscardedValueShapedTempRelease(
     disposeStack_.back().push_back(d);
     emitDisposals(disposeStack_.back());
     disposeStack_.pop_back();
+}
+
+
+// fix #9530 (§28.3 K8.2 / §28.9, v0.360): capture the value-shaped temporary
+// a CONDITION / PATTERN-GUARD evaluation produced, so the K8.2 boundary can
+// discharge it at the END of that evaluation.
+//
+// THE CAPTURE. `e` is the RECEIVER expression of a value-form `record` /
+// `choice` method call (`Shape.Named("p" + …).Size()`): §35.2 makes such a
+// receiver a value whose instance method receives `this` as a pointer to a
+// spilled copy, so `slot` is that spill — the very bytes the callee read.
+//
+// THE PROOF is #9517's classifier, verbatim (`classifyFreshValueShapedTemp`):
+// the SAME predicate the DISCARD position reads, so the two positions cannot
+// disagree about which construction owns its payload. A BORROW argument (a
+// local, a parameter, a field read) fails that proof — the construction
+// ALIASES the source's string (§35.3 / #4254's bare store) and no retain is
+// taken at the receiver position (the retain is armed only for an ARMED
+// bound local, #6170), so the SOURCE owns that reference: releasing it here
+// would free a string the source's own release also frees — a DOUBLE FREE.
+// The classifier's other exclusions (an OWNING choice, a borrow-bearing
+// choice, a borrowed field read) are excluded for the same reason.
+//
+// NOT EVERY VALUE-SHAPED TEMPORARY IS CAPTURED: only the ones the K8.2
+// boundary can discharge — a temporary produced while a condition or a guard
+// is evaluated. A temporary produced elsewhere keeps today's behaviour (the
+// receiver-position leak is a separate, still-open shape; this fix is the
+// CONDITION position of #9530 and nothing else).
+void Emitter::registerCondBoundaryValueShapedTemp(const ast::Expr* e,
+                                                  llvm::Value* slot) {
+    if (!e || !slot) return;
+    const sema::TypeRef* rt = ctx_.exprType(*e);
+    if (!rt) return;
+    const FreshValueShapedTemp kind = classifyFreshValueShapedTemp(e, rt);
+    if (kind == FreshValueShapedTemp::None) return;
+    condBoundaryTemps_.push_back({kind, slot, rt});
+}
+
+
+// fix #9530 (§28.3 K8.1 / K8.2 / §28.9, v0.360): the K8.2 discharge — release
+// every value-shaped temporary the CURRENT condition / guard evaluation
+// produced, at the END of that evaluation.
+//
+// §28.3 K8.1 (v0.360): "Unbound owned temporaries are disposed at their full
+// expression's end, after their uses, in reverse production order — on the
+// normal edge as on the exception edge, where the pass runs during
+// unwinding." K8.2: "Conditions and guards are per-evaluation boundaries:
+// temporaries never accumulate across iterations." So the discharge belongs at
+// the END of the condition's evaluation — NOT at the end of the enclosing
+// statement, and NOT at the end of the enclosing block: a `while` condition
+// is re-evaluated on every iteration, and the temporary must not accumulate
+// across them.
+//
+// THE WALKS are the SAME ones the BOUND positions use, so the temporary is
+// discharged identically however it is reached:
+//  * a RECORD → `emitRecordStringFieldReleases` (the arbitrary-depth walker:
+//    the record's own string storage members, plus a nested record / choice /
+//    inline-array component's, each released and nulled);
+//  * a COPYABLE CHOICE → `emitChoiceStringFieldReleases` (the tag-switched
+//    walker: the ACTIVE case's string payload fields, plus a nested record /
+//    choice payload's).
+//
+// EXACTLY ONCE. The slot is the temporary's OWN spill — the one the receiver
+// lowering made and the callee read through — and each walker NULLS the field
+// it released, so a second pass over the same slot is a no-op.
+//
+// THE NORMAL EDGE ONLY. The exception edge (a throw from a LATER operand of
+// the same condition, or from the callee) is left to the enclosing scope's
+// unwind pass: the temporary's payload then leaks rather than being released
+// twice — the bounded direction §28.3 states for an unproven owner.
+void Emitter::emitCondBoundaryValueShapedTempReleases() {
+    if (condBoundaryTemps_.empty()) return;
+    // K8.1: "in reverse production order".
+    for (auto it = condBoundaryTemps_.rbegin(); it != condBoundaryTemps_.rend();
+         ++it) {
+        const sema::TypeRef* rt = resolveTypeParamRef(it->rt);
+        if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
+            continue;
+        const sema::TypeSymbol* ts = rt->declaration;
+        if (it->kind == FreshValueShapedTemp::Record) {
+            if (ts->kind != ast::TypeDeclKind::Record) continue;
+            emitRecordStringFieldReleases(it->slot, rt);
+        } else {
+            if (ts->kind != ast::TypeDeclKind::Choice) continue;
+            emitChoiceStringFieldReleases(it->slot, ts);
+        }
+    }
+    condBoundaryTemps_.clear();
 }
 
 

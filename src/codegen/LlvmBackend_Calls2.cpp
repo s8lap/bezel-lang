@@ -18205,6 +18205,44 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             llvm::Value* tmp = entryAlloca(recv->getType());
             builder_.CreateStore(recv, tmp);
             recv = tmp;
+            // fix #9530 (§28.3 K8.2 / K8.1 / §28.9, v0.360): the CONDITION /
+            // PATTERN-GUARD boundary's value-shaped temporary.
+            //
+            // §28.3 K8 (v0.360): a "full expression" is a maximal expression
+            // "at the enumerated positions (… each EVALUATION of a condition
+            // or guard …)", and K8.1: "Unbound owned temporaries are disposed
+            // at their full expression's end, after their uses, in reverse
+            // production order". K8.2: "Conditions and guards are
+            // per-evaluation boundaries: temporaries never accumulate across
+            // iterations."
+            //
+            // A value-shaped temporary (a `record` or a copyable `choice`
+            // CONSTRUCTION) produced while a condition or a guard is
+            // evaluated OWNS its runtime-managed payload (§28.9): the
+            // construction site's store is a BARE store, so the value ALIASES
+            // the +1 the argument producer minted. Nothing discharged it in
+            // that position — MEASURED on this fix's base (r30-c1 @
+            // d31be3957), 200 iterations under LeakSanitizer:
+            // `if Shape.Named("p" + (i + 1000).ToString()).Size() > 0 then`
+            // → "7600 byte(s) leaked in 400 allocation(s)".
+            //
+            // THE CAPTURE IS AT THE RECEIVER'S PRODUCTION POINT, because
+            // that is where the temporary's OWN SPILL SLOT is made — the
+            // `this` pointer the callee reads (§35.2). The K8.2 discharge
+            // (`emitCondBoundaryValueShapedTempReleases`) releases that
+            // slot's payload at the END of the condition's evaluation.
+            //
+            // THE PROOF is #9517's classifier, verbatim: a BORROW argument
+            // (a local, a parameter, a field read) is never captured, because
+            // the SOURCE owns that reference — releasing it here would be a
+            // DOUBLE FREE.
+            if (condBoundaryDepth_ > 0) {
+                const ast::Expr* recvTempExpr = nullptr;
+                if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                        call.callee.get()))
+                    recvTempExpr = ma->target.get();
+                registerCondBoundaryValueShapedTemp(recvTempExpr, tmp);
+            }
         }
         args.push_back(recv);
         argExprs.push_back(nullptr);  // receiver has no widening signedness
