@@ -5474,6 +5474,15 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // this exit like on every other — its `closureRelease` entry is kept
         // below instead of erased.
         bool retKeepsClosureRelease = false;
+        // fix #9712 (§28.9, §27.5, v0.360): the string twin. A `string` local
+        // whose release is armed although the body returns it by name is one
+        // the eligibility walk admitted ONLY because this return mints the
+        // caller's reference (`returnedStringLocalOwnsPlusOne` answers false
+        // for it; see `ignoreBareReturn_` at its walk): the slot's own
+        // reference is still its to give back on this edge, and on every path
+        // lowered after it, so its `stringRelease` entry is kept below
+        // instead of erased.
+        bool retKeepsStringRelease = false;
         const ast::Expr* retCore = rs->value.get();
         while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(retCore)) {
             if (!pb->operand) break;
@@ -5503,6 +5512,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         closureOutVarReleaseEligible_.count(
                             static_cast<const void*>(loc->decl)))
                         retKeepsClosureRelease = true;
+                    retKeepsStringRelease =
+                        loc->decl && currentFn_ == stringReleaseEligibleFn_ &&
+                        (stringReleaseEligible_.count(
+                             static_cast<const void*>(loc->decl)) ||
+                         stringBorrowRetainEligible_.count(
+                             static_cast<const void*>(loc->decl)));
                 }
             }
             // fix #7537 (§15.3 *Return* + *Parameter passing*, §28.1 clause 1,
@@ -5564,7 +5579,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             for (auto& scope : disposeStack_) {
                 scope.erase(
                     std::remove_if(scope.begin(), scope.end(),
-                        [retSlot, retKeepsClosureRelease](const auto& e) {
+                        [retSlot, retKeepsClosureRelease,
+                         retKeepsStringRelease](const auto& e) {
                             // #1418 / §27.5 / §28.9: if the returned local is a
                             // lambda-CAPTURED value local, its slot is the shared
                             // capture-cell holder. Returning it yields a COPY of the
@@ -5584,7 +5600,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                    !e.boxedCellFree &&
                                    !e.boxedCellFreeDeferred && !e.cellRelease &&
                                    !(retKeepsClosureRelease &&
-                                     e.closureRelease);
+                                     e.closureRelease) &&
+                                   !(retKeepsStringRelease &&
+                                     e.stringRelease);
                         }),
                     scope.end());
             }

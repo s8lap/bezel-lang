@@ -36662,6 +36662,13 @@ struct StringEscapeWalker {
     // LocalDecl-keyed walk, leaving them bit-identical.
     const sema::Symbol* targetSym = nullptr;
     bool escaped = false;
+    // fix #9712 (§28.9, §27.5, v0.360): the second walk of a local whose ONLY
+    // way out of the frame is a `return <target>;` under a branch of its scope
+    // reads that bare return as no escape (and records that it saw one), so the
+    // verdict says whether anything ELSE carries the local out. Default off:
+    // every other walk is bit-identical.
+    bool ignoreBareReturn_ = false;
+    bool sawIgnoredBareReturn_ = false;
     // FINDING [1] / §28.9 / §28.3: true while walking inside a lambda body. A
     // closure's heap env block captures (borrows) the target local and outlives
     // the producing scope (§28.9: the closure value itself is runtime-managed,
@@ -40818,6 +40825,12 @@ struct StringEscapeWalker {
             expr(lc->value.get(), /*safeRead=*/false); return;
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            // fix #9712 (§28.9, §27.5, v0.360): see ignoreBareReturn_.
+            if (ignoreBareReturn_ && !inLambda && r->value &&
+                isTargetIdent(r->value.get())) {
+                sawIgnoredBareReturn_ = true;
+                return;
+            }
             // fix #9361 (§28.11 / §28.9, v0.360): a COLLECTION LITERAL
             // returned — its TARGET is the enclosing method's RETURN type
             // (§15.4: "a `return` whose enclosing method's return type
@@ -50795,6 +50808,119 @@ Eff effStmt(const ast::Stmt* s, const KeepReach& in, const OrderCtx& c) {
     return unknown;
 }
 
+// fix #9674 / #9704 / #9712 (§28.9, §27.5, v0.360): does a `return <ld>;` of the
+// local keyed `key` sit BELOW a branch of the statement list that declares the
+// local (`body` is the whole function body) - under an `if` / `else` / `case`
+// arm, a loop body, a `try` / `catch` / `finally` or a `do` block nested in it -
+// so that some path out of the local's scope does not take it? `isTarget`
+// answers whether an expression is the bare name of the local. A `return` that
+// is a direct statement of the declaring list is reached on every path that
+// gets past it (the locals declared after the return cannot run), so the
+// slot's reference transferring out there leaves no path holding one. Shared by
+// the closure walk (collectClosureReleaseEligible, #9674) and the string walk
+// (collectStringReleaseEligible, #9712).
+bool bareReturnUnderBranchOf(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body, const void* key,
+        const std::function<bool(const ast::Expr*)>& isTarget) {
+    using StmtList = std::vector<std::unique_ptr<ast::Stmt>>;
+    // `exits` false: a bare `return <ld>;` below `st`. `exits` true: ANY
+    // way out of the statement's path (fix #9704: a `return` of something
+    // else, `throw`, `break`, `continue`), which a later direct
+    // `return <ld>;` of the declaring list can then be bypassed by.
+    std::function<bool(const ast::Stmt*, bool)> hasReturn =
+            [&](const ast::Stmt* st, bool exits) -> bool {
+        if (!st) return false;
+        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(st)) {
+            if (exits) return true;
+            return r->value && isTarget(r->value.get());
+        }
+        if (exits && (dynamic_cast<const ast::ThrowStmt*>(st) ||
+                      dynamic_cast<const ast::BreakStmt*>(st) ||
+                      dynamic_cast<const ast::ContinueStmt*>(st)))
+            return true;
+        auto any = [&](const StmtList& l) {
+            for (auto& x : l)
+                if (hasReturn(x.get(), exits)) return true;
+            return false;
+        };
+        if (auto* is = dynamic_cast<const ast::IfStmt*>(st)) {
+            if (any(is->ifBranch.body) || any(is->elseBody)) return true;
+            for (auto& br : is->elifBranches)
+                if (any(br.body)) return true;
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st)) {
+            return any(ws->body);
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(st)) {
+            return any(fs->body);
+        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(st)) {
+            return any(d->body);
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st)) {
+            if (any(ts->body) || any(ts->finallyBody)) return true;
+            for (auto& c : ts->catches)
+                if (hasReturn(c.body.get(), exits)) return true;
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st)) {
+            for (auto& arm : cs->arms)
+                if (any(arm.stmts)) return true;
+        }
+        return false;
+    };
+    // Find the list that holds the declaration, then ask whether any
+    // statement of it AFTER the declaration returns the local below a
+    // branch.
+    std::function<std::optional<bool>(const StmtList&)> inList =
+            [&](const StmtList& l) -> std::optional<bool> {
+        for (std::size_t i = 0; i < l.size(); ++i) {
+            if (static_cast<const void*>(l[i].get()) == key) {
+                // fix #9704 (§28.9, §27.5, v0.360): a direct `return
+                // <ld>;` is reached on every path only when no earlier
+                // statement after the declaration can leave the list
+                // first (an early `return g;`, `throw`, `break`,
+                // `continue`): that path never reaches the transfer, so
+                // it holds the slot's reference with nothing to give it
+                // back.
+                bool earlierExit = false;
+                for (std::size_t j = i + 1; j < l.size(); ++j) {
+                    const ast::Stmt* st = l[j].get();
+                    if (auto* r = dynamic_cast<const ast::ReturnStmt*>(st)) {
+                        if (r->value && isTarget(r->value.get()))
+                            return earlierExit;
+                        return false;  // the list ends here for ld
+                    }
+                    if (hasReturn(st, false)) return true;
+                    if (hasReturn(st, true)) earlierExit = true;
+                }
+                return false;
+            }
+        }
+        auto sub = [&](const StmtList& c) -> std::optional<bool> {
+            return inList(c);
+        };
+        for (auto& st : l) {
+            std::optional<bool> r;
+            if (auto* is = dynamic_cast<const ast::IfStmt*>(st.get())) {
+                r = sub(is->ifBranch.body);
+                for (auto& br : is->elifBranches)
+                    if (!r) r = sub(br.body);
+                if (!r) r = sub(is->elseBody);
+            } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st.get())) {
+                r = sub(ws->body);
+            } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(st.get())) {
+                r = sub(fs->body);
+            } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(st.get())) {
+                r = sub(d->body);
+            } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st.get())) {
+                r = sub(ts->body);
+                if (!r) r = sub(ts->finallyBody);
+            } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st.get())) {
+                for (auto& arm : cs->arms)
+                    if (!r) r = sub(arm.stmts);
+            }
+            if (r) return r;
+        }
+        return std::nullopt;
+    };
+    return inList(body).value_or(false);
+}
+
 }  // namespace
 
 
@@ -52045,106 +52171,12 @@ void Emitter::collectClosureReleaseEligible(
     // declared after the return cannot run), so the slot's reference
     // transferring out there leaves no path holding one.
     auto bareReturnUnderBranch = [&](const ast::Node* ld) -> bool {
-        using StmtList = std::vector<std::unique_ptr<ast::Stmt>>;
-        const void* key = static_cast<const void*>(ld);
-        // `exits` false: a bare `return <ld>;` below `st`. `exits` true: ANY
-        // way out of the statement's path (fix #9704: a `return` of something
-        // else, `throw`, `break`, `continue`), which a later direct
-        // `return <ld>;` of the declaring list can then be bypassed by.
-        std::function<bool(const ast::Stmt*, bool)> hasReturn =
-                [&](const ast::Stmt* st, bool exits) -> bool {
-            if (!st) return false;
-            if (auto* r = dynamic_cast<const ast::ReturnStmt*>(st)) {
-                if (exits) return true;
-                ClosureEscapeWalker rw{ctx_, key, &slotPolicy};
-                return r->value && rw.isTargetIdent(r->value.get());
-            }
-            if (exits && (dynamic_cast<const ast::ThrowStmt*>(st) ||
-                          dynamic_cast<const ast::BreakStmt*>(st) ||
-                          dynamic_cast<const ast::ContinueStmt*>(st)))
-                return true;
-            auto any = [&](const StmtList& l) {
-                for (auto& x : l)
-                    if (hasReturn(x.get(), exits)) return true;
-                return false;
-            };
-            if (auto* is = dynamic_cast<const ast::IfStmt*>(st)) {
-                if (any(is->ifBranch.body) || any(is->elseBody)) return true;
-                for (auto& br : is->elifBranches)
-                    if (any(br.body)) return true;
-            } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st)) {
-                return any(ws->body);
-            } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(st)) {
-                return any(fs->body);
-            } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(st)) {
-                return any(d->body);
-            } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st)) {
-                if (any(ts->body) || any(ts->finallyBody)) return true;
-                for (auto& c : ts->catches)
-                    if (hasReturn(c.body.get(), exits)) return true;
-            } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st)) {
-                for (auto& arm : cs->arms)
-                    if (any(arm.stmts)) return true;
-            }
-            return false;
-        };
-        // Find the list that holds the declaration, then ask whether any
-        // statement of it AFTER the declaration returns the local below a
-        // branch.
-        std::function<std::optional<bool>(const StmtList&)> inList =
-                [&](const StmtList& l) -> std::optional<bool> {
-            for (std::size_t i = 0; i < l.size(); ++i) {
-                if (static_cast<const void*>(l[i].get()) == key) {
-                    // fix #9704 (§28.9, §27.5, v0.360): a direct `return
-                    // <ld>;` is reached on every path only when no earlier
-                    // statement after the declaration can leave the list
-                    // first (an early `return g;`, `throw`, `break`,
-                    // `continue`): that path never reaches the transfer, so
-                    // it holds the slot's reference with nothing to give it
-                    // back.
-                    bool earlierExit = false;
-                    for (std::size_t j = i + 1; j < l.size(); ++j) {
-                        const ast::Stmt* st = l[j].get();
-                        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(st)) {
-                            ClosureEscapeWalker rw{ctx_, key, &slotPolicy};
-                            if (r->value && rw.isTargetIdent(r->value.get()))
-                                return earlierExit;
-                            return false;  // the list ends here for ld
-                        }
-                        if (hasReturn(st, false)) return true;
-                        if (hasReturn(st, true)) earlierExit = true;
-                    }
-                    return false;
-                }
-            }
-            auto sub = [&](const StmtList& c) -> std::optional<bool> {
-                return inList(c);
-            };
-            for (auto& st : l) {
-                std::optional<bool> r;
-                if (auto* is = dynamic_cast<const ast::IfStmt*>(st.get())) {
-                    r = sub(is->ifBranch.body);
-                    for (auto& br : is->elifBranches)
-                        if (!r) r = sub(br.body);
-                    if (!r) r = sub(is->elseBody);
-                } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st.get())) {
-                    r = sub(ws->body);
-                } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(st.get())) {
-                    r = sub(fs->body);
-                } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(st.get())) {
-                    r = sub(d->body);
-                } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st.get())) {
-                    r = sub(ts->body);
-                    if (!r) r = sub(ts->finallyBody);
-                } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st.get())) {
-                    for (auto& arm : cs->arms)
-                        if (!r) r = sub(arm.stmts);
-                }
-                if (r) return r;
-            }
-            return std::nullopt;
-        };
-        return inList(body).value_or(false);
+        return bareReturnUnderBranchOf(
+            body, static_cast<const void*>(ld), [&](const ast::Expr* e) {
+                ClosureEscapeWalker rw{ctx_, static_cast<const void*>(ld),
+                                       &slotPolicy};
+                return rw.isTargetIdent(e);
+            });
     };
 
     std::unordered_set<const void*> returnedByName;
@@ -54629,6 +54661,32 @@ void Emitter::collectStringReleaseEligible(
         const ast::Type* rtn = returnReprTypeNode();
         slotPolicy.returnTy = rtn ? ctx_.resolvedType(*rtn) : nullptr;
     }
+    // fix #9712 (§28.9, §27.5, v0.360): a string local whose ONLY way out of the
+    // frame is a bare `return <ld>;` under a branch of its scope. Such a return
+    // transfers the slot's reference on the paths that take it, and every other
+    // path out of the scope leaves the reference in the slot with no release
+    // armed (the walk above reads the return as an escape, so the local is not
+    // eligible): a leak per call that does not return it. The local is made
+    // eligible instead - the scope-end release fires on EVERY exit and the
+    // return mints its own reference (`returnedStringLocalOwnsPlusOne` answers
+    // false for an eligible local), so the returning path gives the slot's
+    // reference back exactly once and hands the caller one of its own.
+    // `proto` is the configured walker BEFORE its first walk.
+    auto returnedOnlyUnderBranch = [&](const ast::Node* ld,
+                                       const StringEscapeWalker& proto) {
+        // An ASYNC body's `return` of a string mints nothing (the result slot
+        // takes the local's reference and nobody discharges a minted one: see
+        // the async arm of the ReturnStmt lowering), so it stays an escape.
+        if (asyncResultSemaType_ || smStateStruct_) return false;
+        StringEscapeWalker rw = proto;
+        if (!bareReturnUnderBranchOf(
+                body, static_cast<const void*>(ld),
+                [&](const ast::Expr* e) { return rw.isTargetIdent(e); }))
+            return false;
+        rw.ignoreBareReturn_ = true;
+        for (auto& s : body) { rw.stmt(s.get()); if (rw.escaped) break; }
+        return !rw.escaped && rw.sawIgnoredBareReturn_;
+    };
     for (const ast::Node* ld : producerCandidates) {
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
         w.stringReleaseMode = true;  // #1997: OPT-IN the plain-`:=` relaxation
@@ -54673,8 +54731,9 @@ void Emitter::collectStringReleaseEligible(
         // assignment, or a span that escapes) keeps the conservative escape.
         w.ctorSpanBorrowDecl = &ctorSpanBorrowDecl_;
         w.ctorRecordBorrowDecl = &ctorRecordBorrowDecl_;  // fix #5855
+        const StringEscapeWalker proto = w;  // fix #9712: pre-walk state
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
-        if (!w.escaped)
+        if (!w.escaped || returnedOnlyUnderBranch(ld, proto))
             stringReleaseEligible_.insert(static_cast<const void*>(ld));
     }
     // #429: a BORROW-bound string local is eligible for retain-at-bind +
@@ -54726,8 +54785,9 @@ void Emitter::collectStringReleaseEligible(
         // assignment, or a span that escapes) keeps the conservative escape.
         w.ctorSpanBorrowDecl = &ctorSpanBorrowDecl_;
         w.ctorRecordBorrowDecl = &ctorRecordBorrowDecl_;  // fix #5855
+        const StringEscapeWalker proto = w;  // fix #9712: pre-walk state
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
-        if (!w.escaped)
+        if (!w.escaped || returnedOnlyUnderBranch(ld, proto))
             stringBorrowRetainEligible_.insert(static_cast<const void*>(ld));
     }
 }
