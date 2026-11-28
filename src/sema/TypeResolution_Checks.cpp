@@ -10214,6 +10214,7 @@ void Resolver::checkAbstractImplementations() {
                     }
                     return true;
                 };
+                bool nonPublicWitnessSkipped = false;
                 TypeSymbol* c = t;
                 while (c && !impl) {
                     MethodSymbol* firstArityMatch = nullptr;
@@ -10228,7 +10229,13 @@ void Resolver::checkAbstractImplementations() {
                         // non-public member is not a witness at all — it is
                         // skipped here, and the obligation loop below reports
                         // the enum's absent public witness.
-                        if (isEnum && !memberIsPublic(ms)) continue;
+                        // fix #9494 (§11.2, v0.360): the same clause holds on
+                        // the class/record path.
+                        if (!memberIsPublic(ms)) {
+                            if (ms->params.size() == im->params.size())
+                                nonPublicWitnessSkipped = true;
+                            continue;
+                        }
                         if (ms->params.size() == im->params.size()) {
                             if (!firstArityMatch) {
                                 firstArityMatch = ms;
@@ -10288,6 +10295,19 @@ void Resolver::checkAbstractImplementations() {
                             "under the interface's substitution, with only the "
                             "T -> T? parameter nullability widening admitted "
                             "(§11.2)");
+                    }
+                    // fix #9494 (§11.2, v0.360): a class/record whose only
+                    // same-name, same-arity member is non-public is not
+                    // reported by the abstractNames/abstractArities loops
+                    // (that member is in concreteNames), so report it here.
+                    if (!isEnum && !witnessOnly && nonPublicWitnessSkipped) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, t->declLoc,
+                            std::string(kindWord) + " `" + std::string(t->name) +
+                            "` does not implement interface `" +
+                            std::string(obl.iface->name) + "`'s member `" +
+                            std::string(name) + "` — the matching member must "
+                            "be declared `public` (§11.2, §14.2)");
                     }
                     continue;  // missing/arity mismatch already reported above
                 }
