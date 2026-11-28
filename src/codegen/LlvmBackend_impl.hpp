@@ -2017,6 +2017,10 @@ private:
         inlineOutVarSlots_.insert(slot);
         if (declNode && !disposeStack_.empty()) {
             recordDeclScopeDepth(declNode);
+            // fix #9798 (§22.4, v0.360): an `if`-condition recipient belongs
+            // to the ENCLOSING block, not to lowerIf's condition scope.
+            if (inIfCondOutScope())
+                declScopeDepth_[declNode] = ifCondEnclosingDepth_;
             if (whileCondFn_ && whileCondFn_ == currentFn_ &&
                 whileCondEnclosingDepth_ == disposeStack_.size()) {
                 declScopeDepth_[declNode] = disposeStack_.size() + 1;
@@ -2024,6 +2028,20 @@ private:
                 whileCondOutVarEnclosingDepth_[slot] = disposeStack_.size();
             }
         }
+    }
+    // fix #9798 (§22.4, v0.360): the `if` / `elif` condition being lowered
+    // right now. `ifCondFn_` is the body it is lowered in, so a lambda body
+    // lowered on demand inside the condition does not match.
+    // `ifCondEnclosingDepth_` is `disposeStack_.size()` around the `if`; the
+    // condition scope lowerIf pushes sits on top of it, so a scope opened
+    // inside the condition does not match either. Set and restored by
+    // `lowerIf`.
+    llvm::Function* ifCondFn_ = nullptr;
+    std::size_t ifCondEnclosingDepth_ = 0;
+    bool inIfCondOutScope() const {
+        return ifCondFn_ && ifCondFn_ == currentFn_ &&
+               ifCondEnclosingDepth_ >= 1 &&
+               disposeStack_.size() == ifCondEnclosingDepth_ + 1;
     }
     // fix-forward #9717 (§22.4 / §27.5 / §28.9, v0.360): the `while`
     // condition being lowered right now. `whileCondFn_` is the body it is
@@ -4221,6 +4239,15 @@ private:
         const sema::TypeRef* valueLikeChoiceClosureReleaseRef = nullptr;
     };
     std::vector<std::vector<Disposal>> disposeStack_;
+    // fix #9798 (§22.4, v0.360): the scope an `out` recipient's scope-end
+    // disposal / release is registered on. It is the innermost scope, except
+    // that inside an `if` condition (`inIfCondOutScope`) it is the ENCLOSING
+    // block's: "The variable's scope is the enclosing block, from the call
+    // onward ... after the call".
+    std::vector<Disposal>& outVarDisposeScope() {
+        return inIfCondOutScope() ? disposeStack_[ifCondEnclosingDepth_ - 1]
+                                  : disposeStack_.back();
+    }
     // §28.3 (line 4910): owned parameters of the current function awaiting
     // unwind-disposal registration. bindParameters collects them (no dispose
     // scope is open yet); lowerScopedBlock registers them into the function-body

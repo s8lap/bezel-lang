@@ -4302,7 +4302,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
                         if (outOwnedRecipientDisposes(recipTy)) {
                             Disposal disp{outSlot, nullptr};
                             disp.dynamicDispose = true;  // §28.11: owned class elem
-                            disposeStack_.back().push_back(disp);
+                            outVarDisposeScope().push_back(disp);
                         }
                         // value substitution: marker erased → no disposal (no-op).
                     }
@@ -4390,7 +4390,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
                                 d.dynamicDispose = true;
                             else
                                 d.unwindOnly = true;
-                            disposeStack_.back().push_back(d);
+                            outVarDisposeScope().push_back(d);
                         }
                     }
                 }
@@ -4453,7 +4453,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
                             d.dynamicDispose = true;
                         else
                             d.unwindOnly = true;
-                        disposeStack_.back().push_back(d);
+                        outVarDisposeScope().push_back(d);
                     }
                 }
             }
@@ -4706,7 +4706,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
             Disposal d{slot, nullptr};
             d.closureRelease = true;
             d.nullSlotAfterRelease = true;
-            disposeStack_.back().push_back(d);
+            outVarDisposeScope().push_back(d);
         }
         // fix #3842 (§22.4, v0.289 L2; §28.3, §28.11): `out owned var x` is
         // RETIRED, and `out var x` is now the sole inline owned form — it
@@ -4767,7 +4767,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
                 Disposal d{slot, nullptr};
                 if (loc->autoDropAtScopeEnd) d.dynamicDispose = true;
                 else d.unwindOnly = true;
-                disposeStack_.back().push_back(d);
+                outVarDisposeScope().push_back(d);
             }
         }
         pos++;
@@ -4882,7 +4882,7 @@ void Emitter::registerBuiltinOutVarStringRelease(const ast::CallExpr& call,
     Disposal d{slot, nullptr};
     d.stringRelease = true;
     d.nullSlotAfterRelease = true;
-    disposeStack_.back().push_back(d);
+    outVarDisposeScope().push_back(d);
 }
 
 void Emitter::registerOutVarStringRelease(const ast::IdentifierExpr& id,
@@ -4944,7 +4944,7 @@ void Emitter::registerOutVarStringRelease(const ast::IdentifierExpr& id,
     Disposal d{slot, nullptr};
     d.stringRelease = true;
     d.nullSlotAfterRelease = true;
-    disposeStack_.back().push_back(d);
+    outVarDisposeScope().push_back(d);
 }
 
 // fix #3305 / §22.4 / §22.3 / §28.9 (v0.268) — see the declaration in
@@ -5090,7 +5090,7 @@ void Emitter::registerCtorOutVarStringRelease(
     Disposal d{slot, nullptr};
     d.stringRelease = true;
     d.nullSlotAfterRelease = true;
-    disposeStack_.back().push_back(d);
+    outVarDisposeScope().push_back(d);
 }
 
 // §22.4 / §7.9 (v0.235, #2395) — see the declaration in LlvmBackend_impl.hpp.
@@ -5301,7 +5301,7 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
                             d.dynamicDispose = true;
                         else
                             d.unwindOnly = true;
-                        disposeStack_.back().push_back(d);
+                        outVarDisposeScope().push_back(d);
                     }
                 }
             }
@@ -5363,7 +5363,7 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
                         outOwnedRecipientDisposes(recipTy)) {
                         Disposal disp{outSlot, nullptr};
                         disp.dynamicDispose = true;
-                        disposeStack_.back().push_back(disp);
+                        outVarDisposeScope().push_back(disp);
                     }
                 }
             }

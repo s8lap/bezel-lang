@@ -9376,22 +9376,40 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
         return mergeBB;
     };
 
-    // #1387 Item 1 / §28.11 / §22.4: push a dedicated condition scope so
-    // out-inline locals declared in an if/elif CONDITION (e.g.
-    // `if s.TryPop(out using var top)`) are disposed at the END of the
-    // if-statement, not at the end of the enclosing block.
+    // #1387 Item 1 / §28.3 K8: push a dedicated condition scope. What the
+    // CONDITION's evaluation registers here (an unbound owned temporary,
+    // K8.1: "disposed at their full expression's end") is emitted at the
+    // `if.end` merge, and terminating paths reach it through
+    // emitAllDisposals.
     //
-    // ensureOutVarSlots (called inside lowerExpr for the condition call)
-    // registers each out-inline local's disposal into disposeStack_.back().
-    // Without this scope they land in the OUTER block's scope and are never
-    // disposed until the outer block exits — causing a leak (return 122
-    // instead of 121 in the test). With this scope:
-    //   • normal-exit (merge): emitDisposals fires at the if's end → correct.
-    //   • terminating paths (return/throw): emitAllDisposals includes this
-    //     scope → correct (no disposal missed, no double-free).
-    // The dynamicDispose entries are null-guarded, so paths where TryPop
-    // returned false (slot null) are always safe.  // per §28.3, §22.4, §28.11
+    // fix #9798 (§22.4, v0.360): an inline `out var` / `out using var`
+    // recipient, and a pre-declared `out x` recipient, introduced by the
+    // condition is NOT one of those. "The variable's scope is the enclosing
+    // block, from the call onward. It is in scope in both branches of any
+    // surrounding `if` and after the call", and the `out using var conn`
+    // example is "disposed at end of enclosing block". The old #1387
+    // behaviour, which drained the recipient here at the `if.end`, destroyed
+    // it before a read after the `if` (`if not s.TryPop(out var b) then
+    // return 1; end; b!.v` threw). So while the condition is lowered,
+    // `ifCondFn_` / `ifCondEnclosingDepth_` make `outVarDisposeScope()`
+    // route the out-recipient registrations of `ensureOutVarSlots` /
+    // `ensureCtorOutVarSlots` past this scope to the ENCLOSING block's
+    // scope, which is the scope a statement-level `var ok :=
+    // s.TryPop(out var b);` and a `while` condition already use. The
+    // recipient's declaration depth (`noteInlineOutVarSlot`, #9717) is the
+    // enclosing block's too, so a capture lives as long as the recipient.
     disposeStack_.emplace_back();  // condition scope
+    llvm::Function* const savedIfCondFn = ifCondFn_;
+    const std::size_t savedIfCondDepth = ifCondEnclosingDepth_;
+    struct RestoreIfCond {
+        Emitter* e;
+        llvm::Function* fn;
+        std::size_t depth;
+        ~RestoreIfCond() {
+            e->ifCondFn_ = fn;
+            e->ifCondEnclosingDepth_ = depth;
+        }
+    } restoreIfCond{this, savedIfCondFn, savedIfCondDepth};
 
     // The if-branch and each elif form a (condition, body) test chain.
     std::vector<const ast::IfStmt::Branch*> chain;
@@ -9418,7 +9436,11 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
             // classifier, so a BORROW argument is never released (that would
             // be a double free). `lowerCondBoundaryExpr` is the ONE place a
             // boundary opens, so its scope is uniform (fix-forward #9530).
+            ifCondFn_ = currentFn_;  // fix #9798, see above
+            ifCondEnclosingDepth_ = disposeStack_.size() - 1;
             cond = lowerCondBoundaryExpr(*br->condition);
+            ifCondFn_ = savedIfCondFn;
+            ifCondEnclosingDepth_ = savedIfCondDepth;
         }
         // fix #5137 (§7.11, v0.313): the §7.11 'no three-valued logic' gate at
         // if-conditions (src/sema/ExprTypecheck.cpp ~6201) admits a `bool?`

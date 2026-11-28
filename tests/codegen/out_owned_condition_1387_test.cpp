@@ -3,12 +3,15 @@
 // declared in an IF-CONDITION.
 //
 // ITEM 1 (#1387 §28.11 / §22.4):
-//   `if s.TryPop(out using var top) then ... end` must dispose `top` at the END
-//   OF THE IF STATEMENT. Before the fix, the disposal was registered in the
-//   enclosing scope (block or method), so `top` stayed alive past the `end` --
-//   a leak of potentially multiple iterations. The fix pushes a dedicated
-//   condition scope in `lowerIf` so out-inline locals land there and are
-//   emitted by `emitDisposals` at the `if.end` merge block.
+//   `if s.TryPop(out using var top) then ... end` must DISPOSE `top` (it used
+//   to leak). WHERE is §22.4's (v0.360): "The variable's scope is the enclosing
+//   block, from the call onward. It is in scope in both branches of any
+//   surrounding `if` and after the call", and the spec's own `out using var
+//   conn` example is "disposed at end of enclosing block". #1387 first
+//   disposed it at the END OF THE IF STATEMENT (a dedicated condition scope in
+//   `lowerIf`); fix #9798 retired that scope, because it destroyed the
+//   recipient before a read after the `if`. The recipient is now disposed at
+//   the end of the enclosing block, still exactly once.
 //
 // ITEM 2 (#1387 §28.3 v0.150 / §17.13):
 //   `out owned var top` inline locals in an if-condition now follow the §28.3
@@ -65,11 +68,15 @@ const char* kCellHdr =
 
 // §28.11 / §22.4 / #1387 (headline): two cells on a stack, TryPop the top into
 // `out using var top`. Capture Cell._n INSIDE the body (=2: both alive) and
-// AFTER the if (=1: top disposed at the if's `end`). The remaining cell is still
-// in the stack. Before the fix, `top` stayed alive past the `end` so `afterIf`
-// was 2, giving return value 22. The fix disposes `top` at the if-statement's
-// `end` so `afterIf`=1 --> return 21.
-BEZEL_TEST(out_owned_condition_1387, if_cond_out_using_var_disposed_at_if_end) {
+// AFTER the if (=2: `top` is still in scope, §22.4 "in scope ... after the
+// call"; it is disposed at the end of the enclosing block, Main). The other
+// cell is still in the stack --> return 22.
+// fix #9798 (§22.4, v0.360): this row pinned 21 (`top` disposed at the if's
+// `end`), which is the premature disposal #9798 removed. The no-leak half of
+// #1387 is pinned by the false-path row below and by
+// if_cond_out_recipient_scope_9798_test.cpp's ASan loop rows.
+BEZEL_TEST(out_owned_condition_1387,
+           if_cond_out_using_var_disposed_at_enclosing_block_end) {
     BEZEL_EXPECT_EQ(run(std::string(kCellHdr) +
         "class C public static method Main(): int "
         "  var inBody: int := 0; "
@@ -83,8 +90,8 @@ BEZEL_TEST(out_owned_condition_1387, if_cond_out_using_var_disposed_at_if_end) {
         "  afterIf := Cell._n; "
         "  return inBody * 10 + afterIf; "
         "end Main; end C;"),
-    // inBody=2 (both cells alive in body), afterIf=1 (top disposed at if-end)
-    21);
+    // inBody=2 (both cells alive in body), afterIf=2 (top still in scope)
+    22);
 }
 
 // §28.11 / §22.4 / #1387 (false path -- empty stack): TryPop returns false, the
