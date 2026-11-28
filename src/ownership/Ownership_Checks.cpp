@@ -12906,7 +12906,7 @@ void MethodOwnership::checkOwningMatchArmEscape(const ast::CaseExpr& ce) {
 // `string` — contributes nothing". Decided by TYPE STRUCTURE: a scalar or
 // `string` (and their nullables), an enum, a value-like choice (§35.4 rule 3:
 // never holds a borrow), or a record every storage field of which is itself
-// such a type. `Object` and `None` share the Primitive kind but `Object` is a
+// such a type (auto-properties count as storage, §9.2). `Object` and `None` share the Primitive kind but `Object` is a
 // class; a function value, a class, an interface, a generic parameter, an
 // array, a borrow-bearing or owning choice and a record with any of those
 // fields all answer false, so a captured copy of one stays a capture.
@@ -12927,9 +12927,20 @@ static bool typeCarriesNoBorrow(const sema::TypeRef* t,
     }
     if (ts->kind == ast::TypeDeclKind::Record) {
         if (!seen.insert(t).second) return true;  // cycle adds nothing new
-        const bool carrying = sema::anyRecordStorageField(
-            ts, ctx, [&](const sema::Symbol*, const sema::TypeRef* ft) {
-                return !typeCarriesNoBorrow(ft, ctx, seen);
+        // Walk EVERY non-static instance storage member, auto-properties
+        // included (§9.2: a body record's storage IS its auto-properties; §9.1:
+        // a positional component is an auto-property). `anyRecordStorageField`
+        // skips them by contract, so it would call a record with a class-typed
+        // auto-property "no borrow". An unresolvable member type is null and
+        // `typeCarriesNoBorrow(null)` is false, so it fails closed.
+        bool carrying = false;
+        sema::recordStorageMembers(
+            ts, ctx, [&](const sema::RecordStorageMember& m) {
+                if (!typeCarriesNoBorrow(m.type, ctx, seen)) {
+                    carrying = true;
+                    return false;  // stop
+                }
+                return true;
             });
         seen.erase(t);
         return !carrying;
