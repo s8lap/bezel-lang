@@ -2742,6 +2742,28 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
     return groups;
 }
 
+// fix #9840 (spec §28.3 announcement table, §28.9, v0.360): is the receiver of a
+// §5 terminal a NAMED source, one owned by a scope or an object rather than by
+// this expression? A local, a parameter, and a bare-identifier FIELD (implicit
+// `this`, or a static field) are named; a field/property read through a member
+// access (`this.seq`, `obj.seq`) is owned by the object. A bare-identifier
+// property read is named when it is an auto-property or a proven lend (§28.9
+// makes a property read a lend), mirroring the for-in consumers.
+bool Emitter::materializeSourceIsNamed(const ast::Expr& recvExpr) {
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&recvExpr)) {
+        sema::Symbol* sym = ctx_.exprSymbol(*id);
+        if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
+            dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr ||
+            dynamic_cast<sema::FieldSymbol*>(sym) != nullptr)
+            return true;
+        if (auto* ps = dynamic_cast<sema::PropertySymbol*>(sym))
+            return sema::isAutoPropertyStorageSymbol(ps, ctx_) ||
+                   (!isVirtualProperty(ps) && propertyReadIsLend(ps, &recvExpr));
+        return false;
+    }
+    return dynamic_cast<const ast::MemberAccessExpr*>(&recvExpr) != nullptr;
+}
+
 // fix #9563 (stdlib §5, spec §28.3 *Exception-path discharge*, §28.9, v0.360):
 // see the declaration. A materializing drain (`materializeVtableIEnumerableToArray`,
 // `materializeUserEnumerableToArray`) holds three things no scope's unwind list
@@ -2901,14 +2923,7 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
     // gate gives them back itself before it routes the fault outward. A
     // named source is disposed at its own scope end and is left alone.
     std::vector<llvm::Value*> drainOwned{en};
-    bool matSourceIsNamed = false;
-    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&recvExpr)) {
-        sema::Symbol* sym = ctx_.exprSymbol(*id);
-        matSourceIsNamed = dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
-                           dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr;
-    } else if (dynamic_cast<const ast::MemberAccessExpr*>(&recvExpr)) {
-        matSourceIsNamed = true;
-    }
+    const bool matSourceIsNamed = materializeSourceIsNamed(recvExpr);
     if (!matSourceIsNamed) drainOwned.push_back(srcObj);
     const sema::TypeRef* matStrElem = resolveTypeParamRef(elemRef);
     const bool matStrElems =
@@ -3010,23 +3025,12 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
     // Dispose the SOURCE too when it is a freshly produced temporary (no owning
     // binding) — a named local/param/field source is disposed at its own scope
     // end, so disposing here would double-free.
-    bool sourceIsNamed = false;
-    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&recvExpr)) {
-        sema::Symbol* sym = ctx_.exprSymbol(*id);
-        sourceIsNamed = dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
-                        dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr;
-    } else if (dynamic_cast<const ast::MemberAccessExpr*>(&recvExpr)) {
-        // A field/property read (`this.seq`, `obj.seq`) is owned by the object,
-        // not this expression — do not dispose it here.
-        sourceIsNamed = true;
-    } else if (isOrderedBorrowCallResult(recvExpr)) {
-        // fix #9801 (§28.3 *Calls mint for the mint-announcing families*
-        // clause 2 and announcement table row 4, v0.360): a call whose
-        // declared return is the plain `IOrderedEnumerable<T>` is a
-        // receiver-(parameter-)sourced BORROW, never an owned frame, so this
-        // expression owes it no dispose — the receiver's storage does.
-        sourceIsNamed = true;
-    }
+    // fix #9801 (§28.3 *Calls mint for the mint-announcing families* clause 2
+    // and announcement table row 4, v0.360): a call whose declared return is
+    // the plain `IOrderedEnumerable<T>` is a receiver-sourced BORROW, so this
+    // expression owes it no dispose.
+    const bool sourceIsNamed = materializeSourceIsNamed(recvExpr) ||
+                               isOrderedBorrowCallResult(recvExpr);
     if (!sourceIsNamed) {
         llvm::Value* svt = builder_.CreateLoad(ptrTy(), srcObj);
         llvm::Value* sSlot =

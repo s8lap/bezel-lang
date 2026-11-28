@@ -31233,6 +31233,9 @@ private:
     // a temporary (a named local/param/field source is disposed at its own scope
     // end). `elemRef` receives the element TypeRef. Returns the array, or null if
     // the receiver is not vtable-backed.
+    // fix #9840: the shared named-source verdict of the §5 materializers.
+    bool materializeSourceIsNamed(const ast::Expr& recvExpr);
+
     llvm::Value* materializeVtableIEnumerableToArray(const ast::Expr& recvExpr,
                                                      sema::TypeRef*& elemRef);
 
