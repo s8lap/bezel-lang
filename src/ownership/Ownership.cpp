@@ -9794,6 +9794,26 @@ bool MethodOwnership::initIsElementReadBorrow(const ast::Expr& init) const {
 // `disposeAliasSource` does.
 bool MethodOwnership::initIsMoveBorrowBinding(const ast::Expr& init) {
     if (initIsElementReadBorrow(init)) return true;
+    // fix #9711 (§28.3.7, §28.3.4 *Producers* "Any call", §28.3.5 row 4,
+    // stdlib §4.9 `GetOrNull`, v0.360): a local bound from a CALL whose result
+    // is a borrow of a stored element (`d.GetOrNull("k")!`, a user accessor
+    // returning a stored field) is the same borrow as an element read.
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(
+            peelForceUnwraps(&init))) {
+        // A user method / function value: the announcement table's row 4.
+        if (callResultIsAnnouncedBorrow(init)) return true;
+        // A BUILTIN callee (`callResultIsAnnouncedBorrow` leaves it
+        // unclassified): borrowed by the dataflow's own `producerState`, a
+        // borrowable class/interface result, and not one of the fresh-owned
+        // builtin productions (`Sorted()`-style materializers, static
+        // factories) the pass tracks Borrowed for disposal bookkeeping only.
+        if (common::calleeMethodDecl(*call, ctx_)) return false;
+        if (common::isBuiltinOwnedMaterializerCall(*call, ctx_) ||
+            common::isBuiltinOwnedStaticFactoryCall(*call, ctx_))
+            return false;
+        if (producerState(*call) != OwnershipState::Borrowed) return false;
+        return isBorrowableOwnedSinkType(ctx_.exprType(*call));
+    }
     const auto* id = dynamic_cast<const ast::IdentifierExpr*>(
         peelForceUnwraps(&init));
     if (!id) return false;
