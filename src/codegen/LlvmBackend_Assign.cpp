@@ -13760,36 +13760,13 @@ std::string Emitter::ownedWrapDisposerKey(llvm::Function* elDisp) {
     return elDisp ? ("$" + elDisp->getName().str()) : std::string();
 }
 
-llvm::Value* Emitter::wrapOwnedArrayAsIEnumerable(llvm::Value* arr,
-                                                  const sema::TypeRef* iEnumTy) {
-    // fix #6544 (§28.11 / §29.1 / §29.2; stdlib §4.13, v0.338): an
-    // `IOwningEnumerable<T>` head DRAINS. §29.1 makes slot 3 `TakeCurrent` —
-    // "transfers ownership of the most-recently-yielded value to the caller,
-    // leaving the enumerator's internal slot empty" — so ownership LEAVES the
-    // collection at each yield, and §28.11's `Dispose()` row then owes the
-    // frame "every live element" (what the drain did NOT pop) plus the storage.
-    //
-    // This frame is the collection's SOLE owner (the callee returned it, #1911
-    // / §28.3 K3), so nobody else can pay that. Every other owning head already
-    // drains for this reason — `owningDrainWrapForHead` (#3385 / #3405 / #3461)
-    // routes the three BORROWING leaves there, and `Drain()` itself mints the
-    // same shape (stdlib §4.5). This one leaf installed the plain borrowing
-    // MoveNext/Current and `consultHeader = 0`, so it freed the storage and
-    // stranded every element: MEASURED on HEAD, a callee-owned `OwningArray<Item>`
-    // bound at an `IOwningEnumerable<Item>` head and never iterated leaked
-    // 32 B in 2 allocations (`bz$M.Holder$ctor`), and a PARTIAL iteration
-    // (`break`) leaked the remainder the same way. Flipping only the
-    // #6439 `consultHeader` flag would have been the wrong repair — with no
-    // drain the array still names pointers the loop already freed, and that
-    // measured `heap-use-after-free` in `bz$elemDispose` on the fully-iterated
-    // twin. Draining FIRST is what makes the cascade correct in every state.
-    //
-    // `ownsBacking = true`: the source frame's slot-1 Dispose reclaims the
-    // array itself, since no other owner exists. Its slot-4 clones carry a
-    // frame-only Dispose (see `wrapArrayAsIOwningEnumerator`).
-    if (builtinTypeName(iEnumTy) == "IOwningEnumerable")
-        return wrapArrayAsIOwningEnumerator(arr, iEnumTy, /*lifo=*/false,
-                                            /*ownsBacking=*/true);
+// fix #9781 (stdlib §5 `IOrderedEnumerable<T>`, v0.360): the once-per-
+// element-type machinery of `wrapOwnedArrayAsIEnumerable` (the owning Dispose,
+// GetEnumerator and vtable), split out so `orderedSnapshotVtable` can name the
+// owning vtable at a site that allocates no wrapper. Byte-identical output.
+llvm::GlobalVariable* Emitter::ensureOwnedArrayEnumVtable(
+        const sema::TypeRef* iEnumTy, llvm::StructType*& stTyOut,
+        int64_t& eszOut) {
     llvm::Type* elemTy = i32();
     if (iEnumTy && !iEnumTy->genericArgs.empty() && iEnumTy->genericArgs[0])
         elemTy = lowerTypeRef(iEnumTy->genericArgs[0]);
@@ -13960,6 +13937,82 @@ llvm::Value* Emitter::wrapOwnedArrayAsIEnumerable(llvm::Value* arr,
         vtGV->setInitializer(llvm::ConstantArray::get(vtTy, elems));
     }
 
+    stTyOut = stTy;
+    eszOut = m.esz;
+    return vtGV;
+}
+
+// fix #9781 (stdlib §5 `IOrderedEnumerable<T>` / `ThenBy`, v0.360): the vtable
+// that MARKS an owning array enumerator as the snapshot of an ordered query —
+// the value a named `IOrderedEnumerable<T>` holds. Its slots are the owning
+// vtable's (so every consumer drives it exactly as before); only its IDENTITY
+// differs, which is what lets a §5 operator over such a value find the
+// snapshot's recorded order (bz_array_t::order_ranks) and nothing else's:
+// a user class implementing `IOrderedEnumerable<T>` never carries it.
+llvm::GlobalVariable* Emitter::orderedSnapshotVtable(
+        const sema::TypeRef* iOrdTy) {
+    llvm::StructType* stTy = nullptr;
+    int64_t esz = 0;
+    llvm::GlobalVariable* ownVt = ensureOwnedArrayEnumVtable(iOrdTy, stTy, esz);
+    if (!ownVt) return nullptr;
+    std::string name = ownVt->getName().str() + "$ordered";
+    if (auto* gv = module_->getNamedGlobal(name)) return gv;
+    auto* init = llvm::cast<llvm::ConstantArray>(ownVt->getInitializer());
+    auto* vtTy = init->getType();
+    std::vector<llvm::Constant*> elems;
+    for (unsigned k = 0; k < vtTy->getNumElements(); ++k)
+        elems.push_back(init->getOperand(k));
+    elems[0] = llvm::ConstantPointerNull::get(ptrTy());
+    auto* gv = new llvm::GlobalVariable(*module_, vtTy, /*isConst=*/true,
+        llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantArray::get(vtTy, elems), name);
+    elems[0] = llvm::ConstantExpr::getPointerCast(gv, ptrTy());  // slot 0: self
+    gv->setInitializer(llvm::ConstantArray::get(vtTy, elems));
+    return gv;
+}
+
+// fix #9781: is `t` the declaration-less builtin `IOrderedEnumerable<T>`?
+bool Emitter::isNamedOrderedEnumerableType(const sema::TypeRef* t) {
+    return t && t->kind == sema::TypeRef::Kind::Named && !t->declaration &&
+           builtinTypeName(t) == "IOrderedEnumerable" &&
+           !t->genericArgs.empty() && t->genericArgs[0];
+}
+
+llvm::Value* Emitter::wrapOwnedArrayAsIEnumerable(llvm::Value* arr,
+                                                  const sema::TypeRef* iEnumTy) {
+    // fix #6544 (§28.11 / §29.1 / §29.2; stdlib §4.13, v0.338): an
+    // `IOwningEnumerable<T>` head DRAINS. §29.1 makes slot 3 `TakeCurrent` —
+    // "transfers ownership of the most-recently-yielded value to the caller,
+    // leaving the enumerator's internal slot empty" — so ownership LEAVES the
+    // collection at each yield, and §28.11's `Dispose()` row then owes the
+    // frame "every live element" (what the drain did NOT pop) plus the storage.
+    //
+    // This frame is the collection's SOLE owner (the callee returned it, #1911
+    // / §28.3 K3), so nobody else can pay that. Every other owning head already
+    // drains for this reason — `owningDrainWrapForHead` (#3385 / #3405 / #3461)
+    // routes the three BORROWING leaves there, and `Drain()` itself mints the
+    // same shape (stdlib §4.5). This one leaf installed the plain borrowing
+    // MoveNext/Current and `consultHeader = 0`, so it freed the storage and
+    // stranded every element: MEASURED on HEAD, a callee-owned `OwningArray<Item>`
+    // bound at an `IOwningEnumerable<Item>` head and never iterated leaked
+    // 32 B in 2 allocations (`bz$M.Holder$ctor`), and a PARTIAL iteration
+    // (`break`) leaked the remainder the same way. Flipping only the
+    // #6439 `consultHeader` flag would have been the wrong repair — with no
+    // drain the array still names pointers the loop already freed, and that
+    // measured `heap-use-after-free` in `bz$elemDispose` on the fully-iterated
+    // twin. Draining FIRST is what makes the cascade correct in every state.
+    //
+    // `ownsBacking = true`: the source frame's slot-1 Dispose reclaims the
+    // array itself, since no other owner exists. Its slot-4 clones carry a
+    // frame-only Dispose (see `wrapArrayAsIOwningEnumerator`).
+    if (builtinTypeName(iEnumTy) == "IOwningEnumerable")
+        return wrapArrayAsIOwningEnumerator(arr, iEnumTy, /*lifo=*/false,
+                                            /*ownsBacking=*/true);
+    llvm::StructType* stTy = nullptr;
+    int64_t wrapEsz = 0;
+    llvm::GlobalVariable* vtGV =
+        ensureOwnedArrayEnumVtable(iEnumTy, stTy, wrapEsz);
+
     // Allocate + fill the OWNING enumerator instance { owningVt, arr, idx=-1, esz }.
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
     auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
@@ -13969,7 +14022,7 @@ llvm::Value* Emitter::wrapOwnedArrayAsIEnumerable(llvm::Value* arr,
     builder_.CreateStore(arr, builder_.CreateStructGEP(stTy, en, 1));
     builder_.CreateStore(builder_.getInt64(-1),
         builder_.CreateStructGEP(stTy, en, 2));
-    builder_.CreateStore(builder_.getInt64(m.esz),
+    builder_.CreateStore(builder_.getInt64(wrapEsz),
         builder_.CreateStructGEP(stTy, en, 3));
     return en;
 }
@@ -14006,10 +14059,23 @@ llvm::Value* Emitter::drainLazyPipelineToOwnedIEnumerable(
         builder_.CreateCall(declareC("bz_lazy_groupby_borrow",
                                      llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                             {lazyVal});
-    auto* toArrFn = declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
+    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>` / `ThenBy`, v0.360): an
+    // ordered query drained into a named `IOrderedEnumerable<T>` keeps its
+    // ORDER, not only its elements — `ThenBy` over the name is a secondary
+    // key, so it must still see which elements the query's keys tie. The
+    // snapshot records the tie-groups and the wrapper is marked as an ordered
+    // snapshot, which is how the §5 operators find them again.
+    const bool ordered = isNamedOrderedEnumerableType(iEnumTy);
+    auto* toArrFn = declareC(ordered ? "bz_lazy_to_array_ordered"
+                                     : "bz_lazy_to_array",
+                             ptrTy(), {ptrTy(), i64()});
     llvm::Value* arr = builder_.CreateCall(
         toArrFn, {lazyVal, builder_.getInt64(esz)}, "lazy.mat");
-    return wrapOwnedArrayAsIEnumerable(arr, iEnumTy);
+    llvm::Value* en = wrapOwnedArrayAsIEnumerable(arr, iEnumTy);
+    if (ordered && en)
+        if (llvm::GlobalVariable* ordVt = orderedSnapshotVtable(iEnumTy))
+            builder_.CreateStore(ordVt, en);  // field 0: the vtable
+    return en;
 }
 
 // fix #6998 (§16.3, §5.1, v0.340): a `Range<T>` is a compiler-intrinsic record
@@ -21029,6 +21095,18 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 !formalTy->astNode->name->parts.empty() &&
                 formalTy->headName() == "IEnumerable" &&
                 isLazyEnumerableType(ctx_.exprType(*a.value));
+            // fix #9781 (stdlib §5 `IOrderedEnumerable<T>`, v0.360): an ordered
+            // query passed at an `IOrderedEnumerable<T>` formal crossed the
+            // boundary as the RAW lazy node, and the callee — which holds such a
+            // value as a vtable-backed enumerable — dispatched through a vtable
+            // slot the lazy node does not have (SIGSEGV at pc 0x2). It takes the
+            // same owning drain a named `IOrderedEnumerable<T>` local takes
+            // (`drainLazyPipelineToOwnedIEnumerable`, which keeps the query's
+            // order for a callee `ThenBy`), as a caller temporary disposed at
+            // scope end like every other `wrapMade` wrapper.
+            const bool orderedLazyArg =
+                !lazyArgWrapped && isNamedOrderedEnumerableType(formalTy) &&
+                isLazyEnumerableType(ctx_.exprType(*a.value));
             //
             // fix #1069 / stdlib §4.10: the SAME contract now also covers a
             // DICT-backed `Set<T>` argument — its wrap snapshots the key table
@@ -21048,7 +21126,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             // backing) preserves the source's own ownership.
             bool wrapMade = false;
             v = wrapAsIEnumerableForTarget(v, formalTy, a.value.get(),
-                                           /*ownLazyPipeline=*/lazyArgWrapped,
+                                           /*ownLazyPipeline=*/lazyArgWrapped ||
+                                               orderedLazyArg,
                                            &wrapMade,
                                            /*srcOwnedByCallee=*/false,
                                            // fix #5612 / §29.11 item 3 (v0.333):

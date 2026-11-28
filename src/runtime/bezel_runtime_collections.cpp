@@ -1108,6 +1108,7 @@ void bz_array_free(void* arrp, void (*dispose_elem)(void*)) {
         }
     }
     free(arr->data);
+    free(arr->order_ranks);  // fix #9781: the recorded order, if any
     free(arr);
 }
 
@@ -1138,6 +1139,9 @@ void bz_array_mark_disposed(void* arrp, void (*dispose_elem)(void*)) {
     free(arr->data);
     arr->data  = nullptr;
     arr->count = 0;
+    free(arr->order_ranks);  // fix #9781: the recorded order, if any
+    arr->order_ranks = nullptr;
+    arr->order_nranks = 0;
     arr->disposed = 1;
     // Do NOT free(arr) — header stays alive for the disposed-flag guard.
 }
@@ -3553,6 +3557,12 @@ struct bz_order_level_t {
     bz_keycmp_fn  cmp;      // CompareTo over two key slots
     bz_keydrop_fn drop;     // release one key slot (null = nothing to release)
     int32_t       desc;     // OrderByDescending / ThenByDescending
+    // fix #9781: a RECORDED-ORDER level (keysel == null). Its key is the
+    // drained source's tie-group `rank[i]` at source POSITION i — the order a
+    // named `IOrderedEnumerable<T>` snapshot was sorted into (see
+    // bz_array_t::order_ranks). A BORROW of the ARRAY source's buffer.
+    const int64_t* rank;
+    int64_t        nrank;
 };
 // Element equality trampoline (Distinct): content-aware comparison the runtime
 // cannot do over type-erased bytes (e.g. string content equality vs. raw bytes).
@@ -3712,6 +3722,14 @@ struct bz_lazy_t {
     // table dies first, the view is orphaned and its strings are kept.
     // Null until the first such disposal (see bz_lazy_dispose_keeping_views).
     std::vector<void*>* held_views;
+    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>`, v0.360): ORDERBY/THENBY
+    // only. When `want_ranks` is set (bz_lazy_to_array_ordered), the sort also
+    // records each sorted element's tie-group under all of its keys into
+    // `out_ranks` (`out_nranks` entries), which the drain hands to the
+    // snapshot array; whatever is not handed over is freed at dispose.
+    int32_t  want_ranks;
+    int64_t* out_ranks;
+    int64_t  out_nranks;
 };
 
 // Advance the upstream enumerator and return a pointer to its current element,
@@ -3833,6 +3851,7 @@ static void    bz_lazy_release_parts(bz_lazy_t* e) {
     // THENBY secondary closure release (same ownership convention).
     if (e->own_closure2 && e->closure2) bz_closure_release(e->closure2);
     free(e->levels);  // ORDERBY/THENBY sort keys (the closures are borrows)
+    free(e->out_ranks);  // fix #9781: an unclaimed recorded order
 }
 
 static void bz_lazy_dispose(bz_lazy_t* e) {
@@ -4502,6 +4521,14 @@ extern "C" void* bz_lazy_except(void* up, void* down, void* hashfn, void* eqfn) 
 // by ALL of its keys in the order they were written (#8384: the previous
 // two-slot form kept only the first and the last key of a three-key chain).
 // An upstream that is not an ordered node contributes no key.
+// fix #9781: the recorded-order level's CompareTo — tie-groups are int64.
+static int32_t bz_order_rank_cmp(const void* a, const void* b) {
+    int64_t x, y;
+    memcpy(&x, a, sizeof x);
+    memcpy(&y, b, sizeof y);
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
 extern "C" void* bz_lazy_thenby_key(void* up, void* closure2, void* keysel2,
                                     int64_t ksz2, void* cmp2, void* drop2,
                                     int32_t descending2) {
@@ -4511,9 +4538,23 @@ extern "C" void* bz_lazy_thenby_key(void* up, void* closure2, void* keysel2,
     e->closure2 = closure2;
     int32_t un = (u->kind == BZ_LAZY_ORDERBY || u->kind == BZ_LAZY_THENBY)
                      ? u->nlevels : 0;
+    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>` / `ThenBy`, v0.360): an
+    // upstream that is the SNAPSHOT of a named `IOrderedEnumerable<T>` (an
+    // ARRAY source whose array recorded its query's order) contributes that
+    // order as its one key, so this key only breaks the query's ties.
+    const bz_array_t* ua =
+        (u->kind == BZ_LAZY_ARRAY) ? (const bz_array_t*)u->arr : nullptr;
+    const bool ranked = ua && ua->order_ranks && ua->order_nranks == ua->count;
+    if (ranked) un = 1;
     e->levels = (bz_order_level_t*)calloc((size_t)un + 1,
                                           sizeof(bz_order_level_t));
-    if (un > 0)
+    if (ranked) {
+        bz_order_level_t* r = &e->levels[0];
+        r->rank = ua->order_ranks;
+        r->nrank = ua->order_nranks;
+        r->ksz = (int64_t)sizeof(int64_t);
+        r->cmp = bz_order_rank_cmp;
+    } else if (un > 0)
         memcpy(e->levels, u->levels, (size_t)un * sizeof(bz_order_level_t));
     e->nlevels = un + 1;
     bz_order_level_t* lv = &e->levels[un];
@@ -4608,6 +4649,14 @@ static void bz_lazy_ordered_materialize(bz_lazy_t* e) {
         keys[l] = (char*)calloc((size_t)cnt, ksz ? ksz : 1);
         for (int64_t i = 0; i < cnt; ++i) {
             char* slot = keys[l] + i * lv->ksz;
+            if (lv->rank) {
+                // fix #9781: a recorded-order level reads the source's
+                // tie-group at this POSITION (`src` is the snapshot whose
+                // order it records); no user code runs.
+                int64_t r = i < lv->nrank ? lv->rank[i] : INT64_MAX;
+                memcpy(slot, &r, sizeof r);
+                continue;
+            }
             lv->keysel(lv->closure, (char*)arr->data + i * e->esz, slot);
             if (bz_exc) {
                 memset(slot, 0, ksz);
@@ -4643,6 +4692,21 @@ static void bz_lazy_ordered_materialize(bz_lazy_t* e) {
                    (size_t)e->esz);
         memcpy(arr->data, out, (size_t)cnt * (size_t)e->esz);
         free(out);
+        // fix #9781: record the order for a drain into a named
+        // `IOrderedEnumerable<T>` — sorted element i's tie-group under ALL of
+        // this node's keys (a new group starts wherever two neighbours are not
+        // equal under them), so a later `ThenBy` over the snapshot can break
+        // exactly these ties and no others.
+        if (e->want_ranks && !bz_exc) {
+            free(e->out_ranks);
+            e->out_ranks = (int64_t*)malloc((size_t)cnt * sizeof(int64_t));
+            e->out_nranks = cnt;
+            e->out_ranks[0] = 0;
+            for (int64_t i = 1; i < cnt; ++i)
+                e->out_ranks[i] = e->out_ranks[i - 1] +
+                    (bz_lazy_order_compare(e, keys, idx[i - 1], idx[i]) != 0
+                         ? 1 : 0);
+        }
         free(tmp);
         free(idx);
     }
@@ -5216,6 +5280,53 @@ static void* bz_lazy_drain_to_array(bz_lazy_t* e, int64_t esz,
 extern "C" void* bz_lazy_to_array(void* lazy, int64_t esz) {
     return bz_lazy_drain_to_array((bz_lazy_t*)lazy, esz,
                                   /*coown_str_dict_keys=*/false);
+}
+
+// fix #9781 (stdlib §5 `IOrderedEnumerable<T>` / `ThenBy`, v0.360): the drain
+// of an ORDERED query into a named `IOrderedEnumerable<T>` snapshot.
+// `bz_lazy_to_array` keeps only the sorted elements, so a later `ThenBy` over
+// the snapshot sorted by its own key alone and the query's order was lost
+// (#9781: `[5, 3, 5]` ordered descending then by identity began with 3). This
+// drain also hands the snapshot the query's tie-groups (bz_array_t::
+// order_ranks), which `bz_lazy_thenby_key` ranks by first. Any other pipeline
+// drains exactly as `bz_lazy_to_array` does.
+extern "C" void* bz_lazy_to_array_ordered(void* lazy, int64_t esz) {
+    auto* e = (bz_lazy_t*)lazy;
+    if (!e || esz > e->esz ||
+        (e->kind != BZ_LAZY_ORDERBY && e->kind != BZ_LAZY_THENBY))
+        return bz_lazy_to_array(lazy, esz);
+    e->want_ranks = 1;
+    auto* arr = (bz_array_t*)bz_array_alloc(esz, 8);
+    void** vt = (void**)e->vtable;
+    typedef int32_t (*mn_t)(void*);
+    typedef void*   (*cur_t)(void*);
+    while (((mn_t)vt[2])(e))
+        bz_array_add(arr, ((cur_t)vt[3])(e), esz);
+    if (e->out_ranks && e->out_nranks == arr->count) {
+        arr->order_ranks = e->out_ranks;
+        arr->order_nranks = e->out_nranks;
+        e->out_ranks = nullptr;
+        e->out_nranks = 0;
+    }
+    bz_lazy_dispose(e);
+    return arr;
+}
+
+// fix #9781: copy the recorded order of the snapshot a named
+// `IOrderedEnumerable<T>` wrapper holds (`wrap` is that wrapper — the owning
+// array enumerator {vtable, bz_array_t*, …} — or null) onto `dst`, the fresh
+// array a §5 operator materialized from it, element for element.
+extern "C" void bz_array_adopt_order_ranks(void* dstp, void* wrap) {
+    if (!dstp || !wrap) return;
+    auto* dst = (bz_array_t*)dstp;
+    auto* src = (const bz_array_t*)((void**)wrap)[1];
+    if (!src || !src->order_ranks || src->order_nranks != src->count ||
+        src->count != dst->count || dst->order_ranks)
+        return;
+    size_t bytes = (size_t)src->order_nranks * sizeof(int64_t);
+    dst->order_ranks = (int64_t*)malloc(bytes ? bytes : 1);
+    memcpy(dst->order_ranks, src->order_ranks, bytes);
+    dst->order_nranks = src->order_nranks;
 }
 
 // fix #6550 / §28.11 / §28.9 / §9.7 (v0.338): `bz_lazy_to_array` specialized to

@@ -1430,6 +1430,13 @@ void* bz_lazy_selectmany(void* up, int64_t out_elem_size,
 void* bz_lazy_zip(void* up, void* down, int64_t out_elem_size,
                   void* closure, void* comb);                        // comb: void(closure, a, b, out)
 void* bz_lazy_to_array(void* lazy, int64_t elem_size);
+// fix #9781 (stdlib §5 `IOrderedEnumerable<T>`): bz_lazy_to_array for an
+// ordered query drained into a named IOrderedEnumerable<T> snapshot — the
+// snapshot also records the query's order, which a later ThenBy ranks by.
+void* bz_lazy_to_array_ordered(void* lazy, int64_t elem_size);
+// fix #9781: copy that recorded order from the snapshot an IOrderedEnumerable
+// wrapper holds (`wrap`, or null) onto an array materialized from it.
+void bz_array_adopt_order_ranks(void* dst, void* wrap);
 // fix #6550 / §28.11 / §28.9 / §9.7 (v0.338): `bz_lazy_to_array` specialized to
 // a `Dictionary<string, V>` entry snapshot, whose `{bz_string*, V}` slots
 // CO-OWN the Key strings.  Same drain, same dispose, one extra reference taken

@@ -528,6 +528,18 @@ struct bz_array_t {
     // strings are owned. APPENDED last: {…, str_key_esz@72, emb_visit@80,
     // coown_unowned@88} (96 B, as before this fix).
     void* coown_unowned;
+    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>` / `ThenBy`, v0.360): the
+    // ORDER the ordered query that produced this snapshot imposed, kept past
+    // the drain. `order_ranks[i]` is the tie-group of element i under every
+    // key the query sorted by (equal ranks = equal under all of them; ranks
+    // never decrease along the array). Set only by bz_lazy_to_array_ordered
+    // (the drain of an ordered query into a NAMED `IOrderedEnumerable<T>`)
+    // and bz_array_adopt_order_ranks; a later `ThenBy` over the snapshot
+    // ranks by it first, so the secondary key only breaks the query's ties.
+    // NULL (the calloc default): no recorded order. Freed with the header.
+    // APPENDED last: {…, coown_unowned@88, order_ranks@96, order_nranks@104}.
+    int64_t* order_ranks;
+    int64_t  order_nranks;
 };
 typedef struct { char* data; int64_t len; uint8_t width; int64_t rc; } bz_string_hdr;
 struct bz_string_struct {

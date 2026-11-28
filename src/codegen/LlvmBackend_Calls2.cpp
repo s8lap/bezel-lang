@@ -19478,10 +19478,19 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         !formalTy->declaration &&
                         formalTy->headName() == "IEnumerable" &&
                         isLazyEnumerableType(ctx_.exprType(*a.value));
+                    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>`, v0.360):
+                    // the imported-callee twin — an ordered query at an
+                    // `IOrderedEnumerable<T>` formal takes the owning drain
+                    // (see the local-callee arm), never the raw lazy node.
+                    const bool orderedLazyArg =
+                        !lazyArgWrapped &&
+                        isNamedOrderedEnumerableType(formalTy) &&
+                        isLazyEnumerableType(ctx_.exprType(*a.value));
                     bool wrapMade = false;
                     v = wrapAsIEnumerableForTarget(
                         v, formalTy, a.value.get(),
-                        /*ownLazyPipeline=*/lazyArgWrapped, &wrapMade,
+                        /*ownLazyPipeline=*/lazyArgWrapped || orderedLazyArg,
+                        &wrapMade,
                         /*srcOwnedByCallee=*/false,
                         // fix #5612 / §29.11 item 3 (v0.333): the imported-callee
                         // twin of the local arm's deferral. An argument is an

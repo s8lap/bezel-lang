@@ -2914,6 +2914,27 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
             llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_), {ptrTy()}, false);
         builder_.CreateCall(dispTy, dFn, {en});
     }
+    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>` / `ThenBy`, v0.360): a
+    // source that is an ordered-query SNAPSHOT (the owning wrapper a named
+    // `IOrderedEnumerable<T>` holds, marked by `orderedSnapshotVtable`) hands
+    // its recorded order to this materialized copy, element for element, so a
+    // `ThenBy` over it ranks by the query's keys first (bz_lazy_thenby_key).
+    // Anything else implementing `IOrderedEnumerable<T>` is not marked and
+    // passes null. Done BEFORE a temporary source is disposed below.
+    if (isNamedOrderedEnumerableType(recvTy)) {
+        if (llvm::GlobalVariable* ordVt = orderedSnapshotVtable(recvTy)) {
+            llvm::Value* svt = builder_.CreateLoad(ptrTy(), srcObj, "ord.vt");
+            llvm::Value* isSnap =
+                builder_.CreateICmpEQ(svt, ordVt, "ord.is.snapshot");
+            llvm::Value* wrap = builder_.CreateSelect(
+                isSnap, srcObj, llvm::ConstantPointerNull::get(ptrTy()),
+                "ord.wrap");
+            builder_.CreateCall(
+                declareC("bz_array_adopt_order_ranks",
+                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+                {arr, wrap});
+        }
+    }
     // Dispose the SOURCE too when it is a freshly produced temporary (no owning
     // binding) — a named local/param/field source is disposed at its own scope
     // end, so disposing here would double-free.

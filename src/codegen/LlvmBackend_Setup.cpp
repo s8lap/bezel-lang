@@ -22352,7 +22352,14 @@ bool Emitter::registerIterableSourceDisposal(const ast::Node* declNode) {
     // (`Task.WhenEach`, whose enumerable and enumerator are one object) the loop
     // likewise leaves it alone, so this remains the only disposal there too.
     // fix #3419 (§29.2, v0.283): read the shared head classifier.
-    if (!common::isIterFormatEnumerableHead(name))
+    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>`; §28.3 / §28.9, v0.360): a
+    // named `IOrderedEnumerable<T>` holds the same owning vtable-backed
+    // snapshot an `IEnumerable<T>` local holds (the decl-site drain,
+    // `drainLazyPipelineToOwnedIEnumerable`), so it owes the same scope-end
+    // slot-1 Dispose. The head was missing here, and the #2992 guard reported
+    // the hole on every such local: the snapshot array and its wrapper leaked.
+    if (!common::isIterFormatEnumerableHead(name) &&
+        name != "IOrderedEnumerable")
         return false;
 
     // Only the local that OWNS the freshly produced source object is disposed
@@ -22425,6 +22432,17 @@ bool Emitter::registerIterableSourceDisposal(const ast::Node* declNode) {
     // fix #7960 (§28.8.1, v0.357): `move X` transfers the obligation here.
     bool ownsSource =
         isCall || isNew || wrappedHere || initIsMoveOfOwned(init);
+    // fix #9781 (§28.3 / §28.6, v0.360): for the `IOrderedEnumerable<T>` head
+    // admitted above, claim ONLY a frame this decl's coercion minted (the
+    // owning drain of an ordered query, `iterFormatWrappedDecls_`) or a moved
+    // owner. A CALL initializer is not evidence of a fresh frame here: a
+    // method may hand back the snapshot its `IOrderedEnumerable<T>` parameter
+    // borrows (`PassThrough(seq) => seq`), and claiming that alias freed the
+    // caller's snapshot twice (MEASURED: heap-use-after-free in
+    // `bz$arrenumown$i32$Dispose` on the #4178 grid). Such a local keeps the
+    // pre-#9781 behaviour (no claim).
+    if (name == "IOrderedEnumerable")
+        ownsSource = wrappedHere || initIsMoveOfOwned(init);
     // fix #2769 / §29.2 / §23.3 / §28.9: a BLOCK-BODIED property read of an
     // iterator-format interface (IEnumerable<T>/IOwningEnumerable<T>/
     // IAsyncEnumerable<T>/IOwningAsyncEnumerable<T>) MINTING a fresh WRAPPER
@@ -24221,7 +24239,13 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
             // (`common::isIteratorFormatDispatchHead`, declared in
             // src/common/BuiltinRegistry.hpp) instead of carrying its own
             // six-name copy. // per §29.2 / §29.11 / §28.6, #3419
-            common::isIteratorFormatDispatchHead(lt->headName());
+            (common::isIteratorFormatDispatchHead(lt->headName()) ||
+             // fix #9781 (stdlib §5; §28.3 / §28.9, v0.360): a named
+             // `IOrderedEnumerable<T>` holds the same owning vtable-backed
+             // snapshot an `IEnumerable<T>` does, so a `using var` of it is
+             // released by the same slot-1 Dispose (the #2992 guard below
+             // reported the missing arm, and the snapshot leaked).
+             lt->headName() == "IOrderedEnumerable");
         if (isSyncIterEnum) {
             // fix #3418 (§28.6 / §29.2 / §28.3, v0.283): the `using var` twin
             // of #3384. What stood here was a THIRD, independent spelling of
@@ -24272,6 +24296,14 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                     peelForInSourceBang(ld->initializer.get())) ||
                 initIsMoveOfOwned(ld->initializer.get()) ||
                 wrappedHere;
+            // fix #9781 (§28.3 / §28.6, v0.360): the `using var` twin of the
+            // narrowing in registerIterableSourceDisposal — an
+            // `IOrderedEnumerable<T>` local claims only a frame its own decl
+            // minted or a moved owner, never a call's result (which may alias
+            // a borrowed parameter's snapshot).
+            if (lt->headName() == "IOrderedEnumerable")
+                ownsSource = wrappedHere ||
+                             initIsMoveOfOwned(ld->initializer.get());
             // fix #2769 / §29.11 / §23.3 / §28.9: the `using var` twin of
             // registerIterableSourceDisposal's MemberAccessExpr+blockGetterOf
             // arm. A block-bodied property read of an iterator-format
@@ -24380,7 +24412,12 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
             }
             // A bare-alias using-var of an iterator source: do not register a
             // second disposal (the aliased owner disposes it once). Fall through.
-            return;
+            // fix #9781: an unclaimed `IOrderedEnumerable<T>` local (a call's
+            // result, see the narrowing above) continues down the chain exactly
+            // as it did before this head was admitted, so the #2992 guard at
+            // its end still reports it rather than the leak going silent.
+            if (lt->headName() != "IOrderedEnumerable")
+                return;
         }
     }
 

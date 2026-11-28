@@ -15225,6 +15225,17 @@ private:
     // array wrapper relies on for a separately-owned Array<T> source).
     llvm::Value* wrapOwnedArrayAsIEnumerable(llvm::Value* arr,
                                              const sema::TypeRef* iEnumTy);
+    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>`): the once-per-element-type
+    // owning machinery `wrapOwnedArrayAsIEnumerable` installs (returns the
+    // owning vtable; `stTyOut` / `eszOut` are the wrapper struct and stride).
+    llvm::GlobalVariable* ensureOwnedArrayEnumVtable(
+        const sema::TypeRef* iEnumTy, llvm::StructType*& stTyOut,
+        int64_t& eszOut);
+    // fix #9781: the owning vtable's twin that marks an ordered-query
+    // snapshot held by a named `IOrderedEnumerable<T>` (same slots).
+    llvm::GlobalVariable* orderedSnapshotVtable(const sema::TypeRef* iOrdTy);
+    // fix #9781: the declaration-less builtin `IOrderedEnumerable<T>`.
+    bool isNamedOrderedEnumerableType(const sema::TypeRef* t);
 
     // fix #3450 (§28.11; stdlib §4.11, v0.283): the element disposer an OWNING
     // enumerator wrap installs in its slot-1 `bz_array_free`, and the cache-key
