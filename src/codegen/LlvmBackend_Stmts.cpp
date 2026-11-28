@@ -4617,6 +4617,53 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                      addr);
                 asyncReturnEdgeSlot_ = rslot;
             };
+            // fix #9756 (§28.9, §30.1, §27.5, v0.360): a returned `string`
+            // local captured from a deeper scope holds a single +1 that the
+            // owner scope's deferred content release (#3752,
+            // `capturedCellContentRelease`; armed in a state-machine frame
+            // since #9714) gives back on EVERY exit of that scope, this return
+            // edge included. Unminted, the task's result slot took that same
+            // reference, and `<task>.Result` on a `Task<string>` (which
+            // releases what it reads, isPlusOneStringProducer's #3961 arm) read
+            // a freed string (SEGV). Mint the result its own reference BEFORE
+            // this edge's disposals and before a `finally` route stashes `v`.
+            // A local the mint above already covers (#9726 / #9727) is skipped,
+            // so no local is minted twice. Keyed on a non-nullable `string`
+            // result: a `Task<string?>` read is a borrow (#3961's arm is
+            // `!nullable`).
+            if (v && rs->value && v->getType()->isPointerTy() &&
+                asyncResumeFn_ && currentFn_ == asyncResumeFn_ &&
+                asyncResultSemaType_ &&
+                asyncResultSemaType_->kind == sema::TypeRef::Kind::Primitive &&
+                asyncResultSemaType_->primitive ==
+                    sema::PrimitiveType::String &&
+                !asyncResultSemaType_->nullable) {
+                if (auto* rid = dynamic_cast<const ast::IdentifierExpr*>(
+                        rs->value.get())) {
+                    auto* rloc =
+                        dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*rid));
+                    auto rit = rloc ? locals_.find(rloc->decl) : locals_.end();
+                    llvm::AllocaInst* rslot =
+                        rit != locals_.end() ? rit->second : nullptr;
+                    const void* rdecl =
+                        rloc ? static_cast<const void*>(rloc->decl) : nullptr;
+                    const bool mintedAbove =
+                        currentFn_ == stringReleaseEligibleFn_ &&
+                        (stringReleaseEligible_.count(rdecl) ||
+                         stringBorrowRetainEligible_.count(rdecl) ||
+                         capturedStringReturnedOwned(rdecl));
+                    bool mintResult = false;
+                    if (rslot && !mintedAbove)
+                        for (const auto& scope : disposeStack_)
+                            for (const auto& e : scope)
+                                if (e.capturedCellContentRelease &&
+                                    e.capturedCellContentString &&
+                                    (e.slot == rslot ||
+                                     e.capturedCellFallbackSlot == rslot))
+                                    mintResult = true;
+                    if (mintResult) emitStringRetain(v);
+                }
+            }
             // #721 C1 / §30.9: a `return` exiting a try-with-finally must run the
             // finally first. Stash the unwrapped result and route through the
             // active finally (exit mode 5); the post-finally dispatch (lowerTry)
