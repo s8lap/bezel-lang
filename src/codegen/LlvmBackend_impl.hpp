@@ -26258,6 +26258,37 @@ private:
     std::unordered_set<const void*> definitelyEscapingLambdas_;
     void collectDefinitelyEscapingLambdas(
         const std::vector<std::unique_ptr<ast::Stmt>>& body);
+    // fix #9855 (§27.5 / §28.9 / §29.11 / §30.1, v0.360): the module-wide
+    // facts behind collectDefinitelyEscapingLambdas's field-store verdict —
+    // may the field `F` that `body` stores its lambda into be stored AGAIN
+    // while `body`'s frame still reads the lambda's capture cells? Yes when
+    // a body the frame can make run stores F (a callee, a callback, an
+    // iterator, an async method), when `body` can be suspended and run
+    // again (an iterator or async method), or when `body` can reach itself
+    // (recursion through any chain of calls). See the .cpp.
+    struct FieldStoreUnit9855 {
+        std::string_view name;        // the method / property name ("" else)
+        bool onePerObject = false;    // a constructor or destructor body
+        bool implicitlyCalled = false;// may run with no call naming it
+        bool suspends = false;        // an iterator or async body
+        bool opaque = false;          // may run code no name leads to
+        bool usesOperators = false;   // an operator expression (user op?)
+        std::unordered_set<std::string_view> names;  // every name it uses
+    };
+    bool fieldStoreScan9855Done_ = false;
+    std::vector<FieldStoreUnit9855> fieldStoreUnits9855_;
+    std::unordered_map<const void*, size_t> fieldStoreUnitOfBody9855_;
+    std::unordered_map<std::string_view, std::vector<size_t>>
+        fieldStoreMethodUnitsByName9855_;
+    std::unordered_map<const void*, std::unordered_set<size_t>>
+        fieldStoringUnits9855_;       // field key -> the units storing it
+    std::unordered_set<std::string_view> fieldStoreAlwaysNames9855_;
+    std::vector<size_t> fieldStoreImplicitUnits9855_;
+    bool fieldStoreModuleHasOperators9855_ = false;
+    void collectFieldStoreUnits9855();
+    bool fieldMayBeStoredAgain9855(
+        const sema::FieldSymbol* fld,
+        const std::vector<std::unique_ptr<ast::Stmt>>& body);
     // The function for which boxCaptureLocals_ was computed (mirrors
     // boxReleaseEligibleFn_): a lambda/thunk body lowered mid-function inherits
     // no eligibility, so its captured boxes just leak (never double-freed).

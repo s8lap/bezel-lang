@@ -64623,10 +64623,524 @@ void Emitter::collectDefinitelyEscapingLambdas(
     for (const auto& [fld, n] : fieldAssignCount) {
         if (n != 1) continue;
         auto it = fieldLambda.find(fld);
-        if (it != fieldLambda.end())
-            definitelyEscapingLambdas_.insert(
-                static_cast<const void*>(it->second));
+        if (it == fieldLambda.end()) continue;
+        // fix #9855 (§27.5 / §28.9 / §29.11 / §30.1, v0.360): one store in
+        // THIS body is not one store while the frame lives. A callee, a
+        // callback, an iterator or async method, or this body itself run
+        // again (recursion, a second enumeration) can store F too, dropping
+        // the lambda whose envdtor would then free the cell the frame still
+        // reads. See fieldMayBeStoredAgain9855.
+        if (fieldMayBeStoredAgain9855(
+                dynamic_cast<const sema::FieldSymbol*>(fld), body))
+            continue;
+        definitelyEscapingLambdas_.insert(static_cast<const void*>(it->second));
     }
+}
+
+
+// fix #9855 (§27.5 / §28.9 / §29.11 / §30.1, v0.360): the walk behind
+// collectFieldStoreUnits9855. It records, for ONE body, what it can do to a
+// field's function value and what other code it can make run.
+//
+// A STORE is what can drop the function value a field holds: an assignment
+// of any operator to the field (`F :=`, `this.F :=`, `x.F :=`, `F ??=`), a
+// `ref` / `out` argument naming it (§22.3: the callee writes the caller's
+// location), and a `move` out of it. Keyed by the field's DECLARATION, so an
+// inherited field or a generic class's field is one key whatever symbol the
+// use site resolved to. A store inside a lambda body is not made by the body
+// that spells the lambda: it is made by whoever CALLS the lambda, so it is
+// recorded apart (`lambdaStoredFields`).
+//
+// A NAME is any identifier, member name or marked-transfer name, plus the
+// protocol method a statement form calls with no name spelled (`for` calls
+// GetEnumerator / MoveNext / Current, `using` calls Dispose, an interpolation
+// hole calls ToString). Which other bodies can run is answered by NAME, not
+// by resolved callee: an interface or virtual call names the method it
+// dispatches to, and over-matching (two methods of one name) only costs a
+// leaked cell, never a double release. A method named in a non-call position
+// is a METHOD VALUE (§27.5 method reference), callable by whoever holds it:
+// its name goes into `alwaysNames`, as does every name used inside a lambda.
+//
+// OPAQUE is code that can run module code no name of this body leads to: a
+// call of a function value, a call of an imported method (the standard
+// library calls back through the lambdas and the protocol methods of what it
+// is handed), a `new` (a constructor and the field initializers), and — only
+// when the module declares an operator — an operator expression.
+//
+// The statement and expression forms are the whole `ast::Stmt` / `ast::Expr`
+// family that can carry a nested expression or statement list (the same
+// enumeration as collectBoxStorageFields's #8216 scan); a form this walk does
+// not descend into would hide a store, so the list is exhaustive.
+namespace {
+struct FieldStoreUnitWalker9855 {
+    const sema::SemaContext& ctx;
+    std::unordered_set<const void*>& storedFields;
+    std::unordered_set<const void*>& lambdaStoredFields;
+    std::unordered_set<std::string_view>& names;
+    std::unordered_set<std::string_view>& alwaysNames;
+    int lambdaDepth = 0;
+    bool sawSuspend = false;  // a `yield` or an `await` of this body itself
+    bool opaque = false;      // see above (this body itself, not its lambdas)
+    bool usesOperators = false;
+
+    // A positional field's `decl` is its whole TypeDecl, so its parameter
+    // is the key; otherwise the declaration node, which every use site's
+    // symbol of one field shares.
+    static const void* fieldKey(const sema::FieldSymbol* f) {
+        if (f->posParam) return static_cast<const void*>(f->posParam);
+        if (f->decl) return static_cast<const void*>(f->decl);
+        return static_cast<const void*>(f);
+    }
+    void noteName(std::string_view n) {
+        if (n.empty()) return;
+        names.insert(n);
+        if (lambdaDepth > 0) alwaysNames.insert(n);
+    }
+    void noteOpaque() {
+        if (lambdaDepth == 0) opaque = true;
+    }
+    void noteOperator() {
+        if (lambdaDepth == 0) usesOperators = true;
+    }
+    void noteStore(const ast::Expr* target) {
+        if (!target) return;
+        if (auto* f = dynamic_cast<const sema::FieldSymbol*>(
+                ctx.exprSymbol(*target)))
+            (lambdaDepth > 0 ? lambdaStoredFields : storedFields)
+                .insert(fieldKey(f));
+    }
+    // A method named where it is not called is a method value.
+    void noteMethodValue(const ast::Expr* e, std::string_view n) {
+        if (dynamic_cast<const sema::MethodSymbol*>(ctx.exprSymbol(*e)))
+            alwaysNames.insert(n);
+    }
+    void args(const std::vector<ast::CallArgument>& as) {
+        for (auto& a : as) {
+            if (a.modifier.find("ref") != std::string_view::npos ||
+                a.modifier.find("out") != std::string_view::npos)
+                noteStore(a.value.get());
+            expr(a.value.get());
+        }
+    }
+    // A call of a method this module declares runs that method's body, which
+    // the name leads to; anything else is opaque.
+    void callee(const ast::Expr* c) {
+        const sema::Symbol* sym = c ? ctx.exprSymbol(*c) : nullptr;
+        auto* ms = dynamic_cast<const sema::MethodSymbol*>(sym);
+        if (!ms || ctx.isImported(ms)) noteOpaque();
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(c)) {
+            noteName(id->name);
+            return;
+        }
+        if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(c)) {
+            noteName(m->member);
+            expr(m->target.get());
+            return;
+        }
+        if (auto* m = dynamic_cast<const ast::NullCondMemberExpr*>(c)) {
+            noteName(m->member);
+            expr(m->target.get());
+            return;
+        }
+        expr(c);
+    }
+    void body(const std::vector<std::unique_ptr<ast::Stmt>>& b) {
+        for (auto& s : b) stmt(s.get());
+    }
+    void stmt(const ast::Stmt* s) {
+        if (!s) return;
+        if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            noteStore(as->target.get());
+            if (as->op != ":=") noteOperator();
+            expr(as->target.get());
+            expr(as->value.get());
+        } else if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
+            if (ld->isUsing || ld->isAwaitUsing) {
+                noteName("Dispose");
+                noteName("DisposeAsync");
+            }
+            if (ld->isAwaitUsing && lambdaDepth == 0) sawSuspend = true;
+            expr(ld->initializer.get());
+        } else if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
+            expr(lc->value.get());
+        } else if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
+            expr(es->expr.get());
+        } else if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            expr(rs->value.get());
+        } else if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(s)) {
+            expr(ts->value.get());
+        } else if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
+            expr(ds->value.get());
+        } else if (auto* ys = dynamic_cast<const ast::YieldStmt*>(s)) {
+            if (lambdaDepth == 0) sawSuspend = true;
+            expr(ys->value.get());
+        } else if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
+            noteStore(inc->target.get());
+            noteOperator();
+            expr(inc->target.get());
+        } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            expr(is->ifBranch.condition.get());
+            body(is->ifBranch.body);
+            for (auto& br : is->elifBranches) {
+                expr(br.condition.get());
+                body(br.body);
+            }
+            body(is->elseBody);
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            expr(ws->condition.get());
+            body(ws->body);
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            // §29.1: the loop calls the enumeration protocol.
+            for (std::string_view n : {"GetEnumerator", "MoveNext", "Current",
+                                       "GetAsyncEnumerator", "MoveNextAsync",
+                                       "Dispose", "DisposeAsync"})
+                noteName(n);
+            if (fs->isAwait && lambdaDepth == 0) sawSuspend = true;
+            expr(fs->iterable.get());
+            expr(fs->withExpr.get());
+            body(fs->body);
+        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            body(d->body);
+        } else if (auto* tr = dynamic_cast<const ast::TryStmt*>(s)) {
+            body(tr->body);
+            for (auto& c : tr->catches) {
+                expr(c.guard.get());
+                stmt(c.body.get());
+            }
+            body(tr->finallyBody);
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            expr(cs->scrutinee.get());
+            for (auto& arm : cs->arms) {
+                expr(arm.guard.get());
+                expr(arm.exprBody.get());
+                body(arm.stmts);
+            }
+        }
+        // BreakStmt / ContinueStmt carry nothing; a LocalTypeDecl's members
+        // are bodies of their own (collectFieldStoreUnits9855 reaches them
+        // through their symbols).
+    }
+    void expr(const ast::Expr* e) {
+        if (!e) return;
+        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e)) {
+            ++lambdaDepth;
+            expr(lam->exprBody.get());
+            body(lam->stmts);
+            --lambdaDepth;
+        } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+            noteName(id->name);
+            noteMethodValue(id, id->name);
+        } else if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            noteName(m->member);
+            noteMethodValue(m, m->member);
+            expr(m->target.get());
+        } else if (auto* m = dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
+            noteName(m->member);
+            noteMethodValue(m, m->member);
+            expr(m->target.get());
+        } else if (auto* mt = dynamic_cast<const ast::MarkedTransferExpr*>(e)) {
+            noteName(mt->name);
+        } else if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            callee(c->callee.get());
+            args(c->args);
+        } else if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
+            callee(c->callee.get());
+            args(c->args);
+        } else if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+            noteOperator();
+            expr(ix->target.get());
+            args(ix->indices);
+        } else if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            noteOperator();
+            expr(b->left.get());
+            expr(b->right.get());
+        } else if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
+            if (u->op == "move") noteStore(u->operand.get());
+            if (u->op == "await") {
+                if (lambdaDepth == 0) sawSuspend = true;
+            } else {
+                noteOperator();
+            }
+            expr(u->operand.get());
+            expr(u->replacement.get());
+        } else if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+            expr(p->operand.get());
+        } else if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e)) {
+            expr(t->operand.get());
+        } else if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+            expr(c->condition.get());
+            expr(c->thenValue.get());
+            expr(c->elseValue.get());
+        } else if (auto* t = dynamic_cast<const ast::ThrowExpr*>(e)) {
+            expr(t->operand.get());
+        } else if (auto* r = dynamic_cast<const ast::RangeExpr*>(e)) {
+            expr(r->lo.get());
+            expr(r->hi.get());
+            expr(r->step.get());
+        } else if (auto* n = dynamic_cast<const ast::NewExpr*>(e)) {
+            noteOpaque();
+            args(n->args);
+        } else if (auto* w = dynamic_cast<const ast::WithExpr*>(e)) {
+            expr(w->source.get());
+            for (auto& a : w->assigns) expr(a.value.get());
+        } else if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+            for (auto& el : cl->elements) expr(el.get());
+            for (auto& k : cl->keys) expr(k.get());
+        } else if (auto* is = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
+            for (auto& part : is->parts)
+                if (part.expr) {
+                    noteName("ToString");  // §18.5: a hole formats its value
+                    expr(part.expr.get());
+                }
+        } else if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
+            expr(ce->scrutinee.get());
+            for (auto& arm : ce->arms) {
+                expr(arm.guard.get());
+                expr(arm.exprBody.get());
+                body(arm.stmts);
+            }
+        } else if (auto* bx = dynamic_cast<const ast::BindExpr*>(e)) {
+            for (auto& c : bx->clauses) expr(c->initializer.get());
+            expr(bx->body.get());
+        }
+        // The remaining forms (literals, `typeof`, `nameof`, `default`, the
+        // unit value) carry no nested expression that runs.
+    }
+};
+}  // namespace
+
+
+// fix #9855: one walk of every body the module compiles. A UNIT is one
+// method, operator, constructor, destructor or property-accessor body, or
+// one field / property initializer; unit 0 stands for EVERY lambda body of
+// the module (a lambda runs when whoever holds it calls it). Run once, on the
+// first field-store verdict that needs it.
+void Emitter::collectFieldStoreUnits9855() {
+    if (fieldStoreScan9855Done_) return;
+    fieldStoreScan9855Done_ = true;
+    fieldStoreUnits9855_.emplace_back();  // unit 0: every lambda body
+    fieldStoreUnits9855_[0].implicitlyCalled = true;
+    std::unordered_set<const void*> lambdaStored;
+    std::unordered_set<const void*> seenDecls;
+    auto addUnit = [&](FieldStoreUnit9855 u,
+                       const std::vector<std::unique_ptr<ast::Stmt>>* stmts,
+                       const ast::Expr* exprBody, bool isAsync,
+                       const std::vector<ast::CallArgument>* argList = nullptr) {
+        std::unordered_set<const void*> stored;
+        FieldStoreUnitWalker9855 w{ctx_, stored, lambdaStored, u.names,
+                                   fieldStoreAlwaysNames9855_};
+        if (stmts) w.body(*stmts);
+        w.expr(exprBody);
+        if (argList) w.args(*argList);
+        u.suspends = isAsync || w.sawSuspend;
+        u.opaque = w.opaque;
+        u.usesOperators = w.usesOperators;
+        size_t idx = fieldStoreUnits9855_.size();
+        if (!u.name.empty())
+            fieldStoreMethodUnitsByName9855_[u.name].push_back(idx);
+        if (u.implicitlyCalled) fieldStoreImplicitUnits9855_.push_back(idx);
+        for (const void* k : stored) fieldStoringUnits9855_[k].insert(idx);
+        if (stmts) fieldStoreUnitOfBody9855_[static_cast<const void*>(stmts)] = idx;
+        fieldStoreUnits9855_.push_back(std::move(u));
+    };
+    auto hasMod = [](const std::vector<std::string_view>& mods,
+                     std::string_view m) {
+        return std::find(mods.begin(), mods.end(), m) != mods.end();
+    };
+    // Methods the runtime or the standard library call with no call naming
+    // them at the call site (§8.3 Equals / GetHashCode, §8.5 ToString, §28.2
+    // Dispose, §29.1 the enumeration protocol, the comparison protocol).
+    auto protocolName = [](std::string_view n) {
+        static const std::unordered_set<std::string_view> kProtocol = {
+            "ToString", "Equals", "GetHashCode", "CompareTo", "Compare",
+            "Dispose", "DisposeAsync", "GetEnumerator", "GetAsyncEnumerator",
+            "MoveNext", "MoveNextAsync", "Current", "Reset", "Invoke"};
+        return kProtocol.count(n) != 0;
+    };
+    auto visitMember = [&](const ast::Node* d, const sema::TypeSymbol* owner) {
+        if (!d || !seenDecls.insert(static_cast<const void*>(d)).second) return;
+        // A method of a class that names a base type or an interface may be
+        // dispatched to from outside this module (the standard library, an
+        // importer), where no call site names it here.
+        bool dispatched = owner && (!owner->baseTypes.empty() ||
+                                    owner->kind == ast::TypeDeclKind::Interface);
+        if (auto* md = dynamic_cast<const ast::MethodDecl*>(d)) {
+            FieldStoreUnit9855 u;
+            u.name = md->name;
+            u.implicitlyCalled =
+                protocolName(md->name) || hasMod(md->modifiers, "override") ||
+                hasMod(md->modifiers, "virtual") ||
+                hasMod(md->modifiers, "abstract") ||
+                (dispatched && !hasMod(md->modifiers, "static"));
+            addUnit(std::move(u), &md->stmts, md->exprBody.get(),
+                    hasMod(md->modifiers, "async"));
+        } else if (auto* od = dynamic_cast<const ast::OperatorDecl*>(d)) {
+            fieldStoreModuleHasOperators9855_ = true;
+            FieldStoreUnit9855 u;
+            u.implicitlyCalled = true;
+            addUnit(std::move(u), &od->stmts, od->exprBody.get(), false);
+        } else if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(d)) {
+            FieldStoreUnit9855 u;
+            u.onePerObject = u.implicitlyCalled = true;
+            addUnit(std::move(u), &cd->body, nullptr, false);
+        } else if (auto* dd = dynamic_cast<const ast::DestructorDecl*>(d)) {
+            FieldStoreUnit9855 u;
+            u.onePerObject = u.implicitlyCalled = true;
+            addUnit(std::move(u), &dd->body, nullptr, false);
+        } else if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(d)) {
+            // A property's accessors run where its name is used; an indexer
+            // (no name) runs on `x[i]`, an operator form.
+            for (auto& acc : pd->accessors) {
+                FieldStoreUnit9855 u;
+                u.name = pd->name;
+                u.implicitlyCalled = pd->name.empty();
+                addUnit(std::move(u), &acc.stmts, acc.exprBody.get(), false);
+            }
+            FieldStoreUnit9855 u;
+            u.name = pd->name;
+            u.implicitlyCalled = pd->name.empty();
+            addUnit(std::move(u), nullptr, pd->exprBody.get(), false);
+            FieldStoreUnit9855 ui;
+            ui.implicitlyCalled = true;
+            addUnit(std::move(ui), nullptr, pd->autoInitializer.get(), false);
+        } else if (auto* fd = dynamic_cast<const ast::FieldDecl*>(d)) {
+            FieldStoreUnit9855 u;
+            u.implicitlyCalled = true;
+            addUnit(std::move(u), nullptr, fd->initializer.get(), false);
+        } else if (auto* id = dynamic_cast<const ast::InvariantDecl*>(d)) {
+            FieldStoreUnit9855 u;
+            u.implicitlyCalled = true;
+            addUnit(std::move(u), nullptr, id->expr.get(), false);
+        } else if (auto* td = dynamic_cast<const ast::TypeDecl*>(d)) {
+            // A primary constructor's base-call arguments run at construction.
+            FieldStoreUnit9855 u;
+            u.implicitlyCalled = true;
+            addUnit(std::move(u), nullptr, nullptr, false,
+                    &td->primaryBaseCtorArgs);
+        }
+    };
+    for (auto& sym : ctx_.symbols()) {
+        if (ctx_.isImported(sym.get())) continue;
+        // SEAM-ACCESSOR: gated by the `isImported` check above; a body walk
+        // needs the AST, and every symbol of this module has one. #3152
+        auto* ms = dynamic_cast<const sema::MemberSymbol*>(sym.get());
+        visitMember(sym->decl, ms ? ms->parent : nullptr);
+        if (auto* ts = dynamic_cast<const sema::TypeSymbol*>(sym.get()))
+            for (const sema::Symbol* m : ts->members)
+                visitMember(m->decl, ts);
+    }
+    for (const void* k : lambdaStored) fieldStoringUnits9855_[k].insert(0);
+    fieldStoreUnits9855_[0].names = fieldStoreAlwaysNames9855_;
+}
+
+
+// fix #9855 (§27.5 / §28.9 / §29.11 / §30.1, v0.360): may the field `fld`,
+// which `body` stores a capturing lambda into exactly once, be stored again
+// while `body`'s frame still reads that lambda's capture cells?
+//
+// WHY IT MATTERS. #694 treats such a lambda as a definite escape: its envdtor
+// frees the capture cell it alone holds, and the frame does not. §27.5: a
+// captured variable is one variable, read by the frame and the closure alike;
+// §28.9: the closure object is released when its last holder lets go. A
+// second store to the field drops the lambda — its envdtor frees the cell —
+// and the frame's next read of the captured local reads freed memory. The
+// issue's repro: `F := lambda() => r() + 10;` then a call to a method that
+// stores `me.F := lambda() => 7;`, then `r()` (heap-use-after-free).
+//
+// THE RULE. Only code that runs while the frame lives can store F again, and
+// it runs only if the frame leads to it. REACH is the bodies the frame can
+// make run: the module bodies its names lead to, closed under their names;
+// and once any reached body is OPAQUE (it calls a function value or an
+// imported method, or runs a `new`, or an operator of a module that declares
+// one), every lambda, every method value and every body that can run with no
+// call naming it (a constructor, a destructor, an initializer, an operator,
+// an override, an interface or protocol method). Then F may be stored again
+// (a "yes" only costs the cell, leaked as #9741 accepts, never a double
+// release) when:
+//   1. a reached body other than `body` stores the field — a callee, a
+//      callback lambda, an iterator or async method, a constructor; or
+//   2. `body` can be suspended and resumed (an iterator, §29.11: each
+//      enumeration is an independent enumerator; an async method, §30.1), so
+//      a second activation runs the same store on the same object while this
+//      one is parked; or
+//   3. `body` reaches itself (recursion through any chain of calls); a
+//      constructor or destructor body runs once per object, so a second
+//      activation is on another object; or
+//   4. the module is a library, the field is visible to an importer
+//      (`public` / `protected`, §13.1), and the reach is opaque: the
+//      importer's code can run through any callback and store it.
+bool Emitter::fieldMayBeStoredAgain9855(
+        const sema::FieldSymbol* fld,
+        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    if (!fld) return true;
+    collectFieldStoreUnits9855();
+    size_t self = 0;
+    FieldStoreUnit9855 adHoc;  // a body that is not a unit: a lambda body
+    const FieldStoreUnit9855* u = nullptr;
+    auto uit = fieldStoreUnitOfBody9855_.find(static_cast<const void*>(&body));
+    if (uit != fieldStoreUnitOfBody9855_.end()) {
+        self = uit->second;
+        u = &fieldStoreUnits9855_[self];
+    } else {
+        std::unordered_set<const void*> stored, lambdaStored;
+        std::unordered_set<std::string_view> always;
+        FieldStoreUnitWalker9855 w{ctx_, stored, lambdaStored, adHoc.names,
+                                   always};
+        w.body(body);
+        adHoc.suspends = w.sawSuspend;
+        adHoc.opaque = w.opaque;
+        adHoc.usesOperators = w.usesOperators;
+        u = &adHoc;  // self stays 0: a lambda body is one of the lambdas
+    }
+    if (u->suspends) return true;  // 2
+    // REACH, over-approximated by name.
+    std::unordered_set<size_t> reached;
+    std::unordered_set<std::string_view> seenNames;
+    std::vector<std::string_view> work;
+    bool escalated = false;
+    bool selfReached = false;
+    auto isOpaque = [&](const FieldStoreUnit9855& x) {
+        return x.opaque ||
+               (x.usesOperators && fieldStoreModuleHasOperators9855_);
+    };
+    auto pushNames = [&](const FieldStoreUnit9855& x) {
+        for (std::string_view n : x.names)
+            if (seenNames.insert(n).second) work.push_back(n);
+    };
+    std::function<void(size_t)> reach;
+    auto escalate = [&]() {
+        if (escalated) return;
+        escalated = true;
+        for (size_t k : fieldStoreImplicitUnits9855_) reach(k);
+        reach(0);
+    };
+    reach = [&](size_t k) {
+        if (k == self) selfReached = true;
+        if (!reached.insert(k).second) return;
+        pushNames(fieldStoreUnits9855_[k]);
+        if (isOpaque(fieldStoreUnits9855_[k])) escalate();
+    };
+    pushNames(*u);
+    if (isOpaque(*u)) escalate();
+    while (!work.empty()) {
+        std::string_view n = work.back();
+        work.pop_back();
+        auto mit = fieldStoreMethodUnitsByName9855_.find(n);
+        if (mit == fieldStoreMethodUnitsByName9855_.end()) continue;
+        for (size_t k : mit->second) reach(k);
+    }
+    auto sit = fieldStoringUnits9855_.find(
+        FieldStoreUnitWalker9855::fieldKey(fld));
+    if (sit != fieldStoringUnits9855_.end())
+        for (size_t k : sit->second)
+            if (reached.count(k) && (k != self || u == &adHoc))
+                return true;  // 1 (a lambda body: another lambda may store F)
+    if (selfReached && !u->onePerObject) return true;  // 3
+    if (escalated && !isMainModule_ &&
+        fld->visibility != ast::Visibility::Private &&
+        fld->visibility != ast::Visibility::Internal)
+        return true;  // 4
+    return false;
 }
 
 
