@@ -9374,7 +9374,8 @@ void Resolver::checkAbstractImplementations() {
         // the per-check comments) before being left enabled for records.
         const char* kindWord =
             (t->kind == ast::TypeDeclKind::Record) ? "record"
-            : (t->kind == ast::TypeDeclKind::Enum) ? "enum" : "class";
+            : (t->kind == ast::TypeDeclKind::Enum) ? "enum"
+            : (t->kind == ast::TypeDeclKind::Choice) ? "choice" : "class";
         // fix #9398 (§10.5 / §14.2 rule 4 / §11.2, v0.360): an ENUM may
         // implement interfaces ("An enum may implement one or more interfaces.
         // … The enum must provide matching public members for every interface
@@ -9390,7 +9391,10 @@ void Resolver::checkAbstractImplementations() {
         // the enum below, which cites §10.5 / §14.2 rule 4 instead).
         if (t->kind != ast::TypeDeclKind::Class &&
             t->kind != ast::TypeDeclKind::Record &&
-            t->kind != ast::TypeDeclKind::Enum)
+            t->kind != ast::TypeDeclKind::Enum &&
+            // fix #9493 (§14.2 rule 7, §35.8, v0.360): a choice conforms by the
+            // "enum model" — the same direct, public-member obligation.
+            t->kind != ast::TypeDeclKind::Choice)
             continue;
         // fix #9398 (§11.2, v0.360): a member MATCHES an interface member only
         // when it is declared `public` — "A member matches an interface member
@@ -9403,7 +9407,10 @@ void Resolver::checkAbstractImplementations() {
         // keyword, which sema does not enforce — also filed separately), and
         // the rest of the compiler reads it as accessible
         // (ExprTC::isMemberAccessible), so it counts as public here too.
-        const bool isEnum = (t->kind == ast::TypeDeclKind::Enum);
+        // fix #9493: `isEnum` also covers a choice (§14.2 rule 7: "the enum
+        // model"), so every enum-model arm below applies to it.
+        const bool isEnum = (t->kind == ast::TypeDeclKind::Enum ||
+                             t->kind == ast::TypeDeclKind::Choice);
         auto memberIsPublic = [](const Symbol* m) -> bool {
             const auto* bms = dynamic_cast<const MemberSymbol*>(m);
             if (!bms) return true;
@@ -10291,10 +10298,11 @@ void Resolver::checkAbstractImplementations() {
                     if (isEnum && !witnessOnly) {
                         ctx_.diagnostics().report(
                             Severity::Error, t->declLoc,
-                            std::string("enum `") + std::string(t->name) +
+                            std::string(kindWord) + " `" + std::string(t->name) +
                             "` does not implement interface `" +
                             std::string(obl.iface->name) + "`'s member `" +
-                            std::string(name) + "` — an enum must provide a "
+                            std::string(name) + "` — an " + kindWord +
+                            " must provide a "
                             "matching public member for every interface member "
                             "it lists (§10.5 / §14.2 rule 4): the member must "
                             "be declared `public` and have the same arity, with "

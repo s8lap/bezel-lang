@@ -552,7 +552,8 @@ BEZEL_TEST(disposal_interface_chain_7354,
     const std::string p = prog({
         "module Conf;",
         "public interface IFoo method Bar(): int; end IFoo;",
-        "public choice C: IFoo A, B; end C;",
+        // #9493 (§14.2 rule 7): a choice listing IFoo must declare Bar.
+        "public choice C: IFoo A, B; public method Bar(): int => 1; end C;",
         "public class Program",
         "  public static method Main()",
         "    Console.WriteLine(\"hi\");",
