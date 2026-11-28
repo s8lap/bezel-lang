@@ -24407,8 +24407,9 @@ bool Emitter::boxedRecordArgNonEscaping(
 bool Emitter::recordLocalStrictlyCallBounded(
         const ast::Node* ld,
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
-        bool stringFieldArgsAreReads, bool targetReassignIsWrite) {
-    if (!ld) return false;
+        bool stringFieldArgsAreReads, bool targetReassignIsWrite,
+        const ast::Type* paramDeclType) {
+    if (!ld && !paramDeclType) return false;
     auto captures = [this](const ast::LambdaExpr& lam,
                            std::unordered_set<const sema::Symbol*>& out) {
         collectCapturedSyms(lam, out);
@@ -24420,7 +24421,10 @@ bool Emitter::recordLocalStrictlyCallBounded(
         return valueArgToUserCallNonEscaping(c.callee.get(), c.args, i) ||
                boxedRecordArgNonEscaping(c.callee.get(), c.args, i);
     };
-    ValueParamEscapeWalker w{ctx_, nullptr, captures, synth, onward,
+    // fix #9847 (§9.7 / §28.9, v0.360): `ld` null tracks the by-value
+    // parameter `paramDeclType` names (the walker's parameter mode).
+    ValueParamEscapeWalker w{ctx_, ld ? nullptr : paramDeclType, captures,
+                             synth, onward,
                              [this](const sema::MethodSymbol* opm, size_t i) {
                                  return userOperatorOperandNonEscaping(opm, i);
                              }};

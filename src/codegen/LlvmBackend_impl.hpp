@@ -14944,11 +14944,14 @@ private:
         std::size_t i);
     // fix #5855 (v0.357): ValueParamEscapeWalker over a caller's record
     // LOCAL (see LlvmBackend_Assign.cpp).
+    // fix #9847: with `ld` null and `paramDeclType` set, the same walk
+    // tracks the by-value PARAMETER whose declared type node that is.
     bool recordLocalStrictlyCallBounded(
         const ast::Node* ld,
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         bool stringFieldArgsAreReads = false,
-        bool targetReassignIsWrite = false);
+        bool targetReassignIsWrite = false,
+        const ast::Type* paramDeclType = nullptr);
     // fix #8307 (§28.9, v0.357): may a `string` argument be released by the
     // caller after passing it to the `Object`/interface formal at `pos` of a
     // MethodSymbol or ConstructorSymbol? True

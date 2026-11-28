@@ -55911,21 +55911,33 @@ void Emitter::collectCtorRecordBorrowEligible(
 //
 // THE RULE. A raw-store construction (a record's synthesized positional
 // constructor; nested constructions included) whose argument is
-// a bare by-value `string` parameter RETAINS that argument where it is
+// a bare by-value `string` parameter — or a by-value parameter typed by a
+// bare type parameter `T`, stored into the field the construction binds to
+// that same `T` (fix #9826; whether it is a `string` is answered per
+// instantiation, where it is lowered) — RETAINS that argument where it is
 // lowered when the constructed value outlives the call, so the stored value
 // owns its own reference. The value outlives the call when it is
 //   * assigned to anything but a plain local or parameter (a field, property,
 //     static, element),
 //   * the initializer of a local that is not strictly call-bounded
-//     (`recordLocalStrictlyCallBounded`, the #5855 proof), or
+//     (`recordLocalStrictlyCallBounded`, the #5855 proof),
+//   * assigned to a plain local that is not strictly call-bounded (fix
+//     #9826),
+//   * assigned to an `out` / `ref` parameter, or to a by-value parameter that
+//     is not strictly call-bounded in the body that declares it (fix #9847),
 //   * passed to a user callee whose formal may keep it
-//     (`valueArgToUserCallNonEscaping`).
-// Anything else — a temporary read in place, a call-bounded local, a return
-// (the record return convention of #4254) — is unchanged. A choice case
-// (§35.3) is left to the #6170 value-like choice owner machinery. An argument
-// the construction does not store raw (a declared constructor, a generic
-// field the substitution does not bind to `string`) is not touched. A retain
-// the value's holder never pairs with a release is a leak, never a free.
+//     (`valueArgToUserCallNonEscaping`), or
+//   * RETURNED, for a `T` parameter only (fix #9826): the #4254 return
+//     convention is keyed on the declared return type, which names `T` and
+//     never `string`. An expression-bodied method or lambda is scanned as the
+//     one `return` statement it stands for (fixes #9826 / #9847).
+// Anything else — a temporary read in place, a call-bounded local, a
+// returned `string` parameter (the record return convention of #4254) — is
+// unchanged. A choice case (§35.3) is left to the #6170 value-like choice
+// owner machinery. An argument the construction does not store raw (a
+// declared constructor, a generic field the substitution does not bind to
+// `string` or to the parameter's own `T`) is not touched. A retain the
+// value's holder never pairs with a release is a leak, never a free.
 void Emitter::collectParamRawStoreRetainArgs(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     auto isStringTy = [](const sema::TypeRef* t) {
@@ -56038,6 +56050,19 @@ void Emitter::collectParamRawStoreRetainArgs(
     // uses): a plain local assigned below is judged only when its declaration
     // is in THIS body.
     std::unordered_set<const ast::Node*> visited;
+    // fix #9847: is `ps` a parameter of the method whose WHOLE body `body`
+    // is (the method being emitted)? Matched by the declared type node, the
+    // key the walker's parameter mode tracks; an inferred (null) one fails.
+    auto paramDeclaredByBody = [&](const sema::ParameterSymbol* ps) {
+        CallableInfo ci;
+        if (!ps || !ps->declType || !currentMethod_ ||
+            !callableInfo(currentMethod_, ci) || ci.stmts != &body ||
+            !ci.params)
+            return false;
+        for (const ast::Param& p : *ci.params)
+            if (p.type.get() == ps->declType) return true;
+        return false;
+    };
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
         if (!s) return;
         visited.insert(s);
@@ -56045,16 +56070,41 @@ void Emitter::collectParamRawStoreRetainArgs(
             if (as->op == ":=" && as->value) {
                 bool plainLocal = false;
                 const sema::LocalSymbol* localTarget = nullptr;
+                const sema::ParameterSymbol* paramTarget = nullptr;
                 if (auto* id =
                         dynamic_cast<const ast::IdentifierExpr*>(as->target.get())) {
                     sema::Symbol* sym = ctx_.exprSymbol(*id);
                     localTarget = dynamic_cast<sema::LocalSymbol*>(sym);
-                    plainLocal = localTarget ||
-                                 dynamic_cast<sema::ParameterSymbol*>(sym);
+                    paramTarget = dynamic_cast<sema::ParameterSymbol*>(sym);
+                    plainLocal = localTarget || paramTarget;
                 }
                 if (!plainLocal) {
                     std::vector<const ast::Expr*> out;
                     if (gather(as->value.get(), out)) mark(out);
+                } else if (paramTarget) {
+                    // fix #9847 (§9.7 / §22.3 / §28.9, v0.360): a construction
+                    // ASSIGNED to a PARAMETER.
+                    //   * `out` / `ref` (§22.3): the store writes the CALLER's
+                    //     variable, which outlives the call: always marked.
+                    //   * by-value: the shape-A rule with the parameter as
+                    //     the tracked value — marked unless the parameter is
+                    //     provably call-bounded in THIS body. The proof needs
+                    //     the whole body that declares the parameter (the
+                    //     emitted method's own body, holding the parameter in
+                    //     its own list); any other body — a lambda assigning
+                    //     a captured parameter, a `finally` block, an inlined
+                    //     generic — is judged not bounded (the leak
+                    //     direction), and so is an `owned` parameter.
+                    std::vector<const ast::Expr*> out;
+                    if (gather(as->value.get(), out) && !out.empty() &&
+                        !(paramTarget->modifier.empty() &&
+                          paramDeclaredByBody(paramTarget) &&
+                          recordLocalStrictlyCallBounded(
+                              nullptr, body,
+                              /*stringFieldArgsAreReads=*/true,
+                              /*targetReassignIsWrite=*/true,
+                              paramTarget->declType)))
+                        mark(out);
                 } else if (localTarget) {
                     // fix #9826 (§9.7 / §28.9, v0.360): a construction ASSIGNED
                     // to a plain local outlives the call exactly when the

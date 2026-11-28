@@ -5689,6 +5689,27 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // just stored each incoming argument, so it dominates every assignment in
         // the body and runs exactly once per INVOCATION.
         if (paramSyms) retainAssignedStringParams(lam.stmts, *paramSyms);
+    } else if (!lam.isAsync && lam.exprBody) {
+        // fix #9847 (§14.1 / §27.3 / §28.9, v0.360): the raw-store retain of
+        // a RETURNED construction (collectParamRawStoreRetainArgs' return
+        // arm: a `T` parameter at `T = string`) for an EXPRESSION-bodied
+        // lambda, `lambda(v) => new RG<T>(v, 2)` in a generic method. The
+        // block-bodied twin `lambda(v) => do return new RG<T>(v, 2); end`
+        // reaches that arm through collectStringReleaseEligible above; this
+        // spelling ran no collector, so at `T = string` the returned record
+        // shared the caller's argument and the caller's release freed it.
+        // Only the retain collector runs here (it accumulates and reads no
+        // per-body state of the string walks), over the one statement the
+        // block-bodied twin has — the synthesis emitFunctionBody makes for an
+        // expression-bodied method. The synthesized ReturnStmt BORROWS the
+        // AST-owned body; it is released before the vector is destroyed.
+        std::vector<std::unique_ptr<ast::Stmt>> synthBody;
+        auto ret = std::make_unique<ast::ReturnStmt>();
+        ret->span = lam.exprBody->span;
+        ret->value.reset(const_cast<ast::Expr*>(lam.exprBody.get()));
+        synthBody.push_back(std::move(ret));
+        collectParamRawStoreRetainArgs(synthBody);
+        static_cast<ast::ReturnStmt*>(synthBody[0].get())->value.release();
     }
 
     // §30.6 (#488): an `async` lambda's body is an async STATE MACHINE, not a
