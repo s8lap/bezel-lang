@@ -4227,7 +4227,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     // fix #9696 (§28.9, §27.5, v0.360): a path that never ran
                     // this capture site leaves the holder null and the value
                     // in the pre-boxing slot, which nothing else releases.
-                    if (!smStateStruct_) dcr.capturedCellFallbackSlot = slot;
+                    // fix #9714: a state-machine frame too - see
+                    // armStringLocalRefcount.
+                    dcr.capturedCellFallbackSlot = slot;
                     disposeStack_[ownerScopeIdx].push_back(dcr);
                 }
             }

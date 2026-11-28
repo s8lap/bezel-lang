@@ -35073,11 +35073,15 @@ void Emitter::armStringLocalRefcount(const void* declNode,
     // `if`) never saw the entry and leaked the value. Register the entry HERE,
     // where the reference is minted, so every exit of the scope carries it; the
     // capture site converts it, or removes it when it does not defer.
-    // The locals this declines keep today's behaviour: a state-machine frame, a
-    // local returned by name (its return transfers the reference, #4198), one
-    // whose captures are not all non-escaping, and anything that does not own
-    // a reference here.
-    if (smStateStruct_ || currentFn_ != cellFreeEligibleFn_ ||
+    // The locals this declines keep today's behaviour: a local returned by name
+    // (its return transfers the reference, #4198), one whose captures are not
+    // all non-escaping, and anything that does not own a reference here.
+    // fix #9714 (§28.9, §27.5, §30.1, v0.360): a STATE-MACHINE frame (an async
+    // or iterator method) is admitted too. The local's pre-boxing alloca is a
+    // suspend-local that round-trips the frame at every await / yield (its own
+    // field before the capture site, the #3484 pre-box field after it), so the
+    // pending release reads the right value on every resumed path.
+    if (currentFn_ != cellFreeEligibleFn_ ||
         currentFn_ != boxCaptureLocalsFn_ ||
         !cellFreeEligible_.count(declNode))
         return;

@@ -3800,7 +3800,7 @@ private:
         // never ran the capture site, and on those the local's single +1 still
         // sits in THIS alloca, with no other release armed (an escape walk
         // reads any capture as an escape): the entry gives it back there.
-        // Null where the frame is a state machine (async / iterator).
+        // A state-machine frame carries it too: it is a suspend-local (#9714).
         llvm::AllocaInst* capturedCellFallbackSlot = nullptr;
         // fix #9696: the entry was registered at the local's DECLARATION, ahead
         // of any capture, so that an exit lowered BEFORE the capture site (an
