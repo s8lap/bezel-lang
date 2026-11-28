@@ -19604,6 +19604,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // builds the owning enumerator and reports `wrapMade`); the
                 // pointer gate alone passed the raw `%bz.range` to the callee
                 // (IR verification failure).
+                // fix #9852: set when this argument's §29.11 wrapper was minted
+                // OVER the argument value (gates the #5268 registration below).
+                bool argWrapperMinted = false;
                 if (!byRef && formalTy &&
                     (v->getType()->isPointerTy() ||
                      isRangeToIEnumerableCoercion(ctx_.exprType(*a.value),
@@ -19635,6 +19638,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // InvalidOperationException, which is the enforcement point
                         // §29.11 designates for a statically untracked parameter.
                         /*lazyArgDeferred=*/lazyArgWrapped);
+                    argWrapperMinted = wrapMade;
                     if (wrapMade && v && v->getType()->isPointerTy() &&
                         !disposeStack_.empty()) {
                         llvm::AllocaInst* eslot = entryAlloca(v->getType());
@@ -19666,7 +19670,18 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 }
                 // fix #5268 / §28.3 (v0.313): the IMPORTED-callee twin of
                 // buildOrderedArgs' #1019 registration — see the helper.
-                if (!byRef && a.modifier != "owned" && formalMod != "owned")
+                // fix #9852 (§28.3 *Unbound owned temporaries*, §28.2, §29.11,
+                // v0.360): the imported-callee twin of #9827. When the argument
+                // was wrapped at an `IEnumerable<T>` formal, `v` is the §29.11
+                // WRAPPER (minted `ownsSrc` over a `new` / owned-call / `move`
+                // source), whose own Dispose, registered above as an
+                // `iterEnumDispose` scope-end entry on the normal and unwind
+                // edges, reclaims the source and its enumerator exactly once.
+                // Registering the #5268 entry over the wrapper disposed it a
+                // second time, through the wrong vtable and before the callee's
+                // terminal read it: a heap-use-after-free.
+                if (!byRef && !argWrapperMinted && a.modifier != "owned" &&
+                    formalMod != "owned")
                     registerImportedBorrowedFreshClassTempArg(*a.value, v);
                 // fix #5293 / §28.3 (#993): the IMPORTED-callee twin of
                 // buildOrderedArgs' #993 registration. An `owned` formal receives
