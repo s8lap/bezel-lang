@@ -4581,6 +4581,31 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     }
                 }
             }
+            // fix #9726 (§28.9, §27.5, §30.1, v0.360): the async twin of #9712's
+            // return mint. A `string` local an async body returns by name only
+            // under a branch (`stringReleaseEligible_` /
+            // `stringBorrowRetainEligible_` admitted it through the second
+            // walk's `ignoreBareReturn_`) keeps its scope-end release on every
+            // exit, this edge included, so the reference the task's result slot
+            // takes must be a reference of its OWN: mint it here, BEFORE the
+            // releases of this edge run (the slot's own is then given back
+            // exactly once, on this path and on every other). Without the mint
+            // the slot's release freed the very value the result held (MEASURED:
+            // heap-use-after-free). Any other returned expression is untouched.
+            if (v && rs->value && v->getType()->isPointerTy() &&
+                currentFn_ == stringReleaseEligibleFn_) {
+                if (auto* mid = dynamic_cast<const ast::IdentifierExpr*>(
+                        rs->value.get())) {
+                    auto* mloc = dynamic_cast<sema::LocalSymbol*>(
+                        ctx_.exprSymbol(*mid));
+                    if (mloc && mloc->decl &&
+                        (stringReleaseEligible_.count(
+                             static_cast<const void*>(mloc->decl)) ||
+                         stringBorrowRetainEligible_.count(
+                             static_cast<const void*>(mloc->decl))))
+                        emitStringRetain(v);
+                }
+            }
             auto moveAsyncKind1LocalToReturnSlot = [&]() {
                 llvm::AllocaInst* rslot = asyncReturnSlotHere();
                 builder_.CreateStore(v, rslot);

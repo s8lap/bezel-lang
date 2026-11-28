@@ -54674,10 +54674,11 @@ void Emitter::collectStringReleaseEligible(
     // `proto` is the configured walker BEFORE its first walk.
     auto returnedOnlyUnderBranch = [&](const ast::Node* ld,
                                        const StringEscapeWalker& proto) {
-        // An ASYNC body's `return` of a string mints nothing (the result slot
-        // takes the local's reference and nobody discharges a minted one: see
-        // the async arm of the ReturnStmt lowering), so it stays an escape.
-        if (asyncResultSemaType_ || smStateStruct_) return false;
+        // An ITERATOR body has no value `return` to mint for, so it stays an
+        // escape. An ASYNC body is admitted (fix #9726): its return arm mints
+        // the result slot's own reference for such a local (the ReturnStmt
+        // lowering's async arm), exactly as the sync return does.
+        if (smStateStruct_ && !asyncResultSemaType_) return false;
         StringEscapeWalker rw = proto;
         if (!bareReturnUnderBranchOf(
                 body, static_cast<const void*>(ld),
