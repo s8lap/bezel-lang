@@ -8198,10 +8198,48 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* shouldUpdate = isMax
                         ? builder_.CreateICmpSGT(cmp, zero)
                         : builder_.CreateICmpSLT(cmp, zero);
-                    builder_.CreateCondBr(shouldUpdate, updBB, nextBB);
+                    // fix #9558 (stdlib §5.1 Min/Max with a selector, spec
+                    // §28.9 / §28.3 *Bare-type-parameter returns*, v0.360): a
+                    // `string` selector's closure call returns a +1 — "both
+                    // lambda body forms retain a borrow and transfer a +1
+                    // producer" (see the `Aggregate` fold's #6395 note) — and
+                    // this arm's result is a RECEIVER-SOURCED BORROW: the
+                    // projection is a field / the element / a captured borrow
+                    // whose OWNER outlives the call, so the call holds no
+                    // obligation past itself and every reference it took is
+                    // discharged here. Before this, the seed, the losers and
+                    // the winner all kept the +1, the owner's string never
+                    // reached refcount zero, and the issue's two-element repro
+                    // leaked 70 B in 4 allocations.
+                    //   * a LOSER's reference is released right after the
+                    //     compare, and a SUPERSEDED accumulator's when it is
+                    //     replaced — no one else can reach either through this
+                    //     call, so both are always this arm's to give back;
+                    //   * the WINNER's reference is released at the loop end
+                    //     ONLY when another holder shares the string (rc > 1:
+                    //     the owner of the field it projects). A winner this
+                    //     call holds ALONE (rc == 1) is a fresh string the
+                    //     selector minted through a shape the §28.3 mint gate
+                    //     cannot see (a `ToString()` on a number, a function
+                    //     VALUE) — releasing it would free the very pointer
+                    //     returned, so it keeps the pre-fix reference (a leak,
+                    //     never a use-after-free).
+                    // A class / interface projection takes no reference, so
+                    // only the string arm is touched.
+                    llvm::BasicBlock* keepBB = uIsStr
+                        ? llvm::BasicBlock::Create(llvm_, "mm.k", currentFn_)
+                        : nullptr;
+                    builder_.CreateCondBr(shouldUpdate, updBB,
+                                          keepBB ? keepBB : nextBB);
                     builder_.SetInsertPoint(updBB);
+                    if (uIsStr) emitStringRelease(acc);
                     builder_.CreateStore(pv, accSlot);
                     builder_.CreateBr(nextBB);
+                    if (keepBB) {
+                        builder_.SetInsertPoint(keepBB);
+                        emitStringRelease(pv);
+                        builder_.CreateBr(nextBB);
+                    }
                     builder_.SetInsertPoint(nextBB);
                     builder_.CreateStore(
                         builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
@@ -8210,7 +8248,26 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     if (relCl) emitClosureRelease(closureP);  // #422 inline-lambda
                     freeLazyTemp();
                     freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
-                    return builder_.CreateLoad(ptrTy(), accSlot, "mm.r");
+                    llvm::Value* mmResult =
+                        builder_.CreateLoad(ptrTy(), accSlot, "mm.r");
+                    if (uIsStr) {   // #9558: see the block above
+                        llvm::Value* rcv = builder_.CreateLoad(
+                            i64(),
+                            builder_.CreateStructGEP(stringType(), mmResult, 3),
+                            "mm.rc");
+                        auto* relBB = llvm::BasicBlock::Create(llvm_, "mm.rel",
+                                                               currentFn_);
+                        auto* doneBB = llvm::BasicBlock::Create(llvm_, "mm.done",
+                                                                currentFn_);
+                        builder_.CreateCondBr(
+                            builder_.CreateICmpSGT(rcv, builder_.getInt64(1)),
+                            relBB, doneBB);
+                        builder_.SetInsertPoint(relBB);
+                        emitStringRelease(mmResult);
+                        builder_.CreateBr(doneBB);
+                        builder_.SetInsertPoint(doneBB);
+                    }
+                    return mmResult;
                 }
                 // fix #9367 (stdlib §5 / §2.8, spec §14.2, v0.360): a USER
                 // RECORD `U` — the RECORD FOLD.
