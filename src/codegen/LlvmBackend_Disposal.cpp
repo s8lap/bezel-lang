@@ -12793,7 +12793,10 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 it->slot == it->capturedCellFallbackSlot) {
                 llvm::Value* own =
                     builder_.CreateLoad(ptrTy(), it->slot, "cellcnt.pend.val");
-                emitStringRelease(own);
+                // fix #9740 / #9747: the closure twin releases its function
+                // value (null-safe) where the string twin releases its string.
+                if (it->capturedCellContentString) emitStringRelease(own);
+                else emitClosureRelease(own);
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                      it->slot);
                 continue;

@@ -25339,6 +25339,12 @@ private:
     // (the isPlusOneClosureProducer extension) is the one this issue lands.
     void armClosureLocalRefcount(const void* declNode,
                                  llvm::AllocaInst* slot, llvm::Value* v);
+    // fix #9740 / #9747 (§27.5 / §28.9, v0.360): the closure twin of the
+    // pending owner-scope release armStringLocalRefcount registers (#9696).
+    void armClosureLocalPendingRelease(const void* declNode,
+                                       llvm::AllocaInst* slot,
+                                       const ast::Expr* init,
+                                       const ast::Type* declType);
     // Compute closureReleaseEligible_ for a block body (see the .cpp).
     void collectClosureReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body);

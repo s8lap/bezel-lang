@@ -21768,6 +21768,11 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             disposeStack_.back().push_back(d);
         }
     }
+    // fix #9740 / #9747 (§27.5 / §28.9, v0.360): the closure twin of #9696's
+    // pending owner-scope release.
+    if (slot && init)
+        armClosureLocalPendingRelease(static_cast<const void*>(declNode), slot,
+                                      init, declType);
     // fix #2714 (§27.5 / §28.9, v0.286): the producer-side fix for closure-
     // value calls — `var got := pick();` where `pick` is a lambda-typed local
     // is now admitted to `closureReleaseEligible_` (via
@@ -35140,6 +35145,61 @@ void Emitter::armStringLocalRefcount(const void* declNode,
     Disposal d{slot, nullptr};
     d.capturedCellContentRelease = true;
     d.capturedCellContentString = true;
+    d.capturedCellFallbackSlot = slot;
+    d.capturedCellPending = true;
+    disposeStack_.back().push_back(d);
+}
+
+
+// fix #9740 / #9747 (§27.5 / §28.9, v0.360): the closure twin of the pending
+// owner-scope release `armStringLocalRefcount` registers for a captured string
+// local (#9696). A function-typed local that a lambda captures gets no ordinary
+// scope-end release (the escape walk reads any capture as a way out): its one
+// reference is handed to the first capturing env, or, when the capture site
+// defers the content release to this scope, to the owner scope's entry. Both
+// start AT THE CAPTURE SITE, so an exit lowered before it (an early `return`,
+// the arm of an `if` that does not form the lambda) never carried a release,
+// and a path that never ran the site left the closure in the pre-boxing slot
+// with nobody to give it back: its 64 B closure, its env and its cell leaked.
+//
+// Register the entry HERE, where the reference is minted, so every exit of the
+// scope carries it; the first capture site converts it (the deferred content
+// release of the owner scope, rebound to the cell holder), keeps it as the
+// frame's own release (the escaping arm of lowerLambda, whose env takes a
+// reference of its own), or removes it (the env destructor gives the
+// reference back).
+//
+// Declined, so today's behaviour stands (a bounded leak, never a double
+// release): a state-machine frame, a local another walk already gave a
+// scope-end release, one written after its declaration, one returned by name
+// (#4198: the return transfers the reference), one that is not captured at
+// all, and a value the slot does not own a reference of (a forwarded bind).
+void Emitter::armClosureLocalPendingRelease(const void* declNode,
+                                            llvm::AllocaInst* slot,
+                                            const ast::Expr* init,
+                                            const ast::Type* declType) {
+    if (!slot || !init || disposeStack_.empty() || smStateStruct_) return;
+    if (currentFn_ != boxCaptureLocalsFn_ ||
+        currentFn_ != closureReleaseEligibleFn_)
+        return;
+    if (!singleCaptureLocals_.count(declNode) &&
+        !multiCaptureLocals_.count(declNode))
+        return;
+    if (closureReleaseEligible_.count(declNode) ||
+        closureEscapingScopeEndRelease_.count(declNode) ||
+        assignedCaptureVars_.count(declNode) ||
+        closureLocalReassigned_.count(declNode))
+        return;
+    const sema::TypeRef* rt =
+        declType ? ctx_.resolvedType(*declType) : ctx_.exprType(*init);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Function || rt->nullable)
+        return;
+    if (capturedLocalReturnedByName(declNode, rt)) return;
+    if (!closureAliasOwned_.count(declNode) && !exprMintsClosureCell(init))
+        return;
+    Disposal d{slot, nullptr};
+    d.capturedCellContentRelease = true;
+    d.capturedCellContentString = false;
     d.capturedCellFallbackSlot = slot;
     d.capturedCellPending = true;
     disposeStack_.back().push_back(d);
