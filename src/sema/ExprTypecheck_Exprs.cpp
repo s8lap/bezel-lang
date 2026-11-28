@@ -9325,6 +9325,45 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                             "(\xC2\xA7""2.15, #631)");
                     }
                 }
+                // fix #9804 (§2.15 stdlib, spec §5.1, v0.360): the built-in
+                // BinaryDeserializer / JsonDeserializer constructors declare
+                // their input as `ReadOnlySpan<byte>` / `ReadOnlyArraySpan<byte>`
+                // (and `string` for JSON). No overload takes `Array<byte>`, and
+                // §5.1 has no implicit `Array<T>` -> `ReadOnlyArraySpan<T>`
+                // conversion, so a bare `Array` argument (fresh, bound or a
+                // field) is a type error, exactly as at a user method taking a
+                // `ReadOnlyArraySpan<byte>`. It used to be admitted silently
+                // and every read through it crashed. `.AsReadOnlySpan()` stays
+                // the admitted spelling.
+                if (rt->kind == TypeRef::Kind::Named && !rt->declaration &&
+                    rt->astNode && rt->astNode->name &&
+                    !rt->astNode->name->parts.empty() &&
+                    (rt->headName() == "BinaryDeserializer" ||
+                     rt->headName() == "JsonDeserializer")) {
+                    const ast::CallArgument* inArg = nullptr;
+                    for (const auto& a : ne->args)
+                        if (a.name == "input" && a.value) inArg = &a;
+                    if (!inArg && !ne->args.empty() && ne->args[0].value &&
+                        ne->args[0].name.empty())
+                        inArg = &ne->args[0];
+                    const TypeRef* in0 =
+                        inArg ? ctx_.exprType(*inArg->value) : nullptr;
+                    if (in0 && in0->kind == TypeRef::Kind::Named &&
+                        !in0->declaration && in0->astNode &&
+                        in0->astNode->name &&
+                        !in0->astNode->name->parts.empty() &&
+                        in0->headName() == "Array") {
+                        ctx_.diagnostics().report(
+                            Severity::Error, inArg->value->span.begin,
+                            "the argument `input` to call to `" +
+                                std::string(rt->headName()) +
+                                "` has a type that is not implicitly "
+                                "convertible to the target type (\xC2\xA7""5.1): "
+                                "stdlib \xC2\xA7""2.15 declares no `Array<byte>` "
+                                "constructor; call `.AsReadOnlySpan()` first "
+                                "(#9804)");
+                    }
+                }
                 // Slice S11: forbid `new` on abstract or static
                 // class types. Interfaces and (purely declarative)
                 // static-only types are also non-instantiable.

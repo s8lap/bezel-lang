@@ -62,7 +62,7 @@ BEZEL_TEST(serializer_handle_equals_temp_arg_9793, binary_deserializer_equals_te
     auto r = runAotChecked(prog(
         "  var bytes := new Array<byte>(1); "
         "  var i := 0; var n := 0; while i < 200 do "
-        "    using var d := new BinaryDeserializer(bytes); "
+        "    using var d := new BinaryDeserializer(bytes.AsReadOnlySpan()); "
         "    if not d.Equals(new BinarySerializer()) then n := n + 1; end; "
         "    i := i + 1; end; Console.WriteLine(n); "));
     BEZEL_EXPECT_TRUE(r.ran);
