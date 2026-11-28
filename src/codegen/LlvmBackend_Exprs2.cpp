@@ -2023,6 +2023,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // local patches were tried and each is unsound, see #2718. Write paths
         // this gate does not see are #2719.
         bool                   suppressContentRcInEnvdtor = false;
+        // fix #9738 (§27.5 / §28.9, v0.360): `suppressContentRcInEnvdtor` was
+        // set by #2706's mutated-shared-cell verdict
+        // (`mutatedSharedCaptureCell`) for a captured LOCAL — the one
+        // suppression the counted-cell admission of a plain `string` local
+        // (`lStringLocalCell`) may look past. See that admission.
+        bool                   suppressedAsMutatedSharedLocal = false;
         // fix #4509 (§27.5 / §28.9, v0.306): this capture's cell is REFCOUNTED
         // — the env announces itself with `bz_cell_retain` at the capture-store
         // and drops that reference with `bz_cell_release` in the envdtor, and
@@ -4137,10 +4143,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             returnedClosureLocalCaptureOwnsRef(static_cast<const void*>(decl),
                                                ce.semaTy) &&
             confinedCapturerLambdas_.count(static_cast<const void*>(&lam));
+        ce.suppressedAsMutatedSharedLocal = mutatedSharedCaptureCell(
+            static_cast<const void*>(decl), ce.semaTy,
+            /*freshCellPerIteration=*/forceFresh);
         ce.suppressContentRcInEnvdtor =
-            mutatedSharedCaptureCell(
-                static_cast<const void*>(decl), ce.semaTy,
-                /*freshCellPerIteration=*/forceFresh) ||
+            ce.suppressedAsMutatedSharedLocal ||
             (capturedLocalReturnedByName(static_cast<const void*>(decl),
                                          ce.semaTy) &&
              !returnedLocalReturnTakesRef &&
@@ -5062,10 +5069,28 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // envdtor route arms for a non-returned or non-sole capture - so
             // each pass leaked 8 B (its `int` twin is counted already: its
             // content is not managed).
+            //
+            // fix #9738 (§27.5 / §28.9, v0.360): and so does a string local
+            // WRITTEN after (or before) the capture, whose content release
+            // #2706 suppressed (`mutatedSharedCaptureCell`, recorded as
+            // `suppressedAsMutatedSharedLocal`). #9625's argument for the
+            // written loop-shared PARAMETER applies unchanged: with the
+            // release suppressed no envdtor reads the cell's content at all,
+            // so the content's accounting (the cell's one reference, which
+            // each write releases and re-takes; its FINAL value is the #2718
+            // trade) does not depend on when the cell's own memory is freed,
+            // and every reader of the cell - each env, and the frame before
+            // its #1017 second-pass release - holds a counted reference. The
+            // gate excluded it, so the cell of an escaping capture was
+            // reclaimed by NOBODY: 8 B per pass. Only #2706's verdict is
+            // looked past; a suppression for any other reason (a return by
+            // name, a kept-without-reference closure, the #3752 deferral)
+            // still declines.
             const bool lStringLocalCell =
                 !isForVar && !isPatternBinding &&
                 !(declSym && declSym->isCatchBinding) &&
-                !ce.suppressContentRcInEnvdtor &&
+                (!ce.suppressContentRcInEnvdtor ||
+                 ce.suppressedAsMutatedSharedLocal) &&
                 isStringTypeRefNonNull(ce.semaTy);
             const bool lContentsGateOpen =
                 !contentsAlsoManaged ||
