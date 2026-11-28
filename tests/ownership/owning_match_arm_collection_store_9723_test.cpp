@@ -439,10 +439,13 @@ BEZEL_TEST(owning_match_arm_collection_store_9723, copy_then_capture_added_to_co
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("19900\n"));
 }
 
-// Boundary control (green on the base): a collection declared INSIDE the arm
-// dies with it, so storing the capturing closure there is no escape.
-// per §28.3.8 (v0.360) sink rule (the local-scope bullet), §35.5
-BEZEL_TEST(owning_match_arm_collection_store_9723, arm_local_collection_store_accepted) {
+// Boundary control (green on the base): a BORROW of the binding stored into a
+// collection declared inside the arm. The collection dies with the arm, so
+// §28.11's store rule admits it. (The closure twin, `gs.Add(lambda() =>
+// b.v)`, is rejected by §28.3.8 *Function-typed holders*, "any collection
+// slot"; that gap is open issue #9358, so it is not pinned here.)
+// per §28.11 (v0.360) borrowing-collection store rule, §35.5
+BEZEL_TEST(owning_match_arm_collection_store_9723, arm_local_collection_borrow_store_accepted) {
     std::string src =
     "module M;\n"
     "import System;\n"
@@ -462,9 +465,9 @@ BEZEL_TEST(owning_match_arm_collection_store_9723, arm_local_collection_store_ac
     "      var o := OSlot.Has(new Box(i));\n"
     "      case move o of\n"
     "        Has(b) => do\n"
-    "          var gs := new Array<() -> int>();\n"
-    "          gs.Add(lambda() => b.v);\n"
-    "          for var g in gs do total := total + g(); end;\n"
+    "          var gs := new Array<Box>();\n"
+    "          gs.Add(b);\n"
+    "          for var g in gs do total := total + g.v; end;\n"
     "        end,\n"
     "        Empty => ()\n"
     "      end case;\n"
@@ -477,4 +480,89 @@ BEZEL_TEST(owning_match_arm_collection_store_9723, arm_local_collection_store_ac
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("19900\n"));
+}
+
+// An `Object`-typed copy of the binding is a borrow of it, not a value copy:
+// `Object` is a class (§4), so §28.3.8 clause 1's "carries no borrow"
+// exemption does not reach it. The capture of `x` is a capture of `b`.
+// Rejected on the base; the first #9723 commit (e14e4e47c) accepted it, and
+// the review MEASURED a heap-use-after-free in `lam$1` on 50 of 50 ASan runs.
+// per §28.3.8 (v0.360) provenance clause 1, §35.5, K8.4
+BEZEL_TEST(owning_match_arm_collection_store_9723, object_copy_capture_assigned_to_outer_local) {
+    std::string src =
+    "module M;\n"
+    "import System;\n"
+    "public class Box\n"
+    "  public v: int;\n"
+    "  public name: string;\n"
+    "  public constructor(x: int)\n"
+    "    v := x;\n"
+    "    name := \"n\";\n"
+    "  end constructor;\n"
+    "end Box;\n"
+    "public choice OSlot Empty, Has(owned b: Box);\n"
+    "end OSlot;\n"
+    "public class Program\n"
+    "  public static method Main()\n"
+    "    var f: () -> int := lambda() => 0;\n"
+    "    var i := 0;\n"
+    "    var total := 0;\n"
+    "    while i < 200 do\n"
+    "      var o := OSlot.Has(new Box(i));\n"
+    "      case move o of\n"
+    "        Has(b) => do var x: Object := b; f := lambda() => x.ToString().Length; end,\n"
+    "        Empty => ()\n"
+    "      end case;\n"
+    "      i := i + 1;\n"
+    "    end;\n"
+    "    total := total + f();\n"
+    "    Console.WriteLine(total);\n"
+    "  end Main;\n"
+    "end Program;\n";
+    auto r = runAot(src);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "this assignment's closure captures owning-match payload binding `b`"));
+}
+
+// The collection spelling of the same `Object` copy. Accepted, and a
+// heap-use-after-free, on the base AND on e14e4e47c.
+// per §28.3.8 (v0.360) provenance clause 1 and sink rule, §35.5
+BEZEL_TEST(owning_match_arm_collection_store_9723, object_copy_capture_added_to_collection) {
+    std::string src =
+    "module M;\n"
+    "import System;\n"
+    "public class Box\n"
+    "  public v: int;\n"
+    "  public name: string;\n"
+    "  public constructor(x: int)\n"
+    "    v := x;\n"
+    "    name := \"n\";\n"
+    "  end constructor;\n"
+    "end Box;\n"
+    "public choice OSlot Empty, Has(owned b: Box);\n"
+    "end OSlot;\n"
+    "public class Program\n"
+    "  public static method Main()\n"
+    "    var fs := new Array<() -> int>();\n"
+    "    var i := 0;\n"
+    "    var total := 0;\n"
+    "    while i < 200 do\n"
+    "      var o := OSlot.Has(new Box(i));\n"
+    "      case move o of\n"
+    "        Has(b) => do var x: Object := b; fs.Add(lambda() => x.ToString().Length); end,\n"
+    "        Empty => ()\n"
+    "      end case;\n"
+    "      i := i + 1;\n"
+    "    end;\n"
+    "    for var g in fs do total := total + g(); end;\n"
+    "    Console.WriteLine(total);\n"
+    "  end Main;\n"
+    "end Program;\n";
+    auto r = runAot(src);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "this `.Add(...)` stores a closure that captures owning-match payload binding `b`"));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kOwnedLocalClause));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kSinkClause));
 }

@@ -12969,12 +12969,18 @@ const ast::IdentifierExpr* MethodOwnership::findOwningMatchCaptureInLambdas(
             // fix #9723 (§28.3.8 provenance clause 1, v0.360): "a captured
             // value that carries no borrow — a value type that holds none, a
             // null-source value, a `string` — contributes nothing, and lives
-            // in its heap capture cell". A primitive capture is a copy, so
-            // `var v := w.v; f := lambda() => v;` (the copy-then-capture
-            // remedy) roots at no binding even though `v`'s initializer
-            // reads `w`.
+            // in its heap capture cell". A capture of a scalar or `string`
+            // is a copy, so `var v := w.v; f := lambda() => v;` (the
+            // copy-then-capture remedy) roots at no binding even though
+            // `v`'s initializer reads `w`. `Object` shares the Primitive
+            // kind (a lookup key, TypeRef.hpp) but is a CLASS: an `Object`
+            // local holding `w` is a borrow of it (`var x: Object := w;`),
+            // so it is never skipped.
             if (const sema::TypeRef* it = ctx_.exprType(*id))
-                if (it->kind == sema::TypeRef::Kind::Primitive) continue;
+                if (it->kind == sema::TypeRef::Kind::Primitive &&
+                    it->primitive != sema::PrimitiveType::Object &&
+                    it->primitive != sema::PrimitiveType::None)
+                    continue;
             if (const ast::IdentifierExpr* hit =
                     owningMatchEscapeRoot(*id, transferred, aliases, tainted))
                 return hit;
@@ -13605,8 +13611,10 @@ void MethodOwnership::walkOwningMatchArmEscapeStmt(
 // heap-use-after-free).
 //
 // A receiver declared INSIDE the construct (an arm-local collection, a
-// pattern binding) dies with the arm, so a store into it is not an escape;
-// any other receiver (`this`, a field, a parameter, a local declared before
+// pattern binding) dies with the arm, so this leg does not judge a store
+// into it: for a borrow (`gs.Add(b)`) §28.11 admits it, and for a closure
+// the §28.3.8 *Function-typed holders* rule ("any collection slot") rejects
+// it, which is open issue #9358's business, not this leg's. Any other receiver (`this`, a field, a parameter, a local declared before
 // the `case`) outlives the arm's own block.
 bool MethodOwnership::checkOwningMatchArmCollectionStore(
         const ast::CallExpr& call, const OwningMatchArmEscapeCtx& cx) {
