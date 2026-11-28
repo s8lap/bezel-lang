@@ -9039,6 +9039,45 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 !elemTypeRef->nullable &&
                 elemTypeRef->kind == sema::TypeRef::Kind::Named)
                 recCmpThunk = buildGenericRecordCompareToThunk(elemTypeRef);
+            // fix #9503 (stdlib §5.1 / §2.8, spec §10.5 *Ordering* / §14.2
+            // *Interface conformance* rule 4, v0.360): an ENUM element that
+            // declares its OWN `CompareTo`.
+            //
+            // stdlib §5.1 declares the nullable no-selector form in the SAME
+            // `where T: IComparable<T>` block as `Min()`/`Max()`:
+            //     public method MinOrNull(): T?;       // null if empty
+            //     public method MaxOrNull(): T?;       // null if empty
+            // so the ORDER is the element's own `IComparable<T>` comparison
+            // (a negative result when the receiver orders before the
+            // argument, zero if equal, positive after; stdlib §2.8), and an
+            // ENUM satisfies the bound (spec §14.2 rule 4).
+            //
+            // THE DEFECT. An enum lowers to its UNDERLYING INTEGER (§10.3,
+            // CG24/CG30), so this arm's NUMERIC branch below compared the
+            // ORDINAL and the enum's own `CompareTo` was NEVER called: the
+            // sibling of #9443, which fixed the plain `Min()`/`Max()` arm.
+            //
+            // THE FIX is the SAME thunk the plain arm uses —
+            // `buildEnumCompareToThunk`, ABI `int cmp(const void* a, const
+            // void* b)`, both operands read through a slot. An enum that
+            // declares NO dispatchable `CompareTo` is declined by the builder
+            // (sema refuses it before codegen, #9520), and an element slot
+            // that does not carry the enum's own layout keeps the NUMERIC
+            // branch: the fix must never read the wrong bytes.
+            llvm::Function* enumCmpThunk = nullptr;
+            if (!isStrElem && elemTypeRef && !elemTypeRef->nullable &&
+                elemTypeRef->kind == sema::TypeRef::Kind::Named) {
+                const sema::TypeRef* enumElem = resolveTypeParamRef(elemTypeRef);
+                if (enumElem && !enumElem->nullable &&
+                    enumElem->kind == sema::TypeRef::Kind::Named &&
+                    enumElem->declaration &&
+                    enumElem->declaration->kind == ast::TypeDeclKind::Enum) {
+                    enumCmpThunk = buildEnumCompareToThunk(enumElem);
+                    if (enumCmpThunk &&
+                        elemLLTy != enumLlvmType(enumElem->declaration))
+                        enumCmpThunk = nullptr;
+                }
+            }
             if (isStrElem || cmpMs || ifaceCmpFn) {
                 // Pointer-typed element: §9.6 ordinal string relation,
                 // itable CompareTo (interface, #2770), or direct
@@ -9104,6 +9143,19 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateStore(el, elSlot);
                 llvm::Value* cmp = builder_.CreateCall(
                     recCmpThunk,
+                    {builder_.CreateBitCast(elSlot, ptrTy()),
+                     builder_.CreateBitCast(accSlot, ptrTy())},
+                    "mon.cmp");
+                shouldUpdate = isMaxOrNull
+                    ? builder_.CreateICmpSGT(cmp, builder_.getInt32(0))
+                    : builder_.CreateICmpSLT(cmp, builder_.getInt32(0));
+            } else if (enumCmpThunk) {
+                // fix #9503: the enum's OWN `CompareTo` — negative when the
+                // element orders BEFORE the accumulator (stdlib §2.8).
+                auto* elSlot = entryAlloca(elemLLTy);
+                builder_.CreateStore(el, elSlot);
+                llvm::Value* cmp = builder_.CreateCall(
+                    enumCmpThunk,
                     {builder_.CreateBitCast(elSlot, ptrTy()),
                      builder_.CreateBitCast(accSlot, ptrTy())},
                     "mon.cmp");
