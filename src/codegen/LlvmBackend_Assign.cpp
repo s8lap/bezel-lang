@@ -22627,6 +22627,12 @@ struct ValueParamEscapeWalker {
     // leaves no unowned alias of the record's string behind. `new T(r.s)` and
     // `with` stay strict: those copy RAW.
     bool stringFieldArgsAreReads = false;
+    // fix #9826 (§9.7 / §28.9, v0.360): OPT-IN, set only by the callee-side
+    // parameter-retain analysis for a construction ASSIGNED to a plain local
+    // (`r := new RS(s, 2)`). A `:=` whose TARGET is the tracked local only
+    // writes it (the assigned value is judged by its own walk); every other
+    // use of the local still escapes, so `K.KeepR := r` still does.
+    bool targetReassignIsWrite = false;
     // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode — the walk tracks
     // the enclosing member's IMPLICIT receiver (`this`) instead of a by-value
     // parameter. §9 "Value receivers are borrows": "in every instance member
@@ -23579,6 +23585,12 @@ struct ValueParamEscapeWalker {
                 expr(as->target.get());
                 return;
             }
+            // fix #9826: see `targetReassignIsWrite`.
+            if (targetReassignIsWrite && as->op == ":=" &&
+                isTarget(as->target.get())) {
+                expr(as->value.get());
+                return;
+            }
             expr(as->target.get());
             expr(as->value.get());
             return;
@@ -24271,7 +24283,7 @@ bool Emitter::boxedRecordArgNonEscaping(
 bool Emitter::recordLocalStrictlyCallBounded(
         const ast::Node* ld,
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
-        bool stringFieldArgsAreReads) {
+        bool stringFieldArgsAreReads, bool targetReassignIsWrite) {
     if (!ld) return false;
     auto captures = [this](const ast::LambdaExpr& lam,
                            std::unordered_set<const sema::Symbol*>& out) {
@@ -24290,6 +24302,7 @@ bool Emitter::recordLocalStrictlyCallBounded(
                              }};
     w.targetLocalDecl = ld;
     w.stringFieldArgsAreReads = stringFieldArgsAreReads;  // fix #9771
+    w.targetReassignIsWrite = targetReassignIsWrite;      // fix #9826
     // fix #9542 (§27.6 / §28.9, v0.360): the same §27.6 reference rule as the
     // parameter mode.
     w.mrefInvocationDisciplined = [this](const sema::MethodSymbol* m,

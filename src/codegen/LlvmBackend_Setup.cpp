@@ -12178,6 +12178,8 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         collectBoxCaptureLocals(synthBody);
         collectDefinitelyEscapingLambdas(synthBody);
         collectCellFreeEligible(synthBody);
+        // fix #9826: the returned construction of a `T` parameter.
+        collectParamRawStoreRetainArgs(synthBody);
         // Release the borrowed exprBody so synthBody's destructor does not free
         // the AST-owned expression node.
         static_cast<ast::ReturnStmt*>(synthBody[0].get())->value.release();
@@ -55906,14 +55908,26 @@ void Emitter::collectParamRawStoreRetainArgs(
         return t && t->kind == sema::TypeRef::Kind::Primitive &&
                t->primitive == sema::PrimitiveType::String;
     };
-    // A bare read `s` / `s!` of a by-value string parameter.
-    auto isParamStringRead = [&](const ast::Expr* a) {
+    // A bare read `s` / `s!` of a by-value parameter; the parameter's type.
+    auto paramReadType = [&](const ast::Expr* a) -> const sema::TypeRef* {
         if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(a))
             a = pb->operand.get();
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(a);
-        if (!id) return false;
+        if (!id) return nullptr;
         auto* ps = dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*id));
-        return ps && ps->modifier.empty() && isStringTy(ctx_.exprType(*id));
+        return ps && ps->modifier.empty() ? ctx_.exprType(*id) : nullptr;
+    };
+    // A bare read of a by-value `string` parameter.
+    auto isParamStringRead = [&](const ast::Expr* a) {
+        return isStringTy(paramReadType(a));
+    };
+    // fix #9826 (§14.1 / §28.9, v0.360): a bare read of a by-value parameter
+    // typed by a bare type parameter `T`. Whether it is a `string` is decided
+    // per instantiation, where it is lowered (`stringUnderActiveSubst` in
+    // lowerExpr), never here: the AST nodes are shared by every
+    // specialization.
+    auto isParamTypeParamRead = [&](const ast::Expr* a) {
+        return isBareTypeParamRef(paramReadType(a));
     };
     // Is `e` a raw-store construction? Appends to `out` each parameter
     // argument it (or a construction nested in its arguments) stores raw.
@@ -55944,15 +55958,19 @@ void Emitter::collectParamRawStoreRetainArgs(
                 sema::genericParamNames(ts);
             if (!gpNames.empty()) {
                 if (rt->genericArgs.size() != gpNames.size()) return false;
+                // fix #9826: a bare type-parameter argument (`new RG<T>(v, 2)`
+                // in a generic method) is admitted; each field below then
+                // answers per instantiation.
                 for (const sema::TypeRef* ga : rt->genericArgs)
-                    if (!ga || isBareTypeParamRef(ga)) return false;
+                    if (!ga) return false;
             }
             for (std::size_t k = 0; k < ne->args.size(); ++k) {
                 const ast::CallArgument& a = ne->args[k];
                 if (!a.modifier.empty() || !a.name.empty() || a.isDiscard ||
                     !a.value)
                     continue;
-                if (!isParamStringRead(a.value.get())) {
+                if (!isParamStringRead(a.value.get()) &&
+                    !isParamTypeParamRead(a.value.get())) {
                     gather(a.value.get(), out);  // a nested construction
                     continue;
                 }
@@ -55969,7 +55987,16 @@ void Emitter::collectParamRawStoreRetainArgs(
                         }
                     fty = subst;
                 }
-                if (isStringTy(fty)) out.push_back(a.value.get());
+                if (isStringTy(fty) && isParamStringRead(a.value.get()))
+                    out.push_back(a.value.get());
+                // fix #9826: a `T` parameter stored into the field the
+                // construction binds to that same `T`.
+                else if (isBareTypeParamRef(fty) &&
+                         isParamTypeParamRead(a.value.get())) {
+                    const sema::TypeRef* pt = paramReadType(a.value.get());
+                    if (pt->headName() == fty->headName())
+                        out.push_back(a.value.get());
+                }
             }
             return true;
         }
@@ -55983,22 +56010,56 @@ void Emitter::collectParamRawStoreRetainArgs(
     auto mark = [&](const std::vector<const ast::Expr*>& args) {
         for (const ast::Expr* a : args) paramRawStoreRetainArgs_.insert(a);
     };
+    // The statements visited so far (a local's declaration precedes its
+    // uses): a plain local assigned below is judged only when its declaration
+    // is in THIS body.
+    std::unordered_set<const ast::Node*> visited;
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
         if (!s) return;
+        visited.insert(s);
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
             if (as->op == ":=" && as->value) {
                 bool plainLocal = false;
+                const sema::LocalSymbol* localTarget = nullptr;
                 if (auto* id =
                         dynamic_cast<const ast::IdentifierExpr*>(as->target.get())) {
                     sema::Symbol* sym = ctx_.exprSymbol(*id);
-                    plainLocal = dynamic_cast<sema::LocalSymbol*>(sym) ||
+                    localTarget = dynamic_cast<sema::LocalSymbol*>(sym);
+                    plainLocal = localTarget ||
                                  dynamic_cast<sema::ParameterSymbol*>(sym);
                 }
                 if (!plainLocal) {
                     std::vector<const ast::Expr*> out;
                     if (gather(as->value.get(), out)) mark(out);
+                } else if (localTarget) {
+                    // fix #9826 (§9.7 / §28.9, v0.360): a construction ASSIGNED
+                    // to a plain local outlives the call exactly when the
+                    // local does: the #9771 initializer rule, with the
+                    // assignment itself read as a write of the local. A local
+                    // declared outside this body is judged not bounded.
+                    std::vector<const ast::Expr*> out;
+                    if (gather(as->value.get(), out) && !out.empty() &&
+                        !(localTarget->decl && visited.count(localTarget->decl) &&
+                          recordLocalStrictlyCallBounded(
+                              localTarget->decl, body,
+                              /*stringFieldArgsAreReads=*/true,
+                              /*targetReassignIsWrite=*/true)))
+                        mark(out);
                 }
             }
+        } else if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            // fix #9826 (§14.1 / §28.3 / §28.9, v0.360): a generic method's
+            // returned construction of a `T` parameter. The #4254 return
+            // convention (the caller keeps a returned record's `string`
+            // argument alive: calleeReturnMayAliasStringArgUnretained) is
+            // keyed on the DECLARED return type, which names `T` and never
+            // `string`, so at `T = string` nothing keeps it. A `string`-typed
+            // parameter keeps the convention and is not marked.
+            std::vector<const ast::Expr*> out, kept;
+            if (rs->value && gather(rs->value.get(), out))
+                for (const ast::Expr* a : out)
+                    if (isParamTypeParamRead(a)) kept.push_back(a);
+            mark(kept);
         } else if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
             if (auto* call = dynamic_cast<const ast::CallExpr*>(es->expr.get())) {
                 auto* ms = call->callee

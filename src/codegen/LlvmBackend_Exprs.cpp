@@ -653,7 +653,8 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // (collectParamRawStoreRetainArgs): the stored value takes its own
     // reference, so the caller's release after the call frees only its own.
     if (v && !paramRawStoreRetainArgs_.empty() &&
-        paramRawStoreRetainArgs_.count(&e))
+        paramRawStoreRetainArgs_.count(&e) &&
+        stringUnderActiveSubst(ctx_.exprType(e)))
         emitStringRetain(v);
     return v;
 }

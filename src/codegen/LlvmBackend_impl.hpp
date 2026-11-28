@@ -14944,7 +14944,8 @@ private:
     bool recordLocalStrictlyCallBounded(
         const ast::Node* ld,
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
-        bool stringFieldArgsAreReads = false);
+        bool stringFieldArgsAreReads = false,
+        bool targetReassignIsWrite = false);
     // fix #8307 (§28.9, v0.357): may a `string` argument be released by the
     // caller after passing it to the `Object`/interface formal at `pos` of a
     // MethodSymbol or ConstructorSymbol? True
@@ -30583,6 +30584,19 @@ private:
         return mayNameBoundTypeParam(t)
                    ? genericSubstSemaTy_.count(t->headName())
                    : 0;
+    }
+
+    // fix #9826 (§14.1 / §28.9, v0.360): `t` is a `string`, or a bare type
+    // parameter the ACTIVE instantiation binds to `string`.
+    bool stringUnderActiveSubst(const sema::TypeRef* t) const {
+        auto isStr = [](const sema::TypeRef* x) {
+            return x && x->kind == sema::TypeRef::Kind::Primitive &&
+                   x->primitive == sema::PrimitiveType::String;
+        };
+        if (isStr(t)) return true;
+        if (!isBareTypeParamRef(t)) return false;
+        auto it = substSemaFind(t);
+        return it != genericSubstSemaTy_.end() && isStr(it->second);
     }
 
     bool isBareTypeParamRef(const sema::TypeRef* t) const {
