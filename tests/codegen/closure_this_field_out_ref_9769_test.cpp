@@ -98,3 +98,15 @@ BEZEL_TEST(closure_this_field_out_ref_9769, out_alias_of_this_field_9833) {
 BEZEL_TEST(closure_this_field_out_ref_9769, ref_alias_of_this_field_9833) {
     expectNoUaf(program("Program.Rf(ref me.F);"), "4800\n");
 }
+
+// #9843: a plain assignment `me.F := lambda` through the alias `me` of `this`
+// is a second store to this.F (§22.3, §27.5, §28.9). Expected sum 4400.
+BEZEL_TEST(closure_this_field_out_ref_9769, assign_alias_of_this_field_9843) {
+    expectNoUaf(program("me.F := lambda() => 7;"), "4400\n");
+}
+
+// #9843 control: `o.F := lambda` stores to another object, so this.F keeps
+// its own lambda (3n+23 per call). Expected sum 5500.
+BEZEL_TEST(closure_this_field_out_ref_9769, assign_other_object_field_9843) {
+    expectNoUaf(program("o.F := lambda() => 7;"), "5500\n");
+}

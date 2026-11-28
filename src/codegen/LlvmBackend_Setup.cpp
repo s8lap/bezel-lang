@@ -64306,17 +64306,25 @@ void Emitter::collectDefinitelyEscapingLambdas(
                 bool thisField =
                     dynamic_cast<const ast::IdentifierExpr*>(as->target.get())
                         != nullptr;
+                bool otherRecv = false;
                 if (!thisField)
                     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
-                            as->target.get()))
-                        if (auto* rid = dynamic_cast<const ast::IdentifierExpr*>(
-                                ma->target.get()))
-                            thisField = (rid->name == "this");
-                if (thisField) {
+                            as->target.get())) {
+                        auto* rid = dynamic_cast<const ast::IdentifierExpr*>(
+                            ma->target.get());
+                        thisField = rid && rid->name == "this";
+                        // fix #9843 (§22.3 / §27.5 / §28.9, v0.360): `X.F :=`
+                        // through any receiver may alias `this` (`var me :=
+                        // this`), so it is a possible second store to F: it
+                        // is counted (never recorded as the escaping lambda).
+                        otherRecv = !thisField;
+                    }
+                if (thisField || otherRecv) {
                     fieldAssignCount[fld]++;
-                    if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(
-                            as->value.get()))
-                        fieldLambda[fld] = lam;
+                    if (thisField)
+                        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(
+                                as->value.get()))
+                            fieldLambda[fld] = lam;
                 }
             }
             return;
