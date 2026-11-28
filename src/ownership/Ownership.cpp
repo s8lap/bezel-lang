@@ -9851,6 +9851,19 @@ static bool isBuiltinBorrowReturningCall(const ast::CallExpr& call,
     return false;
 }
 
+// fix #9695 (§28.3.4 *Producers* "Any call", §28.3.5 row 4, §28.6, stdlib
+// §2.16 `Shared<T>.Get()`, v0.360): the BUILTIN face of #9550. True when
+// `call` is a builtin member call the stdlib declares a borrow
+// (`isBuiltinBorrowReturningCall`, the positive list; never "Borrowed minus
+// the owned lists", see fix-forward #9711). The member wrapper exists so the
+// owned-location classifier in Ownership_Checks.cpp can ask the question
+// without the static list leaving this translation unit.
+bool MethodOwnership::builtinCallResultIsStdlibBorrow(
+    const ast::CallExpr& call) const {
+    if (common::calleeMethodDecl(call, ctx_)) return false;
+    return isBuiltinBorrowReturningCall(call, ctx_);
+}
+
 // fix #9722 (§28.3.7, §28.8, v0.360): a local bound from `init` holds a borrow
 // that `move` is not admitted on. #9701 classified only a direct element read;
 // §28.3's producers table makes a plain alias of a borrow a borrow too

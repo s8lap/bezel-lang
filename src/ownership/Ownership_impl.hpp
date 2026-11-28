@@ -3520,6 +3520,11 @@ private:
     // read (`initIsElementReadBorrow`), or a plain alias (`var c := b;`) of a
     // local that already carries the fact. Defined in Ownership.cpp.
     bool initIsMoveBorrowBinding(const ast::Expr& init);
+    // fix #9695 (§28.3.5 row 4, §28.6, stdlib §2.16 `Shared<T>.Get()`, v0.360):
+    // true when `call` is a BUILTIN member call the stdlib declares a borrow
+    // (the positive list `isBuiltinBorrowReturningCall`). Defined beside that
+    // list in Ownership.cpp; `callResultIsAnnouncedBorrow` consults it.
+    bool builtinCallResultIsStdlibBorrow(const ast::CallExpr& call) const;
 
     // fix #9701: a `move` marker written as a COLLECTION-LITERAL ELEMENT
     // (`[move b]`) over a borrow-state local is not admitted — the literal

@@ -24643,12 +24643,12 @@ bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
     // kind, so the callee must be one whose declared return the pass can
     // read: a user method (instance or extension; a plain class-typed STATIC
     // return is rejected at its declaration, row 4's static cell) or a
-    // function-value invocation. A builtin stdlib call is not classified
-    // here — several builtin materializers and factories are fresh owned
-    // productions that `producerState` tracks as Borrowed for disposal
-    // bookkeeping only (`isMaterializerCarveOutBorrow`), and an imported
-    // callee without a MethodDecl is left as before (a miss, never an
-    // over-reject).
+    // function-value invocation. A builtin stdlib call is classified only by
+    // the stdlib's positive borrow list (#9695): several builtin
+    // materializers and factories are fresh owned productions that
+    // `producerState` tracks as Borrowed for disposal bookkeeping only
+    // (`isMaterializerCarveOutBorrow`), and an imported callee without a
+    // MethodDecl is left as before (a miss, never an over-reject).
     const ast::MethodDecl* md = common::calleeMethodDecl(*call, ctx_);
     if (md) {
         if (md->returnOwned) return false;  // row 1
@@ -24665,6 +24665,14 @@ bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
         // (a null-declaration type parameter) is not classified. `owned T` is
         // row 1 (above). `callDeclaredReturnIsBareTypeParam` no longer excludes
         // the call. // per §28.3.5 row 5, §28.3 *Bare-type-parameter returns*
+    } else if (builtinCallResultIsStdlibBorrow(*call)) {
+        // fix #9695 (§28.3.5 row 4, stdlib §2.16 `Shared<T>.Get(): T` "borrow
+        // of the underlying value"): a BUILTIN callee whose stdlib signature
+        // declares an unmarked class-typed return is the same borrow. Keyed
+        // on the stdlib's positive list, never on `producerState` alone —
+        // that tracks owned materializers and factories Borrowed too
+        // (`isMaterializerCarveOutBorrow`); the dataflow and result-type
+        // gates below stay as extra narrowing.
     } else {
         const sema::TypeRef* calleeTy = ctx_.exprType(*call->callee);
         if (!calleeTy || calleeTy->kind != sema::TypeRef::Kind::Function)
