@@ -13648,6 +13648,33 @@ void MethodOwnership::owningMatchArmEscapeLoopBody(
     cx.outerAlias.insert(carriedOuter.begin(), carriedOuter.end());
 }
 
+// fix #9752 (§28.3.8, §28.11, §35.5, v0.360): see the declaration. A block
+// body is walked as a LOOP body (silent fixpoint, then one reporting pass,
+// its kills unioned away), because a closure may run any number of times and
+// not at all; an expression body is judged for its calls and its own nested
+// lambdas. Either way the body is reached, so no lambda body in the arm goes
+// unjudged.
+void MethodOwnership::walkOwningMatchArmLambdaBody(
+        const ast::LambdaExpr& lam, OwningMatchArmEscapeCtx& cx) {
+    const ast::LambdaExpr* outerLambda = cx.lambda;
+    cx.lambda = &lam;
+    if (lam.isBlockBody) {
+        owningMatchArmEscapeLoopBody(lam.stmts, cx);
+    } else if (lam.exprBody) {
+        std::function<void(const ast::LambdaExpr&)> onLambda =
+            [&](const ast::LambdaExpr& inner) {
+                walkOwningMatchArmLambdaBody(inner, cx);
+            };
+        forEachCallInExprNoLambda(
+            *lam.exprBody,
+            [&](const ast::CallExpr& call) {
+                checkOwningMatchArmCollectionStore(call, cx);
+            },
+            &onLambda);
+    }
+    cx.lambda = outerLambda;
+}
+
 void MethodOwnership::walkOwningMatchArmEscapeStmt(
         const ast::Stmt& cur, OwningMatchArmEscapeCtx& cx) {
     if (!cx.transferred || !cx.aliases || !cx.localDeclsInArm) return;
@@ -13680,13 +13707,21 @@ void MethodOwnership::walkOwningMatchArmEscapeStmt(
     }
     // An arm-local DECLARATION, or an assignment whose TARGET is an
     // arm-declared local (see the TAINT update below for why it is not a
-    // store).
+    // store). fix #9752: inside a lambda body walked as the arm's own code,
+    // a local the lambda body itself declares is arm-local too (it is not in
+    // `localDeclsInArm`, whose sweep does not enter a lambda).
     const ast::Node* armLocalTarget = declNode;
     if (!armLocalTarget && !isReturn && target) {
         if (auto* tid = dynamic_cast<const ast::IdentifierExpr*>(target)) {
             if (auto* tls =
                     dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*tid)))
-                if (tls->decl && cx.localDeclsInArm->count(tls->decl))
+                if (tls->decl &&
+                    (cx.localDeclsInArm->count(tls->decl) ||
+                     (cx.lambda && cx.construct &&
+                      tls->decl->span.begin.offset >=
+                          cx.construct->span.begin.offset &&
+                      tls->decl->span.begin.offset <=
+                          cx.construct->span.end.offset)))
                     armLocalTarget = tls->decl;
         }
     }
@@ -13745,7 +13780,11 @@ void MethodOwnership::walkOwningMatchArmEscapeStmt(
         if (armLocalTarget) {
             if (root) cx.tainted[armLocalTarget] = root;
             else cx.tainted.erase(armLocalTarget);
-        } else if (root && !cx.silent) {
+        } else if (root && !cx.silent && !(isReturn && cx.lambda)) {
+            // fix #9752: a `return` in a lambda body hands the value to the
+            // closure's invoker, not out of the method; an assignment there
+            // is the arm's own store (the closure runs while the arm is
+            // live), so it is judged as one.
             const std::string why =
                 isReturn ? "a `return` leaves the enclosing method entirely"
                          : "the assignment target outlives the arm's own "
@@ -13814,13 +13853,18 @@ void MethodOwnership::walkOwningMatchArmEscapeStmt(
             }
         }
     }
+    // fix #9752 (§28.3.8, §28.11, §35.5, v0.360): a lambda literal in the
+    // statement has its BODY walked as the arm's own code — `var g :=
+    // lambda() => bs.Add(b); g();` stores into `bs` while the arm is live.
+    std::function<void(const ast::LambdaExpr&)> onLambda =
+        [&](const ast::LambdaExpr& lam) { walkOwningMatchArmLambdaBody(lam, cx); };
     forEachDirectExprOfStmt(cur, [&](const ast::Expr& e) {
         forEachCallInExprNoLambda(
             e,
             [&](const ast::CallExpr& call) {
                 checkOwningMatchArmCollectionStore(call, cx);
             },
-            nullptr);
+            &onLambda);
     });
     // ---- the RECURSION -------------------------------------------------
     // A nested CONDITIONAL contributes its taint by UNION and keeps its kills
@@ -14068,6 +14112,11 @@ MethodOwnership::owningMatchOuterCollectionRoot(
     // Declared in the construct. The walk's ordered answer first.
     if (auto it = cx.outerAlias.find(ls->decl); it != cx.outerAlias.end())
         return Root{it->second};
+    // fix #9752: a local CAPTURED by the lambda being walked, and assigned
+    // anywhere in the arm, may hold any of its values when the closure runs.
+    if (cx.lambda && !inSpan(ls->decl, cx.lambda) && cx.assignedAnywhere &&
+        cx.assignedAnywhere->count(ls->decl))
+        return mayOutlive;
     if (cx.aliasTracked.count(ls->decl)) return std::nullopt;
     // The owning arm's own pattern bindings die with the arm (§35.5).
     if (cx.armAnchors && cx.armAnchors->count(ls->decl)) return std::nullopt;

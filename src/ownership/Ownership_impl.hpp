@@ -4828,6 +4828,11 @@ private:
         // that is an assignment target anywhere in the arm, lambda bodies
         // included: such a decl's initializer is not its only value.
         const std::set<const ast::Node*>* assignedAnywhere = nullptr;
+        // fix #9752 (§28.3.8, §28.11, §35.5, v0.360): the innermost lambda
+        // whose body the walk is in. A local it captures that is assigned
+        // anywhere may hold any of its values when the closure runs, so it is
+        // not resolved (fail closed).
+        const ast::LambdaExpr* lambda = nullptr;
     };
     // fix #9749 (§28.3.5 row 1 / row 4, §28.3.8 sink rule, §28.11, §35.5,
     // v0.360): does the value `e` (a store receiver's root, or the value
@@ -4843,6 +4848,14 @@ private:
     // invocation's sources are not tracked here, so it may outlive.
     std::optional<const ast::IdentifierExpr*> owningMatchOuterCollectionRoot(
         const ast::Expr* e, const OwningMatchArmEscapeCtx& cx, int hops);
+    // fix #9752 (§28.3.8, §28.11, §35.5, v0.360): a lambda literal written in
+    // the arm runs, if at all, while the arm is live (a closure capturing the
+    // payload binding cannot leave the arm, by the sink rule), so a store its
+    // body performs is the arm's own store. The body is walked like a nested
+    // branch (its kills stay inside it; it may run any number of times), with
+    // `cx.lambda` set so a `return` in it is not read as leaving the method.
+    void walkOwningMatchArmLambdaBody(const ast::LambdaExpr& lam,
+                                      OwningMatchArmEscapeCtx& cx);
     // fix #9723 (§28.11, §28.3.8 sink rule, §35.5, K8.4, v0.360): a
     // borrowing-family element store `recv.Add(v)` (and its siblings) as an
     // expression statement of an owning-match arm is a STORE shape of the
