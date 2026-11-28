@@ -15995,10 +15995,20 @@ private:
     // into the shared IR function. Defaults to `false` (preserves the
     // pre-#2424 behavior — never dispose `src`) for every call site that has
     // not been individually analyzed for named-vs-temporary ownership.
+    //
+    // fix #9810 (stdlib §5, §4.12, §14.1, §2.8.3 rule 4, v0.360): `srcTy` is
+    // the source's INSTANTIATED static type (`Gen<string>`) when the caller
+    // has it — the §5 materializer does. The source's `GetEnumerator` and its
+    // enumerator class's `MoveNext` / `Current` are then driven at that
+    // instantiation (the same per-instantiation specialization an ordinary
+    // `s.GetEnumerator()` call gets), instead of through the erased
+    // `T -> i32` template the structural scan finds. nullptr (every other
+    // caller) keeps the template path.
     llvm::Value* wrapUserClassAsIEnumerable(llvm::Value* src,
                                             const sema::TypeSymbol* srcTs,
                                             const sema::TypeRef* iEnumTy,
-                                            bool ownsSrc = false);
+                                            bool ownsSrc = false,
+                                            const sema::TypeRef* srcTy = nullptr);
 
     // §29.2 (#552): generate (or reuse) a standalone thunk function for an
     // expression-form property getter (`property P: T => expr` or

@@ -3464,8 +3464,14 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
         }
         wrapTs = ge->parent;
     }
+    // fix #9810 (stdlib §5, §14.1, v0.360): a CLASS receiver names its own
+    // instantiation (`Gen<string>`), which the wrapper drives its
+    // `GetEnumerator` / enumerator at; an interface receiver devirtualized to
+    // a (non-generic, closed-set) implementing class has none to name.
+    const sema::TypeRef* wrapSrcTy =
+        (recvTy->declaration == wrapTs) ? recvTy : nullptr;
     llvm::Value* wrapped =
-        wrapUserClassAsIEnumerable(src, wrapTs, iEnumTy, ownsSrc);
+        wrapUserClassAsIEnumerable(src, wrapTs, iEnumTy, ownsSrc, wrapSrcTy);
     // The wrapper DECLINES by returning its input unchanged (no
     // `GetEnumerator`, no concrete enumerator class, no vtable) — the same
     // signal `wrapPropertyArrayAsIEnumerable`'s caller reads.

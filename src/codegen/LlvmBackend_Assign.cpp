@@ -4,6 +4,7 @@
 #include "llvm/ADT/STLFunctionalExtras.h"  // llvm::function_ref (fix #4901)
 #include "sema/RefParamStoreSummary.hpp"  // fix #9589: the library's recorded by-value parameter non-escape verdict for an imported callee
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
+#include "sema/BuiltinInterfaceAncestors.hpp"  // fix #9810: namedTypeSimpleName (the enumerator class's `IEnumerator<X>` base)
 
 namespace bezel::codegen {
 
@@ -17623,7 +17624,8 @@ llvm::Function* Emitter::ensureExprGetterThunk(const sema::PropertySymbol* ps,
 llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                                                   const sema::TypeSymbol* srcTs,
                                                   const sema::TypeRef* iEnumTy,
-                                                  bool ownsSrc) {
+                                                  bool ownsSrc,
+                                                  const sema::TypeRef* srcTy) {
     // 1. Find GetEnumerator on the source class.
     sema::MethodSymbol* getEnumSym = findMethodByName(srcTs, "GetEnumerator");
     if (!getEnumSym) return src;
@@ -17797,6 +17799,134 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     }
     if (!enumTs && !enumIsYieldGenerator) return src;
 
+    // fix #9810 (stdlib §5, §4.12, §14.1, §2.8.3 rule 4, v0.360): THE
+    // INSTANTIATION THE WRAPPER DRIVES.
+    //
+    // A user generic `Gen<T>: IEnumerable<T>` has ONE erased template body per
+    // member (`T -> i32`) and one specialization per instantiation
+    // (`Gen<string>`: layout `{ptr, i8, ptr}`, not the template's
+    // `{ptr, i8, i32}`). The structural scan above finds the enumerator CLASS
+    // (`GEn<T>`) and the source's `GetEnumerator`, and the original code drove
+    // their TEMPLATE functions: `Gen$GetEnumerator` read the `_v: T` slot as an
+    // `i32` out of a `Gen<string>` object and `GEn$exprget$Current` returned an
+    // `i32` into a `ptr`-typed wrapper slot (MEASURED: `ret i32 %3` in a
+    // function returning `ptr`, "IR verification failed"; and, through the
+    // `for`-in path's template, `0` printed where `ab` is expected). The
+    // template is exact only when every parameter lowers to the `i32`
+    // placeholder, which is why `Gen<int>` always worked.
+    //
+    // So when the caller names the instantiation (`srcTy`), the source's
+    // `GetEnumerator` and the enumerator's `MoveNext` / `Current` are built (or
+    // fetched from the cache) under THAT substitution — the very vehicle an
+    // ordinary `s.GetEnumerator()` / `e.MoveNext()` call site uses
+    // (`buildSpecializedMethodFn`, and `buildSpecializedAccessorFn` for the
+    // `Current` property) — and the wrapper's generated functions are keyed by
+    // the instantiation so `Gen<int>` and `Gen<string>` never share one.
+    struct InstSubst {
+        std::unordered_map<std::string_view, llvm::Type*> ll;
+        std::unordered_map<std::string_view, const sema::TypeRef*> sm;
+        std::string key;
+        bool active() const { return !ll.empty(); }
+    };
+    auto withSubst = [&](const InstSubst& is, const std::function<void()>& fn) {
+        auto savedLl = genericSubst_;
+        auto savedSm = genericSubstSemaTy_;
+        genericSubst_ = is.ll;
+        genericSubstSemaTy_ = is.sm;
+        fn();
+        genericSubst_ = std::move(savedLl);
+        genericSubstSemaTy_ = std::move(savedSm);
+    };
+    auto isDispatchedMethod = [](const sema::MethodSymbol* ms) {
+        auto* md = dynamic_cast<const ast::MethodDecl*>(ms ? ms->decl : nullptr);
+        if (!md) return true;  // imported: no AST body to specialize
+        for (auto mod : md->modifiers)
+            if (mod == "virtual" || mod == "override" || mod == "abstract")
+                return true;
+        return false;
+    };
+    InstSubst srcInst, enumInst;
+    if (srcTy && srcTy->kind == sema::TypeRef::Kind::Named &&
+        srcTy->declaration == srcTs && getEnumSym->parent &&
+        !getEnumSym->parent->genericParams.empty() &&
+        !isDispatchedMethod(getEnumSym) && !ctx_.isImported(srcTs)) {
+        InstSubst is;
+        bool ok = true;
+        if (getEnumSym->parent == srcTs) {
+            const std::vector<std::string_view> names =
+                sema::genericParamNames(srcTs);
+            if (names.size() == srcTy->genericArgs.size()) {
+                for (std::size_t gi = 0; gi < names.size() && ok; ++gi) {
+                    const sema::TypeRef* a = substituteTypeRefLocal(
+                        srcTy->genericArgs[gi], genericSubstSemaTy_);
+                    // An argument still naming an open type parameter is not
+                    // an instantiation this wrapper can prove.
+                    if (!a || (a->kind == sema::TypeRef::Kind::Named &&
+                               !a->declaration && a->genericArgs.empty() &&
+                               !a->astNode && a->importedName.empty()))
+                        ok = false;
+                    llvm::Type* lt = ok ? lowerTypeRef(a) : nullptr;
+                    if (!lt) ok = false;
+                    if (ok) {
+                        is.ll[names[gi]] = lt;
+                        is.sm[names[gi]] = a;
+                        is.key += typeRefIdentityKey(a) + ",";
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        } else {
+            // `GetEnumerator` is inherited from a generic ancestor.
+            ok = computeAncestorGenericSubst(srcTy, getEnumSym->parent, is.ll,
+                                             is.sm);
+            if (ok) {
+                std::vector<std::string_view> names;
+                for (auto& [n, t] : is.sm) names.push_back(n);
+                std::sort(names.begin(), names.end());
+                for (auto n : names) is.key += typeRefIdentityKey(is.sm[n]) + ",";
+            }
+        }
+        if (ok && is.active()) srcInst = std::move(is);
+    }
+    if (enumTs && !enumTs->genericParams.empty() && !ctx_.isImported(enumTs)) {
+        if (enumTs == srcTs) {
+            enumInst = srcInst;
+        } else {
+            // The enumerator class's own parameters are pinned by its
+            // `IEnumerator<X>` base (X a bare parameter) against the
+            // element type the consumer drives (spec §14.1).
+            const sema::TypeRef* elemArg =
+                (iEnumTy && !iEnumTy->genericArgs.empty())
+                    ? iEnumTy->genericArgs[0] : nullptr;
+            const std::vector<std::string_view> names =
+                sema::genericParamNames(enumTs);
+            InstSubst is;
+            if (elemArg && names.size() == 1) {
+                for (const sema::TypeRef* b : sema::nonSymbolBaseRefsOf(enumTs)) {
+                    if (!b || b->kind != sema::TypeRef::Kind::Named ||
+                        b->declaration || b->genericArgs.size() != 1 ||
+                        sema::namedTypeSimpleName(b) != "IEnumerator")
+                        continue;
+                    const sema::TypeRef* x = b->genericArgs[0];
+                    if (!x || x->kind != sema::TypeRef::Kind::Named ||
+                        x->declaration || !x->genericArgs.empty() ||
+                        sema::namedTypeSimpleName(x) != names[0])
+                        continue;
+                    const sema::TypeRef* a =
+                        substituteTypeRefLocal(elemArg, genericSubstSemaTy_);
+                    llvm::Type* lt = a ? lowerTypeRef(a) : nullptr;
+                    if (!lt) break;
+                    is.ll[names[0]] = lt;
+                    is.sm[names[0]] = a;
+                    is.key = typeRefIdentityKey(a) + ",";
+                    break;
+                }
+            }
+            if (is.active()) enumInst = std::move(is);
+        }
+    }
+
     // 3. Find MoveNext, Current, and Dispose on the enumerator class.
     //
     // fix #8292: in the YIELD-GENERATOR case there IS no enumerator class
@@ -17804,6 +17934,8 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // nothing to look up: the `$ad` family below reads MoveNext / Current /
     // Dispose off the inner object's own §29.11 vtable instead.
     llvm::Function* moveNextFn = nullptr;
+    bool enumSpecUsed = false;  // fix #9810: MoveNext/Current are the specializations
+    bool srcSpecUsed = false;   // fix #9810: GetEnumerator is the specialization
     sema::MethodSymbol* currentMethodSym = nullptr;
     sema::PropertySymbol* currentPropSym = nullptr;
     if (enumTs) {
@@ -17812,6 +17944,21 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         auto mnIt = methodFns_.find(moveNextSym);
         if (mnIt == methodFns_.end()) return src;
         moveNextFn = mnIt->second;
+        // fix #9810: the enumerator's `MoveNext` AT its instantiation.
+        if (enumInst.active() && !isDispatchedMethod(moveNextSym)) {
+            CallableInfo mnCi;
+            if (callableInfo(moveNextSym, mnCi)) {
+                llvm::Function* spec = nullptr;
+                withSubst(enumInst, [&] {
+                    spec = buildSpecializedMethodFn(moveNextSym, mnCi,
+                                                    {ptrTy()});
+                });
+                if (spec) {
+                    moveNextFn = spec;
+                    enumSpecUsed = true;
+                }
+            }
+        }
 
         currentMethodSym = findMethodByName(enumTs, "Current");
         if (!currentMethodSym)
@@ -17825,7 +17972,36 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
 
     // 5. Resolve the Current function pointer.
     llvm::Function* currentFn = nullptr;
-    if (currentMethodSym) {
+    // fix #9810: `Current` AT the enumerator's instantiation — only alongside
+    // a specialized `MoveNext`, so the two always agree on the object layout.
+    if (enumSpecUsed && enumTs) {
+        if (currentMethodSym) {
+            CallableInfo curCi;
+            if (!isDispatchedMethod(currentMethodSym) &&
+                callableInfo(currentMethodSym, curCi))
+                withSubst(enumInst, [&] {
+                    currentFn = buildSpecializedMethodFn(currentMethodSym,
+                                                         curCi, {ptrTy()});
+                });
+        } else if (currentPropSym) {
+            // `enumSpecUsed` holds only for a non-imported `enumTs`, so its
+            // property has the local declaration the accessor builder reads.
+            withSubst(enumInst, [&] {
+                currentFn = buildSpecializedAccessorFn(enumTs, currentPropSym,
+                                                       /*isSet=*/false);
+            });
+        }
+        // No specialized `Current`: the layouts would disagree, so fall back
+        // to the template pair as a whole.
+        if (!currentFn) {
+            auto mnIt = methodFns_.find(findMethodByName(enumTs, "MoveNext"));
+            if (mnIt != methodFns_.end()) moveNextFn = mnIt->second;
+            enumSpecUsed = false;
+        }
+    }
+    if (currentFn) {
+        // specialized above
+    } else if (currentMethodSym) {
         auto curIt = methodFns_.find(currentMethodSym);
         if (curIt != methodFns_.end()) currentFn = curIt->second;
     } else if (currentPropSym) {
@@ -17973,7 +18149,24 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         auto geIt = methodFns_.find(getEnumSym);
         if (geIt != methodFns_.end()) srcGetEnumFn = geIt->second;
     }
+    // fix #9810: the source's `GetEnumerator` AT its instantiation.
+    if (srcInst.active()) {
+        CallableInfo geCi;
+        if (callableInfo(getEnumSym, geCi)) {
+            llvm::Function* spec = nullptr;
+            withSubst(srcInst, [&] {
+                spec = buildSpecializedMethodFn(getEnumSym, geCi, {ptrTy()});
+            });
+            if (spec) {
+                srcGetEnumFn = spec;
+                srcSpecUsed = true;
+            }
+        }
+    }
 
+    // fix #9810: the wrapper family is keyed by the instantiation it drives.
+    if (srcSpecUsed) key += "$S<" + srcInst.key + ">";
+    if (enumSpecUsed) key += "$E<" + enumInst.key + ">";
     std::string prefix = "bz$userenumenum$" + key + "$";
     auto getOrCreate = [&](const std::string& name, llvm::FunctionType* ft,
                            std::function<void(llvm::Function*)> fill)
@@ -18040,6 +18233,26 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // `enumDisposeFn(enumPtr)` is correct there because slot 1 is the
     // distinct enumerator class instance.
     bool srcIsOwnEnumerator = (srcTs == enumTs);
+
+    // fix #9810: `disposerFns_[cls]` is the ERASED template's public Dispose,
+    // compiled against the `T -> i32` layout. An INSTANTIATED object's own
+    // class vtable carries the per-instantiation Dispose in the FIXED slot 2
+    // (`emitDynamicDispose`'s contract), so an instantiated source /
+    // enumerator is disposed through its own vtable, and an uninstantiated one
+    // keeps the direct call it always had.
+    auto callPublicDispose = [&](llvm::IRBuilder<>& b, llvm::Function* directFn,
+                                 bool viaVtable, llvm::Value* obj) {
+        if (viaVtable) {
+            llvm::Value* vt = b.CreateLoad(ptrTy(), obj);
+            llvm::Value* slot = b.CreateGEP(ptrTy(), vt, {b.getInt32(2)});
+            llvm::Value* fnp = b.CreateLoad(ptrTy(), slot);
+            b.CreateCall(llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
+                                                 {ptrTy()}, false),
+                         fnp, {obj});
+        } else if (directFn) {
+            b.CreateCall(directFn->getFunctionType(), directFn, {obj});
+        }
+    };
 
     // fix #8292: the DIRECT family — the resolved enumerator class's OWN
     // MoveNext / Current / Dispose — exists only when an enumerator CLASS was
@@ -18139,8 +18352,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                         llvm_, "wrapdispose.clone", f);
                     b.CreateCondBr(ownsSrcVal, ownsBB, cloneBB);
                     b.SetInsertPoint(ownsBB);
-                    b.CreateCall(srcDisposeFn->getFunctionType(), srcDisposeFn,
-                                 {srcObj});
+                    callPublicDispose(b, srcDisposeFn, srcSpecUsed, srcObj);
                     b.CreateBr(cloneBB);
                     b.SetInsertPoint(cloneBB);
                 } else {
@@ -18149,8 +18361,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                     // `enumTs` instance and `enumDisposeFn(enumPtr)` is the
                     // correct dispatch on every instance of the pair, clone or
                     // not. #6382 gates the OTHER arm only.
-                    b.CreateCall(enumDisposeFn->getFunctionType(), enumDisposeFn,
-                                 {enumPtr});
+                    callPublicDispose(b, enumDisposeFn, enumSpecUsed, enumPtr);
                 }
             }
             auto* freeFnCallee = module_->getOrInsertFunction(
@@ -18200,10 +18411,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                     llvm::BasicBlock::Create(llvm_, "wrapdispose.srcreclaim", f);
                 b.CreateCondBr(aliasesSrc, reclaimSrcBB, dispatchSrcBB);
                 b.SetInsertPoint(dispatchSrcBB);
-                if (srcDisposeFn) {
-                    b.CreateCall(srcDisposeFn->getFunctionType(), srcDisposeFn,
-                                 {srcObj});
-                }
+                callPublicDispose(b, srcDisposeFn, srcSpecUsed, srcObj);
                 b.CreateBr(reclaimSrcBB);
                 b.SetInsertPoint(reclaimSrcBB);
                 b.CreateCall(freeFnTy, freeFnCallee, {srcObj});
@@ -18420,9 +18628,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                     llvm_, "wrapdisposead.srcreclaim", f);
                 b.CreateCondBr(aliasesSrc, reclaimSrcBB, dispatchSrcBB);
                 b.SetInsertPoint(dispatchSrcBB);
-                if (srcDisposeFn)
-                    b.CreateCall(srcDisposeFn->getFunctionType(),
-                                 srcDisposeFn, {srcObj});
+                callPublicDispose(b, srcDisposeFn, srcSpecUsed, srcObj);
                 b.CreateBr(reclaimSrcBB);
                 b.SetInsertPoint(reclaimSrcBB);
                 b.CreateCall(freeFnTy, freeFnCallee, {srcObj});
@@ -18533,7 +18739,16 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
 
     // 9. Eagerly call GetEnumerator() on the source to get the enumerator ptr.
     std::vector<llvm::Value*> geArgs = {src};
-    llvm::Value* enumPtr = emitMethodCall(getEnumSym, geArgs, /*baseQualified=*/false);
+    // fix #9810: an instantiated source's `GetEnumerator` is the
+    // specialization built above (the template would read the instance as the
+    // erased layout).
+    llvm::Value* enumPtr = nullptr;
+    if (srcSpecUsed) {
+        enumPtr = builder_.CreateCall(srcGetEnumFn, geArgs, "ue.getenum");
+        emitPendingCheck();
+    } else {
+        enumPtr = emitMethodCall(getEnumSym, geArgs, /*baseQualified=*/false);
+    }
     if (!enumPtr) return src;
 
     // fix #6375 (§29.1 / §29.11, v0.338): is the fetched enumerator already in
