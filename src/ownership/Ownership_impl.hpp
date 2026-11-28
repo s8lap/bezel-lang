@@ -7362,6 +7362,39 @@ private:
     // `lam` and in the lambdas nested in it, at the lambda's formation.
     void markBorrowOutWritesOfLambda(const ast::LambdaExpr& lam);
 
+    // fix #9865 (§27.5, §28.3.8 provenance clause 1, §28.3.3 *State match on
+    // reassignment*, §28.3.7, v0.360): the captured locals a lambda body
+    // writes a BORROW into (`markBorrowOutWritesOfLambda`), with the borrow
+    // facts that write carries. Clause 1 gives a captured binding "every value
+    // it is ever assigned ... whatever the assignment's position relative to
+    // the capture or to the read", and "the analysis follows no invocation,
+    // so no assignment to a captured binding is ordered against a closure's
+    // reads of it": the lambda's borrow is in the binding's set at EVERY point
+    // of the enclosing flow, not only until the next enclosing assignment.
+    // So this record is NOT flow state (`states_` is overwritten by every
+    // assignment; this map is never cleared for the body), and two readers
+    // keep the borrow visible: `handleAssignment` rejects an OWNED value
+    // assigned to such a binding in the enclosing body (§28.3.3 rule 1, the
+    // borrowed-state half; the store would hand the lambda's later borrow
+    // write an owned slot whose value it drops, and the binding's scope end
+    // would dispose the borrow), and `reimposeLambdaBorrowCapture` restores
+    // the borrow after any other enclosing assignment (`b := null;`), so a
+    // later `move b` is still §28.3.7's "`b` is a borrow" rejection.
+    struct LambdaBorrowCapture {
+        sema::Symbol* aliasSource = nullptr;  // `disposeAliasSource` to carry
+        bool elementRead = false;             // `elementReadBorrow` to carry
+    };
+    std::unordered_map<const sema::LocalSymbol*, LambdaBorrowCapture>
+        lambdaBorrowCaptures_;
+    // fix #9865: the record above for `sym`, or null.
+    const LambdaBorrowCapture* lambdaBorrowCaptureOf(sema::Symbol* sym) const;
+    // fix #9865: after an enclosing-body assignment to a recorded captured
+    // local that left it NOT owned, restore the lambda's borrow (Borrowed,
+    // with the recorded facts). An owned result is left alone: the owned
+    // store was rejected above unless it reached the binding by a path this
+    // arm does not see, and an owner must not silently lose its obligation.
+    void reimposeLambdaBorrowCapture(const ast::AssignmentStmt& as);
+
     // §28.3 / §28.11 (issue #860): after a call, mark each argument that is an
     // `out owned` transfer (a call-site `out owned` modifier on a method whose
     // formal is genuinely `out owned`, a user `out owned` parameter, or a

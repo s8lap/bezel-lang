@@ -23985,7 +23985,44 @@ void MethodOwnership::markBorrowOutArgs(
         lo.state = OwnershipState::Borrowed;
         lo.elementReadBorrow = true;
         states_[ls] = lo;
+        // fix #9865 (§28.3.8 provenance clause 1, v0.360): a lambda's write
+        // stays in the captured binding's set for the whole body.
+        if (capturedBy) lambdaBorrowCaptures_[ls].elementRead = true;
     }
+}
+
+// fix #9865 (§27.5, §28.3.8 provenance clause 1, v0.360): see the declaration.
+const MethodOwnership::LambdaBorrowCapture*
+MethodOwnership::lambdaBorrowCaptureOf(sema::Symbol* sym) const {
+    auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym);
+    if (!ls) return nullptr;
+    auto it = lambdaBorrowCaptures_.find(ls);
+    return it == lambdaBorrowCaptures_.end() ? nullptr : &it->second;
+}
+
+// fix #9865 (§27.5, §28.3.8 provenance clause 1, §28.3.7, v0.360): see the
+// declaration.
+void MethodOwnership::reimposeLambdaBorrowCapture(
+        const ast::AssignmentStmt& as) {
+    if (lambdaBorrowCaptures_.empty() || as.op != ":=") return;
+    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
+    if (!id) return;
+    sema::Symbol* sym = ctx_.exprSymbol(*id);
+    const LambdaBorrowCapture* cap = lambdaBorrowCaptureOf(sym);
+    if (!cap) return;
+    auto it = states_.find(sym);
+    if (it == states_.end()) return;
+    LocalOwnership& st = it->second;
+    // Only a binding the assignment left holding no obligation: the states
+    // `markBorrowOutArgs` itself marks from.
+    if (st.state != OwnershipState::Borrowed &&
+        st.state != OwnershipState::PolyNull &&
+        st.state != OwnershipState::Uninitialized)
+        return;
+    st.state = OwnershipState::Borrowed;
+    if (cap->elementRead) st.elementReadBorrow = true;
+    if (cap->aliasSource && !st.disposeAliasSource)
+        st.disposeAliasSource = cap->aliasSource;
 }
 
 // fix #9795 (§27.5, §28.3.7, §28.8, v0.360): see the declaration.

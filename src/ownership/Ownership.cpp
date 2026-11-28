@@ -5621,6 +5621,9 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
         checkRedundantMoveOnOwnedFieldStore(*as);
         handleAssignment(*as);
+        // fix #9865 (§28.3.8 provenance clause 1, v0.360): a lambda's borrow
+        // write into this captured local outlives the enclosing assignment.
+        reimposeLambdaBorrowCapture(*as);
         return;
     }
     // fix #3969 (§17.6 / §6.6 / §28.3 K1.3, v0.294): `x++` / `x--` is an
@@ -9748,6 +9751,23 @@ std::string moveNotAdmittedOnBorrowMessage(const ast::IdentifierExpr& id) {
            "§28.8.1)";
 }
 
+// fix #7963 / #9865 (§28.3.3 *State match on reassignment* rule 1, v0.355):
+// the borrowed-state half's diagnostic — an owned value assigned to a
+// borrowed-state LHS. Shared by the enumerator arm and the lambda-captured
+// borrow arm of `handleAssignment`.
+std::string ownedIntoBorrowedStateMessage(const std::string& name) {
+    return std::string("cannot assign an owned value to `") + name + "`: `" +
+           name +
+           "` is in the BORROWED state, and §28.3's state match "
+           "on reassignment requires a borrowed-state LHS to "
+           "receive a borrow (or `null`) RHS — an owned value "
+           "handed to a borrow slot would leave the value with "
+           "no owner to dispose it, and the borrow the slot "
+           "does hold would be dropped on the floor. Bind the "
+           "owned value to its own local, or take the borrow "
+           "with `move`";
+}
+
 // §29.3 / §28.3: the four ITERATOR-FORMAT ENUMERATOR heads.
 bool isEnumeratorHeadType(const sema::TypeRef* t) {
     return t && t->kind == sema::TypeRef::Kind::Named &&
@@ -13018,20 +13038,36 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                 isEnumeratorHeadType(ctx_.exprType(*id)) &&
                 producerState(*as.value) == OwnershipState::Owned) {
                 report(Severity::Error, as.value->span.begin,
-                       std::string("cannot assign an owned value to `") +
-                           std::string(id->name) +
-                           "`: `" + std::string(id->name) +
-                           "` is in the BORROWED state, and §28.3's state match "
-                           "on reassignment requires a borrowed-state LHS to "
-                           "receive a borrow (or `null`) RHS — an owned value "
-                           "handed to a borrow slot would leave the value with "
-                           "no owner to dispose it, and the borrow the slot "
-                           "does hold would be dropped on the floor. Bind the "
-                           "owned value to its own local, or take the borrow "
-                           "with `move`");
+                       ownedIntoBorrowedStateMessage(std::string(id->name)));
                 // fix #8328 (§28.3 *State match on reassignment*, v0.355): the
                 // store is REJECTED, so it never happens — see the flag's own
                 // comment.
+                stateMatchRejected = true;
+            }
+            // fix #9865 (§28.3.3 *State match on reassignment* rule 1,
+            // §28.3.8 provenance clause 1, §27.5, v0.360): an OWNED value
+            // assigned in the enclosing body to a captured local that a lambda
+            // body writes a borrow into (`var f := lambda() =>
+            // d.TryGetValue("k", out b); b := new Pt(5);`). Clause 1: the
+            // captured binding holds "every value it is ever assigned ...
+            // whatever the assignment's position relative to the capture or to
+            // the read", and "no assignment to a captured binding is ordered
+            // against a closure's reads of it" — so the lambda's borrow is in
+            // `b`'s set at this store as at every other point, and `b` is a
+            // borrowed-state LHS here whatever the enclosing flow assigned it
+            // last. Rule 1: "a borrowed-state LHS requires a borrow (or `null`)
+            // RHS" — "the mismatch would silently drop or double-hold a
+            // disposal obligation", which is exactly what the program does:
+            // once the lambda runs, its borrow write drops the owned value and
+            // the binding's scope end (or a `move b`) disposes the borrow.
+            // MEASURED on r30-c1: both the `move b` and the no-move spellings
+            // are an ASan heap-use-after-free. The text is the enumerator
+            // arm's (the same rule half). // per §28.3.3, §28.3.8, v0.360
+            if (!stateMatchRejected && as.op == ":=" &&
+                !as.valueHasOwnedMarker && lambdaBorrowCaptureOf(sym) &&
+                producerState(*as.value) == OwnershipState::Owned) {
+                report(Severity::Error, as.value->span.begin,
+                       ownedIntoBorrowedStateMessage(std::string(id->name)));
                 stateMatchRejected = true;
             }
             // fix #4329 (§28.3 / §28.7 / O4 silent-poison design, v0.298): at a
