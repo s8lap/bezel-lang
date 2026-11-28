@@ -8560,10 +8560,25 @@ llvm::Function* Emitter::ensurePropertyBlockGetter(
     dictLiteralFreeEligibleFn_ = fn;           // #2143
     takeCurrentDictFreeEligibleFn_ = fn;       // #3880
 
+    // fix #9728 (§28.9, §23.3, v0.360): the `var` STRING-local refcount
+    // analysis for THIS getter body, pinned to its own function. Every
+    // string-local consumer (bind-time retain, scope-end release) gates on
+    // `currentFn_ == stringReleaseEligibleFn_`; a getter is emitted here,
+    // mid-way through another body and never through `emitFunctionBody` or
+    // `emitConstructorBody`, so nothing pinned the token and `var s := "k" +
+    // n.ToString();` leaked per read (7000 B / 400 allocations over 200
+    // reads). The scope saves the enclosing body's string sets and token
+    // (the same hazard as the borrowing scope above) and restores them.
+    std::optional<StringReclaimSetScope> getterStringScope;
+    getterStringScope.emplace(*this);
+    collectStringReleaseEligible(acc->stmts);
+    stringReleaseEligibleFn_ = fn;
+
     // --- Emit body ---
     lowerScopedBlock(acc->stmts);
     if (!terminatorOrNull(builder_.GetInsertBlock()))
         emitImplicitReturn(fn);
+    getterStringScope.reset();
     if (publishGetterReturnType)
         currentReturnTypeNode_ = savedGetterReturnTypeNode;
     if (analyzeGetterClosures) {
@@ -9234,6 +9249,19 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
                 BorrowingReclaimSetScope borrowingReclaimScope(*this);
                 AccessorClosureScope accessorClosureScope(*this, blockGet->stmts,
                                                           fn);
+                // fix #9728 (§28.9, §23.3, v0.360): the `var` STRING-local
+                // refcount analysis for THIS getter body, pinned to its own
+                // function — the accessor twin of emitFunctionBody's and
+                // emitConstructorBody's pin. Every string-local consumer gates
+                // on `currentFn_ == stringReleaseEligibleFn_`, and this body
+                // (emitted mid-way through another body, never via
+                // emitFunctionBody) never set it, so a getter's `var s := "k" +
+                // n.ToString();` took neither its bind-time retain nor its
+                // scope-end release and leaked per read. The scope saves the
+                // ENCLOSING body's string sets and token and restores them.
+                StringReclaimSetScope accessorStringScope(*this);
+                collectStringReleaseEligible(blockGet->stmts);
+                stringReleaseEligibleFn_ = fn;
                 // fix #8831: the borrowing-collection reclaim eligibility for
                 // THIS accessor body. The ORDER is load-bearing — the walk
                 // consults `cellFreeEligible_`, which the AccessorClosureScope
@@ -9657,6 +9685,14 @@ llvm::Function* Emitter::ensureIndexerBlockGetter(
         // restores them when the block ends.
         BorrowingReclaimSetScope borrowingReclaimScope(*this);
         AccessorClosureScope accessorClosureScope(*this, acc->stmts, fn);
+        // fix #9728 (§28.9, §23.3, v0.360): the string-local analysis for this
+        // INDEXER getter body, the twin of the property getter's pin; the
+        // indexer parameters get the co-gated assigned-param retain.
+        StringReclaimSetScope accessorStringScope(*this);
+        collectStringReleaseEligible(acc->stmts);
+        stringReleaseEligibleFn_ = fn;
+        retainAssignedStringParams(acc->stmts, ps->indexerParams, nullptr,
+                                   /*armScopeEndRelease=*/true);
         // fix #8831: the borrowing-collection reclaim eligibility for THIS
         // accessor body — see the vtable/itable slot face's site for the full
         // argument (the ORDER is load-bearing: the walk consults
