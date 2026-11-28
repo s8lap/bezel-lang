@@ -3315,6 +3315,14 @@ private:
         // fresh LocalDecl initialization, which has no release-of-prior), so the
         // flag is off by default and no existing registration changes shape.
         bool nullSlotAfterRelease = false;
+        // fix #9745 (§27.5 / §28.9 / §29.7, v0.360): this release drops the
+        // reference an async or iterator frame keeps in a captured local's
+        // PRE-BOXING slot (lowerLambda's escaping-capturer arm), a slot with a
+        // frame field of its own (smAllocaToField_). The local's node names the
+        // cell holder, not this slot, so the iterator Dispose replay cannot
+        // rebind it by node: the yield snapshot records it as an
+        // IterCleanup::Kind::FrameRef on that field instead.
+        bool smFrameRefInPreBox = false;
         // #422 / §27.5 / §28.9: a `var` closure (function-typed) local that
         // PROVABLY does not escape its scope (a non-escape walk found every use
         // is a non-consuming read) and was initialized once by a
@@ -4622,7 +4630,9 @@ private:
     // that used to sit above this one and whose comments incorrectly claimed
     // they still fed the async Dispose.
     struct IterCleanup {
-        enum class Kind { Disposal, EnumFrame, Finally };
+        // fix #9745: FrameRef releases (string or closure, per `disposal`)
+        // the reference held in frame field `frameField` and nulls the field.
+        enum class Kind { Disposal, EnumFrame, Finally, FrameRef };
         Kind kind;
         // Kind::Disposal — the decl node (to rebind the restored alloca slot in
         // Dispose) and the Disposal action recorded at snapshot time.

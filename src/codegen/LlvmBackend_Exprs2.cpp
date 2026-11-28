@@ -4560,13 +4560,45 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         //         bind, a pattern binding);
         //       * a local the body writes (the cell's content then changes);
         //       * a local with an armed scope-end release of its own;
-        //       * a state-machine frame (an entry slot does not survive a
-        //         suspension).
+        //       * a state-machine frame whose pre-boxing slot does not
+        //         survive a suspension (an entry slot does not; see below).
+        //
+        // fix #9745 (§27.5 / §28.9 / §29.3 / §30.1, v0.360): an async or
+        // iterator body takes the same arm, with the frame's reference left
+        // where it already is: in the PRE-BOXING slot, which the boxing above
+        // gave a frame field of its own (#3484, smLocalPreBoxField_), so it
+        // round-trips across every suspension. boxLocalSlot only reads that
+        // slot, and the local is never written (below), so it still names the
+        // frame's reference at the owner scope's end, which releases it and
+        // nulls it. On a path that never ran this capture the slot holds the
+        // same reference, which no other release gives back once the first
+        // capture has lowered (the #9696 pending entry comes off below).
+        // Declined, so the base handling stands, for a frame where that slot
+        // has no field, an inline-`out` recipient (its introducing call
+        // releases the slot's prior value, #9717), and a slot some disposal
+        // already names. A #9696 pending entry for this slot does not count:
+        // the erase below removes it once this arm has run.
         bool pendingKeptForFrame = false;
+        const bool smFrameRefInPreBox = [&]() -> bool {
+            if (!smStateStruct_) return false;
+            if (currentFn_ != smCellFrameFn_ || !slot || newSlot == slot ||
+                !smAllocaToField_.count(slot) || inlineOutVarSlots_.count(slot))
+                return false;
+            for (const auto& scope : disposeStack_)
+                for (const Disposal& d : scope) {
+                    if (d.capturedCellPending &&
+                        d.capturedCellFallbackSlot == slot)
+                        continue;
+                    if (d.slot == slot || d.capturedCellFallbackSlot == slot)
+                        return false;
+                }
+            return true;
+        }();
         if (!alreadyBoxed && !contentDeferredToOwner && !isForVar &&
             !isAccessorValueParam && !isPatternBinding &&
             !capturedLocalKeptWithoutReference && !borrowedPatternString &&
-            !ce.suppressContentRcInEnvdtor && !smStateStruct_ &&
+            !ce.suppressContentRcInEnvdtor &&
+            (!smStateStruct_ || smFrameRefInPreBox) &&
             (contentIsString || (contentIsClosure && capturedLocalOwnsRef)) &&
             overwritableCapturerLambdas_.count(
                 static_cast<const void*>(&lam)) &&
@@ -4588,8 +4620,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // entry stays what it was registered as: a plain release of the
             // pre-boxing slot. Boxing rebound it to read through the cell,
             // which the env may free, so it is pointed back at the slot. No
-            // entry slot is needed then.
-            if (contentIsClosure) {
+            // entry slot is needed then. Not in a state-machine frame, whose
+            // locals that function never arms: there the #9745 entry below
+            // is the frame's release, flagged for the yield snapshot.
+            if (contentIsClosure && !smStateStruct_) {
                 for (auto& scope : disposeStack_)
                     for (auto& d : scope)
                         if (d.capturedCellPending &&
@@ -4600,19 +4634,24 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                         }
             }
             if (!pendingKeptForFrame) {
-                llvm::AllocaInst* frameRef = entryAllocaNullPtr();
-                llvm::Value* held =
-                    builder_.CreateLoad(ptrTy(), frameRef, "cap.frame.held");
-                llvm::Value* isFirst = builder_.CreateICmpEQ(
-                    held, llvm::ConstantPointerNull::get(ptrTy()));
-                builder_.CreateStore(
-                    builder_.CreateSelect(isFirst, content, held), frameRef);
+                llvm::AllocaInst* frameRef = slot;  // fix #9745: see above
+                if (!smStateStruct_) {
+                    frameRef = entryAllocaNullPtr();
+                    llvm::Value* held = builder_.CreateLoad(
+                        ptrTy(), frameRef, "cap.frame.held");
+                    llvm::Value* isFirst = builder_.CreateICmpEQ(
+                        held, llvm::ConstantPointerNull::get(ptrTy()));
+                    builder_.CreateStore(
+                        builder_.CreateSelect(isFirst, content, held),
+                        frameRef);
+                }
                 Disposal dfr{frameRef, nullptr};
                 if (contentIsString)
                     dfr.stringRelease = true;
                 else
                     dfr.closureRelease = true;
                 dfr.nullSlotAfterRelease = true;
+                dfr.smFrameRefInPreBox = smStateStruct_ != nullptr;
                 disposeStack_[declScopeDepth - 1].push_back(dfr);
             }
         }

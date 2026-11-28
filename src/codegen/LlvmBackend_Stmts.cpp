@@ -7770,6 +7770,29 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         // fix-forward #9061: `objectFnvalRelease` (a mint
                         // pin / callee-cast reference) likewise drops a
                         // counted reference the scope exit already dropped.
+                        // fix #9745 (§27.5 / §28.9 / §29.7, v0.360): the
+                        // frame's own reference in a captured local's
+                        // pre-boxing slot. Nothing has released it while the
+                        // body is suspended here, and no node rebinds its slot
+                        // (see Disposal::smFrameRefInPreBox), so Dispose
+                        // releases it from its frame field, which the yield's
+                        // spill keeps current. Exactly once: the scope-end
+                        // release nulls the slot, and this state's case runs
+                        // only for a frame parked at THIS yield.
+                        if (d.smFrameRefInPreBox) {
+                            auto* alloca =
+                                llvm::dyn_cast_or_null<llvm::AllocaInst>(d.slot);
+                            auto fit = alloca ? smAllocaToField_.find(alloca)
+                                              : smAllocaToField_.end();
+                            if (fit != smAllocaToField_.end()) {
+                                IterCleanup act;
+                                act.kind = IterCleanup::Kind::FrameRef;
+                                act.disposal = d;
+                                act.frameField = fit->second;
+                                actions.push_back(act);
+                            }
+                            continue;
+                        }
                         if (d.closureRelease || d.boxedCellFree ||
                             d.boxedCellFreeDeferred || d.inlineOwnedArrayCell ||
                             d.capturedCellContentRelease || d.cellRelease ||
