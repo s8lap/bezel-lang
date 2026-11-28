@@ -11531,6 +11531,79 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     }
     // CG-console: Console.Write / Console.WriteLine / Console.WriteLine()
     if (tryLowerConsoleCall(call)) return nullptr;  // unit result
+    // fix #9806 (stdlib §7.4, spec §14 virtual dispatch, v0.360): a value of
+    // the built-in `TextReader` TYPE may hold an instance of a USER subclass
+    // (§7.4: "User code may derive from TextReader", §1 Extensibility), whose
+    // `Read` / `ReadLine` / `ReadToEnd` override owns the call. The built-in
+    // arms below read standard input and ignored the receiver's vtable. A
+    // POINTER receiver is a user object (the stdlib reader is an i32
+    // descriptor); it is dispatched by its vtable identity over every
+    // non-generic user class that derives from `TextReader` and implements
+    // `member`, and falls through to the built-in read otherwise. No
+    // candidate class, or a descriptor receiver, leaves the built-in lowering
+    // unchanged (#8383 / #9260's `Console.In`).
+    auto dispatchUserTextReader =
+        [&](llvm::Value* recv, std::string_view member,
+            const std::function<llvm::Value*()>& builtin) -> llvm::Value* {
+        if (!recv || !recv->getType()->isPointerTy()) return builtin();
+        struct Cand { llvm::GlobalVariable* vt; sema::MethodSymbol* impl; };
+        std::vector<Cand> cands;
+        for (const auto& sym : ctx_.symbols()) {
+            auto* c = dynamic_cast<const sema::TypeSymbol*>(sym.get());
+            if (!c || c->kind != ast::TypeDeclKind::Class ||
+                !c->genericParams.empty())
+                continue;
+            bool derives = false;
+            for (const sema::TypeSymbol* t = c; t && !derives;
+                 t = baseClassOf(t))
+                for (const sema::TypeRef* r : sema::nonSymbolBaseRefsOf(t))
+                    if (r && r->kind == sema::TypeRef::Kind::Named &&
+                        !r->declaration && r->headName() == "TextReader")
+                        derives = true;
+            if (!derives) continue;
+            llvm::GlobalVariable* vt = vtableOf(c);
+            sema::MethodSymbol* impl = findMethodByName(c, member);
+            if (!vt || !impl || !impl->params.empty() ||
+                (impl->parent && !impl->parent->genericParams.empty()))
+                continue;
+            cands.push_back({vt, impl});
+        }
+        if (cands.empty()) return builtin();
+        const bool isInt = member == "Read";
+        llvm::Type* resTy = isInt ? static_cast<llvm::Type*>(builder_.getInt32Ty())
+                                  : static_cast<llvm::Type*>(ptrTy());
+        llvm::Function* fn = builder_.GetInsertBlock()->getParent();
+        llvm::BasicBlock* contBB =
+            llvm::BasicBlock::Create(llvm_, "trd.cont", fn);
+        std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> incoming;
+        llvm::Value* vtv = builder_.CreateLoad(ptrTy(), recv, "trd.vt");
+        for (const Cand& cd : cands) {
+            llvm::BasicBlock* callBB =
+                llvm::BasicBlock::Create(llvm_, "trd.user", fn);
+            llvm::BasicBlock* nextBB =
+                llvm::BasicBlock::Create(llvm_, "trd.next", fn);
+            builder_.CreateCondBr(builder_.CreateICmpEQ(vtv, cd.vt), callBB,
+                                  nextBB);
+            builder_.SetInsertPoint(callBB);
+            std::vector<llvm::Value*> uargs{recv};
+            llvm::Value* r =
+                emitMethodCall(cd.impl, uargs, /*baseQualified=*/true);
+            if (!r || r->getType() != resTy)
+                r = llvm::Constant::getNullValue(resTy);
+            incoming.emplace_back(r, builder_.GetInsertBlock());
+            builder_.CreateBr(contBB);
+            builder_.SetInsertPoint(nextBB);
+        }
+        llvm::Value* bv = builtin();
+        if (!bv || bv->getType() != resTy)
+            bv = llvm::Constant::getNullValue(resTy);
+        incoming.emplace_back(bv, builder_.GetInsertBlock());
+        builder_.CreateBr(contBB);
+        builder_.SetInsertPoint(contBB);
+        llvm::PHINode* phi = builder_.CreatePHI(resTy, incoming.size(), "trd.res");
+        for (auto& [v, bb] : incoming) phi->addIncoming(v, bb);
+        return phi;
+    };
     // fix #8383 (stdlib §7.4, v0.355): `TextReader.ReadToEnd(): string` —
     // the built-in reader's read-to-EOF member. The member is DOCUMENTED
     // (§7.4) and `Console.In` is its one instance (§2.1), but there was NO
@@ -11554,15 +11627,20 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // the reader: it is lowered for its effects, exactly once, before
             // the read.
             bool receiverOk = true;
+            llvm::Value* recvV = nullptr;
             if (rteKind == TextReaderReceiverKind::TypedValue) {
                 auto* rteMa = dynamic_cast<const ast::MemberAccessExpr*>(
                     call.callee.get());
-                receiverOk =
-                    rteMa && lowerExpr(*rteMa->target) != nullptr;
+                recvV = rteMa ? lowerExpr(*rteMa->target) : nullptr;
+                receiverOk = recvV != nullptr;
             }
             if (receiverOk) {
-                llvm::Value* text = emitTextReaderReadToEnd(
-                    builder_, module_.get(), llvm_, currentFn_, stringType());
+                llvm::Value* text = dispatchUserTextReader(
+                    recvV, "ReadToEnd", [&]() {
+                        return emitTextReaderReadToEnd(
+                            builder_, module_.get(), llvm_, currentFn_,
+                            stringType());
+                    });
                 if (text) {
                     // fix #8383 (§7.4): the RESULT is a `string` — stamp it so
                     // the call's type is the member's declared return type.
@@ -11619,11 +11697,12 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // the reader: it is lowered for its effects, exactly once, before
             // the read.
             bool receiverOk = true;
+            llvm::Value* recvV = nullptr;
             if (rlKind == TextReaderReceiverKind::TypedValue) {
                 auto* rteMa = dynamic_cast<const ast::MemberAccessExpr*>(
                     call.callee.get());
-                receiverOk =
-                    rteMa && lowerExpr(*rteMa->target) != nullptr;
+                recvV = rteMa ? lowerExpr(*rteMa->target) : nullptr;
+                receiverOk = recvV != nullptr;
             }
             if (receiverOk) {
                 // THE READ. §2.1's `Console.ReadLine()` reader — the same
@@ -11635,7 +11714,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // producer's +1 reference (§4.6 / #422), which is what
                 // `Emitter::isPlusOneStringProducer`'s arm discharges. A line
                 // is not cut at an implementation buffer (fix #9303).
-                llvm::Value* line = emitConsoleReadLine();
+                llvm::Value* line = dispatchUserTextReader(
+                    recvV, "ReadLine",
+                    [&]() { return emitConsoleReadLine(); });
                 if (line) {
                     // fix #9260 (§7.4): the RESULT is a `string?` — stamp it
                     // so the call's type is the member's declared return type
@@ -11655,11 +11736,12 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             classifyTextReaderRead(call, ctx_);
         if (rKind != TextReaderReceiverKind::None) {
             bool receiverOk = true;
+            llvm::Value* recvV = nullptr;
             if (rKind == TextReaderReceiverKind::TypedValue) {
                 auto* rteMa = dynamic_cast<const ast::MemberAccessExpr*>(
                     call.callee.get());
-                receiverOk =
-                    rteMa && lowerExpr(*rteMa->target) != nullptr;
+                recvV = rteMa ? lowerExpr(*rteMa->target) : nullptr;
+                receiverOk = recvV != nullptr;
             }
             if (receiverOk) {
                 // THE READ. The next CODE POINT of standard input as an
@@ -11668,8 +11750,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // scalar value, spec §3 / §1.1, so a multi-byte UTF-8
                 // sequence is ONE read — fix #9302). The same reader serves
                 // §2.1's `Console.ReadKey()` (`emitConsoleReadChar`).
-                llvm::Value* codePoint =
-                    emitConsoleReadChar("read.codepoint");
+                llvm::Value* codePoint = dispatchUserTextReader(
+                    recvV, "Read",
+                    [&]() { return emitConsoleReadChar("read.codepoint"); });
                 // fix #9260 (§7.4): the RESULT is an `int` — stamp it so the
                 // call's type is the member's declared return type.
                 ctx_.setExprType(
