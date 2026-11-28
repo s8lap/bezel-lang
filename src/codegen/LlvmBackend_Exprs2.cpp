@@ -4302,6 +4302,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
              (overwritableCapturerLambdas_.count(
                   static_cast<const void*>(&lam)) &&
               (!contentIsClosure || capturedLocalOwnsRef)) ||
+             // fix #9727 (§28.9, §27.5, v0.360): a captured `string` returned
+             // by name is released once, by the owner scope, whatever scope
+             // the capture sits in - see capturedStringReturnedOwned.
+             (contentIsString &&
+              capturedStringReturnedOwned(static_cast<const void*>(decl))) ||
              (closureLocalCapturedCell_.count(static_cast<const void*>(decl)) &&
               assignedCaptureVars_.count(static_cast<const void*>(decl)) &&
               mutatedSharedCaptureCell(static_cast<const void*>(decl),

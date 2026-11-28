@@ -24257,6 +24257,16 @@ private:
     // mint RETAINS them). Only meaningful while the current function is the one
     // collectStringReleaseEligible analyzed (stringReleaseEligibleFn_).
     bool returnedStringLocalOwnsPlusOne(const ast::Expr* e) const;
+    // fix #9727 (§28.9, §27.5, §28.3, v0.360): a captured, non-nullable
+    // `string` local that is returned by name and is never written. The #4198
+    // model above suppresses the envdtor's release and lets the return hand
+    // the frame's one reference over, so every path that does NOT return the
+    // local leaks it. Such a local instead keeps its own reference to the
+    // owner scope's single deferred content release on EVERY exit, and each
+    // `return` of it mints the caller's reference
+    // (`returnedStringLocalOwnsPlusOne` answers false). Defined beside that
+    // function.
+    bool capturedStringReturnedOwned(const void* declNode) const;
 
     // #429 / §4.6 / §28.9: store `newVal` (a string) into the CLASS string
     // field/auto-property at `fieldAddr` with retain-new / release-old, giving

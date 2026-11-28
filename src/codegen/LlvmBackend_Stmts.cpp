@@ -4602,6 +4602,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         (stringReleaseEligible_.count(
                              static_cast<const void*>(mloc->decl)) ||
                          stringBorrowRetainEligible_.count(
+                             static_cast<const void*>(mloc->decl)) ||
+                         capturedStringReturnedOwned(
                              static_cast<const void*>(mloc->decl))))
                         emitStringRetain(v);
                 }
@@ -5542,6 +5544,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         (stringReleaseEligible_.count(
                              static_cast<const void*>(loc->decl)) ||
                          stringBorrowRetainEligible_.count(
+                             static_cast<const void*>(loc->decl)) ||
+                         // fix #9727: the captured twin - the owner scope's
+                         // deferred content release stays armed too.
+                         capturedStringReturnedOwned(
                              static_cast<const void*>(loc->decl)));
                 }
             }
@@ -5627,7 +5633,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                    !(retKeepsClosureRelease &&
                                      e.closureRelease) &&
                                    !(retKeepsStringRelease &&
-                                     e.stringRelease);
+                                     (e.stringRelease ||
+                                      e.capturedCellContentRelease));
                         }),
                     scope.end());
             }

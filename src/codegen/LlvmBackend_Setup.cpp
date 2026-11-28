@@ -33580,6 +33580,45 @@ bool Emitter::isBaseExceptionToStringCall(const ast::Expr* e) const {
 }
 
 
+// fix #9727 (§28.9, §27.5, §28.3, v0.360): see the declaration in
+// LlvmBackend_impl.hpp. The shape: a `string` local that a non-escaping lambda
+// captures (`cellFreeEligible_`: every env is dead by the owner's scope end)
+// and that the body also returns by name, never written. Its one reference is
+// released ONCE, by the owner scope's deferred content release
+// (`capturedCellContentRelease`, registered at the declaration and rebound to
+// the cell holder at the capture site), on every exit; each `return` of it
+// mints the caller's reference. A written local keeps the #4198 / #2706
+// trade (suppressed release, bounded leak): its cell's write path has its own
+// accounting this does not touch. Every set consulted is the analyzed body's,
+// so a lambda body naming an enclosing local answers false.
+bool Emitter::capturedStringReturnedOwned(const void* declNode) const {
+    if (!declNode || currentFn_ != stringReleaseEligibleFn_ ||
+        currentFn_ != cellFreeEligibleFn_ ||
+        currentFn_ != boxCaptureLocalsFn_)
+        return false;
+    if (!returnedCaptureVars_.count(declNode) ||
+        assignedCaptureVars_.count(declNode) ||
+        !cellFreeEligible_.count(declNode))
+        return false;
+    if (!stringLocalCandidates_.count(declNode) &&
+        !stringBorrowAll_.count(declNode))
+        return false;
+    // A non-escaping local is the eligible-set paths' (#9712); this is the
+    // CAPTURED one, which the walk reads as an escape.
+    if (stringReleaseEligible_.count(declNode) ||
+        stringBorrowRetainEligible_.count(declNode))
+        return false;
+    LocalDeclInitView view =
+        localDeclInitView(static_cast<const ast::Node*>(declNode));
+    if (!view.init || view.isUsing) return false;
+    const sema::TypeRef* lt = nullptr;
+    if (view.type) lt = ctx_.resolvedType(*view.type);
+    if (!lt) lt = ctx_.exprType(*view.init);
+    return lt && !lt->nullable && lt->kind == sema::TypeRef::Kind::Primitive &&
+           lt->primitive == sema::PrimitiveType::String;
+}
+
+
 // #429 (RETURN-escape category) / §4.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. A returned IDENTIFIER names a non-nullable string LOCAL
 // that owns a +1 in its slot when EITHER it was retained at bind (a borrow local
@@ -33598,6 +33637,9 @@ bool Emitter::returnedStringLocalOwnsPlusOne(const ast::Expr* e) const {
     auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
     if (!loc || !loc->decl) return false;
     const void* declNode = static_cast<const void*>(loc->decl);
+    // fix #9727: a captured local whose deferred release stays armed keeps its
+    // own reference; every return of it mints the caller's.
+    if (capturedStringReturnedOwned(declNode)) return false;
     // A borrow local was retained at bind (owns a +1) — but only an ESCAPING
     // one hands that +1 over: a non-escaping borrow local is in
     // stringBorrowRetainEligible_ and is released at scope end, so a consumer
@@ -35089,8 +35131,11 @@ void Emitter::armStringLocalRefcount(const void* declNode,
         !stringBorrowAll_.count(declNode))
         return;
     const sema::TypeRef* rt = init ? ctx_.exprType(*init) : nullptr;
+    // fix #9727 (§28.9, §27.5, v0.360): a local returned by name that this
+    // frame can keep owning (`capturedStringReturnedOwned`) is armed too.
     if (!isStringTypeRefNonNull(rt) ||
-        capturedLocalReturnedByName(declNode, rt))
+        (capturedLocalReturnedByName(declNode, rt) &&
+         !capturedStringReturnedOwned(declNode)))
         return;
     Disposal d{slot, nullptr};
     d.capturedCellContentRelease = true;
