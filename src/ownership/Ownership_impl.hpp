@@ -1745,8 +1745,22 @@ private:
         std::uint32_t first = UINT32_MAX;
         std::uint32_t second = 0;
         std::vector<const ast::Node*> decls;
+        // issue #9678: the pre-scan met an expression / statement kind it
+        // does not walk inside this body, so a read of a holder could have
+        // gone unseen: the body is OPAQUE and no per-iteration holder may be
+        // judged confined to its iteration. Fails closed. // per §28.3.9
+        bool opaque = false;
     };
     std::vector<LoopBodyScan> loopBodySpans_;
+    // issue #9678: the locals with at least one recorded read that is NOT a
+    // plain primitive-typed field projection (`b.N` with an `int` result),
+    // or that sits inside a lambda body (a capture). Such a read can carry the
+    // holder's borrow somewhere that outlives its iteration, so the holder is
+    // not confined to the iteration. Same lifetime as borrowUseOffsets_.
+    // // per §28.3.9, §28.11
+    std::unordered_set<const sema::Symbol*> borrowWideUse_;
+    // issue #9678: > 0 while recordBorrowUseExpr is inside a lambda body.
+    unsigned borrowLambdaDepth_ = 0;
     // Transient stack of the loop bodies currently being scanned by
     // collectBorrowUses (innermost last); accumulates each loop's identifier
     // extent and its per-iteration declaration set. Populated and drained
@@ -5199,6 +5213,12 @@ private:
     // binding of every loop on loopScanStack_ (a nested loop's declarations
     // are re-created by the enclosing loop's back edge too). // per §28.3.9
     void noteLoopDecl(const ast::Node* decl);
+    // issue #9678: mark every loop body being scanned opaque. // per §28.3.9
+    void noteLoopScanOpaque();
+    // issue #9678: record one identifier read; `narrow` is true only for the
+    // base of a primitive-typed field projection. // per §28.3.9
+    void recordBorrowUseIdent(const ast::IdentifierExpr& id,
+                              std::uint32_t attributeOffset, bool narrow);
     // issue #8988: true when `sym`'s binding is DECLARED inside the loop body
     // `lr` — i.e. it is re-created on every iteration, so a back edge of that
     // loop reaches a fresh binding of it rather than the one the question is

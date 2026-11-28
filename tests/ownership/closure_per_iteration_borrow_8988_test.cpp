@@ -66,11 +66,23 @@
 // iteration (stored into an outer collection / outer field / outer local), and
 // a closure that is live ACROSS iterations — are corpus candidates (named in
 // the handback with their deciding spec sentences), because their VERDICT is
-// what the corpus records. Row 2 is the suite's one boundary control: it is
-// green on the base arm and RED under the plausible wrong fix that deletes the
-// loop-back-edge leg of the liveness query (or narrows it by the holder
-// alone) instead of narrowing it to the bindings the back edge actually
-// reaches — the commit body names that wrong fix.
+// what the corpus records.
+//
+// issue #9678 (r43-c200-9678, 2026-11-28) EXTENDS row 1's rule and FLIPS
+// row 2. The #8988 carve-out skipped the loop-back-edge leg only when the
+// HOLDER **and** the CONSUMED binding were both declared inside the body.
+// #9678 also skips it for a holder declared inside the body over an owner
+// declared OUTSIDE it, when the holder provably does not leave its iteration
+// (every read of it is the base of a primitive-typed field projection, none
+// inside a lambda; see borrowHolderUsedAfterInWindow): the back edge
+// re-creates the holder, so the next iteration's `var b := a;` re-aliases the
+// FRESH owner the previous iteration's reassignment installed, and the borrow
+// the consume site is about has no later use. Row 2's program is that shape:
+// MEASURED, it runs clean under AddressSanitizer and LeakSanitizer. Row 2 is
+// therefore flipped from "rejected" to "admitted", and the shape its NAME
+// always described (a holder that OUTLIVES the iteration still freezes the
+// consume) is pinned by row 3 here and by the escape rows of
+// per_iteration_alias_freeze_9678.
 
 #include <iostream>
 #include <string>
@@ -168,23 +180,35 @@ BEZEL_TEST(closure_per_iteration_borrow_8988,
     expectClean(runAotChecked(src), 0, "2800\n");
 }
 
-// ROW 2 — the suite's boundary control: the loop-back-edge leg of the
-// liveness query must still fire for the bindings that SURVIVE the iteration.
+// ROW 2 — the PER-ITERATION ALIAS: row 1's shape with a plain borrow alias
+// in place of the closure.
 //
 // Here the OWNER `a` is declared OUTSIDE the loop body and the borrow holder
 // `b` is a borrow alias declared INSIDE it. The alias's use (`b.N`) precedes
 // the consume (the drop-on-overwrite `a := new Res()`) in the same iteration,
-// so the textual "used-after" query finds nothing — but the next iteration
-// re-executes `b.N` on the SAME owner, so the borrow IS live at the consume
-// site and the freeze must reject it.
+// so the textual "used-after" query finds nothing.
 //
-// This row is GREEN on the base (the freeze rejects it there too) and RED
-// under the plausible wrong fix — deleting the loop-back-edge leg of the
-// liveness query, or narrowing it by the HOLDER alone (which would skip the
-// leg here because `b` is declared inside the body) — so it is the one
-// boundary control the suite keeps.
+// The next iteration does NOT re-execute `b.N` on the SAME owner: it
+// re-executes `var b := a;` FIRST, and that re-aliases the owner the
+// previous iteration's reassignment installed — a FRESH instance. The borrow
+// the consume site is about (the one `b` held over the OLD owner) therefore
+// has no later use: §28.3.9's liveness clause — "live when some path from
+// the site reaches a later use of it" — is not satisfied, and the consume is
+// legal.
+//
+// MEASURED (r43-c200-9678, 2026-11-28): the program compiles, runs, prints
+// 21 and is CLEAN under AddressSanitizer and LeakSanitizer over ten runs: the
+// displaced instance really is freed at the reassignment, and nothing reads it
+// afterwards.
+//
+// THIS ROW WAS A REJECTION ROW BEFORE #9678 and IS FLIPPED BY IT
+// (the commit body names the flip and its spec sentence). The shape the row
+// was WRITTEN for — the loop-back-edge leg of the liveness query firing for a
+// holder that SURVIVES the iteration — is pinned by row 3 below (the holder
+// declared OUTSIDE the loop body), whose program this row's own NAME always
+// described.
 BEZEL_TEST(closure_per_iteration_borrow_8988,
-           borrow_holder_that_outlives_the_iteration_still_freezes_the_consume) {
+           per_iteration_alias_last_used_before_the_consume_is_admitted) {
     const std::string src =
         std::string(kPrelude) +
         "public class Program "
@@ -193,6 +217,42 @@ BEZEL_TEST(closure_per_iteration_borrow_8988,
         "    var a := new Res(); "
         "    for var j in 0..<3 do "
         "      var b := a; "
+        "      r := r + b.N; "
+        "      a := new Res(); "
+        "    end; "
+        "    Console.WriteLine($\"{r}\"); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "21\n");
+}
+
+// ROW 3 — the suite's boundary control after the flip: the loop-back-edge leg
+// of the liveness query must still fire for the bindings that SURVIVE the
+// iteration.
+//
+// Here the OWNER `a` and the borrow holder `b` are BOTH declared OUTSIDE the
+// loop body, so the same binding — and the same borrow — survives the back
+// edge: the next iteration re-executes `b.N` against the owner the
+// reassignment displaced, and that owner is gone. The borrow IS live at the
+// consume site and the freeze must reject it.
+//
+// This is the shape row 2's NAME always described; row 2's own program had
+// the holder inside the body, which is a per-iteration binding (see above).
+// It is green on the base arm and RED under the plausible wrong fix that
+// DELETES the loop-back-edge leg of the liveness query — the wrong fix
+// #9678 must not introduce — so it is one of the suite's two
+// named controls (lane contract §7).
+BEZEL_TEST(closure_per_iteration_borrow_8988,
+           borrow_holder_that_outlives_the_iteration_still_freezes_the_consume) {
+    const std::string src =
+        std::string(kPrelude) +
+        "public class Program "
+        "  public static method Main(): int "
+        "    var r := 0; "
+        "    var a := new Res(); "
+        "    var b := a; "
+        "    for var j in 0..<3 do "
         "      r := r + b.N; "
         "      a := new Res(); "
         "    end; "

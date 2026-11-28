@@ -20615,6 +20615,33 @@ bool MethodOwnership::declaredInLoopBody(const sema::Symbol* sym,
     return false;
 }
 
+// issue #9678: the pre-scan met a node it does not walk — every loop body
+// being scanned is opaque, so the confined-holder carve-out (see
+// borrowHolderUsedAfterInWindow) is not taken for it. // per §28.3.9
+void MethodOwnership::noteLoopScanOpaque() {
+    for (auto& lr : loopScanStack_) lr.opaque = true;
+}
+
+// issue #9678: the one recording point for an identifier read. `narrow` is
+// true only for the base of a primitive-typed field projection (`b.N`, an
+// `int`): a value that carries no borrow. Every other read — an argument, an
+// initializer, an operand of a store, a receiver, a read inside a lambda body —
+// marks the symbol WIDE, because it can carry the holder's borrow somewhere
+// that outlives the iteration (`lst.Add(b)`, `arr[0] := b`, a closure stored in
+// an outer collection). Wide is the default; narrow must be earned. // per
+// §28.3.9, §28.11
+void MethodOwnership::recordBorrowUseIdent(const ast::IdentifierExpr& id,
+                                           std::uint32_t attributeOffset,
+                                           bool narrow) {
+    std::uint32_t off = attributeOffset ? attributeOffset
+                                        : id.span.begin.offset;
+    noteLoopScanOffset(off);
+    if (sema::Symbol* s = ctx_.exprSymbol(id)) {
+        borrowUseOffsets_[s].push_back(off);
+        if (!narrow || borrowLambdaDepth_ != 0) borrowWideUse_.insert(s);
+    }
+}
+
 void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
                                           std::uint32_t attributeOffset) {
     // A self-contained recursive read-collector for the freeze liveness pre-scan.
@@ -20625,14 +20652,29 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
     // live. Under-approximation is the only failure mode (a missed use would
     // miss a freeze, never manufacture a spurious one). // per §28.3
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
-        std::uint32_t off = attributeOffset ? attributeOffset
-                                            : id->span.begin.offset;
-        noteLoopScanOffset(off);
-        if (sema::Symbol* s = ctx_.exprSymbol(*id))
-            borrowUseOffsets_[s].push_back(off);
+        recordBorrowUseIdent(*id, attributeOffset, /*narrow=*/false);
         return;
     }
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        // issue #9678 (§28.3.9, §28.11, v0.360): a primitive-typed field read
+        // through a chain of plain member accesses rooted at an identifier
+        // (`b.N`, `b.inner.N`) yields a value with no borrow in it, so the
+        // root is only READ, never carried anywhere. Anything else (a call or
+        // index in the chain, a non-primitive result, an unset type) falls
+        // to the wide recording below.
+        const sema::TypeRef* mt = ctx_.exprType(e);
+        if (mt && mt->kind == sema::TypeRef::Kind::Primitive &&
+            !mt->nullable && mt->primitive != sema::PrimitiveType::None &&
+            mt->primitive != sema::PrimitiveType::String &&
+            mt->primitive != sema::PrimitiveType::Object) {
+            const ast::Expr* root = ma->target.get();
+            while (auto* inner = dynamic_cast<const ast::MemberAccessExpr*>(root))
+                root = inner->target.get();
+            if (auto* rid = dynamic_cast<const ast::IdentifierExpr*>(root)) {
+                recordBorrowUseIdent(*rid, attributeOffset, /*narrow=*/true);
+                return;
+            }
+        }
         if (ma->target) recordBorrowUseExpr(*ma->target, attributeOffset);
         return;
     }
@@ -20756,6 +20798,9 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
     if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
         // A borrow read inside a lambda body is still a use of that borrow when
         // the lambda value is later invoked; descend so such reads are counted.
+        // issue #9678: a read inside a lambda body is a CAPTURE, and the
+        // closure value may be stored anywhere — every such read is wide.
+        ++borrowLambdaDepth_;
         if (lam->exprBody) recordBorrowUseExpr(*lam->exprBody, attributeOffset);
         for (const auto& st : lam->stmts)
             if (st) {
@@ -20796,12 +20841,31 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
                                             ? attributeOffset
                                             : id->span.begin.offset;
                     noteLoopScanOffset(off);
-                    if (sema::Symbol* s = ctx_.exprSymbol(*id))
+                    if (sema::Symbol* s = ctx_.exprSymbol(*id)) {
                         borrowUseOffsets_[s].push_back(off);
+                        borrowWideUse_.insert(s);  // issue #9678: a capture
+                    }
                 }
             }
+        --borrowLambdaDepth_;
         return;
     }
+    // issue #9678: leaf kinds that name no local are benign; any OTHER kind
+    // this walk has no arm for (`MarkedTransferExpr` names a binding) could
+    // hide a read of a holder, so the loop bodies being scanned go opaque.
+    if (dynamic_cast<const ast::IntLiteralExpr*>(&e) ||
+        dynamic_cast<const ast::FloatLiteralExpr*>(&e) ||
+        dynamic_cast<const ast::CharLiteralExpr*>(&e) ||
+        dynamic_cast<const ast::StringLiteralExpr*>(&e) ||
+        dynamic_cast<const ast::VerbatimStringExpr*>(&e) ||
+        dynamic_cast<const ast::BoolLiteralExpr*>(&e) ||
+        dynamic_cast<const ast::NullLiteralExpr*>(&e) ||
+        dynamic_cast<const ast::UnitExpr*>(&e) ||
+        dynamic_cast<const ast::TypeOfExpr*>(&e) ||
+        dynamic_cast<const ast::NameOfExpr*>(&e) ||
+        dynamic_cast<const ast::DefaultExpr*>(&e))
+        return;
+    noteLoopScanOpaque();
 }
 
 // issue #9576 (§28.3.9, v0.360): the shared walk of a `case`'s reads for the
@@ -21060,6 +21124,13 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         --borrowUseCondDepth_;
         return;
     }
+    // issue #9678: statement kinds with no operand are benign; any other kind
+    // this walk has no arm for could hide a read of a holder (fail closed).
+    if (dynamic_cast<const ast::BreakStmt*>(&s) ||
+        dynamic_cast<const ast::ContinueStmt*>(&s) ||
+        dynamic_cast<const ast::LocalTypeDecl*>(&s))
+        return;
+    noteLoopScanOpaque();
 }
 
 void MethodOwnership::collectRecordBorrowRoots(
@@ -21914,6 +21985,19 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
         if (consumeOffset < lr.first || consumeOffset > lr.second) continue;
         if (declaredInLoopBody(holder, lr) && declaredInLoopBody(consumed, lr))
             continue;  // the back edge reaches a fresh binding (and a fresh borrow)
+        // issue #9678 (§28.3.9, §28.11, v0.360): a holder declared INSIDE the
+        // body is re-created by the back edge, which reaches its fresh
+        // declaration `var b := a;` BEFORE any later read — so the borrow the
+        // consume site is about is only still live if the holder's value
+        // ESCAPED the iteration (`lst.Add(b)`, `arr[0] := b`, a closure over it
+        // stored outside) and is read after the loop. The body is skipped only
+        // when that is ruled out structurally: every recorded read of the
+        // holder is the base of a primitive-typed field projection (a value
+        // with no borrow in it), none sits inside a lambda, and the scan met
+        // no node it does not walk. Anything less keeps the sound closure.
+        if (declaredInLoopBody(holder, lr) && !lr.opaque &&
+            !borrowWideUse_.count(holder))
+            continue;
         for (std::uint32_t off : it->second)
             if (off >= lr.first && off <= lr.second && inWindow(off)) return true;
     }
