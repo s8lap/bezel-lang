@@ -3091,6 +3091,109 @@ sema::MethodSymbol* Emitter::uniqueEnumerableImplementer(
     return ambiguous ? nullptr : uniqueGetEnum;
 }
 
+// fix-forward #9565 (spec §26.5 step 2; §13.1, §13.4, §13.7, §2.8.4 rule 4,
+// §14.2; stdlib §5, v0.360) — see the declaration in LlvmBackend_impl.hpp.
+// The first refutation of #9565 devirtualized through the bare scan above and
+// MEASURED three miscompiles the base had refused: a record implementer
+// beside a class one (the record box driven by the class's GetEnumerator,
+// wrong count), a downstream-module implementer of a library's public
+// interface (driven as the library's class), and a generic implementer used
+// at several type arguments (ASan heap-buffer-overflow).
+sema::MethodSymbol* Emitter::closedEnumerableImplementer(
+    const sema::TypeSymbol* iface, bool& ambiguous, std::string& openWhy) {
+    ambiguous = false;
+    openWhy.clear();
+    const std::string ifName = "`" + std::string(iface->name) + "`";
+    auto exported = [](const sema::TypeSymbol* t) {
+        return t->visibility == ast::Visibility::Public ||
+               t->visibility == ast::Visibility::Protected;
+    };
+    // Declared in another compilation: its module may hold implementers this
+    // one cannot see (an internal class among them, §13.1 / §13.4).
+    if (!iface->decl) {
+        openWhy = ifName + " is declared in another module" +
+                  (iface->moduleName.empty()
+                       ? std::string()
+                       : " (`" + iface->moduleName + "`)") +
+                  ", whose compilation may hold implementing types this "
+                  "compilation cannot see (§13.1, §13.4)";
+        return nullptr;
+    }
+    // §13.1 / §13.4: in a library build only an `internal` (or `private`)
+    // interface is closed; an executable has no downstream (§2.8.4 rule 4).
+    if (!isMainModule_ && exported(iface)) {
+        openWhy = ifName + " is `public` in a library build, so a downstream "
+                  "module may implement it (§13.1, §13.4, §2.8.4 rule 4)";
+        return nullptr;
+    }
+    auto describe = [](const sema::TypeSymbol* t) {
+        switch (t->kind) {
+        case ast::TypeDeclKind::Record:    return std::string("record");
+        case ast::TypeDeclKind::Enum:      return std::string("enum");
+        case ast::TypeDeclKind::Choice:    return std::string("choice");
+        case ast::TypeDeclKind::Interface: return std::string("interface");
+        default:                           return std::string("class");
+        }
+    };
+    auto check = [&](const sema::TypeSymbol* cand) {
+        if (!cand || cand == iface || !openWhy.empty()) return;
+        std::vector<const sema::TypeSymbol*> supers;
+        collectTypeAndBases(cand, supers);
+        bool implementsIface = false;
+        for (auto* s : supers) if (s == iface) { implementsIface = true; break; }
+        if (!implementsIface) return;
+        const std::string cName =
+            "the " + describe(cand) + " `" + std::string(cand->name) + "`";
+        switch (cand->kind) {
+        case ast::TypeDeclKind::Record:
+        case ast::TypeDeclKind::Enum:
+        case ast::TypeDeclKind::Choice:
+            // §8.6 / §14.2: the value behind the interface is a box of this
+            // type, not an instance of an implementing class.
+            openWhy = cName + " implements " + ifName +
+                      ", and its value is not an instance of an implementing "
+                      "class (§8.6, §14.2)";
+            return;
+        case ast::TypeDeclKind::Interface:
+            if (!isMainModule_ && exported(cand))
+                openWhy = cName + " extends " + ifName +
+                          " and is `public` in a library build, so a "
+                          "downstream module may implement it (§13.1, §13.4)";
+            return;
+        default:
+            break;
+        }
+        if (!cand->genericParams.empty()) {
+            // §14.1 / §2.8.3 rule 4: one declaration, one layout per
+            // instantiation — no single wrapper serves them all.
+            openWhy = cName + " is generic and implements " + ifName +
+                      " (§14.1, §2.8.3 rule 4)";
+            return;
+        }
+        if (!isMainModule_ && exported(cand)) {
+            // §13.7 forbids it for an internal interface; refused rather than
+            // trusted, since a downstream subclass would escape the scan.
+            openWhy = cName + " implements " + ifName +
+                      " and is `public` in a library build (§13.7)";
+            return;
+        }
+        if (sema::MethodSymbol* ge = findMethodByName(cand, "GetEnumerator"))
+            if (ge->parent && !ge->parent->genericParams.empty())
+                openWhy = cName + " implements " + ifName +
+                          " through the `GetEnumerator` of the generic class `" +
+                          std::string(ge->parent->name) +
+                          "` (§14.1, §2.8.3 rule 4)";
+    };
+    for (const auto& sym : ctx_.symbols())
+        check(dynamic_cast<const sema::TypeSymbol*>(sym.get()));
+    for (const sema::Symbol* sym : ctx_.importedSymbols())
+        check(dynamic_cast<const sema::TypeSymbol*>(sym));
+    if (!openWhy.empty()) return nullptr;
+    // The set is closed and every member is a non-generic class: the bare
+    // scan's answer is now the runtime dispatch target.
+    return uniqueEnumerableImplementer(iface, ambiguous);
+}
+
 // fix #9491 (stdlib §5 / §4.12 / §29.11, v0.360): materialize a USER class or
 // interface that IMPLEMENTS `IEnumerable<T>` into a fresh owned `Array<T>`.
 //
@@ -3212,10 +3315,33 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     // #1776 rule) and wrap the reference as THAT class. When the implementers
     // are distinct (or none is compiled) no single call is sound: refuse
     // LOUDLY, never miscompile.
+    //
+    // fix-forward #9565 (§13.4, §2.8.4 rule 4, §14.2, v0.360): the
+    // devirtualization is sound only over a CLOSED, COMPLETE implementer set
+    // (`closedEnumerableImplementer`); an open one — an imported or
+    // library-public interface, a record / enum / choice or generic
+    // implementer — keeps the base's loud refusal, with the reason.
     const sema::TypeSymbol* wrapTs = recvTy->declaration;
     if (wrapTs->kind == ast::TypeDeclKind::Interface) {
         bool ambiguous = false;
-        sema::MethodSymbol* ge = uniqueEnumerableImplementer(wrapTs, ambiguous);
+        std::string openWhy;
+        sema::MethodSymbol* ge =
+            closedEnumerableImplementer(wrapTs, ambiguous, openWhy);
+        if (!openWhy.empty()) {
+            ctx_.diagnostics().report(
+                Severity::Error, recvExpr.span.begin,
+                std::string("the stdlib §5 operator over a value of the user "
+                            "interface `") +
+                    std::string(wrapTs->name) +
+                    "` cannot be lowered: the builtin `IEnumerable<T>` "
+                    "carries no itable dispatch slot, so the compiler "
+                    "devirtualizes to the one implementing class only when "
+                    "the implementer set is closed in this compilation, and " +
+                    openWhy +
+                    " (spec §26.5 step 2; stdlib §5 / §4.12, v0.360); call "
+                    "the operator on a concrete class");
+            return nullptr;
+        }
         if (!ge || !ge->parent) {
             ctx_.diagnostics().report(
                 Severity::Error, recvExpr.span.begin,

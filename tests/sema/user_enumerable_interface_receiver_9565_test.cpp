@@ -28,6 +28,7 @@
 
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
@@ -228,4 +229,288 @@ end Program;
         r, "is polymorphic: its implementing classes define distinct "
            "`GetEnumerator` methods"));
     BEZEL_EXPECT_FALSE(bezel::test::diagnosticMessageContains(r, "internal:"));
+}
+
+// ── fix-forward #9565: the devirtualization is sound only over a CLOSED,
+// COMPLETE implementer set (review r43-rev-c239-9565, refutation 1).
+//
+// The first fix devirtualized every interface receiver through the `for`-in
+// path's unique-implementer scan, which sees CLASS symbols only. Each shape
+// below is one the scan cannot close; c58dd07b4 compiled every one of them
+// and MISCOMPILED it (MEASURED by the reviewer: 4 instead of 7, 4 instead of
+// 9, an ASan heap-buffer-overflow). The base refused them; they stay refused,
+// now with the reason. RED on c58dd07b4: the program compiles and runs.
+
+namespace {
+
+const char* kOpenRefusal =
+    "cannot be lowered: the builtin `IEnumerable<T>` carries no itable "
+    "dispatch slot, so the compiler devirtualizes to the one implementing "
+    "class only when the implementer set is closed in this compilation";
+
+// An enumerator yielding 1..n, shared by the shapes below.
+const char* kCountingEn = R"BZL(
+public class En: IEnumerator<int>
+  private _i: int := 0;
+  private _n: int;
+  public constructor(n: int) _n := n; end constructor;
+  public method MoveNext(): bool
+    if _i >= _n then return false; end;
+    _i := _i + 1;
+    return true;
+  end MoveNext;
+  public property Current: int => _i;
+end En;
+)BZL";
+
+}  // namespace
+
+// A RECORD implementer beside a class one (spec §14.2: a record may implement
+// an interface; §8.6: its value behind `IMine` is a box). c58dd07b4 drove the
+// record box through `Src.GetEnumerator` and printed 4 for `R(7)`.
+BEZEL_TEST(user_enumerable_interface_receiver_9565,
+           record_implementer_beside_a_class_is_refused_not_devirtualized) {
+    auto r = runAot(std::string(R"BZL(
+module P9565r;
+import System;
+import System.Collections;
+public interface IMine: IEnumerable<int>
+end IMine;
+)BZL") + kCountingEn + R"BZL(
+public class Src: IMine
+  public constructor() end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new En(4);
+  end GetEnumerator;
+end Src;
+public record R(K: int): IMine
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new En(K);
+  end GetEnumerator;
+end R;
+public class Program
+  public static method Report(s: IMine)
+    Console.WriteLine(s.Count());
+  end Report;
+  public static method Main(): int
+    using var a: IMine := new Src();
+    Report(a);
+    var r := new R(7);
+    Report(r);
+    return 0;
+  end Main;
+end Program;
+)BZL");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kOpenRefusal));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "the record `R` implements `IMine`"));
+    BEZEL_EXPECT_FALSE(bezel::test::diagnosticMessageContains(r, "internal:"));
+}
+
+// A GENERIC implementer used at three type arguments (spec §14.1, §2.8.3
+// rule 4: one layout per instantiation). c58dd07b4 wrapped every instance
+// with ONE layout: ASan heap-buffer-overflow.
+BEZEL_TEST(user_enumerable_interface_receiver_9565,
+           generic_implementer_is_refused_not_devirtualized) {
+    auto r = runAot(std::string(R"BZL(
+module P9565g;
+import System;
+import System.Collections;
+public interface IMine: IEnumerable<int>
+end IMine;
+)BZL") + kCountingEn + R"BZL(
+public class Gen<T>: IMine
+  private _v: T;
+  private _n: int;
+  public constructor(v: T, n: int) _v := v; _n := n; end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new En(_n);
+  end GetEnumerator;
+end Gen;
+public class Program
+  public static method Report(s: IMine)
+    Console.WriteLine(s.Count());
+  end Report;
+  public static method Main(): int
+    using var a: IMine := new Gen<bool>(true, 3);
+    Report(a);
+    using var b: IMine := new Gen<string>("abc", 5);
+    Report(b);
+    using var c: IMine := new Gen<long>(7L, 6);
+    Report(c);
+    return 0;
+  end Main;
+end Program;
+)BZL");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kOpenRefusal));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "the class `Gen` is generic and implements `IMine`"));
+    BEZEL_EXPECT_FALSE(bezel::test::diagnosticMessageContains(r, "internal:"));
+}
+
+// A DOWNSTREAM-module implementer. Library `L9565` (a library build, §2.8.4
+// rule 1) declares the PUBLIC `IMine` and calls `s.Count()`; the executable
+// implements `IMine` itself with `ESrc(9)`. §13.1: a `public` interface is
+// visible to "anyone who can see the enclosing context", so the library's
+// compilation cannot see every implementer. c58dd07b4 devirtualized the
+// library's call to `LSrc` and printed 4 for `ESrc(9)`. The refusal is in the
+// LIBRARY's compile.
+BEZEL_TEST(user_enumerable_interface_receiver_9565,
+           public_interface_in_a_library_build_is_refused_not_devirtualized) {
+    std::vector<bezel::test::ModuleSource> mods;
+    mods.push_back({"L9565", std::string(R"BZL(
+module L9565;
+import System;
+import System.Collections;
+public interface IMine: IEnumerable<int>
+end IMine;
+)BZL") + kCountingEn + R"BZL(
+public class LSrc: IMine
+  public constructor() end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new En(4);
+  end GetEnumerator;
+end LSrc;
+public class Api
+  public static method Total(s: IMine): int
+    return s.Count();
+  end Total;
+end Api;
+)BZL"});
+    mods.push_back({"M9565", R"BZL(
+module M9565;
+import System;
+import System.Collections;
+import L9565;
+public class ESrc: IMine
+  private _k: int;
+  public constructor(k: int) _k := k; end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new En(_k);
+  end GetEnumerator;
+end ESrc;
+public class Program
+  public static method Main(): int
+    using var e: IMine := new ESrc(9);
+    Console.WriteLine(Api.Total(e));
+    return 0;
+  end Main;
+end Program;
+)BZL"});
+    auto r = bezel::test::runAotModules(mods, "M9565");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "dependency module \"L9565\""));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kOpenRefusal));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "`IMine` is `public` in a library build, so a downstream module "
+           "may implement it"));
+}
+
+// An IMPORTED interface whose library holds an INTERNAL implementer the
+// importer cannot see (§13.1: `internal` is "code in the same module"). The
+// executable's `Api.Hidden().Count()` is refused in the EXECUTABLE's compile.
+BEZEL_TEST(user_enumerable_interface_receiver_9565,
+           imported_interface_receiver_is_refused_not_devirtualized) {
+    std::vector<bezel::test::ModuleSource> mods;
+    mods.push_back({"L9565i", std::string(R"BZL(
+module L9565i;
+import System;
+import System.Collections;
+public interface IMine: IEnumerable<int>
+end IMine;
+)BZL") + kCountingEn + R"BZL(
+public class LSrc: IMine
+  public constructor() end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new En(4);
+  end GetEnumerator;
+end LSrc;
+class LHidden: IMine
+  public constructor() end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new En(9);
+  end GetEnumerator;
+end LHidden;
+public class Api
+  public static method Hidden(): owned IMine
+    return new LHidden();
+  end Hidden;
+end Api;
+)BZL"});
+    mods.push_back({"M9565i", R"BZL(
+module M9565i;
+import System;
+import System.Collections;
+import L9565i;
+public class Program
+  public static method Main(): int
+    using var h: IMine := Api.Hidden();
+    Console.WriteLine(h.Count());
+    return 0;
+  end Main;
+end Program;
+)BZL"});
+    auto r = bezel::test::runAotModules(mods, "M9565i");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "entry module \"M9565i\""));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kOpenRefusal));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "`IMine` is declared in another module (`L9565i`)"));
+}
+
+// BOUNDARY CONTROL (green on c58dd07b4, RED on the base r30-c1 which refused
+// every interface receiver): an INTERNAL interface in a LIBRARY build is
+// closed by §13.4 ("`internal` access is closed by that compilation") and
+// §13.7 (its implementers are at least as restricted), so the library's own
+// `s.Count()` is still devirtualized — the closure test does not over-refuse
+// the library shape it can prove. 200x (leak-checked under the forced-ASan
+// sweep).
+BEZEL_TEST(user_enumerable_interface_receiver_9565,
+           internal_interface_in_a_library_build_is_still_devirtualized) {
+    std::vector<bezel::test::ModuleSource> mods;
+    mods.push_back({"L9565c", std::string(R"BZL(
+module L9565c;
+import System;
+import System.Collections;
+interface IMine: IEnumerable<int>
+end IMine;
+)BZL") + kCountingEn + R"BZL(
+class LSrc: IMine
+  public constructor() end constructor;
+  public method GetEnumerator(): owned IEnumerator<int>
+    return new En(4);
+  end GetEnumerator;
+end LSrc;
+public class Api
+  public static method Total(): int
+    var acc := 0;
+    for var i in 0..<200 do
+      using var s: IMine := new LSrc();
+      acc := acc + s.Count() + s.Sum();
+    end for;
+    return acc;
+  end Total;
+end Api;
+)BZL"});
+    mods.push_back({"M9565c", R"BZL(
+module M9565c;
+import System;
+import L9565c;
+public class Program
+  public static method Main(): int
+    Console.WriteLine(Api.Total());
+    return 0;
+  end Main;
+end Program;
+)BZL"});
+    auto r = bezel::test::runAotModules(mods, "M9565c");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "2800\n");
 }

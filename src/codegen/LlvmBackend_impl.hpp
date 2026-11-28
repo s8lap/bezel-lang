@@ -31216,8 +31216,39 @@ private:
     // MethodSymbol (its `parent` is the class). Null with `ambiguous` false
     // when no compiled class implements `iface`; null with `ambiguous` true
     // when the implementers' `GetEnumerator` methods are distinct.
+    //
+    // CAVEAT (#9813): "necessarily an instance of that class" holds only when
+    // the scanned set IS every implementer. This scan sees CLASS symbols only,
+    // so a record / enum / choice implementer, a generic implementer, and an
+    // implementer in a downstream module escape it. The `for`-in path still
+    // uses it as-is (#9813); the §5 operators use the closed-world variant
+    // below.
     sema::MethodSymbol* uniqueEnumerableImplementer(
         const sema::TypeSymbol* iface, bool& ambiguous);
+
+    // fix-forward #9565 (spec §26.5 step 2; §13.1, §13.4, §13.7, §2.8.4 rule
+    // 4, §14.2; stdlib §5, v0.360): `uniqueEnumerableImplementer`, answered
+    // ONLY when the implementer set of `iface` is provably CLOSED and COMPLETE
+    // in this compilation, so that the devirtualized call is the one runtime
+    // dispatch would make:
+    //   * `iface` is declared in THIS compilation (not imported: an imported
+    //     interface may have implementers in its own module's compilation that
+    //     are invisible here, internal ones included);
+    //   * in a LIBRARY build, `iface` (and every interface extending it, and
+    //     every class implementing it) is not `public` / `protected`: §13.1
+    //     `internal` is "code in the same module" and §13.4 closes it by the
+    //     module's one compilation, so no downstream module can implement it.
+    //     In an EXECUTABLE build nothing can implement it downstream at all:
+    //     §2.8.4 rule 4, "Dependency artifacts are library-kind";
+    //   * no RECORD, ENUM or CHOICE implements it (their values are boxes, not
+    //     instances of an implementing class — §8.6, §14.2);
+    //   * no GENERIC class implements it, and the shared `GetEnumerator` is not
+    //     declared on a generic class (each instantiation has its own layout —
+    //     §14.1, §2.8.3 rule 4).
+    // Otherwise returns null with `openWhy` set to the reason (for the loud
+    // refusal); `ambiguous` keeps `uniqueEnumerableImplementer`'s meaning.
+    sema::MethodSymbol* closedEnumerableImplementer(
+        const sema::TypeSymbol* iface, bool& ambiguous, std::string& openWhy);
 
     // stdlib §5: lower a deferred LINQ operator call (Where/Select/Take/Skip/
     // Distinct/OrderBy[Descending]) or ToArray. Operators return a lazy
