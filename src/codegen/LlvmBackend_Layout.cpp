@@ -7353,8 +7353,16 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
     const bool inlinedParamInBodyLoop =
         !smStateStruct_ && inlinedParamBindStore(slot, &inlinedBindDepth) &&
         loopStack_.size() > inlinedBindDepth;
+    // fix #9737 (§22.4 / §27.5, v0.360): an inline-`out` recipient declared
+    // outside every loop (the caller's `localOutsideEveryLoop`) is one
+    // variable across the loop this capture sits in; its fresh mark
+    // (`noteInlineOutVarSlot`) does not apply here, as it does not for the
+    // declared `var` twin.
+    const bool inlineOutOneVariable = localOutsideEveryLoop &&
+                                      !smStateStruct_ &&
+                                      inlineOutVarSlots_.count(slot);
     if (!freshEachIteration && !inlinedParamInBodyLoop &&
-        loopBodyDeclaredSlots_.count(slot))
+        !inlineOutOneVariable && loopBodyDeclaredSlots_.count(slot))
         freshEachIteration = true;
     if (!freshEachIteration) {
         llvm::BasicBlock* cur = builder_.GetInsertBlock();
@@ -7728,10 +7736,26 @@ void Emitter::redirectSlotToCellHolder(llvm::AllocaInst* slot,
             builder_.SetInsertPoint(gep);
             llvm::Value* addr = cellHolderAddress(holder, slot);
             gep->setOperand(0, addr);
+        } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(u);
+                   cb && inlineOutVarSlots_.count(slot) &&
+                   !(cb->getCalledFunction() &&
+                     cb->getCalledFunction()->isIntrinsic())) {
+            // fix #9737 (§22.3 / §27.5, v0.360): an inline-`out` recipient's
+            // ADDRESS handed to a call before the capture site — a re-passed
+            // `out g` / `ref g` — is a write of the variable's value through
+            // the hidden reference (§22.3 copy-out). On the next pass the
+            // cell is the variable's one storage, so the callee must write
+            // (and release the prior value of) the cell, not the pre-boxing
+            // alloca the closure no longer reads.
+            for (unsigned ai = 0, ae = cb->arg_size(); ai < ae; ++ai) {
+                if (cb->getArgOperand(ai) != slot) continue;
+                builder_.SetInsertPoint(cb);
+                cb->setArgOperand(ai, cellHolderAddress(holder, slot));
+            }
         }
-        // Any other use of the alloca (a call argument, an atomic update) is
-        // left addressing the pre-boxing alloca: it is not a read or a write
-        // of the variable's value that the funnel can carry.
+        // Any other use of the alloca (a call argument of any other local, an
+        // atomic update) is left addressing the pre-boxing alloca: it is not a
+        // read or a write of the variable's value that the funnel can carry.
     }
 }
 

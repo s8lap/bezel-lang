@@ -3367,6 +3367,26 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 dd != declScopeDepth_.end() &&
                 dd->second <= loopStack_.front().scopeDepth;
         }
+        // fix #9737 (§22.4 / §27.5 / §28.9, v0.360): an inline `out var`
+        // recipient declared OUTSIDE every loop of this body is the same ONE
+        // variable as a `var` there (§22.4: "`out var name` declares a new
+        // variable inline"), so a capture inside a loop takes the declared
+        // twin's one-cell choice. `noteInlineOutVarSlot`'s fresh mark is right
+        // for one execution of the declaration; here the capture site runs once
+        // per PASS of a loop the declaration is outside of, and the fresh mode
+        // seeded each pass's new cell from the pre-boxing slot, which a write
+        // through the previous pass's cell (a closure's assignment, a re-passed
+        // `out g` / `ref g`) had left naming a released value.
+        if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
+            !localOutsideEveryLoop && !loopStack_.empty() && !smStateStruct_ &&
+            inlineOutVarSlots_.count(slot)) {
+            auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
+            auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
+            localOutsideEveryLoop =
+                ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
+                dd != declScopeDepth_.end() &&
+                dd->second <= loopStack_.front().scopeDepth;
+        }
         // fix #9004 (§27.5, v0.359): the slot's users as they stand BEFORE the
         // capture's own instructions are emitted — the redirection below acts on
         // exactly these, and the capture's own instructions (the allocation
