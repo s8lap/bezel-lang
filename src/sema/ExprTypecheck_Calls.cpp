@@ -43940,6 +43940,39 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // (§2.7 rule 1: "If it resolves to a *value* (a local, field, or
     // property), the chain is member access"), so `DateTime.Now` on it is the
     // user's own member, not the built-in's clock.
+    // fix #9541 (§3.4, §26.5 rule 2, stdlib §2.5 / §3.1 / §8.1, v0.360): a
+    // TYPE PATH naming an INSTANCE property a built-in head declares
+    // (`DateTime.Year`, `StringBuilder.Length`, `Stopwatch.Elapsed`) names no
+    // static member: a type name supplies no receiver. The builtin registry's
+    // declaration table is the authority — the row exists and its `isStatic`
+    // bit is false — so a real static member (`DateTime.Now`, `TimeSpan.Zero`,
+    // `Encoding.UTF8`, `Environment.NewLine`) is never refused. The head must
+    // be the BUILT-IN class (a user type of the same name has its own surface,
+    // §2.3), not a generic spelling (`Array<int>.Count` has its own arm), and
+    // not the callee of a call (the method arm, #8360, owns that shape). The
+    // diagnostic is the one `Array.Count` already takes.
+    if (&ma != calleeOfCallCtx_ && ma.target) {
+        if (auto* tid = dynamic_cast<const ast::IdentifierExpr*>(
+                ma.target.get())) {
+            auto* tsym = dynamic_cast<const TypeSymbol*>(
+                ctx_.exprSymbol(*ma.target));
+            if (tsym && tid->typeArgs.empty() &&
+                receiverMayReachBuiltinStaticArm(tsym) &&
+                !ctx_.exprType(*ma.target) &&
+                !common::isBareCollectionTypeName(tid->name)) {
+                const common::BuiltinPropertyDecl* d =
+                    common::builtinDeclaredProperty(tid->name, ma.member);
+                if (d && !d->isStatic) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, ma.span.begin,
+                        "'" + std::string(tid->name) +
+                            "' has no static method or property '" +
+                            std::string(ma.member) + "' (\xC2\xA7""3.4)");
+                    return;
+                }
+            }
+        }
+    }
     if (ma.target && receiverMayReachBuiltinStaticArm(ctx_.exprSymbol(*ma.target))) {
         if (auto* did = dynamic_cast<const ast::IdentifierExpr*>(
                 ma.target.get())) {
