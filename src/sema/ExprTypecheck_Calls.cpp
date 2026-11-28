@@ -1519,6 +1519,21 @@ bool ExprTC::linqNoSelectorEnumNotComparable(const ast::CallExpr& ce,
         return true;
     }
     if (enumSelfComparable(elem)) return false;
+    // fix #9520 (stdlib §5.1, v0.360): the NULLABLE pair `MinOrNull()` /
+    // `MaxOrNull()` sits in the SAME `where T: IComparable<T>` block, so it
+    // reads this same gate. It has NO selector overload (§5.1: "compose
+    // Select(selector).MinOrNull()"), so its remedy names that composition.
+    if (m == "MinOrNull" || m == "MaxOrNull") {
+        ctx_.diagnostics().report(
+            Severity::Error, ce.span.begin,
+            std::string(m) +
+                "() requires the element type to implement IComparable<T> "
+                "(stdlib §5.1 / §14.2 / #1198 / #9520); " +
+                std::string(elem->declaration->name) +
+                " does not implement IComparable<T>. Use "
+                "Select(selector).MinOrNull() / MaxOrNull() instead.");
+        return true;
+    }
     ctx_.diagnostics().report(
         Severity::Error, ce.span.begin,
         std::string(m) +
@@ -16678,16 +16693,19 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                        : NoSelCmp::Refused;
                         }
                         // fix #9471 (spec §14.2 *Interface conformance* rule 4
-                        // / §10.5, v0.360): an ENUM element is NOT decided
-                        // here either — the ENUM's own refusal is its own
-                        // gate (`linqNoSelectorEnumNotComparable`), which the
-                        // concrete-collection arm reads too, so the three
-                        // receiver families answer the enum in ONE voice. A
-                        // CONFORMING enum keeps the pre-existing result type
-                        // (the `int` default) exactly as #9443 left it: that
-                        // fix made the ORDER the enum's own `CompareTo`, and
-                        // the no-selector form's result type is a separate
-                        // question (filed separately).
+                        // / §10.5, v0.360): the ENUM's REFUSAL is its own
+                        // gate (`linqNoSelectorEnumNotComparable`, read before
+                        // this helper by every receiver family), so an enum
+                        // that states no order never arrives here.
+                        //
+                        // fix #9521 (stdlib §5.1 `Min(): T`, v0.360): a
+                        // CONFORMING enum (`enumSelfComparable`) satisfies the
+                        // constraint, so the result is the ELEMENT type — the
+                        // verdict the concrete-collection arm reads too. A
+                        // NULLABLE enum is not decided here.
+                        if (k == ast::TypeDeclKind::Enum &&
+                            enumSelfComparable(elem))
+                            return NoSelCmp::Element;
                         return NoSelCmp::Undecided;
                     }
                     // A `string` element: stdlib §9.6 declares
@@ -17136,6 +17154,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 ast::TypeDeclKind::Record)
                             implIComp =
                                 userRecordComparableAtInstance(srcElem);
+                        // fix #9520 (stdlib §5.1, spec §14.2 *Interface
+                        // conformance* rule 4 / §10.5, v0.360): an ENUM
+                        // element that states no order does not satisfy the
+                        // SAME `where T: IComparable<T>` block the plain
+                        // `Min()`/`Max()` is refused under (#9471).
+                        if (linqNoSelectorEnumNotComparable(ce, m, srcElem))
+                            return;
                         if (!implIComp) {
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
@@ -17462,6 +17487,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         ctx_.diagnostics().report(
                             Severity::Error, ce.span.begin,
                             noSelectorNotComparableMsg(m, srcElem2));
+                    // fix #9520 (stdlib §5.1, spec §14.2 *Interface
+                    // conformance* rule 4 / §10.5, v0.360): the vtable-backed
+                    // twin of the lazy and concrete arms' gate for the
+                    // NULLABLE pair — an ENUM element that states no order
+                    // does not satisfy the `where T: IComparable<T>` block
+                    // `MinOrNull()` / `MaxOrNull()` sit in. A conforming
+                    // element falls through to the arms below unchanged.
+                    else if ((m == "MinOrNull" || m == "MaxOrNull") &&
+                             ce.args.empty() &&
+                             linqNoSelectorEnumNotComparable(ce, m, srcElem2))
+                        return;
                     else if (m == "Min" || m == "Max") {
                         // fix #9471 (stdlib §5, spec §14.2 *Interface
                         // conformance* rule 4 / §10.5, v0.360): the SELECTOR
@@ -18592,19 +18628,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             // the `Math` arm, and the same split #8049 drew for
                             // the collection `Min()`/`Max()` arm).
                             //
-                            // ⚠ AN ENUM ELEMENT IS NOT TOUCHED HERE. §14.2's
-                            // conformance rule admits "records and ENUMS
-                            // implementing it", so an enum that lists
-                            // `IComparable<Self>` in its inheritance clause is
-                            // comparable too — but an enum is stored as its
-                            // UNDERLYING INTEGER, so the ordering must be the
-                            // enum's own `CompareTo` (not its ordinal), and
-                            // that dispatch is a separate change. An enum
-                            // element therefore keeps the pre-existing result
-                            // type and behaviour (the `int` default below);
-                            // `Array<Color>.Min()` COMPILES and computes the
-                            // minimum today, and this change must not newly
-                            // refuse a program that works.
+                            // ⚠ AN ENUM ELEMENT IS NOT TOUCHED BY THIS #8092
+                            // CHANGE: §14.2's conformance rule admits "records
+                            // and ENUMS implementing it", and an enum is
+                            // stored as its UNDERLYING INTEGER, so its order
+                            // is the enum's own `CompareTo` (#9443), decided in
+                            // codegen. Its RESULT TYPE is #9521's, typed below
+                            // (`enumComparableElem`), and the enum that states
+                            // no order is #9471's refusal.
                             const bool builtinValueRecordElem =
                                 elem && !elem->nullable &&
                                 !mathOrderedTimeValueHead(elem).empty();
@@ -18861,9 +18892,25 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                         m, elem->headName()));
                                 return;
                             }
+                            // fix #9521 (stdlib §5.1, spec §14.2 *Interface
+                            // conformance* rule 4 / §10.5, v0.360): an ENUM
+                            // element that conforms to `IComparable<Self>`
+                            // (lists it and declares `CompareTo`) satisfies
+                            // §5.1's `where T: IComparable<T>`, so the
+                            // no-selector `Min(): T` / `Max(): T` is typed
+                            // the ELEMENT type — not the `int` default, which
+                            // lost the enum's identity (`mn = E.C` refused,
+                            // `switch mn` unwritable). The enum that states
+                            // no order was refused above (#9471), and a
+                            // NULLABLE enum is not decided here
+                            // (`enumSelfComparable` answers only the
+                            // non-nullable enum).
+                            const bool enumComparableElem =
+                                enumSelfComparable(elem);
                             const bool comparableElem =
                                 ptrComparableElem || builtinValueRecordElem ||
-                                userRecordComparable || builtinGuidElem;
+                                userRecordComparable || builtinGuidElem ||
+                                enumComparableElem;
                             if ((m == "Min" || m == "Max") && ce.args.empty() &&
                                 comparableElem) {
                                 // per §5.1 / §14.2 (#1198): enforce the
@@ -18935,7 +18982,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     elem->declaration &&
                                     !builtinValueRecordElem &&
                                     !builtinGuidElem &&
-                                    !userRecordComparable)
+                                    !userRecordComparable &&
+                                    !enumComparableElem)
                                     implIComp = classOrIfaceComparableAtInstance(
                                         elem);
                                 if (!implIComp) {
@@ -20165,6 +20213,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     ast::TypeDeclKind::Record)
                                 implIComp =
                                     userRecordComparableAtInstance(elem);
+                            // fix #9520 (stdlib §5.1, spec §14.2 *Interface
+                            // conformance* rule 4 / §10.5, v0.360): an ENUM
+                            // element that states no order does not satisfy
+                            // the SAME `where T: IComparable<T>` block the
+                            // plain `Min()`/`Max()` is refused under (#9471).
+                            if (linqNoSelectorEnumNotComparable(ce, m, elem))
+                                return;
                             if (!implIComp) {
                                 ctx_.diagnostics().report(
                                     Severity::Error, ce.span.begin,
