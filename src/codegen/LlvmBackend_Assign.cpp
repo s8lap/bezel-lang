@@ -17659,6 +17659,202 @@ const sema::TypeSymbol* Emitter::returnedEnumeratorClass(
     return nullptr;
 }
 
+// fix #9858 (stdlib §5, §29.11, spec §14.2, v0.360): the SET of classes the
+// object a user source's `GetEnumerator` returns can be an instance of.
+//
+// #9841 reads ONE class off the return expressions, which is exact only when
+// there is one: `if b then return new EnB(); end; return new EnA();` names two,
+// `return new EnSub();` names a subclass whose `MoveNext` is inherited (the
+// structural check sees no `MoveNext` member and the scan guesses), and
+// `return _s.GetEnumerator();`, an `IEnumerator<T>`-typed local, an imported
+// body or a dispatched `GetEnumerator` name none. Each guess drives the wrong
+// class's `MoveNext` / `Current` whenever another enumerator class exists in
+// the program (MEASURED on the issue's probes: 30 where 6 is expected, an IR
+// verification failure for a delegating source with an `IEnumerator<string>`
+// class in scope). §5's terminals call the `MoveNext` / `Current` of the
+// object `GetEnumerator` returned, so the answer is a run-time one: this set
+// lists every candidate, and `emitEnumeratorClassSwitch` picks the one the
+// object is.
+//
+// A candidate is a class whose own or inherited `MoveNext` exists and whose
+// `Current` lowers to `elemTy`. Returned classes contribute themselves and
+// their subclasses; an opaque return contributes every candidate in scope
+// (local and imported). The set is EMPTY, and the caller keeps its own
+// resolution, wherever run-time identity cannot be read off the type
+// descriptor: a generic class anywhere in a candidate's chain (its instances
+// carry a per-instantiation descriptor), a generic source, a `yield` body (the
+// §29.11 generator path), or a candidate without a descriptor global.
+std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
+    const sema::MethodSymbol* getEnumSym, const ast::MethodDecl* md,
+    const sema::TypeSymbol* srcTs, llvm::Type* elemTy) {
+    std::vector<const sema::TypeSymbol*> out;
+    if (!getEnumSym || !srcTs || !elemTy) return out;
+    if (!srcTs->genericParams.empty()) return out;
+    if (getEnumSym->parent && !getEnumSym->parent->genericParams.empty())
+        return out;
+    if (md && md->bodyKind == ast::MethodBodyKind::Block &&
+        containsYield(md->stmts))
+        return out;
+    auto currentTy = [&](const sema::TypeSymbol* c) -> llvm::Type* {
+        if (sema::MethodSymbol* ms = findMethodByName(c, "Current")) {
+            auto it = methodFns_.find(ms);
+            return it != methodFns_.end() ? it->second->getReturnType() : nullptr;
+        }
+        sema::PropertySymbol* ps = classPropertyByName(c, "Current");
+        if (!ps) return nullptr;
+        if (const ast::PropertyDecl* pd = propertyDeclOf(ps))
+            return pd->type ? lowerType(pd->type.get()) : nullptr;
+        auto it = importedPropGetterFns_.find(ps);
+        return it != importedPropGetterFns_.end() ? it->second->getReturnType()
+                                                  : nullptr;
+    };
+    auto qualifies = [&](const sema::TypeSymbol* c) {
+        return c && c->kind == ast::TypeDeclKind::Class &&
+               findMethodByName(c, "MoveNext") && currentTy(c) == elemTy;
+    };
+    std::vector<const sema::TypeSymbol*> classes;
+    for (const auto& sym : ctx_.symbols())
+        if (auto* t = dynamic_cast<const sema::TypeSymbol*>(sym.get()))
+            if (t->kind == ast::TypeDeclKind::Class) classes.push_back(t);
+    for (const sema::Symbol* sym : ctx_.importedSymbols())
+        if (auto* t = dynamic_cast<const sema::TypeSymbol*>(sym))
+            if (t->kind == ast::TypeDeclKind::Class) classes.push_back(t);
+    auto derivesFrom = [&](const sema::TypeSymbol* c, const sema::TypeSymbol* r) {
+        std::set<const sema::TypeSymbol*> seen;
+        for (const sema::TypeSymbol* t = c; t && seen.insert(t).second;
+             t = baseClassOf(t))
+            if (t == r) return true;
+        return false;
+    };
+    // A dispatched `GetEnumerator` may run an override's body, not this one.
+    bool open = !md;
+    if (md)
+        for (auto mod : md->modifiers)
+            if (mod == "virtual" || mod == "override" || mod == "abstract")
+                open = true;
+    std::vector<const sema::TypeSymbol*> roots;
+    if (md) {
+        std::vector<const ast::Expr*> returned;
+        std::function<void(const std::vector<std::unique_ptr<ast::Stmt>>&)> walk;
+        std::function<void(const ast::Stmt*)> walkOne;
+        walkOne = [&](const ast::Stmt* st) {
+            if (!st) return;
+            if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(st)) {
+                if (rs->value) returned.push_back(rs->value.get());
+            } else if (auto* ifs = dynamic_cast<const ast::IfStmt*>(st)) {
+                walk(ifs->ifBranch.body);
+                for (const auto& el : ifs->elifBranches) walk(el.body);
+                if (ifs->hasElse) walk(ifs->elseBody);
+            } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st)) {
+                walk(ws->body);
+            } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(st)) {
+                walk(fs->body);
+            } else if (auto* db = dynamic_cast<const ast::DoEndBlock*>(st)) {
+                walk(db->body);
+            } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st)) {
+                walk(ts->body);
+                for (const auto& arm : ts->catches) walkOne(arm.body.get());
+                walk(ts->finallyBody);
+            } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st)) {
+                for (const auto& arm : cs->arms) walk(arm.stmts);
+            }
+        };
+        walk = [&](const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+            for (const auto& st : stmts) walkOne(st.get());
+        };
+        if (md->bodyKind == ast::MethodBodyKind::Expression && md->exprBody)
+            returned.push_back(md->exprBody.get());
+        else if (md->bodyKind == ast::MethodBodyKind::Block)
+            walk(md->stmts);
+        if (returned.empty()) return out;
+        for (const ast::Expr* e : returned) {
+            const sema::TypeRef* t = ctx_.exprType(*e);
+            auto* cls = (t && t->kind == sema::TypeRef::Kind::Named)
+                ? dynamic_cast<const sema::TypeSymbol*>(t->declaration)
+                : nullptr;
+            if (!cls || cls->kind != ast::TypeDeclKind::Class) {
+                open = true;  // names no class: any candidate may come back
+                continue;
+            }
+            // A generic returned class has no single descriptor to test.
+            if (!cls->genericParams.empty() ||
+                (t && !t->genericArgs.empty()))
+                return out;
+            if (std::find(roots.begin(), roots.end(), cls) == roots.end())
+                roots.push_back(cls);
+        }
+    }
+    for (const sema::TypeSymbol* c : classes) {
+        // An open set cannot list the instances of a generic enumerator
+        // class (one descriptor per instantiation): give no set at all.
+        if (open && !c->genericParams.empty() && findMethodByName(c, "MoveNext"))
+            return {};
+        bool reach = open;
+        for (const sema::TypeSymbol* r : roots)
+            if (!reach && derivesFrom(c, r)) reach = true;
+        if (!reach || !qualifies(c)) continue;
+        if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
+    }
+    std::set<const sema::TypeSymbol*> seen;
+    for (const sema::TypeSymbol* c : out) {
+        if (c == srcTs || !descArray_.count(c)) return {};
+        for (const sema::TypeSymbol* t = c; t && seen.insert(t).second;
+             t = baseClassOf(t))
+            if (!t->genericParams.empty()) return {};
+        seen.clear();
+    }
+    return out;
+}
+
+// fix #9858: the `Current` getter function of enumerator class `cls`, by the
+// same three spellings `wrapUserClassAsIEnumerable` resolves for its single
+// class (method, local property accessor, imported `$propget` stub).
+llvm::Function* Emitter::enumeratorCurrentFn(const sema::TypeSymbol* cls) {
+    if (sema::MethodSymbol* ms = findMethodByName(cls, "Current")) {
+        auto it = methodFns_.find(ms);
+        return it != methodFns_.end() ? it->second : nullptr;
+    }
+    sema::PropertySymbol* ps = classPropertyByName(cls, "Current");
+    if (!ps) return nullptr;
+    if (const ast::PropertyDecl* pd = propertyDeclOf(ps)) {
+        if (const ast::PropertyAccessor* acc = blockGetterOf(ps))
+            return ensurePropertyBlockGetter(pd, acc, /*ps=*/nullptr,
+                                             /*psKey=*/ps,
+                                             /*mintReaderRef=*/true);
+        if (const ast::Expr* ge = computedGetterOf(ps)) {
+            llvm::Type* rt = pd->type ? lowerType(pd->type.get()) : nullptr;
+            return rt ? ensureExprGetterThunk(ps, ge, rt) : nullptr;
+        }
+        return nullptr;
+    }
+    auto it = importedPropGetterFns_.find(ps);
+    return it != importedPropGetterFns_.end() ? it->second : nullptr;
+}
+
+// fix #9858: the run-time half. A class instance's vtable slot 0 is its own
+// type descriptor (`td$C`, the descArray_ entry; an imported class's is the
+// external declaration of the exporter's), so comparing it against each
+// candidate's descriptor names the exact class. Called only on a value that is
+// not in §29.11 iterator-vtable format (the `$ad` family / `useOwnVtable`
+// branch has taken those) and is not null.
+void Emitter::emitEnumeratorClassSwitch(
+    llvm::IRBuilder<>& b, llvm::Value* obj,
+    const std::vector<const sema::TypeSymbol*>& arms,
+    const std::vector<llvm::BasicBlock*>& armBBs, llvm::BasicBlock* defaultBB) {
+    llvm::Function* fn = b.GetInsertBlock()->getParent();
+    llvm::Value* vt = b.CreateLoad(ptrTy(), obj, "enumcls.vt");
+    llvm::Value* td = b.CreateLoad(ptrTy(), vt, "enumcls.td");
+    for (std::size_t i = 0; i < arms.size(); ++i) {
+        llvm::BasicBlock* next =
+            (i + 1 < arms.size())
+                ? llvm::BasicBlock::Create(llvm_, "enumcls.next", fn)
+                : defaultBB;
+        llvm::Value* is = b.CreateICmpEQ(td, descArray_.at(arms[i]), "enumcls.is");
+        b.CreateCondBr(is, armBBs[i], next);
+        if (next != defaultBB) b.SetInsertPoint(next);
+    }
+}
+
 // §29.2 (#552): wrap a user class instance (implementing IEnumerable<T>) in a
 // type-specific, vtable-backed enumerator whose MoveNext/Current/Dispose
 // delegate to the enumerator class returned by GetEnumerator().  Layout:
@@ -17703,6 +17899,9 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     if (!enumTyRef) return src;
     auto* enumTs = (enumTyRef->kind == sema::TypeRef::Kind::Named)
                    ? enumTyRef->declaration : nullptr;
+    // fix #9858: two or more classes the returned object can be (see
+    // `possibleEnumeratorClasses`); empty when `enumTs` is exact.
+    std::vector<const sema::TypeSymbol*> mcArms;
     if (!enumTs) {
         // GetEnumerator() declares return type as builtin IEnumerator<T> (the
         // ONLY spelling admissible for an interface implementation — §11.2/§12.1
@@ -17745,8 +17944,22 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             }
             return hasMN && hasCur;
         };
+        // fix #9858: the element type the candidates' `Current` must lower
+        // to (the same value step 4 below computes).
+        llvm::Type* candElemTy = ptrTy();
+        if (iEnumTy && !iEnumTy->genericArgs.empty() && iEnumTy->genericArgs[0])
+            candElemTy = lowerTypeRef(iEnumTy->genericArgs[0]);
+        std::vector<const sema::TypeSymbol*> cands;
+        if (!structurallyIsEnumerator(srcTs))
+            cands = possibleEnumeratorClasses(getEnumSym, getEnumDecl, srcTs,
+                                              candElemTy);
         if (structurallyIsEnumerator(srcTs)) {
             enumTs = const_cast<sema::TypeSymbol*>(srcTs);
+        } else if (!cands.empty()) {
+            // fix #9858: every class the returned object can be. One is
+            // driven directly; two or more are told apart at run time.
+            enumTs = const_cast<sema::TypeSymbol*>(cands[0]);
+            if (cands.size() > 1) mcArms = std::move(cands);
         } else if (auto* rc = returnedEnumeratorClass(getEnumDecl,
                                                       structurallyIsEnumerator)) {
             // fix #9841: the class `GetEnumerator` returns, not a guess.
@@ -18190,9 +18403,34 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // class (a class has exactly one `GetEnumerator`, and its generator is
     // that method's own state machine), so the key stays unique per source
     // class exactly as the class-pair key does.
+    //
+    // fix #9858: with two or more candidate classes the pair's second half is
+    // the fixed marker "mc": the candidate set is a function of the source
+    // class's `GetEnumerator` and its element type, so it too is unique per
+    // source class.
+    std::vector<llvm::Function*> mcMoveNextFns, mcCurrentFns;
+    for (const sema::TypeSymbol* arm : mcArms) {
+        llvm::Function* mn = nullptr;
+        if (sema::MethodSymbol* ms = findMethodByName(arm, "MoveNext")) {
+            auto it = methodFns_.find(ms);
+            if (it != methodFns_.end()) mn = it->second;
+        }
+        llvm::Function* cur = enumeratorCurrentFn(arm);
+        if (!mn || !cur) {
+            // A candidate this wrapper cannot call: keep the single class.
+            mcArms.clear();
+            mcMoveNextFns.clear();
+            mcCurrentFns.clear();
+            break;
+        }
+        mcMoveNextFns.push_back(mn);
+        mcCurrentFns.push_back(cur);
+    }
+    const bool multiClass = !mcArms.empty();
     std::string key = std::string(srcTs->name) + "$" +
-                      (enumTs ? std::string(enumTs->name)
-                              : std::string("yieldgen"));
+                      (multiClass ? std::string("mc")
+                       : enumTs   ? std::string(enumTs->name)
+                                  : std::string("yieldgen"));
     std::string stName = "userenumenum." + key;
     auto* stTy = llvm::StructType::getTypeByName(llvm_, stName);
     if (!stTy)
@@ -18361,7 +18599,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             // that consumes this value.
             llvm::Value* ownsF = b.CreateStructGEP(stTy, self, 3);
             llvm::Value* ownsSrcVal = b.CreateLoad(b.getInt1Ty(), ownsF);
-            if (enumDisposeFn) {
+            if (enumDisposeFn && !multiClass) {
                 if (srcIsOwnEnumerator) {
                     // srcDisposeFn == enumDisposeFn here; dispatch on srcObj so the
                     // Dispose layout assumption is satisfied regardless of what
@@ -18434,6 +18672,17 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                     // not. #6382 gates the OTHER arm only.
                     callPublicDispose(b, enumDisposeFn, enumSpecUsed, enumPtr);
                 }
+            } else if (multiClass) {
+                // fix #9858: slot 1 is an instance of one of several classes;
+                // its own class vtable carries its public Dispose in slot 2.
+                auto* dispBB = llvm::BasicBlock::Create(llvm_, "wrapdispose.mc", f);
+                auto* afterBB =
+                    llvm::BasicBlock::Create(llvm_, "wrapdispose.mcafter", f);
+                b.CreateCondBr(b.CreateIsNotNull(enumPtr), dispBB, afterBB);
+                b.SetInsertPoint(dispBB);
+                callPublicDispose(b, nullptr, /*viaVtable=*/true, enumPtr);
+                b.CreateBr(afterBB);
+                b.SetInsertPoint(afterBB);
             }
             auto* freeFnCallee = module_->getOrInsertFunction(
                 "free", llvm::FunctionType::get(
@@ -18504,12 +18753,36 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             llvm::Value* self = f->arg_begin();
             llvm::Value* enumF = b.CreateStructGEP(stTy, self, 1);
             llvm::Value* enumPtr = b.CreateLoad(ptrTy(), enumF);
-            llvm::Value* r = b.CreateCall(moveNextFn->getFunctionType(),
-                                          moveNextFn, {enumPtr});
-            // Ensure i1 return regardless of MoveNext's declared LLVM type.
-            if (r->getType() != b.getInt1Ty())
-                r = b.CreateTrunc(r, b.getInt1Ty());
-            b.CreateRet(r);
+            auto callMoveNext = [&](llvm::Function* mn) {
+                llvm::Value* r = b.CreateCall(mn->getFunctionType(), mn,
+                                              {enumPtr});
+                // Ensure i1 return regardless of MoveNext's declared LLVM type.
+                if (r->getType() != b.getInt1Ty())
+                    r = b.CreateTrunc(r, b.getInt1Ty());
+                b.CreateRet(r);
+            };
+            if (!multiClass) {
+                callMoveNext(moveNextFn);
+                return;
+            }
+            // fix #9858: the MoveNext of the class the object IS.
+            auto* liveBB = llvm::BasicBlock::Create(llvm_, "wrapmn.mc", f);
+            auto* deadBB = llvm::BasicBlock::Create(llvm_, "wrapmn.mcnull", f);
+            b.CreateCondBr(b.CreateIsNotNull(enumPtr), liveBB, deadBB);
+            b.SetInsertPoint(deadBB);
+            b.CreateRet(b.getFalse());
+            b.SetInsertPoint(liveBB);
+            std::vector<llvm::BasicBlock*> armBBs;
+            for (std::size_t i = 0; i < mcArms.size(); ++i)
+                armBBs.push_back(llvm::BasicBlock::Create(llvm_, "wrapmn.arm", f));
+            auto* defBB = llvm::BasicBlock::Create(llvm_, "wrapmn.armdefault", f);
+            emitEnumeratorClassSwitch(b, enumPtr, mcArms, armBBs, defBB);
+            for (std::size_t i = 0; i < mcArms.size(); ++i) {
+                b.SetInsertPoint(armBBs[i]);
+                callMoveNext(mcMoveNextFns[i]);
+            }
+            b.SetInsertPoint(defBB);
+            callMoveNext(mcMoveNextFns[0]);
         });
 
     // Current: call enum.Current getter and return T.
@@ -18523,13 +18796,37 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             llvm::Value* self = f->arg_begin();
             llvm::Value* enumF = b.CreateStructGEP(stTy, self, 1);
             llvm::Value* enumPtr = b.CreateLoad(ptrTy(), enumF);
-            llvm::Value* r = b.CreateCall(currentFn->getFunctionType(),
-                                          currentFn, {enumPtr});
-            // Coerce to elemTy if needed (e.g. i32 → i1 for bool).
-            if (r->getType() != elemTy && elemTy->isIntegerTy() &&
-                r->getType()->isIntegerTy())
-                r = b.CreateTrunc(r, elemTy);
-            b.CreateRet(r);
+            auto callCurrent = [&](llvm::Function* cf) {
+                llvm::Value* r = b.CreateCall(cf->getFunctionType(), cf,
+                                              {enumPtr});
+                // Coerce to elemTy if needed (e.g. i32 → i1 for bool).
+                if (r->getType() != elemTy && elemTy->isIntegerTy() &&
+                    r->getType()->isIntegerTy())
+                    r = b.CreateTrunc(r, elemTy);
+                b.CreateRet(r);
+            };
+            if (!multiClass) {
+                callCurrent(currentFn);
+                return;
+            }
+            // fix #9858: the Current of the class the object IS.
+            auto* liveBB = llvm::BasicBlock::Create(llvm_, "wrapcur.mc", f);
+            auto* deadBB = llvm::BasicBlock::Create(llvm_, "wrapcur.mcnull", f);
+            b.CreateCondBr(b.CreateIsNotNull(enumPtr), liveBB, deadBB);
+            b.SetInsertPoint(deadBB);
+            b.CreateRet(llvm::Constant::getNullValue(elemTy));
+            b.SetInsertPoint(liveBB);
+            std::vector<llvm::BasicBlock*> armBBs;
+            for (std::size_t i = 0; i < mcArms.size(); ++i)
+                armBBs.push_back(llvm::BasicBlock::Create(llvm_, "wrapcur.arm", f));
+            auto* defBB = llvm::BasicBlock::Create(llvm_, "wrapcur.armdefault", f);
+            emitEnumeratorClassSwitch(b, enumPtr, mcArms, armBBs, defBB);
+            for (std::size_t i = 0; i < mcArms.size(); ++i) {
+                b.SetInsertPoint(armBBs[i]);
+                callCurrent(mcCurrentFns[i]);
+            }
+            b.SetInsertPoint(defBB);
+            callCurrent(mcCurrentFns[0]);
         });
 
     // §29.11 (#943): GetEnumerator(self) → a FRESH independent wrapper enumerator.

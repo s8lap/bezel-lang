@@ -14241,6 +14241,10 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // Try to get the concrete TypeSymbol from the return type's declaration.
     auto* enumTs = (enumTyRef->kind == sema::TypeRef::Kind::Named)
                    ? enumTyRef->declaration : nullptr;
+    // fix #9858 (stdlib §5, §29.11, spec §14.2, v0.360): two or more classes
+    // the returned object can be (`possibleEnumeratorClasses`), told apart at
+    // run time below; empty when `enumTs` is exact.
+    std::vector<const sema::TypeSymbol*> mcArms;
 
     // If null (builtin IEnumerator<T>), search for a user class that
     // implements it by checking all compiled TypeSymbols.
@@ -14275,8 +14279,20 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             }
             return hasMoveNext && hasCurrent;
         };
+        // fix #9858: the element type is the `IEnumerator<T>` head's argument.
+        llvm::Type* candElemTy = nullptr;
+        if (!enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
+            candElemTy = lowerTypeRef(enumTyRef->genericArgs[0]);
+        std::vector<const sema::TypeSymbol*> cands;
+        if (!structurallyIsEnumerator(ts))
+            cands = possibleEnumeratorClasses(getEnumSym, getEnumDecl, ts,
+                                              candElemTy);
         if (structurallyIsEnumerator(ts)) {
             enumTs = const_cast<sema::TypeSymbol*>(ts);
+        } else if (!cands.empty()) {
+            // fix #9858: every class the returned object can be.
+            enumTs = const_cast<sema::TypeSymbol*>(cands[0]);
+            if (cands.size() > 1) mcArms = std::move(cands);
         } else if (auto* rc = returnedEnumeratorClass(getEnumDecl,
                                                       structurallyIsEnumerator)) {
             // fix #9841: the class `GetEnumerator` returns, not a guess.
@@ -14326,7 +14342,29 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             auto* ps = dynamic_cast<sema::PropertySymbol*>(m);
             if (ps && ps->name == "Current") { currentPropSym = ps; break; }
         }
+        // fix #9858: a subclass enumerator inherits its `Current`.
+        if (!currentPropSym) currentPropSym = classPropertyByName(enumTs, "Current");
     }
+    // fix #9858: each candidate's `MoveNext` and `Current`, in `mcArms` order.
+    struct McArm {
+        sema::TypeSymbol* cls;
+        sema::MethodSymbol* moveNext;
+        sema::MethodSymbol* current;
+        sema::PropertySymbol* currentProp;
+    };
+    std::vector<McArm> mcArmSyms;
+    for (const sema::TypeSymbol* arm : mcArms) {
+        McArm a{const_cast<sema::TypeSymbol*>(arm),
+                findMethodByName(arm, "MoveNext"),
+                findMethodByName(arm, "Current"), nullptr};
+        if (!a.current) a.currentProp = classPropertyByName(arm, "Current");
+        if (!a.moveNext || (!a.current && !a.currentProp)) {
+            mcArmSyms.clear();  // a candidate this loop cannot call: one class
+            break;
+        }
+        mcArmSyms.push_back(a);
+    }
+    if (mcArmSyms.empty()) mcArms.clear();
 
     // Evaluate the iterable to get the source object pointer.
     llvm::Value* srcPtr = lowerExpr(*fs.iterable);
@@ -14491,9 +14529,19 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         std::set<const sema::TypeSymbol*> seen6376;
         for (const sema::TypeSymbol* cur = ts; cur; cur = classBaseOf(cur)) {
             if (cur == enumTs) { enumIsTsOrBase = true; break; }
+            // fix #9858: any candidate class counts.
+            if (std::find(mcArms.begin(), mcArms.end(), cur) != mcArms.end()) {
+                enumIsTsOrBase = true;
+                break;
+            }
             if (!seen6376.insert(cur).second) break;
         }
     }
+    // fix #9858: with several candidate classes the enumerator's disposal
+    // dispatches through the object's own vtable (the class arm of
+    // `iterEnumOrClassDispose`), so it is registered whatever `enumTs` has.
+    const bool enumHasDisposer =
+        !mcArms.empty() || disposerFns_.count(enumTs) != 0;
     // Whether the SOURCE and the ENUMERATOR are the same OBJECT is a question
     // about the VALUE, and it is answered ONCE here, at runtime, as
     // `enumPtr == srcPtr` (#2384's compare, whose argument is unchanged by
@@ -14564,7 +14612,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         // The nulling is conditional on the enumerator's entry actually being
         // registered: if `enumTs` has no disposer there is no entry to do the
         // disposal, and nulling the source would turn a leak into a bigger one.
-        if (disposerFns_.count(enumTs)) {
+        if (enumHasDisposer) {
             llvm::Value* srcIsEnum =
                 builder_.CreateICmpEQ(enumPtr, srcPtr, "ien.srcisenum");
             srcDisposeSlot = entryAlloca(ptrTy());
@@ -14591,7 +14639,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // source value with no owning binding ... is owned by this loop").
     if (srcDisposeSlot)
         disposeStack_.back().push_back({srcDisposeSlot, ts});
-    if (disposerFns_.count(enumTs)) {
+    if (enumHasDisposer) {
         Disposal d{enumDisposeSlot, enumTs};
         // fix #6372 (§28.2 / §29.2 / §29.11, v0.338): `enumTs` is a STRUCTURAL
         // GUESS, so the enumerator's disposal SLOT is a runtime question. This
@@ -14761,19 +14809,45 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         builder_.CreateBr(mergeBB);
 
         builder_.SetInsertPoint(directBB);
-        std::vector<llvm::Value*> mnArgs2 = {enumObj};
-        llvm::Value* directMoved = emitMethodCall(moveNextSym, mnArgs2, false);
-        if (!directMoved) directMoved = builder_.getFalse();
-        // `emitMethodCall` may emit its own exception-check continuation, so the
-        // block that actually reaches `mergeBB` is wherever it left the insert
-        // point — naming `directBB` would give the phi a non-predecessor.
-        auto* directEnd = builder_.GetInsertBlock();
-        builder_.CreateBr(mergeBB);
+        // fix #9858: with several candidate classes, the MoveNext of the class
+        // the object IS (one block per candidate, the first as the default).
+        std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> directIn;
+        auto emitDirectMoveNext = [&](sema::MethodSymbol* mn) {
+            std::vector<llvm::Value*> mnArgs2 = {enumObj};
+            llvm::Value* directMoved = emitMethodCall(mn, mnArgs2, false);
+            if (!directMoved) directMoved = builder_.getFalse();
+            if (directMoved->getType() != i1())
+                directMoved = builder_.CreateTrunc(directMoved, i1());
+            // `emitMethodCall` may emit its own exception-check continuation,
+            // so the block that actually reaches `mergeBB` is wherever it left
+            // the insert point — naming `directBB` would give the phi a
+            // non-predecessor.
+            directIn.push_back({directMoved, builder_.GetInsertBlock()});
+            builder_.CreateBr(mergeBB);
+        };
+        if (mcArmSyms.empty()) {
+            emitDirectMoveNext(moveNextSym);
+        } else {
+            std::vector<llvm::BasicBlock*> armBBs;
+            for (std::size_t i = 0; i < mcArmSyms.size(); ++i)
+                armBBs.push_back(
+                    llvm::BasicBlock::Create(llvm_, "ien.mnarm", currentFn_));
+            auto* defBB =
+                llvm::BasicBlock::Create(llvm_, "ien.mnarmdefault", currentFn_);
+            emitEnumeratorClassSwitch(builder_, enumObj, mcArms, armBBs, defBB);
+            for (std::size_t i = 0; i < mcArmSyms.size(); ++i) {
+                builder_.SetInsertPoint(armBBs[i]);
+                emitDirectMoveNext(mcArmSyms[i].moveNext);
+            }
+            builder_.SetInsertPoint(defBB);
+            emitDirectMoveNext(mcArmSyms[0].moveNext);
+        }
 
         builder_.SetInsertPoint(mergeBB);
-        auto* movedPhi = builder_.CreatePHI(i1(), 2, "ien.moved");
+        auto* movedPhi = builder_.CreatePHI(
+            i1(), static_cast<unsigned>(directIn.size() + 1), "ien.moved");
         movedPhi->addIncoming(adMoved, adBB);
-        movedPhi->addIncoming(directMoved, directEnd);
+        for (auto& [v, bb] : directIn) movedPhi->addIncoming(v, bb);
         moved = movedPhi;
     } else {
         std::vector<llvm::Value*> mnArgs = {enumObj};
@@ -14953,8 +15027,38 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             builder_.CreateBr(contBB);
 
             builder_.SetInsertPoint(directBB);
-            emitDirectCurrent(enumObj2);
-            builder_.CreateBr(contBB);
+            if (mcArmSyms.empty()) {
+                emitDirectCurrent(enumObj2);
+                builder_.CreateBr(contBB);
+            } else {
+                // fix #9858: the Current of the class the object IS. The
+                // lambda reads `enumTs` / `currentSym` / `currentPropSym` by
+                // reference, so each arm rebinds them for its own emission.
+                auto* saveTs = enumTs;
+                auto* saveCur = currentSym;
+                auto* saveProp = currentPropSym;
+                std::vector<llvm::BasicBlock*> armBBs;
+                for (std::size_t i = 0; i < mcArmSyms.size(); ++i)
+                    armBBs.push_back(
+                        llvm::BasicBlock::Create(llvm_, "ien.curarm", currentFn_));
+                auto* defBB = llvm::BasicBlock::Create(llvm_, "ien.curarmdefault",
+                                                       currentFn_);
+                emitEnumeratorClassSwitch(builder_, enumObj2, mcArms, armBBs,
+                                          defBB);
+                for (std::size_t i = 0; i <= mcArmSyms.size(); ++i) {
+                    const McArm& a = mcArmSyms[i < mcArmSyms.size() ? i : 0];
+                    builder_.SetInsertPoint(i < mcArmSyms.size() ? armBBs[i]
+                                                                 : defBB);
+                    enumTs = a.cls;
+                    currentSym = a.current;
+                    currentPropSym = a.currentProp;
+                    emitDirectCurrent(enumObj2);
+                    builder_.CreateBr(contBB);
+                }
+                enumTs = saveTs;
+                currentSym = saveCur;
+                currentPropSym = saveProp;
+            }
 
             builder_.SetInsertPoint(contBB);
         } else {

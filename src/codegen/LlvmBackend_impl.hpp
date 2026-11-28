@@ -16041,6 +16041,31 @@ private:
         const ast::MethodDecl* getEnumDecl,
         const std::function<bool(const sema::TypeSymbol*)>& isEnumerator);
 
+    // fix #9858 (stdlib §5, §29.11, spec §14.2, v0.360): EVERY class an
+    // object `getEnumSym` returns can be an instance of, for a non-generic
+    // source whose element lowers to `elemTy`: the returned classes and their
+    // subclasses, or, when a return names no class (a delegating call, an
+    // interface-typed local), the body is imported or the method is
+    // dispatched, every enumerator class in scope. Empty when no exact set can
+    // be given (a generic class, a `yield` body); the caller keeps its own
+    // resolution then. Two or more classes are told apart at run time by
+    // `emitEnumeratorClassSwitch`.
+    // `getEnumDecl` is the caller's AST face of `getEnumSym` (null when it has
+    // none, e.g. imported).
+    std::vector<const sema::TypeSymbol*> possibleEnumeratorClasses(
+        const sema::MethodSymbol* getEnumSym, const ast::MethodDecl* getEnumDecl,
+        const sema::TypeSymbol* srcTs, llvm::Type* elemTy);
+    // fix #9858: the `Current` getter function of enumerator class `cls`
+    // (method, local property accessor, or imported `$propget` stub).
+    llvm::Function* enumeratorCurrentFn(const sema::TypeSymbol* cls);
+    // fix #9858: branch on the exact class of the class instance `obj` (its
+    // type descriptor, vtable slot 0) to one block per entry of `arms`; an
+    // object of no listed class takes `defaultBB`.
+    void emitEnumeratorClassSwitch(llvm::IRBuilder<>& b, llvm::Value* obj,
+                                   const std::vector<const sema::TypeSymbol*>& arms,
+                                   const std::vector<llvm::BasicBlock*>& armBBs,
+                                   llvm::BasicBlock* defaultBB);
+
     // §29.2 (#552): generate (or reuse) a standalone thunk function for an
     // expression-form property getter (`property P: T => expr` or
     // `{ get => expr }`). The thunk signature is `T(ptr self)`, matching the
