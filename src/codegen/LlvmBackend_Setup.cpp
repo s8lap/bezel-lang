@@ -63253,6 +63253,232 @@ void Emitter::collectBoxCaptureLocals(
     for (const ast::LambdaExpr* lam : lambdas)
         for (auto& s : lam->stmts) scanOverwritable(s.get());
 
+    // fix-forward #9718 (§27.5 / §28.9, v0.360): the capturing lambdas whose
+    // env is known to die, so that its release of a captured local balances
+    // the reference `return <local>;` takes. See confinedCapturerLambdas_.
+    // A position the walk does not know makes the whole frame unconfined,
+    // which keeps the #4198 transfer: the base's behaviour.
+    {
+        std::unordered_set<const void*> confined;
+        std::unordered_map<const void*, const ast::Expr*> localInitLambda;
+        std::unordered_set<const void*> readAsValue;
+        // The lambda nesting depth a local is declared at: a name used from a
+        // deeper lambda is a capture, which reads the value however it is
+        // spelled.
+        std::unordered_map<const void*, int> declDepth;
+        int depth = 0;
+        bool incomplete = false;
+        std::function<void(const ast::Expr*)> walkE;
+        std::function<void(const ast::Stmt*)> walkS;
+        auto walkBody = [&](const ast::LambdaExpr* lam) {
+            ++depth;
+            walkE(lam->exprBody.get());
+            for (auto& st : lam->stmts) walkS(st.get());
+            for (const ast::Param& prm : lam->params)
+                walkE(prm.defaultValue.get());
+            --depth;
+        };
+        // A lambda in a confining position: its body is still walked.
+        auto confine = [&](const ast::Expr* e) {
+            auto* lam = dynamic_cast<const ast::LambdaExpr*>(e);
+            if (!lam) return false;
+            confined.insert(static_cast<const void*>(lam));
+            walkBody(lam);
+            return true;
+        };
+        // A bare local named where its value is not read: a call's callee,
+        // a `return`'s value or an assignment's target, in the lambda depth
+        // the local is declared at.
+        auto bareLocal = [&](const ast::Expr* e) {
+            auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+            auto* ls = id ? dynamic_cast<sema::LocalSymbol*>(
+                                ctx_.exprSymbol(*id))
+                          : nullptr;
+            if (!ls || !ls->decl) return false;
+            auto it = declDepth.find(static_cast<const void*>(ls->decl));
+            return it != declDepth.end() && it->second == depth;
+        };
+        auto walkCase = [&](const ast::Expr* scrut,
+                            const std::vector<ast::CaseArm>& arms) {
+            walkE(scrut);
+            for (const ast::CaseArm& arm : arms) {
+                walkE(arm.guard.get());
+                walkE(arm.exprBody.get());
+                for (auto& st : arm.stmts) walkS(st.get());
+            }
+        };
+        walkE = [&](const ast::Expr* e) {
+            if (!e) return;
+            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+                if (auto* ls = dynamic_cast<sema::LocalSymbol*>(
+                        ctx_.exprSymbol(*id)))
+                    if (ls->decl)
+                        readAsValue.insert(static_cast<const void*>(ls->decl));
+                return;
+            }
+            if (dynamic_cast<const ast::IntLiteralExpr*>(e) ||
+                dynamic_cast<const ast::FloatLiteralExpr*>(e) ||
+                dynamic_cast<const ast::CharLiteralExpr*>(e) ||
+                dynamic_cast<const ast::StringLiteralExpr*>(e) ||
+                dynamic_cast<const ast::VerbatimStringExpr*>(e) ||
+                dynamic_cast<const ast::BoolLiteralExpr*>(e) ||
+                dynamic_cast<const ast::NullLiteralExpr*>(e) ||
+                dynamic_cast<const ast::TypeOfExpr*>(e) ||
+                dynamic_cast<const ast::NameOfExpr*>(e) ||
+                dynamic_cast<const ast::DefaultExpr*>(e) ||
+                dynamic_cast<const ast::UnitExpr*>(e))
+                return;
+            if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+                if (!bareLocal(c->callee.get()) && !confine(c->callee.get()))
+                    walkE(c->callee.get());
+                for (auto& a : c->args) walkE(a.value.get());
+                return;
+            }
+            if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
+                if (!bareLocal(c->callee.get())) walkE(c->callee.get());
+                for (auto& a : c->args) walkE(a.value.get());
+                return;
+            }
+            if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e)) {
+                walkBody(lam);
+                return;
+            }
+            if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+                walkE(m->target.get()); return; }
+            if (auto* m = dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
+                walkE(m->target.get()); return; }
+            if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+                walkE(ix->target.get());
+                for (auto& a : ix->indices) walkE(a.value.get());
+                return; }
+            if (auto* n = dynamic_cast<const ast::NewExpr*>(e)) {
+                for (auto& a : n->args) walkE(a.value.get());
+                return; }
+            if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+                walkE(b->left.get()); walkE(b->right.get()); return; }
+            if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
+                walkE(u->operand.get()); walkE(u->replacement.get());
+                return; }
+            if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+                walkE(pb->operand.get()); return; }
+            if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e)) {
+                walkE(t->operand.get()); return; }
+            if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+                walkE(c->condition.get()); walkE(c->thenValue.get());
+                walkE(c->elseValue.get()); return; }
+            if (auto* t = dynamic_cast<const ast::ThrowExpr*>(e)) {
+                walkE(t->operand.get()); return; }
+            if (auto* r = dynamic_cast<const ast::RangeExpr*>(e)) {
+                walkE(r->lo.get()); walkE(r->hi.get()); walkE(r->step.get());
+                return; }
+            if (auto* si = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
+                for (const auto& part : si->parts) walkE(part.expr.get());
+                return; }
+            if (auto* we = dynamic_cast<const ast::WithExpr*>(e)) {
+                walkE(we->source.get());
+                for (const auto& a : we->assigns) walkE(a.value.get());
+                return; }
+            if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+                for (const auto& el : cl->elements) walkE(el.get());
+                for (const auto& k : cl->keys) walkE(k.get());
+                return; }
+            if (auto* cx = dynamic_cast<const ast::CaseExpr*>(e)) {
+                walkCase(cx->scrutinee.get(), cx->arms);
+                return; }
+            if (auto* bx = dynamic_cast<const ast::BindExpr*>(e)) {
+                for (const auto& cl : bx->clauses) walkS(cl.get());
+                walkE(bx->body.get());
+                return; }
+            incomplete = true;   // MarkedTransferExpr, or a kind added later
+        };
+        walkS = [&](const ast::Stmt* s) {
+            if (!s) return;
+            if (dynamic_cast<const ast::LocalDecl*>(s)) {
+                declDepth[static_cast<const void*>(s)] = depth;
+                LocalDeclInitView v = localDeclInitView(s);
+                if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(v.init)) {
+                    localInitLambda[static_cast<const void*>(s)] = lam;
+                    walkBody(lam);
+                } else {
+                    walkE(v.init);
+                }
+                return;
+            }
+            if (auto* cd = dynamic_cast<const ast::LocalConstDecl*>(s)) {
+                walkE(cd->value.get()); return; }
+            if (dynamic_cast<const ast::LocalTypeDecl*>(s) ||
+                dynamic_cast<const ast::BreakStmt*>(s) ||
+                dynamic_cast<const ast::ContinueStmt*>(s))
+                return;
+            if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+                if (!bareLocal(rs->value.get()) && !confine(rs->value.get()))
+                    walkE(rs->value.get());
+                return;
+            }
+            if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+                if (!bareLocal(as->target.get())) walkE(as->target.get());
+                // A fresh lambda stored straight into a field is owned by
+                // that field, which releases it (#9143 is the closure LOCAL
+                // stored there, not this spelling).
+                if (!(dynamic_cast<const ast::MemberAccessExpr*>(
+                          as->target.get()) &&
+                      confine(as->value.get())))
+                    walkE(as->value.get());
+                return;
+            }
+            if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
+                walkE(es->expr.get()); return; }
+            if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(s)) {
+                walkE(ts->value.get()); return; }
+            if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
+                walkE(ds->value.get()); return; }
+            if (auto* ys = dynamic_cast<const ast::YieldStmt*>(s)) {
+                walkE(ys->value.get()); return; }
+            if (auto* is = dynamic_cast<const ast::IncrementStmt*>(s)) {
+                if (!bareLocal(is->target.get())) walkE(is->target.get());
+                return; }
+            if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+                walkE(is->ifBranch.condition.get());
+                for (auto& b : is->ifBranch.body) walkS(b.get());
+                for (auto& br : is->elifBranches) {
+                    walkE(br.condition.get());
+                    for (auto& b : br.body) walkS(b.get());
+                }
+                for (auto& b : is->elseBody) walkS(b.get());
+                return;
+            }
+            if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+                walkE(ws->condition.get());
+                for (auto& b : ws->body) walkS(b.get());
+                return; }
+            if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+                walkE(fs->iterable.get()); walkE(fs->withExpr.get());
+                for (auto& b : fs->body) walkS(b.get());
+                return; }
+            if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+                for (auto& b : d->body) walkS(b.get());
+                return; }
+            if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+                for (auto& b : ts->body) walkS(b.get());
+                for (auto& c : ts->catches) {
+                    walkE(c.guard.get());
+                    walkS(c.body.get());
+                }
+                for (auto& b : ts->finallyBody) walkS(b.get());
+                return; }
+            if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+                walkCase(cs->scrutinee.get(), cs->arms);
+                return; }
+            incomplete = true;
+        };
+        for (auto& s : body) walkS(s.get());
+        if (!incomplete) {
+            for (const auto& [d, lam] : localInitLambda)
+                if (!readAsValue.count(d)) confined.insert(lam);
+            confinedCapturerLambdas_.insert(confined.begin(), confined.end());
+        }
+    }
+
     // fix #4198 (§27.5 / §28.9, v0.298): record every LOCAL/PARAMETER this
     // function body directly RETURNS BY NAME (`return x;`), under the SAME
     // key space assignedCaptureVars_ above uses. See returnedCaptureVars_'s

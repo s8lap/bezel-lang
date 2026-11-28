@@ -4128,10 +4128,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // fix #9718 (§27.5 / §28.9, v0.360): a closure local returned by name
         // keeps its envdtor release when `return <local>;` can take its own
         // reference instead (see returnedClosureLocalCaptureOwnsRef).
+        //
+        // fix-forward #9718: only for a capturer whose env is known to die
+        // (confinedCapturerLambdas_). Any other capturer keeps the #4198
+        // transfer.
         const bool returnedLocalReturnTakesRef =
             ce.closureContent &&
             returnedClosureLocalCaptureOwnsRef(static_cast<const void*>(decl),
-                                               ce.semaTy);
+                                               ce.semaTy) &&
+            confinedCapturerLambdas_.count(static_cast<const void*>(&lam));
         ce.suppressContentRcInEnvdtor =
             mutatedSharedCaptureCell(
                 static_cast<const void*>(decl), ce.semaTy,

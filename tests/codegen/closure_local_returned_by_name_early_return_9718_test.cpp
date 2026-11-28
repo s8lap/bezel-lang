@@ -265,3 +265,27 @@ BEZEL_TEST(closure_local_returned_by_name_early_return_9718,
         "() -> string",
         kStringCall), "450\n");
 }
+
+// fix-forward #9718: the return takes its own reference only for a capturer
+// whose env is known to die (confinedCapturerLambdas_). A capturer bound to a
+// local that the body only CALLS, here inside a loop, is one: its env dies at
+// scope end and releases `r`. 50 x (1 + 2 + 3 + 9) = 750. (The shapes the
+// fix-forward declines, a capturer stored in a field or captured again, leak
+// on the base as well (#9143 among them), so no clean row can pin them; the
+// handback carries their measured base / e6601dc2b / tip numbers.)
+BEZEL_TEST(closure_local_returned_by_name_early_return_9718,
+           capturer_called_in_loop_then_return_r_spec_28_9) {
+    expectClean(program(
+        "    var r := lambda() => n + 1;\n"
+        "    var w := lambda() => r() + 100;\n"
+        "    var a := 0;\n"
+        "    for var i in 0 ..< 3 do\n"
+        "      a := a + w();\n"
+        "    end for;\n"
+        "    if n = 3 then\n"
+        "      return lambda() => 9;\n"
+        "    end if;\n"
+        "    return r;\n",
+        "() -> int",
+        kPlainCall), "750\n");
+}

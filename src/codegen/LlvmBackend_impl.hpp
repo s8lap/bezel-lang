@@ -25782,6 +25782,19 @@ private:
     // by the AST node (a fact about the program, not about the function
     // being lowered), so a nested emission needs no save/restore.
     std::unordered_set<const void*> overwritableCapturerLambdas_;
+    // fix-forward #9718 (§27.5 / §28.9, v0.360): LambdaExpr nodes whose env
+    // is known to die, so that the env's release of a captured local
+    // balances the reference #9718's `return <local>;` takes
+    // (returnedClosureLocalCaptureOwnsRef). Such a lambda is returned
+    // directly, called directly, stored straight into a field, or bound to a
+    // local that the body only calls, returns or reassigns. A capturer bound
+    // to a local that is read as a value anywhere else (stored in a field,
+    // captured by another lambda, passed on) may reach a holder that never
+    // lets go of it (#9143), and then the return's reference would leak the
+    // captured local too, so it keeps the #4198 transfer. Filled by
+    // collectBoxCaptureLocals; INSERT-ONLY and AST-keyed, like
+    // overwritableCapturerLambdas_.
+    std::unordered_set<const void*> confinedCapturerLambdas_;
     // fix #9025 / #9026 / §27.5 / §28.1 / §28.9 (v0.359): the PRE-BOXING
     // slots of captured `string` PARAMETERS whose capture CELL mints one
     // reference to its SEED (the value the cell is initialised from) when it
