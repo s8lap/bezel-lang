@@ -24508,6 +24508,42 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         else if (m == "BeginObject" || m == "BeginArray")
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Int));
                         // EndObject / EndArray / SkipValue / Dispose → unit.
+
+                        // fix #9572 (stdlib §2.14 / §2.15, v0.360; §26.5 rule 1):
+                        // the concrete deserializers' surface is the
+                        // `IDeserializer` members, `Dispose` and the universal
+                        // Object members (§8.1); any other member call names
+                        // no member. The compiler's own facade prelude spells
+                        // the two reserved members below; user code may not.
+                        const bool deserSurface =
+                            m == "ReadInt" || m == "ReadUInt" ||
+                            m == "ReadFloat" || m == "ReadDecimal" ||
+                            m == "ReadBool" || m == "ReadString" ||
+                            m == "ReadChar" || m == "TryReadNull" ||
+                            m == "BeginObject" || m == "ReadFieldName" ||
+                            m == "SkipValue" || m == "EndObject" ||
+                            m == "BeginArray" || m == "HasMoreElements" ||
+                            m == "EndArray" || m == "Dispose" ||
+                            m == "ToString" || m == "Equals" ||
+                            m == "GetHashCode" || m == "GetType" ||
+                            m == "ReferenceEquals";
+                        const bool preludeReserved =
+                            (m == "__bezel_assert_exhausted" ||
+                             m == "__bezel_begin_document") &&
+                            currentType_ && currentType_->isSynthesizedPrelude;
+                        if (!deserSurface && !preludeReserved) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, ce.span.begin,
+                                std::string("no member `") + std::string(m) +
+                                "` on `" + std::string(rcn) +
+                                "`; documented surface: ReadInt, ReadUInt, "
+                                "ReadFloat, ReadDecimal, ReadBool, ReadString, "
+                                "ReadChar, TryReadNull, BeginObject, "
+                                "ReadFieldName, SkipValue, EndObject, "
+                                "BeginArray, HasMoreElements, EndArray, "
+                                "Dispose (stdlib \xC2\xA7""2.14, "
+                                "\xC2\xA7""2.15)");
+                        }
                     }
 
                     // fix #2513 / spec §35.2 (v0.236): the four stdlib `Result<T,E>`
