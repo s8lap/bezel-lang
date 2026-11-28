@@ -34,6 +34,7 @@ std::string program(const std::string& call) {
         "    var r := lambda() => n + 1;\n"
         "    F := lambda() => r() + 10;\n"
         "    var a := F();\n"
+        "    var me := this;\n"
         "    " + call + "\n"
         "    return r() + a + F();\n"
         "  end Use;\n"
@@ -84,4 +85,16 @@ BEZEL_TEST(closure_this_field_out_ref_9769, ref_this_field_spec_22_3) {
 // own lambda: r()+a+F() = 3n+23 per call. Expected sum 5500.
 BEZEL_TEST(closure_this_field_out_ref_9769, other_object_field_is_not_this_field) {
     expectNoUaf(program("Program.Mk(out o.F);"), "5500\n");
+}
+
+// #9833: `me` is a local alias of `this`, so `out me.F` is a second store to
+// this.F (aliasing is not decidable syntactically; any `X.F` argument counts).
+// Expected sum 4800.
+BEZEL_TEST(closure_this_field_out_ref_9769, out_alias_of_this_field_9833) {
+    expectNoUaf(program("Program.Mk(out me.F);"), "4800\n");
+}
+
+// #9833: the `ref` spelling through the alias. Expected sum 4800.
+BEZEL_TEST(closure_this_field_out_ref_9769, ref_alias_of_this_field_9833) {
+    expectNoUaf(program("Program.Rf(ref me.F);"), "4800\n");
 }

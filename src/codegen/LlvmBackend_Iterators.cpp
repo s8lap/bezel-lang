@@ -707,23 +707,21 @@ struct OutVarSlotCollector {
             if (isWriteTarget(a.value.get()) &&
                 (a.modifier == "ref" || a.modifier == "out"))
                 targetOnward = true;
-            // fix #9769: `out this.F` / `ref this.F` name the same field as
-            // the bare `F`.
+            // fix #9769 / #9833: `out X.F` / `ref X.F` may name the same field
+            // as the bare `F` (X may alias `this`: `var me := this`), so every
+            // member-access argument is recorded; the consumer keeps only
+            // those that resolve to a field symbol (conservative per §22.3).
             if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                     a.value.get())) {
-                auto* rid = dynamic_cast<const ast::IdentifierExpr*>(
-                    ma->target.get());
-                if (rid && rid->name == "this") {
-                    if (thisFieldOutArgs && a.modifier == "out")
-                        thisFieldOutArgs->push_back(ma);
-                    if (collectThisFieldRef && refArgSites &&
-                        a.modifier == "ref") {
-                        RefArgSite site;
-                        site.callee = callee;
-                        site.index = i;
-                        site.thisField = ma;
-                        refArgSites->push_back(site);
-                    }
+                if (thisFieldOutArgs && a.modifier == "out")
+                    thisFieldOutArgs->push_back(ma);
+                if (collectThisFieldRef && refArgSites &&
+                    a.modifier == "ref") {
+                    RefArgSite site;
+                    site.callee = callee;
+                    site.index = i;
+                    site.thisField = ma;
+                    refArgSites->push_back(site);
                 }
             }
             if (refArgSites && a.modifier == "ref")
