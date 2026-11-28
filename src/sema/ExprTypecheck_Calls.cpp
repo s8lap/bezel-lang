@@ -37506,8 +37506,20 @@ std::vector<TypeRef*> ExprTC::aggregateFoldLambdaParamTypes(const ast::CallExpr&
     if (!ce.args[0].value) return {};
     TypeRef* seedTy = ctx_.exprType(*ce.args[0].value);   // TAccum
     auto* recvTy = ctx_.exprType(*lc.target);
-    if (!seedTy || !recvTy || recvTy->kind != TypeRef::Kind::Named ||
-        recvTy->genericArgs.empty() || !recvTy->genericArgs[0])
+    if (!seedTy || !recvTy || recvTy->kind != TypeRef::Kind::Named)
+        return {};
+    // fix #9837 (stdlib §5 / §4.12, v0.360): a USER class or interface that
+    // IMPLEMENTS `IEnumerable<T>` carries NO generic argument of its own, so
+    // the `genericArgs` guard below bailed and the fold's element parameter
+    // stayed unseeded (an `int` element worked only by the i32 default; a
+    // `string` element mis-typed). Its element is the `T` of the interface it
+    // implements, read by the shared recognizer `linqSourceElementType` uses.
+    if (recvTy->declaration && recvTy->declaration->name != "Range") {
+        if (TypeRef* userElem = userEnumerableElemType(recvTy))
+            return { seedTy, userElem };                  // {TAccum, T}
+        return {};
+    }
+    if (recvTy->genericArgs.empty() || !recvTy->genericArgs[0])
         return {};
     // fix #9198 (stdlib §5 / spec §27.4, v0.359): an `IGrouping<TKey, T>`
     // receiver's ELEMENT type is T — the SECOND generic argument — NOT
