@@ -43,6 +43,7 @@
 
 using bezel::test::JitResult;
 using bezel::test::runAotChecked;
+using bezel::test::runAotCheckedLenient;
 
 namespace {
 
@@ -103,6 +104,33 @@ std::string withMain(const std::string& statics, const std::string& body) {
            "    while i < 200 do " + body +
            "      i := i + 1; "
            "    end; "
+           "    Console.WriteLine(total); "
+           "  end Main; "
+           "end Program;";
+}
+
+// fix-forward #9719: the COPY-OUT programs. `K` is a heap holder that
+// outlives every pass; `after` runs once after the loop and reads what the
+// holder kept. `Nm` reads a `Shape`'s payload.
+std::string withSink(const std::string& statics, const std::string& body,
+                     const std::string& after, const std::string& pre = "") {
+    return std::string(kTypes) +
+           "public class Sink "
+           "  public property Keep: Shape := Shape.Circle(0); "
+           "  public property KeepRW: RW := new RW(Shape.Circle(0), 0); "
+           "  public owned readonly Lst: Array<Shape> := new Array<Shape>(); "
+           "end Sink; "
+           "public class Program "
+           "  public static readonly K: Sink := new Sink(); "
+           "  public static method Nm(s: Shape): string "
+           "    => (case s of Named(n) => n, Circle(r) => r.ToString()); " +
+           statics +
+           "  public static method Main() " + pre +
+           "    var i := 0; "
+           "    var total := 0; "
+           "    while i < 200 do " + body +
+           "      i := i + 1; "
+           "    end; " + after +
            "    Console.WriteLine(total); "
            "  end Main; "
            "end Program;";
@@ -261,4 +289,149 @@ BEZEL_TEST(choice_payload_holders_9719,
         "      total := total + w.k + v.k + Use(Shape.Circle(i)); "));
     didNotCrash(r, 0, "600\n");
     assertNoLeak(r);
+}
+
+// ===========================================================================
+// fix-forward #9719 (§35.4 *The classification*, §9.7 *Records and
+// disposal*, §28.9,
+// v0.360): a COPY of the record's choice component OUTLIVES the record.
+//
+// The rejected 3a441a795 admitted a fresh choice component as "fresh" for the
+// record local's scope-end release, but a choice copied out of a record
+// (`w.sh`) is a raw copy that takes no reference (§35.4: "A value-like
+// choice is an ordinary copyable value type."; the lowering's copy shares the
+// payload's `string` without a retain). The release freed the payload the
+// copy still names — MEASURED on
+// 3a441a795 (`bezelc --sanitize=address`, 200 passes): every row below is a
+// heap-use-after-free; on r30-c1 each one only leaked. With the fix a
+// choice-dependent record local is released only when every read of it is a
+// scalar field read, so these programs keep the base's leak (the leak
+// direction), and the oracle is LeakSanitizer-OFF: exact output, no ASan
+// report.
+// ===========================================================================
+
+// Row 12 — `return w.sh` out of a method whose local `w` holds the fresh
+// choice (the review's min_uaf_return).
+BEZEL_TEST(choice_payload_holders_9719,
+           fresh_choice_field_returned_out_of_record_local_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "  public static method Mk(i: int): Shape "
+        "    var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "    return w.sh; "
+        "  end Mk; ",
+        "      var t := Mk(i); "
+        "      total := total + Nm(t).Length; ",
+        ""));
+    didNotCrash(r, 0, "690\n");
+}
+
+// Row 13 — `a.Add(w.sh)` into a local array read after the loop (the
+// review's min_uaf_array).
+BEZEL_TEST(choice_payload_holders_9719,
+           fresh_choice_field_added_to_local_array_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "",
+        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      a.Add(w.sh); ",
+        "    for var s in a do total := total + Nm(s).Length; end; ",
+        "    var a := new Array<Shape>(); "));
+    didNotCrash(r, 0, "690\n");
+}
+
+// Row 14 — `K.Keep := w.sh`: a class property keeps the copy past the pass.
+BEZEL_TEST(choice_payload_holders_9719,
+           fresh_choice_field_stored_in_property_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "",
+        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      K.Keep := w.sh; ",
+        "    total := Nm(K.Keep).Length; "));
+    didNotCrash(r, 0, "4\n");
+}
+
+// Row 15 — the copy goes through a local first: `var t := w.sh; K.Keep := t`.
+BEZEL_TEST(choice_payload_holders_9719,
+           fresh_choice_field_copied_to_local_then_stored_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "",
+        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      var t := w.sh; "
+        "      K.Keep := t; ",
+        "    total := Nm(K.Keep).Length; "));
+    didNotCrash(r, 0, "4\n");
+}
+
+// Row 16 — a record of a record: `K.Keep := o.rw.sh`.
+BEZEL_TEST(choice_payload_holders_9719,
+           fresh_choice_field_of_nested_record_stored_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "",
+        "      var o := new RO(new RW(Shape.Named(\"p\" + i.ToString()), 1), 2); "
+        "      K.Keep := o.rw.sh; ",
+        "    total := Nm(K.Keep).Length; "));
+    didNotCrash(r, 0, "4\n");
+}
+
+// Row 17 — the copy is a constructor argument of a record the holder keeps:
+// `K.KeepRW := new RW(w.sh, 2)`.
+BEZEL_TEST(choice_payload_holders_9719,
+           fresh_choice_field_into_stored_record_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "",
+        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      K.KeepRW := new RW(w.sh, 2); ",
+        "    total := Nm(K.KeepRW.sh).Length; "));
+    didNotCrash(r, 0, "4\n");
+}
+
+// Row 18 — `K.Lst.Add(w.sh)`: a holder's array keeps every pass's copy.
+BEZEL_TEST(choice_payload_holders_9719,
+           fresh_choice_field_added_to_holder_array_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "",
+        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      K.Lst.Add(w.sh); ",
+        "    for var s in K.Lst do total := total + Nm(s).Length; end; "));
+    didNotCrash(r, 0, "690\n");
+}
+
+// Row 19 — the record local comes from a FACTORY whose body returns the fresh
+// construction (`Mk(i): RW => new RW(Shape.Named(..), 1)`): the caller's
+// local is choice-dependent through the factory proof, and `K.Keep := w.sh`
+// keeps a copy past the pass.
+BEZEL_TEST(choice_payload_holders_9719,
+           factory_record_local_choice_field_stored_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "  public static method Mk(i: int): RW "
+        "    => new RW(Shape.Named(\"p\" + i.ToString()), 1); ",
+        "      var w := Mk(i); "
+        "      K.Keep := w.sh; ",
+        "    total := Nm(K.Keep).Length; "));
+    didNotCrash(r, 0, "4\n");
+}
+
+// Row 20 — DECLARE, THEN ASSIGN (`var w: RW; w := new RW(..)`): the
+// assignment's proof is choice-dependent too.
+BEZEL_TEST(choice_payload_holders_9719,
+           declare_then_assign_record_local_choice_field_stored_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "",
+        "      var w: RW; "
+        "      w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      K.Keep := w.sh; ",
+        "    total := Nm(K.Keep).Length; "));
+    didNotCrash(r, 0, "4\n");
+}
+
+// Row 21 — a COPY of the whole record (`var w2 := w; K.Keep := w2.sh`): the
+// bare read of `w` is itself a use that can carry the choice out.
+BEZEL_TEST(choice_payload_holders_9719,
+           record_local_copy_choice_field_stored_spec_35_4) {
+    auto r = runAotCheckedLenient(withSink(
+        "",
+        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      var w2 := w; "
+        "      K.Keep := w2.sh; ",
+        "    total := Nm(K.Keep).Length; "));
+    didNotCrash(r, 0, "4\n");
 }

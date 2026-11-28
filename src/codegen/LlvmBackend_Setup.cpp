@@ -55524,6 +55524,15 @@ void Emitter::collectRecordCallResultReleaseEligible(
     // releases, at the same point, under the same StringEscapeWalker.
     std::vector<const ast::Node*> candidates;
 
+    // fix-forward #9719 (§28.9 / §35.4 / §9.7, v0.360): this collector ARMS the
+    // value-like choice component admission of the freshness predicate (see
+    // `admitFreshChoiceComponent_`), and records in `choiceDependentInit`
+    // every admitted initializer / assignment RHS whose proof used it. Such a
+    // record local is released only when `recordLocalReadOnlyThroughScalarFields`
+    // holds, because a copy of its choice component takes no reference.
+    FreshChoiceComponentAdmission admitChoice(*this);
+    std::unordered_set<const ast::Expr*> choiceDependentInit;
+
     // fix #8964 (§9.7 / §28.9 / §28.3, v0.359): the PER-CANDIDATE KIND map.
     // One candidate can qualify for the STRING release, for the CLOSURE
     // release, or for both — each under its OWN ownership proof (the string
@@ -55621,7 +55630,7 @@ void Emitter::collectRecordCallResultReleaseEligible(
     // authorities themselves are untouched and the LocalDeclInitView arms
     // below are UNCHANGED (still call them directly) to keep zero risk to
     // the already-covered `var p := <call>;` shape.
-    auto rhsIsFreshRecordSource = [&](const ast::Expr* rhs,
+    auto rhsIsFreshRecordSourceImpl = [&](const ast::Expr* rhs,
                                        const sema::TypeRef* tr) -> bool {
         if (!tr || !isRecordWithStringFieldsTypeRef(tr)) return false;
         if (auto* call = dynamic_cast<const ast::CallExpr*>(rhs)) {
@@ -55639,6 +55648,16 @@ void Emitter::collectRecordCallResultReleaseEligible(
                    isFreshRecordConstructionOfExactType(ne, tr->declaration);
         }
         return false;
+    };
+    // fix-forward #9719: the same verdict, noting a choice-dependent proof.
+    auto rhsIsFreshRecordSource = [&](const ast::Expr* rhs,
+                                       const sema::TypeRef* tr) -> bool {
+        freshChoiceComponentAdmitted_ = false;
+        const bool fresh = rhsIsFreshRecordSourceImpl(rhs, tr);
+        if (fresh && freshChoiceComponentAdmitted_)
+            choiceDependentInit.insert(rhs);
+        freshChoiceComponentAdmitted_ = false;
+        return fresh;
     };
 
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
@@ -55810,13 +55829,20 @@ void Emitter::collectRecordCallResultReleaseEligible(
                                     break;
                                 }
                             }
+                        freshChoiceComponentAdmitted_ = false;
                         if ((ms &&
                              (isProvablyFreshRecordFactoryMethod(
                                   ms, tr->declaration, admitThis) ||
                               isProvablyFreshImportedRecordFactoryMethod_(
                                   ms, tr->declaration, ctx_))) ||
-                            isSynthesizedRecordDeserializeCall(call, tr->declaration))
+                            isSynthesizedRecordDeserializeCall(call, tr->declaration)) {
                             addCandidate(s, 1);
+                            // fix-forward #9719: a factory whose returned
+                            // construction holds a fresh choice component.
+                            if (freshChoiceComponentAdmitted_)
+                                choiceDependentInit.insert(v.init);
+                        }
+                        freshChoiceComponentAdmitted_ = false;
                     }
                 }
                 // fix #2866 / §9.7 / §28.3 / §28.9 (v0.240): a `new P(...)`
@@ -55838,10 +55864,15 @@ void Emitter::collectRecordCallResultReleaseEligible(
                     const sema::TypeRef* tr = nullptr;
                     if (v.type) tr = ctx_.resolvedType(*v.type);
                     if (!tr) tr = ctx_.exprType(*v.init);
+                    freshChoiceComponentAdmitted_ = false;
                     if (tr && isRecordWithStringFieldsTypeRef(tr) && ne->type &&
                         isFreshRecordConstructionOfExactType(ne, tr->declaration)) {
                         addCandidate(s, 1);
+                        // fix-forward #9719: see `choiceDependentInit`.
+                        if (freshChoiceComponentAdmitted_)
+                            choiceDependentInit.insert(v.init);
                     }
+                    freshChoiceComponentAdmitted_ = false;
                     // fix #8964 (§9.7 / §28.9 / §28.3, v0.359): the CLOSURE
                     // twin of the arm just above — a `new P(...)` initializer
                     // whose record has a FUNCTION-TYPED component is a
@@ -56560,6 +56591,50 @@ void Emitter::collectRecordCallResultReleaseEligible(
         // candidate gate untouched.
         w.scrutineeBorrowMode = true;
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
+        // fix-forward #9719 (§28.9 / §35.4 / §9.7, v0.360): a record local
+        // whose freshness proof admitted a value-like CHOICE component is
+        // released only when every read of it is a scalar field read. The
+        // walk above treats a field read (`w.sh`) as a safe read because a
+        // `string` copy retains; a CHOICE copy takes no reference (§35.4), so
+        // `return w.sh`, `K.Keep := w.sh`, `a.Add(w.sh)` or `new RW(w.sh, 2)`
+        // would name the payload the record's scope-end release frees (the
+        // MEASURED heap-use-after-free that rejected 3a441a795). Declining is
+        // the leak direction, never a free.
+        if (!w.escaped) {
+            bool choiceDep = false;
+            {
+                const LocalDeclInitView v = localDeclInitView(ld);
+                if (v.init && choiceDependentInit.count(v.init)) choiceDep = true;
+            }
+            auto dtaIt =
+                recordDeclareThenAssignSite_.find(static_cast<const void*>(ld));
+            if (!choiceDep && dtaIt != recordDeclareThenAssignSite_.end()) {
+                auto nd = noInitDecls.find(ld);
+                for (const ast::AssignmentStmt* as : dtaIt->second) {
+                    if (!as || !as->value) continue;
+                    if (choiceDependentInit.count(as->value.get())) {
+                        choiceDep = true;
+                        break;
+                    }
+                    // A site whose proof this collector did not record: ask
+                    // the predicate again, noting a choice admission. (A
+                    // Class-typed local is not in `noInitDecls`; its proof
+                    // never reaches the record freshness predicate.)
+                    if (nd == noInitDecls.end()) continue;
+                    freshChoiceComponentAdmitted_ = false;
+                    (void)rhsIsFreshRecordSourceImpl(as->value.get(),
+                                                     nd->second.declaredType);
+                    const bool dep = freshChoiceComponentAdmitted_;
+                    freshChoiceComponentAdmitted_ = false;
+                    if (dep) {
+                        choiceDep = true;
+                        break;
+                    }
+                }
+            }
+            if (choiceDep && !recordLocalReadOnlyThroughScalarFields(ld))
+                continue;
+        }
         // fix #8964 (§9.7 / §28.9 / §28.3): the candidate's KIND decides which
         // release set(s) the non-escape verdict feeds. A candidate that
         // qualified for the STRING release only is recorded in
@@ -56683,6 +56758,54 @@ void Emitter::collectRecordCallResultReleaseEligible(
 //     read), which would alias a string another live binding still owns.
 // See isProvablyFreshRecordFactoryMethod below for how this is applied
 // across a whole callee body.
+// fix-forward #9719 (§28.9 / §35.4 / §9.7, v0.360): see the declaration.
+// The uses are read from sema's expression→symbol table, so every
+// IdentifierExpr that names the local is seen, whatever expression kind
+// encloses it (a lambda body, a `case` arm, an interpolation, a nested call).
+// A use is PERMITTED only as the target of a storage read (`w.k`: a field or
+// an auto-property's storage) whose type is a non-nullable, non-managed
+// scalar — such a read copies no runtime-managed reference out of the record.
+bool Emitter::recordLocalReadOnlyThroughScalarFields(
+        const ast::Node* ld) const {
+    if (!ld) return false;
+    auto namesLocal = [&](const ast::Expr* e) {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return false;
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        return loc && loc->decl &&
+               static_cast<const ast::Node*>(loc->decl) == ld;
+    };
+    auto scalar = [](const sema::TypeRef* t) {
+        if (!t || t->nullable) return false;
+        if (t->kind == sema::TypeRef::Kind::Primitive)
+            return t->primitive != sema::PrimitiveType::String &&
+                   t->primitive != sema::PrimitiveType::Object &&
+                   t->primitive != sema::PrimitiveType::None;
+        return t->kind == sema::TypeRef::Kind::Named && t->declaration &&
+               t->declaration->kind == ast::TypeDeclKind::Enum;
+    };
+    std::unordered_set<const ast::Expr*> uses;
+    std::unordered_set<const ast::Expr*> permitted;
+    for (const auto& [e, sym] : ctx_.allExprSymbols()) {
+        if (!e) continue;
+        if (namesLocal(e)) {
+            uses.insert(e);
+            continue;
+        }
+        auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e);
+        if (!m || !namesLocal(m->target.get())) continue;
+        const bool storageRead =
+            dynamic_cast<const sema::FieldSymbol*>(sym) != nullptr ||
+            (sym && sema::isAutoPropertyStorageSymbol(sym, ctx_));
+        if (storageRead && scalar(ctx_.exprType(*m)))
+            permitted.insert(m->target.get());
+    }
+    for (const ast::Expr* u : uses)
+        if (!permitted.count(u)) return false;
+    return true;
+}
+
+
 bool Emitter::isFreshRecordConstructionOfExactType(
         const ast::Expr* expr, const sema::TypeSymbol* recTs,
         const sema::MethodSymbol* enclosingFactory,
@@ -56814,11 +56937,18 @@ bool Emitter::isFreshRecordConstructionOfExactType(
             // discharge, and the record string-field walk releases a choice
             // component through the tag-switched walker. Any other choice
             // component (a borrow, an owning choice, a call result) declines.
+            //
+            // fix-forward #9719 (§35.4, v0.360): only when the consumer armed
+            // the admission (`admitFreshChoiceComponent_`, see its
+            // declaration): a copy of the component (`w.sh`) takes no
+            // reference, so an unarmed consumer keeps the decline.
+            if (!admitFreshChoiceComponent_) return false;
             auto cv = common::classifyChoiceType(fty, ctx_);
             if (!cv || *cv != common::ChoiceClassification::ValueLike ||
                 !isFreshChoiceCaseConstruction(arg.value.get(), fty,
                                                fty->declaration))
                 return false;
+            freshChoiceComponentAdmitted_ = true;
             continue;
         }
         if (!fty->nullable && fty->kind == sema::TypeRef::Kind::Named &&

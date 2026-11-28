@@ -16559,6 +16559,9 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         if (recTy && recTyRef && isRecordWithStringFieldsTypeRef(recTyRef)) {
             auto relTemp = [&](const ast::Expr* e, llvm::Value* v) {
                 if (!e || !v || !v->getType()->isStructTy()) return;
+                // fix-forward #9719: an unbound operand temporary — see
+                // `admitFreshChoiceComponent_`.
+                FreshChoiceComponentAdmission admitChoice(*this);
                 if (!isFreshRecordConstructionOfExactType(e, recTy)) return;
                 llvm::AllocaInst* slot = entryAlloca(v->getType());
                 builder_.CreateStore(v, slot);
@@ -16594,6 +16597,9 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 const ast::Expr* ve = lIsPtr ? bin.right.get() : bin.left.get();
                 llvm::Value* vv = lIsPtr ? r : l;
                 const sema::TypeRef* vt = ve ? ctx_.exprType(*ve) : nullptr;
+                // fix-forward #9719: an unbound operand temporary — see
+                // `admitFreshChoiceComponent_`.
+                FreshChoiceComponentAdmission admitChoice(*this);
                 if (vt && vv->getType()->isStructTy() &&
                     vt->kind == sema::TypeRef::Kind::Named && vt->declaration &&
                     isRecordWithStringFieldsTypeRef(vt) &&

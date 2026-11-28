@@ -7179,6 +7179,9 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
         if (eqRes && isRecordWithStringFieldsTypeRef(recvTy)) {
             auto relTemp = [&](const ast::Expr* e, llvm::Value* v) {
                 if (!e || !v || !v->getType()->isStructTy()) return;
+                // fix-forward #9719: an unbound operand temporary — see
+                // `admitFreshChoiceComponent_`.
+                FreshChoiceComponentAdmission admitChoice(*this);
                 if (!isFreshRecordConstructionOfExactType(e, ts)) return;
                 llvm::AllocaInst* slot = entryAlloca(v->getType());
                 builder_.CreateStore(v, slot);

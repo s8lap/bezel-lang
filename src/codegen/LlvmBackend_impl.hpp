@@ -19081,6 +19081,47 @@ private:
         bool admitThisPassthrough = false,
         bool requireClosureProducers = false) const;
 
+    // fix-forward #9719 (§28.9 / §35.4 / §9.7, v0.360): the VALUE-LIKE CHOICE
+    // component admission of `isFreshRecordConstructionOfExactType` is
+    // OPT-IN. A choice copied out of a record (`w.sh`) is a raw copy that
+    // takes no reference of its own (§35.4), so a holder that releases the
+    // choice's payload is sound only where no such copy can outlive it. The
+    // admission is therefore armed only (a) for an UNBOUND temporary
+    // (`classifyFreshValueShapedTemp`, the `=` / `Equals` operands), which no
+    // one can read a field of, and (b) for a record LOCAL, whose release is
+    // additionally gated on `recordLocalReadOnlyThroughScalarFields`. Every
+    // other consumer (a class field initializer's dispose-time release, the
+    // box retain decision, the K8 extension receiver) keeps the pre-#9719
+    // decline. `freshChoiceComponentAdmitted_` records that an armed query
+    // admitted at least one choice component, so the record-local collector
+    // can tell a choice-dependent proof from an ordinary one.
+    mutable bool admitFreshChoiceComponent_ = false;
+    mutable bool freshChoiceComponentAdmitted_ = false;
+    struct FreshChoiceComponentAdmission {
+        const Emitter& em;
+        bool saved;
+        explicit FreshChoiceComponentAdmission(const Emitter& e)
+            : em(e), saved(e.admitFreshChoiceComponent_) {
+            em.admitFreshChoiceComponent_ = true;
+        }
+        ~FreshChoiceComponentAdmission() {
+            em.admitFreshChoiceComponent_ = saved;
+        }
+        FreshChoiceComponentAdmission(const FreshChoiceComponentAdmission&) =
+            delete;
+        FreshChoiceComponentAdmission& operator=(
+            const FreshChoiceComponentAdmission&) = delete;
+    };
+    // fix-forward #9719: is every read of the record local declared by `ld`
+    // a read of a NON-MANAGED scalar field (`w.k` with `k` a non-`string`,
+    // non-`Object` primitive or an enum)? Any other use — the bare local, a
+    // choice / record / `string` field, a method call — is a potential copy
+    // that can outlive the record, so a choice-dependent record local is not
+    // released (the leak direction, never a free). Exhaustive by
+    // construction: it reads sema's expression→symbol table, not an AST walk
+    // that could miss a node kind.
+    bool recordLocalReadOnlyThroughScalarFields(const ast::Node* ld) const;
+
     // fix #2448 / §9.7 / §28.9 (v0.235): is MethodSymbol `ms` provably a
     // "fresh record factory" for record `recTs`? Consulted by
     // collectRecordCallResultReleaseEligible to close the #2448 use-after-

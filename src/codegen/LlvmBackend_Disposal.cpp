@@ -10677,6 +10677,10 @@ Emitter::FreshValueShapedTemp
 Emitter::classifyFreshValueShapedTemp(const ast::Expr* e,
                                           const sema::TypeRef* rtIn) {
     if (!e || !rtIn) return FreshValueShapedTemp::None;
+    // fix-forward #9719 (§28.3 / §35.4, v0.360): an UNBOUND temporary has no
+    // name to read a field of, so a fresh value-like choice component of it
+    // is the temporary's own to release (see `admitFreshChoiceComponent_`).
+    FreshChoiceComponentAdmission admitChoice(*this);
     const sema::TypeRef* rt = resolveTypeParamRef(rtIn);
     if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
         !rt->declaration)
