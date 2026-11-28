@@ -36698,6 +36698,44 @@ static bool isBuiltinArrayFunctionElementStore(const ast::Expr* callee, size_t i
     return el->kind == sema::TypeRef::Kind::Function;
 }
 
+// fix #9839 (§28.9 / §28.11 / §27.5, v0.360): is a store into `t` one that
+// TAKES a reference of its own to a borrowed function value? The ONE
+// predicate the closure escape walk (`ClosureEscapeWalker::
+// storeTargetTakesReference`) and the capturer-confinement walk
+// (`collectBoxCaptureLocals`) share, so the two cannot drift. Two rows:
+//   - a function-typed, non-static INSTANCE field or auto-property of a
+//     class (`h.F := w;`): `lowerClosureFieldStore` retains (fix #9143);
+//   - an element of a built-in `Array<F>` / `IList<F>` written through the
+//     INDEXER (`h.A[0] := w;`): the indexer-set "stores the reference"
+//     (`emitFunctionElementSlotRetain`), the sibling of the `Add` row
+//     `isBuiltinArrayFunctionElementStore` names. The element type is read
+//     as written; an unknown instantiation answers false (fails closed).
+// A local, a `ref`/`out` parameter, a dictionary element, a static field and
+// a record field are plain stores and answer false.
+static bool storeTargetTakesReferenceOfItsOwn(const ast::Expr& t,
+                                              const sema::SemaContext& ctx) {
+    const sema::TypeRef* rt = ctx.exprType(t);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Function) return false;
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&t)) {
+        if (!ix->target || ix->indices.size() != 1) return false;
+        const sema::TypeRef* at = ctx.exprType(*ix->target);
+        if (!at || at->kind != sema::TypeRef::Kind::Named || at->declaration)
+            return false;
+        if (at->headName() != "Array" && at->headName() != "IList")
+            return false;
+        if (at->genericArgs.empty() || !at->genericArgs[0]) return false;
+        return at->genericArgs[0]->kind == sema::TypeRef::Kind::Function;
+    }
+    sema::Symbol* sym = ctx.exprSymbol(t);
+    auto* ms = dynamic_cast<sema::MemberSymbol*>(sym);
+    if (!ms || !ms->parent || ms->parent->kind != ast::TypeDeclKind::Class)
+        return false;
+    for (auto mod : ms->modifiers)
+        if (mod == "static") return false;
+    if (dynamic_cast<sema::FieldSymbol*>(sym)) return true;
+    return sema::isAutoPropertyStorageSymbol(sym, ctx);
+}
+
 // fix #9320 (§28.9 / §28.11 / §14.1, v0.359): the GENERIC twin of
 // `isBuiltinArrayFunctionElementStore` above — is argument `ai` of `call` a
 // function value that the callee STORES into a collection slot that TAKES a
@@ -47611,17 +47649,7 @@ struct ClosureEscapeWalker {
     // static field and a record field are all plain stores and answer false.
     // Fails closed: anything not positively recognised is "takes none".
     bool storeTargetTakesReference(const ast::Expr& t) const {
-        const sema::TypeRef* rt = ctx.exprType(t);
-        if (!rt || rt->kind != sema::TypeRef::Kind::Function) return false;
-        sema::Symbol* sym = ctx.exprSymbol(t);
-        auto* ms = dynamic_cast<sema::MemberSymbol*>(sym);
-        if (!ms || !ms->parent ||
-            ms->parent->kind != ast::TypeDeclKind::Class)
-            return false;
-        for (auto mod : ms->modifiers)
-            if (mod == "static") return false;
-        if (dynamic_cast<sema::FieldSymbol*>(sym)) return true;
-        return sema::isAutoPropertyStorageSymbol(sym, ctx);
+        return storeTargetTakesReferenceOfItsOwn(t, ctx);
     }
 
     bool isTargetIdent(const ast::Expr* e) const {
@@ -63802,21 +63830,11 @@ void Emitter::collectBoxCaptureLocals(
         // fix #9757: capturer locals stored into a class instance field (see
         // the AssignmentStmt arm below).
         std::unordered_set<const void*> fieldStored;
-        // The same test as ClosureEscapeWalker::storeTargetTakesReference: a
-        // function-typed, non-static instance field or auto-property of a
-        // class, the store lowerClosureFieldStore retains.
+        // The same predicate as ClosureEscapeWalker::storeTargetTakesReference
+        // (storeTargetTakesReferenceOfItsOwn, fix #9839): a class instance
+        // function field or a built-in `Array<F>` indexer element.
         auto classInstanceFnField = [&](const ast::Expr* t) {
-            if (!t) return false;
-            const sema::TypeRef* rt = ctx_.exprType(*t);
-            if (!rt || rt->kind != sema::TypeRef::Kind::Function) return false;
-            auto* ms = dynamic_cast<sema::MemberSymbol*>(ctx_.exprSymbol(*t));
-            if (!ms || !ms->parent ||
-                ms->parent->kind != ast::TypeDeclKind::Class)
-                return false;
-            for (auto mod : ms->modifiers)
-                if (mod == "static") return false;
-            if (dynamic_cast<sema::FieldSymbol*>(ms)) return true;
-            return sema::isAutoPropertyStorageSymbol(ms, ctx_);
+            return t && storeTargetTakesReferenceOfItsOwn(*t, ctx_);
         };
         // The lambda nesting depth a local is declared at: a name used from a
         // deeper lambda is a capture, which reads the value however it is
