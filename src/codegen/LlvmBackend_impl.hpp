@@ -25324,6 +25324,13 @@ private:
     // `collectClosureReleaseEligible` walks the declaring body, and a nested
     // lambda's own re-scan leaves the enclosing body's entries alone.
     std::unordered_set<const void*> closureEscapingScopeEndRelease_;
+    // fix #9824 (§27.5, §28.9, v0.360): a `string` local an escaping lambda
+    // captures (not cellFreeEligible_) has its declaration store the frame's
+    // reference into an entry slot kept here, so the #9774 / #9736 arm of
+    // lowerLambda (the first capture takes its own reference and the owner
+    // scope releases the frame's) finds it non-null on a path that never ran
+    // the capture site. Written by armStringLocalRefcount, read by lowerLambda.
+    std::unordered_map<const void*, llvm::AllocaInst*> capturedFrameRefEntry_;
     // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): the `out var` closure
     // recipients (keyed by the intro-site IdentifierExpr) whose fill through
     // a firing callee store leaves their slot owning a reference, and which

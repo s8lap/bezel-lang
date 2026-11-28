@@ -4682,7 +4682,19 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             }
             if (!pendingKeptForFrame) {
                 llvm::AllocaInst* frameRef = slot;  // fix #9745: see above
-                if (!smStateStruct_) {
+                // fix #9824: the declaration already stored the frame's
+                // reference into its entry slot, so a path that skips this
+                // site still releases it.
+                auto hoisted = capturedFrameRefEntry_.find(
+                    static_cast<const void*>(decl));
+                const bool frameRefHoisted =
+                    hoisted != capturedFrameRefEntry_.end() &&
+                    !smStateStruct_ && contentIsString &&
+                    hoisted->second->getFunction() ==
+                        builder_.GetInsertBlock()->getParent();
+                if (frameRefHoisted) {
+                    frameRef = hoisted->second;
+                } else if (!smStateStruct_) {
                     frameRef = entryAllocaNullPtr();
                     llvm::Value* held = builder_.CreateLoad(
                         ptrTy(), frameRef, "cap.frame.held");

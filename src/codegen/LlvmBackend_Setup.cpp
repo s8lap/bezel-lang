@@ -35313,6 +35313,30 @@ void Emitter::armStringLocalRefcount(const void* declNode,
         disposeStack_.back().push_back(d);
         return;
     }
+    // fix #9824 (§27.5, §28.9, v0.360): a local an ESCAPING lambda captures
+    // (not cellFreeEligible_, so no pending entry below) may take the #9774 /
+    // #9736 arm of lowerLambda: the first capture takes its own reference and
+    // the frame's reference is released by this scope. That arm used to store
+    // the frame's reference into its entry slot AT the capture site, so a path
+    // that skipped the site (a loop that runs zero times, an arm not taken)
+    // reached the scope's exits with a null entry and leaked the value.
+    // Store it here, at the declaration, where every path passes. The slot is
+    // dead unless the arm registers its release (a plain store otherwise).
+    capturedFrameRefEntry_.erase(declNode);
+    if (!smStateStruct_ && currentFn_ == boxCaptureLocalsFn_ &&
+        !cellFreeEligible_.count(declNode) &&
+        (singleCaptureLocals_.count(declNode) ||
+         multiCaptureLocals_.count(declNode)) &&
+        (stringLocalCandidates_.count(declNode) ||
+         stringBorrowAll_.count(declNode)) &&
+        !assignedCaptureVars_.count(declNode) &&
+        !closureEscapingScopeEndRelease_.count(declNode) && init &&
+        isStringTypeRefNonNull(ctx_.exprType(*init))) {
+        llvm::AllocaInst* frameRef = entryAllocaNullPtr();
+        builder_.CreateStore(v, frameRef);
+        capturedFrameRefEntry_[declNode] = frameRef;
+        return;
+    }
     if (currentFn_ != cellFreeEligibleFn_ ||
         currentFn_ != boxCaptureLocalsFn_ ||
         !cellFreeEligible_.count(declNode))
