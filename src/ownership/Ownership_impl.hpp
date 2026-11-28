@@ -7227,6 +7227,24 @@ private:
     // `owned` and are NOT recognised. // per §28.3, §28.11
     bool builtinOutOwnedArg(const ast::Expr* callee, std::size_t argPos);
 
+    // fix #9734 (§28.3.7, §28.3.4, §28.8, v0.360): the BORROW twin of
+    // `builtinOutOwnedArg`. Is argument `argPos` of the builtin member call
+    // whose callee is `callee` an `out` slot the stdlib declares a BORROW
+    // (a plain, non-`owned` `out` of a collection `TryGetValue` / `TryPeek` /
+    // borrowing `TryPop` / `TryDequeue`)? A POSITIVE list; a USER method's
+    // plain `out` is deliberately not read (a plain `out` accepts an owned
+    // store, so its recipient may be an owner). Defined in
+    // Ownership_Checks.cpp.
+    bool builtinOutBorrowArg(const ast::Expr* callee, std::size_t argPos);
+
+    // fix #9734: after a call, a LOCAL recipient of a borrow `out` argument
+    // (`builtinOutBorrowArg`) whose type can carry a borrow is tracked as an
+    // element borrow (Borrowed, `elementReadBorrow`), so `move` of it - or of
+    // an alias of it - is rejected exactly as for a direct borrow-returning
+    // call. A recipient currently tracked as an owner is left untouched.
+    void markBorrowOutArgs(const std::vector<ast::CallArgument>& args,
+                           const ast::Expr* callee);
+
     // §28.3 / §28.11 (issue #860): after a call, mark each argument that is an
     // `out owned` transfer (a call-site `out owned` modifier on a method whose
     // formal is genuinely `out owned`, a user `out owned` parameter, or a

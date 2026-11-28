@@ -23065,6 +23065,82 @@ bool MethodOwnership::builtinOutOwnedArg(const ast::Expr* callee,
     return false;
 }
 
+// fix #9734 (§28.3.7, §28.3.4 *Producers* "Any call", §28.8, v0.360): the
+// builtin members whose plain `out` slot the stdlib declares a BORROW, and the
+// slot's position. Each is declared with an unmarked (non-`owned`) `out` of the
+// element type, so the recipient holds a borrow of an element the receiver
+// keeps owning; the owning twins' `TryPop` / `TryDequeue` declare `out owned`
+// and are `builtinOutOwnedArg`'s, not listed here.
+//   stdlib §4.8 `Dictionary.TryGetValue(key, out value: V?)`, §4.9
+//     `OwningDictionary.TryGetValue(...)  // out is borrow`, §4.17
+//     `SortedDictionary.TryGetValue(...)`, §4.21 `OwningSlotMap
+//     .TryGetValue(handle, out value: T?)  // the out is a borrow`: arg 1.
+//   stdlib §4.11 `TryPeek(out item: T?)` on Stack / OwningStack / Queue /
+//     OwningQueue (`// out is borrow` on the owning twins), and the BORROWING
+//     `Stack<T>.TryPop(out item: T?)` / `Queue<T>.TryDequeue(out item: T?)`:
+//     arg 0.
+bool MethodOwnership::builtinOutBorrowArg(const ast::Expr* callee,
+                                          std::size_t argPos) {
+    const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    if (!ma || !ma->target) return false;
+    const sema::TypeRef* tt = ctx_.exprType(*ma->target);
+    // Same receiver recognition as `builtinOutOwnedArg`: a builtin collection
+    // is a Named TypeRef with a null declaration carrying its name on the AST
+    // node; a user type is read through its own declaration elsewhere.
+    if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
+        return false;
+    if (!tt->astNode || !tt->astNode->name ||
+        tt->astNode->name->parts.empty())
+        return false;
+    const std::string_view cn = tt->headName();
+    const std::string_view m = ma->member;
+    if (m == "TryGetValue")
+        return argPos == 1 &&
+               (cn == "Dictionary" || cn == "OwningDictionary" ||
+                cn == "SortedDictionary" || cn == "OwningSlotMap");
+    if (m == "TryPeek")
+        return argPos == 0 && (cn == "Stack" || cn == "OwningStack" ||
+                               cn == "Queue" || cn == "OwningQueue");
+    if (m == "TryPop") return argPos == 0 && cn == "Stack";
+    if (m == "TryDequeue") return argPos == 0 && cn == "Queue";
+    return false;
+}
+
+void MethodOwnership::markBorrowOutArgs(
+        const std::vector<ast::CallArgument>& args, const ast::Expr* callee) {
+    std::size_t pos = 0;
+    for (const auto& a : args) {
+        const std::size_t at = pos++;
+        if (!a.value) continue;
+        // The pre-declared spelling (`out b`) and the inline one (`out var b`)
+        // are the same borrow recipient; `out using var` is a different form.
+        if (a.modifier != "out" && a.modifier != "out var") continue;
+        if (!builtinOutBorrowArg(callee, at)) continue;
+        const auto* id = dynamic_cast<const ast::IdentifierExpr*>(a.value.get());
+        if (!id) continue;
+        auto* ls = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        if (!ls) continue;
+        const sema::TypeRef* recipTy = ls->declType;
+        if (!recipTy) recipTy = ctx_.exprType(*id);
+        // A value-typed element (`Dictionary<string, int>`) is a copy.
+        if (!isBorrowableOwnedSinkType(recipTy)) continue;
+        auto it = states_.find(ls);
+        // A recipient tracked as an owner (or moved / disposed) keeps its
+        // state. A still-unset local (`var b: Pt? := null;` is PolyNull,
+        // `var b: Pt;` Uninitialized) or an existing borrow takes the borrow.
+        if (it != states_.end() &&
+            it->second.state != OwnershipState::Borrowed &&
+            it->second.state != OwnershipState::PolyNull &&
+            it->second.state != OwnershipState::Uninitialized)
+            continue;
+        LocalOwnership lo;
+        if (it != states_.end()) lo = it->second;
+        lo.state = OwnershipState::Borrowed;
+        lo.elementReadBorrow = true;
+        states_[ls] = lo;
+    }
+}
+
 // §28.3 / §28.11 caller-side out-owned transfer (issue #860). See the header.
 void MethodOwnership::markOutOwnedArgs(
         const std::vector<ast::CallArgument>& args,
@@ -23107,6 +23183,7 @@ void MethodOwnership::markOutOwnedArgs(
     // chain fallback; `markOutOwnedArgs` was the one remaining consumer reading
     // `resolveCalleeParams` directly.
     markOutOwnedArgsCore(args, calleeOrChainFormals(callee, args), callee);
+    markBorrowOutArgs(args, callee);  // fix #9734
 }
 
 // §28.3 / §22.4 (issue #2429): the constructor-call overload — see the
