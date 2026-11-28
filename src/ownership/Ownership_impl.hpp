@@ -4783,9 +4783,21 @@ private:
         std::unordered_map<const ast::Node*, const ast::Expr*>* aliases =
             nullptr;
         const std::set<const ast::Node*>* localDeclsInArm = nullptr;
+        // fix #9723: the owning-match `case` statement itself, whose source
+        // range tells a collection receiver declared outside the construct
+        // (it outlives the arm) from one declared inside it (it does not).
+        const ast::Node* construct = nullptr;
         OwningMatchArmTaint tainted;
         bool silent = false;
     };
+    // fix #9723 (§28.11, §28.3.8 sink rule, §35.5, K8.4, v0.360): a
+    // borrowing-family element store `recv.Add(v)` (and its siblings) as an
+    // expression statement of an owning-match arm is a STORE shape of the
+    // walk below, as an assignment is. Reports when an argument roots at, or
+    // is a closure capturing, a transferred binding and the receiver
+    // outlives the arm. Returns true when it reported.
+    bool checkOwningMatchArmCollectionStore(const ast::CallExpr& call,
+                                            const OwningMatchArmEscapeCtx& cx);
 
     const ast::IdentifierExpr* findOwningMatchCaptureInLambdas(
         const ast::Expr& e,

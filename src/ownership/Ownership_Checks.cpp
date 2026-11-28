@@ -12966,6 +12966,15 @@ const ast::IdentifierExpr* MethodOwnership::findOwningMatchCaptureInLambdas(
             // store route does, so `var c := alt; c := w;
             // f := lambda(): int => c.Ping();` cannot slip through a check
             // its non-capturing twin now rejects.
+            // fix #9723 (§28.3.8 provenance clause 1, v0.360): "a captured
+            // value that carries no borrow — a value type that holds none, a
+            // null-source value, a `string` — contributes nothing, and lives
+            // in its heap capture cell". A primitive capture is a copy, so
+            // `var v := w.v; f := lambda() => v;` (the copy-then-capture
+            // remedy) roots at no binding even though `v`'s initializer
+            // reads `w`.
+            if (const sema::TypeRef* it = ctx_.exprType(*id))
+                if (it->kind == sema::TypeRef::Kind::Primitive) continue;
             if (const ast::IdentifierExpr* hit =
                     owningMatchEscapeRoot(*id, transferred, aliases, tainted))
                 return hit;
@@ -13290,8 +13299,28 @@ void MethodOwnership::checkOwningMatchArmStmtEscape(const ast::CaseStmt& cs) {
         cx.transferred = &transferred;
         cx.aliases = &aliases;
         cx.localDeclsInArm = &localDeclsInArm;
+        cx.construct = &cs;
         walkOwningMatchArmEscapeStmts(arm.stmts, cx);
     }
+}
+
+// §28.11 (v0.360): the element-store members of the borrowing-family
+// collections — each one stores its element argument as a borrow. Shared by
+// `checkCollectionBorrowStoreEscape` and fix #9723's owning-match arm leg
+// (`checkOwningMatchArmCollectionStore`), so the two cannot drift.
+static bool isBorrowingCollectionElementStoreMember(std::string_view m) {
+    return m == "Add" || m == "Insert" || m == "TryAdd" || m == "AddFirst" ||
+           m == "AddLast" || m == "AddBefore" || m == "AddAfter" ||
+           m == "Push" || m == "Enqueue";
+}
+
+// §28.11 (v0.360): the builtin borrowing-family collection heads (an owning
+// collection's `Add` takes an `owned` argument, a §28.8 transfer). See
+// `checkCollectionBorrowStoreEscape` for why `SortedSet` is listed (#2773).
+static bool isBorrowingFamilyCollectionHead(std::string_view cn) {
+    return cn == "Array" || cn == "Dictionary" || cn == "SortedDictionary" ||
+           cn == "Set" || cn == "SortedSet" || cn == "Stack" ||
+           cn == "Queue" || cn == "LinkedList";
 }
 
 // fix #4720 (§28.3 K8.3/K8.4, §35.5, v0.307): see the declarations in
@@ -13408,6 +13437,16 @@ void MethodOwnership::walkOwningMatchArmEscapeStmt(
                                                    *cx.aliases, &cx.tainted);
             viaCapture = root != nullptr;
         }
+        // fix #9723 (§28.3.8 provenance clause 6, v0.360): a FUNCTION value
+        // read from an arm-local carries the set of every form that local
+        // holds, so `var g := lambda() => b.v; f := g;` captures `b` as surely
+        // as the literal does. The borrow gate above admits no function
+        // type, so the taint the declaration of `g` recorded was never read.
+        if (!root && vt && vt->kind == sema::TypeRef::Kind::Function) {
+            root = owningMatchEscapeRoot(*value, *cx.transferred, *cx.aliases,
+                                         &cx.tainted);
+            viaCapture = root != nullptr;
+        }
         // ---- the TAINT update (fix #4720) ------------------------------
         // An arm-local DECLARATION, or an assignment whose TARGET is an
         // arm-declared local, does not escape — the local dies at the arm's
@@ -13461,6 +13500,15 @@ void MethodOwnership::walkOwningMatchArmEscapeStmt(
                     "`, \xc2\xa7""35.5), or read it only within the "
                     "arm's own block.");
         }
+    }
+    // fix #9723 (§28.11, §28.3.8 sink rule, §35.5, K8.4, v0.360): the THIRD
+    // store shape — a borrowing-collection element store as an expression
+    // statement, `fs.Add(lambda() => b.v)` or `fs.Add(b)`. See
+    // `checkOwningMatchArmCollectionStore`.
+    if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&cur)) {
+        if (es->expr)
+            if (auto* call = dynamic_cast<const ast::CallExpr*>(es->expr.get()))
+                checkOwningMatchArmCollectionStore(*call, cx);
     }
     // ---- the RECURSION -------------------------------------------------
     // A nested CONDITIONAL contributes its taint by UNION and keeps its kills
@@ -13538,6 +13586,115 @@ void MethodOwnership::walkOwningMatchArmEscapeStmt(
         }
         cx.tainted = std::move(merged);
     }
+}
+
+// fix #9723 (§28.11, §28.3.8 sink rule, §35.5, K8.4, v0.360): see the
+// declaration in Ownership_impl.hpp.
+//
+// §35.5: in an owning match "an `owned`-payload binding ... is an owned local
+// of the arm body's scope". §28.3.8 provenance clause 1: a lambda literal
+// contributes "a captured owned local its enclosing scope", and the sink
+// rule: "While its source set is non-empty, a function value may not be
+// stored ... in any collection". §28.11 rejects the plain borrow of a
+// scope-bound binding stored into a collection that outlives that scope. The
+// plain owned-local twin (`var bx := new Box(i); fs.Add(lambda() => bx.v);`)
+// is rejected by `checkCollectionBorrowStoreEscape`, whose depth map has no
+// entry for a pattern binding, so the arm binding slipped past it. MEASURED
+// (#9723, r30-c1 @ 950d66ce2): both the closure and the bare `fs.Add(b)`
+// compiled clean and failed under ASan (SEGV in `lam$0`, and a
+// heap-use-after-free).
+//
+// A receiver declared INSIDE the construct (an arm-local collection, a
+// pattern binding) dies with the arm, so a store into it is not an escape;
+// any other receiver (`this`, a field, a parameter, a local declared before
+// the `case`) outlives the arm's own block.
+bool MethodOwnership::checkOwningMatchArmCollectionStore(
+        const ast::CallExpr& call, const OwningMatchArmEscapeCtx& cx) {
+    if (cx.silent || !cx.transferred || !cx.aliases || !cx.construct)
+        return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+    if (!ma || !ma->target) return false;
+    if (!isBorrowingCollectionElementStoreMember(ma->member)) return false;
+    // A builtin collection: a Named TypeRef with no user declaration.
+    const sema::TypeRef* tt = ctx_.exprType(*ma->target);
+    if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
+        return false;
+    if (!isBorrowingFamilyCollectionHead(tt->headName())) return false;
+    // Does the receiver outlive the arm?
+    const ast::IdentifierExpr* recvRoot = identifierRoot(*ma->target);
+    if (!recvRoot) return false;
+    if (recvRoot->name != "this" && recvRoot->name != "base") {
+        sema::Symbol* rs = ctx_.exprSymbol(*recvRoot);
+        if (!rs) return false;
+        if (auto* ls = dynamic_cast<sema::LocalSymbol*>(rs)) {
+            if (!ls->decl) return false;
+            const std::uint32_t at = ls->decl->span.begin.offset;
+            if (at >= cx.construct->span.begin.offset &&
+                at <= cx.construct->span.end.offset)
+                return false;  // declared in the construct: dies with the arm
+        } else if (!dynamic_cast<sema::FieldSymbol*>(rs) &&
+                   !dynamic_cast<sema::ParameterSymbol*>(rs)) {
+            return false;
+        }
+    }
+    for (const ast::CallArgument& a : call.args) {
+        if (!a.value || !a.modifier.empty()) continue;  // `move`/`owned` arg
+        // The same two routes the assignment shape uses: a borrow-carrying
+        // value that roots at a transferred binding, or a closure that
+        // captures one.
+        const sema::TypeRef* vt = ctx_.exprType(*a.value);
+        const ast::IdentifierExpr* root = nullptr;
+        if (isBorrowableType(vt) || typeRefIsClassAssumedTypeParam(vt) ||
+            common::isBorrowBearingRecordOrSpan(vt, ctx_))
+            root = owningMatchEscapeRoot(*a.value, *cx.transferred,
+                                         *cx.aliases, &cx.tainted);
+        bool viaCapture = false;
+        if (!root) {
+            root = findOwningMatchCaptureInLambdas(
+                *a.value, *cx.transferred, *cx.aliases, &cx.tainted);
+            viaCapture = root != nullptr;
+        }
+        // A function value read from an arm-local that holds such a closure
+        // (§28.3.8 provenance clause 6) — the walk's taint names it.
+        if (!root && vt && vt->kind == sema::TypeRef::Kind::Function) {
+            root = owningMatchEscapeRoot(*a.value, *cx.transferred,
+                                         *cx.aliases, &cx.tainted);
+            viaCapture = root != nullptr;
+        }
+        if (!root) continue;
+        const std::string name(root->name);
+        report(
+            Severity::Error, a.value->span.begin,
+            std::string("this `.") + std::string(ma->member) + "(...)` " +
+                (viaCapture ? "stores a closure that captures"
+                            : "stores a borrow of") +
+                " owning-match payload binding `" + name +
+                "` into `" + std::string(recvRoot->name) +
+                "`, which outlives the arm's own block — `" + name +
+                "` is an owned local of the arm body's scope, disposed at "
+                "the arm's end (\xc2\xa7""35.5, K8.3), so the stored " +
+                (viaCapture
+                     ? std::string(
+                           "closure's source set is non-empty, and a function "
+                           "value with a non-empty source set may not be "
+                           "stored in any collection (\xc2\xa7""28.3.8 "
+                           "provenance clause 1 and sink rule)")
+                     : std::string(
+                           "borrow would outlive its source "
+                           "(\xc2\xa7""28.11 borrowing-collection store "
+                           "rule)")) +
+                ": rejected, never lifetime-extended (K8.4, v0.360). " +
+                (viaCapture
+                     ? "Copy the data the closure needs into a local and "
+                       "capture that, or call the closure only within the "
+                       "arm's own block."
+                     : "Store into an owning-family collection and transfer "
+                       "the payload with `Add(move " + name + ")` instead, "
+                       "or use `" + name + "` only within the arm's own "
+                       "block."));
+        return true;
+    }
+    return false;
 }
 
 // fix #4633 (§35.5 *The owning match* + §28.3 K3.4, v0.307): see the
@@ -18217,10 +18374,7 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return;
     const std::string_view m = ma->member;
-    const bool storing = m == "Add" || m == "Insert" || m == "TryAdd" ||
-                          m == "AddFirst" || m == "AddLast" ||
-                          m == "AddBefore" || m == "AddAfter" ||
-                          m == "Push" || m == "Enqueue" ||
+    const bool storing = isBorrowingCollectionElementStoreMember(m) ||
                           // fix #5631 (§28.11, v0.330): `GetOrAdd(key, factory)`
                           // stores BOTH the key AND the factory's result (which
                           // carries the factory's sources, including what the key
@@ -18262,10 +18416,7 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
     // gives `SortedSet<T>` the same borrowing-family value semantics as §4.17
     // ("the same … value semantics … apply") — so it joins the whitelist in
     // the same commit that makes it reachable, per #3428's explicit request.
-    const bool borrowingFamily =
-        cn == "Array" || cn == "Dictionary" || cn == "SortedDictionary" ||
-        cn == "Set" || cn == "SortedSet" || cn == "Stack" || cn == "Queue" ||
-        cn == "LinkedList";
+    const bool borrowingFamily = isBorrowingFamilyCollectionHead(cn);
     // fix #3839 (§15.4 / §28.11, ruling #3429, v0.288): `OwningDictionary` is
     // NOT a borrowing-family collection — its VALUE slot takes `owned` (a
     // §28.8 transfer, `builtinOwnedSinkArg`) — but §15.4/§28.11's v0.288
