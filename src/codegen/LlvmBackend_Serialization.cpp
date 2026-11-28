@@ -4744,6 +4744,15 @@ bool Emitter::isSerializationCall(const ast::CallExpr& call,
         !recvTy->astNode->name->parts.empty() &&
         isBuiltinSerializerTypeRef(recvTy)) {
         const std::string_view rcn = recvTy->headName();
+        // fix #9775 (spec §8.1 / §8.3 / §8.5, stdlib §2.15, v0.360): the
+        // universal Object members of a concrete handle that declares no
+        // override of them are NOT this handler's: it lowers none of them, so
+        // claiming them dropped the call to nothing.  They take the ordinary
+        // member dispatch (`isNoOverrideIdentityBuiltinName`'s arm).
+        // `JsonSerializer.ToString` is declared (§2.15) and stays here.
+        if ((mn == "ToString" || mn == "Equals" || mn == "GetHashCode") &&
+            common::isNoOverrideIdentityBuiltinName(rcn))
+            return false;
         if (rcn == "BinarySerializer" || rcn == "BinaryDeserializer") return true;
         // §2.15: JsonSerializer / JsonDeserializer instance methods.
         if (rcn == "JsonSerializer" || rcn == "JsonDeserializer") return true;
@@ -5222,6 +5231,12 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
         if (rcn == "ISerializer") {
             llvm::Value* ser = lowerExpr(*ma->target);
             if (!ser) return nullptr;
+            // fix #9775 (spec §8.1 / §8.5, v0.360): `ToString()` on the
+            // interface head is `Object`'s virtual member: the dynamic call
+            // through the handle's vtable (JsonSerializer's declared override,
+            // else §8.5's qualified name), as the `Object` carrier does.
+            if (methodName == "ToString" && call.args.empty())
+                return lowerObjectToString(ser);
             lowerSerializerWriteMethod(ser, methodName, call);
             return nullptr;
         }
@@ -5232,6 +5247,9 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
         if (rcn == "IDeserializer") {
             llvm::Value* der = lowerExpr(*ma->target);
             if (!der) return nullptr;
+            // fix #9775 (spec §8.1 / §8.5, v0.360): see ISerializer above.
+            if (methodName == "ToString" && call.args.empty())
+                return lowerObjectToString(der);
             bool handled = false;
             llvm::Value* v = lowerDeserializerReadMethod(der, methodName, call, handled);
             if (handled) return v;

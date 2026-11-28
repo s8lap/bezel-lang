@@ -31507,6 +31507,23 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                         !dynamic_cast<sema::MethodSymbol*>(
                             ctx_.exprSymbol(*call->callee)))
                         return true;
+                    // fix #9775 (§8.1 / §8.5 / §28.9, v0.360): the FIFTH spelling
+                    // of the same shape: the builtin serialization interface
+                    // heads `ISerializer` / `IDeserializer` (stdlib §2.14),
+                    // which carry no declaration. `x.ToString()` on one lowers
+                    // (tryLowerSerializationCall) to `lowerObjectToString`
+                    // over the handle's vtable, whose slot 3 mints a fresh +1
+                    // string (`bz_binser_obj_tostring` / `bz_binder_obj_tostring`)
+                    // or a user class's `classToStringThunk`: +1-or-sentinel,
+                    // as at every arm above.
+                    if (call->args.empty() && tt &&
+                        tt->kind == sema::TypeRef::Kind::Named &&
+                        !tt->declaration &&
+                        (tt->headName() == "ISerializer" ||
+                         tt->headName() == "IDeserializer") &&
+                        !dynamic_cast<sema::MethodSymbol*>(
+                            ctx_.exprSymbol(*call->callee)))
+                        return true;
                 }
             }
         }

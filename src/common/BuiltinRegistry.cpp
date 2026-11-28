@@ -301,8 +301,19 @@ constexpr std::array<std::string_view, 3> kFfiBufferBuiltins = {
 // `TaskScope` / `Random` / `FileStream`: those are separate #2457 slices
 // (issue #3896), and `Random` in particular is pinned as still-rejected by
 // `tests/codegen/object_contract_unlowered_member_2922_test.cpp`.
-constexpr std::array<std::string_view, 3> kNoOverrideIdentityBuiltins = {
+//
+// fix #9775 (stdlib §2.15, v0.360; language spec §8.1 / §8.3 / §8.5): the
+// three concrete serialization handles that declare NO §8.1 override join the
+// row: `BinarySerializer`, `BinaryDeserializer`, `JsonDeserializer` (stdlib
+// §2.15 lists no `ToString` / `Equals` / `GetHashCode` on them; only
+// `JsonSerializer` declares `ToString`, so it is not here).  The serialization
+// instance-method handler used to claim every member of these receivers and
+// lower the Object ones to NOTHING (a #3079 / #2434 warning and an empty or
+// zero-initialised value); they now take this row's dispatch, as the
+// `Object`-carrier spelling already did through the runtime's vtable.
+constexpr std::array<std::string_view, 6> kNoOverrideIdentityBuiltins = {
     "Stopwatch", "CancellationToken", "Lock",
+    "BinarySerializer", "BinaryDeserializer", "JsonDeserializer",
 };
 
 // The heap-pointer reference builtins shared by BOTH codegen rep paths in
