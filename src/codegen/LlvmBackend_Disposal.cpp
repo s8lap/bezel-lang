@@ -1323,6 +1323,32 @@ void Emitter::emitOwnedParamCaptureDispose(sema::Symbol* p, llvm::Value* obj) {
             emitDisposeAndReclaim(obj);
             return;
         }
+        // (4b) fix #9850 (§28.1 / §28.3 / §29.11, v0.360): an `owned v:
+        // IEnumerable<T>` parameter of an iterator or async method. The
+        // argument lowering now TRANSFERS the §29.11 wrapper it mints at an
+        // `owned` formal, so the frame that captured the parameter is its
+        // owner and this teardown is its one discharge. The value is
+        // vtable-backed but in either of two families — a §29.11 iterator-
+        // format frame (slot-1 Dispose frees it and what it owns) or a raw user
+        // class (slot-2 Dispose + block release) — so it takes the SAME
+        // slot-0-discriminated `iterEnumOrClassDispose` entry the plain-method
+        // parameter is registered with (registerUnwindOwnedParam), never the
+        // bare class dispatch (slot 2 of a wrapper is MoveNext). A real alloca
+        // carries the value because `emitDisposals` reads its entry back
+        // through `boxedStorage`; the caller has already null-guarded `obj`
+        // and nulls the frame slot itself.
+        if (bn == "IEnumerable") {
+            llvm::IRBuilder<> entryBuilder(
+                &*currentFn_->getEntryBlock().getFirstInsertionPt());
+            llvm::AllocaInst* slot = entryBuilder.CreateAlloca(
+                ptrTy(), nullptr, "opc.ienum.slot");
+            builder_.CreateStore(obj, slot);
+            Disposal d{slot, nullptr};
+            d.iterEnumOrClassDispose = true;
+            std::vector<Disposal> one{d};
+            emitDisposals(one, /*isUnwind=*/false);
+            return;
+        }
     }
     // (5) Anything unrecognised — LOUD `internal:` warning, do NOT take the
     // silent vtable jump. The fix's premise is that the default must invert:

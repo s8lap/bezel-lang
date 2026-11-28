@@ -29340,6 +29340,10 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
             // different subsystem from this discharge. Recording the residual
             // rather than half-fixing it here is the same call #6415's producer
             // made for the list heads, one family out.
+            // fix #9850: that reconciliation is now made (the argument lowering
+            // transfers the wrapper at an `owned` formal), and the pure
+            // `IEnumerable<T>` head is discharged by the #7961 iterator-format
+            // arm below — never by this collection arm's runtime kind tag.
             // This conjunction IS the classifier the comments above and in
             // `LlvmBackend_impl.hpp` call `isCollIfaceHead`; naming it here is
             // what makes a reader's grep for that name land.
@@ -29599,10 +29603,29 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
     // the same slot-1 disposal a local at this head gets (the `isSyncIterEnum`
     // arm of registerUsingDisposal), with the parameter arms' own auto-drop /
     // unwind-only split.
+    //
+    // fix #9850 (§28.1 / §28.3 *Unbound owned temporaries* / §28.8.1, §29.11,
+    // v0.360): the same disposal for an `owned` parameter at the pure
+    // `IEnumerable<T>` head. The callee owns such a parameter exactly as it
+    // owns an `owned IEnumerator<T>` one (§28.1), and the value it holds is a
+    // §29.11 vtable-backed enumerable whose slot-1 Dispose frees the frame and
+    // whatever the frame owns (a wrapped `new` user class, a drained pipeline,
+    // an iterator frame). The argument lowering (`buildOrderedArgs` and the
+    // imported-callee arm) now TRANSFERS the wrapper it mints at an `owned`
+    // formal instead of keeping a scope-end disposal of it, so this entry is
+    // the one discharge: an undischarged parameter is auto-dropped here, a
+    // stored / forwarded / returned one is disposed on the unwind edge only.
+    // A raw user class reaching the slot (a caller that does not wrap) takes
+    // the class arm of the same slot-0 discriminator.
+    const bool ownedIEnumerableHead =
+        rt && rt->kind == sema::TypeRef::Kind::Named && !rt->declaration &&
+        rt->astNode && rt->astNode->name &&
+        !rt->astNode->name->parts.empty() && rt->headName() == "IEnumerable";
     if (rt && rt->kind == sema::TypeRef::Kind::Named && !rt->declaration &&
         rt->astNode && rt->astNode->name &&
         !rt->astNode->name->parts.empty() &&
-        common::isSyncIterFormatEnumeratorHead(rt->headName())) {
+        (common::isSyncIterFormatEnumeratorHead(rt->headName()) ||
+         ownedIEnumerableHead)) {
         Disposal d{slot, nullptr};
         // A user class may implement `IEnumerator<T>` and reach the slot as a
         // RAW class instance (class vtable, Dispose at slot 2, §28.2), not an

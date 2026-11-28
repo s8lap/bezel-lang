@@ -6527,7 +6527,35 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             // isBuiltinInterfaceHead comment). Word 0 is a real
                             // Bezel vtable either way, so the slot-2
                             // dynamicDispose dispatch is safe.
-                            emitDisposeAndReclaim(obj);
+                            //
+                            // fix #9850 (§28.3 / §29.11, v0.360): EXCEPT at
+                            // the `IEnumerable<T>` head, whose value may be a
+                            // §29.11 iterator-format frame (the wrapper an
+                            // `owned` formal now receives) — slot 2 of that
+                            // vtable is MoveNext, not Dispose. Route it
+                            // through the slot-0-discriminated
+                            // `iterEnumOrClassDispose` entry, the same one
+                            // the parameter's own scope-end entry uses.
+                            const sema::TypeRef* dvt =
+                                ctx_.exprType(*ds->value);
+                            if (dvt &&
+                                dvt->kind == sema::TypeRef::Kind::Named &&
+                                !dvt->declaration && dvt->astNode &&
+                                dvt->astNode->name &&
+                                !dvt->astNode->name->parts.empty() &&
+                                dvt->headName() == "IEnumerable") {
+                                llvm::IRBuilder<> eb(&*currentFn_
+                                    ->getEntryBlock().getFirstInsertionPt());
+                                llvm::AllocaInst* dslot = eb.CreateAlloca(
+                                    ptrTy(), nullptr, "disc.ienum.slot");
+                                builder_.CreateStore(obj, dslot);
+                                Disposal dd{dslot, nullptr};
+                                dd.iterEnumOrClassDispose = true;
+                                std::vector<Disposal> one{dd};
+                                emitDisposals(one, /*isUnwind=*/false);
+                            } else {
+                                emitDisposeAndReclaim(obj);
+                            }
                             builder_.CreateStore(nullVal, slotAddr);
                             // #2310 / §29.8 / §30.1 (#973a residual): also null the
                             // FRAME capture slot of an `owned` state-machine parameter

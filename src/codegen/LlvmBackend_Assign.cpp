@@ -21512,6 +21512,50 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 // enclosing statement's scope, which fires emitDisposals
                 // on the normal exit path. (#29.2 / stdlib §4.18 / §4.1 /
                 // §28.3, v0.298.)
+                //
+                // fix #9850 (§28.3 *Unbound owned temporaries*, §28.8.1,
+                // §28.1, v0.360): at an `owned` formal the wrapper is NOT a
+                // caller temporary — the call transfers it, and with it what
+                // it owns, to the callee, which disposes it (the `IEnumerable`
+                // arm of registerUnwindOwnedParam) or hands it on (an owned
+                // field, a return, another `owned` argument). §28.3.11: "A
+                // temporary that had already transferred — into an `owned`
+                // parameter ... — is not disposed by this pass (its new
+                // owner's rules govern)". The caller's entry is therefore the
+                // #993 shape: unwind-ONLY (a LATER argument that throws before
+                // the call runs reclaims it, "a temporary whose transfer point
+                // was never reached"), and discharged with the other
+                // `argTempSlots` before the call. Keeping the scope-end entry
+                // freed the wrapper the callee had stored (heap-use-after-
+                // free) and, once the callee disposes it, would free it twice.
+                if (params[idx].modifier == "owned") {
+                    d.unwindOnly = true;
+                    argTempSlots.push_back(eslot);
+                    // `move q` of an owned local: the wrapper was minted
+                    // OWNING the user-class source (`ownsSrc`, a `move` is no
+                    // named owner), so from here on the wrapper's entry is the
+                    // source's reclaim on the unwind edge too. Vacate `q`'s
+                    // slot now rather than at the call (the post-loop nulling
+                    // below), or a later argument's throw disposes the source
+                    // through `q`'s own unwind entry AND through the wrapper.
+                    // Only the user-class wrap owns its source; a borrowing
+                    // collection wrap leaves the source with `q`.
+                    const sema::TypeRef* srcTy = ctx_.exprType(*a.value);
+                    if (transferredOwnedSlotNulled && srcTy &&
+                        srcTy->kind == sema::TypeRef::Kind::Named &&
+                        srcTy->declaration &&
+                        srcTy->declaration->kind == ast::TypeDeclKind::Class &&
+                        !transferredOwnedArgSlots.empty()) {
+                        auto& [tslot, tsrc] = transferredOwnedArgSlots.back();
+                        llvm::Type* ety = nullptr;
+                        if (llvm::Value* addr =
+                                tslot ? boxedStorage(tslot, ety) : nullptr;
+                            addr && ety && ety->isPointerTy())
+                            builder_.CreateStore(
+                                llvm::ConstantPointerNull::get(ptrTy()), addr);
+                        nullStateMachineOwnedParamCapture(tsrc);
+                    }
+                }
                 disposeStack_.back().push_back(d);
             }
             // §9 / §9.1 (#1759): passing `this` of a record method by value —

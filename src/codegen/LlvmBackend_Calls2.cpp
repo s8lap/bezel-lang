@@ -19647,6 +19647,15 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             asyncHandlerSpillSlots_.push_back(eslot);
                         Disposal d{eslot, nullptr};
                         d.iterEnumDispose = true;
+                        // fix #9850 (§28.3 *Unbound owned temporaries*,
+                        // §28.8.1, v0.360): the imported-callee twin of the
+                        // local arm — an `owned` formal takes the wrapper, so
+                        // the caller's entry is unwind-only and discharged
+                        // with `argTempSlots` before the call.
+                        if (formalMod == "owned") {
+                            d.unwindOnly = true;
+                            argTempSlots.push_back(eslot);
+                        }
                         disposeStack_.back().push_back(d);
                     }
                 }
@@ -19717,6 +19726,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         isOwnedTempArg =
                             common::calleeReturnsOwned(*ce, ctx_);
                     }
+                    // fix #9850 (§28.3 *Unbound owned temporaries*, §29.11,
+                    // v0.360): the local arm's #9827 rule. When the argument
+                    // was wrapped, `v` is the §29.11 wrapper, whose own
+                    // unwind-only entry (above) already reclaims it and the
+                    // source it owns if a later argument throws; a second
+                    // class entry over the same pointer disposed it twice
+                    // (and through slot 2, which on a wrapper is MoveNext).
+                    if (argWrapperMinted) isOwnedTempArg = false;
                     if (isOwnedTempArg) {
                         const sema::TypeRef* at = ctx_.exprType(*av);
                         bool isClassInstance =
