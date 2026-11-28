@@ -2749,8 +2749,16 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
 // access (`this.seq`, `obj.seq`) is owned by the object. A bare-identifier
 // property read is named when it is an auto-property or a proven lend (§28.9
 // makes a property read a lend), mirroring the for-in consumers.
+// fix #9845 (spec §28.3 announcement table, §28.9, v0.360): a postfix `!` only
+// asserts non-null; it does not mint a value. `_s!.Count()` reads the same
+// named field as `_s.Count()`, so the `!` wrapper is unwrapped first (as
+// `isOrderedBorrowCallResult` does). A `call()!` still reaches the fresh-
+// temporary arm, because its operand is a CallExpr.
 bool Emitter::materializeSourceIsNamed(const ast::Expr& recvExpr) {
-    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&recvExpr)) {
+    const ast::Expr* x = &recvExpr;
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(x))
+        x = pb->operand.get();
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(x)) {
         sema::Symbol* sym = ctx_.exprSymbol(*id);
         if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
             dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr ||
@@ -2758,10 +2766,10 @@ bool Emitter::materializeSourceIsNamed(const ast::Expr& recvExpr) {
             return true;
         if (auto* ps = dynamic_cast<sema::PropertySymbol*>(sym))
             return sema::isAutoPropertyStorageSymbol(ps, ctx_) ||
-                   (!isVirtualProperty(ps) && propertyReadIsLend(ps, &recvExpr));
+                   (!isVirtualProperty(ps) && propertyReadIsLend(ps, x));
         return false;
     }
-    return dynamic_cast<const ast::MemberAccessExpr*>(&recvExpr) != nullptr;
+    return dynamic_cast<const ast::MemberAccessExpr*>(x) != nullptr;
 }
 
 // fix #9563 (stdlib §5, spec §28.3 *Exception-path discharge*, §28.9, v0.360):

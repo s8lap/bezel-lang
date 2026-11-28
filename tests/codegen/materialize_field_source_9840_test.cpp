@@ -126,3 +126,43 @@ BEZEL_TEST(materialize_field_source_9840, property_getter_over_field_throw_mid_d
     expectClean(prog(2, kInst, "S.Count()", "  public property S: IEnumerable<int> => _s;\n"), "200\n0\n");
 }
 
+
+// fix #9845 (spec §28.3 announcement table, §28.9, v0.360): a postfix `!` on a
+// nullable field only asserts non-null, so `_s!.Count()` must be classified as
+// reading the NAMED field, exactly like `_s.Count()`. Every row below is RED on
+// the base (the field is freed as a temporary) and GREEN after the fix.
+namespace {
+const char* kNullInst = "private owned _s: IEnumerable<int>? := new TSource();";
+// A temporary behind `!` is still the terminal's to dispose; these controls pin
+// that the unwrap does not stop the fresh-temporary arm.
+const char* kMake = "  public method Make(): owned IEnumerable<int>?\n"
+                    "    return new TSource();\n"
+                    "  end Make;\n";
+}  // namespace
+
+BEZEL_TEST(materialize_field_source_9840, nullable_bang_implicit_this_field_no_throw_9845) {
+    expectClean(prog(-1, kNullInst, "_s!.Count()", ""), "0\n800\n");
+}
+
+BEZEL_TEST(materialize_field_source_9840, nullable_bang_implicit_this_field_throw_mid_drain_9845) {
+    expectClean(prog(2, kNullInst, "_s!.Count()", ""), "200\n0\n");
+}
+
+BEZEL_TEST(materialize_field_source_9840, nullable_bang_explicit_this_field_no_throw_9845) {
+    expectClean(prog(-1, kNullInst, "this._s!.Count()", ""), "0\n800\n");
+}
+
+BEZEL_TEST(materialize_field_source_9840, nullable_bang_explicit_this_field_throw_mid_drain_9845) {
+    expectClean(prog(2, kNullInst, "this._s!.Count()", ""), "200\n0\n");
+}
+
+// Control (base-green by design): a fresh temporary behind `!` is disposed by
+// the terminal, so the owned source must be freed exactly once (no leak under
+// the checked oracle).
+BEZEL_TEST(materialize_field_source_9840, nullable_bang_call_temporary_no_throw_9845) {
+    expectClean(prog(-1, "", "Make()!.Count()", kMake), "0\n800\n");
+}
+
+BEZEL_TEST(materialize_field_source_9840, nullable_bang_call_temporary_throw_mid_drain_9845) {
+    expectClean(prog(2, "", "Make()!.Count()", kMake), "200\n0\n");
+}
