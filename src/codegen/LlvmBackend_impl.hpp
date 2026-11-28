@@ -24487,7 +24487,7 @@ private:
     // collectStringReleaseEligible analyzed (stringReleaseEligibleFn_).
     bool returnedStringLocalOwnsPlusOne(const ast::Expr* e) const;
     // fix #9727 (§28.9, §27.5, §28.3, v0.360): a captured, non-nullable
-    // `string` local that is returned by name and is never written. The #4198
+    // `string` local that is returned by name (written too, #9785). The #4198
     // model above suppresses the envdtor's release and lets the return hand
     // the frame's one reference over, so every path that does NOT return the
     // local leaks it. Such a local instead keeps its own reference to the

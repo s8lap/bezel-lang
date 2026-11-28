@@ -33642,21 +33642,27 @@ bool Emitter::isBaseExceptionToStringCall(const ast::Expr* e) const {
 // fix #9727 (§28.9, §27.5, §28.3, v0.360): see the declaration in
 // LlvmBackend_impl.hpp. The shape: a `string` local that a non-escaping lambda
 // captures (`cellFreeEligible_`: every env is dead by the owner's scope end)
-// and that the body also returns by name, never written. Its one reference is
-// released ONCE, by the owner scope's deferred content release
+// and that the body also returns by name. Its one reference is released
+// ONCE, by the owner scope's deferred content release
 // (`capturedCellContentRelease`, registered at the declaration and rebound to
 // the cell holder at the capture site), on every exit; each `return` of it
-// mints the caller's reference. A written local keeps the #4198 / #2706
-// trade (suppressed release, bounded leak): its cell's write path has its own
-// accounting this does not touch. Every set consulted is the analyzed body's,
+// mints the caller's reference. Every set consulted is the analyzed body's,
 // so a lambda body naming an enclosing local answers false.
+//
+// fix #9785 (§27.5, §28.9, v0.360): a WRITTEN local too (by the frame or by
+// a lambda). Every write to a non-nullable `string` local or capture cell
+// releases the value it displaces and takes a reference to the one it stores
+// (lowerStringLocalReassign), so the slot, and the cell after the capture,
+// owns exactly one reference to whatever it holds, and the deferred release
+// reads the cell's CURRENT content. Excluding it kept the #4198 transfer:
+// `return t;` handed the frame's reference over and erased the scope's
+// deferred release, so every exit lowered after it leaked the string.
 bool Emitter::capturedStringReturnedOwned(const void* declNode) const {
     if (!declNode || currentFn_ != stringReleaseEligibleFn_ ||
         currentFn_ != cellFreeEligibleFn_ ||
         currentFn_ != boxCaptureLocalsFn_)
         return false;
     if (!returnedCaptureVars_.count(declNode) ||
-        assignedCaptureVars_.count(declNode) ||
         !cellFreeEligible_.count(declNode))
         return false;
     if (!stringLocalCandidates_.count(declNode) &&

@@ -5195,6 +5195,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // matching the method-return arm's #2196 reasoning: `bz_string_retain`
         // is a no-op on null, so a `return null;` is still a null carry rather
         // than a +1.
+        // fix #9785 (§28.9, §27.5, v0.360): set by the three `string` return
+        // mints below (accessor, lambda, method). A return that minted the
+        // caller's reference took nothing from the frame, so the scope-exit
+        // erase of the returned slot's entries further down must keep the
+        // owner scope's deferred release of a captured cell's content.
+        bool retMintedString = false;
         if (const ast::Type* accRet6449 = returnReprTypeNode())
             if (inStandalonePropBlockGetter_ && v && rs->value &&
                 v->getType()->isPointerTy()) {
@@ -5203,8 +5209,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     accRetTy6449->kind == sema::TypeRef::Kind::Primitive &&
                     accRetTy6449->primitive == sema::PrimitiveType::String &&
                     !isPlusOneStringProducer(rs->value.get()) &&
-                    !returnedStringLocalOwnsPlusOne(rs->value.get()))
+                    !returnedStringLocalOwnsPlusOne(rs->value.get())) {
                     emitStringRetain(v);
+                    retMintedString = true;
+                }
                 // fix #8537 (§28.9 / §8.6, v0.357): the block getter of an
                 // `Object`/interface-typed property returning a `string`.
                 mintObjectReturnStringRef(v, rs->value.get(), accRetTy6449);
@@ -5253,8 +5261,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             lamRet->kind == sema::TypeRef::Kind::Primitive &&
             lamRet->primitive == sema::PrimitiveType::String &&
             !isPlusOneStringProducer(rs->value.get()) &&
-            !returnedStringLocalOwnsPlusOne(rs->value.get()))
+            !returnedStringLocalOwnsPlusOne(rs->value.get())) {
             emitStringRetain(v);
+            retMintedString = true;
+        }
         // fix #8537 (§28.9 / §8.6, v0.357): a block-bodied lambda whose
         // result type is `Object`/an interface, returning a `string`.
         if (rs->value && !currentReturnTypeNode_ && lamRet)
@@ -5337,8 +5347,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 declRet->kind == sema::TypeRef::Kind::Primitive &&
                 declRet->primitive == sema::PrimitiveType::String &&
                 !isPlusOneStringProducer(rs->value.get()) &&
-                !returnedStringLocalOwnsPlusOne(rs->value.get()))
+                !returnedStringLocalOwnsPlusOne(rs->value.get())) {
                 emitStringRetain(v);
+                retMintedString = true;
+            }
             // fix #8537 (§28.9 / §8.6, v0.357): the method whose DECLARED
             // return type is `Object`/an interface, returning a `string`
             // (`F(x: string): Object  return x;`) — see
@@ -5696,7 +5708,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 scope.erase(
                     std::remove_if(scope.begin(), scope.end(),
                         [retSlot, retKeepsClosureRelease,
-                         retKeepsStringRelease](const auto& e) {
+                         retKeepsStringRelease,
+                         retMintedString](const auto& e) {
                             // #1418 / §27.5 / §28.9: if the returned local is a
                             // lambda-CAPTURED value local, its slot is the shared
                             // capture-cell holder. Returning it yields a COPY of the
@@ -5719,7 +5732,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                      e.closureRelease) &&
                                    !(retKeepsStringRelease &&
                                      (e.stringRelease ||
-                                      e.capturedCellContentRelease));
+                                      e.capturedCellContentRelease)) &&
+                                   // fix #9785: the frame keeps its
+                                   // reference to the cell's content.
+                                   !(retMintedString &&
+                                     e.capturedCellContentRelease &&
+                                     e.capturedCellContentString);
                         }),
                     scope.end());
             }
