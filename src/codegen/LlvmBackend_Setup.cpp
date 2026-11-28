@@ -32305,6 +32305,27 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             TextReaderReceiverKind::None)
             return true;  // emitTextReaderReadToEnd → initStringRc → rc=1
     }
+    // fix #9812 (stdlib §7.4, spec §7.5 / §28.9, v0.360): the `?.` spelling of
+    // `ReadLine` / `ReadToEnd` on a `TextReader?` receiver. The `?.` lowering
+    // (lowerNullCondBuiltinCall) runs the `.` twin's own read on the non-null
+    // path, which mints the same fresh rc := 1 string (a bare null on the null
+    // path, which every release tolerates). Without this arm the `.` arms above
+    // (which read the `.` spelling only) never matched, the bind took the
+    // BORROW reading, and every read leaked its line.
+    if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
+        if (call->args.empty() && call->callee) {
+            if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
+                    call->callee.get())) {
+                if ((ncm->member == "ReadLine" || ncm->member == "ReadToEnd") &&
+                    ncm->target && !calleeResolvedBySema(*call, ctx_)) {
+                    auto* tt = ctx_.exprType(*ncm->target);
+                    if (tt && tt->kind == sema::TypeRef::Kind::Named &&
+                        !tt->declaration && tt->headName() == "TextReader")
+                        return true;
+                }
+            }
+        }
+    }
     // fix #9260 (stdlib §7.4 / §2.1 / §4.6 / §28.3 / §28.9, v0.359): the
     // built-in `TextReader.ReadLine(): string?` is a +1 string PRODUCER — the
     // §7.4 sibling of the `ReadToEnd` arm above.

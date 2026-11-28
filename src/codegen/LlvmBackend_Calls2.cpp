@@ -29986,7 +29986,11 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
     if (nullableValueRcv) {
         const std::string_view rh = builtinTypeName(rcvTy);
         if (!(rh == "DateTime" || rh == "TimeSpan" || rh == "DateOnly" ||
-              rh == "TimeOnly" || rh == "Guid"))
+              rh == "TimeOnly" || rh == "Guid" ||
+              // fix #9812 (stdlib §7.4 / §3.2, §7.5): `TextReader?` /
+              // `Encoding?` are the `{i8; i32}` carrier of a built-in whose
+              // `.` spelling lowers over the bare i32.
+              isNullableI32BuiltinTy(rcvTy)))
             return nullptr;
     }
     const bool valueResult = !unitResult && isNullableValueTy(callTy);
