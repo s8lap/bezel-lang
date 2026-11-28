@@ -2900,6 +2900,40 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
     auto* geTy = llvm::FunctionType::get(ptrTy(), {ptrTy()}, false);
     llvm::Value* en = builder_.CreateCall(geTy, geFnPtr, {srcObj}, "mat.getenum");
 
+    // fix #9828 (stdlib §5, spec §28.3 *Exception-path discharge*, §28.9,
+    // v0.360): a user `GetEnumerator()` may THROW. No enumerator exists then,
+    // so nothing but a TEMPORARY source is owned here (a named source is
+    // disposed at its own scope end, as on the drain's later gates). Give it
+    // back before the snapshot is allocated and the drain started, then route
+    // the fault outward. Same new-exception test as the drain gates.
+    {
+        llvm::Value* gExc =
+            builder_.CreateLoad(ptrTy(), emitExcSlot(), "mat.ge.exc");
+        llvm::Value* gPending = builder_.CreateICmpNE(
+            gExc, llvm::ConstantPointerNull::get(ptrTy()));
+        if (llvm::Value* entryExc = disposerEntryExcHere())
+            gPending = builder_.CreateAnd(
+                gPending, builder_.CreateICmpNE(gExc, entryExc));
+        auto* gFaultBB =
+            llvm::BasicBlock::Create(llvm_, "mat.ge.fault", currentFn_);
+        auto* gContBB =
+            llvm::BasicBlock::Create(llvm_, "mat.ge.cont", currentFn_);
+        builder_.CreateCondBr(gPending, gFaultBB, gContBB);
+        builder_.SetInsertPoint(gFaultBB);
+        if (!materializeSourceIsNamed(recvExpr)) {
+            auto* dTy = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
+                                                {ptrTy()}, false);
+            llvm::Value* svt = builder_.CreateLoad(ptrTy(), srcObj);
+            llvm::Value* sslot =
+                builder_.CreateGEP(ptrTy(), svt, {builder_.getInt32(1)});
+            builder_.CreateCall(dTy, builder_.CreateLoad(ptrTy(), sslot),
+                                {srcObj});
+        }
+        builder_.CreateBr(gContBB);
+        builder_.SetInsertPoint(gContBB);
+        emitPendingCheck();
+    }
+
     // Allocate the result array (esz-byte elements).
     auto* allocFn = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
     llvm::Value* arr = builder_.CreateCall(

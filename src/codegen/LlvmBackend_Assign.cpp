@@ -18483,25 +18483,40 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             auto* bb = llvm::BasicBlock::Create(llvm_, "entry", f);
             llvm::IRBuilder<> b(bb);
             llvm::Value* self = f->arg_begin();
+            // fix #9828 (spec §28.3 *Exception-path discharge*, §29.11,
+            // v0.360): the source's `GetEnumerator()` may THROW, so it runs
+            // BEFORE the clone is allocated and a raise returns null with
+            // nothing to give back (the clone used to be allocated first and
+            // leaked on the raise: 32 B per throw).
+            llvm::Value* srcObj = b.CreateLoad(ptrTy(), b.CreateStructGEP(stTy, self, 2));
+            // Fresh inner enumerator: call the source's GetEnumerator(srcObj).
+            llvm::Value* innerEnum;
+            if (srcGetEnumFn) {
+                innerEnum = b.CreateCall(srcGetEnumFn->getFunctionType(),
+                                         srcGetEnumFn, {srcObj});
+                llvm::Value* excP = b.CreateLoad(
+                    ptrTy(), b.CreateCall(declareC("bz_exc_addr", ptrTy(), {})));
+                auto* raisedBB = llvm::BasicBlock::Create(llvm_, "ge.raised", f);
+                auto* okBB = llvm::BasicBlock::Create(llvm_, "ge.ok", f);
+                b.CreateCondBr(b.CreateIsNotNull(excP), raisedBB, okBB);
+                b.SetInsertPoint(raisedBB);
+                b.CreateRet(llvm::ConstantPointerNull::get(ptrTy()));
+                b.SetInsertPoint(okBB);
+            } else {  // fallback: reuse the existing inner enumerator (still distinct
+                  // wrapper struct → disposal stays independent of the source).
+                innerEnum = b.CreateLoad(ptrTy(), b.CreateStructGEP(stTy, self, 1));
+            }
             uint64_t cloneSz = module_->getDataLayout().getTypeAllocSize(stTy);
             auto* callocFT = llvm::FunctionType::get(ptrTy(), {i64(), i64()}, false);
             auto* callocC = module_->getOrInsertFunction("calloc", callocFT).getCallee();
             llvm::Value* clone = b.CreateCall(callocFT, callocC,
                 {llvm::ConstantInt::get(i64(), 1),
                  llvm::ConstantInt::get(i64(), (int64_t)cloneSz)});
-            // Copy vtable (slot 0) and source object (slot 2).
+            // Copy vtable (slot 0), the fresh inner enumerator (slot 1) and
+            // the source object (slot 2).
             llvm::Value* vt = b.CreateLoad(ptrTy(), b.CreateStructGEP(stTy, self, 0));
             b.CreateStore(vt, b.CreateStructGEP(stTy, clone, 0));
-            llvm::Value* srcObj = b.CreateLoad(ptrTy(), b.CreateStructGEP(stTy, self, 2));
             b.CreateStore(srcObj, b.CreateStructGEP(stTy, clone, 2));
-            // Fresh inner enumerator: call the source's GetEnumerator(srcObj).
-            llvm::Value* innerEnum;
-            if (srcGetEnumFn)
-                innerEnum = b.CreateCall(srcGetEnumFn->getFunctionType(),
-                                         srcGetEnumFn, {srcObj});
-            else  // fallback: reuse the existing inner enumerator (still distinct
-                  // wrapper struct → disposal stays independent of the source).
-                innerEnum = b.CreateLoad(ptrTy(), b.CreateStructGEP(stTy, self, 1));
             b.CreateStore(innerEnum, b.CreateStructGEP(stTy, clone, 1));
             // fix #2424: the clone NEVER owns `srcObj`, regardless of whether
             // `self` (the wrapper this clone was minted from) does. Only the
@@ -18749,6 +18764,27 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // fix #9810: an instantiated source's `GetEnumerator` is the
     // specialization built above (the template would read the instance as the
     // erased layout).
+    //
+    // fix #9828 (stdlib §5, spec §28.3 *Exception-path discharge* and
+    // §28.3.11, §29.11, v0.360): this call is a user `GetEnumerator()` and may
+    // THROW. When the wrapper would own the source (`ownsSrc`: an unbound
+    // temporary, e.g. `var v: IEnumerable<int> := new TSource()`), the
+    // source is on NO scope's unwind list yet (the wrapper that takes it
+    // does not exist), so the call's own pending-check unwound past it and
+    // it leaked (MEASURED: 3200 B in 200 allocations over 200 throws).
+    // Register it on the unwind edge for the duration of the call, and
+    // discharge the registration once the call has returned.
+    llvm::AllocaInst* geUnwindSlot = nullptr;
+    if (ownsSrc && !disposeStack_.empty() && !emittingDisposerBody_ &&
+        src->getType()->isPointerTy() &&
+        !llvm::isa<llvm::ConstantPointerNull>(src)) {
+        geUnwindSlot = entryAllocaNullPtr();
+        builder_.CreateStore(src, geUnwindSlot);
+        Disposal d{geUnwindSlot, nullptr};
+        d.unwindOnly = true;
+        d.dynamicDispose = true;
+        disposeStack_.back().push_back(d);
+    }
     llvm::Value* enumPtr = nullptr;
     if (srcSpecUsed) {
         enumPtr = builder_.CreateCall(srcGetEnumFn, geArgs, "ue.getenum");
@@ -18756,6 +18792,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     } else {
         enumPtr = emitMethodCall(getEnumSym, geArgs, /*baseQualified=*/false);
     }
+    dischargeFreshNewReceiverTempUnwind(geUnwindSlot);
     if (!enumPtr) return src;
 
     // fix #6375 (§29.1 / §29.11, v0.338): is the fetched enumerator already in
