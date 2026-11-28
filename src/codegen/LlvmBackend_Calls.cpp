@@ -4071,10 +4071,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     // this path lowers (the shared admitted-name set), and every one of them
     // lowers here.
     //
-    // The receiver must be a CONCRETE user CLASS: the wrapper resolves
-    // `GetEnumerator` on the receiver's own TypeSymbol, and a user INTERFACE
-    // declares none — sema refuses that shape with a real diagnostic before
-    // codegen is reached.
+    // fix #9565 (spec §26.5 step 2, v0.360): the receiver is a user CLASS or a
+    // user INTERFACE extending `IEnumerable<T>`; the materializer resolves an
+    // interface to its implementing class (`uniqueEnumerableImplementer`).
     //
     // fix-forward #9491 (spec §26.5 rule 1; stdlib §5, §4.12, v0.360): only
     // the names CODEGEN lowers on a user source take this path — the SAME

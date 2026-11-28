@@ -341,7 +341,15 @@ end Program;
         0, "800\n");
 }
 
-// D3 — a user INTERFACE extending `IEnumerable<int>` is REFUSED, loudly.
+// D3 — a user INTERFACE extending `IEnumerable<int>` as the §5 `other`
+// ARGUMENT is REFUSED, loudly.
+//
+// fix #9565 (spec §26.5 step 2, v0.360) FLIPPED THIS ROW'S RECEIVER HALF: the
+// original program called `m.Concat(a)` with `m: IMine` as the RECEIVER, and
+// the receiver is now a §5 sequence (codegen devirtualizes it to the
+// implementing class — see user_enumerable_interface_receiver_9565_test.cpp).
+// The row now pins the part that is still refused, the interface in the
+// ARGUMENT position (`a.Concat(m)`), with the SAME diagnostic.
 //
 // spec §14.2's interface conformance is NOMINAL: `IMine` (which merely
 // extends `IEnumerable<int>`) IS a sequence of `int`, so the plain "which is
@@ -373,7 +381,7 @@ public class Program
   public static method Main(): int
     var a := new Array<int>(); a.Add(1);
     var m: IMine := new Mine();
-    Console.WriteLine(m.Concat(a).Count());
+    Console.WriteLine(a.Concat(m).Count());
     return 0;
   end Main;
 end Program;

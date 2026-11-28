@@ -147,27 +147,28 @@ inline TypeRef* userEnumerableElemType(const TypeRef* rt) {
 }
 
 // fix-forward #9491 (stdlib §5 / §4.12 / §29.11, v0.360): the ELEMENT type
-// of a USER **CLASS** that implements the builtin `IEnumerable<T>` — the §5
-// sources CODEGEN can materialize.
+// of a USER **CLASS OR INTERFACE** that implements / extends the builtin
+// `IEnumerable<T>` — the §5 sources CODEGEN can materialize.
 //
-// WHY A CLASS AND NOT AN INTERFACE. The compiler's own §29.11 wrapper
-// (`Emitter::wrapUserClassAsIEnumerable`) resolves `GetEnumerator` on the
-// receiver's OWN TypeSymbol and drives the enumerator class it returns; a
-// user INTERFACE that merely EXTENDS `IEnumerable<T>` declares no
-// `GetEnumerator` of its own, and the runtime value behind an
-// interface-typed reference is of an unknown concrete class — so there is no
-// single dispatch the compiler can make. A class, by contrast, names its own
-// `GetEnumerator`, so the wrapper can call it.
-//
-// The consequence is a LOUD refusal, not a silent degradation: sema refuses a
-// §5 operator on an interface-typed receiver with its OWN diagnostic (the
-// shared `reportUserEnumerableInterfaceRefusal` — §14.2's conformance is
-// nominal, so "which is not a sequence" would be false), and codegen never
-// sees the shape.
+// fix #9565 (spec §26.5 step 2, §14.2; stdlib §5, v0.360): a user INTERFACE
+// that extends `IEnumerable<T>` (`interface IMine: IEnumerable<int>`, also
+// transitively through another user interface, and a generic
+// `IMine<T>: IEnumerable<T>`) IS a §5 receiver — §26.5 step 2 searches the
+// extension blocks of the receiver's type, its base types AND the interfaces
+// it implements or extends. The builtin `IEnumerable<T>` carries no
+// itable/vtable dispatch slot, so codegen reaches `GetEnumerator` the way the
+// `for`-in path does for the same interface (`lowerIEnumerableFor`, #1776):
+// by devirtualizing to the one `GetEnumerator` every implementing class
+// shares (`Emitter::uniqueEnumerableImplementer`), and refusing LOUDLY when
+// the implementers' `GetEnumerator` methods are distinct. (A user interface in
+// the §5 `other` ARGUMENT position is still refused by sema's
+// `reportUserEnumerableInterfaceRefusal`.)
 inline TypeRef* userEnumerableClassElemType(const TypeRef* rt) {
     if (!rt || rt->kind != TypeRef::Kind::Named || !rt->declaration)
         return nullptr;
-    if (rt->declaration->kind != ast::TypeDeclKind::Class) return nullptr;
+    if (rt->declaration->kind != ast::TypeDeclKind::Class &&
+        rt->declaration->kind != ast::TypeDeclKind::Interface)
+        return nullptr;
     return userEnumerableElemType(rt);
 }
 

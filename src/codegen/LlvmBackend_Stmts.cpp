@@ -14085,40 +14085,13 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // case needs itable dispatch over a builtin IEnumerable descriptor (#1776).
     if (ts->kind == ast::TypeDeclKind::Interface &&
         !findMethodByName(ts, "GetEnumerator")) {
-        sema::MethodSymbol* uniqueGetEnum = nullptr;
         bool ambiguous = false;
-        // fix #3197 / §29.2 / §2.8.2 (v0.254): also walk
-        // `ctx_.importedSymbols()` — a class declared in a separate module
-        // that is imported here was NEVER considered as a candidate
-        // implementer, so the unique-implementer devirtualization below
-        // would conclude "no implementer compiled" and return false (the
-        // NYI fallthrough), instead of devirtualizing to the imported
-        // class and proceeding through the (now-fixed) enumerator-
-        // discovery path. The `ge != nullptr` gate answers correctly for
-        // an imported method because `declareImportedFunctions` populates
-        // an external-linkage stub under `methodFns_[ms]`.
-        auto considerCandidate = [&](const sema::TypeSymbol* cand) {
-            if (!cand || cand->kind != ast::TypeDeclKind::Class) return;
-            std::vector<const sema::TypeSymbol*> supers;
-            collectTypeAndBases(cand, supers);
-            bool implementsIface = false;
-            for (auto* s : supers) if (s == ts) { implementsIface = true; break; }
-            if (!implementsIface) return;
-            sema::MethodSymbol* ge = findMethodByName(cand, "GetEnumerator");
-            if (!ge) return;  // abstract implementer with no compiled body
-            if (!uniqueGetEnum) uniqueGetEnum = ge;
-            else if (uniqueGetEnum != ge) { ambiguous = true; }
-        };
-        for (const auto& sym : ctx_.symbols()) {
-            considerCandidate(dynamic_cast<const sema::TypeSymbol*>(sym.get()));
-            if (ambiguous) break;
-        }
-        if (!ambiguous) {
-            for (const sema::Symbol* sym : ctx_.importedSymbols()) {
-                considerCandidate(dynamic_cast<const sema::TypeSymbol*>(sym));
-                if (ambiguous) break;
-            }
-        }
+        // fix #9565 (spec §26.5 step 2, v0.360): the unique-implementer scan
+        // is shared with the §5 operators over a user interface receiver
+        // (`uniqueEnumerableImplementer`, which carries the #3197 note on
+        // imported classes).
+        sema::MethodSymbol* uniqueGetEnum =
+            uniqueEnumerableImplementer(ts, ambiguous);
         // #1779 / §21.4 / §29.2: when MULTIPLE classes implement the interface
         // with DISTINCT `GetEnumerator` methods (truly polymorphic), no single
         // static call on the interface-typed receiver is sound. Emit a specific

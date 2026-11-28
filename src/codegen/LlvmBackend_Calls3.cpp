@@ -3050,6 +3050,47 @@ llvm::Value* Emitter::lowerDictOwnedKeysView(const ast::Expr& recvExpr,
     return builder_.CreateCall(arrayFn, {phi}, "dkv.arr");
 }
 
+// fix #9565 (spec §26.5 step 2; stdlib §5, §4.12, v0.360) — see the
+// declaration in LlvmBackend_impl.hpp. The scan was written for the `for`-in
+// path (#1776 / #1779) and is shared with the §5 operators over a user
+// interface receiver.
+sema::MethodSymbol* Emitter::uniqueEnumerableImplementer(
+    const sema::TypeSymbol* iface, bool& ambiguous) {
+    sema::MethodSymbol* uniqueGetEnum = nullptr;
+    ambiguous = false;
+    // fix #3197 / §29.2 / §2.8.2 (v0.254): also walk
+    // `ctx_.importedSymbols()` — a class declared in a separate module
+    // that is imported here was NEVER considered as a candidate
+    // implementer, so the unique-implementer devirtualization would
+    // conclude "no implementer compiled" instead of devirtualizing to the
+    // imported class. The `ge != nullptr` gate answers correctly for an
+    // imported method because `declareImportedFunctions` populates an
+    // external-linkage stub under `methodFns_[ms]`.
+    auto considerCandidate = [&](const sema::TypeSymbol* cand) {
+        if (!cand || cand->kind != ast::TypeDeclKind::Class) return;
+        std::vector<const sema::TypeSymbol*> supers;
+        collectTypeAndBases(cand, supers);
+        bool implementsIface = false;
+        for (auto* s : supers) if (s == iface) { implementsIface = true; break; }
+        if (!implementsIface) return;
+        sema::MethodSymbol* ge = findMethodByName(cand, "GetEnumerator");
+        if (!ge) return;  // abstract implementer with no compiled body
+        if (!uniqueGetEnum) uniqueGetEnum = ge;
+        else if (uniqueGetEnum != ge) { ambiguous = true; }
+    };
+    for (const auto& sym : ctx_.symbols()) {
+        considerCandidate(dynamic_cast<const sema::TypeSymbol*>(sym.get()));
+        if (ambiguous) break;
+    }
+    if (!ambiguous) {
+        for (const sema::Symbol* sym : ctx_.importedSymbols()) {
+            considerCandidate(dynamic_cast<const sema::TypeSymbol*>(sym));
+            if (ambiguous) break;
+        }
+    }
+    return ambiguous ? nullptr : uniqueGetEnum;
+}
+
 // fix #9491 (stdlib §5 / §4.12 / §29.11, v0.360): materialize a USER class or
 // interface that IMPLEMENTS `IEnumerable<T>` into a fresh owned `Array<T>`.
 //
@@ -3149,10 +3190,55 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     // question the wrapper's `ownsSrc` flag actually asks, and it is the same
     // question the §28.3 disposal machinery asks everywhere else, so the two
     // cannot drift.
-    const bool ownsSrc = isFreshOwnedClassProducer(&recvExpr);
+    //
+    // fix #9565 (spec §26.5 step 2; §28.3 / §28.9, v0.360): `isFreshOwnedClassProducer`
+    // answers only for a heap CLASS result ("interfaces ... are not
+    // `new`-of-class temporaries"), so an `owned IMine`-returning call — a
+    // fresh +1 the caller solely owns, behind an interface-typed reference —
+    // answered FALSE and the wrapper never disposed it: MEASURED, a 200x
+    // `Make().Count()` leaked 400 objects. The same `owned`-return marker
+    // (`common::calleeReturnsOwned`, the authority the shared predicate reads)
+    // decides it for the interface-typed result.
+    bool ownsSrc = isFreshOwnedClassProducer(&recvExpr);
+    if (!ownsSrc && recvTy->declaration->kind == ast::TypeDeclKind::Interface)
+        if (auto* srcCall = dynamic_cast<const ast::CallExpr*>(&recvExpr))
+            ownsSrc = common::calleeReturnsOwned(*srcCall, ctx_);
 
-    llvm::Value* wrapped = wrapUserClassAsIEnumerable(
-        src, recvTy->declaration, iEnumTy, ownsSrc);
+    // fix #9565 (spec §26.5 step 2; stdlib §5, v0.360): a receiver whose
+    // STATIC type is a user INTERFACE extending `IEnumerable<T>` declares no
+    // `GetEnumerator` the wrapper can resolve, and the builtin
+    // `IEnumerable<T>` carries no dispatch slot. Devirtualize to the one class
+    // every implementer's `GetEnumerator` comes from (the `for`-in path's
+    // #1776 rule) and wrap the reference as THAT class. When the implementers
+    // are distinct (or none is compiled) no single call is sound: refuse
+    // LOUDLY, never miscompile.
+    const sema::TypeSymbol* wrapTs = recvTy->declaration;
+    if (wrapTs->kind == ast::TypeDeclKind::Interface) {
+        bool ambiguous = false;
+        sema::MethodSymbol* ge = uniqueEnumerableImplementer(wrapTs, ambiguous);
+        if (!ge || !ge->parent) {
+            ctx_.diagnostics().report(
+                Severity::Error, recvExpr.span.begin,
+                std::string("the stdlib §5 operator over a value of the user "
+                            "interface `") +
+                    std::string(wrapTs->name) +
+                    (ambiguous
+                         ? "` is polymorphic: its implementing classes define "
+                           "distinct `GetEnumerator` methods, and the builtin "
+                           "`IEnumerable<T>` carries no itable dispatch slot "
+                           "(spec §26.5 step 2, §14.2; stdlib §5 / §4.12, "
+                           "v0.360); call the operator on a concrete class, "
+                           "or refactor the implementers to share a "
+                           "`GetEnumerator`"
+                         : "` has no implementing class with a "
+                           "`GetEnumerator` to dispatch to (spec §26.5 step 2; "
+                           "stdlib §5 / §4.12, v0.360)"));
+            return nullptr;
+        }
+        wrapTs = ge->parent;
+    }
+    llvm::Value* wrapped =
+        wrapUserClassAsIEnumerable(src, wrapTs, iEnumTy, ownsSrc);
     // The wrapper DECLINES by returning its input unchanged (no
     // `GetEnumerator`, no concrete enumerator class, no vtable) — the same
     // signal `wrapPropertyArrayAsIEnumerable`'s caller reads.
@@ -4127,11 +4213,9 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
     // site, sema's `linqSourceElementType` and sema's LINQ
     // lambda-parameter seeding cannot drift.
     //
-    // fix-forward #9491 (stdlib §5 / §4.12 / §26.5 rule 1, v0.360): the
-    // CLASS variant only — a user INTERFACE that merely extends
-    // `IEnumerable<T>` declares no `GetEnumerator` of its own, so there is no
-    // dispatch the compiler can make; sema refuses that shape with a real
-    // diagnostic before codegen is reached.
+    // fix #9565 (spec §26.5 step 2, v0.360): a user INTERFACE that extends
+    // `IEnumerable<T>` is a §5 receiver too; the materializer devirtualizes it
+    // to the implementing class (`uniqueEnumerableImplementer`).
     bool userEnumRecv = sema::userEnumerableClassElemType(recvTy) != nullptr;
     // fix-forward #9491 (stdlib §5 / §26.5 rule 1, v0.360): §26.5 rule 1 —
     // "If `x`'s declared type declares any instance member named `Foo`, of any

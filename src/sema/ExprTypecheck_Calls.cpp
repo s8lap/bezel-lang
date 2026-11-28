@@ -2752,9 +2752,10 @@ static bool isLinqEnumerableReceiver(const TypeRef* recvTy) {
 }
 
 // fix-forward #9491 (stdlib §5 / §4.12 / §14.2 / §29.11, v0.360): the ONE
-// diagnostic for a stdlib §5 sequence operator applied to a value whose
-// STATIC TYPE is a USER INTERFACE that merely EXTENDS the builtin
-// `IEnumerable<T>`.
+// diagnostic for a USER INTERFACE that merely EXTENDS the builtin
+// `IEnumerable<T>` in the §5 `other` ARGUMENT position (`a.Concat(m)`).
+// fix #9565 (v0.360): the §5 RECEIVER position no longer reaches it — codegen
+// devirtualizes to the implementing class (`uniqueEnumerableImplementer`).
 //
 // WHY IT IS ITS OWN WORDING. spec §14.2 *Interface conformance* is NOMINAL:
 // a user interface that extends `IEnumerable<T>` conforms to it, so the value
@@ -16253,13 +16254,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 // the receiver half and the argument half cannot disagree
                 // about what a user `IEnumerable<T>` class IS.
                 //
-                // The CLASS variant is the one that answers here: a user
-                // INTERFACE that merely extends `IEnumerable<T>` declares no
-                // `GetEnumerator` of its own, and the concrete class behind an
-                // interface-typed reference is unknown at the call site — so
-                // there is no dispatch the compiler can make. That shape is
-                // REFUSED with a real diagnostic (see
-                // `reportUserEnumerableInterfaceRefusal`), never degraded.
+                // fix #9565 (spec §26.5 step 2, v0.360): the recognizer
+                // answers for a user CLASS and for a user INTERFACE that
+                // extends `IEnumerable<T>` alike — §26.5 step 2 searches the
+                // extension blocks of the interfaces the receiver implements
+                // or extends. (A user interface in the §5 `other` ARGUMENT
+                // position is still refused: see
+                // `reportUserEnumerableInterfaceRefusal`.)
                 //
                 // The BUILTIN heads that carry a declaration (`Range<T>`,
                 // `FrozenArray<T>`) are EXCLUDED: each has its own §5 arm
@@ -50880,38 +50881,31 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // member name on such a class is still refused here — a user class
         // that implements `IEnumerable<int>` does NOT gain `Foo()`.
         bool isStdlibLinqOperatorOnEnumerableUserType = false;
-        // fix-forward #9491 (stdlib §5 / §4.12 / §14.2, v0.360): a USER
-        // INTERFACE that merely EXTENDS `IEnumerable<T>` is a §5 receiver by
-        // §14.2's nominal conformance, but the compiler cannot dispatch
-        // `GetEnumerator` through it — so it gets its OWN diagnostic (the
-        // shared `reportUserEnumerableInterfaceRefusal`), never the silent
-        // degradation the class arm above would produce.
-        bool isUserEnumerableInterfaceReceiver = false;
-        const TypeRef* userEnumerableIfaceTy = nullptr;
+        // fix #9565 (spec §26.5 step 2, §14.2; stdlib §5, v0.360): a USER
+        // INTERFACE that extends `IEnumerable<T>` (directly, through another
+        // user interface, or as a generic `IMine<T>: IEnumerable<T>`) is a §5
+        // receiver exactly like a user class that implements it — §26.5 step 2
+        // searches the extension blocks of the receiver's type, its base types
+        // AND the interfaces it implements or extends. The shared recognizer
+        // (`userEnumerableClassElemType`) answers for both kinds; a name the
+        // interface DECLARES itself never reaches this gate (§26.5 step 1:
+        // instance resolution commits), and an interface that does NOT extend
+        // `IEnumerable<T>` keeps the "no member on interface" refusal below.
+        // Codegen reaches `GetEnumerator` through the one implementing class
+        // (`Emitter::uniqueEnumerableImplementer`) and refuses loudly when the
+        // implementers' `GetEnumerator` methods are distinct.
         if (knownCompleteUserType && isDocumentedStdlibLinqOperatorName(mm)) {
             if (ma.target) {
                 if (TypeRef* recvTyForGate = ctx_.exprType(*ma.target)) {
-                    // The INTERFACE case comes first: a user interface that
-                    // merely EXTENDS `IEnumerable<T>` cannot dispatch ANY §5
-                    // operator (the compiler resolves `GetEnumerator` on the
-                    // receiver's own TypeSymbol, and an interface declares
-                    // none), so every documented §5 name on it gets the
-                    // shared interface refusal.
-                    const bool userIface =
-                        !userEnumerableClassElemType(recvTyForGate) &&
-                        userEnumerableElemType(recvTyForGate) != nullptr;
-                    if (userIface) {
-                        isUserEnumerableInterfaceReceiver = true;
-                        userEnumerableIfaceTy = recvTyForGate;
-                    } else if (common::isUserEnumerableSourceOperatorName(mm) &&
-                               userEnumerableClassElemType(recvTyForGate)) {
+                    if (common::isUserEnumerableSourceOperatorName(mm) &&
+                        userEnumerableClassElemType(recvTyForGate)) {
                         // fix-forward #9491 (stdlib §5 / §4.12, v0.360): the
-                        // CLASS arm is gated on the names CODEGEN lowers on a
-                        // user source
+                        // gate is on the names CODEGEN lowers on a user
+                        // source
                         // (`common::isUserEnumerableSourceOperatorName`),
                         // NOT on the whole documented §5 name set.
                         //
-                        // MEASURED (this fix-forward's review): sema admitted
+                        // MEASURED (that fix-forward's review): sema admitted
                         // EVERY §5 name on a user class while codegen lowered
                         // only the lazy subset, so the terminals compiled
                         // with "internal: codegen cannot dispatch member
@@ -50929,7 +50923,7 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                         // receiver; see the table's header.)
                         //
                         // The `userEnumerableClassElemType` conjunct is the
-                        // RECEIVER half: a user class that does NOT implement
+                        // RECEIVER half: a user type that does NOT implement
                         // `IEnumerable<T>` gains NO §5 member — it keeps the
                         // §11.3 / §12.1 "no member" refusal (the review's
                         // p02/p03 controls).
@@ -50937,13 +50931,6 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     }
                 }
             }
-        }
-        if (isUserEnumerableInterfaceReceiver) {
-            auto nmLoc = ma.span.begin;
-            if (nmLoc.line == 0 && ma.target) nmLoc = ma.target->span.begin;
-            reportUserEnumerableInterfaceRefusal(ctx_, userEnumerableIfaceTy,
-                                                 mm, nmLoc);
-            return;
         }
         if (knownCompleteUserType && !isUniversalObjectMember &&
                 !isBuiltinExInheritedMember &&

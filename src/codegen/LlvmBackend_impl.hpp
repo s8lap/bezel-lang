@@ -31203,6 +31203,22 @@ private:
                                                   const sema::TypeRef* recvTy,
                                                   sema::TypeRef*& elemRef);
 
+    // fix #9565 (spec §26.5 step 2; stdlib §5, §4.12, v0.360): the user
+    // CLASS whose `GetEnumerator` answers for a value whose STATIC type is the
+    // user INTERFACE `iface` (one that extends the builtin `IEnumerable<T>`).
+    // The builtin `IEnumerable<T>` carries no itable/vtable slot, so there is
+    // no runtime dispatch to emit; instead every class that implements `iface`
+    // is scanned, and when they all resolve `GetEnumerator` to the SAME method
+    // (a single implementer, or subclasses inheriting one non-virtual
+    // `GetEnumerator`) the runtime object is necessarily an instance of that
+    // class, so the call is devirtualized to it — the same devirtualization
+    // the `for`-in path makes (#1776). Returns that `GetEnumerator`'s
+    // MethodSymbol (its `parent` is the class). Null with `ambiguous` false
+    // when no compiled class implements `iface`; null with `ambiguous` true
+    // when the implementers' `GetEnumerator` methods are distinct.
+    sema::MethodSymbol* uniqueEnumerableImplementer(
+        const sema::TypeSymbol* iface, bool& ambiguous);
+
     // stdlib §5: lower a deferred LINQ operator call (Where/Select/Take/Skip/
     // Distinct/OrderBy[Descending]) or ToArray. Operators return a lazy
     // enumerator (bz_lazy_*); ToArray materializes it. The receiver may be a
