@@ -5484,12 +5484,24 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         llvm::Value* envPtr = builder_.CreateLoad(ptrTy(), envSlot);
         std::vector<llvm::Value*> args;
         args.push_back(envPtr);
-        for (const auto& a : nc->args) {
+        // fix #9860 (§29.11, §27.7, v0.360): the `?.` twin of the function-
+        // value invoke path's §29.11 wrap (LlvmBackend_Calls2.cpp): a pure
+        // `IEnumerable<T>`-family formal of the function type takes the
+        // wrapper, never the raw user-class instance / collection / lazy node.
+        std::vector<llvm::AllocaInst*> ncOwnedWraps;
+        for (std::size_t ai = 0; ai < nc->args.size(); ++ai) {
+            const auto& a = nc->args[ai];
             if (!a.value) return nullptr;
             llvm::Value* v = lowerExpr(*a.value);
             if (!v) return nullptr;
+            if (ai < fnRt->funcParams.size() && fnRt->funcParams[ai].type)
+                v = wrapFunctionValueEnumerableArg(
+                    v, resolveTypeParamRef(fnRt->funcParams[ai].type),
+                    fnRt->funcParams[ai].modifier, a.value.get(),
+                    ncOwnedWraps);
             args.push_back(v);
         }
+        if (!diverged_) dischargeFunctionValueOwnedWraps(ncOwnedWraps);
         std::vector<llvm::Type*> argTys;
         for (auto* v : args) argTys.push_back(v->getType());
         auto* fnTy = llvm::FunctionType::get(rTy, argTys, false);

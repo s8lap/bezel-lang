@@ -15493,6 +15493,32 @@ private:
                                             // true; every other site keeps the drain.
                                             bool lazyArgDeferred = false);
 
+    // fix #9860 (§29.11, §27.7, §28.3, v0.360): the FUNCTION-VALUE invoke
+    // paths' twin of the argument wrap `buildOrderedArgs` (local callee) and
+    // the imported-callee arm of `lowerCallDispatch` perform at a pure
+    // `IEnumerable<T>`-family formal. A function value's body is an ordinary
+    // method or lambda body, so it reads such a parameter as the §29.11
+    // vtable-backed enumerable exactly as a direct callee does — the call
+    // through the function value must hand it the same wrapper, not the raw
+    // user-class instance / collection / lazy node. `formalTy` is the function
+    // type's formal, already resolved through the generic substitution, and
+    // `formalMod` its modifier. A minted wrapper is a caller temporary
+    // disposed at scope end (a borrowed formal), or, at an `owned` formal,
+    // transferred to the callee: its entry is then unwind-only and its slot is
+    // appended to `ownedWrapSlots`, which the caller discharges (the entries
+    // erased) once every argument is evaluated, as `argTempSlots` is. Returns
+    // the value to pass.
+    llvm::Value* wrapFunctionValueEnumerableArg(
+        llvm::Value* v, const sema::TypeRef* formalTy,
+        std::string_view formalMod, const ast::Expr* argExpr,
+        std::vector<llvm::AllocaInst*>& ownedWrapSlots);
+    // fix #9860: erase the unwind-only entries `wrapFunctionValueEnumerableArg`
+    // registered at `owned` formals, now that the call is about to run (§28.3
+    // *Unbound owned temporaries*: a temporary that transferred into an
+    // `owned` parameter is not disposed by the caller).
+    void dischargeFunctionValueOwnedWraps(
+        const std::vector<llvm::AllocaInst*>& ownedWrapSlots);
+
     // fix #2779 / §29.2 / §29.11 / §23.3 / §28.3 K3 / §28.9 (v0.240): an
     // INTERFACE-dispatched computed `IEnumerable<T>`-family property read —
     // `s.E` where `s: ISeq` and `ISeq.readonly property E: IEnumerable<T>`

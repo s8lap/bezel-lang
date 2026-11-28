@@ -11397,6 +11397,83 @@ bool Emitter::functionTypeReturnsOwned(const sema::TypeRef* fnTy) {
            common::isOwningTypeHead(head);
 }
 
+// fix #9860 (§29.11, §27.7, §28.3 *Unbound owned temporaries*, v0.360). The
+// declaration carries the contract; this is the body. It is the argument wrap
+// of `buildOrderedArgs` (LlvmBackend_Assign.cpp) and of the imported-callee
+// arm below (#5308 / #9850), restated for a call through a FUNCTION VALUE —
+// a path that builds its own argument list and so never reached either.
+//
+// MEASURED before this (issue #9860, `bezelc --sanitize=address`): a user
+// `IEnumerable<int>` class passed to `f := lambda(v: IEnumerable<int>) => …`
+// was a stack-buffer-underflow in `lam$0`; an `Array<int>` / a `LinkedList`
+// / a `Where` pipeline at the same formal crashed the same way, and so did a
+// method group (`var f: (IEnumerable<int>) -> int := RB`), whose target body
+// reads the parameter through the §29.11 vtable just as a direct call's does.
+llvm::Value* Emitter::wrapFunctionValueEnumerableArg(
+        llvm::Value* v, const sema::TypeRef* formalTy,
+        std::string_view formalMod, const ast::Expr* argExpr,
+        std::vector<llvm::AllocaInst*>& ownedWrapSlots) {
+    // A `ref`/`out` formal takes the caller's LOCATION (§22.3), not a value.
+    if (!v || !formalTy || !argExpr || isByRefMod(formalMod)) return v;
+    const sema::TypeRef* srcTy = ctx_.exprType(*argExpr);
+    // Same pointer / by-value `Range<T>` gate as the imported-callee arm
+    // (#6998 review 2): every other by-value source passes through untouched.
+    if (!v->getType()->isPointerTy() &&
+        !isRangeToIEnumerableCoercion(srcTy, formalTy))
+        return v;
+    const bool lazyArgWrapped =
+        formalTy->kind == sema::TypeRef::Kind::Named &&
+        !formalTy->declaration &&
+        formalTy->headName() == "IEnumerable" && isLazyEnumerableType(srcTy);
+    // fix #9781's ordered-query drain, as both direct-call arms take it.
+    const bool orderedLazyArg = !lazyArgWrapped &&
+                                isNamedOrderedEnumerableType(formalTy) &&
+                                isLazyEnumerableType(srcTy);
+    bool wrapMade = false;
+    v = wrapAsIEnumerableForTarget(
+        v, formalTy, argExpr,
+        /*ownLazyPipeline=*/lazyArgWrapped || orderedLazyArg, &wrapMade,
+        /*srcOwnedByCallee=*/false,
+        // §29.11 item 3 (#5612): an argument is an ordinary borrow, so the
+        // lazy frame stays deferred behind a single-consumption wrapper.
+        /*lazyArgDeferred=*/lazyArgWrapped);
+    if (!wrapMade || !v || !v->getType()->isPointerTy() ||
+        disposeStack_.empty())
+        return v;
+    // The slot is NULL-initialised in the entry block (#2733): the `?.`
+    // spelling evaluates its arguments on the non-null edge only, so the
+    // scope-end disposal must read null on the edge that skipped the call.
+    llvm::AllocaInst* eslot = entryAllocaNullPtr();
+    builder_.CreateStore(v, eslot);
+    // #5292: a later argument may suspend; the slot then lives in the frame.
+    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(eslot);
+    Disposal d{eslot, nullptr};
+    d.iterEnumDispose = true;  // slot-1 Dispose: the wrapper (and what it owns)
+    // #9850: an `owned` formal takes the wrapper — the caller's entry only
+    // reclaims it if a LATER argument throws before the call runs.
+    if (formalMod == "owned") {
+        d.unwindOnly = true;
+        ownedWrapSlots.push_back(eslot);
+    }
+    disposeStack_.back().push_back(d);
+    return v;
+}
+
+void Emitter::dischargeFunctionValueOwnedWraps(
+        const std::vector<llvm::AllocaInst*>& ownedWrapSlots) {
+    if (ownedWrapSlots.empty() || disposeStack_.empty()) return;
+    auto& scope = disposeStack_.back();
+    scope.erase(std::remove_if(scope.begin(), scope.end(),
+                               [&](const Disposal& d) {
+                                   return d.unwindOnly &&
+                                          std::find(ownedWrapSlots.begin(),
+                                                    ownedWrapSlots.end(),
+                                                    d.slot) !=
+                                              ownedWrapSlots.end();
+                               }),
+                scope.end());
+}
+
 llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     if (!call.callee) return nullptr;
     // fix #7600 (§22.5, v0.350): the written-order pre-pass runs BEFORE every
@@ -12710,6 +12787,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // under `bezelc --sanitize=address`: "SUMMARY: AddressSanitizer: 12800
         // byte(s) leaked in 200 allocation(s)" — one 64 B cell per iteration.
         ClosureCellArm closureArm(this);
+        // fix #9860 (§29.11, §28.3, v0.360): the slots of the §29.11 wrappers
+        // minted at `owned` IEnumerable-family formals, discharged before the
+        // call (see `wrapFunctionValueEnumerableArg`).
+        std::vector<llvm::AllocaInst*> closureOwnedWraps;
         for (std::size_t pi = 0; pi < call.args.size(); ++pi) {
             const auto& a = call.args[pi];
             if (!a.value) return nullptr;
@@ -12950,6 +13031,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 v = boxForTarget(v, boxFormal, a.value.get());
                 lastBoxMint_ = savedBoxMint;
                 if (!v) return nullptr;
+                // fix #9860 (§29.11, §27.7, v0.360): a pure `IEnumerable<T>`-
+                // family formal of the function TYPE takes the §29.11
+                // wrapper, exactly as a direct call's formal does — the
+                // function value's body (a lambda, or the method a method
+                // group binds) reads it through the wrapper's vtable.
+                v = wrapFunctionValueEnumerableArg(
+                    v, boxFormal, rt->funcParams[pi].modifier, a.value.get(),
+                    closureOwnedWraps);
             }
             args.push_back(v);
             // fix #7025 (follow-up, §28.3 / §27.6, v0.343): a FRESH owned
@@ -13059,6 +13148,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // Restore the enclosing unwind target BEFORE the call's own exception
         // -edge cleanup is installed, so the two cleanups are disjoint.
         closureArm.disarm();
+        // fix #9860 (§28.3 *Unbound owned temporaries*, v0.360): every
+        // argument is evaluated, so a wrapper handed to an `owned` formal is
+        // the callee's from here on — drop the caller's unwind-only entry.
+        if (!diverged_) dischargeFunctionValueOwnedWraps(closureOwnedWraps);
         // Build function type: (ptr env, user_params...) -> ret.
         // Use the actual argument LLVM types where the declared type resolves
         // to i32 (unresolved generic param T) — e.g. (T)->T with T=string
