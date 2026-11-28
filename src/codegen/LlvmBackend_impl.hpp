@@ -16014,6 +16014,13 @@ private:
                                             bool ownsSrc = false,
                                             const sema::TypeRef* srcTy = nullptr);
 
+    // fix #9841 (stdlib §5, §29.11, v0.360): the enumerator class a user
+    // source's `GetEnumerator` returns, read from its return expressions'
+    // static types; null when none names a class `isEnumerator` accepts.
+    const sema::TypeSymbol* returnedEnumeratorClass(
+        const ast::MethodDecl* getEnumDecl,
+        const std::function<bool(const sema::TypeSymbol*)>& isEnumerator);
+
     // §29.2 (#552): generate (or reuse) a standalone thunk function for an
     // expression-form property getter (`property P: T => expr` or
     // `{ get => expr }`). The thunk signature is `T(ptr self)`, matching the

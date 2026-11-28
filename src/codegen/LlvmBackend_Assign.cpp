@@ -17599,6 +17599,66 @@ llvm::Function* Emitter::ensureExprGetterThunk(const sema::PropertySymbol* ps,
 }
 
 
+// fix #9841 (stdlib §5, §29.11, spec §14.2, v0.360): the enumerator class a
+// user source's `GetEnumerator` actually hands out, read from the static type
+// of the expression(s) it RETURNS (`return new Inner();`, `=> new Inner()`, or
+// a local of class type). `wrapUserClassAsIEnumerable` and the `for`-in
+// lowering both see `GetEnumerator(): IEnumerator<T>` (the only spelling
+// §11.2 admits), which names no class, so they fall back to a STRUCTURAL scan
+// ("any class exposing MoveNext + Current"). That scan is a guess among
+// SEVERAL such classes in a module: the wrapper was then keyed on, and drove,
+// the wrong class (a drain inside `Outer.MoveNext` over an `InnerSrc` whose
+// enumerator is `Inner` resolved `Outer` and recursed into `Outer$MoveNext`).
+// Returns the first returned class `isEnumerator` accepts, else null so the
+// caller keeps its structural scan (a delegating `return other.GetEnumerator()`
+// names no class and is handled by the `$ad` family, unchanged).
+const sema::TypeSymbol* Emitter::returnedEnumeratorClass(
+    const ast::MethodDecl* md,
+    const std::function<bool(const sema::TypeSymbol*)>& isEnumerator) {
+    if (!md) return nullptr;  // imported: no body to read
+    std::vector<const ast::Expr*> returned;
+    std::function<void(const std::vector<std::unique_ptr<ast::Stmt>>&)> walk;
+    std::function<void(const ast::Stmt*)> walkOne;
+    walkOne = [&](const ast::Stmt* st) {
+        if (!st) return;
+        if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(st)) {
+            if (rs->value) returned.push_back(rs->value.get());
+        } else if (auto* ifs = dynamic_cast<const ast::IfStmt*>(st)) {
+            walk(ifs->ifBranch.body);
+            for (const auto& el : ifs->elifBranches) walk(el.body);
+            if (ifs->hasElse) walk(ifs->elseBody);
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st)) {
+            walk(ws->body);
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(st)) {
+            walk(fs->body);
+        } else if (auto* db = dynamic_cast<const ast::DoEndBlock*>(st)) {
+            walk(db->body);
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st)) {
+            walk(ts->body);
+            for (const auto& arm : ts->catches) walkOne(arm.body.get());
+            walk(ts->finallyBody);
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st)) {
+            for (const auto& arm : cs->arms) walk(arm.stmts);
+        }
+    };
+    walk = [&](const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+        for (const auto& st : stmts) walkOne(st.get());
+    };
+    if (md->bodyKind == ast::MethodBodyKind::Expression && md->exprBody)
+        returned.push_back(md->exprBody.get());
+    else if (md->bodyKind == ast::MethodBodyKind::Block)
+        walk(md->stmts);
+    for (const ast::Expr* e : returned) {
+        const sema::TypeRef* t = ctx_.exprType(*e);
+        if (!t || t->kind != sema::TypeRef::Kind::Named || !t->declaration)
+            continue;
+        auto* cand = dynamic_cast<const sema::TypeSymbol*>(t->declaration);
+        if (cand && cand->kind == ast::TypeDeclKind::Class && isEnumerator(cand))
+            return cand;
+    }
+    return nullptr;
+}
+
 // §29.2 (#552): wrap a user class instance (implementing IEnumerable<T>) in a
 // type-specific, vtable-backed enumerator whose MoveNext/Current/Dispose
 // delegate to the enumerator class returned by GetEnumerator().  Layout:
@@ -17687,6 +17747,10 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         };
         if (structurallyIsEnumerator(srcTs)) {
             enumTs = const_cast<sema::TypeSymbol*>(srcTs);
+        } else if (auto* rc = returnedEnumeratorClass(getEnumDecl,
+                                                      structurallyIsEnumerator)) {
+            // fix #9841: the class `GetEnumerator` returns, not a guess.
+            enumTs = const_cast<sema::TypeSymbol*>(rc);
         } else {
             // Not self-implementing: scan all OTHER compiled TypeSymbols for a
             // class with MoveNext + Current (the two-class idiom, e.g. a

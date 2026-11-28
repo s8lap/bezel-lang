@@ -14220,6 +14220,10 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         };
         if (structurallyIsEnumerator(ts)) {
             enumTs = const_cast<sema::TypeSymbol*>(ts);
+        } else if (auto* rc = returnedEnumeratorClass(getEnumDecl,
+                                                      structurallyIsEnumerator)) {
+            // fix #9841: the class `GetEnumerator` returns, not a guess.
+            enumTs = const_cast<sema::TypeSymbol*>(rc);
         } else {
             // fix #3197 / §29.1 / §29.11 (v0.254): walk imported symbols too
             // — the same fix as `wrapUserClassAsIEnumerable`'s
