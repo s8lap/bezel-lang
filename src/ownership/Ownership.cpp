@@ -3439,6 +3439,87 @@ void MethodOwnership::collectOutOwnedVarSyms(
     }
 }
 
+// fix #9750 (§28.3.7, §28.3, §22.4, v0.360): see the declaration comment
+// (Ownership_impl.hpp).
+void MethodOwnership::condOutOwnedEdgeDemotions(
+        const ast::Expr& cond, bool borrowOuts,
+        std::unordered_set<sema::Symbol*>& all,
+        std::unordered_set<sema::Symbol*>& onTrue,
+        std::unordered_set<sema::Symbol*>& onFalse) {
+    auto asNot = [](const ast::Expr& e) -> const ast::Expr* {
+        auto* un = dynamic_cast<const ast::UnaryExpr*>(&e);
+        return (un && un->op == "not") ? un->operand.get() : nullptr;
+    };
+    auto asLogical = [](const ast::Expr& e) -> const ast::BinaryExpr* {
+        auto* be = dynamic_cast<const ast::BinaryExpr*>(&e);
+        return (be && be->left && be->right &&
+                (be->op == "and" || be->op == "or"))
+                   ? be : nullptr;
+    };
+    auto leafRecipients = [&](const ast::Expr& e,
+                              std::unordered_set<sema::Symbol*>& out) {
+        if (!borrowOuts) {
+            collectOutOwnedVarSyms(e, out);
+            collectCondOutOwnedRecipients(e, out);
+            return;
+        }
+        // The #9734 BORROW recipients (`builtinOutBorrowArg`), both spellings.
+        auto* ce = dynamic_cast<const ast::CallExpr*>(&e);
+        if (!ce) return;
+        std::size_t pos = 0;
+        for (const auto& a : ce->args) {
+            const std::size_t at = pos++;
+            if (!a.value || (a.modifier != "out" && a.modifier != "out var"))
+                continue;
+            if (!builtinOutBorrowArg(ce->callee.get(), at)) continue;
+            if (auto* id =
+                    dynamic_cast<const ast::IdentifierExpr*>(a.value.get()))
+                if (sema::Symbol* rs = ctx_.exprSymbol(*id)) out.insert(rs);
+        }
+    };
+    std::function<void(const ast::Expr&)> gather = [&](const ast::Expr& e) {
+        if (const ast::Expr* op = asNot(e)) { gather(*op); return; }
+        if (const ast::BinaryExpr* be = asLogical(e)) {
+            gather(*be->left);
+            gather(*be->right);
+            return;
+        }
+        leafRecipients(e, all);
+    };
+    gather(cond);
+    // {definitely not written on the TRUE edge, ... on the FALSE edge}.
+    struct NotWritten { bool onTrue; bool onFalse; };
+    for (sema::Symbol* s : all) {
+        std::function<NotWritten(const ast::Expr&)> nw =
+            [&](const ast::Expr& e) -> NotWritten {
+            if (const ast::Expr* op = asNot(e)) {
+                const NotWritten r = nw(*op);
+                return {r.onFalse, r.onTrue};
+            }
+            if (const ast::BinaryExpr* be = asLogical(e)) {
+                const NotWritten l = nw(*be->left);
+                const NotWritten r = nw(*be->right);
+                // `L and R` is true only when both ran true; it is false when
+                // L was false (R skipped) or L true and R false. `or` is the
+                // dual. §17.2 short-circuit evaluation.
+                if (be->op == "and")
+                    return {l.onTrue && r.onTrue,
+                            l.onFalse && l.onTrue && r.onFalse};
+                return {l.onTrue && l.onFalse && r.onTrue,
+                        l.onFalse && r.onFalse};
+            }
+            std::unordered_set<sema::Symbol*> here;
+            leafRecipients(e, here);
+            // A Try* leaf writes its recipient only when it returns true.
+            if (here.count(s)) return {false, true};
+            return {true, true};
+        };
+        const NotWritten r = nw(cond);
+        if (r.onTrue) onTrue.insert(s);
+        if (r.onFalse) onFalse.insert(s);
+    }
+}
+
 void MethodOwnership::joinFieldsInto(FieldMovedFrom& into,
                                     const FieldMovedFrom& other) {
     // §28.8.1 (#867): OR-over-predecessors. A field moved-from on the `other`
@@ -3598,7 +3679,8 @@ FlowState MethodOwnership::runDataflow(
             auto skipIt = skipEdge ? loopSkipExitState_.find(p)
                                    : loopSkipExitState_.end();
             const FlowState& predFlow =
-                (skipEdge && skipIt != loopSkipExitState_.end())
+                (skipEdge && skipIt != loopSkipExitState_.end() &&
+                 !loopSkipWritesOutOwned_.count(p))  // fix #9750
                     ? skipIt->second
                     : exitState[p];
             // §28.8.1 (#867): merge this predecessor's field-moved-from facts
@@ -3685,6 +3767,26 @@ FlowState MethodOwnership::runDataflow(
                     }
                     for (auto& [sym, lo] : peGuard)
                         if (sym && ifIt->second.count(sym) &&
+                            lo.state == OwnershipState::Owned)
+                            lo.state = OwnershipState::PolyNull;
+                }
+            }
+            // fix #9750 (§28.3, §22.4, v0.360): the TRUE-edge twin of the
+            // demotion above — `if not s.TryPop(out var item) then …`'s then
+            // edge (and a `while not …` header's body edge) is the one the
+            // call returned false on, so `item` was not written there.
+            {
+                auto tIt = condTrueEdgeOutOwnedSyms_.find(p);
+                if (tIt != condTrueEdgeOutOwnedSyms_.end() &&
+                    p->kind == flow::CFGBlock::Kind::Branch &&
+                    p->succs.size() >= 2 && p->succs[0] == b &&
+                    p->succs[1] != b) {
+                    if (pePtr == &peBase) {
+                        peGuard = peBase;
+                        pePtr = &peGuard;
+                    }
+                    for (auto& [sym, lo] : peGuard)
+                        if (sym && tIt->second.count(sym) &&
                             lo.state == OwnershipState::Owned)
                             lo.state = OwnershipState::PolyNull;
                 }
@@ -4120,6 +4222,23 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
             // the recipient auto-drop (it keeps the hard discharge error, sound
             // because the intermediate-iteration value would otherwise leak).
             collectCondOutOwnedRecipients(*block.condition, loopCondOutOwnedSyms_);
+            // fix #9750 (§28.3, §28.3.7, §22.4, v0.360): the snapshot above is
+            // right for the skip edge only when that edge never writes a
+            // recipient (`while s.TryPop(out var item)`: false = not
+            // written). Under `while not s.TryPop(out var item)` the skip
+            // edge is the one the call returned TRUE on, so it keeps the
+            // post-condition state, and the BODY edge is the not-written one.
+            for (bool borrowOuts : {false, true}) {
+                std::unordered_set<sema::Symbol*> all, onTrue, onFalse;
+                condOutOwnedEdgeDemotions(*block.condition, borrowOuts, all,
+                                          onTrue, onFalse);
+                for (sema::Symbol* s : all)
+                    if (!onFalse.count(s))
+                        loopSkipWritesOutOwned_.insert(&block);
+                if (!borrowOuts && !onTrue.empty())
+                    condTrueEdgeOutOwnedSyms_[&block].insert(onTrue.begin(),
+                                                             onTrue.end());
+            }
         } else {
             // §28.3 / #1407: for an if/elif condition (non-loop) that declares
             // `out owned var` locals, record the symbols so foldPred can demote
@@ -4129,14 +4248,24 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
             // must use PolyNull on the false edge so `item?.Dispose()` inside
             // the then-branch alone correctly satisfies the obligation.
             // // per §28.3, #1407
-            std::unordered_set<sema::Symbol*> condSyms;
-            collectOutOwnedVarSyms(*block.condition, condSyms);
+            //
             // §28.3 / §28.11 (#1466): also demote a PRE-DECLARED recipient
             // (`if coll.TryX(out item) then item?.Dispose(); end`) to PolyNull on
             // the false edge, so an in-`then` discharge is not falsely reported.
-            collectCondOutOwnedRecipients(*block.condition, condSyms);
+            //
+            // fix #9750 (§28.3, §22.4, v0.360): the edge is the one on which the
+            // Try* call returned FALSE, not the syntactic false edge: under
+            // `if not s.TryPop(out var item) then return; end` the THEN edge is
+            // the unwritten one and the fall-through keeps the obligation.
+            // condOutOwnedEdgeDemotions walks `not` / `and` / `or` to decide it
+            // (both collectors above are its call-leaf classifiers).
+            std::unordered_set<sema::Symbol*> condSyms, trueSyms, allSyms;
+            condOutOwnedEdgeDemotions(*block.condition, /*borrowOuts=*/false,
+                                      allSyms, trueSyms, condSyms);
             if (!condSyms.empty())
                 ifCondOutOwnedSyms_[&block] = std::move(condSyms);
+            if (!trueSyms.empty())
+                condTrueEdgeOutOwnedSyms_[&block] = std::move(trueSyms);
         }
         handleDischarge(*block.condition);
         // §27 / §28.3 v0.184 (#1967): a controlling expression (if / while

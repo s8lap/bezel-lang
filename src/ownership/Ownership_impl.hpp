@@ -2128,6 +2128,22 @@ private:
     std::unordered_map<const flow::CFGBlock*,
                        std::unordered_set<sema::Symbol*>> ifCondOutOwnedSyms_;
 
+    // fix #9750 (§28.3, §22.4, v0.360): the TRUE-edge twin of
+    // ifCondOutOwnedSyms_ — the recipients a controlling expression
+    // definitely does NOT write on its TRUE edge (succs[0]), e.g. `item` in
+    // `if not s.TryPop(out var item) then return; end`. Demoted to PolyNull
+    // on that edge only. Applies to if/elif branches and loop headers alike
+    // (a loop header's succs[0] is its body). Populated by processBlock from
+    // condOutOwnedEdgeDemotions; consumed by computeEntry's foldPred.
+    std::unordered_map<const flow::CFGBlock*,
+                       std::unordered_set<sema::Symbol*>> condTrueEdgeOutOwnedSyms_;
+    // fix #9750: loop headers whose condition MAY write an `out owned` or a
+    // #9734 borrow `out` recipient on the skip edge
+    // (`while not s.TryPop(out var item) do …`).
+    // Their skip edge takes the post-condition state, not loopSkipExitState_'s
+    // pre-condition snapshot (which would drop the written recipient).
+    std::unordered_set<const flow::CFGBlock*> loopSkipWritesOutOwned_;
+
     // Slice O3b: the loop fixpoint re-processes loop bodies until the
     // per-block states stabilize. The transfer functions emit diagnostics
     // as a side effect; running them while iterating to the fixpoint would
@@ -7393,6 +7409,24 @@ private:
     // auto-drop exclusion) applies to both forms.
     void collectOutOwnedVarSyms(const ast::Expr& e,
                                 std::unordered_set<sema::Symbol*>& out);
+
+    // fix #9750 (§28.3.7, §28.3, §22.4, v0.360): the POLARITY-aware form of
+    // the two collectors above for a whole controlling expression. Walks the
+    // `not` / `and` / `or` structure of `cond` down to its call leaves, takes
+    // each leaf's `out owned` recipients (inline and pre-declared), and for
+    // each recipient decides on which branch edge it is DEFINITELY NOT
+    // written — a Try* leaf writes its recipient only when it returns true,
+    // and a short-circuited leaf does not run at all. A recipient that is
+    // definitely not written on the TRUE edge goes into `onTrue`, on the
+    // FALSE edge into `onFalse`; a maybe-written edge keeps the conservative
+    // Owned mark. A plain `Try(out x)` condition yields exactly the
+    // pre-#9750 set (`onFalse` only); `not Try(out x)` swaps it.
+    // `borrowOuts` selects the #9734 BORROW `out` recipients
+    // (`builtinOutBorrowArg`) instead; `all` receives every recipient found.
+    void condOutOwnedEdgeDemotions(const ast::Expr& cond, bool borrowOuts,
+                                   std::unordered_set<sema::Symbol*>& all,
+                                   std::unordered_set<sema::Symbol*>& onTrue,
+                                   std::unordered_set<sema::Symbol*>& onFalse);
 
     // -- Async-readiness 3c: at-await-site Pattern A / B enforcement -----------
     //

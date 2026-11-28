@@ -1445,11 +1445,28 @@ void MethodOwnership::recordMovesInMaybeEvaluated(Walk&& walk, bool absorbing,
                                                   SourceLocation joinLoc) {
     BlockState skipped = states_;  // the path on which the operand never ran
     walk();
+    // fix #9750 (§28.3.7, §28.3, §22.4, v0.360): a binding the operand itself
+    // brings into the dataflow — the inline recipient of
+    // `c and d.TryGetValue(k, out var b)` (a #9734 borrow) or of
+    // `c and s.TryPop(out var b)` (an `out owned` obligation) — has no record
+    // on the skipped path, and the meet below keeps only the keys of its
+    // first end, so the recipient fell out of the dataflow: `move b` was
+    // accepted over a borrow (a double free) and the owned element leaked.
+    // On the skipped path the recipient was never written, so the evaluated
+    // path's record is the only one there is; it is restored after the meet.
+    std::vector<std::pair<sema::Symbol*, LocalOwnership>> introduced;
+    if (!absorbing)
+        for (const auto& [sym, st] : states_)
+            if (!skipped.count(sym) &&
+                (st.state == OwnershipState::Owned ||
+                 st.state == OwnershipState::Borrowed))
+                introduced.emplace_back(sym, st);
     std::vector<BlockState> ends;
     ends.push_back(skipped);
     if (!absorbing) ends.push_back(std::move(states_));
     BlockState baseline = skipped;
     joinMarkerFreeArmEnds(std::move(ends), std::move(baseline), joinLoc);
+    for (auto& [sym, st] : introduced) states_.emplace(sym, std::move(st));
     flagPerPathDisposal(skipped);
 }
 
@@ -4113,6 +4130,17 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         }
         // Other unary ops — sub-expression is a regular read.
         if (un->operand) checkRead(*un->operand, /*selfTarget=*/false);
+        // fix #9750 (§28.3.7, §28.8, §22.4, v0.360): a negated controlling
+        // expression `if not d.TryGetValue(k, out b) then … end` reaches
+        // here, and the read above does not walk the call's argument
+        // effects, so its `out` recipient was never marked (neither the
+        // #9734 borrow nor the #892 `out owned` obligation): `move b` after
+        // the guard double-disposed and an `out owned` TryPop leaked. Record
+        // the operand's effects exactly as the BinaryExpr arm above does for
+        // `C and D` (and as `var ok := not …` already did through
+        // recordMovesIn's UnaryExpr arm). Which EDGE carries the written
+        // recipient is decided by `condOutOwnedEdgeDemotions`.
+        if (un->op == "not" && un->operand) recordMovesIn(*un->operand);
         return;
     }
     // §28.8 implicit ownership transfer for constructor calls `new T(x)`.
