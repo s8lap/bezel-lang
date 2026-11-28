@@ -7357,9 +7357,9 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
     // outside every loop (the caller's `localOutsideEveryLoop`) is one
     // variable across the loop this capture sits in; its fresh mark
     // (`noteInlineOutVarSlot`) does not apply here, as it does not for the
-    // declared `var` twin.
+    // declared `var` twin. A state-machine body too (fix #9742): there the
+    // holder and the pre-boxing slot are frame-backed like the twin's.
     const bool inlineOutOneVariable = localOutsideEveryLoop &&
-                                      !smStateStruct_ &&
                                       inlineOutVarSlots_.count(slot);
     if (!freshEachIteration && !inlinedParamInBodyLoop &&
         !inlineOutOneVariable && loopBodyDeclaredSlots_.count(slot))

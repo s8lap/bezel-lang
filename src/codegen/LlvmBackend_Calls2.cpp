@@ -4690,6 +4690,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         if (loc && loc->decl) locals_[loc->decl] = slot;
         noteInlineOutVarSlot(slot,  // fix #9691, #9717
                              loc ? loc->decl : nullptr);
+        mapCapturedOutVarSuspendLocal(id, loc, slot);  // fix #9742
         registerOutVarStringRelease(*id, loc, ms, pos, slot);
         if (!ms) registerBuiltinOutVarStringRelease(call, *id, pos, slot);
         // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): a closure recipient
@@ -5462,6 +5463,7 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
         if (loc && loc->decl) locals_[loc->decl] = slot;
         noteInlineOutVarSlot(slot,  // fix #9691, #9717
                              loc ? loc->decl : nullptr);
+        mapCapturedOutVarSuspendLocal(id, loc, slot);  // fix #9742
         // fix #3305 / §22.4 / §22.3 / §28.9 (v0.268): constructor sibling
         // of the #2641 method-call string release. The `out owned var` (above)
         // and `out using var` (above) arms already register a scope-end

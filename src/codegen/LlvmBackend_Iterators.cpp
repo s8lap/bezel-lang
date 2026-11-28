@@ -1099,7 +1099,30 @@ Emitter::StateMachineFrame Emitter::buildStateMachineFrame(
         (void)ty;
         if (frame.localPreBoxFields.count(node)) continue;
         auto pit = frameLocalPreBoxTy_.find(node);
-        if (pit == frameLocalPreBoxTy_.end()) continue;
+        if (pit == frameLocalPreBoxTy_.end()) {
+            // fix #9742 (§22.4 / §27.5 / §29.3, v0.360): an inline `out var`
+            // recipient (collectOutVarSuspendLocals' IdentifierExpr entry) a
+            // lambda captures gets the same pre-boxing field, keyed by the
+            // recipient's declaration node as lowerLambda looks it up. A
+            // capture that boxes once per pass (a capture inside a loop the
+            // recipient is declared outside of) seeds each pass's cell from
+            // the pre-boxing slot, so that slot must survive a `yield` too.
+            // Pointer-wide: mapCapturedOutVarSuspendLocal frame-backs only a
+            // recipient whose slot fits a pointer, and only such a one is
+            // ever moved (a narrower slot spills into it as into its own).
+            auto* id = dynamic_cast<const ast::IdentifierExpr*>(node);
+            auto* loc = id ? dynamic_cast<const sema::LocalSymbol*>(
+                                 ctx_.exprSymbol(*id))
+                           : nullptr;
+            if (!loc || !loc->decl ||
+                !frameCapturedLocals_.count(
+                    static_cast<const void*>(loc->decl)) ||
+                frame.localPreBoxFields.count(loc->decl))
+                continue;
+            frame.localPreBoxFields[loc->decl] = (unsigned)fields.size();
+            fields.push_back(ptrTy());
+            continue;
+        }
         frame.localPreBoxFields[node] = (unsigned)fields.size();
         fields.push_back(pit->second);
     }

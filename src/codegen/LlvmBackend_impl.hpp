@@ -19860,6 +19860,29 @@ private:
     // literal, dict literal, inline-array literal) must call this so a collection
     // built from a `[...]` LITERAL and held across an await round-trips too.
     void mapSuspendLocalSlot(const ast::Node* declNode, llvm::AllocaInst* slot);
+    // fix #9742 (§22.4 / §27.5 / §29.3, v0.360): an inline plain `out var`
+    // recipient a lambda of this state-machine body captures is a variable
+    // of the body like any local, and must survive a suspension. Its frame
+    // field (`collectOutVarSuspendLocals`, pointer-wide) was wired only by
+    // `registerOutVarStringRelease`, which declines a captured recipient, so
+    // the slot, and after the capture its cell holder (lowerLambda moves the
+    // field onto the holder, #1377), lived in ONE activation of MoveNext:
+    // the next activation read a null holder (SEGV). Wire the field for a
+    // captured recipient whose slot fits it (the field is pointer-wide, and
+    // so is buildStateMachineFrame's pre-box field; a wider value recipient
+    // keeps its unwired field, as before).
+    void mapCapturedOutVarSuspendLocal(const ast::IdentifierExpr* id,
+                                       const sema::LocalSymbol* loc,
+                                       llvm::AllocaInst* slot) {
+        if (!smStateStruct_ || !id || !loc || !loc->decl || !slot) return;
+        const llvm::DataLayout& dl = module_->getDataLayout();
+        if (dl.getTypeAllocSize(slot->getAllocatedType()) >
+            dl.getTypeAllocSize(ptrTy()))
+            return;
+        if (!frameCapturedLocals_.count(static_cast<const void*>(loc->decl)))
+            return;
+        mapSuspendLocalSlot(id, slot);
+    }
 
     // fix #3468 / §29.2 / §29.7 (v0.286): the ONE classification of a builtin-
     // enumerable `for-in` SOURCE — the two questions `lowerIEnumerableBuiltinFor`

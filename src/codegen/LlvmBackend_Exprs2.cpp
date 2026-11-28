@@ -3376,9 +3376,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // per PASS of a loop the declaration is outside of, and the fresh mode
         // seeded each pass's new cell from the pre-boxing slot, which a write
         // through the previous pass's cell (a closure's assignment, a re-passed
-        // `out g` / `ref g`) had left naming a released value.
+        // `out g` / `ref g`) had left naming a released value. A
+        // state-machine body takes it too (fix #9742): both the holder and the
+        // pre-boxing slot are frame-backed there (mapCapturedOutVarSuspendLocal,
+        // buildStateMachineFrame's pre-box field), as for the declared twin.
         if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
-            !localOutsideEveryLoop && !loopStack_.empty() && !smStateStruct_ &&
+            !localOutsideEveryLoop && !loopStack_.empty() &&
             inlineOutVarSlots_.count(slot)) {
             auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
             auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
