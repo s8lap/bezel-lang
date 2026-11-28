@@ -4699,6 +4699,9 @@ private:
     // source it already held). // per §28.3
     void collectRecordBorrowRoots(const ast::Expr& e, const sema::Symbol* self,
                                   std::vector<const sema::Symbol*>& srcs);
+    // fix #9764 (§28.3.9, §3.6, v0.360): true iff the argument's static type is
+    // PROVEN to be a value holding no borrow, so it carries no source.
+    bool argHoldsNoBorrow(const ast::Expr& arg) const;
     // §35.5 / §9.7 (v0.220, #2180): a case-arm payload BINDING of a borrow-
     // bearing carrier (a borrow-bearing record / span / choice payload) is "a
     // borrow whose source is the scrutinee's source" (§35.5 / §19.3). Such a

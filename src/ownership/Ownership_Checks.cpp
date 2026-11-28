@@ -11830,6 +11830,9 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
         if (isBorrowBearingRecord(rt)) {
             for (const ast::CallArgument& a : ne->args) {
                 if (!a.value) continue;
+                // fix #9764 (§28.3.9, v0.360): a value-typed argument is a copy,
+                // not a borrow of its source.
+                if (argHoldsNoBorrow(*a.value)) continue;
                 const ast::IdentifierExpr* root = identifierRoot(*a.value);
                 if (!root) continue;
                 sema::Symbol* sym = ctx_.exprSymbol(*root);
@@ -21787,6 +21790,63 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
     noteLoopScanOpaque();
 }
 
+// fix #9764 (§28.3.9, §35.4, §9.7, v0.360): an argument whose static type is a
+// VALUE that holds no borrow (§3.6 holds-borrows) stores a copy, not a borrow,
+// so it carries no source: "a value-typed argument read from it ... is no
+// borrow and is unaffected" (§28.3.9). `IB.HasI(src.N, lg)` holds only `lg`'s
+// borrow; rooting `src.N` made the consume-site freeze reject `move src`. Only
+// a type this predicate PROVES borrow-free answers true: a numeric / bool /
+// char primitive, an enum, a value builtin, a record that is not borrow-bearing
+// and a choice classified value-like, each read at its instantiation. Anything
+// else (a class / interface reference, a span, a borrow-bearing value or an
+// owning choice that holds a borrow, `string` and `Object` on the conservative
+// reading, an unresolved type parameter, an unknown type) answers false and is
+// still rooted. Shared by collectRecordBorrowRoots and borrowSourceForExpr's
+// record-construction arm, the two places that root a construction's
+// arguments for the consume-site freeze. // per §28.3.9, §3.6
+bool MethodOwnership::argHoldsNoBorrow(const ast::Expr& arg) const {
+    std::function<bool(const sema::TypeRef*)> instantiationKnown =
+        [&](const sema::TypeRef* t) -> bool {
+        if (!t) return false;
+        for (const sema::TypeRef* ga : t->genericArgs) {
+            if (!ga) return false;
+            // A bare type parameter (or a builtin with no declaration) has no
+            // instantiation to read the holds-borrows property at.
+            if (ga->kind == sema::TypeRef::Kind::Named && !ga->declaration)
+                return false;
+            if (ga->kind != sema::TypeRef::Kind::Primitive &&
+                ga->kind != sema::TypeRef::Kind::Named)
+                return false;
+            if (!instantiationKnown(ga)) return false;
+        }
+        return true;
+    };
+    const sema::TypeRef* t = ctx_.exprType(arg);
+    if (!t) return false;
+    if (t->kind == sema::TypeRef::Kind::Primitive) {
+        switch (t->primitive) {
+            case sema::PrimitiveType::None:
+            case sema::PrimitiveType::String:
+            case sema::PrimitiveType::Object:
+                return false;
+            default:
+                return true;  // bool, char, the integer and float widths
+        }
+    }
+    if (t->kind != sema::TypeRef::Kind::Named || !t->declaration) return false;
+    if (isBuiltinSpanTypeRef(t)) return false;
+    const sema::TypeSymbol* ts = t->declaration;
+    if (ts->isValueBuiltin) return true;
+    if (ts->kind == ast::TypeDeclKind::Enum) return true;
+    if (!instantiationKnown(t)) return false;
+    if (ts->kind == ast::TypeDeclKind::Record) return !isBorrowBearingRecord(t);
+    if (ts->kind == ast::TypeDeclKind::Choice) {
+        auto cls = common::classifyChoiceType(t, ctx_, nullptr);
+        return cls && *cls == common::ChoiceClassification::ValueLike;
+    }
+    return false;
+}
+
 void MethodOwnership::collectRecordBorrowRoots(
     const ast::Expr& e, const sema::Symbol* self,
     std::vector<const sema::Symbol*>& srcs) {
@@ -21828,10 +21888,12 @@ void MethodOwnership::collectRecordBorrowRoots(
         // rather than the payload source `local` (the ChoiceCaseSymbol branch
         // below peels it). A plain `local.AsSpan()` / bare-alias argument
         // recurses to the `else` addRoot leg unchanged (#2127/#2144 behaviour
-        // preserved). Over-recording a value-typed arg root is harmless.
-        // // per §9.7, §35.4, #2159
+        // preserved). An argument PROVEN to hold no borrow (a value-typed
+        // `src.N`, #9764: argHoldsNoBorrow) is not rooted. // per §9.7, §35.4,
+        // #2159, #9764
         for (const ast::CallArgument& a : ne->args)
-            if (a.value) collectRecordBorrowRoots(*a.value, self, srcs);
+            if (a.value && !argHoldsNoBorrow(*a.value))
+                collectRecordBorrowRoots(*a.value, self, srcs);
     } else if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e);
                ce && ce->callee &&
                dynamic_cast<sema::ChoiceCaseSymbol*>(
@@ -21843,7 +21905,7 @@ void MethodOwnership::collectRecordBorrowRoots(
         // the whole `Box.Got(hh)` CallExpr would wrongly resolve to the choice
         // type `Box`, not `hh`, so the arg-walk is required). // per §35.4
         for (const ast::CallArgument& a : ce->args)
-            if (a.value) addRoot(*a.value);
+            if (a.value && !argHoldsNoBorrow(*a.value)) addRoot(*a.value);
     } else {
         addRoot(e);
     }
