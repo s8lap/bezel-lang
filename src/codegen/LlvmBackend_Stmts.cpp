@@ -9423,6 +9423,7 @@ bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
     builder_.CreateBr(condBB);
     builder_.SetInsertPoint(condBB);
     llvm::Value* cond = nullptr;
+    const std::size_t condOutVarsMark = whileCondOutVars_.size();
     if (ws.condition) {
         // fix #9530 (§28.3 K8.2 / K8.1 / §28.9, v0.360): the while
         // CONDITION's own boundary — each evaluation of it is a full
@@ -9432,7 +9433,18 @@ bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
         // accumulated once per iteration (MEASURED on this fix's base, 200
         // iterations: "7600 byte(s) leaked in 400 allocation(s)").
         // See `lowerIf`'s comment for the capture and the discharge.
+        //
+        // fix-forward #9717 (§22.4 / §27.5, v0.360): an inline `out`
+        // recipient this condition introduces is re-declared before every
+        // pass, so while the body is lowered it records the body's depth
+        // (`noteInlineOutVarSlot`).
+        llvm::Function* const savedWhileCondFn = whileCondFn_;
+        const std::size_t savedWhileCondDepth = whileCondEnclosingDepth_;
+        whileCondFn_ = currentFn_;
+        whileCondEnclosingDepth_ = disposeStack_.size();
         cond = lowerCondBoundaryExpr(*ws.condition);
+        whileCondFn_ = savedWhileCondFn;
+        whileCondEnclosingDepth_ = savedWhileCondDepth;
     }
     // fix #5137 (§7.11, v0.313): the §7.11 'no three-valued logic' gate at
     // while-conditions (src/sema/ExprTypecheck.cpp ~6201) admits a `bool?`
@@ -9454,6 +9466,15 @@ bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
     bool bodyTerminated = lowerScopedBlock(ws.body);
     loopStack_.pop_back();
     if (!bodyTerminated) builder_.CreateBr(condBB);  // back-edge
+    // fix-forward #9717 (§22.4, v0.360): after the loop the condition's
+    // recipients are variables of the enclosing block, which they are in
+    // scope for (§22.4 "from the call onward"), so a capture after the loop
+    // sees the enclosing block's depth.
+    for (std::size_t i = condOutVarsMark; i < whileCondOutVars_.size(); ++i) {
+        declScopeDepth_[whileCondOutVars_[i].first] = disposeStack_.size();
+        whileCondOutVarEnclosingDepth_.erase(whileCondOutVars_[i].second);
+    }
+    whileCondOutVars_.resize(condOutVarsMark);
 
     builder_.SetInsertPoint(endBB);
     return false;  // control may always exit the loop

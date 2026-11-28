@@ -1997,13 +1997,54 @@ private:
     // #9691 move, the released value. With the depth recorded the cell and
     // its content are given back at the recipient's OWN scope end, as for a
     // declared local in the same position.
+    //
+    // fix-forward #9717 (§22.4 / §27.5 / §28.9, v0.360): a recipient
+    // introduced by a `while` CONDITION is re-declared on every pass, because
+    // the call that introduces it runs again before each pass. Recording the
+    // depth of the block AROUND the loop made a capture in the body treat it
+    // as one variable that outlives the loop. The capture then skipped
+    // #9691's move, and each pass's callee release-of-prior gave back the
+    // value the deferred content release gave back again ("refcount
+    // over-release"). While the body is lowered, such a recipient records
+    // the BODY's depth instead, as a `var` statement at the top of the body
+    // would. `lowerWhile` restores the enclosing block's depth once the
+    // body is lowered (see `whileCondOutVars_`), because the recipient is
+    // still in scope after the loop (§22.4 "the enclosing block, from the
+    // call onward").
     void noteInlineOutVarSlot(llvm::AllocaInst* slot, const void* declNode) {
         if (!slot) return;
         loopBodyDeclaredSlots_.insert(slot);
         inlineOutVarSlots_.insert(slot);
-        if (declNode && !disposeStack_.empty())
+        if (declNode && !disposeStack_.empty()) {
             recordDeclScopeDepth(declNode);
+            if (whileCondFn_ && whileCondFn_ == currentFn_ &&
+                whileCondEnclosingDepth_ == disposeStack_.size()) {
+                declScopeDepth_[declNode] = disposeStack_.size() + 1;
+                whileCondOutVars_.push_back({declNode, slot});
+                whileCondOutVarEnclosingDepth_[slot] = disposeStack_.size();
+            }
+        }
     }
+    // fix-forward #9717 (§22.4 / §27.5 / §28.9, v0.360): the `while`
+    // condition being lowered right now. `whileCondFn_` is the body it is
+    // lowered in, so a lambda body lowered on demand inside the condition
+    // does not match. `whileCondEnclosingDepth_` is `disposeStack_.size()`
+    // around the loop, so a scope opened inside the condition does not match
+    // either. Set and restored by `lowerWhile`.
+    llvm::Function* whileCondFn_ = nullptr;
+    std::size_t whileCondEnclosingDepth_ = 0;
+    // The recipients the conditions of the `while` loops being lowered
+    // introduced (decl node, pre-boxing slot). `lowerWhile` gives each one
+    // back the enclosing block's depth after its body.
+    std::vector<std::pair<const void*, llvm::AllocaInst*>> whileCondOutVars_;
+    // For each such slot, while its loop's body is being lowered: the
+    // enclosing block's `disposeStack_.size()`. The capture site in the body
+    // that MOVES the slot's reference into the pass's cell (#9691) registers
+    // the release of the slot's LAST value at that block's end here. That
+    // value is the one the final, false evaluation of the condition stored
+    // (or the one a `break` left uncaptured), and no capture ever took it.
+    std::unordered_map<llvm::AllocaInst*, std::size_t>
+        whileCondOutVarEnclosingDepth_;
     // fix #9691 (§22.3 / §27.5 / §28.9, v0.360): the inline-`out` recipient
     // slots (noteInlineOutVarSlot). A `string` / function-typed recipient's
     // slot holds the reference the CALLEE stored through the hidden reference,

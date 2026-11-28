@@ -3483,6 +3483,39 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         }
         locals_[decl] = newSlot;  // rebind to the ptr cell-holder
         rebindDisposalSlot(slot, newSlot);
+        // fix-forward #9717 (§22.4 / §28.9, v0.360): an inline-`out`
+        // recipient of the condition of a `while` whose body this is, whose
+        // reference the capture just moved into the pass's cell (#9691). The
+        // cell's env destructor, or its deferred content release, gives that
+        // pass's value back. The value the condition's FINAL evaluation
+        // stores, or the one a `break` before this site leaves, is never
+        // captured, and no other release is armed for a captured recipient
+        // (`outVarStringReleaseEligible` declines it). Give the slot's last
+        // value back once, at the end of the block around the loop, and null
+        // the slot. Registered after the rebinding above, which would
+        // otherwise move the entry onto the cell holder.
+        auto wcIt = whileCondOutVarEnclosingDepth_.find(slot);
+        if (outVarRefMovedIntoCell &&
+            wcIt != whileCondOutVarEnclosingDepth_.end() &&
+            !smStateStruct_ && wcIt->second > 0 &&
+            wcIt->second <= disposeStack_.size()) {
+            const bool isStr = isStringTypeRefNonNull(declSym->declType);
+            auto& owner = disposeStack_[wcIt->second - 1];
+            bool already = false;
+            for (const Disposal& d : owner)
+                if (d.slot == slot && d.nullSlotAfterRelease &&
+                    (isStr ? d.stringRelease : d.closureRelease)) {
+                    already = true;
+                    break;
+                }
+            if (!already) {
+                Disposal last{slot, nullptr};
+                if (isStr) last.stringRelease = true;
+                else last.closureRelease = true;
+                last.nullSlotAfterRelease = true;
+                owner.push_back(last);
+            }
+        }
         // fix #3503 (§27.5 / §30.9 / §31.2 / §30.1, v0.283): a CATCH-ARM
         // BINDING has no bodyLocals frame field for the move below to relocate —
         // collectSuspendLocals never sees it, because lowerTry creates its slot
