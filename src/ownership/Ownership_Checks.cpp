@@ -13401,29 +13401,47 @@ static bool isBorrowingFamilyCollectionHead(std::string_view cn) {
 // one. Pre-order, so a call is visited before the calls in its own arguments.
 // fix #9749: `onLambda`, when given, is told of every lambda literal met
 // (still not entered), so a caller can walk its body on its own terms.
+// fix #9767: `onArgs`, when given, is told of every argument list met — a
+// call's, a `?.` call's, a constructor's and an indexer's, each with its
+// receiver expression (null for a constructor and an unqualified call) —
+// before that list's own arguments are walked, so a caller can read the
+// `ref` / `out` locations each one passes (§22.3).
+using OwningMatchArgListFn = std::function<void(
+        const ast::Expr* recv, const std::vector<ast::CallArgument>& args)>;
 static void forEachCallInExprNoLambda(
         const ast::Expr& e,
         const std::function<void(const ast::CallExpr&)>& fn,
-        const std::function<void(const ast::LambdaExpr&)>* onLambda) {
+        const std::function<void(const ast::LambdaExpr&)>* onLambda,
+        const OwningMatchArgListFn* onArgs = nullptr) {
     auto go = [&](const ast::Expr* x) {
-        if (x) forEachCallInExprNoLambda(*x, fn, onLambda);
+        if (x) forEachCallInExprNoLambda(*x, fn, onLambda, onArgs);
+    };
+    auto calleeReceiver = [](const ast::Expr* callee) -> const ast::Expr* {
+        if (auto* cma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+            return cma->target.get();
+        if (auto* cnm = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+            return cnm->target.get();
+        return nullptr;
     };
     if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
         if (onLambda) (*onLambda)(*lam);
         return;
     }
     if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
+        if (onArgs) (*onArgs)(calleeReceiver(ce->callee.get()), ce->args);
         fn(*ce);
         go(ce->callee.get());
         for (const auto& a : ce->args) go(a.value.get());
         return;
     }
     if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
+        if (onArgs) (*onArgs)(calleeReceiver(nc->callee.get()), nc->args);
         go(nc->callee.get());
         for (const auto& a : nc->args) go(a.value.get());
         return;
     }
     if (auto* ne = dynamic_cast<const ast::NewExpr*>(&e)) {
+        if (onArgs) (*onArgs)(nullptr, ne->args);
         for (const auto& a : ne->args) go(a.value.get());
         return;
     }
@@ -13436,6 +13454,7 @@ static void forEachCallInExprNoLambda(
         return;
     }
     if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
+        if (onArgs) (*onArgs)(ix->target.get(), ix->indices);
         go(ix->target.get());
         for (const auto& a : ix->indices) go(a.value.get());
         return;
@@ -13552,15 +13571,43 @@ static void forEachDirectExprOfStmt(
     }
 }
 
+// fix #9767 (§22.3, §28.3.8, v0.360): the local an argument WRITES — the
+// decl of the local named by a `ref` or plain `out` argument, or the fresh
+// local an `out var` declares (whose decl is the argument's identifier). A
+// write through such an argument is an assignment of that local (§22.3), and
+// §28.3.8's *A `ref` or plain `out` location outlives the call* gives it the
+// call's borrows. Null for any other argument (`out owned` / `out using var`
+// recipients take a fresh owned value, so they gain no alias; `out _` names
+// no location).
+static const ast::Node* owningMatchRefOutArgLocalDecl(
+        const ast::CallArgument& a, const sema::SemaContext& ctx) {
+    if (a.isDiscard || !a.value) return nullptr;
+    if (a.modifier != "ref" && a.modifier != "out" && a.modifier != "out var")
+        return nullptr;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(a.value.get());
+    if (!id) return nullptr;
+    auto* ls = dynamic_cast<sema::LocalSymbol*>(ctx.exprSymbol(*id));
+    return ls ? ls->decl : nullptr;
+}
+
 // fix #9749 (§28.3.8, §28.11, §35.5, v0.360): the decl nodes of every local
 // that is an assignment TARGET somewhere in `stmts`, lambda bodies included
 // (`forEachNestedStmt` does not enter a lambda, so #4715's `reassigned` set
 // misses `var g := lambda() => do h := fs; end;`). A captured local in this
 // set may hold any value it is ever given when its closure runs.
+// fix #9767 (§22.3, §28.3.8, v0.360): a local written through a `ref` or
+// `out` argument is assigned there too, so `var g := lambda() => h.Add(b);
+// _ := holder.TryBoxes(out h); g();` does not read `h` by its initializer.
 static void collectAssignedLocalDeclsDeep(
         const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
         const sema::SemaContext& ctx, std::set<const ast::Node*>& out) {
     std::function<void(const ast::LambdaExpr&)> onLambda;
+    const OwningMatchArgListFn onArgs =
+        [&](const ast::Expr*, const std::vector<ast::CallArgument>& args) {
+            for (const ast::CallArgument& a : args)
+                if (const ast::Node* d = owningMatchRefOutArgLocalDecl(a, ctx))
+                    out.insert(d);
+        };
     auto walkList = [&](const std::vector<std::unique_ptr<ast::Stmt>>& list) {
         for (const auto& top : list) {
             if (!top) continue;
@@ -13573,7 +13620,7 @@ static void collectAssignedLocalDeclsDeep(
                             if (ls->decl) out.insert(ls->decl);
                 forEachDirectExprOfStmt(cur, [&](const ast::Expr& e) {
                     forEachCallInExprNoLambda(
-                        e, [](const ast::CallExpr&) {}, &onLambda);
+                        e, [](const ast::CallExpr&) {}, &onLambda, &onArgs);
                 });
             });
         }
@@ -13583,7 +13630,8 @@ static void collectAssignedLocalDeclsDeep(
             walkList(lam.stmts);
         } else if (lam.exprBody) {
             forEachCallInExprNoLambda(
-                *lam.exprBody, [](const ast::CallExpr&) {}, &onLambda);
+                *lam.exprBody, [](const ast::CallExpr&) {}, &onLambda,
+                &onArgs);
         }
     };
     walkList(stmts);
@@ -13648,6 +13696,53 @@ void MethodOwnership::owningMatchArmEscapeLoopBody(
     cx.outerAlias.insert(carriedOuter.begin(), carriedOuter.end());
 }
 
+// fix #9767 (§22.3, §28.3.8, §28.11, §35.5, v0.360): see the declaration.
+// §28.3.8, *A `ref` or plain `out` location outlives the call*: "the callee
+// may store into it a borrow sourced at its receiver, a plain parameter, or
+// static storage", and "The rule reads only the callee's signature: a callee
+// that stores nothing is checked as one that stores everything." So the
+// location's new value is never provably arm-local — even `SetTo(ref h,
+// loc2)` with every argument arm-local may leave `h` aliasing static storage
+// — and the bit is always set. The name it carries is only the diagnostic's:
+// the first of the call's borrows (the receiver, a plain argument, a `ref`
+// argument's current value) that resolves to a named outer location, else
+// null ("may outlive"). Not entering a lambda: a lambda body is walked on its
+// own (`walkOwningMatchArmLambdaBody`), and calls this again.
+void MethodOwnership::noteOwningMatchArmRefOutArgs(
+        const ast::Expr& e, OwningMatchArmEscapeCtx& cx) {
+    if (!cx.construct) return;
+    const ast::Node* construct = cx.construct;
+    const OwningMatchArgListFn onArgs =
+        [&](const ast::Expr* recv, const std::vector<ast::CallArgument>& args) {
+            std::vector<const ast::Node*> targets;
+            for (const ast::CallArgument& a : args) {
+                const ast::Node* d = owningMatchRefOutArgLocalDecl(a, ctx_);
+                // A local declared before the construct already resolves
+                // as outliving the arm; only one declared in it is tracked.
+                if (d && d->span.begin.offset >= construct->span.begin.offset &&
+                    d->span.begin.offset <= construct->span.end.offset)
+                    targets.push_back(d);
+            }
+            if (targets.empty()) return;
+            const ast::IdentifierExpr* named = nullptr;
+            auto consider = [&](const ast::Expr* x) {
+                if (named || !x) return;
+                if (auto r = owningMatchOuterCollectionRoot(x, cx, 0))
+                    if (*r) named = *r;
+            };
+            consider(recv);
+            for (const ast::CallArgument& a : args)
+                if (!a.isDiscard && (a.modifier.empty() || a.modifier == "ref"))
+                    consider(a.value.get());
+            for (const ast::Node* d : targets) {
+                cx.outerAlias[d] = named;
+                cx.aliasTracked.insert(d);
+            }
+        };
+    forEachCallInExprNoLambda(
+        e, [](const ast::CallExpr&) {}, nullptr, &onArgs);
+}
+
 // fix #9752 (§28.3.8, §28.11, §35.5, v0.360): see the declaration. A block
 // body is walked as a LOOP body (silent fixpoint, then one reporting pass,
 // its kills unioned away), because a closure may run any number of times and
@@ -13661,6 +13756,8 @@ void MethodOwnership::walkOwningMatchArmLambdaBody(
     if (lam.isBlockBody) {
         owningMatchArmEscapeLoopBody(lam.stmts, cx);
     } else if (lam.exprBody) {
+        // fix #9767: `lambda() => SetTo(ref h, fs)` writes `h` too.
+        noteOwningMatchArmRefOutArgs(*lam.exprBody, cx);
         std::function<void(const ast::LambdaExpr&)> onLambda =
             [&](const ast::LambdaExpr& inner) {
                 walkOwningMatchArmLambdaBody(inner, cx);
@@ -13829,6 +13926,15 @@ void MethodOwnership::walkOwningMatchArmEscapeStmt(
     // the arm and clears it otherwise, so `var h := loc; h := fs;
     // h.Add(...)` is judged as a store into `fs`, and `var h := fs; h :=
     // loc;` is not. A declaration with no initializer holds nothing yet.
+    // fix #9767 (§22.3, §28.3.8, v0.360): a `ref` / `out` argument naming an
+    // arm-local is an assignment of it too (`SetTo(ref h, fs);`,
+    // `_ := holder.TryBoxes(out h);`). Applied first, and before this
+    // statement's store calls are judged: the statement's own assignment
+    // completes after its value's calls, and a store in the same statement
+    // is judged against the may-outlive answer (fail closed).
+    forEachDirectExprOfStmt(cur, [&](const ast::Expr& e) {
+        noteOwningMatchArmRefOutArgs(e, cx);
+    });
     if (armLocalTarget) {
         if (auto outer = owningMatchOuterCollectionRoot(value, cx, 0))
             cx.outerAlias[armLocalTarget] = *outer;

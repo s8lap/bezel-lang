@@ -4856,6 +4856,14 @@ private:
     // `cx.lambda` set so a `return` in it is not read as leaving the method.
     void walkOwningMatchArmLambdaBody(const ast::LambdaExpr& lam,
                                       OwningMatchArmEscapeCtx& cx);
+    // fix #9767 (§22.3, §28.3.8, §28.11, §35.5, v0.360): a `ref`, plain
+    // `out` or `out var` argument in `e` (lambda bodies not entered) that
+    // names a local declared in the construct is an assignment of that local
+    // (§22.3), whose new value may be any borrow the call carries or static
+    // storage (§28.3.8, *A `ref` or plain `out` location outlives the call*).
+    // Marks each such local MAY-ALIAS-OUTER in `cx.outerAlias`.
+    void noteOwningMatchArmRefOutArgs(const ast::Expr& e,
+                                      OwningMatchArmEscapeCtx& cx);
     // fix #9723 (§28.11, §28.3.8 sink rule, §35.5, K8.4, v0.360): a
     // borrowing-family element store `recv.Add(v)` (and its siblings) as an
     // expression statement of an owning-match arm is a STORE shape of the
