@@ -4143,7 +4143,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 /*freshCellPerIteration=*/forceFresh) ||
             (capturedLocalReturnedByName(static_cast<const void*>(decl),
                                          ce.semaTy) &&
-             !returnedLocalReturnTakesRef) ||
+             !returnedLocalReturnTakesRef &&
+             // fix #9754: the escaping string twin keeps it too.
+             !capturedStringReturnedEscaping(static_cast<const void*>(decl))) ||
             capturedLocalKeptWithoutReference;
         // fix #3752 (§28.2 / §27.5 / §28.9, v0.286): THE FIRST capture's
         // envdtor is the captured local's DEFERRED SCOPE-END RELEASE — and a
@@ -4327,6 +4329,23 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             return false;
         }();
         bool contentDeferredToOwner = false;
+        // fix #9754 (§27.5, §28.9, v0.360): a `string` local an ESCAPING
+        // lambda captures and the body returns by name. The frame's reference
+        // already has its own release on every exit of the owner scope (the
+        // entry slot armStringLocalRefcount registered), so this env takes a
+        // reference of its own, which its destructor gives back - at every
+        // capture the `alreadyBoxed` retain below does not take, a capture
+        // site inside a loop included (it runs once per pass, and so does
+        // its env). Being the owner scope's, the frame's reference is also
+        // not one the #9736 entry slot below may take over a second time.
+        if (contentIsString && !ce.suppressContentRcInEnvdtor &&
+            (!alreadyBoxed || wasGuardedLocal) &&
+            capturedStringReturnedEscaping(static_cast<const void*>(decl))) {
+            llvm::Value* str =
+                builder_.CreateLoad(ptrTy(), ce.envValue, "str.escret");
+            emitStringRetain(str);
+            contentDeferredToOwner = true;
+        }
         if ((contentIsString || contentIsClosure) &&
             !capturedLocalKeptWithoutReference && !borrowedPatternString &&
             !alreadyBoxed && !isForVar && declScopeDepth > 0 &&

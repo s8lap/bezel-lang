@@ -24460,6 +24460,17 @@ private:
     // (`returnedStringLocalOwnsPlusOne` answers false). Defined beside that
     // function.
     bool capturedStringReturnedOwned(const void* declNode) const;
+    // fix #9754 (§27.5, §28.9, v0.360): the ESCAPING twin of the above - a
+    // never-written, non-nullable `string` local returned by name that some
+    // lambda which may outlive the frame captures (not `cellFreeEligible_`).
+    // #4198 let the return hand over the one reference the first env had
+    // inherited, so the caller freed the value under the stored env. Such a
+    // local keeps the frame's reference in an entry slot of its own, released
+    // on every exit of its scope; every env takes a reference of its own at
+    // the capture and gives it back in its destructor; and each `return` of
+    // it mints the caller's reference. A sync frame only. Defined beside
+    // capturedStringReturnedOwned.
+    bool capturedStringReturnedEscaping(const void* declNode) const;
 
     // #429 / §4.6 / §28.9: store `newVal` (a string) into the CLASS string
     // field/auto-property at `fieldAddr` with retain-new / release-old, giving

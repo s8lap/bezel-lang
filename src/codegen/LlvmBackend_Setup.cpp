@@ -33624,6 +33624,50 @@ bool Emitter::capturedStringReturnedOwned(const void* declNode) const {
 }
 
 
+// fix #9754 (§27.5, §28.9, v0.360): see the declaration in
+// LlvmBackend_impl.hpp. The shape capturedStringReturnedOwned declines because
+// a capturing env may outlive the owner scope: `fs.Add(lambda() => s.Length);
+// return s;`. The env cannot give the frame's reference back (it may die
+// after the caller released the returned value, or before the frame's own
+// last read of it), so the frame and every env each hold a reference of their
+// own:
+//   - armStringLocalRefcount copies the frame's reference into an entry slot
+//     released (and nulled) on every exit of the local's scope;
+//   - lowerLambda keeps the envdtor's content release and takes the env's
+//     reference at each capture the `alreadyBoxed` retain does not cover;
+//   - returnedStringLocalOwnsPlusOne answers false, so every return of the
+//     local mints the caller's reference.
+// Never written, so the slot, the cell and the entry slot all name the one
+// value. Declined, so the #4198 transfer stands: a written local, a
+// `string?`, a state-machine frame (the entry slot does not survive a
+// suspension), and a non-escaping capture (capturedStringReturnedOwned's).
+bool Emitter::capturedStringReturnedEscaping(const void* declNode) const {
+    if (!declNode || smStateStruct_ ||
+        currentFn_ != stringReleaseEligibleFn_ ||
+        currentFn_ != cellFreeEligibleFn_ ||
+        currentFn_ != boxCaptureLocalsFn_)
+        return false;
+    if (!returnedCaptureVars_.count(declNode) ||
+        assignedCaptureVars_.count(declNode) ||
+        cellFreeEligible_.count(declNode))
+        return false;
+    if (!stringLocalCandidates_.count(declNode) &&
+        !stringBorrowAll_.count(declNode))
+        return false;
+    if (stringReleaseEligible_.count(declNode) ||
+        stringBorrowRetainEligible_.count(declNode))
+        return false;
+    LocalDeclInitView view =
+        localDeclInitView(static_cast<const ast::Node*>(declNode));
+    if (!view.init || view.isUsing) return false;
+    const sema::TypeRef* lt = nullptr;
+    if (view.type) lt = ctx_.resolvedType(*view.type);
+    if (!lt) lt = ctx_.exprType(*view.init);
+    return lt && !lt->nullable && lt->kind == sema::TypeRef::Kind::Primitive &&
+           lt->primitive == sema::PrimitiveType::String;
+}
+
+
 // #429 (RETURN-escape category) / §4.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. A returned IDENTIFIER names a non-nullable string LOCAL
 // that owns a +1 in its slot when EITHER it was retained at bind (a borrow local
@@ -33645,6 +33689,9 @@ bool Emitter::returnedStringLocalOwnsPlusOne(const ast::Expr* e) const {
     // fix #9727: a captured local whose deferred release stays armed keeps its
     // own reference; every return of it mints the caller's.
     if (capturedStringReturnedOwned(declNode)) return false;
+    // fix #9754: the escaping twin - the frame's entry slot keeps its
+    // reference, so every return of the local mints the caller's.
+    if (capturedStringReturnedEscaping(declNode)) return false;
     // A borrow local was retained at bind (owns a +1) — but only an ESCAPING
     // one hands that +1 over: a non-escaping borrow local is in
     // stringBorrowRetainEligible_ and is released at scope end, so a consumer
@@ -35128,6 +35175,19 @@ void Emitter::armStringLocalRefcount(const void* declNode,
     // suspend-local that round-trips the frame at every await / yield (its own
     // field before the capture site, the #3484 pre-box field after it), so the
     // pending release reads the right value on every resumed path.
+    // fix #9754 (§27.5, §28.9, v0.360): a local an ESCAPING lambda captures
+    // and the body returns by name keeps the frame's reference in an entry
+    // slot of its own, which the capture never rebinds or redirects, released
+    // on every exit of this scope - see capturedStringReturnedEscaping.
+    if (capturedStringReturnedEscaping(declNode)) {
+        llvm::AllocaInst* frameRef = entryAllocaNullPtr();
+        builder_.CreateStore(v, frameRef);
+        Disposal d{frameRef, nullptr};
+        d.stringRelease = true;
+        d.nullSlotAfterRelease = true;
+        disposeStack_.back().push_back(d);
+        return;
+    }
     if (currentFn_ != cellFreeEligibleFn_ ||
         currentFn_ != boxCaptureLocalsFn_ ||
         !cellFreeEligible_.count(declNode))
