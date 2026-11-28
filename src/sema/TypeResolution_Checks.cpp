@@ -9494,6 +9494,11 @@ void Resolver::checkAbstractImplementations() {
         std::unordered_set<std::string_view> ifacePropertyNames;
         // Property names (PropertySymbol) provided by class or base classes.
         std::unordered_set<std::string_view> concretePropertyNames;
+        // fix #9794 (§11.2, v0.360): the subset of the above declared `public`
+        // (or with no visibility keyword, #9495). Only these satisfy an
+        // INTERFACE property obligation; abstract-override matching keeps
+        // using the full set.
+        std::unordered_set<std::string_view> publicPropertyNames;
         // fix #4020 / §12.5 (sibling to #3641's ifaceIndexerObligations): a
         // class-declared `abstract property Name: T;` (the §12.5 abstract
         // shorthand, sema/Symbol.hpp's `isAbstractPropertyShorthand`) is an
@@ -9892,6 +9897,7 @@ void Resolver::checkAbstractImplementations() {
                         // A class PropertySymbol satisfies the contract.
                         concretePropertyNames.insert(ps->name);
                         concreteProps.emplace(ps->name, ps);
+                        if (memberIsPublic(ps)) publicPropertyNames.insert(ps->name);
                     }
                 }
                 // §9.1 / #2416: a record's POSITIONAL field stands in for a
@@ -9914,6 +9920,7 @@ void Resolver::checkAbstractImplementations() {
                         if (fs->posParam) {
                             concretePropertyNames.insert(fs->name);
                             concretePosFields.emplace(fs->name, fs);
+                            publicPropertyNames.insert(fs->name);
                         }
                     }
                 }
@@ -10918,6 +10925,18 @@ void Resolver::checkAbstractImplementations() {
         // null function pointer (SIGSEGV). Reject with a clear conformance
         // error instead.
         for (auto name : ifacePropertyNames) {
+            // fix #9794 (§11.2, §14.2, v0.360): the property twin of #9494 —
+            // only a `public` property matches an interface property.
+            if (concretePropertyNames.count(name) &&
+                !publicPropertyNames.count(name)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, t->declLoc,
+                    std::string(kindWord) + " `" + std::string(t->name) +
+                    "` does not implement interface property `" +
+                    std::string(name) + "` — the matching property must be "
+                    "declared `public` (§11.2, §14.2)");
+                continue;
+            }
             if (!concretePropertyNames.count(name)) {
                 ctx_.diagnostics().report(
                     Severity::Error, t->declLoc,
@@ -11472,6 +11491,13 @@ void Resolver::checkAbstractImplementations() {
                 for (Symbol* m : cur->members) {
                     auto* cps = dynamic_cast<PropertySymbol*>(m);
                     if (!cps || !cps->isIndexer) continue;
+                    // fix #9794 (§11.2, §14.2, v0.360): a non-public indexer
+                    // is not an interface witness (a class-ancestor abstract
+                    // obligation, §12.5, is unaffected).
+                    if (obl.iface->kind == ast::TypeDeclKind::Interface &&
+                        !memberIsPublic(cps)) {
+                        continue;
+                    }
                     bool isStaticIdx = false;
                     for (auto mod : cps->modifiers)
                         if (mod == "static") { isStaticIdx = true; break; }
