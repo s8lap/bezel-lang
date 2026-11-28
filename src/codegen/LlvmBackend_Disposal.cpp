@@ -12359,6 +12359,20 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // double-free). bz_string_release is null-safe and a no-op on a
         // sentinel/literal — but an eligible local always holds a heap +1 value.
         if (it->stringRelease) {
+            // fix #9773 (§28.9, §27.5, v0.360): a lambda that only WRITES the
+            // local (`t := "lit";`) does not make it escape, so it keeps its
+            // scope-end release, and the capture site then rebinds the entry
+            // (rebindDisposalSlot) onto the cell HOLDER. That slot holds the
+            // capture cell's pointer, not the string: releasing it handed the
+            // CELL to bz_string_release, which read a refcount 24 bytes into
+            // the 8-byte cell. The value inside the cell is given back by the
+            // cell's own accounting - the owner scope's deferred content
+            // release (`capturedCellContentRelease`, whose fallback covers a
+            // path that never ran the capture) or the env destructor - so an
+            // entry on a cell holder has nothing of its own to release. Exits
+            // lowered before the capture site still see the pre-boxing slot,
+            // which is not a holder, and release the value there.
+            if (cellVars_.count(it->slot)) continue;
             llvm::Value* s = builder_.CreateLoad(ptrTy(), it->slot, "str.rel");
             emitStringRelease(s);
             // fix #2641 / §22.4 / §22.3: an inline `out var` recipient's slot is
