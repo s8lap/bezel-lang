@@ -3885,7 +3885,8 @@ private:
         // and the entry is a plain release of that slot; boxing rebinds `slot`
         // to the cell holder and the entry becomes the two-armed release below.
         // A first capture that does not defer the content release to the owner
-        // scope removes the entry again.
+        // scope removes the entry again, unless the capture sits in an
+        // escaping arm, which keeps it as the frame's own (fix #9747).
         bool capturedCellPending = false;
         // fix #9717 (§22.3 / §27.5 / §28.9, v0.360): for the entry above, the
         // PRE-BOXING slot of an inline-`out` recipient, nulled after the

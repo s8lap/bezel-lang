@@ -4388,24 +4388,6 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // single release, and the return's disposal erase is the transfer).
         if (returnedLocalReturnTakesRef && !ce.suppressContentRcInEnvdtor)
             closureReturnedEnvOwned_.insert(static_cast<const void*>(decl));
-        // fix #9696 (§28.9, §27.5, v0.360): the declaration registered a
-        // PENDING owner-scope content release (armStringLocalRefcount) so that
-        // exits lowered before this capture site carry it. The first capture
-        // either defers the content release to the owner scope (the block above
-        // - the entry, now rebound to the cell holder, is that release) or it
-        // does not: the envdtor then releases the content when the closure
-        // dies, and the entry has nothing left to do for the exits lowered from
-        // here on, so it comes off the scope again.
-        if (!alreadyBoxed && !contentDeferredToOwner) {
-            for (auto& scope : disposeStack_)
-                scope.erase(std::remove_if(
-                                scope.begin(), scope.end(),
-                                [&](const Disposal& d) {
-                                    return d.capturedCellPending &&
-                                           d.capturedCellFallbackSlot == slot;
-                                }),
-                            scope.end());
-        }
         // fix #8942 (§23.3 / §27.5 / §28.9, v0.359): an accessor's implicit
         // `value` is bound as a local anchored on its PropertyDecl, but it is
         // a PARAMETER of the setter: §23.3 "The implicit setter parameter is
@@ -4561,6 +4543,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         //       * a local with an armed scope-end release of its own;
         //       * a state-machine frame (an entry slot does not survive a
         //         suspension).
+        bool pendingKeptForFrame = false;
         if (!alreadyBoxed && !contentDeferredToOwner && !isForVar &&
             !isAccessorValueParam && !isPatternBinding &&
             !capturedLocalKeptWithoutReference && !borrowedPatternString &&
@@ -4572,26 +4555,65 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             !closureEscapingScopeEndRelease_.count(
                 static_cast<const void*>(decl)) &&
             declScopeDepth > 0 && declScopeDepth - 1 < disposeStack_.size()) {
-            llvm::AllocaInst* frameRef = entryAllocaNullPtr();
             llvm::Value* content =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "cap.frame.ref");
             if (contentIsString)
                 emitStringRetain(content);
             else
                 emitClosureRetain(content);
-            llvm::Value* held =
-                builder_.CreateLoad(ptrTy(), frameRef, "cap.frame.held");
-            llvm::Value* isFirst = builder_.CreateICmpEQ(
-                held, llvm::ConstantPointerNull::get(ptrTy()));
-            builder_.CreateStore(
-                builder_.CreateSelect(isFirst, content, held), frameRef);
-            Disposal dfr{frameRef, nullptr};
-            if (contentIsString)
-                dfr.stringRelease = true;
-            else
-                dfr.closureRelease = true;
-            dfr.nullSlotAfterRelease = true;
-            disposeStack_[declScopeDepth - 1].push_back(dfr);
+            // fix #9747 (§27.5 / §28.9, v0.360): a closure local the
+            // declaration armed a PENDING release for
+            // (armClosureLocalPendingRelease) already carries the frame's own
+            // release at every exit, the paths that never ran this capture
+            // included. The retain above is the env's own reference, so the
+            // entry stays what it was registered as: a plain release of the
+            // pre-boxing slot. Boxing rebound it to read through the cell,
+            // which the env may free, so it is pointed back at the slot. No
+            // entry slot is needed then.
+            if (contentIsClosure) {
+                for (auto& scope : disposeStack_)
+                    for (auto& d : scope)
+                        if (d.capturedCellPending &&
+                            d.capturedCellFallbackSlot == slot &&
+                            !d.capturedCellContentString) {
+                            d.slot = d.capturedCellFallbackSlot;
+                            pendingKeptForFrame = true;
+                        }
+            }
+            if (!pendingKeptForFrame) {
+                llvm::AllocaInst* frameRef = entryAllocaNullPtr();
+                llvm::Value* held =
+                    builder_.CreateLoad(ptrTy(), frameRef, "cap.frame.held");
+                llvm::Value* isFirst = builder_.CreateICmpEQ(
+                    held, llvm::ConstantPointerNull::get(ptrTy()));
+                builder_.CreateStore(
+                    builder_.CreateSelect(isFirst, content, held), frameRef);
+                Disposal dfr{frameRef, nullptr};
+                if (contentIsString)
+                    dfr.stringRelease = true;
+                else
+                    dfr.closureRelease = true;
+                dfr.nullSlotAfterRelease = true;
+                disposeStack_[declScopeDepth - 1].push_back(dfr);
+            }
+        }
+        // fix #9696 (§28.9, §27.5, v0.360): the declaration registered a
+        // PENDING owner-scope content release (armStringLocalRefcount) so that
+        // exits lowered before this capture site carry it. The first capture
+        // either defers the content release to the owner scope (the block above
+        // - the entry, now rebound to the cell holder, is that release) or it
+        // does not: the envdtor then releases the content when the closure
+        // dies, and the entry has nothing left to do for the exits lowered from
+        // here on, so it comes off the scope again.
+        if (!alreadyBoxed && !contentDeferredToOwner && !pendingKeptForFrame) {
+            for (auto& scope : disposeStack_)
+                scope.erase(std::remove_if(
+                                scope.begin(), scope.end(),
+                                [&](const Disposal& d) {
+                                    return d.capturedCellPending &&
+                                           d.capturedCellFallbackSlot == slot;
+                                }),
+                            scope.end());
         }
         // #694: free the 8-byte capture cell in the envdtor when this local is
         // captured by exactly ONE env (singleCaptureLocals_) and THIS lambda
