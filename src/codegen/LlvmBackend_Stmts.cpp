@@ -9408,6 +9408,13 @@ bool Emitter::lowerLoopJump(int offset, bool isBreak) {
         loopStack_.size() - 1 - static_cast<std::size_t>(offset);
     const LoopTargets& tgt = loopStack_[targetIdx];
     llvm::BasicBlock* targetBlock = isBreak ? tgt.breakTarget : tgt.continueTarget;
+    // fix #9732: before the body's disposals free this pass's capture cells.
+    std::vector<std::pair<llvm::AllocaInst*, llvm::Value*>> restoreAfterBreak;
+    const bool crossesFinally = !finallyStack_.empty() &&
+                                finallyStack_.back().loopDepthAtEntry > targetIdx;
+    if (isBreak)
+        syncWhileCondOutVarsAtBreak(
+            targetIdx, crossesFinally ? nullptr : &restoreAfterBreak);
 
     // A `finally` lies between the jump and the target loop iff the innermost
     // active finally was entered while the target loop (or an inner loop) was
@@ -9442,9 +9449,113 @@ bool Emitter::lowerLoopJump(int offset, bool isBreak) {
         // No finally crossed: dispose every scope down to the target loop's own
         // scope depth and jump straight to its break/continue block.
         emitLoopDisposals(tgt.scopeDepth);
+        for (const auto& [s, v] : restoreAfterBreak)  // fix #9732
+            builder_.CreateStore(v, s);
         builder_.CreateBr(targetBlock);
     }
     return true;
+}
+
+// fix #9732 (§22.4 / §27.5 / §28.9, v0.360): a `break` leaves a `while` loop
+// whose condition introduced an inline `out var` recipient a lambda in the
+// body captured, and the variable stays in scope after the loop (§22.4: "from
+// the call onward"), holding the value of the pass that broke out. The
+// loop's normal exit has no problem: the condition's final evaluation stores
+// a fresh value into the pre-boxing slot. A `break` skips that evaluation,
+// and the body's disposals it runs gave the value back, so a read after the
+// loop found the nulled slot (SEGV). Two capture routes, two repairs:
+//
+//  * MOVED (#9691, the capture is in this loop's own body): the pass's cell
+//    holds the reference and its env destructor gives it back. Copy it into
+//    the slot, retained, before the disposals. The release of the slot's
+//    last value at the enclosing block's end (fix-forward #9717) gives that
+//    copy back. Only when this pass moved it (slot null, holder set): a
+//    `break` before the capture leaves the slot's own value in place.
+//
+//  * DEFERRED (#3752, the capture is in an inner loop, so the slot keeps
+//    its reference and the content release is deferred to the body scope):
+//    that release, which the `break` runs, gives the variable's value back
+//    and nulls the slot. Take a reference to the value first, from where the
+//    code after the capture reads it (the cell, else the slot), store it back
+//    after the disposals, and give it back at the enclosing block's end, as
+//    the MOVED route's value is.
+//
+// The DEFERRED route needs a store after ALL the disposals, which a `break`
+// through a `finally` runs in the finally's dispatch, so `restoreAfter` is
+// null there and that route is not repaired (declined: no such row here).
+void Emitter::syncWhileCondOutVarsAtBreak(
+    std::size_t targetIdx,
+    std::vector<std::pair<llvm::AllocaInst*, llvm::Value*>>* restoreAfter) {
+    if (whileCondOutVars_.empty()) return;
+    const std::size_t exitDepth = loopStack_[targetIdx].scopeDepth;
+    for (std::size_t li = targetIdx; li < loopStack_.size(); ++li) {
+        const LoopTargets& lt = loopStack_[li];
+        for (std::size_t i = lt.condOutVarsBegin;
+             i < lt.condOutVarsEnd && i < whileCondOutVars_.size(); ++i) {
+            llvm::AllocaInst* slot = whileCondOutVars_[i].second;
+            auto mv = whileCondMovedOutVars_.find(slot);
+            if (mv != whileCondMovedOutVars_.end() && mv->second.holder) {
+                llvm::Value* cell = builder_.CreateLoad(
+                    ptrTy(), mv->second.holder, "wcbrk.cell");
+                llvm::Value* cur =
+                    builder_.CreateLoad(ptrTy(), slot, "wcbrk.slot");
+                llvm::Value* moved = builder_.CreateAnd(
+                    builder_.CreateIsNotNull(cell), builder_.CreateIsNull(cur),
+                    "wcbrk.moved");
+                auto* syncBB =
+                    llvm::BasicBlock::Create(llvm_, "wcbrk.sync", currentFn_);
+                auto* contBB =
+                    llvm::BasicBlock::Create(llvm_, "wcbrk.cont", currentFn_);
+                builder_.CreateCondBr(moved, syncBB, contBB);
+                builder_.SetInsertPoint(syncBB);
+                llvm::Value* v =
+                    builder_.CreateLoad(ptrTy(), cell, "wcbrk.val");
+                if (mv->second.isString) emitStringRetain(v);
+                else emitClosureRetain(v);
+                builder_.CreateStore(v, slot);
+                builder_.CreateBr(contBB);
+                builder_.SetInsertPoint(contBB);
+                continue;
+            }
+            if (!restoreAfter) continue;
+            // The DEFERRED route: the body-scope content release this
+            // `break` runs.
+            const Disposal* dcr = nullptr;
+            for (std::size_t si = exitDepth; si < disposeStack_.size() && !dcr;
+                 ++si)
+                for (const Disposal& d : disposeStack_[si])
+                    if (d.capturedCellContentRelease &&
+                        d.nullPreBoxedSlotAfterContentRelease == slot && d.slot) {
+                        dcr = &d;
+                        break;
+                    }
+            auto enc = whileCondOutVarEnclosingDepth_.find(slot);
+            if (!dcr || enc == whileCondOutVarEnclosingDepth_.end() ||
+                enc->second == 0 || enc->second > disposeStack_.size())
+                continue;
+            const bool isStr = dcr->capturedCellContentString;
+            llvm::Value* v = builder_.CreateLoad(
+                ptrTy(), cellHolderAddress(dcr->slot, slot), "wcbrk.keep");
+            if (isStr) emitStringRetain(v);
+            else emitClosureRetain(v);
+            restoreAfter->push_back({slot, v});
+            auto& owner = disposeStack_[enc->second - 1];
+            bool already = false;
+            for (const Disposal& d : owner)
+                if (d.slot == slot && d.nullSlotAfterRelease &&
+                    (isStr ? d.stringRelease : d.closureRelease)) {
+                    already = true;
+                    break;
+                }
+            if (!already) {
+                Disposal last{slot, nullptr};
+                if (isStr) last.stringRelease = true;
+                else last.closureRelease = true;
+                last.nullSlotAfterRelease = true;
+                owner.push_back(last);
+            }
+        }
+    }
 }
 
 bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
@@ -9495,6 +9606,8 @@ bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
     // CG13: the loop body is a disposal scope; break/continue unwind
     // down to this depth (the scope index the body will occupy).
     loopStack_.push_back({condBB, endBB, disposeStack_.size()});
+    loopStack_.back().condOutVarsBegin = condOutVarsMark;  // fix #9732
+    loopStack_.back().condOutVarsEnd = whileCondOutVars_.size();
     bool bodyTerminated = lowerScopedBlock(ws.body);
     loopStack_.pop_back();
     if (!bodyTerminated) builder_.CreateBr(condBB);  // back-edge
@@ -9505,6 +9618,7 @@ bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
     for (std::size_t i = condOutVarsMark; i < whileCondOutVars_.size(); ++i) {
         declScopeDepth_[whileCondOutVars_[i].first] = disposeStack_.size();
         whileCondOutVarEnclosingDepth_.erase(whileCondOutVars_[i].second);
+        whileCondMovedOutVars_.erase(whileCondOutVars_[i].second);
     }
     whileCondOutVars_.resize(condOutVarsMark);
 

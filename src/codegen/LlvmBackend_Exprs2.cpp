@@ -3520,6 +3520,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             !smStateStruct_ && wcIt->second > 0 &&
             wcIt->second <= disposeStack_.size()) {
             const bool isStr = isStringTypeRefNonNull(declSym->declType);
+            whileCondMovedOutVars_[slot] = {newSlot, isStr};  // fix #9732
             auto& owner = disposeStack_[wcIt->second - 1];
             bool already = false;
             for (const Disposal& d : owner)

@@ -2045,6 +2045,23 @@ private:
     // (or the one a `break` left uncaptured), and no capture ever took it.
     std::unordered_map<llvm::AllocaInst*, std::size_t>
         whileCondOutVarEnclosingDepth_;
+    // fix #9732 (§22.4 / §27.5 / §28.9, v0.360): each such slot whose
+    // reference a capture in its loop's body MOVED into the pass's cell: the
+    // cell holder, and whether the recipient is a `string` (else a function
+    // value). A `break` out of the loop copies the value back (see
+    // `syncWhileCondOutVarsAtBreak`).
+    struct WhileCondMovedOutVar {
+        llvm::AllocaInst* holder = nullptr;
+        bool isString = false;
+    };
+    std::unordered_map<llvm::AllocaInst*, WhileCondMovedOutVar>
+        whileCondMovedOutVars_;
+    // `restoreAfter` receives (slot, value) pairs to store back after the
+    // `break`'s disposals; null when a `finally` is crossed (see the
+    // definition).
+    void syncWhileCondOutVarsAtBreak(
+        std::size_t targetIdx,
+        std::vector<std::pair<llvm::AllocaInst*, llvm::Value*>>* restoreAfter);
     // fix #9691 (§22.3 / §27.5 / §28.9, v0.360): the inline-`out` recipient
     // slots (noteInlineOutVarSlot). A `string` / function-typed recipient's
     // slot holds the reference the CALLEE stored through the hidden reference,
@@ -3029,6 +3046,10 @@ private:
         // CG13: disposal-scope depth just outside this loop's body, so
         // break/continue dispose the body's (and any nested) using vars.
         std::size_t scopeDepth;
+        // fix #9732 (§22.4 / §27.5, v0.360): for a `while` loop, the range
+        // [begin, end) of `whileCondOutVars_` its condition introduced.
+        std::size_t condOutVarsBegin = 0;
+        std::size_t condOutVarsEnd = 0;
     };
     std::vector<LoopTargets> loopStack_;
 
