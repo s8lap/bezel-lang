@@ -13329,6 +13329,159 @@ static bool isBorrowingFamilyCollectionHead(std::string_view cn) {
            cn == "Queue" || cn == "LinkedList";
 }
 
+// fix #9730 (§28.3.8 sink rule, §28.11, §35.5, v0.360): every `CallExpr`
+// reachable in `e` WITHOUT entering a lambda body (a lambda's body runs when
+// the closure is invoked, not at this expression). Structural, not a list of
+// store spellings: a store call nested in an initializer, a condition, an
+// operand or another call's argument is reached the same as a statement-level
+// one. Pre-order, so a call is visited before the calls in its own arguments.
+static void forEachCallInExprNoLambda(
+        const ast::Expr& e,
+        const std::function<void(const ast::CallExpr&)>& fn) {
+    auto go = [&](const ast::Expr* x) {
+        if (x) forEachCallInExprNoLambda(*x, fn);
+    };
+    if (dynamic_cast<const ast::LambdaExpr*>(&e)) return;
+    if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
+        fn(*ce);
+        go(ce->callee.get());
+        for (const auto& a : ce->args) go(a.value.get());
+        return;
+    }
+    if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
+        go(nc->callee.get());
+        for (const auto& a : nc->args) go(a.value.get());
+        return;
+    }
+    if (auto* ne = dynamic_cast<const ast::NewExpr*>(&e)) {
+        for (const auto& a : ne->args) go(a.value.get());
+        return;
+    }
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        go(ma->target.get());
+        return;
+    }
+    if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(&e)) {
+        go(nm->target.get());
+        return;
+    }
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
+        go(ix->target.get());
+        for (const auto& a : ix->indices) go(a.value.get());
+        return;
+    }
+    if (auto* be = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+        go(be->left.get());
+        go(be->right.get());
+        return;
+    }
+    if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
+        go(un->operand.get());
+        return;
+    }
+    if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&e)) {
+        go(pb->operand.get());
+        return;
+    }
+    if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(&e)) {
+        go(tt->operand.get());
+        return;
+    }
+    if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        go(cd->condition.get());
+        go(cd->thenValue.get());
+        go(cd->elseValue.get());
+        return;
+    }
+    if (auto* th = dynamic_cast<const ast::ThrowExpr*>(&e)) {
+        go(th->operand.get());
+        return;
+    }
+    if (auto* rg = dynamic_cast<const ast::RangeExpr*>(&e)) {
+        go(rg->lo.get());
+        go(rg->hi.get());
+        go(rg->step.get());
+        return;
+    }
+    if (auto* we = dynamic_cast<const ast::WithExpr*>(&e)) {
+        go(we->source.get());
+        for (const auto& ia : we->assigns) go(ia.value.get());
+        return;
+    }
+    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+        for (const auto& k : cl->keys) go(k.get());
+        for (const auto& el : cl->elements) go(el.get());
+        return;
+    }
+    if (auto* isx = dynamic_cast<const ast::InterpolatedStringExpr*>(&e)) {
+        for (const auto& part : isx->parts) go(part.expr.get());
+        return;
+    }
+    if (auto* bx = dynamic_cast<const ast::BindExpr*>(&e)) {
+        for (const auto& cl : bx->clauses)
+            if (cl) go(cl->initializer.get());
+        go(bx->body.get());
+        return;
+    }
+    if (auto* cx = dynamic_cast<const ast::CaseExpr*>(&e)) {
+        go(cx->scrutinee.get());
+        for (const auto& arm : cx->arms) {
+            go(arm.guard.get());
+            go(arm.exprBody.get());
+            // A statement arm's calls are reached as that arm's own statements
+            // by the statement walk's caller; none is visited here.
+        }
+        return;
+    }
+    // Literals / identifiers / typeof / nameof / default / unit: no children.
+}
+
+// fix #9730: the expressions a statement itself evaluates — NOT the
+// statements nested in its bodies, which the ordered walk recurses into on
+// its own. Mirrors `collectBodyLambdas`'s statement-kind coverage.
+static void forEachDirectExprOfStmt(
+        const ast::Stmt& s, const std::function<void(const ast::Expr&)>& fn) {
+    auto go = [&](const ast::Expr* x) {
+        if (x) fn(*x);
+    };
+    if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
+        go(ld->initializer.get());
+    } else if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
+        go(lc->value.get());
+    } else if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(&s)) {
+        go(rs->value.get());
+    } else if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
+        go(es->expr.get());
+    } else if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
+        go(as->target.get());
+        go(as->value.get());
+    } else if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(&s)) {
+        go(ts->value.get());
+    } else if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&s)) {
+        go(ifs->ifBranch.condition.get());
+        for (const auto& el : ifs->elifBranches) go(el.condition.get());
+    } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
+        go(ws->condition.get());
+    } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
+        go(fs->iterable.get());
+        go(fs->withExpr.get());
+    } else if (auto* is = dynamic_cast<const ast::IncrementStmt*>(&s)) {
+        go(is->target.get());
+    } else if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
+        go(ds->value.get());
+    } else if (auto* ys = dynamic_cast<const ast::YieldStmt*>(&s)) {
+        go(ys->value.get());
+    } else if (auto* trys = dynamic_cast<const ast::TryStmt*>(&s)) {
+        for (const auto& c : trys->catches) go(c.guard.get());
+    } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
+        go(cs->scrutinee.get());
+        for (const auto& arm : cs->arms) {
+            go(arm.guard.get());
+            go(arm.exprBody.get());
+        }
+    }
+}
+
 // fix #4720 (§28.3 K8.3/K8.4, §35.5, v0.307): see the declarations in
 // Ownership_impl.hpp.
 //
@@ -13511,11 +13664,16 @@ void MethodOwnership::walkOwningMatchArmEscapeStmt(
     // store shape — a borrowing-collection element store as an expression
     // statement, `fs.Add(lambda() => b.v)` or `fs.Add(b)`. See
     // `checkOwningMatchArmCollectionStore`.
-    if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&cur)) {
-        if (es->expr)
-            if (auto* call = dynamic_cast<const ast::CallExpr*>(es->expr.get()))
-                checkOwningMatchArmCollectionStore(*call, cx);
-    }
+    // fix #9730 (§28.3.8 sink rule, §28.11, v0.360): the store call need not
+    // be the whole statement — `var ok := d.TryAdd(k, lambda() => b.v);`, an
+    // `if fs.TryAdd(...) then` condition and a store nested in another call
+    // are the same store. So EVERY call in the statement's own expressions is
+    // judged, found by a structural walk rather than by spelling.
+    forEachDirectExprOfStmt(cur, [&](const ast::Expr& e) {
+        forEachCallInExprNoLambda(e, [&](const ast::CallExpr& call) {
+            checkOwningMatchArmCollectionStore(call, cx);
+        });
+    });
     // ---- the RECURSION -------------------------------------------------
     // A nested CONDITIONAL contributes its taint by UNION and keeps its kills
     // inside it: `var c := w; if p then c := alt; end; outer := c;` really
@@ -13631,20 +13789,62 @@ bool MethodOwnership::checkOwningMatchArmCollectionStore(
     // Does the receiver outlive the arm?
     const ast::IdentifierExpr* recvRoot = identifierRoot(*ma->target);
     if (!recvRoot) return false;
-    if (recvRoot->name != "this" && recvRoot->name != "base") {
-        sema::Symbol* rs = ctx_.exprSymbol(*recvRoot);
-        if (!rs) return false;
-        if (auto* ls = dynamic_cast<sema::LocalSymbol*>(rs)) {
-            if (!ls->decl) return false;
-            const std::uint32_t at = ls->decl->span.begin.offset;
-            if (at >= cx.construct->span.begin.offset &&
-                at <= cx.construct->span.end.offset)
-                return false;  // declared in the construct: dies with the arm
-        } else if (!dynamic_cast<sema::FieldSymbol*>(rs) &&
-                   !dynamic_cast<sema::ParameterSymbol*>(rs)) {
+    // fix #9730 (§28.3.8 sink rule, §28.11, v0.360): a receiver declared in
+    // the construct that is only an ALIAS of a longer-lived collection
+    // (`var h := fs; h.Add(...)`) stores into that collection. Resolved
+    // through the walk's alias map to the outer name `outerName`, which the
+    // diagnostic then names.
+    std::string outerName(recvRoot->name);
+    const bool outlives = [&] {
+        std::function<bool(const ast::Expr*, int)> expr =
+            [&](const ast::Expr* e, int hops) -> bool {
+            if (!e || hops > 32) return false;
+            if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+                return expr(pb->operand.get(), hops);
+            if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(e))
+                return tt->op == "as" && expr(tt->operand.get(), hops);
+            if (auto* ma2 = dynamic_cast<const ast::MemberAccessExpr*>(e))
+                return expr(ma2->target.get(), hops);
+            if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e))
+                return expr(ix->target.get(), hops);
+            if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(e))
+                return expr(cd->thenValue.get(), hops) ||
+                       expr(cd->elseValue.get(), hops);
+            if (auto* be = dynamic_cast<const ast::BinaryExpr*>(e))
+                return be->op == "??" && (expr(be->left.get(), hops) ||
+                                          expr(be->right.get(), hops));
+            auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+            if (!id) return false;
+            if (id->name == "this" || id->name == "base") {
+                outerName = std::string(id->name);
+                return true;
+            }
+            sema::Symbol* rs = ctx_.exprSymbol(*id);
+            if (!rs) return false;
+            if (auto* ls = dynamic_cast<sema::LocalSymbol*>(rs)) {
+                if (!ls->decl) return false;
+                const std::uint32_t at = ls->decl->span.begin.offset;
+                if (at >= cx.construct->span.begin.offset &&
+                    at <= cx.construct->span.end.offset) {
+                    // Declared in the construct: dies with the arm — unless
+                    // its single initializer aliases something that does not.
+                    auto it = cx.aliases->find(ls->decl);
+                    return it != cx.aliases->end() &&
+                           expr(it->second, hops + 1);
+                }
+                outerName = std::string(id->name);
+                return true;
+            }
+            if (dynamic_cast<sema::FieldSymbol*>(rs) ||
+                dynamic_cast<sema::ParameterSymbol*>(rs)) {
+                outerName = std::string(id->name);
+                return true;
+            }
             return false;
-        }
-    }
+        };
+        return expr(recvRoot, 0);
+    }();
+    if (!outlives) return false;
     for (const ast::CallArgument& a : call.args) {
         if (!a.value || !a.modifier.empty()) continue;  // `move`/`owned` arg
         // The same two routes the assignment shape uses: a borrow-carrying
@@ -13677,8 +13877,11 @@ bool MethodOwnership::checkOwningMatchArmCollectionStore(
                 (viaCapture ? "stores a closure that captures"
                             : "stores a borrow of") +
                 " owning-match payload binding `" + name +
-                "` into `" + std::string(recvRoot->name) +
-                "`, which outlives the arm's own block — `" + name +
+                "` into `" + std::string(recvRoot->name) + "`" +
+                (outerName != recvRoot->name
+                     ? " (an alias of `" + outerName + "`)"
+                     : std::string()) +
+                ", which outlives the arm's own block — `" + name +
                 "` is an owned local of the arm body's scope, disposed at "
                 "the arm's end (\xc2\xa7""35.5, K8.3), so the stored " +
                 (viaCapture
