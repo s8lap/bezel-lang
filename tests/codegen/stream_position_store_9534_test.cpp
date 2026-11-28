@@ -325,3 +325,68 @@ BEZEL_TEST(stream_position_9534_7_1, stream_typed_position_on_a_generic_subclass
             refused = true;
     BEZEL_EXPECT_TRUE(refused);
 }
+
+// #9787 (stdlib §7.1, spec §7.4 / §6.6 / §17.6, v0.360): the same stores and
+// reads through a NULLABLE `Stream?` receiver after `if s <> null`. `Stream?`
+// is a nullable reference (a plain pointer); it used to lower as the `{i8, i32}`
+// placeholder, which lost the object, so every store was dropped SILENTLY and
+// every read printed 0. 5 -> 7 (+= 2) -> 8 (++); Mem's setter prints
+// "set called" per store.
+BEZEL_TEST(stream_position_9787_7_1, narrowed_nullable_stream_store_and_read_land) {
+    const std::string program =
+        std::string("module M; import System.IO; "
+        "class C "
+        "  public static method Main(): int "
+        "    using var m := new Mem(); "
+        "    var s: Stream? := m; "
+        "    if s <> null then "
+        "      s.Position := 5L; "
+        "      Console.WriteLine(s.Position); "
+        "      s.Position += 2L; "
+        "      Console.WriteLine(m.Position); "
+        "      s.Position++; "
+        "      Console.WriteLine(m.Position); "
+        "    end; "
+        "    return 0; "
+        "  end Main; "
+        "end C; ") + kStreams;
+    auto r = runAotChecked(program);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("5\n7\n8\n"));
+}
+
+// The same through a `FileStream` bound to a `Stream?`, and a heap object per
+// iteration (200x, the ASan leg checks the object is released once each).
+BEZEL_TEST(stream_position_9787_7_1, narrowed_nullable_stream_loop_200) {
+    const std::string program =
+        std::string("module M; import System.IO; "
+        "class C "
+        "  public static method Main(): int "
+        "    var total: long := 0L; "
+        "    for var i in 0..<200 do "
+        "      using var m := new Mem(); "
+        "      var s: Stream? := m; "
+        "      if s <> null then "
+        "        s.Position := 3L; "
+        "        s.Position += 1L; "
+        "        s.Position++; "
+        "        total += m.Position; "
+        "      end; "
+        "    end; "
+        "    Console.WriteLine(total); "
+        "    using var st := new FileStream(\"@DATA@/bzt9787_a.bin\", FileMode.Create); "
+        "    var f: Stream? := st; "
+        "    if f <> null then "
+        "      f.Position := 5L; "
+        "      f.Position += 3L; "
+        "      Console.WriteLine(st.Position); "
+        "    end; "
+        "    return 0; "
+        "  end Main; "
+        "end C; ") + kStreams;
+    auto r = runAotChecked(bezel::test::spliceDataPaths(program, "bzt9787"));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("1000\n8\n"));
+}

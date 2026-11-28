@@ -29922,6 +29922,14 @@ private:
         // The same name-keyed row the §7.9 field-default rule already carries
         // (DefiniteAssignment.cpp / Ownership.cpp, `n == "TextWriter"`).
         if (name == "TextWriter") return true;
+        // fix #9787 (stdlib §7.1, v0.360): the abstract `Stream` is a heap
+        // object reference (lowerTypeRef's Named case answers `ptr`, #1394), so
+        // `Stream?` is a nullable REFERENCE, a plain pointer (§7.1). It is in
+        // neither registry table, so the declaration-less single-part name read
+        // as a BARE TYPE PARAMETER and `Stream?` took the `{i8, i32}`
+        // placeholder, losing the pointer and dropping every store through a
+        // narrowed `Stream?` receiver.
+        if (name == "Stream") return true;
         // §31.4: a built-in exception type (Exception / a subtype). Kept local
         // because `builtinVtable_` is a live per-module map, not a duplicated
         // name list — it cannot drift from a table it does not copy.
