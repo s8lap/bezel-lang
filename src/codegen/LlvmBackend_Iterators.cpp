@@ -679,6 +679,10 @@ struct OutVarSlotCollector {
     // lambda's `Mk(out w)` overwrites the captured `w` as surely as the
     // body's own). False for every frame-slot reservation walk.
     bool descendLambdas = false;
+    // fix #9849 (§22.3 / §27.5 / §28.9, v0.360): with `descendLambdas`, every
+    // assignment statement found INSIDE a nested lambda body (at any depth);
+    // the #694 field-store count needs these, as `scan` does not descend.
+    std::vector<const ast::AssignmentStmt*>* nestedAssigns = nullptr;
 
     // fix #5275: is `e` the bare identifier naming the tracked formal?
     bool isWriteTarget(const ast::Expr* e) const {
@@ -854,6 +858,7 @@ struct OutVarSlotCollector {
         if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(s)) {
             expr(ts->value.get()); return; }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            if (nestedAssigns && lambdaDepth > 0) nestedAssigns->push_back(as);
             // fix #5275 (§22.3 / §28.9, v0.313): a store to the tracked `ref`
             // formal. A BARE-IDENTIFIER target is the shape that reaches
             // lowerStringRefParamStore, whose release-old discharges whatever
@@ -974,7 +979,8 @@ void Emitter::collectOverwritingArgIdents(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::vector<const ast::IdentifierExpr*>& out,
         std::vector<RefArgSite>* refSitesOut,
-        std::vector<const ast::MemberAccessExpr*>* thisFieldsOut) {
+        std::vector<const ast::MemberAccessExpr*>* thisFieldsOut,
+        std::vector<const ast::AssignmentStmt*>* nestedAssignsOut) {
     std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
     std::vector<RefArgSite> refs;
     OutVarSlotCollector c{unused, ptrTy()};
@@ -983,6 +989,7 @@ void Emitter::collectOverwritingArgIdents(
     c.thisFieldOutArgs = thisFieldsOut;
     c.collectThisFieldRef = thisFieldsOut != nullptr;
     c.descendLambdas = true;
+    c.nestedAssigns = nestedAssignsOut;
     for (auto& s : body) c.stmt(s.get());
     if (refSitesOut)
         *refSitesOut = std::move(refs);

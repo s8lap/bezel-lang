@@ -19947,7 +19947,8 @@ private:
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::vector<const ast::IdentifierExpr*>& out,
         std::vector<RefArgSite>* refSitesOut = nullptr,
-        std::vector<const ast::MemberAccessExpr*>* thisFieldsOut = nullptr);
+        std::vector<const ast::MemberAccessExpr*>* thisFieldsOut = nullptr,
+        std::vector<const ast::AssignmentStmt*>* nestedAssignsOut = nullptr);
 
     // fix #5275 (§22.3 / §28.9, v0.313): the caller's verdict on a `ref`
     // argument's formal — can the callee at `callee` DISCHARGE the value the

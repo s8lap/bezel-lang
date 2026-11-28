@@ -110,3 +110,44 @@ BEZEL_TEST(closure_this_field_out_ref_9769, assign_alias_of_this_field_9843) {
 BEZEL_TEST(closure_this_field_out_ref_9769, assign_other_object_field_9843) {
     expectNoUaf(program("o.F := lambda() => 7;"), "5500\n");
 }
+
+// #9849: the #9843 store made INSIDE a nested lambda of the method (`g` is
+// called once). `me` aliases `this`, so the store is a second store to this.F
+// and the field lambda must not free `r`'s capture cell (§22.3, §27.5, §28.9).
+// Expected sum 4400.
+BEZEL_TEST(closure_this_field_out_ref_9769, assign_alias_in_nested_lambda_called_once_9849) {
+    expectNoUaf(program("var g := lambda() => do me.F := lambda() => 7; return 0; end;"
+                        " var z := g();"),
+                "4400\n");
+}
+
+// #9849: the nested lambda is called in a loop. Expected sum 4400.
+BEZEL_TEST(closure_this_field_out_ref_9769, assign_alias_in_nested_lambda_loop_9849) {
+    expectNoUaf(program("var g := lambda() => do me.F := lambda() => 7; return 0; end;"
+                        " for var k in 0 ..< 3 do var z := g(); end for;"),
+                "4400\n");
+}
+
+// #9849: two levels of nesting. Expected sum 4400.
+BEZEL_TEST(closure_this_field_out_ref_9769, assign_alias_in_twice_nested_lambda_9849) {
+    expectNoUaf(program("var g := lambda() => do"
+                        " var h := lambda() => do me.F := lambda() => 7; return 0; end;"
+                        " return h(); end; var z := g();"),
+                "4400\n");
+}
+
+// #9849: the `out` argument form inside a nested lambda (#9769/#9833).
+// Expected sum 4800.
+BEZEL_TEST(closure_this_field_out_ref_9769, out_alias_in_nested_lambda_9849) {
+    expectNoUaf(program("var g := lambda() => do Program.Mk(out me.F); return 0; end;"
+                        " var z := g();"),
+                "4800\n");
+}
+
+// #9849 control: a nested-lambda store to ANOTHER object's field leaves
+// this.F alone (3n+23 per call). Expected sum 5500.
+BEZEL_TEST(closure_this_field_out_ref_9769, assign_other_object_in_nested_lambda_9849) {
+    expectNoUaf(program("var g := lambda() => do o.F := lambda() => 7; return 0; end;"
+                        " var z := g();"),
+                "5500\n");
+}

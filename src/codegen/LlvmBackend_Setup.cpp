@@ -64521,7 +64521,24 @@ void Emitter::collectDefinitelyEscapingLambdas(
         // proven read-only keeps #694's cell-free); `out` always counts.
         std::vector<RefArgSite> refSites;
         std::vector<const ast::MemberAccessExpr*> thisFields;
-        collectOverwritingArgIdents(body, ids, &refSites, &thisFields);
+        std::vector<const ast::AssignmentStmt*> nestedAssigns;
+        collectOverwritingArgIdents(body, ids, &refSites, &thisFields,
+                                    &nestedAssigns);
+        // fix #9849 (§22.3 / §27.5 / §28.9, v0.360): `scan` above does not
+        // descend into a nested lambda body, so a field store made there
+        // (`var me := this; var g := lambda() => do me.F := ...; end`) is a
+        // possible second store to F that it missed (#9843's count, same
+        // receiver spellings). Counted only, never recorded as the escaping
+        // lambda.
+        for (const ast::AssignmentStmt* as : nestedAssigns) {
+            if (!as->target) continue;
+            auto* fld = dynamic_cast<sema::FieldSymbol*>(
+                ctx_.exprSymbol(*as->target));
+            if (!fld) continue;
+            if (dynamic_cast<const ast::IdentifierExpr*>(as->target.get()) ||
+                dynamic_cast<const ast::MemberAccessExpr*>(as->target.get()))
+                fieldAssignCount[fld]++;
+        }
         for (const RefArgSite& site : refSites) {
             if (!refFormalMayWrite(ctx_, site.callee, site.index)) continue;
             if (site.id) ids.push_back(site.id);
