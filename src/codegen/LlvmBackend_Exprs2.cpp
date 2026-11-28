@@ -4607,8 +4607,19 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             !ce.suppressContentRcInEnvdtor &&
             (!smStateStruct_ || smFrameRefInPreBox) &&
             (contentIsString || (contentIsClosure && capturedLocalOwnsRef)) &&
-            overwritableCapturerLambdas_.count(
-                static_cast<const void*>(&lam)) &&
+            (overwritableCapturerLambdas_.count(
+                 static_cast<const void*>(&lam)) ||
+             // fix #9774 (§27.5 / §28.9, v0.360): or an env that dies before
+             // the local's scope ends for the reason #3752 / #3778 name: the
+             // capture sits in a strictly DEEPER scope (a `do` block, an `if`
+             // arm, a loop body), or the capturer is a call ARGUMENT that dies
+             // with its statement. #3752 defers the release to the owner scope
+             // only when every capturer is non-escaping (cellFreeEligible_);
+             // when another capturer escapes (`return lambda() => r() + x;`)
+             // the deferral is declined, and this first env inherited the
+             // frame's only reference, freeing `r` at the inner block's end
+             // while the escaping capture still called it.
+             declaredShallower || inArgumentLambda_) &&
             !assignedCaptureVars_.count(static_cast<const void*>(decl)) &&
             !closureEscapingScopeEndRelease_.count(
                 static_cast<const void*>(decl)) &&
