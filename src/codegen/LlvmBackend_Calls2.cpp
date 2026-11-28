@@ -30643,6 +30643,41 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         bool isEquals      = nm.member == "Equals"       && call.args.size() == 1;
         if (isToString || isGetHashCode || isEquals) {
             const sema::TypeRef* recvTy0 = ctx_.exprType(*nm.target);
+            // fix #9523 (§8.1 / §8.3 / §7.5, v0.360): the `?.` spelling of
+            // `Equals` / `GetHashCode` on a `this` receiver. `this` carries NO
+            // sema exprType (sema leaves it unresolved — see
+            // `thisReceiverTypeRef`), so `recvTy0` was null here and the call
+            // degraded to null behind the #2491 note. #9403 recovered the
+            // receiver's static type for the `.` spelling; the `?.` spelling
+            // needs the same recovery. `ToString` is deliberately NOT
+            // recovered (see #9403's commit body: its +1 string result is
+            // classified by the receiver's sema type).
+            //
+            // §7.5's null short-circuit is vacuous for `this` (a non-null
+            // receiver), so the value is the `.` spelling's value lifted to
+            // `T?`. A record / choice / enum `this` is a value struct: wrap it
+            // as the non-null tagged `{i8 1, T}` and reuse the `?.` value
+            // helper, which performs the same dispatch as the `.` form.
+            // A class / Object / interface `this` falls through to the
+            // reference block below, which null-checks the pointer.
+            const auto* thisId = dynamic_cast<const ast::IdentifierExpr*>(nm.target.get());
+            const bool thisSpelled = thisId && thisId->name == "this";
+            if (!recvTy0 && thisSpelled && (isGetHashCode || isEquals))
+                recvTy0 = thisReceiverTypeRef(nm.target.get());
+            if (recvTy0 && thisSpelled && (isGetHashCode || isEquals) &&
+                !recvTy0->nullable && recvTy0->declaration &&
+                (recvTy0->declaration->kind == ast::TypeDeclKind::Record ||
+                 recvTy0->declaration->kind == ast::TypeDeclKind::Choice ||
+                 recvTy0->declaration->kind == ast::TypeDeclKind::Enum)) {
+                sema::TypeRef nullableSelf = *recvTy0;
+                nullableSelf.nullable = true;
+                llvm::Value* self = lowerExpr(*nm.target);
+                if (self && !self->getType()->isPointerTy())
+                    return lowerNullCondValueSemCall(
+                        call, nm, &nullableSelf,
+                        wrapNullableValue(&nullableSelf, self),
+                        /*isToString=*/false, isGetHashCode, isEquals);
+            }
             if (recvTy0 && isNullableValueTy(recvTy0)) {
                 llvm::Value* recv = lowerExpr(*nm.target);
                 if (recv && recv->getType()->isStructTy())
