@@ -17119,6 +17119,20 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             ctx_.setExprType(&ce, srcElem);
                             noSelectorKeyed = true;
                         }
+                        // fix #9796 (stdlib §5.1, spec §11.8 / §14.2 rule 2,
+                        // v0.360): a USER RECORD element that conforms to
+                        // `INumber<Self>` (the gate above admitted it) sums to
+                        // that record, as the CONCRETE-collection arm types it
+                        // (#8223); the lazy receiver left it on the `int`
+                        // default, so `.Cents` / printing the result broke.
+                        if (!noSelectorKeyed && m == "Sum" && ce.args.empty() &&
+                            srcElem && srcElem->kind == TypeRef::Kind::Named &&
+                            !srcElem->nullable && srcElem->declaration &&
+                            srcElem->declaration->kind ==
+                                ast::TypeDeclKind::Record) {
+                            ctx_.setExprType(&ce, srcElem);
+                            noSelectorKeyed = true;
+                        }
                         // fix #8161 / #8208 / #8242 (stdlib §5.1 / §2.8 / §9.6 /
                         // §14.2, v0.355): the no-selector `Min()`/`Max()` returns
                         // the ELEMENT type `T` for EVERY `T` that satisfies
@@ -17865,6 +17879,16 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // element in a generic body is `T`, not `int`.
                         else if (ce.args.empty() &&
                                  linqElemIsInScopeTypeParam(srcElem2))
+                            sumTy = srcElem2;
+                        // fix #9796 (stdlib §5.1, spec §11.8 / §14.2 rule 2,
+                        // v0.360): a conforming USER RECORD element (admitted
+                        // by the #9561 gate above) sums to that record, as on
+                        // the concrete and lazy receivers.
+                        else if (ce.args.empty() && srcElem2 &&
+                                 srcElem2->kind == TypeRef::Kind::Named &&
+                                 !srcElem2->nullable && srcElem2->declaration &&
+                                 srcElem2->declaration->kind ==
+                                     ast::TypeDeclKind::Record)
                             sumTy = srcElem2;
                         // fix #8688 (stdlib §5, spec §3.6 rule 2 / §14.2,
                         // v0.357): the SELECTOR form `Sum<U>(selector: (T) ->
