@@ -31881,6 +31881,69 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                     }
                 }
             }
+            // fix #9856 (§29.11, §7.5, §28.3 *Unbound owned temporaries*, §28.2,
+            // v0.360): the `?.` twin of the `.` form's #5308 / #9852 wrap of an
+            // argument at an `IEnumerable<T>` formal. This loop never wrapped,
+            // so a user `IEnumerable<T>` class / `Array<T>` / collection / lazy
+            // pipeline reached the imported callee as a RAW pointer and its
+            // terminal dispatched through an absent vtable (SEGV). Same wrap,
+            // same lazy-pipeline ownership, same scope-end `iterEnumDispose` of
+            // the wrapper frame as the `.` arm (one disposal of the wrapper,
+            // which reclaims an `ownsSrc` source and its enumerator exactly
+            // once on the normal and unwind edges).
+            //
+            // §7.5 places this loop inside the non-null `callBB`, so the
+            // scope-end entry is ALSO read on the null-receiver path, where
+            // the store below never ran (#2733 / #6336): the slot is
+            // null-initialised in the function ENTRY block, which dominates
+            // both arms, and `iterEnumDispose` is null-guarded.
+            bool argWrapperMinted = false;
+            if (!byRef && formalTy &&
+                (v->getType()->isPointerTy() ||
+                 isRangeToIEnumerableCoercion(ctx_.exprType(*a.value),
+                                              formalTy))) {
+                const bool lazyArgWrapped =
+                    formalTy->kind == sema::TypeRef::Kind::Named &&
+                    !formalTy->declaration &&
+                    formalTy->headName() == "IEnumerable" &&
+                    isLazyEnumerableType(ctx_.exprType(*a.value));
+                // fix #9781: an ordered query at an `IOrderedEnumerable<T>`
+                // formal takes the owning drain (the `.` arm's twin).
+                const bool orderedLazyArg =
+                    !lazyArgWrapped && isNamedOrderedEnumerableType(formalTy) &&
+                    isLazyEnumerableType(ctx_.exprType(*a.value));
+                bool wrapMade = false;
+                v = wrapAsIEnumerableForTarget(
+                    v, formalTy, a.value.get(),
+                    /*ownLazyPipeline=*/lazyArgWrapped || orderedLazyArg,
+                    &wrapMade,
+                    /*srcOwnedByCallee=*/false,
+                    /*lazyArgDeferred=*/lazyArgWrapped);
+                argWrapperMinted = wrapMade;
+                if (wrapMade && v && v->getType()->isPointerTy() &&
+                    !disposeStack_.empty()) {
+                    llvm::AllocaInst* eslot;
+                    {
+                        llvm::BasicBlock& entry = currentFn_->getEntryBlock();
+                        llvm::IRBuilder<> tmp(&entry, entry.begin());
+                        eslot = tmp.CreateAlloca(v->getType());
+                        // `calloc` in `allocBB` zeroes the frame-spill struct
+                        // (#2754): the same split `entryAllocaNullPtr`
+                        // documents.
+                        if (!smStateStruct_)
+                            tmp.CreateStore(
+                                llvm::ConstantPointerNull::get(
+                                    llvm::cast<llvm::PointerType>(
+                                        v->getType())),
+                                eslot);
+                    }
+                    builder_.CreateStore(v, eslot);
+                    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(eslot);
+                    Disposal d{eslot, nullptr};
+                    d.iterEnumDispose = true;
+                    disposeStack_.back().push_back(d);
+                }
+            }
             ordered[pi] = v;
             orderedExprs[pi] = a.value.get();
             // fix #6336 / §28.3 *Unbound owned temporaries* + *A callee that
@@ -31912,7 +31975,10 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             // this block's own scope, discharged on both the normal exit and
             // the unwind edge out of `callBB`, which is the §28.3 boundary for
             // a full expression that is itself a conditional.
-            if (!byRef && a.modifier != "owned" && formalMod != "owned")
+            // fix #9856 (#9852): skipped when the argument was wrapped — the
+            // wrapper's own Dispose (registered above) reclaims the source.
+            if (!byRef && !argWrapperMinted && a.modifier != "owned" &&
+                formalMod != "owned")
                 registerImportedBorrowedFreshClassTempArg(
                     *a.value, v, /*conditionallyReached=*/true);
             // fix #6336 / §28.3 (#993): the `?.` twin of the `.`-form #5293
