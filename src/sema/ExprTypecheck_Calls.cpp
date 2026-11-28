@@ -1690,21 +1690,37 @@ bool ExprTC::linqSelectorComparableUnsatisfied(const ast::CallExpr& ce,
 bool ExprTC::linqNoSelectorEnumNotComparable(const ast::CallExpr& ce,
                                              std::string_view m,
                                              const TypeRef* elem) {
-    if (!elem || elem->kind != TypeRef::Kind::Named || !elem->declaration ||
-        elem->declaration->kind != ast::TypeDeclKind::Enum)
+    if (!elem || elem->kind != TypeRef::Kind::Named || !elem->declaration)
+        return false;
+    // fix #9544 / #9561 (stdlib §5.1, spec §14.2, v0.360): the NULLABLE
+    // element is refused for an enum (#9537) AND for a user RECORD or CLASS
+    // (`Array<Rec?>.Max()` reached codegen's numeric path and ended in an IR
+    // verification failure; `Array<Cls?>.Max()` was admitted outright). The
+    // NON-nullable record / class element keeps its own arms' verdicts.
+    const auto declKind = elem->declaration->kind;
+    if (declKind != ast::TypeDeclKind::Enum &&
+        !(elem->nullable && (declKind == ast::TypeDeclKind::Record ||
+                             declKind == ast::TypeDeclKind::Class)))
         return false;
     if (elem->nullable) {
+        // `MinOrNull()` / `MaxOrNull()` have NO selector overload (§5.1), so
+        // their remedy names the `Select(selector).MinOrNull()` composition,
+        // as the non-conforming-enum refusal below does (#9520).
+        const bool orNull = m == "MinOrNull" || m == "MaxOrNull";
         ctx_.diagnostics().report(
             Severity::Error, ce.span.begin,
             std::string(m) +
-                "() without a selector requires the element type to implement "
-                "IComparable<T> (stdlib §5.1 / §14.2 / #1198 / #9471 / "
-                "#9537); `" +
+                (orNull ? "() requires" : "() without a selector requires") +
+                " the element type to implement "
+                "IComparable<T> (stdlib §5.1 / §14.2 / #1198 / " +
+                (orNull ? "#9520 / #9537 / #9544" : "#9471 / #9537") + "); `" +
                 spellTypeRefForDiag(elem) +
                 "` does not implement IComparable<T> — a class or interface "
                 "bound admits only non-nullable substitutions (spec §14.2). "
                 "Use " +
-                std::string(m) + "(selector: (T) -> U) instead.");
+                (orNull ? std::string("Select(selector).") + std::string(m) +
+                              "() instead."
+                        : std::string(m) + "(selector: (T) -> U) instead."));
         return true;
     }
     if (enumSelfComparable(elem)) return false;
