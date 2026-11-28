@@ -4808,7 +4808,41 @@ private:
         const ast::Node* construct = nullptr;
         OwningMatchArmTaint tainted;
         bool silent = false;
+        // fix #9749 (§28.3.8 sink rule, §28.11, §35.5, v0.360): the per-arm
+        // MAY-ALIAS-OUTER set, the receiver-side twin of `tainted`. Keys are
+        // the decl nodes of arm-declared locals that may hold, HERE, a
+        // collection (or an object reaching one) that outlives the arm; the
+        // value names that outer location for the diagnostic, or is null when
+        // the source could not be resolved (fail closed: may outlive). It is
+        // updated at every declaration and every assignment to an arm-local,
+        // so a REASSIGNED alias (`var h := loc; h := fs;`) is followed where
+        // #4715's single-assignment `aliases` map cannot be, and it is merged
+        // and fixpointed exactly as `tainted` is. `aliasTracked` holds every
+        // decl whose declaration the walk has passed: for those, absence from
+        // `outerAlias` is a proof of "arm-local", not an unknown.
+        OwningMatchArmTaint outerAlias;
+        std::set<const ast::Node*> aliasTracked;
+        // The owning arm's own pattern-binding anchors (they die with the arm).
+        const std::set<const ast::Node*>* armAnchors = nullptr;
+        // fix #9749 (§28.3.8, §28.11, §35.5, v0.360): every arm-local decl
+        // that is an assignment target anywhere in the arm, lambda bodies
+        // included: such a decl's initializer is not its only value.
+        const std::set<const ast::Node*>* assignedAnywhere = nullptr;
     };
+    // fix #9749 (§28.3.5 row 1 / row 4, §28.3.8 sink rule, §28.11, §35.5,
+    // v0.360): does the value `e` (a store receiver's root, or the value
+    // given to an arm-local) reach a location that outlives the owning-match
+    // arm? `std::nullopt`: no, it is arm-local or fresh. A value: yes — the
+    // identifier naming the outer location, or null when it could not be
+    // resolved. FAIL CLOSED: an expression form, call or local the walk
+    // cannot classify answers "may outlive", never "arm-local". A CALL is
+    // classified by the callee's declared return (the announcement table):
+    // an `owned` return (row 1) or a builtin owned materializer / factory is
+    // fresh; an instance or extension callee's unmarked return is a borrow of
+    // the RECEIVER (row 4), so the receiver is followed; a function-value
+    // invocation's sources are not tracked here, so it may outlive.
+    std::optional<const ast::IdentifierExpr*> owningMatchOuterCollectionRoot(
+        const ast::Expr* e, const OwningMatchArmEscapeCtx& cx, int hops);
     // fix #9723 (§28.11, §28.3.8 sink rule, §35.5, K8.4, v0.360): a
     // borrowing-family element store `recv.Add(v)` (and its siblings) as an
     // expression statement of an owning-match arm is a STORE shape of the
