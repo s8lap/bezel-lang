@@ -4663,7 +4663,10 @@ private:
     struct IterCleanup {
         // fix #9745: FrameRef releases (string or closure, per `disposal`)
         // the reference held in frame field `frameField` and nulls the field.
-        enum class Kind { Disposal, EnumFrame, Finally, FrameRef };
+        // fix #9822: CellRelease drops the frame's counted reference on the
+        // capture cell whose holder lives in frame field `frameField`
+        // (Disposal::cellRelease), null-safe, and nulls the field.
+        enum class Kind { Disposal, EnumFrame, Finally, FrameRef, CellRelease };
         Kind kind;
         // Kind::Disposal — the decl node (to rebind the restored alloca slot in
         // Dispose) and the Disposal action recorded at snapshot time.

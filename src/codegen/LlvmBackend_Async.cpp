@@ -5229,6 +5229,25 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                                 emitClosureRelease(held);
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);
+                        } else if (ac.kind == IterCleanup::Kind::CellRelease) {
+                            // fix #9822 (§27.5 / §28.9 / §29.7, v0.360): the
+                            // frame's counted reference on a capture cell,
+                            // read from the holder's frame field. The last
+                            // holder out frees the cell (an escaping env that
+                            // still holds it keeps it alive); a null field
+                            // (capture site never ran) is a no-op, and nulling
+                            // keeps a re-entry idempotent.
+                            llvm::Value* fptr = builder_.CreateStructGEP(
+                                stateStructTy, self, ac.frameField);
+                            llvm::Value* cell =
+                                builder_.CreateLoad(ptrTy(), fptr, "cell.held");
+                            builder_.CreateCall(
+                                declareC("bz_cell_release",
+                                         llvm::Type::getVoidTy(llvm_),
+                                         {ptrTy()}),
+                                {cell});
+                            builder_.CreateStore(
+                                llvm::ConstantPointerNull::get(ptrTy()), fptr);
                         } else {  // IterCleanup::Kind::Finally
                             // Run one finally body (§29.7 / §28.11).
                             //

@@ -7811,9 +7811,41 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             }
                             continue;
                         }
+                        // fix #9822 (§27.5 / §28.9 / §29.7, v0.360): the
+                        // frame's counted reference on a capture cell
+                        // (`cellRelease`, #4509) is the one entry of this
+                        // exclusion list the snapshot now replays, read from
+                        // the holder's FRAME FIELD like #9745's. The "second
+                        // drop of one reference" this list guards against
+                        // cannot happen: the scope-end release of THIS scope
+                        // has not run while the body is suspended inside it,
+                        // a body that left MoveNext by an exception parks
+                        // state -1 (#3531) so Dispose replays nothing, and
+                        // the release nulls the field, which keeps a re-entry
+                        // idempotent. A frame field still null (the capture
+                        // site never ran on this path) releases nothing; the
+                        // holder is NOT read through its alloca in Dispose,
+                        // where a null field is rebound to the pre-boxing
+                        // storage's address, which is not a cell. Without
+                        // this, an enumeration abandoned by `break` leaked
+                        // the cell of every captured, written local.
+                        if (d.cellRelease) {
+                            auto* alloca =
+                                llvm::dyn_cast_or_null<llvm::AllocaInst>(d.slot);
+                            auto fit = alloca ? smAllocaToField_.find(alloca)
+                                              : smAllocaToField_.end();
+                            if (fit != smAllocaToField_.end()) {
+                                IterCleanup act;
+                                act.kind = IterCleanup::Kind::CellRelease;
+                                act.disposal = d;
+                                act.frameField = fit->second;
+                                actions.push_back(act);
+                            }
+                            continue;
+                        }
                         if (d.closureRelease || d.boxedCellFree ||
                             d.boxedCellFreeDeferred || d.inlineOwnedArrayCell ||
-                            d.capturedCellContentRelease || d.cellRelease ||
+                            d.capturedCellContentRelease ||
                             d.objectFnvalRelease)
                             continue;
                         if (d.iterEnumDispose) {

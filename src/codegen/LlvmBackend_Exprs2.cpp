@@ -2870,10 +2870,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // The ABANDONED frame (a dropped task, an iterator disposed while
         // suspended) does not drain the root scope, so its cell leaks — the
         // safe direction, and the same shape a synchronous frame has. The
-        // iterator's abandonment snapshot does NOT replay the `cellRelease`
-        // entry (`cellRelease` is on the yield handler's exclusion list — a
-        // replay would be a second drop of one counted reference), so an
-        // abandoned iterator's cell leaks rather than double-releasing.
+        // iterator's abandonment snapshot DOES replay the `cellRelease`
+        // entry since fix #9822 (as an `IterCleanup::Kind::CellRelease` on
+        // the holder's frame field), so an iterator abandoned at a yield
+        // drops the frame's reference there; a dropped TASK still leaks.
         {
             const void* pkey = static_cast<const void*>(sym);
             // fix #9659 (§27.5 / §28.9, v0.360): the scope the parameter is
