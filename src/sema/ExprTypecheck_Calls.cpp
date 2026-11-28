@@ -24530,6 +24530,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             m == "EndArray"     || m == "Dispose") {
                             // All ISerializer / IDisposable methods return unit;
                             // no return type needs to be set.
+                        } else if (m == "Equals" && ce.args.size() == 1) {
+                            // fix #9782 (spec §8.1 / §8.3, stdlib §2.15, v0.360):
+                            // BinarySerializer declares no override, so Object's
+                            // Equals / GetHashCode apply, as on its three sibling
+                            // serialization handles.
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(PrimitiveType::Bool));
+                        } else if (m == "GetHashCode" && ce.args.empty()) {
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(PrimitiveType::Int));
                         } else {
                             // §2.15 / #674: BinarySerializer exposes ToBytes()
                             // plus the full ISerializer surface (stdlib §2.14).
