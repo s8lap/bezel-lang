@@ -9800,6 +9800,9 @@ bool MethodOwnership::initIsElementReadBorrow(const ast::Expr& init) const {
 //     OwningDictionary, SortedDictionary); §4.21 `OwningSlotMap<T>`
 //     `GetOrNull(handle): T?` and `Get(handle): T` ("borrow of the stored
 //     value"); §2.16 `Shared<T>.Get(): T` ("borrow of the underlying value").
+//   stdlib §4.8 `Dictionary<K,V>.GetOrAdd(key, factory): V` and §4.9
+//     `OwningDictionary<K,V>.GetOrAdd(key, factory: (K) -> owned V): V;
+//     // returns borrow` ("the call returns a borrow of the now-stored value").
 //   stdlib §4.11 `Peek(): T` on Stack / OwningStack / Queue / OwningQueue
 //     ("borrow of top/front element"), and `Pop(): T` / `Dequeue(): T` on the
 //     BORROWING `Stack<T>` / `Queue<T>` only (the owning twins declare
@@ -9825,7 +9828,8 @@ static bool isBuiltinBorrowReturningCall(const ast::CallExpr& call,
     }
     if (!target) return false;
     if (ctx.exprSymbol(*call.callee)) return false;
-    if (m == "GetOrNull" || m == "Get" || m == "Peek" || m == "First" ||
+    if (m == "GetOrNull" || m == "GetOrAdd" || m == "Get" || m == "Peek" ||
+        m == "First" ||
         m == "FirstOrNull" || m == "Last" || m == "LastOrNull" ||
         m == "Single" || m == "SingleOrNull" || m == "ElementAt" ||
         m == "ElementAtOrNull" || m == "Min" || m == "Max" ||
