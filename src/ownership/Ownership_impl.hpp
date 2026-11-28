@@ -7394,6 +7394,17 @@ private:
     // store was rejected above unless it reached the binding by a path this
     // arm does not see, and an owner must not silently lose its obligation.
     void reimposeLambdaBorrowCapture(const ast::AssignmentStmt& as);
+    // fix #9859 (§27.5, §28.3.8 provenance clause 1, §28.3.7, v0.360): an
+    // assignment `b := o` inside the body of `lam` (or of a lambda nested in
+    // it) to a local declared OUTSIDE `lam`, whose RHS is a borrow the
+    // enclosing analysis classifies the way `handleAssignment` does for the
+    // same store in the enclosing body (an unmarked read of an owned local,
+    // an alias of one, an owned-field read, an element-read borrow), marks
+    // that local a borrow in the enclosing flow and records it in
+    // `lambdaBorrowCaptures_`, exactly as a borrow `out` write does. Called
+    // by `markBorrowOutWritesOfLambda`. Defined in Ownership.cpp.
+    void markBorrowAssignOfLambda(const ast::AssignmentStmt& as,
+                                  const ast::LambdaExpr& lam);
 
     // §28.3 / §28.11 (issue #860): after a call, mark each argument that is an
     // `out owned` transfer (a call-site `out owned` modifier on a method whose

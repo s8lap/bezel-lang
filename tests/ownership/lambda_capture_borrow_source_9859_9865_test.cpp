@@ -204,3 +204,132 @@ BEZEL_TEST(ownership_lambda_capture_borrow_source_9865,
                         src, 0, "bezel_9865_lambda_null_reassign"),
                     0);
 }
+
+// ===================== #9859 — a borrow assigned with `:=` in the lambda ====
+//
+// §28.3.8 clause 1 counts "every assignment to it in any body", so a lambda's
+// `b := o;` (an unmarked read of the captured owned `o`, a borrow — §28.3
+// *Captured owned bindings*: "reads borrow") puts `o`'s borrow in the
+// enclosing `b`'s set, and `move b` is §28.3.7's rejection. Before the fix the
+// `move` was accepted and `o` was disposed twice (MEASURED ASan
+// heap-use-after-free on r30-c1).
+
+namespace {
+
+const char* kOwner =
+    "    using var o := new Pt(3);\n"
+    "    var b: Pt? := null;\n";
+
+}  // namespace
+
+// ROW 8 — the issue's repro.
+BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
+           lambda_assigns_borrow_of_owned_local_called_then_move_is_rejected_spec_28_3_8) {
+    expectMoveRejected(runAotChecked(program(
+        std::string(kOwner) +
+        "    var f := lambda() => do b := o; end;\n"
+        "    f();\n"
+        "    using var y := move b;\n"
+        "    sum += y!.v;\n")));
+}
+
+// ROW 9 — the lambda is never called ("the analysis follows no invocation").
+BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
+           never_called_lambda_assigns_borrow_then_move_is_rejected_spec_28_3_8) {
+    expectMoveRejected(runAotChecked(program(
+        std::string(kOwner) +
+        "    var f := lambda() => do b := o; end;\n"
+        "    using var y := move b;\n"
+        "    sum += y!.v;\n")));
+}
+
+// ROW 10 — the RHS is a borrow (alias) of the owner, so the alias chain's root
+// is the owner.
+BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
+           lambda_assigns_alias_of_owned_local_then_move_is_rejected_spec_28_3_8) {
+    expectMoveRejected(runAotChecked(program(
+        std::string(kOwner) +
+        "    var a := o;\n"
+        "    var f := lambda() => do b := a; end;\n"
+        "    f();\n"
+        "    using var y := move b;\n"
+        "    sum += y!.v;\n")));
+}
+
+// ROW 11 — the store sits in an `if` inside the lambda, which takes a
+// parameter.
+BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
+           lambda_assigns_borrow_under_if_then_move_is_rejected_spec_28_3_8) {
+    expectMoveRejected(runAotChecked(program(
+        std::string(kOwner) +
+        "    var f := lambda(k: int) => do\n"
+        "      if k > 0 then b := o; end;\n"
+        "    end;\n"
+        "    f(1);\n"
+        "    using var y := move b;\n"
+        "    sum += y!.v;\n")));
+}
+
+// ROW 12 — the store sits in a lambda nested in the formed one.
+BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
+           nested_lambda_assigns_borrow_then_move_is_rejected_spec_28_3_8) {
+    expectMoveRejected(runAotChecked(program(
+        std::string(kOwner) +
+        "    var f := lambda() => do\n"
+        "      var g := lambda() => do b := o; end;\n"
+        "      g();\n"
+        "    end;\n"
+        "    f();\n"
+        "    using var y := move b;\n"
+        "    sum += y!.v;\n")));
+}
+
+// ROW 13 — with #9865: an owned store in the enclosing body to the `b` the
+// lambda assigns a borrow into is §28.3.3 rule 1's rejection (the binding's
+// scope end would dispose `o` once the lambda runs).
+BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
+           owned_reassign_after_lambda_assigns_borrow_is_rejected_spec_28_3_8) {
+    expectOwnedStoreRejected(runAotChecked(program(
+        std::string(kOwner) +
+        "    var f := lambda() => do b := o; end;\n"
+        "    b := new Pt(5);\n"
+        "    f();\n"
+        "    sum += b!.v;\n")));
+}
+
+// ROW 14 (base-green control; an ASan leg a corpus case cannot express) — the
+// same lambda also assigns a FRESH OWNED value to another captured local `c`:
+// that store marks nothing, so `c` stays movable, while `b` (a borrow of `o`)
+// is only read. 200 iterations under ASan + LSan. Red under a wrong fix that
+// marks every captured local a lambda assigns, or that rejects the lambda's
+// stores.
+BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
+           lambda_owned_store_stays_movable_and_borrow_read_loop_asan_clean_spec_28_3_8) {
+    const std::string src =
+        "module M; import System;\n"
+        "class Pt\n"
+        "  public v: int;\n"
+        "  public constructor(v: int) this.v := v; end constructor;\n"
+        "end Pt;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var sum := 0;\n"
+        "    var i := 0;\n"
+        "    while i < 200 do\n"
+        "      using var o := new Pt(i);\n"
+        "      var b: Pt? := null;\n"
+        "      var c: Pt? := null;\n"
+        "      var f := lambda() => do c := new Pt(1); b := o; end;\n"
+        "      f();\n"
+        "      using var y := move c;\n"
+        "      sum += b!.v + y!.v - 1;\n"
+        "      i += 1;\n"
+        "    end;\n"
+        "    if sum = 19900 then return 0; end;\n"
+        "    return 2;\n"
+        "  end Main;\n"
+        "end Program;\n";
+    BEZEL_EXPECT_EQ(bezel::test::runUnderAsanValue(
+                        src, 0, "bezel_9859_lambda_owned_store_movable"),
+                    0);
+}

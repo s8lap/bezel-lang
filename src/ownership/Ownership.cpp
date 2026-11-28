@@ -11774,6 +11774,67 @@ bool MethodOwnership::isFreshlyProducedOwnedValue(const ast::Expr& e) {
     return isBuiltinOwnedMaterializerCallExpr(e);
 }
 
+// fix #9859 (§27.5, §28.3.8 provenance clause 1, §28.3.7, v0.360): see the
+// declaration. §28.3.8 clause 1: a captured binding's set is "the union, over
+// its initializer and every assignment to it in any body ... whatever the
+// assignment's position relative to the capture or to the read", so the
+// lambda's `b := o;` puts `o`'s borrow in the enclosing `b`'s set, and
+// §28.3.7 refuses `move` of it ("`b` is a borrow; there is nothing to
+// transfer"). The RHS is classified as `handleAssignment` classifies the same
+// store in the enclosing body (its `aliasSrc` derivation and the #9701
+// element-read fact), and only a store that yields one of those borrow facts
+// marks: an owned RHS (`b := new Pt(1);`, `b := move t;`) or `null` marks
+// nothing, and a borrow with no owner in this frame is left as the
+// sequential twin leaves it.
+void MethodOwnership::markBorrowAssignOfLambda(const ast::AssignmentStmt& as,
+                                               const ast::LambdaExpr& lam) {
+    if (as.op != ":=" || as.valueHasOwnedMarker || !as.value) return;
+    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
+    if (!id) return;
+    auto* ls = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!ls) return;
+    // A local declared inside the lambda is its own, not a capture.
+    if (!ls->decl || (ls->decl->span.begin.offset >= lam.span.begin.offset &&
+                      ls->decl->span.end.offset <= lam.span.end.offset))
+        return;
+    const sema::TypeRef* recipTy = ls->declType;
+    if (!recipTy) recipTy = ctx_.exprType(*id);
+    if (!isBorrowableOwnedSinkType(recipTy)) return;
+    if (producerState(*as.value) != OwnershipState::Borrowed) return;
+    sema::Symbol* aliasSrc = nullptr;
+    const ast::Expr* rhsCore = peelForceUnwraps(as.value.get());
+    if (auto* rid = dynamic_cast<const ast::IdentifierExpr*>(rhsCore)) {
+        sema::Symbol* rsym = ctx_.exprSymbol(*rid);
+        if (isOwnedTrackedLocal(rsym) || isOwnedCollectionLiteralLocal(rsym) ||
+            holdsOwnedCollectionLiteral(rsym, states_))
+            aliasSrc = rsym;
+        else if (sema::Symbol* root = disposeAliasChainRoot(rsym, states_))
+            aliasSrc = root;
+    }
+    if (!aliasSrc && rhsCore && exprIsOwnedFieldRead(*rhsCore))
+        aliasSrc = ctx_.exprSymbol(*rhsCore);
+    if (aliasSrc == ls) aliasSrc = nullptr;
+    const bool elementRead = initIsMoveBorrowBinding(*as.value);
+    if (!aliasSrc && !elementRead) return;
+    // The states `markBorrowOutArgs` marks from: an owner (or a moved /
+    // disposed local) keeps its state.
+    auto it = states_.find(ls);
+    if (it != states_.end() &&
+        it->second.state != OwnershipState::Borrowed &&
+        it->second.state != OwnershipState::PolyNull &&
+        it->second.state != OwnershipState::Uninitialized)
+        return;
+    LocalOwnership lo;
+    if (it != states_.end()) lo = it->second;
+    lo.state = OwnershipState::Borrowed;
+    if (elementRead) lo.elementReadBorrow = true;
+    if (aliasSrc && !lo.disposeAliasSource) lo.disposeAliasSource = aliasSrc;
+    states_[ls] = lo;
+    LambdaBorrowCapture& cap = lambdaBorrowCaptures_[ls];
+    if (elementRead) cap.elementRead = true;
+    if (aliasSrc && !cap.aliasSource) cap.aliasSource = aliasSrc;
+}
+
 void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // Slice O4: `x := EXPR` where x is a tracked local updates x's
     // state to match the producer of EXPR.

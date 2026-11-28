@@ -24038,6 +24038,9 @@ void MethodOwnership::markBorrowOutWritesOfLambda(const ast::LambdaExpr& lam) {
             if (!top) continue;
             forEachNestedStmt(*top, [&](const ast::Stmt& cur) {
                 forEachBorrowStoreCallInStmt(cur, visit);
+                // fix #9859: a borrow assigned with `:=` to a capture.
+                if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&cur))
+                    markBorrowAssignOfLambda(*as, lam);
                 // The walker reads an `if`'s first condition only.
                 if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&cur))
                     for (const auto& el : ifs->elifBranches)
