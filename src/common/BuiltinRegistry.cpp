@@ -1913,9 +1913,14 @@ bool isPlainBuiltinCollectionHead(std::string_view head) {
     return contains(kPlainBuiltinCollectionHeads, head);
 }  // per §28.3 row 4 (v0.313) — plain builtin collection class heads
 
+// fix #9399 (§28.3 K1.5, K7.3, §28.8, stdlib §7.4, v0.360): the declaration-less
+// built-in `TextReader` is a heap CLASS ("User code may derive from
+// TextReader"), so a read of one is a borrow like any class read and may not
+// reach an `owned` sink. `TextWriter` stays out: the compiler represents it
+// only as `Console.Out` / `Console.Error`.
 bool isBorrowBearingBuiltinClassHead(std::string_view head) {
     return isPlainBuiltinCollectionHead(head) || isOwningCollectionHead(head) ||
-           head == "StringBuilder" || head == "Random";
+           head == "StringBuilder" || head == "Random" || head == "TextReader";
 }  // per §28.3 row 4 (v0.350), §28.9 — declaration-less borrow-bearing builtin classes
 
 bool isOwningTypeHead(std::string_view head) {

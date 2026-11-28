@@ -25716,6 +25716,26 @@ bool MethodOwnership::checkOwnedArgOtherBorrow(const ast::Expr& argValue) {
         reportBorrowAtOwnedSink(argValue.span.begin);
         return true;
     }
+    // fix #9399 (§28.3 K7 / K7.5, §28.8, v0.360): an `(if c then A else B)`
+    // conditional whose every value-carrying arm is a borrow is a borrow —
+    // "borrowed ⊓ borrowed is borrowed", a `null` / `throw` arm absorbs — so it
+    // may not reach an `owned` sink either: the runtime evaluates one arm and
+    // the callee disposes a value its real owner disposes too. A MIXED pair (an
+    // owned arm and a borrow arm) is left to the K7.3 mixed-meet rule, which
+    // owns that diagnostic. // per §28.3 K7, §28.8
+    if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+        if (!ce->thenValue || !ce->elseValue) return false;
+        const ast::Expr* arms[] = {ce->thenValue.get(), ce->elseValue.get()};
+        bool sawBorrow = false;
+        for (const ast::Expr* arm : arms) {
+            if (isAbsorbingCoalesceArm(*arm)) continue;
+            if (!ownedArgSourceIsBorrow(*arm)) return false;
+            sawBorrow = true;
+        }
+        if (!sawBorrow) return false;
+        reportBorrowAtOwnedSink(argValue.span.begin);
+        return true;
+    }
     if (!dynamic_cast<const ast::IndexExpr*>(e) &&
         !dynamic_cast<const ast::MemberAccessExpr*>(e) &&
         !dynamic_cast<const ast::PostfixBangExpr*>(e))
