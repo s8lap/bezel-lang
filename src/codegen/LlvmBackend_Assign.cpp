@@ -23430,8 +23430,12 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
     auto synth = [this](const ast::CallExpr& c) {
         return isSynthesizedRecordValueMemberCall(c);
     };
+    // fix #9719 (§28.9, §28.3, v0.360): an `owned` choice parameter forwarded
+    // to another callee's `owned` choice parameter is an onward pass that
+    // callee's own verdict answers (`freshTempArgNonEscaping`); a plain
+    // parameter keeps the plain verdict.
     auto onward = [this](const ast::CallExpr& c, size_t i) {
-        return valueArgToUserCallNonEscaping(c.callee.get(), c.args, i) ||
+        return freshTempArgNonEscaping(c.callee.get(), c.args, i) ||
                boxedRecordArgNonEscaping(c.callee.get(), c.args, i);
     };
     // fix #9587 (§25 / §28.3 / §28.9, v0.360): the OPERATOR arm's hook — a
@@ -23443,8 +23447,20 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
     std::unordered_set<size_t> nonEscape;
     for (size_t i = 0; i < params.size(); ++i) {
         const ast::Param& p = params[i];
-        if (!p.type || !p.modifier.empty()) continue;
+        if (!p.type) continue;
         const sema::TypeRef* pt = ctx_.resolvedType(*p.type);
+        // fix #9719 (§28.9, §28.3, v0.360): an `owned` parameter of a
+        // value-like CHOICE is a by-value copy the callee never discharges
+        // (a choice has no disposer, §9.7), so the same body walk answers
+        // whether it outlives the call. Asked only by the fresh-temporary
+        // argument discharge (`freshTempArgNonEscaping`); every other
+        // consumer reads a plain parameter. Any other modifier stays out.
+        if (!p.modifier.empty()) {
+            if (p.modifier != "owned" || !pt || pt->nullable ||
+                pt->kind != sema::TypeRef::Kind::Named || !pt->declaration ||
+                pt->declaration->kind != ast::TypeDeclKind::Choice)
+                continue;
+        }
         // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY
         // PARAMETER — a `DictionaryEntry<string,V>` passed BY VALUE. It is a
         // value-shaped parameter of the same kind the record/choice ones are
@@ -23788,6 +23804,36 @@ bool Emitter::valueArgToUserCallNonEscaping(
         return importedValueParamNonEscaping(ctx_, ims, i);
     }
     if (!ms->genericParams.empty()) return false;
+    return isCalleeValueParamNonEscaping(
+        dynamic_cast<const ast::Member*>(ms->decl), i);
+}
+
+
+// fix #9719 (§28.9, §28.3, v0.360): may the caller release the FRESH
+// value-shaped temporary it passed at `i` once the call returns? A plain
+// parameter answers as `valueArgToUserCallNonEscaping` does. An `owned`
+// parameter of a value-like choice of a locally compiled, non-generic,
+// non-dispatched callee answers by the same body walk: the callee neither
+// stores, returns, captures nor forwards it, and never discharges it itself
+// (a choice has no disposer), so the caller's +1 is the last one.
+bool Emitter::freshTempArgNonEscaping(
+        const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
+        std::size_t i) {
+    if (valueArgToUserCallNonEscaping(callee, args, i)) return true;
+    if (!callee) return false;
+    auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*callee));
+    if (!ms || ms->isOperator || ms->extensionDecl || ctx_.isImported(ms) ||
+        !ms->decl || !ms->genericParams.empty())
+        return false;
+    if (ms->parent && (ms->parent->kind == ast::TypeDeclKind::Interface ||
+                       !ms->parent->genericParams.empty()))
+        return false;
+    for (const ast::CallArgument& a : args)
+        if (!a.name.empty() || a.isDiscard || !a.modifier.empty())
+            return false;
+    if (i >= ms->params.size() || i >= args.size()) return false;
+    auto* ps = dynamic_cast<sema::ParameterSymbol*>(ms->params[i]);
+    if (!ps || ps->modifier != "owned") return false;
     return isCalleeValueParamNonEscaping(
         dynamic_cast<const ast::Member*>(ms->decl), i);
 }

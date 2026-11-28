@@ -20625,6 +20625,39 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             }
             if (keyVal) emitStringRelease(keyVal);
         }
+
+        // fix #9719 (§28.9, §28.3, §35.3, v0.360): a FRESH value-shaped
+        // temporary (a record `new` or a copyable-choice case construction
+        // whose every `string` payload is a +1 producer or a literal) passed
+        // directly as an argument is an UNBOUND OWNED TEMPORARY: it has no
+        // binding, so nothing discharges the +1 its payload producer minted,
+        // and the payload leaked (7290 B / 400 allocations over 200
+        // iterations). The callee receives a RAW aggregate copy that mints no
+        // reference of its own, and a choice has no disposer to discharge an
+        // `owned` copy (§9.7), so the CALLER's +1 is the only one — released
+        // after the call when the callee's body provably lets no copy outlive
+        // it (`freshTempArgNonEscaping`: a store, a return, a capture or an
+        // onward pass is an escape, which keeps the +1: the leak direction).
+        // The classifier is #9517's (`classifyFreshValueShapedTemp`): a BORROW
+        // argument, a field read and an owning choice are excluded there.
+        for (std::size_t ai = argOffset; ai < args.size() && ai < argExprs.size();
+             ++ai) {
+            if (!argExprs[ai]) continue;
+            const sema::TypeRef* at = ctx_.exprType(*argExprs[ai]);
+            if (!at || at->nullable) continue;
+            if (!dynamic_cast<const ast::NewExpr*>(argExprs[ai]) &&
+                !dynamic_cast<const ast::CallExpr*>(argExprs[ai]))
+                continue;
+            const FreshValueShapedTemp kind =
+                classifyFreshValueShapedTemp(argExprs[ai], at);
+            if (kind == FreshValueShapedTemp::None) continue;
+            if (!args[ai]->getType()->isStructTy()) continue;
+            const std::size_t pos = ai - argOffset;
+            if (pos >= ms->params.size()) continue;
+            if (!freshTempArgNonEscaping(call.callee.get(), call.args, pos))
+                continue;
+            emitDiscardedValueShapedTempRelease(kind, args[ai], at);
+        }
     }
 
     // fix #7841 (§26.7, §28.9, v0.355): a `string` +1 producer used as the

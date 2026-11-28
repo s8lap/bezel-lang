@@ -39187,7 +39187,31 @@ struct StringEscapeWalker {
         // heap-collection literal local as a call-bounded borrow (§28.3, §28.9,
         // §9.7). The shared dict-materializer / grouping walks still escape
         // conservatively (stringReleaseMode=false AND borrowingArrayMode=false).
+        // fix #9719 (§28.9 / §35.4 / §9.7, v0.360): the VALUE-LIKE CHOICE
+        // walk reads ONLY the #5855 record borrow map (its other arms stay
+        // stringReleaseMode / borrowingArrayMode's): a choice local passed to a
+        // choice-typed positional field of a call-bounded record is borrowed
+        // like a string local (`collectCtorRecordBorrowEligible` admits it), so
+        // the local stays armed and its scope-end release discharges the
+        // payload the record holds a raw copy of.
         if (!stringReleaseMode && !borrowingArrayMode) {
+            if (valueLikeChoiceReleaseMode && ctorRecordBorrowDecl && target) {
+                const sema::TypeRef* crt =
+                    ne->type ? ctx.resolvedType(*ne->type) : ctx.exprType(*ne);
+                if (crt && crt->kind == sema::TypeRef::Kind::Named &&
+                    crt->declaration &&
+                    crt->declaration->kind == ast::TypeDeclKind::Record) {
+                    auto it =
+                        ctorRecordBorrowDecl->find(static_cast<const void*>(ne));
+                    if (it != ctorRecordBorrowDecl->end() &&
+                        it->second.count(target)) {
+                        for (auto& a : ne->args)
+                            expr(a.value.get(),
+                                 /*safeRead=*/isTargetIdent(a.value.get()));
+                        return;
+                    }
+                }
+            }
             walkAllEscape();
             return;
         }
@@ -53836,6 +53860,7 @@ std::unordered_set<const void*> Emitter::valueLikeChoiceOwnerFixpoint(
             // callee provably does not let outlive the call.
             w.valueLikeChoiceReleaseMode = true;
             w.valueArgNonEscaping = &valueArg;
+            w.ctorRecordBorrowDecl = &ctorRecordBorrowDecl_;  // fix #9719
             // fix #9368: the operator overload's operand pass — the same
             // rule, reached through the operator spelling (§25).
             w.operatorValueParamNonEscaping = &calleeValueParam;
@@ -55437,7 +55462,27 @@ void Emitter::collectCtorRecordBorrowEligible(
                 if (!subst || isBareTypeParamRef(subst)) continue;
                 fty = subst;
             }
-            if (!isPlainString(fty) || !isPlainString(ctx_.exprType(*id)))
+            // fix #9719 (§28.9 / §35.4 / §9.7, v0.360): a VALUE-LIKE CHOICE
+            // local passed to a field of the SAME non-generic value-like
+            // choice type is a source likewise: the synthesized constructor
+            // stores the choice raw (its `string` payload is the local's +1),
+            // so the record BORROWS it exactly as it borrows a string local —
+            // conditions (b) and (c) below are the same proofs.
+            const sema::TypeRef* idTy = ctx_.exprType(*id);
+            const bool choiceSource =
+                fty && idTy && !fty->nullable && !idTy->nullable &&
+                fty->kind == sema::TypeRef::Kind::Named &&
+                idTy->kind == sema::TypeRef::Kind::Named &&
+                fty->declaration && fty->declaration == idTy->declaration &&
+                fty->declaration->kind == ast::TypeDeclKind::Choice &&
+                fty->genericArgs.empty() && idTy->genericArgs.empty() &&
+                fty->declaration->genericParams.empty() &&
+                [&] {
+                    auto v = common::classifyChoiceType(fty, ctx_);
+                    return v && *v == common::ChoiceClassification::ValueLike;
+                }();
+            if (!choiceSource &&
+                (!isPlainString(fty) || !isPlainString(idTy)))
                 continue;
             sources.insert(static_cast<const void*>(src));
         }
@@ -56761,7 +56806,20 @@ bool Emitter::isFreshRecordConstructionOfExactType(
         if (!fty->nullable && fty->kind == sema::TypeRef::Kind::Named &&
             fty->declaration &&
             fty->declaration->kind == ast::TypeDeclKind::Choice) {
-            return false;  // nested choice component — out of scope here
+            // fix #9719 (§28.9 / §35.3 / §9.7, v0.360): a COPYABLE (value-like)
+            // choice component built by a case construction whose `string`
+            // payloads are all +1 producers or literals
+            // (`isFreshChoiceCaseConstruction`, #9517's proof) is fresh: the
+            // construction's bare store makes the payload the record's to
+            // discharge, and the record string-field walk releases a choice
+            // component through the tag-switched walker. Any other choice
+            // component (a borrow, an owning choice, a call result) declines.
+            auto cv = common::classifyChoiceType(fty, ctx_);
+            if (!cv || *cv != common::ChoiceClassification::ValueLike ||
+                !isFreshChoiceCaseConstruction(arg.value.get(), fty,
+                                               fty->declaration))
+                return false;
+            continue;
         }
         if (!fty->nullable && fty->kind == sema::TypeRef::Kind::Named &&
             fty->declaration &&

@@ -14855,6 +14855,13 @@ private:
     bool valueArgToUserCallNonEscaping(
         const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
         std::size_t i);
+    // fix #9719 (§28.9, §28.3, v0.360): may the caller release the FRESH
+    // value-shaped temporary it passed at `i` after the call? A plain
+    // parameter (`valueArgToUserCallNonEscaping`) or an `owned` parameter of a
+    // value-like choice of a local, non-generic callee.
+    bool freshTempArgNonEscaping(const ast::Expr* callee,
+                                  const std::vector<ast::CallArgument>& args,
+                                  std::size_t i);
     // fix #9587 (§25 / §28.3 / §28.9, v0.360): is the OPERAND at `paramIdx`
     // of the user operator overload `opm` a call-bounded read — i.e. does the
     // operator's own parameter at that position provably not outlive the
@@ -27565,7 +27572,7 @@ private:
     // definition for why a BORROW payload argument disqualifies the shape.
     bool isFreshChoiceCaseConstruction(const ast::Expr* e,
                                        const sema::TypeRef* rt,
-                                       const sema::TypeSymbol* choiceTs);
+                                       const sema::TypeSymbol* choiceTs) const;
     // fix #9517: emit the end-of-statement release of a DISCARDED
     // value-shaped temporary's runtime-managed payload. `v` is the already
     // lowered value; `rt` is its per-instantiation TypeRef.

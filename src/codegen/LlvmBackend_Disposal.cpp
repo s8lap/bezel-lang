@@ -10757,7 +10757,7 @@ Emitter::classifyFreshValueShapedTemp(const ast::Expr* e,
 // wrong release).
 bool Emitter::isFreshChoiceCaseConstruction(const ast::Expr* e,
                                             const sema::TypeRef* rt,
-                                            const sema::TypeSymbol* choiceTs) {
+                                            const sema::TypeSymbol* choiceTs) const {
     if (!e || !rt || !choiceTs) return false;
     auto* call = dynamic_cast<const ast::CallExpr*>(e);
     if (!call || !call->callee) return false;
