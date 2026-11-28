@@ -62976,6 +62976,49 @@ void Emitter::collectBoxCaptureLocals(
     for (const ast::LambdaExpr* lam : lambdas)
         for (auto& s : lam->stmts) scanAssign(s.get());
 
+    // fix #9736 (§27.5 / §28.9, v0.360): the capturing lambdas whose closure
+    // a later write can release while the frame still runs — see
+    // overwritableCapturerLambdas_. Run after scanAssign: a local's own
+    // initializer counts only when the body assigns to that local.
+    std::function<void(const ast::Stmt*)> scanOverwritable =
+        [&](const ast::Stmt* s) {
+        if (!s) return;
+        if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            if (dynamic_cast<const ast::LambdaExpr*>(as->value.get()))
+                overwritableCapturerLambdas_.insert(
+                    static_cast<const void*>(as->value.get()));
+        }
+        {
+            LocalDeclInitView v = localDeclInitView(s);
+            if (v.init && dynamic_cast<const ast::LambdaExpr*>(v.init) &&
+                assignedCaptureVars_.count(static_cast<const void*>(s)))
+                overwritableCapturerLambdas_.insert(
+                    static_cast<const void*>(v.init));
+        }
+        if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            for (auto& b : is->ifBranch.body) scanOverwritable(b.get());
+            for (auto& br : is->elifBranches)
+                for (auto& b : br.body) scanOverwritable(b.get());
+            for (auto& b : is->elseBody) scanOverwritable(b.get());
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            for (auto& b : ws->body) scanOverwritable(b.get());
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            for (auto& b : fs->body) scanOverwritable(b.get());
+        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            for (auto& b : d->body) scanOverwritable(b.get());
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            for (auto& b : ts->body) scanOverwritable(b.get());
+            for (auto& c : ts->catches) scanOverwritable(c.body.get());
+            for (auto& b : ts->finallyBody) scanOverwritable(b.get());
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            for (auto& arm : cs->arms)
+                for (auto& a : arm.stmts) scanOverwritable(a.get());
+        }
+    };
+    for (auto& s : body) scanOverwritable(s.get());
+    for (const ast::LambdaExpr* lam : lambdas)
+        for (auto& s : lam->stmts) scanOverwritable(s.get());
+
     // fix #4198 (§27.5 / §28.9, v0.298): record every LOCAL/PARAMETER this
     // function body directly RETURNS BY NAME (`return x;`), under the SAME
     // key space assignedCaptureVars_ above uses. See returnedCaptureVars_'s

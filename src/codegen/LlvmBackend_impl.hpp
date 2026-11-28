@@ -25634,6 +25634,17 @@ private:
     // to suppress BOTH the retain and the envdtor release for such a cell —
     // a bounded leak instead of an over-release.
     std::unordered_set<const void*> assignedCaptureVars_;
+    // fix #9736 (§27.5 / §28.9, v0.360): LambdaExpr nodes whose closure can
+    // be RELEASED while the frame still runs, by an overwrite of its holder:
+    // the right-hand side of an assignment (`w := lambda …`, `h.F := lambda
+    // …`), or the initializer of a local the body assigns to (`var w :=
+    // lambda …; … w := …;`). The first capture of a `string` / closure local
+    // otherwise hands the frame's one reference to such an env, whose
+    // destructor then frees the local under the frame when the holder is
+    // overwritten. Filled by collectBoxCaptureLocals; INSERT-ONLY and keyed
+    // by the AST node (a fact about the program, not about the function
+    // being lowered), so a nested emission needs no save/restore.
+    std::unordered_set<const void*> overwritableCapturerLambdas_;
     // fix #9025 / #9026 / §27.5 / §28.1 / §28.9 (v0.359): the PRE-BOXING
     // slots of captured `string` PARAMETERS whose capture CELL mints one
     // reference to its SEED (the value the cell is initialised from) when it

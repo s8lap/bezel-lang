@@ -4250,6 +4250,40 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         const bool borrowedPatternString =
             contentIsString && isPatternBinding &&
             borrowedPayloadBindings_.count(static_cast<const void*>(decl));
+        // fix #9370: "DOES THE SLOT OWN A REFERENCE OF ITS OWN?", from the facts the bind
+        // already established:
+        //   (1) an ALIAS — `closureAliasOwned_`: collectClosureReleaseEligible's
+        //       scan classified the initializer as a BORROWED READ (a local /
+        //       parameter / field / built-in element read, or an `if`-expression
+        //       over those) and `lowerLocalDecl` emitted the bind-time
+        //       `bz_closure_retain` for it, so the slot owns an independent +1.
+        //       `closureAliasOwned_` is INSERT-ONLY and keyed by the declaration
+        //       node — a fact about the AST, not about the function being
+        //       lowered — so it answers the same way here as at the bind.
+        //   (2) a PRODUCER initializer — a lambda literal / method reference, a
+        //       closure-returning call, or a merge `lowerConditional` normalized
+        //       to +1 (the mixed conditional, fix #9257): the value's OWN +1 is
+        //       the one in the slot, transferred into it.
+        // Anything else — a `??` join of borrows, an `as` cast (§17.4) — is a
+        // FORWARDED BIND: the slot holds the SOURCE's reference and owns none.
+        const bool capturedLocalOwnsRef = [&]() -> bool {
+            if (closureAliasOwned_.count(static_cast<const void*>(decl)))
+                return true;
+            // fix #9691: (3) an inline-`out` recipient whose reference the
+            // capture moved into the cell (above): the callee's +1 is the one
+            // the cell now holds.
+            if (outVarRefMovedIntoCell)
+                return true;
+            LocalDeclInitView dv = localDeclInitView(decl);
+            // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the ONE producer
+            // predicate (`exprMintsClosureCell`), so this answer and
+            // `CaptureEntry::closureContent` — the answer that decides whether
+            // the env destructor gives the reference back — are the SAME
+            // question asked the same way.
+            if (exprMintsClosureCell(dv.init))
+                return true;
+            return false;
+        }();
         bool contentDeferredToOwner = false;
         if ((contentIsString || contentIsClosure) &&
             !capturedLocalKeptWithoutReference && !borrowedPatternString &&
@@ -4257,6 +4291,17 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             currentFn_ == cellFreeEligibleFn_ &&
             cellFreeEligible_.count(static_cast<const void*>(decl)) &&
             ((declaredShallower || inArgumentLambda_) ||
+             // fix #9736 (§27.5 / §28.9, v0.360): a capturer a write can
+             // release before the frame ends (overwritableCapturerLambdas_).
+             // The capture is a holder of its own and the frame keeps its
+             // reference, so the content is released once, by the owner
+             // scope, and never by the env a reassignment disposes. Every
+             // env here is non-escaping (cellFreeEligible_), so none
+             // outlives that release. A forwarded closure bind owns no
+             // reference for the owner scope to give back, and stays out.
+             (overwritableCapturerLambdas_.count(
+                  static_cast<const void*>(&lam)) &&
+              (!contentIsClosure || capturedLocalOwnsRef)) ||
              (closureLocalCapturedCell_.count(static_cast<const void*>(decl)) &&
               assignedCaptureVars_.count(static_cast<const void*>(decl)) &&
               mutatedSharedCaptureCell(static_cast<const void*>(decl),
@@ -4383,40 +4428,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // PARAMETER of the setter (§23.3), and the arm above already retains
         // it at every capture.
         //
-        // "DOES THE SLOT OWN A REFERENCE OF ITS OWN?", from the facts the bind
-        // already established:
-        //   (1) an ALIAS — `closureAliasOwned_`: collectClosureReleaseEligible's
-        //       scan classified the initializer as a BORROWED READ (a local /
-        //       parameter / field / built-in element read, or an `if`-expression
-        //       over those) and `lowerLocalDecl` emitted the bind-time
-        //       `bz_closure_retain` for it, so the slot owns an independent +1.
-        //       `closureAliasOwned_` is INSERT-ONLY and keyed by the declaration
-        //       node — a fact about the AST, not about the function being
-        //       lowered — so it answers the same way here as at the bind.
-        //   (2) a PRODUCER initializer — a lambda literal / method reference, a
-        //       closure-returning call, or a merge `lowerConditional` normalized
-        //       to +1 (the mixed conditional, fix #9257): the value's OWN +1 is
-        //       the one in the slot, transferred into it.
-        // Anything else — a `??` join of borrows, an `as` cast (§17.4) — is a
-        // FORWARDED BIND: the slot holds the SOURCE's reference and owns none.
-        const bool capturedLocalOwnsRef = [&]() -> bool {
-            if (closureAliasOwned_.count(static_cast<const void*>(decl)))
-                return true;
-            // fix #9691: (3) an inline-`out` recipient whose reference the
-            // capture moved into the cell (above): the callee's +1 is the one
-            // the cell now holds.
-            if (outVarRefMovedIntoCell)
-                return true;
-            LocalDeclInitView dv = localDeclInitView(decl);
-            // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the ONE producer
-            // predicate (`exprMintsClosureCell`), so this answer and
-            // `CaptureEntry::closureContent` — the answer that decides whether
-            // the env destructor gives the reference back — are the SAME
-            // question asked the same way.
-            if (exprMintsClosureCell(dv.init))
-                return true;
-            return false;
-        }();
+        // "DOES THE SLOT OWN A REFERENCE OF ITS OWN?" is `capturedLocalOwnsRef`,
+        // computed above the #3752 deferral (fix #9736 reads it there too).
         if (!alreadyBoxed && !isAccessorValueParam &&
             !ce.suppressContentRcInEnvdtor && ce.closureContent &&
             !capturedLocalOwnsRef) {
@@ -4471,6 +4484,62 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             llvm::Value* str =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "str.pbcap0");
             emitStringRetain(str);
+        }
+        // fix #9736 (§27.5 / §28.9, v0.360): the ESCAPING twin of the
+        // overwritable-capturer deferral above. When some capturing lambda
+        // may outlive the frame (not cellFreeEligible_), the owner scope
+        // cannot take the content back from the cell, so the env keeps
+        // giving back what it holds, and the first capture instead TAKES its
+        // own reference, as every later capture already does (the
+        // `alreadyBoxed` arm). The frame's own reference moves into a
+        // dedicated entry slot that the owner scope releases. Before this,
+        // the first env inherited the frame's only reference, and overwriting
+        // its holder (`h.F := lambda … r … ; h.F := …`) freed `r` while the
+        // frame still called it.
+        //   - The slot is written only while it is null. A capture site
+        //     inside a loop runs once per iteration, but the frame's
+        //     reference is handed over once, and each later pass's env takes
+        //     its own retain.
+        //   - The release nulls the slot. A second exit is a no-op, and so is
+        //     an exit on a path that never reached this capture.
+        //   - Declined, so the base handling stands:
+        //       * a value that does not own a reference (a forwarded closure
+        //         bind, a pattern binding);
+        //       * a local the body writes (the cell's content then changes);
+        //       * a local with an armed scope-end release of its own;
+        //       * a state-machine frame (an entry slot does not survive a
+        //         suspension).
+        if (!alreadyBoxed && !contentDeferredToOwner && !isForVar &&
+            !isAccessorValueParam && !isPatternBinding &&
+            !capturedLocalKeptWithoutReference && !borrowedPatternString &&
+            !ce.suppressContentRcInEnvdtor && !smStateStruct_ &&
+            (contentIsString || (contentIsClosure && capturedLocalOwnsRef)) &&
+            overwritableCapturerLambdas_.count(
+                static_cast<const void*>(&lam)) &&
+            !assignedCaptureVars_.count(static_cast<const void*>(decl)) &&
+            !closureEscapingScopeEndRelease_.count(
+                static_cast<const void*>(decl)) &&
+            declScopeDepth > 0 && declScopeDepth - 1 < disposeStack_.size()) {
+            llvm::AllocaInst* frameRef = entryAllocaNullPtr();
+            llvm::Value* content =
+                builder_.CreateLoad(ptrTy(), ce.envValue, "cap.frame.ref");
+            if (contentIsString)
+                emitStringRetain(content);
+            else
+                emitClosureRetain(content);
+            llvm::Value* held =
+                builder_.CreateLoad(ptrTy(), frameRef, "cap.frame.held");
+            llvm::Value* isFirst = builder_.CreateICmpEQ(
+                held, llvm::ConstantPointerNull::get(ptrTy()));
+            builder_.CreateStore(
+                builder_.CreateSelect(isFirst, content, held), frameRef);
+            Disposal dfr{frameRef, nullptr};
+            if (contentIsString)
+                dfr.stringRelease = true;
+            else
+                dfr.closureRelease = true;
+            dfr.nullSlotAfterRelease = true;
+            disposeStack_[declScopeDepth - 1].push_back(dfr);
         }
         // #694: free the 8-byte capture cell in the envdtor when this local is
         // captured by exactly ONE env (singleCaptureLocals_) and THIS lambda
