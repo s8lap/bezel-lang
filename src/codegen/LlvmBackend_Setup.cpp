@@ -54348,6 +54348,9 @@ void Emitter::collectStringReleaseEligible(
     // fix #5855 (§9.1 / §9.7, v0.357): the record twin of the span map — the
     // positional record constructions that borrow a string local.
     collectCtorRecordBorrowEligible(body);
+    // fix #9771 (§9.7 / §28.9, v0.360): the raw-store constructions of a
+    // by-value `string` parameter that outlive the call.
+    collectParamRawStoreRetainArgs(body);
     // fix #6170 step 3: the field-owner scan feeds the const predicate
     // valueLikeChoiceLocalMintsStringPayload below, so it runs first.
     collectValueLikeChoiceFieldOwners();
@@ -55739,6 +55742,187 @@ void Emitter::collectCtorRecordBorrowEligible(
             ctorRecordBorrowDecl_.emplace(static_cast<const void*>(ne),
                                           std::move(admitted));
     }
+}
+
+
+// fix #9771 (§9.7 / §28.9 / §35.3, v0.360): see paramRawStoreRetainArgs_ in
+// LlvmBackend_impl.hpp.
+//
+// THE DEFECT. `K.KeepR := new RS(s, 2)` in a callee whose `s` is a by-value
+// `string` parameter: the synthesized positional constructor stores `s` RAW
+// (the #4254 bare store), and a by-value `string` parameter is a BORROW of
+// the caller's one reference (§28.1). So the stored value shares the
+// caller's reference, and the caller
+// then releases it (a fresh temporary after the call, or a record local's
+// scope-end release for `Put(w.s)`): heap-use-after-free. The string
+// discipline names every other onward channel — a string field store retains,
+// a return mints, a closure capture retains — and this is the one it missed
+// for a parameter.
+//
+// THE RULE. A raw-store construction (a record's synthesized positional
+// constructor; nested constructions included) whose argument is
+// a bare by-value `string` parameter RETAINS that argument where it is
+// lowered when the constructed value outlives the call, so the stored value
+// owns its own reference. The value outlives the call when it is
+//   * assigned to anything but a plain local or parameter (a field, property,
+//     static, element),
+//   * the initializer of a local that is not strictly call-bounded
+//     (`recordLocalStrictlyCallBounded`, the #5855 proof), or
+//   * passed to a user callee whose formal may keep it
+//     (`valueArgToUserCallNonEscaping`).
+// Anything else — a temporary read in place, a call-bounded local, a return
+// (the record return convention of #4254) — is unchanged. A choice case
+// (§35.3) is left to the #6170 value-like choice owner machinery. An argument
+// the construction does not store raw (a declared constructor, a generic
+// field the substitution does not bind to `string`) is not touched. A retain
+// the value's holder never pairs with a release is a leak, never a free.
+void Emitter::collectParamRawStoreRetainArgs(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    auto isStringTy = [](const sema::TypeRef* t) {
+        return t && t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive == sema::PrimitiveType::String;
+    };
+    // A bare read `s` / `s!` of a by-value string parameter.
+    auto isParamStringRead = [&](const ast::Expr* a) {
+        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(a))
+            a = pb->operand.get();
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(a);
+        if (!id) return false;
+        auto* ps = dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*id));
+        return ps && ps->modifier.empty() && isStringTy(ctx_.exprType(*id));
+    };
+    // Is `e` a raw-store construction? Appends to `out` each parameter
+    // argument it (or a construction nested in its arguments) stores raw.
+    std::function<bool(const ast::Expr*, std::vector<const ast::Expr*>&)>
+        gather = [&](const ast::Expr* e,
+                     std::vector<const ast::Expr*>& out) -> bool {
+        if (!e) return false;
+        if (auto* ne = dynamic_cast<const ast::NewExpr*>(e)) {
+            const sema::TypeRef* rt =
+                ne->type ? ctx_.resolvedType(*ne->type) : ctx_.exprType(*ne);
+            if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
+                !rt->declaration)
+                return false;
+            const sema::TypeSymbol* ts = rt->declaration;
+            if (ts->kind != ast::TypeDeclKind::Record || ctx_.isImported(ts) ||
+                !recordIsPositional(ts))
+                return false;
+            // SEAM-ACCESSOR: local-only by construction -- the
+            // `ctx_.isImported(ts)` guard above returned for an imported
+            // record, whose `Symbol::decl` is never assigned (#3152).
+            auto* td = dynamic_cast<const ast::TypeDecl*>(ts->decl);
+            if (!td || td->positionalFields.size() != ne->args.size())
+                return false;
+            for (const sema::Symbol* m : ts->members)
+                if (dynamic_cast<const sema::ConstructorSymbol*>(m))
+                    return false;  // a declared constructor: not the raw path
+            const std::vector<std::string_view> gpNames =
+                sema::genericParamNames(ts);
+            if (!gpNames.empty()) {
+                if (rt->genericArgs.size() != gpNames.size()) return false;
+                for (const sema::TypeRef* ga : rt->genericArgs)
+                    if (!ga || isBareTypeParamRef(ga)) return false;
+            }
+            for (std::size_t k = 0; k < ne->args.size(); ++k) {
+                const ast::CallArgument& a = ne->args[k];
+                if (!a.modifier.empty() || !a.name.empty() || a.isDiscard ||
+                    !a.value)
+                    continue;
+                if (!isParamStringRead(a.value.get())) {
+                    gather(a.value.get(), out);  // a nested construction
+                    continue;
+                }
+                const ast::Param& field = td->positionalFields[k];
+                if (!field.type) continue;
+                const sema::TypeRef* fty = ctx_.resolvedType(*field.type);
+                if (isBareTypeParamRef(fty)) {
+                    const sema::TypeRef* subst = nullptr;
+                    for (std::size_t gi = 0; gi < gpNames.size(); ++gi)
+                        if (gpNames[gi] == fty->headName() &&
+                            gi < rt->genericArgs.size()) {
+                            subst = rt->genericArgs[gi];
+                            break;
+                        }
+                    fty = subst;
+                }
+                if (isStringTy(fty)) out.push_back(a.value.get());
+            }
+            return true;
+        }
+        // A §35.3 choice case construction is NOT handled here: the value-like
+        // choice owner machinery (#6170, `retainValueLikeChoiceValue`) already
+        // retains a borrowed payload at the stores it owns, and a second
+        // retain would leak there (choice_value_like_string_payload_2115,
+        // value_receiver_this_capture_by_copy_6721).
+        return false;
+    };
+    auto mark = [&](const std::vector<const ast::Expr*>& args) {
+        for (const ast::Expr* a : args) paramRawStoreRetainArgs_.insert(a);
+    };
+    std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
+        if (!s) return;
+        if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            if (as->op == ":=" && as->value) {
+                bool plainLocal = false;
+                if (auto* id =
+                        dynamic_cast<const ast::IdentifierExpr*>(as->target.get())) {
+                    sema::Symbol* sym = ctx_.exprSymbol(*id);
+                    plainLocal = dynamic_cast<sema::LocalSymbol*>(sym) ||
+                                 dynamic_cast<sema::ParameterSymbol*>(sym);
+                }
+                if (!plainLocal) {
+                    std::vector<const ast::Expr*> out;
+                    if (gather(as->value.get(), out)) mark(out);
+                }
+            }
+        } else if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
+            if (auto* call = dynamic_cast<const ast::CallExpr*>(es->expr.get())) {
+                auto* ms = call->callee
+                               ? dynamic_cast<const sema::MethodSymbol*>(
+                                     ctx_.exprSymbol(*call->callee))
+                               : nullptr;
+                if (ms && ms->decl)
+                    for (std::size_t i = 0; i < call->args.size(); ++i) {
+                        const ast::CallArgument& a = call->args[i];
+                        if (!a.value || !a.modifier.empty()) continue;
+                        std::vector<const ast::Expr*> out;
+                        if (gather(a.value.get(), out) && !out.empty() &&
+                            !valueArgToUserCallNonEscaping(
+                                call->callee.get(), call->args, i))
+                            mark(out);
+                    }
+            }
+        } else {
+            const LocalDeclInitView v = localDeclInitView(s);
+            if (!v.isUsing && v.init) {
+                std::vector<const ast::Expr*> out;
+                if (gather(v.init, out) && !out.empty() &&
+                    !recordLocalStrictlyCallBounded(
+                        s, body, /*stringFieldArgsAreReads=*/true))
+                    mark(out);
+            }
+        }
+        if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            for (auto& b : is->ifBranch.body) scan(b.get());
+            for (auto& br : is->elifBranches)
+                for (auto& b : br.body) scan(b.get());
+            for (auto& b : is->elseBody) scan(b.get());
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            for (auto& b : ws->body) scan(b.get());
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            for (auto& b : fs->body) scan(b.get());
+        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            for (auto& b : d->body) scan(b.get());
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            for (auto& b : ts->body) scan(b.get());
+            for (auto& c : ts->catches) scan(c.body.get());
+            for (auto& b : ts->finallyBody) scan(b.get());
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            for (auto& arm : cs->arms)
+                for (auto& a : arm.stmts) scan(a.get());
+        }
+    };
+    for (auto& s : body) scan(s.get());
 }
 
 

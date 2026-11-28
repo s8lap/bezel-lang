@@ -14943,7 +14943,8 @@ private:
     // LOCAL (see LlvmBackend_Assign.cpp).
     bool recordLocalStrictlyCallBounded(
         const ast::Node* ld,
-        const std::vector<std::unique_ptr<ast::Stmt>>& body);
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        bool stringFieldArgsAreReads = false);
     // fix #8307 (§28.9, v0.357): may a `string` argument be released by the
     // caller after passing it to the `Object`/interface formal at `pos` of a
     // MethodSymbol or ConstructorSymbol? True
@@ -19045,6 +19046,23 @@ private:
     // collectCtorRecordBorrowEligible.
     std::unordered_map<const void*, std::unordered_set<const void*>>
         ctorRecordBorrowDecl_;
+
+    // fix #9771 (§9.7 / §28.9, v0.360): the argument expressions `s` (a
+    // by-value `string` / `string?` PARAMETER, read bare or as `s!`) of a
+    // raw-store construction — the synthesized positional record constructor
+    // (the #4254 bare store; a choice case is left to #6170) — whose constructed
+    // value outlives the call: it is stored into a field, property, static or
+    // element, initializes a local that is not strictly call-bounded, or is
+    // passed to a user callee that may keep it. A by-value `string` parameter
+    // is a BORROW of the caller's one reference (§28.1, §28.9), and the raw
+    // store shares it, so the caller's release after the call (a temporary's,
+    // or a record local's scope-end release) frees the string the stored value
+    // still names. lowerExpr retains each such argument where it is lowered,
+    // so the stored value owns its own reference: the leak direction, never a
+    // free. AST nodes are unique, so the set only grows (collected per body by
+    // collectStringReleaseEligible; a generic specialization re-lowers the
+    // same nodes).
+    std::unordered_set<const ast::Expr*> paramRawStoreRetainArgs_;
 
     // fix #4266 (§9.7 / §28.9): the "declare, then assign" twin of the set
     // above — a plain `var outer: P;` (NO initializer) whose SOLE
@@ -23622,6 +23640,13 @@ private:
     // for a block body (see the map's own comment). Called from INSIDE
     // collectStringReleaseEligible, next to collectCtorSpanBorrowEligible.
     void collectCtorRecordBorrowEligible(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body);
+    // fix #9771 (§9.7 / §28.9, v0.360): record, in paramRawStoreRetainArgs_,
+    // the by-value `string` PARAMETER arguments of the raw-store
+    // constructions in `body` whose value outlives the call (see the set).
+    // Called from inside collectStringReleaseEligible; accumulates, never
+    // clears (a lambda body's walk must not drop the enclosing body's sites).
+    void collectParamRawStoreRetainArgs(
         const std::vector<std::unique_ptr<ast::Stmt>>& body);
     // fix #6170 step 2/3 (§28.9 / §35.4, v0.338): the #2115 armed set of
     // value-like choice owner locals among `cands` (all declared in `body`):

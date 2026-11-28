@@ -648,6 +648,13 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
                     valueLikeChoiceFieldOwnerType(it->second))
                 retainValueLikeChoiceValue(&e, v, rt);
     }
+    // fix #9771 (§9.7 / §28.9 / §35.3, v0.360): `e` is a by-value `string`
+    // parameter stored RAW by a construction that outlives the call
+    // (collectParamRawStoreRetainArgs): the stored value takes its own
+    // reference, so the caller's release after the call frees only its own.
+    if (v && !paramRawStoreRetainArgs_.empty() &&
+        paramRawStoreRetainArgs_.count(&e))
+        emitStringRetain(v);
     return v;
 }
 

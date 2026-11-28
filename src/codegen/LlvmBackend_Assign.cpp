@@ -22401,6 +22401,17 @@ struct ValueParamEscapeWalker {
     // the caller, `collectCtorRecordBorrowEligible`) instead of the
     // parameter `paramDeclType` names.
     const ast::Node* targetLocalDecl = nullptr;
+    // fix #9771 (§9.7 / §28.9, v0.360): OPT-IN, set only by
+    // `recordLocalStrictlyCallBounded(..., stringFieldArgsAreReads=true)` for
+    // the callee-side parameter-retain analysis (collectParamRawStoreRetainArgs).
+    // A STRING storage read `r.s` of the tracked record passed as a plain
+    // argument of an ordinary call (not a choice-case construction, not a
+    // synthesized value call) is a READ: the callee takes its own reference of
+    // anything it keeps (a string field store retains, a return mints, and a
+    // raw record/choice store of a parameter retains since #9771), so the call
+    // leaves no unowned alias of the record's string behind. `new T(r.s)` and
+    // `with` stay strict: those copy RAW.
+    bool stringFieldArgsAreReads = false;
     // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode — the walk tracks
     // the enclosing member's IMPLICIT receiver (`this`) instead of a by-value
     // parameter. §9 "Value receivers are borrows": "in every instance member
@@ -22781,6 +22792,11 @@ struct ValueParamEscapeWalker {
         return t && t->kind == sema::TypeRef::Kind::Primitive &&
                t->primitive == sema::PrimitiveType::String;
     }
+    // fix #9771: `e` is a non-null `string` storage read of the tracked value.
+    bool isStringRead(const ast::Expr* e) const {
+        const sema::TypeRef* st = storageReadType(e);
+        return st && isString(st) && !st->nullable;
+    }
     // `e` in a position that reads a string and produces a new value.
     void stringReadPos(const ast::Expr* e) {
         if (const sema::TypeRef* t = storageReadType(e))
@@ -23137,6 +23153,12 @@ struct ValueParamEscapeWalker {
                     a.name.empty() && !a.isDiscard && isTarget(a.value.get()) &&
                     argNonEscaping(*c, i))
                     continue;
+                // fix #9771: see `stringFieldArgsAreReads`.
+                if (stringFieldArgsAreReads && lambdaDepth == 0 &&
+                    a.modifier.empty() && a.name.empty() && !a.isDiscard &&
+                    !dynamic_cast<sema::ChoiceCaseSymbol*>(
+                        ctx.exprSymbol(*c->callee)))
+                    if (isStringRead(a.value.get())) continue;
                 expr(a.value.get());
             }
             return;
@@ -23294,6 +23316,11 @@ struct ValueParamEscapeWalker {
         // direct-read positions — see `valueOut`. The parameter mode walks
         // them exactly as before (`valueOut` is the receiver mode's alone).
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
+            // fix #9771: `var t := r.s` copies the string into a string slot,
+            // which takes its own reference — see `stringFieldArgsAreReads`.
+            if (stringFieldArgsAreReads && ld->initializer && isStringRead(
+                    ld->initializer.get()))
+                return;
             if (trackReceiver && admitsClosureValue(ld->type.get()))
                 valueOut(ld->initializer.get());
             else
@@ -23328,6 +23355,13 @@ struct ValueParamEscapeWalker {
             if (trackReceiver && as->op == ":=" &&
                 isFunctionTypedBinding(as->target.get())) {
                 valueOut(as->value.get());
+                return;
+            }
+            // fix #9771: a string storage read stored into a string slot
+            // (`K.Str := r.s`) takes its own reference.
+            if (stringFieldArgsAreReads && as->op == ":=" &&
+                isStringRead(as->value.get())) {
+                expr(as->target.get());
                 return;
             }
             expr(as->target.get());
@@ -24021,7 +24055,8 @@ bool Emitter::boxedRecordArgNonEscaping(
 // owner.
 bool Emitter::recordLocalStrictlyCallBounded(
         const ast::Node* ld,
-        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        bool stringFieldArgsAreReads) {
     if (!ld) return false;
     auto captures = [this](const ast::LambdaExpr& lam,
                            std::unordered_set<const sema::Symbol*>& out) {
@@ -24039,6 +24074,7 @@ bool Emitter::recordLocalStrictlyCallBounded(
                                  return userOperatorOperandNonEscaping(opm, i);
                              }};
     w.targetLocalDecl = ld;
+    w.stringFieldArgsAreReads = stringFieldArgsAreReads;  // fix #9771
     // fix #9542 (§27.6 / §28.9, v0.360): the same §27.6 reference rule as the
     // parameter mode.
     w.mrefInvocationDisciplined = [this](const sema::MethodSymbol* m,
