@@ -40386,6 +40386,17 @@ static bool builtinStringBuilderDeclaresMember(const TypeRef* recvTy,
            member == "GetHashCode" || member == "GetType";
 }
 
+// fix #9605 (§26.5 rule 1, stdlib §9.8, v0.360): the PROPERTIES the built-in
+// `Range<T>` declares. The authority is the registry's declaration table
+// (`builtinDeclaredProperty`, all six §9.8 rows).
+static bool builtinRangeDeclaresProperty(const TypeRef* recvTy,
+                                         std::string_view member) {
+    // A `Range` value carries the synthetic `builtinClassSym("Range")` stub
+    // as its declaration; a USER type of the same name does not match.
+    if (builtinPropertyReceiverHead(recvTy) != "Range") return false;
+    return common::builtinDeclaredProperty("Range", member) != nullptr;
+}
+
 // fix #7775 (§26.5 rule 1, §8.1, v0.350): `Object` is a BASE type of every
 // head builtinHeadReachesObjectExtension admits, and `Object` declares the
 // instance members `ToString`, `Equals`, `GetHashCode` and `GetType` (§8.1),
@@ -41619,6 +41630,35 @@ static bool builtinTextReaderReceiver(SemaContext& ctx,
 }
 
 void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
+    // fix #9605 (§26.5 rule 1, §22.6, §27.1, §27.7, stdlib §9.8, v0.360): the
+    // rule-1 commitment for the built-in `Range<T>`. stdlib §9.8 declares SIX
+    // arity-0 PROPERTIES (`Start`, `End`, `Step`, `IsEndInclusive`,
+    // `IsOpenEnded`, `IsEmpty`), so a CALL that supplies arguments
+    // (`r.Start(5)`) is rule 1's "instance lookup commits, then fails" case:
+    // a compile error citing the instance member, never a same-named
+    // extension and never a degraded value. It sits FIRST because the
+    // `Start` / `End` typing arm below returns early. The arity-0 call
+    // spelling is refused upstream (#9497, `resolveMemberAccessWithRule1`).
+    if (ma.target && &ma == calleeOfCallCtx_ && currentCallArity_ > 0) {
+        if (const TypeRef* recvTy = ctx_.exprType(*ma.target)) {
+            if (builtinRangeDeclaresProperty(recvTy, ma.member)) {
+                auto loc = ma.span.begin;
+                if (loc.line == 0) loc = ma.target->span.begin;
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    std::string("`") + std::string(ma.member) +
+                    "` on `Range` is an instance member of the receiver's "
+                    "declared type; an extension of the same name is "
+                    "unreachable (spec §26.5 rule 1: instance members block "
+                    "same-named extensions of any arity, applicability, or "
+                    "accessibility). The instance member takes no arguments, "
+                    "but this call supplies " +
+                    std::to_string(currentCallArity_) + ". " +
+                    extensionNameBlockedNote(recvTy, ma.member));
+                return;
+            }
+        }
+    }
     // §16.3 / stdlib §9.8 (#6798): `Range<T>.Start` and `.End` are `T?`
     // ("a `null` endpoint indicates the range is open-ended on that side").
     // Range has no user member table, so the ordinary lookup never typed
