@@ -4916,9 +4916,28 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             const bool lPatternStringCell =
                 isPatternBinding && !ce.suppressContentRcInEnvdtor &&
                 isStringTypeRefNonNull(ce.semaTy);
+            // fix #9731 (§27.5 / §28.9, v0.360): a plain `string` LOCAL's
+            // cell, whose env drops the content (`!suppressContentRcInEnvdtor`),
+            // joins the same admission. The #9625 / #9706 argument holds for
+            // it unchanged: every env's envdtor releases the content BEFORE it
+            // drops its cell reference, the counted cell outlives every holder
+            // that reads it, so counting the CELL leaves the content's
+            // accounting where it was. Before this, a local that an ESCAPING
+            // lambda captures (assigned to an outer function local, or added
+            // to a collection) kept its capture cell in NO reclaim route -
+            // `cellFreeEligible_` refused the scope-end free, and neither
+            // envdtor route arms for a non-returned or non-sole capture - so
+            // each pass leaked 8 B (its `int` twin is counted already: its
+            // content is not managed).
+            const bool lStringLocalCell =
+                !isForVar && !isPatternBinding &&
+                !(declSym && declSym->isCatchBinding) &&
+                !ce.suppressContentRcInEnvdtor &&
+                isStringTypeRefNonNull(ce.semaTy);
             const bool lContentsGateOpen =
                 !contentsAlsoManaged ||
-                ((lLoopSharedCell || lPatternStringCell) && !isInlineOwnedArray &&
+                ((lLoopSharedCell || lPatternStringCell || lStringLocalCell) &&
+                 !isInlineOwnedArray &&
                  !ce.releaseBoxInEnvdtor && !ce.closureContent &&
                  (ce.suppressContentRcInEnvdtor ||
                   (ce.semaTy &&
