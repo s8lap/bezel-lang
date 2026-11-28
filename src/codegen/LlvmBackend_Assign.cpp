@@ -17889,7 +17889,14 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         }
         if (ok && is.active()) srcInst = std::move(is);
     }
-    if (enumTs && !enumTs->genericParams.empty() && !ctx_.isImported(enumTs)) {
+    // fix #9844: a GENERIC source whose GetEnumerator stays the ERASED
+    // template (no instantiation named by the caller) hands out an erased
+    // enumerator object, so MoveNext/Current must stay erased too; mixing a
+    // specialized pair with it read the wrong layout (v0.360, spec §14.1).
+    const bool srcErasedGeneric =
+        srcTs && !srcInst.active() && !sema::genericParamNames(srcTs).empty();
+    if (enumTs && !enumTs->genericParams.empty() && !ctx_.isImported(enumTs) &&
+        !srcErasedGeneric) {
         if (enumTs == srcTs) {
             enumInst = srcInst;
         } else {

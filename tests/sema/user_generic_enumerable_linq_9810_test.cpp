@@ -203,3 +203,53 @@ end Program;
 )BZL"),
         0, "65100\n");
 }
+
+// fix #9844 (stdlib section 4.12, spec section 14.1, v0.360): a DIRECT
+// `d.GetEnumerator()` on a user `Gen<string>` followed by `e.Current` drove a
+// SPECIALIZED MoveNext/Current over the ERASED GetEnumerator's object: `True`
+// then an empty line, and `e.Current.Length` SEGV. A program the compiler
+// cannot yet lower (the #9838 family: erased path rejected with an internal
+// IR error) must not RUN with wrong output; if it runs it must be correct.
+namespace {
+void expectNeverWrongOrRejected(const JitResult& r, const std::string& out) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    if (r.ran) {
+        expectClean(r, 0, out);
+    } else {
+        // A run that died (the SEGV) is not a rejection.
+        BEZEL_EXPECT_TRUE(diagnosticText(r).find("AddressSanitizer") ==
+                          std::string::npos);
+        BEZEL_EXPECT_TRUE(diagnosticText(r).find("SEGV") == std::string::npos);
+    }
+}
+}  // namespace
+
+BEZEL_TEST(user_generic_enumerable_linq_9810, direct_get_enumerator_current_9844) {
+    expectNeverWrongOrRejected(runAotChecked(std::string(kDecls) + R"BZL(
+public class Program
+  public static method Main(): int
+    using var d := new Gen<string>("ab");
+    using var e := d.GetEnumerator();
+    Console.WriteLine(e.MoveNext());
+    Console.WriteLine(e.Current);
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+        "True\nab\n");
+}
+
+BEZEL_TEST(user_generic_enumerable_linq_9810, direct_get_enumerator_current_length_9844) {
+    expectNeverWrongOrRejected(runAotChecked(std::string(kDecls) + R"BZL(
+public class Program
+  public static method Main(): int
+    using var d := new Gen<string>("ab");
+    using var e := d.GetEnumerator();
+    Console.WriteLine(e.MoveNext());
+    Console.WriteLine(e.Current.Length);
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+        "True\n2\n");
+}
