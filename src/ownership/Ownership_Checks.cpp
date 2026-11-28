@@ -12901,6 +12901,42 @@ void MethodOwnership::checkOwningMatchArmEscape(const ast::CaseExpr& ce) {
     }
 }
 
+// fix #9739 (§28.3.8 provenance clause 1, v0.360): "a captured value that
+// carries no borrow — a value type that holds none, a null-source value, a
+// `string` — contributes nothing". Decided by TYPE STRUCTURE: a scalar or
+// `string` (and their nullables), an enum, a value-like choice (§35.4 rule 3:
+// never holds a borrow), or a record every storage field of which is itself
+// such a type. `Object` and `None` share the Primitive kind but `Object` is a
+// class; a function value, a class, an interface, a generic parameter, an
+// array, a borrow-bearing or owning choice and a record with any of those
+// fields all answer false, so a captured copy of one stays a capture.
+// `seen` bounds a self-referential record (a static-field cycle).
+static bool typeCarriesNoBorrow(const sema::TypeRef* t,
+                                sema::SemaContext& ctx,
+                                std::unordered_set<const sema::TypeRef*>& seen) {
+    if (!t) return false;
+    if (t->kind == sema::TypeRef::Kind::Primitive)
+        return t->primitive != sema::PrimitiveType::Object &&
+               t->primitive != sema::PrimitiveType::None;
+    if (t->kind != sema::TypeRef::Kind::Named || !t->declaration) return false;
+    const sema::TypeSymbol* ts = t->declaration;
+    if (ts->kind == ast::TypeDeclKind::Enum) return true;
+    if (ts->kind == ast::TypeDeclKind::Choice) {
+        auto cls = common::classifyChoiceType(t, ctx, nullptr);
+        return cls && *cls == common::ChoiceClassification::ValueLike;
+    }
+    if (ts->kind == ast::TypeDeclKind::Record) {
+        if (!seen.insert(t).second) return true;  // cycle adds nothing new
+        const bool carrying = sema::anyRecordStorageField(
+            ts, ctx, [&](const sema::Symbol*, const sema::TypeRef* ft) {
+                return !typeCarriesNoBorrow(ft, ctx, seen);
+            });
+        seen.erase(t);
+        return !carrying;
+    }
+    return false;
+}
+
 // fix #4663 (§28.3 K8.4, §35.5, v0.307): see the declaration in
 // Ownership_impl.hpp. Mirrors `checkClosureEscapesOnReturn`'s own
 // "find every lambda literal reachable from the expression, then walk each
@@ -12976,11 +13012,13 @@ const ast::IdentifierExpr* MethodOwnership::findOwningMatchCaptureInLambdas(
             // kind (a lookup key, TypeRef.hpp) but is a CLASS: an `Object`
             // local holding `w` is a borrow of it (`var x: Object := w;`),
             // so it is never skipped.
-            if (const sema::TypeRef* it = ctx_.exprType(*id))
-                if (it->kind == sema::TypeRef::Kind::Primitive &&
-                    it->primitive != sema::PrimitiveType::Object &&
-                    it->primitive != sema::PrimitiveType::None)
-                    continue;
+            // fix #9739: widened from the primitives to every type that
+            // carries no borrow by structure (`typeCarriesNoBorrow`): an
+            // enum, a value-like choice, a record of such fields.
+            if (const sema::TypeRef* it = ctx_.exprType(*id)) {
+                std::unordered_set<const sema::TypeRef*> seen;
+                if (typeCarriesNoBorrow(it, ctx_, seen)) continue;
+            }
             if (const ast::IdentifierExpr* hit =
                     owningMatchEscapeRoot(*id, transferred, aliases, tainted))
                 return hit;
