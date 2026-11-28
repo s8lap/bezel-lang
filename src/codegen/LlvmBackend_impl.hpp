@@ -1986,10 +1986,23 @@ private:
     // execution of the declaration is one fresh variable either way, and the
     // fresh cell is what lets the capture MOVE the slot's reference into the
     // cell (`inlineOutVarSlots_`, below) instead of leaving two owners.
-    void noteInlineOutVarSlot(llvm::AllocaInst* slot) {
+    //
+    // fix #9717 (§22.4 / §27.5 / §28.9, v0.360): the declaration's SCOPE
+    // DEPTH is recorded here too, exactly as lowerLocalDecl records a `var`
+    // statement's (`recordDeclScopeDepth`, #969). Without it a capture inside
+    // a NESTED block could not tell that the recipient outlives that block:
+    // the capture cell was freed, and its content released by the env
+    // destructor, at the inner block's end, so a read of the recipient after
+    // the block loaded the moved-from (null) pre-boxing slot — or, before the
+    // #9691 move, the released value. With the depth recorded the cell and
+    // its content are given back at the recipient's OWN scope end, as for a
+    // declared local in the same position.
+    void noteInlineOutVarSlot(llvm::AllocaInst* slot, const void* declNode) {
         if (!slot) return;
         loopBodyDeclaredSlots_.insert(slot);
         inlineOutVarSlots_.insert(slot);
+        if (declNode && !disposeStack_.empty())
+            recordDeclScopeDepth(declNode);
     }
     // fix #9691 (§22.3 / §27.5 / §28.9, v0.360): the inline-`out` recipient
     // slots (noteInlineOutVarSlot). A `string` / function-typed recipient's
@@ -3812,6 +3825,15 @@ private:
         // A first capture that does not defer the content release to the owner
         // scope removes the entry again.
         bool capturedCellPending = false;
+        // fix #9717 (§22.3 / §27.5 / §28.9, v0.360): for the entry above, the
+        // PRE-BOXING slot of an inline-`out` recipient, nulled after the
+        // release. That slot still names the value the release gave back
+        // (a capture inside a loop the declaration is outside of does not
+        // move the reference out of it — see lowerLambda), and the next
+        // execution of the introducing call releases whatever the slot names
+        // (the callee's release-of-prior, §22.3 copy-out): left set, that was
+        // a second release of the same reference.
+        llvm::AllocaInst* nullPreBoxedSlotAfterContentRelease = nullptr;
         // fix #2334 / §28.14 / §28.9: applies to `boxedCellFree` /
         // `boxedCellFreeDeferred` ONLY. `boxedCellFree`'s "fires on BOTH
         // normal and unwind paths" soundness argument (above) rests on every

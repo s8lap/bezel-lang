@@ -12817,6 +12817,10 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             if (it->capturedCellContentString) emitStringRelease(content);
             else emitClosureRelease(content);
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), cell);
+            // fix #9717: see `nullPreBoxedSlotAfterContentRelease`.
+            if (it->nullPreBoxedSlotAfterContentRelease)
+                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                     it->nullPreBoxedSlotAfterContentRelease);
             builder_.CreateBr(contBB);
             if (it->capturedCellFallbackSlot) {
                 builder_.SetInsertPoint(noCellBB);

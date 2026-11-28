@@ -4271,7 +4271,8 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
                         llvm::ConstantPointerNull::get(ptrTy()), outSlot);
                     locals_[id2] = outSlot;
                     if (loc2 && loc2->decl) locals_[loc2->decl] = outSlot;
-                    noteInlineOutVarSlot(outSlot);  // fix #9691
+                    noteInlineOutVarSlot(outSlot,  // fix #9691, #9717
+                                         loc2 ? loc2->decl : nullptr);
                     // fix #3981 (§22.3/§22.4/§28.9/§28.11/§28.13, v0.294): the
                     // `out using var` sibling of registerOutVarStringRelease's
                     // wiring — see that function's comment for the mechanism.
@@ -4417,7 +4418,8 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
                         llvm::ConstantPointerNull::get(ptrTy()), outSlot);
                     locals_[idoo] = outSlot;
                     if (locoo && locoo->decl) locals_[locoo->decl] = outSlot;
-                    noteInlineOutVarSlot(outSlot);  // fix #9691
+                    noteInlineOutVarSlot(outSlot,  // fix #9691, #9717
+                                         locoo ? locoo->decl : nullptr);
                     // Record as out-owned recipient so explicit dispose reclaims.
                     const void* declKey =
                         locoo && locoo->decl
@@ -4686,7 +4688,8 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         }
         locals_[id] = slot;
         if (loc && loc->decl) locals_[loc->decl] = slot;
-        noteInlineOutVarSlot(slot);  // fix #9691
+        noteInlineOutVarSlot(slot,  // fix #9691, #9717
+                             loc ? loc->decl : nullptr);
         registerOutVarStringRelease(*id, loc, ms, pos, slot);
         if (!ms) registerBuiltinOutVarStringRelease(call, *id, pos, slot);
         // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): a closure recipient
@@ -5243,7 +5246,8 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
                         llvm::ConstantPointerNull::get(ptrTy()), outSlot);
                     locals_[idoo] = outSlot;
                     if (locoo && locoo->decl) locals_[locoo->decl] = outSlot;
-                    noteInlineOutVarSlot(outSlot);  // fix #9691
+                    noteInlineOutVarSlot(outSlot,  // fix #9691, #9717
+                                         locoo ? locoo->decl : nullptr);
                     // Record as out-owned recipient so an explicit
                     // `x?.Dispose()` / `x.Dispose()` reclaims the slot,
                     // exactly as for a method's inline `out owned var`.
@@ -5343,7 +5347,8 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
                         llvm::ConstantPointerNull::get(ptrTy()), outSlot);
                     locals_[iduv] = outSlot;
                     if (locuv && locuv->decl) locals_[locuv->decl] = outSlot;
-                    noteInlineOutVarSlot(outSlot);  // fix #9691
+                    noteInlineOutVarSlot(outSlot,  // fix #9691, #9717
+                                         locuv ? locuv->decl : nullptr);
                     // fix #3981 — constructor-call sibling of the wiring added
                     // to ensureOutVarSlots' "out using var" arm above; same
                     // reasoning (this arm's unconditional dynamicDispose can be
@@ -5455,7 +5460,8 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
         }
         locals_[id] = slot;
         if (loc && loc->decl) locals_[loc->decl] = slot;
-        noteInlineOutVarSlot(slot);  // fix #9691
+        noteInlineOutVarSlot(slot,  // fix #9691, #9717
+                             loc ? loc->decl : nullptr);
         // fix #3305 / §22.4 / §22.3 / §28.9 (v0.268): constructor sibling
         // of the #2641 method-call string release. The `out owned var` (above)
         // and `out using var` (above) arms already register a scope-end

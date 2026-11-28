@@ -3385,8 +3385,28 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // names (the callee's release-of-prior), so a slot left naming the
         // value is a second owner — the string spelling released it twice.
         // `inlineOutVarSlots_` carries the reasoning.
+        //
+        // fix #9717 (§27.5 / §28.9, v0.360): only when no loop lies between
+        // the recipient's declaration and this capture. Inside such a loop
+        // the fresh mode seeds a NEW cell from the pre-boxing slot on every
+        // pass of that loop, for the ONE variable the declaration bound, so a
+        // move on the first pass left the second pass's seed null (SEGV in
+        // the closure). There the slot keeps its reference, as a declared
+        // local's does in the same position: the env destructor's content
+        // release is deferred to the recipient's own scope (the #3752 route,
+        // which the recorded declaration depth now admits).
+        bool outVarDeclaredOutsideCaptureLoop = false;
+        if (!loopStack_.empty()) {
+            auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
+            auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
+            outVarDeclaredOutsideCaptureLoop =
+                ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
+                dd != declScopeDepth_.end() &&
+                dd->second <= loopStack_.back().scopeDepth;
+        }
         bool outVarRefMovedIntoCell = false;
-        if (!alreadyBoxed && !wasGuardedLocal && inlineOutVarSlots_.count(slot) &&
+        if (!alreadyBoxed && !wasGuardedLocal &&
+            !outVarDeclaredOutsideCaptureLoop && inlineOutVarSlots_.count(slot) &&
             declSym && declSym->declType &&
             (declSym->declType->kind == sema::TypeRef::Kind::Function ||
              isStringTypeRefNonNull(declSym->declType)) &&
@@ -4230,6 +4250,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     // fix #9714: a state-machine frame too - see
                     // armStringLocalRefcount.
                     dcr.capturedCellFallbackSlot = slot;
+                    // fix #9717: an inline-`out` recipient's pre-boxing slot
+                    // must not keep naming the value this releases.
+                    if (inlineOutVarSlots_.count(slot))
+                        dcr.nullPreBoxedSlotAfterContentRelease = slot;
                     disposeStack_[ownerScopeIdx].push_back(dcr);
                 }
             }
