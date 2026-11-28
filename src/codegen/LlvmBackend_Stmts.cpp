@@ -3656,6 +3656,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // every read goes through the dispatched getter to the override's —
             // MEASURED as a silently dropped write (0 where 1 is correct).
             if (lowerVirtualPropertyIncrDecr(*inc)) return false;
+            // fix #9534 (§17.6, stdlib §7.1, v0.360): the built-in
+            // `Position` of a `FileStream` / `Stream` receiver.
+            if (tryLowerStreamPositionIncrDecr(*inc)) return false;
             llvm::Type* elemTy = nullptr;
             // fix #4682 (§22.16 / §17.6, v0.307): the §22.16 AUTO-PROPERTY
             // setter boundaries for `obj.P++` / `obj.P--`.
@@ -16220,14 +16223,39 @@ bool Emitter::tryLowerAtomicValueSet(const ast::AssignmentStmt& as) {
 // main assignment dispatcher returns early rather than falling through to the
 // lvalue path, which would silently drop the write: FileStream has no user
 // PropertyDecl to store into).
+//
+// fix #9534 (stdlib §7.1 / §7.2, spec §23.3 / §6.6, v0.360): every spelling of
+// the store, not just `:=` on a `FileStream`-typed receiver. §7.1 declares
+// `public abstract property Position: long;` WITHOUT `readonly`, so it is an
+// ordinary writable location (§23.3), and §6.6 makes `st.Position OP= n` the
+// read-modify-write `st.Position := st.Position OP n` with the receiver
+// evaluated once. Before this the compound spelling, and every store through
+// a receiver typed as the abstract `Stream`, fell through to the generic
+// lvalue path, which has no address for a built-in member: the store was
+// DROPPED behind the #4045 warning and the program exited 0.
 bool Emitter::tryLowerFileStreamPositionSet(const ast::AssignmentStmt& as) {
-    if (!as.target || !as.value || as.op != ":=") return false;
+    if (!as.target || !as.value || as.op.size() < 2 || as.op.back() != '=')
+        return false;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(as.target.get());
     if (!ma || !ma->target || ma->member != "Position") return false;
-    if (builtinTypeName(ctx_.exprType(*ma->target)) != "FileStream") return false;
+    const std::string_view head = streamReceiverHead(*ma->target);
+    if (head.empty()) return false;
 
     llvm::Value* fs = lowerExpr(*ma->target);
     if (!fs) return true;   // handled (suppress the lvalue fallthrough)
+    // The compound spelling's current value, read through the SAME receiver
+    // value (§6.6: the lvalue chain is evaluated exactly once), before the
+    // right operand runs (§6.6's left-to-right order).
+    llvm::Value* cur = nullptr;
+    if (as.op != ":=") {
+        cur = head == "FileStream"
+                  ? emitFileStreamPropertyGet(fs, "Position")
+                  : emitStreamPropertyGet(fs, "Position", i64(), *ma);
+        // A poison read is the #9641 refusal (the compile has failed).
+        if (!cur || !cur->getType()->isIntegerTy(64) ||
+            llvm::isa<llvm::PoisonValue>(cur))
+            return true;
+    }
     llvm::Value* pos = lowerExpr(*as.value);
     if (!pos) return true;
     // fix #2617 / §7.4 ("Member access on nullable values" — flow narrowing) /
@@ -16299,10 +16327,313 @@ bool Emitter::tryLowerFileStreamPositionSet(const ast::AssignmentStmt& as) {
         pos = srcUnsigned ? builder_.CreateZExt(pos, i64(), "fs.pos64")
                           : builder_.CreateSExt(pos, i64(), "fs.pos64");
     }
-    auto* fn = declareC("bz_filestream_set_position",
-                        llvm::Type::getVoidTy(llvm_), {ptrTy(), i64()});
-    builder_.CreateCall(fn, {fs, pos});
+    if (cur) {
+        if (!pos->getType()->isIntegerTy(64)) return true;
+        std::string op(as.op);
+        op.pop_back();
+        // §6.6 / §6.1: the long arithmetic is overflow-checked exactly as on
+        // any other `long` location.
+        pos = emitCompoundOpTyped(op, cur, pos, ctx_.exprType(*as.target),
+                                  ctx_.exprType(*as.value), /*fp=*/false,
+                                  /*uns=*/false, /*charTarget=*/false,
+                                  isUnsignedTargetExpr(*as.value),
+                                  ctx_.stmtOperatorSymbol(as));
+        if (!pos || !pos->getType()->isIntegerTy(64)) return true;
+        if (terminatorOrNull(builder_.GetInsertBlock())) return true;
+    }
+    emitStreamPositionSet(fs, head, pos, *ma);
     return true;
+}
+
+// fix #9534 (spec §17.6, v0.360): `st.Position++` / `--` is §6.6's
+// `st.Position += 1` / `-= 1`. Before this the statement reached the indexer
+// increment arm, which does not model a built-in member, and the write was
+// dropped WITHOUT any diagnostic.
+bool Emitter::tryLowerStreamPositionIncrDecr(const ast::IncrementStmt& inc) {
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(inc.target.get());
+    if (!ma || !ma->target || ma->member != "Position") return false;
+    const std::string_view head = streamReceiverHead(*ma->target);
+    if (head.empty()) return false;
+    llvm::Value* fs = lowerExpr(*ma->target);
+    if (!fs) return true;
+    llvm::Value* cur = head == "FileStream"
+                           ? emitFileStreamPropertyGet(fs, "Position")
+                           : emitStreamPropertyGet(fs, "Position", i64(), *ma);
+    if (!cur || !cur->getType()->isIntegerTy(64) ||
+        llvm::isa<llvm::PoisonValue>(cur))
+        return true;
+    llvm::Value* res =
+        emitCompoundOp(inc.op == "++" ? "+" : "-", cur, builder_.getInt64(1),
+                       /*fp=*/false, /*uns=*/false);
+    if (!res || terminatorOrNull(builder_.GetInsertBlock())) return true;
+    emitStreamPositionSet(fs, head, res, *ma);
+    return true;
+}
+
+std::string_view Emitter::streamReceiverHead(const ast::Expr& recv) {
+    const sema::TypeRef* t = ctx_.exprType(recv);
+    if (!t || t->declaration) return {};
+    std::string_view h = builtinTypeName(t);
+    if (h == "FileStream") return "FileStream";
+    if (h == "Stream") return "Stream";
+    return {};
+}
+
+llvm::Value* Emitter::emitFileStreamPropertyGet(llvm::Value* fs,
+                                                std::string_view member) {
+    if (member == "Length") {
+        auto* fn = declareC("bz_filestream_length", i64(), {ptrTy()});
+        return builder_.CreateCall(fn, {fs}, "fs.len");
+    }
+    if (member == "Position") {
+        auto* fn = declareC("bz_filestream_position", i64(), {ptrTy()});
+        return builder_.CreateCall(fn, {fs}, "fs.pos");
+    }
+    if (member == "CanRead" || member == "CanWrite" || member == "CanSeek") {
+        const char* rt = member == "CanRead"  ? "bz_filestream_can_read"
+                       : member == "CanWrite" ? "bz_filestream_can_write"
+                                              : "bz_filestream_can_seek";
+        auto* fn = declareC(rt, i32(), {ptrTy()});
+        llvm::Value* flag = builder_.CreateCall(fn, {fs}, "fs.can");
+        return builder_.CreateICmpNE(flag, builder_.getInt32(0), "fs.can.b");
+    }
+    return nullptr;
+}
+
+namespace {
+// Does the user class `t` derive (through user bases) from the built-in
+// `Stream`? The same walk as the `Stream`-receiver Read/Write dispatch
+// (LlvmBackend_Calls.cpp, #1394).
+bool classReachesStream(const sema::TypeSymbol* t) {
+    unsigned guard = 0;
+    for (const sema::TypeSymbol* cur = t; cur && guard < 256u; ++guard) {
+        for (const sema::TypeRef* br : sema::nonSymbolBaseRefsOf(cur))
+            if (br && br->kind == sema::TypeRef::Kind::Named &&
+                !br->declaration && br->headName() == "Stream")
+                return true;
+        const sema::TypeSymbol* next = nullptr;
+        for (const sema::TypeSymbol* b : cur->baseTypes)
+            if (b && b != cur && b->kind == ast::TypeDeclKind::Class) {
+                next = b;
+                break;
+            }
+        cur = next;
+    }
+    return false;
+}
+// The non-indexer property `name` that `t` itself declares, if any.
+sema::PropertySymbol* ownPropertyNamed(const sema::TypeSymbol* t,
+                                       std::string_view name) {
+    for (sema::Symbol* m : t->members)
+        if (auto* ps = dynamic_cast<sema::PropertySymbol*>(m))
+            if (!ps->isIndexer && ps->name == name) return ps;
+    return nullptr;
+}
+}  // namespace
+
+// The shared shape of the two `Stream`-receiver accessors below: a
+// `FileStream` arm (`fsArm`), one arm per user class whose own declaration
+// introduces the override of `member` (a class that re-overrides it is
+// reached through its ancestor's vtable slot, `userArm`), and the dead edge.
+// A null `setVal` is a read of type `valTy`; a non-null one is a store of
+// `setVal` (`valTy` its type) and yields null. Mirrors the #1394 Read/Write
+// dispatch; a generic link is the same #9641 implementation limit. On that
+// refusal `ok` is cleared (the compile has failed).
+llvm::Value* Emitter::emitStreamAccessorDispatch(llvm::Value* obj,
+                                                 std::string_view member,
+                                                 llvm::Type* valTy,
+                                                 llvm::Value* setVal,
+                                                 const ast::Node& at,
+                                                 bool& ok) {
+    ok = true;
+    if (!obj || !obj->getType()->isPointerTy() || !valTy) {
+        ok = false;
+        return nullptr;
+    }
+    const bool isSet = setVal != nullptr;
+    // The §7.1 properties: `Position` is the one with a setter.
+    if (isSet ? member != "Position"
+              : !(member == "Position" || member == "Length" ||
+                  member == "CanRead" || member == "CanWrite" ||
+                  member == "CanSeek")) {
+        ok = false;
+        return nullptr;
+    }
+    struct Impl {
+        llvm::GlobalVariable* desc;
+        unsigned slot;
+    };
+    std::vector<Impl> impls;
+    {
+        std::vector<const sema::TypeSymbol*> classes;
+        std::unordered_set<const sema::TypeSymbol*> seen;
+        auto take = [&](const sema::Symbol* sym) {
+            auto* c = dynamic_cast<const sema::TypeSymbol*>(sym);
+            if (c && c->kind == ast::TypeDeclKind::Class &&
+                seen.insert(c).second)
+                classes.push_back(c);
+        };
+        for (const auto& sym : ctx_.symbols()) take(sym.get());
+        for (const sema::Symbol* sym : ctx_.importedSymbols()) take(sym);
+        for (const sema::TypeSymbol* ts : classes) {
+            if (!classReachesStream(ts)) continue;
+            const sema::TypeSymbol* generic = nullptr;
+            unsigned guard = 0;
+            for (const sema::TypeSymbol* cur = ts; cur && guard < 256u;
+                 ++guard) {
+                if (!cur->genericParams.empty()) {
+                    generic = cur;
+                    break;
+                }
+                const sema::TypeSymbol* next = nullptr;
+                for (const sema::TypeSymbol* b : cur->baseTypes)
+                    if (b && b != cur && b->kind == ast::TypeDeclKind::Class) {
+                        next = b;
+                        break;
+                    }
+                cur = next;
+            }
+            if (generic) {
+                ctx_.diagnostics().report(
+                    Severity::Error, at.span.begin,
+                    "`Stream." + std::string(member) +
+                        "` on a `Stream`-typed receiver cannot yet dispatch "
+                        "to the generic `Stream` subclass `" +
+                        std::string(generic->name) +
+                        "` this program declares: this is an implementation "
+                        "limit (#9641), not a stdlib rule (stdlib "
+                        "\xC2\xA7""7.1, v0.360, lets user code derive from "
+                        "`Stream`). Each instantiation has its own override, "
+                        "and this access does not enumerate them. Access `" +
+                        std::string(member) +
+                        "` through a receiver typed as the subclass");
+                ok = false;
+                return isSet ? nullptr : llvm::PoisonValue::get(valTy);
+            }
+            sema::PropertySymbol* own = ownPropertyNamed(ts, member);
+            if (!own) continue;
+            bool inherited = false;
+            unsigned g2 = 0;
+            for (const sema::TypeSymbol* cur = ts; cur && g2 < 256u; ++g2) {
+                const sema::TypeSymbol* next = nullptr;
+                for (const sema::TypeSymbol* b : cur->baseTypes)
+                    if (b && b != cur && b->kind == ast::TypeDeclKind::Class) {
+                        next = b;
+                        break;
+                    }
+                if (next && ownPropertyNamed(next, member)) {
+                    inherited = true;
+                    break;
+                }
+                cur = next;
+            }
+            if (inherited) continue;
+            auto& slots = isSet ? propSetSlot_ : propGetSlot_;
+            auto sit = slots.find(own);
+            if (sit == slots.end()) continue;
+            auto dit = descArray_.find(ts);
+            if (dit == descArray_.end() || !dit->second) continue;
+            impls.push_back({dit->second, sit->second});
+        }
+    }
+    auto* endBB = llvm::BasicBlock::Create(llvm_, "strmp.end", currentFn_);
+    std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> results;
+    auto finishArm = [&](llvm::Value* v) {
+        if (terminatorOrNull(builder_.GetInsertBlock())) return;
+        if (!isSet) results.push_back({v, builder_.GetInsertBlock()});
+        builder_.CreateBr(endBB);
+    };
+    // A `FileStream` (stdlib §7.2): the runtime entries.
+    auto* fsBB = llvm::BasicBlock::Create(llvm_, "strmp.fs", currentFn_);
+    auto* notFsBB = llvm::BasicBlock::Create(llvm_, "strmp.notfs", currentFn_);
+    builder_.CreateCondBr(
+        emitIsA(obj, runtimeBuiltinDescriptorFor("FileStream")), fsBB, notFsBB);
+    builder_.SetInsertPoint(fsBB);
+    if (isSet) {
+        auto* fn = declareC("bz_filestream_set_position",
+                            llvm::Type::getVoidTy(llvm_), {ptrTy(), i64()});
+        builder_.CreateCall(fn, {obj, setVal});
+        finishArm(nullptr);
+    } else {
+        llvm::Value* v = emitFileStreamPropertyGet(obj, member);
+        if (v->getType() != valTy && v->getType()->isIntegerTy() &&
+            valTy->isIntegerTy())
+            v = builder_.CreateZExtOrTrunc(v, valTy, "strmp.fs.v");
+        finishArm(v);
+    }
+    builder_.SetInsertPoint(notFsBB);
+    // A user subclass: its override, through its vtable slot (§12.1).
+    for (const Impl& im : impls) {
+        auto* hitBB = llvm::BasicBlock::Create(llvm_, "strmp.user", currentFn_);
+        auto* missBB =
+            llvm::BasicBlock::Create(llvm_, "strmp.user.next", currentFn_);
+        builder_.CreateCondBr(emitIsA(obj, im.desc), hitBB, missBB);
+        builder_.SetInsertPoint(hitBB);
+        llvm::Value* vptr = builder_.CreateLoad(ptrTy(), obj);
+        llvm::Value* fnPtr = builder_.CreateLoad(
+            ptrTy(),
+            builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(im.slot)}),
+            isSet ? "strmp.pset" : "strmp.pget");
+        if (isSet) {
+            auto* fnTy = llvm::FunctionType::get(
+                llvm::Type::getVoidTy(llvm_), {ptrTy(), valTy}, false);
+            builder_.CreateCall(fnTy, fnPtr, {obj, setVal});
+            emitPendingCheck();  // the accessor body may throw (§23.3)
+            finishArm(nullptr);
+        } else {
+            auto* fnTy = llvm::FunctionType::get(valTy, {ptrTy()}, false);
+            llvm::Value* r = builder_.CreateCall(fnTy, fnPtr, {obj});
+            emitPendingCheck();
+            finishArm(r);
+        }
+        builder_.SetInsertPoint(missBB);
+    }
+    // None of the above. `FileStream` is the only built-in stream class and
+    // every user subclass of the program is enumerated above, so in an
+    // executable this edge is dead; a LIBRARY's access cannot see a subclass
+    // declared in a module compiled after it (#9641), and that receiver fails
+    // loudly instead of running a wrong body or inventing a value.
+    builder_.CreateCall(
+        declareC("bz_debug_assert_fail", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy()}),
+        {lowerStringLiteralConst(
+            "\"`Stream." + std::string(member) +
+                "` reached a `Stream` subclass this access does not know "
+                "(declared in a module compiled after it); its override "
+                "cannot be dispatched (implementation limit, #9641)\"",
+            false)});
+    builder_.CreateUnreachable();
+    builder_.SetInsertPoint(endBB);
+    if (isSet) return nullptr;
+    // Every arm diverged: the join has no predecessor, and the value is never
+    // observed.
+    if (results.empty()) return llvm::PoisonValue::get(valTy);
+    auto* phi = builder_.CreatePHI(valTy, static_cast<unsigned>(results.size()),
+                                   "strmp.val");
+    for (const auto& [v, bb] : results) phi->addIncoming(v, bb);
+    return phi;
+}
+
+llvm::Value* Emitter::emitStreamPropertyGet(llvm::Value* obj,
+                                            std::string_view member,
+                                            llvm::Type* valTy,
+                                            const ast::Node& at) {
+    bool ok = true;
+    return emitStreamAccessorDispatch(obj, member, valTy, nullptr, at, ok);
+}
+
+bool Emitter::emitStreamPositionSet(llvm::Value* obj, std::string_view head,
+                                    llvm::Value* pos, const ast::Node& at) {
+    if (!obj || !pos || !pos->getType()->isIntegerTy(64)) return false;
+    if (head == "FileStream") {
+        auto* fn = declareC("bz_filestream_set_position",
+                            llvm::Type::getVoidTy(llvm_), {ptrTy(), i64()});
+        builder_.CreateCall(fn, {obj, pos});
+        return true;
+    }
+    bool ok = true;
+    emitStreamAccessorDispatch(obj, "Position", i64(), pos, at, ok);
+    return ok;
 }
 
 

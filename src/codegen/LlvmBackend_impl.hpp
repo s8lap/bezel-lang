@@ -31792,6 +31792,40 @@ private:
     // absolute seek. Same shape/reason as tryLowerAtomicValueSet: the builtin
     // has no user PropertyDecl, so without this the write is silently dropped.
     bool tryLowerFileStreamPositionSet(const ast::AssignmentStmt& as);
+    // fix #9534 (stdlib §7.1 / §7.2, spec §23.3 / §17.6, v0.360): the rest of
+    // the WRITABLE `Position`'s spellings. `st.Position OP= n` (every compound
+    // operator) and `st.Position++` / `--` are a read-modify-write through the
+    // same seek the `:=` form uses, and a receiver whose static type is the
+    // abstract `Stream` dispatches to the concrete stream at run time — a
+    // `FileStream` (the runtime `bz_filestream_t`) or a user subclass's
+    // `override property Position`, through that override's vtable slot.
+    // Returns true when handled.
+    bool tryLowerStreamPositionIncrDecr(const ast::IncrementStmt& inc);
+    // A receiver whose static type is `FileStream` or `Stream` (by built-in
+    // head name), or "" for any other receiver.
+    std::string_view streamReceiverHead(const ast::Expr& recv);
+    // The §7.1 property `member` (`Position`, `Length`, `CanRead`,
+    // `CanWrite`, `CanSeek`) of a `bz_filestream_t*`; null for another name.
+    llvm::Value* emitFileStreamPropertyGet(llvm::Value* fs,
+                                           std::string_view member);
+    // Read the §7.1 property `member` of `obj`, whose static type is the
+    // abstract `Stream`: a `FileStream` arm, then one arm per user subclass
+    // that introduces the override, then a dead-edge assert. `at` locates
+    // the #9641 implementation-limit refusal (a generic `Stream` subclass).
+    llvm::Value* emitStreamPropertyGet(llvm::Value* obj,
+                                       std::string_view member,
+                                       llvm::Type* valTy, const ast::Node& at);
+    // Store `pos` (an i64) into `obj.Position`; `head` is the receiver's
+    // `streamReceiverHead`. Returns false only when the compile has failed.
+    bool emitStreamPositionSet(llvm::Value* obj, std::string_view head,
+                               llvm::Value* pos, const ast::Node& at);
+    // The shared body of the two above: a read (`setVal` null) or a store.
+    // `ok` is cleared when nothing was emitted or the compile has failed.
+    llvm::Value* emitStreamAccessorDispatch(llvm::Value* obj,
+                                            std::string_view member,
+                                            llvm::Type* valTy,
+                                            llvm::Value* setVal,
+                                            const ast::Node& at, bool& ok);
 
     // per §2.11 / §24: true when `e`'s static type is the built-in
     // `Subscription` (stdlib §2.11), or — for an inferred local bound to a

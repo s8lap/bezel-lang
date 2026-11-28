@@ -8199,23 +8199,28 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     auto* fn = declareC("bz_filestream_path", ptrTy(), {ptrTy()});
                     return builder_.CreateCall(fn, {fs}, "fs.path");
                 }
-                if (ma->member == "Length") {
-                    auto* fn = declareC("bz_filestream_length", i64(), {ptrTy()});
-                    return builder_.CreateCall(fn, {fs}, "fs.len");
-                }
-                if (ma->member == "Position") {
-                    auto* fn = declareC("bz_filestream_position", i64(), {ptrTy()});
-                    return builder_.CreateCall(fn, {fs}, "fs.pos");
-                }
-                if (ma->member == "CanRead" || ma->member == "CanWrite" ||
-                    ma->member == "CanSeek") {
-                    const char* rt = ma->member == "CanRead"  ? "bz_filestream_can_read"
-                                   : ma->member == "CanWrite" ? "bz_filestream_can_write"
-                                                              : "bz_filestream_can_seek";
-                    auto* fn = declareC(rt, i32(), {ptrTy()});
-                    llvm::Value* flag = builder_.CreateCall(fn, {fs}, "fs.can");
-                    return builder_.CreateICmpNE(flag, builder_.getInt32(0), "fs.can.b");
-                }
+                if (llvm::Value* v = emitFileStreamPropertyGet(fs, ma->member))
+                    return v;
+            }
+            // fix #9534 (stdlib §7.1, v0.360): the same §7.1 properties read
+            // through a receiver whose static type is the abstract `Stream`
+            // dispatch to the concrete stream — the runtime `FileStream` or a
+            // user subclass's override. Before this the read did not lower
+            // at all, and its `Console.WriteLine` emitted nothing (#3079).
+            if (cn == "Stream" && !tt->declaration &&
+                (ma->member == "Position" || ma->member == "Length" ||
+                 ma->member == "CanRead" || ma->member == "CanWrite" ||
+                 ma->member == "CanSeek")) {
+                llvm::Type* valTy = nullptr;
+                if (const sema::TypeRef* rt = ctx_.exprType(e))
+                    valTy = lowerTypeRef(rt);
+                if (!valTy)
+                    valTy = ma->member == "Position" || ma->member == "Length"
+                                ? static_cast<llvm::Type*>(i64())
+                                : builder_.getInt1Ty();
+                llvm::Value* obj = lowerExpr(*ma->target);
+                if (!obj) return nullptr;
+                return emitStreamPropertyGet(obj, ma->member, valTy, *ma);
             }
             // §6.4 / issue #647: Atomic<T> and AtomicInteger<T> — Value getter.
             // `atom.Value` → bz_atomic_load(atom, cell_size).
