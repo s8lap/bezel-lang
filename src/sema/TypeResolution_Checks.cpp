@@ -12196,8 +12196,11 @@ void Resolver::checkStaticInterfaceConformance() {
     for (Symbol* child : ctx_.module()->children) {
         auto* t = dynamic_cast<TypeSymbol*>(child);
         if (!t) continue;
+        // fix #9496 (§11.8, §10.5, §14.2 rule 4, v0.360): an ENUM that lists an
+        // interface with static members must supply them too.
         if (t->kind != ast::TypeDeclKind::Class &&
-            t->kind != ast::TypeDeclKind::Record)
+            t->kind != ast::TypeDeclKind::Record &&
+            t->kind != ast::TypeDeclKind::Enum)
             continue;
         // §11.8 (#1425 sub-item 1): a class conforms via a DERIVED interface
         // (`class Meters: IRich<Meters>` where `IRich<T>: INumber<T>`) —
@@ -12408,7 +12411,9 @@ void Resolver::checkStaticInterfaceConformance() {
                         Severity::Error, t->declLoc,
                         (t->kind == ast::TypeDeclKind::Record
                              ? std::string("record `")
-                             : std::string("class `")) +
+                             : t->kind == ast::TypeDeclKind::Enum
+                                   ? std::string("enum `")
+                                   : std::string("class `")) +
                         std::string(t->name) +
                         "` does not implement static interface member `" +
                         memberSpelling + "` of `" + std::string(iface->name) +
@@ -12420,7 +12425,9 @@ void Resolver::checkStaticInterfaceConformance() {
                         Severity::Error, t->declLoc,
                         (t->kind == ast::TypeDeclKind::Record
                              ? std::string("record `")
-                             : std::string("class `")) +
+                             : t->kind == ast::TypeDeclKind::Enum
+                                   ? std::string("enum `")
+                                   : std::string("class `")) +
                         std::string(t->name) + "` implements static interface "
                         "member `" + memberSpelling + "` of `" +
                         std::string(iface->name) +
