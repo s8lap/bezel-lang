@@ -26007,9 +26007,11 @@ private:
     // the body returns by name (returnedClosureLocalCaptureOwnsRef declined
     // it, e.g. a local several lambdas capture), the env keeps pointing at
     // the local after `return <local>;` handed the frame's only reference to
-    // the caller, and calls it once the caller let go. The return then takes
-    // a reference of its own (closureReturnedEnvOwned_) and the env keeps
-    // the frame's: a leak at worst, never a use-after-free. Filled by
+    // the caller, and calls it once the caller let go. The env therefore
+    // takes a reference of its own at the capture (storedCapturerTakesRef in
+    // lowerLambda), which its destructor gives back, and the `return` keeps
+    // the #4198 transfer: the frame's reference goes to the caller, the env's
+    // own keeps the local alive for the holder. Filled by
     // collectBoxCaptureLocals; INSERT-ONLY and AST-keyed, like
     // confinedCapturerLambdas_.
     std::unordered_set<const void*> storedCapturerLambdas_;
