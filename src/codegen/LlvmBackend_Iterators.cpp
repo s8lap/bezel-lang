@@ -668,6 +668,12 @@ struct OutVarSlotCollector {
     bool targetOnward = false;
     bool targetCaptured = false;
     int lambdaDepth = 0;
+    // fix #9746 (§22.3, v0.360): descend into lambda bodies as well, for
+    // Emitter::collectOverwritingArgIdents, which wants every `out`/`ref`
+    // argument in the function INCLUDING those a nested lambda passes (a
+    // lambda's `Mk(out w)` overwrites the captured `w` as surely as the
+    // body's own). False for every frame-slot reservation walk.
+    bool descendLambdas = false;
 
     // fix #5275: is `e` the bare identifier naming the tracked formal?
     bool isWriteTarget(const ast::Expr* e) const {
@@ -744,7 +750,7 @@ struct OutVarSlotCollector {
             // `isWriteTarget` correctly excludes them; nothing else in the
             // profile changes meaning inside a lambda, so `lambdaDepth` gates
             // only the capture flag.
-            if (!writeTarget) return;
+            if (!writeTarget && !descendLambdas) return;
             ++lambdaDepth;
             for (auto& st : le->stmts) stmt(st.get());
             expr(le->exprBody.get());
@@ -936,6 +942,23 @@ void Emitter::collectRefArgSites(
     OutVarSlotCollector c{unused, ptrTy()};
     c.refArgSites = &out;
     for (auto& s : body) c.stmt(s.get());
+}
+
+
+// fix #9746 (§22.3 / §27.5 / §28.9, v0.360): see the declaration. The
+// collector does not descend into a lambda body, so each lambda of
+// `lambdas` (collectAllLambdas' full-descent list) is walked on its own.
+void Emitter::collectOverwritingArgIdents(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        std::vector<const ast::IdentifierExpr*>& out) {
+    std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
+    std::vector<RefArgSite> refs;
+    OutVarSlotCollector c{unused, ptrTy()};
+    c.byRefArgs = &out;
+    c.refArgSites = &refs;
+    c.descendLambdas = true;
+    for (auto& s : body) c.stmt(s.get());
+    for (const RefArgSite& r : refs) out.push_back(r.id);
 }
 
 

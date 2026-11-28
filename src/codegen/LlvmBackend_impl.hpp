@@ -19831,6 +19831,17 @@ private:
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::vector<RefArgSite>& out);
 
+    // fix #9746 (§22.3 / §27.5 / §28.9, v0.360): every bare-identifier `out`
+    // or `ref` argument in `body`, nested lambda bodies included: each one
+    // names a variable the call can overwrite. Used by collectBoxCaptureLocals
+    // (overwritableCapturerLambdas_) and collectDefinitelyEscapingLambdas (a
+    // returned local so overwritten is not its initializer lambda). Every
+    // `ref` counts, whatever the callee does with it: over-inclusion only
+    // costs a reference the frame keeps, never a release.
+    void collectOverwritingArgIdents(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        std::vector<const ast::IdentifierExpr*>& out);
+
     // fix #5275 (§22.3 / §28.9, v0.313): the caller's verdict on a `ref`
     // argument's formal — can the callee at `callee` DISCHARGE the value the
     // caller's slot holds, and does it provably leave no alias of that value

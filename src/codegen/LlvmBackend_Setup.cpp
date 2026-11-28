@@ -63351,6 +63351,22 @@ void Emitter::collectBoxCaptureLocals(
     // a later write can release while the frame still runs — see
     // overwritableCapturerLambdas_. Run after scanAssign: a local's own
     // initializer counts only when the body assigns to that local.
+    //
+    // fix #9746 (§22.3 / §27.5 / §28.9, v0.360): or passes it as an `out` or
+    // `ref` argument. §22.3's copy-out on normal return overwrites the
+    // recipient, and a `ref` callee may write through the alias, and either
+    // write disposes the capturer the local held, exactly as `w := …` does.
+    std::unordered_set<const void*> overwrittenByArg;
+    {
+        std::vector<const ast::IdentifierExpr*> ids;
+        collectOverwritingArgIdents(body, ids);
+        for (const ast::IdentifierExpr* id : ids)
+            if (auto* loc =
+                    dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id)))
+                if (loc->decl)
+                    overwrittenByArg.insert(
+                        static_cast<const void*>(loc->decl));
+    }
     std::function<void(const ast::Stmt*)> scanOverwritable =
         [&](const ast::Stmt* s) {
         if (!s) return;
@@ -63362,7 +63378,8 @@ void Emitter::collectBoxCaptureLocals(
         {
             LocalDeclInitView v = localDeclInitView(s);
             if (v.init && dynamic_cast<const ast::LambdaExpr*>(v.init) &&
-                assignedCaptureVars_.count(static_cast<const void*>(s)))
+                (assignedCaptureVars_.count(static_cast<const void*>(s)) ||
+                 overwrittenByArg.count(static_cast<const void*>(s))))
                 overwritableCapturerLambdas_.insert(
                     static_cast<const void*>(v.init));
         }
@@ -63925,6 +63942,27 @@ void Emitter::collectDefinitelyEscapingLambdas(
         }
     };
     for (auto& s : body) scan(s.get());
+    // fix #9746 (§22.3 / §27.5 / §28.9, v0.360): an `out` or `ref` argument
+    // overwrites its local just as an assignment does (§22.3's copy-out on
+    // normal return; a `ref` callee writes through the alias), so a returned
+    // local passed that way is not known to hold its initializer lambda at
+    // the return, and that lambda's envdtor must not free the capture cell
+    // (it dies at the call while the frame still reads the cell). The walk
+    // reaches nested lambda bodies too, which the `scan` above does not.
+    {
+        std::vector<const ast::IdentifierExpr*> ids;
+        collectOverwritingArgIdents(body, ids);
+        for (const ast::IdentifierExpr* id : ids) {
+            sema::Symbol* sym = ctx_.exprSymbol(*id);
+            if (auto* loc = dynamic_cast<sema::LocalSymbol*>(sym)) {
+                if (loc->decl)
+                    reassigned.insert(static_cast<const void*>(loc->decl));
+            } else if (auto* fld = dynamic_cast<sema::FieldSymbol*>(sym)) {
+                // An implicit `this` field so passed is written once more.
+                fieldAssignCount[fld]++;
+            }
+        }
+    }
     for (const ast::Node* ld : returnedVars) {
         if (reassigned.count(static_cast<const void*>(ld))) continue;
         if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(
