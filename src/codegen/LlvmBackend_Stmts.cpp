@@ -464,6 +464,12 @@ bool Emitter::drainReceiverSourceDiesAtScopeEnd(const ast::Expr* recv) const {
 
 bool Emitter::lowerStmt(const ast::Stmt& s) {
     noteFnAtObjectStmt(s);   // #5978: see `fnAtObject_`
+    // fix #9763 (§22.4 / §27.5, v0.360): the outermost loop of this body is
+    // about to be lowered; record what its inline-`out` recipients' slots
+    // were touched by before it (see `noteOutermostLoopStart`).
+    if (loopStack_.empty() && (dynamic_cast<const ast::WhileStmt*>(&s) ||
+                               dynamic_cast<const ast::ForStmt*>(&s)))
+        noteOutermostLoopStart();
     if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
         // fix #3377 / §28.3: a `using var` is a SCOPE-BOUND consumer — §28.3
         // makes it non-movable ("cannot move out of `using var`; `using var`

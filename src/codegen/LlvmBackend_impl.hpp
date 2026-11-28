@@ -19900,24 +19900,89 @@ private:
     // other access has been emitted. Anything else keeps the per-pass (fresh)
     // mode this body had before #9742. Fail closed: a user this test does not
     // recognise declines the mode.
+    //
+    // fix #9763 (§22.4 / §27.5, v0.360): only an access that can run AFTER
+    // the capture needs the redirect, and the capture sits inside a loop
+    // while the recipient is declared outside every loop. An access emitted
+    // before the OUTERMOST loop around the capture was entered runs before
+    // that loop, so it never runs again once the cell exists: a suspend
+    // between the declaration and the loop (its spill and its resume block's
+    // restore of the slot), a read or a re-passed `out g` there, and a value
+    // record's zero-initialisation, which a state-machine body emits at the
+    // declaration (`mn.s0`), not in `entry`. Those are admitted when
+    // `noteOutermostLoopStart` recorded them as the slot's users at the
+    // outermost loop's start. Anything emitted inside that loop before the
+    // capture (a suspend or a read earlier in the pass, a `while`
+    // condition) still declines the mode. The test above still admits on
+    // its own (and is the whole test when this loop has no record).
     bool inlineOutSlotTouchedOnlyByItsDeclaration(llvm::AllocaInst* slot) const {
         if (!slot || !currentFn_ || slot->getFunction() != currentFn_)
             return false;
         const llvm::BasicBlock* entry = &currentFn_->getEntryBlock();
+        const std::unordered_set<const llvm::User*>* preLoop = nullptr;
+        std::unordered_set<const llvm::User*> preLoopLive;
+        auto snapIt = inlineOutPreLoopUsers_.find(slot);
+        auto epochIt = outerLoopEpoch_.find(currentFn_);
+        if (snapIt != inlineOutPreLoopUsers_.end() &&
+            epochIt != outerLoopEpoch_.end() && !loopStack_.empty() &&
+            snapIt->second.fn == currentFn_ &&
+            snapIt->second.epoch == epochIt->second) {
+            // A WeakVH is null once its instruction is erased, so an address
+            // a later instruction reuses is never mistaken for a pre-loop user.
+            for (const llvm::WeakVH& vh : snapIt->second.users)
+                if (const llvm::Value* v = vh)
+                    preLoopLive.insert(llvm::cast<llvm::User>(v));
+            preLoop = &preLoopLive;
+        }
+        bool onlyDeclaration = true;
+        bool onlyPreLoop = preLoop != nullptr;
         unsigned calls = 0;
         for (const llvm::User* u : slot->users()) {
             auto* inst = llvm::dyn_cast<llvm::Instruction>(u);
             if (!inst || inst->getFunction() != currentFn_) return false;
             if (inst->getParent() == entry) continue;
+            if (onlyPreLoop && !preLoop->count(u)) onlyPreLoop = false;
             auto* cb = llvm::dyn_cast<llvm::CallBase>(inst);
-            if (!cb) return false;
-            if (cb->getCalledFunction() &&
-                cb->getCalledFunction()->isIntrinsic())
-                continue;
-            if (++calls > 1) return false;
+            if (!cb) {
+                onlyDeclaration = false;
+            } else if (!(cb->getCalledFunction() &&
+                         cb->getCalledFunction()->isIntrinsic()) &&
+                       ++calls > 1) {
+                onlyDeclaration = false;
+            }
+            if (!onlyDeclaration && !onlyPreLoop) return false;
         }
         return true;
     }
+    // fix #9763 (§22.4 / §27.5, v0.360): called by `lowerStmt` before it
+    // lowers a `while` or `for` statement while no loop is open in this body,
+    // i.e. before anything of the outermost loop (its condition, its
+    // iterable) is emitted. Records, for every inline-`out` recipient slot in
+    // this body's entry block, the users the slot has at that moment, under
+    // a per-body epoch, so `inlineOutSlotTouchedOnlyByItsDeclaration` can
+    // tell an access emitted before the loop from one emitted inside it.
+    void noteOutermostLoopStart() {
+        if (!currentFn_ || !loopStack_.empty()) return;
+        const unsigned epoch = ++outerLoopEpoch_[currentFn_];
+        if (inlineOutVarSlots_.empty()) return;
+        for (llvm::Instruction& inst : currentFn_->getEntryBlock()) {
+            auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+            if (!ai || !inlineOutVarSlots_.count(ai)) continue;
+            InlineOutPreLoopUsers& snap = inlineOutPreLoopUsers_[ai];
+            snap.fn = currentFn_;
+            snap.epoch = epoch;
+            snap.users.clear();
+            for (llvm::User* u : ai->users()) snap.users.emplace_back(u);
+        }
+    }
+    struct InlineOutPreLoopUsers {
+        const llvm::Function* fn = nullptr;
+        unsigned epoch = 0;
+        std::vector<llvm::WeakVH> users;
+    };
+    std::unordered_map<const llvm::AllocaInst*, InlineOutPreLoopUsers>
+        inlineOutPreLoopUsers_;
+    std::unordered_map<const llvm::Function*, unsigned> outerLoopEpoch_;
 
     // fix #3468 / §29.2 / §29.7 (v0.286): the ONE classification of a builtin-
     // enumerable `for-in` SOURCE — the two questions `lowerIEnumerableBuiltinFor`
