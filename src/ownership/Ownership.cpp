@@ -5001,10 +5001,15 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
             // write at all.
             if (!aliasSrc && exprIsOwnedFieldRead(*lc->value))
                 aliasSrc = ctx_.exprSymbol(*lc->value);
-            if (src || aliasSrc) {
+            // fix #9722 (§21.1, §28.3.7, §28.8, v0.360): the `const` twin of
+            // `handleLocalDecl`'s #9701 element-borrow fact — `const b :=
+            // xs[0]; move b` must be rejected like the `var` spelling.
+            const bool moveBorrow = initIsMoveBorrowBinding(*lc->value);
+            if (src || aliasSrc || moveBorrow) {
                 if (sema::LocalSymbol* lsym = findLocalSymbol(*lc)) {
                     LocalOwnership lo;
                     lo.state = OwnershipState::Borrowed;
+                    lo.elementReadBorrow = moveBorrow;
                     if (src) {
                         BorrowSource bs;
                         bs.sym = src;
@@ -9484,10 +9489,13 @@ bool MethodOwnership::usingVarInitIsRecognizedBorrow(const ast::Expr& init) cons
 //           `(move a) ?? x`);
 //       (2) the operand names a LOCAL whose tracked state is BORROWED — a live
 //           borrow, so it carries no obligation to transfer;
-//       (3) that local is an ALIAS OF A VALUE SOMEONE ELSE IN THIS FRAME
-//           STILL OWNS — the pass's own `disposeAliasSource` fact, the §28.6
-//           "it is a borrow (an alias) of `X`, which still owns it" alias
-//           source. The BORROWED state ALONE is not the same thing: the pass
+//       (3) that local is an ALIAS OF A VALUE SOMEONE ELSE STILL OWNS — the
+//           pass's own `disposeAliasSource` fact (§28.6 "it is a borrow (an
+//           alias) of `X`, which still owns it": a bare local / owned field
+//           owner in this frame), OR the `elementReadBorrow` fact (#9701 /
+//           #9722: bound from an element read `coll[i]`, directly, through a
+//           `const`, or through a plain alias), whose owner is a collection
+//           projection no symbol names. The BORROWED state ALONE is not the same thing: the pass
 //           tracks a BORROWED state for several shapes that carry no
 //           obligation to transfer (a BOX-typed local, a collection-LITERAL
 //           local, a `CancellationToken`, a borrow of a plain PARAMETER), and
@@ -9548,9 +9556,11 @@ const ast::IdentifierExpr* moveMarkerBorrowOperand(
     // … whose tracked state is BORROWED …
     const LocalOwnership* st = stateOf(*id);
     if (!st || st->state != OwnershipState::Borrowed) return nullptr;
-    // … AND WHICH IS AN ALIAS OF A VALUE SOMEONE ELSE IN THIS FRAME STILL
-    //     OWNS — `disposeAliasSource`, the pass's OWN §28.6 "it is a borrow
-    //     (an alias) of `X`, which still owns it" fact (OwnershipState.hpp).
+    // … AND WHICH IS AN ALIAS OF A VALUE SOMEONE ELSE STILL OWNS —
+    //     `disposeAliasSource`, the pass's OWN §28.6 "it is a borrow (an
+    //     alias) of `X`, which still owns it" fact, or `elementReadBorrow`,
+    //     the element-read fact whose owner is a collection projection
+    //     (OwnershipState.hpp; #9701, #9722).
     //     This conjunct is what makes the rule say what §28.3.7 says. The
     //     BORROWED state ALONE is not the same thing: the pass tracks a
     //     BORROWED state for several shapes that carry no obligation to
@@ -9774,6 +9784,22 @@ bool MethodOwnership::initIsElementReadBorrow(const ast::Expr& init) const {
     if (!ix) return false;
     if (common::isBuiltinArrayRangeSliceIndex(*ix, ctx_)) return false;
     return isBorrowableOwnedSinkType(ctx_.exprType(*ix));
+}
+
+// fix #9722 (§28.3.7, §28.8, v0.360): a local bound from `init` holds a borrow
+// that `move` is not admitted on. #9701 classified only a direct element read;
+// §28.3's producers table makes a plain alias of a borrow a borrow too
+// (`var c := b;` over `var b := xs[0];` — still the collection's element), so
+// the fact propagates through a bare-identifier alias exactly as
+// `disposeAliasSource` does.
+bool MethodOwnership::initIsMoveBorrowBinding(const ast::Expr& init) {
+    if (initIsElementReadBorrow(init)) return true;
+    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+        peelForceUnwraps(&init));
+    if (!id) return false;
+    const LocalOwnership* st = lookupStateFor(*id);
+    return st && st->state == OwnershipState::Borrowed &&
+           st->elementReadBorrow;
 }
 
 void MethodOwnership::checkMoveOfBorrowAsLiteralElement(const ast::Expr& el) {
@@ -10430,7 +10456,7 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                 // fix #9701 (§28.3.7, §28.8, §28.11, v0.360): the positive
                 // element-borrow classification `move b` is rejected on.
                 states_[lsym].elementReadBorrow =
-                    initIsElementReadBorrow(*ld.initializer);
+                    initIsMoveBorrowBinding(*ld.initializer);
                 if (auto* ix = dynamic_cast<const ast::IndexExpr*>(ld.initializer.get())) {
                     if (ix->target) {
                         if (const ast::IdentifierExpr* targetId =
@@ -12954,7 +12980,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             st.disposeAliasSource =
                 (aliasSrc && aliasSrc != sym) ? aliasSrc : nullptr;
             // fix #9701: mirror for the element-read borrow classification.
-            st.elementReadBorrow = initIsElementReadBorrow(*as.value);
+            st.elementReadBorrow = initIsMoveBorrowBinding(*as.value);
             // fix #7092 (§28.3, §15.4, §28.6, v0.340): re-derive the
             // "this local's current value is an OWNED collection LITERAL"
             // fact on every reassignment — SET when the RHS is a collection

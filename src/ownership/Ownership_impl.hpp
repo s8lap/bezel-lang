@@ -3500,6 +3500,13 @@ private:
     // bound from it BORROWS from the collection. Defined in Ownership.cpp.
     bool initIsElementReadBorrow(const ast::Expr& init) const;
 
+    // fix #9722 (§28.3.7, §28.8, §28.3 *Indexer access*, v0.360): the full
+    // "a local bound from `init` holds a borrow `move` is not admitted on"
+    // classification `LocalOwnership::elementReadBorrow` records — an element
+    // read (`initIsElementReadBorrow`), or a plain alias (`var c := b;`) of a
+    // local that already carries the fact. Defined in Ownership.cpp.
+    bool initIsMoveBorrowBinding(const ast::Expr& init);
+
     // fix #9701: a `move` marker written as a COLLECTION-LITERAL ELEMENT
     // (`[move b]`) over a borrow-state local is not admitted — the literal
     // element is a transfer position (§28.3.7), and the borrow has nothing to
