@@ -19883,6 +19883,41 @@ private:
             return;
         mapSuspendLocalSlot(id, slot);
     }
+    // fix-forward #9742 (§22.3 / §22.4 / §27.5, v0.360): may a capture of the
+    // inline-`out` recipient `slot` in a STATE-MACHINE body take #9737's
+    // one-cell mode? That mode makes the cell the variable's one storage from
+    // its first pass on, so every access the body emitted BEFORE the capture
+    // site that runs again on a later pass (a re-passed `out g` / `ref g`, a
+    // read, an assignment, a suspend's spill or restore of the slot) must be
+    // carried to the cell by `redirectSlotToCellHolder` — which declines a
+    // state-machine body (its frame round-trip is not established there). An
+    // un-redirected `out g` writes the pre-boxing slot and releases the value
+    // the cell still names: heap-use-after-free in the closure.
+    //
+    // So admit the mode there only when nothing would need the redirect: the
+    // slot's users are its entry-block initialisation and the ONE call that
+    // declared it (the inline `out var` argument, outside every loop), and no
+    // other access has been emitted. Anything else keeps the per-pass (fresh)
+    // mode this body had before #9742. Fail closed: a user this test does not
+    // recognise declines the mode.
+    bool inlineOutSlotTouchedOnlyByItsDeclaration(llvm::AllocaInst* slot) const {
+        if (!slot || !currentFn_ || slot->getFunction() != currentFn_)
+            return false;
+        const llvm::BasicBlock* entry = &currentFn_->getEntryBlock();
+        unsigned calls = 0;
+        for (const llvm::User* u : slot->users()) {
+            auto* inst = llvm::dyn_cast<llvm::Instruction>(u);
+            if (!inst || inst->getFunction() != currentFn_) return false;
+            if (inst->getParent() == entry) continue;
+            auto* cb = llvm::dyn_cast<llvm::CallBase>(inst);
+            if (!cb) return false;
+            if (cb->getCalledFunction() &&
+                cb->getCalledFunction()->isIntrinsic())
+                continue;
+            if (++calls > 1) return false;
+        }
+        return true;
+    }
 
     // fix #3468 / §29.2 / §29.7 (v0.286): the ONE classification of a builtin-
     // enumerable `for-in` SOURCE — the two questions `lowerIEnumerableBuiltinFor`

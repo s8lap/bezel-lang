@@ -3379,10 +3379,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // `out g` / `ref g`) had left naming a released value. A
         // state-machine body takes it too (fix #9742): both the holder and the
         // pre-boxing slot are frame-backed there (mapCapturedOutVarSuspendLocal,
-        // buildStateMachineFrame's pre-box field), as for the declared twin.
+        // buildStateMachineFrame's pre-box field), as for the declared twin —
+        // but only while no pre-capture access needs the redirect that body
+        // declines (fix-forward #9742,
+        // inlineOutSlotTouchedOnlyByItsDeclaration).
         if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
             !localOutsideEveryLoop && !loopStack_.empty() &&
-            inlineOutVarSlots_.count(slot)) {
+            inlineOutVarSlots_.count(slot) &&
+            (!smStateStruct_ ||
+             inlineOutSlotTouchedOnlyByItsDeclaration(slot))) {
             auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
             auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
             localOutsideEveryLoop =

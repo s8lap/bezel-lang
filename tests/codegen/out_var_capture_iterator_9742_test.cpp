@@ -179,6 +179,88 @@ public class Program
 end Program;
 )BZL";
 
+
+// fix-forward #9742 rows. #9742 first let a state-machine body take #9737's
+// one-cell mode, but `redirectSlotToCellHolder` declines such a body, so an
+// access emitted BEFORE the capture site in a loop pass (a re-passed `out g`,
+// a `ref g`) kept writing the pre-boxing slot on the next pass and released
+// the value the cell still named: heap-use-after-free in the closure on
+// 178de0e68 (ASan-clean on its parent). The one-cell mode is now admitted
+// there only while the slot's sole non-entry user is its declaring call
+// (`inlineOutSlotTouchedOnlyByItsDeclaration`); otherwise the per-pass mode.
+// Expected values: each pass's closure reads the value the pass's re-pass
+// left (§22.3 copy-out, §27.5), and the read after the loop the last one.
+const char* kAsyncHeader = R"BZL(
+module M;
+import System;
+public class Program
+  public static method FreshS(out x: string, n: int) x := $"s{n}"; end FreshS;
+  public static method Bump(ref x: string) x := x + "!"; end Bump;
+  public static async method Tick(): Task<int>
+    return 1;
+  end Tick;
+  public static async method Use(n: int): Task<int>
+    var r := 0;
+)BZL";
+
+const char* kAsyncMain = R"BZL(
+  end Use;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0 ..< 200 do sum := sum + Use(i).Result; end for;
+    Console.WriteLine(sum); return 0;
+  end Main;
+end Program;
+)BZL";
+
+std::string asyncProg(const char* body) {
+    return std::string(kAsyncHeader) + body + kAsyncMain;
+}
+
+const char* kAsyncRepassOutBeforeCapture = R"BZL(
+    FreshS(out var g, n);
+    for var j in 0 ..< 3 do FreshS(out g, n + 1000 * j); var k := lambda() => g.Length; r := r + await Tick() + k(); end for;
+    return r + g.Length;
+)BZL";
+
+const char* kAsyncRefBeforeCapture = R"BZL(
+    FreshS(out var g, n);
+    for var j in 0 ..< 3 do Bump(ref g); var k := lambda() => g.Length; r := r + await Tick() + k(); end for;
+    return r + g.Length;
+)BZL";
+
+const char* kAsyncRepassOutBeforeCaptureAwaitBeforeLoop = R"BZL(
+    FreshS(out var g, n);
+    var t := await Tick();
+    for var j in 0 ..< 3 do FreshS(out g, n + 1000 * j); var k := lambda() => g.Length; r := r + t + k(); end for;
+    return r + g.Length;
+)BZL";
+
+const char* kIterHeaderRef = R"BZL(
+module M;
+import System;
+public class Program
+  public static method FreshS(out x: string, n: int) x := $"s{n}"; end FreshS;
+  public static method Bump(ref x: string) x := x + "!"; end Bump;
+  public static method Gen(n: int): IEnumerable<int>
+)BZL";
+
+std::string iterRefProg(const char* body) {
+    return std::string(kIterHeaderRef) + body + kMain;
+}
+
+const char* kIterRepassOutBeforeCapture = R"BZL(
+    FreshS(out var g, n);
+    for var j in 0 ..< 3 do FreshS(out g, n + 1000 * j); var k := lambda() => g.Length; yield return k(); end for;
+    yield return g.Length;
+)BZL";
+
+const char* kIterRefBeforeCapture = R"BZL(
+    FreshS(out var g, n);
+    for var j in 0 ..< 3 do Bump(ref g); var k := lambda() => g.Length; yield return k(); end for;
+    yield return g.Length;
+)BZL";
+
 }  // namespace
 
 // Row 1: the issue's repro. Per instance: 2 * L(n), L(m) = digits(m) + 1.
@@ -258,4 +340,31 @@ BEZEL_TEST(codegen_out_var_capture_iterator_9742,
 BEZEL_TEST(codegen_out_var_capture_iterator_9742,
            async_closure_writes_in_for_around_await_spec_22_4_27_5_30_1) {
     BEZEL_EXPECT_EQ(runOut(kAsyncClosureWritesInFor), "3470\n");
+}
+
+BEZEL_TEST(codegen_out_var_capture_iterator_9742,
+           async_out_repassed_before_capture_in_for_spec_22_3_27_5_30_1) {
+    BEZEL_EXPECT_EQ(runOut(asyncProg(kAsyncRepassOutBeforeCapture)), "4290\n");
+}
+
+BEZEL_TEST(codegen_out_var_capture_iterator_9742,
+           async_ref_before_capture_in_for_spec_22_3_27_5_30_1) {
+    BEZEL_EXPECT_EQ(runOut(asyncProg(kAsyncRefBeforeCapture)), "5160\n");
+}
+
+BEZEL_TEST(codegen_out_var_capture_iterator_9742,
+           async_out_repassed_before_capture_await_before_loop_spec_22_3_27_5_30_1) {
+    BEZEL_EXPECT_EQ(
+        runOut(asyncProg(kAsyncRepassOutBeforeCaptureAwaitBeforeLoop)),
+        "4290\n");
+}
+
+BEZEL_TEST(codegen_out_var_capture_iterator_9742,
+           iterator_out_repassed_before_capture_in_for_spec_22_3_27_5_29_3) {
+    BEZEL_EXPECT_EQ(runOut(iterRefProg(kIterRepassOutBeforeCapture)), "3690\n");
+}
+
+BEZEL_TEST(codegen_out_var_capture_iterator_9742,
+           iterator_ref_before_capture_in_for_spec_22_3_27_5_29_3) {
+    BEZEL_EXPECT_EQ(runOut(iterRefProg(kIterRefBeforeCapture)), "4560\n");
 }
