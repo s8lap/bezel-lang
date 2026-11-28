@@ -4753,6 +4753,12 @@ bool Emitter::isSerializationCall(const ast::CallExpr& call,
         if ((mn == "ToString" || mn == "Equals" || mn == "GetHashCode") &&
             common::isNoOverrideIdentityBuiltinName(rcn))
             return false;
+        // fix #9793 (§8.1, §8.3, stdlib §2.15, v0.360): `JsonSerializer`
+        // declares `ToString` only, so its `Equals` / `GetHashCode` are the
+        // Object identity defaults too and leave this handler.
+        if ((mn == "Equals" || mn == "GetHashCode") &&
+            rcn == "JsonSerializer")
+            return false;
         if (rcn == "BinarySerializer" || rcn == "BinaryDeserializer") return true;
         // §2.15: JsonSerializer / JsonDeserializer instance methods.
         if (rcn == "JsonSerializer" || rcn == "JsonDeserializer") return true;

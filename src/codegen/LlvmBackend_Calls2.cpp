@@ -6173,6 +6173,50 @@ llvm::Value* Emitter::lowerValueSemUniversalEquals(const sema::TypeRef* recvTy,
     return r;
 }
 
+// fix #9793 (§28.3.11 *Unbound owned temporaries*, §28.9, v0.360): the
+// argument of `Equals(other: Object?)` (§8.1) on a built-in handle receiver
+// that declares no override (stdlib §2.15: BinarySerializer, BinaryDeserializer,
+// JsonSerializer, JsonDeserializer; §6.1 Stopwatch / Lock) is only COMPARED by
+// identity — the comparison stores nothing and no user override exists to keep
+// it — so a FRESH owned temporary (`new BinarySerializer()`, an `owned`-returning
+// call) is dead the instant the comparison is built and owes its disposal here.
+// Before this, `d.Equals(new BinarySerializer())` leaked the temporary (144 B per
+// call under ASan). A bound local, a field or a borrow is NOT a fresh producer and
+// is left to its owner. The release is the handle's own free (never a vtable
+// dispatch: these handles have no Bezel vtable).
+void Emitter::releaseFreshHandleEqualsArg(const ast::Expr& argExpr,
+                                          llvm::Value* other) {
+    if (!other || !other->getType()->isPointerTy()) return;
+    const sema::TypeRef* at = ctx_.exprType(argExpr);
+    if (!at || at->nullable || at->kind != sema::TypeRef::Kind::Named) return;
+    bool producer = false;
+    if (dynamic_cast<const ast::NewExpr*>(&argExpr))
+        producer = true;
+    else if (auto* c = dynamic_cast<const ast::CallExpr*>(&argExpr))
+        producer = common::calleeReturnsOwned(*c, ctx_);
+    if (!producer) return;
+    if (at->declaration) return;  // a user class keeps #3480's deliberate leak
+    const std::string_view bn = builtinTypeName(at);
+    auto* voidTy = llvm::Type::getVoidTy(llvm_);
+    if (bn == "BinarySerializer" || bn == "JsonSerializer") {
+        builder_.CreateCall(declareC("bz_binser_free", voidTy, {ptrTy()}),
+                            {other});
+    } else if (bn == "BinaryDeserializer" || bn == "JsonDeserializer") {
+        builder_.CreateCall(declareC("bz_binder_free", voidTy, {ptrTy()}),
+                            {other});
+    } else if (!bn.empty() && vtablelessBuiltinReleaseIsKnown(bn)) {
+        llvm::Value* isNull = builder_.CreateICmpEQ(
+            other, llvm::ConstantPointerNull::get(ptrTy()));
+        auto* relBB = llvm::BasicBlock::Create(llvm_, "eqarg.rel", currentFn_);
+        auto* contBB = llvm::BasicBlock::Create(llvm_, "eqarg.cont", currentFn_);
+        builder_.CreateCondBr(isNull, contBB, relBB);
+        builder_.SetInsertPoint(relBB);
+        emitVtablelessBuiltinRelease(bn, other);
+        builder_.CreateBr(contBB);
+        builder_.SetInsertPoint(contBB);
+    }
+}
+
 llvm::Value* Emitter::emitUnitUniversalAnswer(std::string_view member,
                                               const ast::CallExpr& call) {
     if (member == "ToString" && call.args.empty())
@@ -15715,9 +15759,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // routed through the wild vtable-slot jump this fix
                 // excludes them from) and `.GetHashCode()` was always 0
                 // regardless of receiver.
+                // fix #9793 (§8.1, §8.3, stdlib §2.15, v0.360): JsonSerializer
+                // declares `ToString` but no `Equals` / `GetHashCode`, so those
+                // two take the same identity defaults as its three siblings
+                // (this arm lowers only those two members).
                 bool isBuiltinIdentityNoOverride =
                     common::isNoOverrideIdentityBuiltinName(
-                        residualIdentityName);
+                        residualIdentityName) ||
+                    residualIdentityName == "JsonSerializer";
                 bool isBuiltinIdentityRecv =
                     isBuiltinIdentityIterHead || isBuiltinIdentityArrayFamily ||
                     isBuiltinIdentityResidualCollection ||
@@ -15786,6 +15835,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // producer's +1 here, on the same reasoning fix #3480's
                         // value-receiver arm discharges its argument box.
                         emitBoxRelease(argMint);  // null-safe (§28.9)
+                        // fix #9793: a fresh handle temporary argument too.
+                        if (r) releaseFreshHandleEqualsArg(
+                            *call.args[0].value, other);
                         if (r) return r;
                     } else {
                         if (recv)

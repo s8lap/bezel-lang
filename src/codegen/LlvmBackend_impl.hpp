@@ -15072,6 +15072,12 @@ private:
         return r;
     }
 
+    // fix #9793 (§28.3.11 / §28.9, v0.360): discharge the +1 of a FRESH owned
+    // handle temporary passed as the argument of an identity `Equals` on a
+    // built-in handle receiver (no override can store it). See the definition.
+    void releaseFreshHandleEqualsArg(const ast::Expr& argExpr,
+                                     llvm::Value* other);
+
     bool isKnownBoxReceiverExpr(const ast::Expr* recv) {
         // Arm (a) reads `pureBoxBindings_`, which describes the body
         // `collectBoxReleaseEligible` last ran over; the same token check
