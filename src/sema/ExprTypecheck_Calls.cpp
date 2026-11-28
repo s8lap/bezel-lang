@@ -1259,6 +1259,195 @@ TypeRef* ExprTC::linqSelectorResultOf(const ast::CallExpr& ce) {
     return methodReturnResolvedType(*ms, ctx_);
 }
 
+// fix #9561 (stdlib §5.1, spec §2.19 / §14.2, v0.360): the no-selector
+// `Sum()`'s `where T: INumber<T>` bound, decided at the ELEMENT type -- ONE
+// gate read by EVERY receiver family (the concrete collection, the lazy
+// `IEnumerable<T>`, the vtable-backed `IEnumerable<T>`), so they cannot
+// disagree about which element has a sum. `true` means the call was REFUSED
+// (a diagnostic was reported, once per call). The body is the concrete-
+// collection arm's gate (#4730 / #8223 / #8285 / #8339), moved here unchanged
+// so the lazy and vtable-backed arms read it too: before #9561 they typed the
+// call `int` and codegen's accumulator built `add i32, ptr` for a class
+// element -- "Both operands to a binary operator are not of the same type!"
+// and an IR-verification abort.
+bool ExprTC::linqNoSelectorSumNotNumber(const ast::CallExpr& ce,
+                                        const TypeRef* elem) {
+    bool inumberAdmit = false;
+    // Does the element CONFORM to `INumber<Self>` at
+    // this instantiation? §14.2 rule 1 (a class or
+    // interface that LISTS it), rule 2 (a record that
+    // implements it). Recorded SEPARATELY from the
+    // admission, because a CLASS / INTERFACE
+    // conformer SATISFIES the constraint and is
+    // still not admitted — the §5.1 fold has no
+    // lowering for it (see the arm below), and the
+    // diagnostic must say WHICH of the two it is.
+    bool inumberConforms = false;
+    // Eleven §2.19 INumber conformer primitives.
+    if (elem->kind == TypeRef::Kind::Primitive &&
+        !elem->nullable &&
+        isNoSelectorAggregationElem(elem->primitive))
+        inumberAdmit = true;
+    // fix #8223 (stdlib §5.1 / §2.19, spec §14.2
+    // rule 2, v0.355): a USER RECORD that CONFORMS
+    // to `INumber<Self>` — §14.2 rule 2 admits
+    // "records ... implementing it", and §11.8 models
+    // the no-selector `Sum(): owned T` as the
+    // accumulation `acc := T.Zero(); acc := acc +
+    // el` over the CONFORMER's own static members.
+    // Codegen's #8223 arm lowers exactly that fold
+    // (the record's `Zero()` and its `operator +`,
+    // graded per position), so the gate and the
+    // lowering agree.
+    //
+    // ⚠ THE CONFORMER MUST REALLY CONFORM: the
+    // type argument must be the record ITSELF
+    // (§14.2's `IComparable<Self>` shape; §12.9:
+    // `INumber` is INVARIANT), which is what
+    // `elemConformsToSelfInterface` asks.
+    else if (elem->kind == TypeRef::Kind::Named &&
+             elem->declaration &&
+             !elem->nullable &&
+             elem->declaration->kind ==
+                 ast::TypeDeclKind::Record &&
+             linqConformsToSelfInterface(
+                 elem, ctx_.builtinInterfaceSym(
+                           "INumber"))) {
+        inumberAdmit = true;
+        inumberConforms = true;
+    }
+    // fix #8285 (stdlib §5.1, spec §3.6 rule 2 /
+    // §14.2 rule 6, v0.355): a TYPE PARAMETER in
+    // scope is decided by the parameter's OWN
+    // constraints (§14.2 rule 6: "T is a type
+    // parameter whose constraints guarantee
+    // conformance to I"), NOT by the placeholder's
+    // shape. An UNCONSTRAINED parameter guarantees
+    // nothing (`linqElemIsUnconstrainedTypeParam`),
+    // and a CONSTRAINED one whose declared clauses do
+    // not reach `INumber<P>` guarantees nothing
+    // either (`linqElemTypeParamClauseUnsatisfied`
+    // — §14.2 rule 6's own walk, the same one the
+    // §26.5.1 applicability filter reads, so the
+    // filter and this gate cannot disagree). Both
+    // are REFUSED here.
+    //
+    // A parameter whose clauses cannot be READ is
+    // UNDECIDED and the call is KEPT (the sound
+    // direction) — `linqElemTypeParamClauseUnsatisfied`
+    // reports exactly that.
+    else if (linqElemIsInScopeTypeParam(elem)) {
+        if (linqElemIsUnconstrainedTypeParam(elem))
+            inumberAdmit = false;
+        else
+            inumberAdmit =
+                !linqElemTypeParamClauseUnsatisfied(
+                    elem, "where T: INumber<T>");
+    }
+    // fix #8339 (stdlib §5.1 / §2.19, spec §14.2
+    // rules 1 and 2, v0.355): a CLASS / INTERFACE
+    // element is NOT admitted by its shape. §14.2
+    // rule 1 admits a class that lists
+    // `INumber<Self>` — the conformance question is
+    // asked and ANSWERED below — but codegen's §5.1
+    // fold has no arm for a class element (it
+    // lowers the ELEVEN §2.19 primitives and the
+    // #8223 RECORD arm), so admitting one emits the
+    // same malformed IR the refusal replaces. The
+    // refusal is the sound position.
+    else if (elem->kind == TypeRef::Kind::Named &&
+             elem->declaration &&
+             (elem->declaration->kind ==
+                  ast::TypeDeclKind::Class ||
+              elem->declaration->kind ==
+                  ast::TypeDeclKind::Interface)) {
+        inumberAdmit = false;
+        inumberConforms =
+            linqConformsToSelfInterface(
+                elem, ctx_.builtinInterfaceSym(
+                          "INumber"));
+    }
+    // Generic-parameter placeholder — the TypeRef
+    // is unresolved (no Declaration, no Kind::
+    // Primitive / Named at the level the gate
+    // would deny). Defer per §14.2.
+    else if (elem->kind == TypeRef::Kind::Error ||
+             (elem->kind == TypeRef::Kind::Named &&
+              !elem->declaration))
+        inumberAdmit = true;
+    if (!inumberAdmit) {
+        // fix #4730: report the INumber<T>
+        // constraint failure. The element spelling
+        // comes from `primitiveSpellingForDiag`
+        // for primitives (the same source the
+        // `IComparable` gate above uses) and from
+        // `declaration->name` for class/interface
+        // elements; the `nullable` flag appends
+        // `?` to the primitive spelling for
+        // `Array<int?>`. The constraint name
+        // (`INumber<T>`), stdlib §5.1 citation,
+        // and the user's offered replacement
+        // (`Sum(selector: ...)`) match the form
+        // the IComparable gate above uses.
+        std::string elemName;
+        if (elem->kind == TypeRef::Kind::Primitive) {
+            elemName =
+                primitiveSpellingForDiag(
+                    elem->primitive);
+            if (elem->nullable) elemName += "?";
+        } else if (elem->kind ==
+                       TypeRef::Kind::Named &&
+                   elem->declaration) {
+            elemName = elem->declaration->name;
+        } else if (linqElemIsInScopeTypeParam(elem)) {
+            // fix #8285: a TYPE PARAMETER element is
+            // named by its own spelling (§14.1 — "A
+            // type parameter has no qualified
+            // spelling"), so the diagnostic says
+            // `T`, not `<element>`.
+            elemName = std::string(elem->headName());
+        } else {
+            elemName = "<element>";
+        }
+        // fix #8339 / #8223: TWO messages, because
+        // TWO different facts can hold. A class /
+        // interface that does NOT list
+        // `INumber<Self>` fails the constraint
+        // (the #4730 wording, unchanged); a class /
+        // interface that DOES list it SATISFIES
+        // §14.2 rule 1 and is refused only because
+        // the §5.1 fold has no lowering for it —
+        // saying "does not conform" there would be
+        // false.
+        std::string msg =
+            std::string("Sum() requires the "
+                        "element type to satisfy "
+                        "`T: INumber<T>` "
+                        "(stdlib §5.1 / spec "
+                        "§2.19 / #4730); `") +
+            elemName + "` ";
+        if (inumberConforms)
+            msg +=
+                "DOES conform to `INumber<" +
+                elemName +
+                ">`, but the §5.1 `Sum()` fold has "
+                "no lowering for a CLASS or "
+                "INTERFACE element — it lowers the "
+                "ELEVEN §2.19 primitive conformers "
+                "and a VALUE-TYPE record conformer "
+                "(stdlib §2.19, spec §11.8). Use "
+                "Sum(selector: (" +
+                elemName + ") -> U) instead.";
+        else
+            msg += "does not conform to `INumber<" +
+                   elemName + ">`.";
+        ctx_.diagnostics().report(
+            Severity::Error, ce.span.begin, msg);
+        return true;
+    }
+    return false;
+}
+
 // fix #8691 (stdlib §5 / §2.19, spec §14.2 *Interface conformance* rules 1 and
 // 2, v0.359): does the declared type `e` conform to the builtin SELF-bounded
 // interface `ifaceSym` (`INumber<Self>`), at its OWN type arguments? ONE
@@ -16842,6 +17031,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             noSelectorTypeParamNotComparableMsg(
                                 m, srcElem->headName()));
                     }
+                    // fix #9561 (stdlib §5.1, spec §2.19 / §14.2, v0.360): the
+                    // no-selector `Sum()`'s `where T: INumber<T>` bound -- the
+                    // lazy receiver's half of the ONE gate the concrete
+                    // collection reads too. An element that is not an
+                    // `INumber<T>` conformer (a class, a nullable, `bool`...) is
+                    // refused AT THE CALL; on the base it fell to the `int`
+                    // default below and codegen's accumulator built `add i32,
+                    // ptr` -- malformed IR.
+                    else if (m == "Sum" && ce.args.empty() && srcElem &&
+                             linqNoSelectorSumNotNumber(ce, srcElem))
+                        return;
                     else if (m == "Sum" || m == "Min" || m == "Max") {
                         bool elemIsDecimal =
                             srcElem &&
@@ -17620,6 +17820,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             &ce, uTy ? uTy
                                      : (noSelTy ? noSelTy
                                                 : ctx_.primitiveTypeRef(P::Int)));
+                    }
+                    else if (m == "Sum" && ce.args.empty() && srcElem2 &&
+                             linqNoSelectorSumNotNumber(ce, srcElem2)) {
+                        // fix #9561 (stdlib §5.1, spec §2.19 / §14.2, v0.360):
+                        // the vtable-backed receiver's half of the one gate
+                        // (see `linqNoSelectorSumNotNumber`): refused at the
+                        // call, reported there.
+                        return;
                     }
                     else if (m == "Sum") {
                         // fix #4695 / stdlib §5.1 (v0.307): `Sum(): owned T`.
@@ -19256,179 +19464,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             //     %16" and an IR-verification abort (#8285).
                             bool noSelectorKeyed = false;
                             if (ce.args.empty() && elem) {
-                                bool inumberAdmit = false;
-                                // Does the element CONFORM to `INumber<Self>` at
-                                // this instantiation? §14.2 rule 1 (a class or
-                                // interface that LISTS it), rule 2 (a record that
-                                // implements it). Recorded SEPARATELY from the
-                                // admission, because a CLASS / INTERFACE
-                                // conformer SATISFIES the constraint and is
-                                // still not admitted — the §5.1 fold has no
-                                // lowering for it (see the arm below), and the
-                                // diagnostic must say WHICH of the two it is.
-                                bool inumberConforms = false;
-                                // Eleven §2.19 INumber conformer primitives.
-                                if (elem->kind == TypeRef::Kind::Primitive &&
-                                    !elem->nullable &&
-                                    isNoSelectorAggregationElem(elem->primitive))
-                                    inumberAdmit = true;
-                                // fix #8223 (stdlib §5.1 / §2.19, spec §14.2
-                                // rule 2, v0.355): a USER RECORD that CONFORMS
-                                // to `INumber<Self>` — §14.2 rule 2 admits
-                                // "records ... implementing it", and §11.8 models
-                                // the no-selector `Sum(): owned T` as the
-                                // accumulation `acc := T.Zero(); acc := acc +
-                                // el` over the CONFORMER's own static members.
-                                // Codegen's #8223 arm lowers exactly that fold
-                                // (the record's `Zero()` and its `operator +`,
-                                // graded per position), so the gate and the
-                                // lowering agree.
-                                //
-                                // ⚠ THE CONFORMER MUST REALLY CONFORM: the
-                                // type argument must be the record ITSELF
-                                // (§14.2's `IComparable<Self>` shape; §12.9:
-                                // `INumber` is INVARIANT), which is what
-                                // `elemConformsToSelfInterface` asks.
-                                else if (elem->kind == TypeRef::Kind::Named &&
-                                         elem->declaration &&
-                                         !elem->nullable &&
-                                         elem->declaration->kind ==
-                                             ast::TypeDeclKind::Record &&
-                                         elemConformsToSelfInterface(
-                                             elem, ctx_.builtinInterfaceSym(
-                                                       "INumber"))) {
-                                    inumberAdmit = true;
-                                    inumberConforms = true;
-                                }
-                                // fix #8285 (stdlib §5.1, spec §3.6 rule 2 /
-                                // §14.2 rule 6, v0.355): a TYPE PARAMETER in
-                                // scope is decided by the parameter's OWN
-                                // constraints (§14.2 rule 6: "T is a type
-                                // parameter whose constraints guarantee
-                                // conformance to I"), NOT by the placeholder's
-                                // shape. An UNCONSTRAINED parameter guarantees
-                                // nothing (`linqElemIsUnconstrainedTypeParam`),
-                                // and a CONSTRAINED one whose declared clauses do
-                                // not reach `INumber<P>` guarantees nothing
-                                // either (`linqElemTypeParamClauseUnsatisfied`
-                                // — §14.2 rule 6's own walk, the same one the
-                                // §26.5.1 applicability filter reads, so the
-                                // filter and this gate cannot disagree). Both
-                                // are REFUSED here.
-                                //
-                                // A parameter whose clauses cannot be READ is
-                                // UNDECIDED and the call is KEPT (the sound
-                                // direction) — `linqElemTypeParamClauseUnsatisfied`
-                                // reports exactly that.
-                                else if (linqElemIsInScopeTypeParam(elem)) {
-                                    if (linqElemIsUnconstrainedTypeParam(elem))
-                                        inumberAdmit = false;
-                                    else
-                                        inumberAdmit =
-                                            !linqElemTypeParamClauseUnsatisfied(
-                                                elem, "where T: INumber<T>");
-                                }
-                                // fix #8339 (stdlib §5.1 / §2.19, spec §14.2
-                                // rules 1 and 2, v0.355): a CLASS / INTERFACE
-                                // element is NOT admitted by its shape. §14.2
-                                // rule 1 admits a class that lists
-                                // `INumber<Self>` — the conformance question is
-                                // asked and ANSWERED below — but codegen's §5.1
-                                // fold has no arm for a class element (it
-                                // lowers the ELEVEN §2.19 primitives and the
-                                // #8223 RECORD arm), so admitting one emits the
-                                // same malformed IR the refusal replaces. The
-                                // refusal is the sound position.
-                                else if (elem->kind == TypeRef::Kind::Named &&
-                                         elem->declaration &&
-                                         (elem->declaration->kind ==
-                                              ast::TypeDeclKind::Class ||
-                                          elem->declaration->kind ==
-                                              ast::TypeDeclKind::Interface)) {
-                                    inumberAdmit = false;
-                                    inumberConforms =
-                                        elemConformsToSelfInterface(
-                                            elem, ctx_.builtinInterfaceSym(
-                                                      "INumber"));
-                                }
-                                // Generic-parameter placeholder — the TypeRef
-                                // is unresolved (no Declaration, no Kind::
-                                // Primitive / Named at the level the gate
-                                // would deny). Defer per §14.2.
-                                else if (elem->kind == TypeRef::Kind::Error ||
-                                         (elem->kind == TypeRef::Kind::Named &&
-                                          !elem->declaration))
-                                    inumberAdmit = true;
-                                if (m == "Sum" && !inumberAdmit) {
-                                    // fix #4730: report the INumber<T>
-                                    // constraint failure. The element spelling
-                                    // comes from `primitiveSpellingForDiag`
-                                    // for primitives (the same source the
-                                    // `IComparable` gate above uses) and from
-                                    // `declaration->name` for class/interface
-                                    // elements; the `nullable` flag appends
-                                    // `?` to the primitive spelling for
-                                    // `Array<int?>`. The constraint name
-                                    // (`INumber<T>`), stdlib §5.1 citation,
-                                    // and the user's offered replacement
-                                    // (`Sum(selector: ...)`) match the form
-                                    // the IComparable gate above uses.
-                                    std::string elemName;
-                                    if (elem->kind == TypeRef::Kind::Primitive) {
-                                        elemName =
-                                            primitiveSpellingForDiag(
-                                                elem->primitive);
-                                        if (elem->nullable) elemName += "?";
-                                    } else if (elem->kind ==
-                                                   TypeRef::Kind::Named &&
-                                               elem->declaration) {
-                                        elemName = elem->declaration->name;
-                                    } else if (linqElemIsInScopeTypeParam(elem)) {
-                                        // fix #8285: a TYPE PARAMETER element is
-                                        // named by its own spelling (§14.1 — "A
-                                        // type parameter has no qualified
-                                        // spelling"), so the diagnostic says
-                                        // `T`, not `<element>`.
-                                        elemName = std::string(elem->headName());
-                                    } else {
-                                        elemName = "<element>";
-                                    }
-                                    // fix #8339 / #8223: TWO messages, because
-                                    // TWO different facts can hold. A class /
-                                    // interface that does NOT list
-                                    // `INumber<Self>` fails the constraint
-                                    // (the #4730 wording, unchanged); a class /
-                                    // interface that DOES list it SATISFIES
-                                    // §14.2 rule 1 and is refused only because
-                                    // the §5.1 fold has no lowering for it —
-                                    // saying "does not conform" there would be
-                                    // false.
-                                    std::string msg =
-                                        std::string("Sum() requires the "
-                                                    "element type to satisfy "
-                                                    "`T: INumber<T>` "
-                                                    "(stdlib §5.1 / spec "
-                                                    "§2.19 / #4730); `") +
-                                        elemName + "` ";
-                                    if (inumberConforms)
-                                        msg +=
-                                            "DOES conform to `INumber<" +
-                                            elemName +
-                                            ">`, but the §5.1 `Sum()` fold has "
-                                            "no lowering for a CLASS or "
-                                            "INTERFACE element — it lowers the "
-                                            "ELEVEN §2.19 primitive conformers "
-                                            "and a VALUE-TYPE record conformer "
-                                            "(stdlib §2.19, spec §11.8). Use "
-                                            "Sum(selector: (" +
-                                            elemName + ") -> U) instead.";
-                                    else
-                                        msg += "does not conform to `INumber<" +
-                                               elemName + ">`.";
-                                    ctx_.diagnostics().report(
-                                        Severity::Error, ce.span.begin, msg);
+                                if (m == "Sum" &&
+                                    linqNoSelectorSumNotNumber(ce, elem))
                                     return;
-                                }
                                 // No-selector result-type keying:
                                 //   * Sum()  — INumber conformers only;
                                 //     non-INumber primitives (bool/char) and

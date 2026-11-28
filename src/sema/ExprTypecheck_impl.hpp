@@ -801,6 +801,12 @@ private:
     bool linqNoSelectorEnumNotComparable(const ast::CallExpr& ce,
                                          std::string_view m,
                                          const TypeRef* elem);
+    // fix #9561 (stdlib §5.1, spec §2.19 / §14.2, v0.360): the no-selector
+    // `Sum()`'s `where T: INumber<T>` bound at the receiver's ELEMENT type --
+    // `true` means the call was REFUSED (a diagnostic was reported). Read by
+    // the concrete, lazy and vtable-backed receiver arms alike.
+    bool linqNoSelectorSumNotNumber(const ast::CallExpr& ce,
+                                    const TypeRef* elem);
     // fix #8198 (spec §14.2 *A type parameter as the type argument* /
     // *Interface conformance* rule 6, §26.5.1, v0.355): is the §5 block's
     // `where` clause PROVABLY unsatisfied at the element type `elem` — a type
