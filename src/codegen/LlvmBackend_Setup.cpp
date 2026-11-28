@@ -35284,15 +35284,24 @@ void Emitter::armStringLocalRefcount(const void* declNode,
 // reference back).
 //
 // Declined, so today's behaviour stands (a bounded leak, never a double
-// release): a state-machine frame, a local another walk already gave a
-// scope-end release, one written after its declaration, one returned by name
-// (#4198: the return transfers the reference), one that is not captured at
-// all, and a value the slot does not own a reference of (a forwarded bind).
+// release): a local another walk already gave a scope-end release, one
+// written after its declaration, one returned by name (#4198: the return
+// transfers the reference), one that is not captured at all, and a value the
+// slot does not own a reference of (a forwarded bind).
+//
+// fix #9788 (§27.5 / §28.9 / §29.7 / §30.1, v0.360): a STATE-MACHINE frame
+// (an async or iterator method) is admitted too, as #9714 admitted it for the
+// string twin. The pre-boxing alloca is a suspend-local that round-trips the
+// frame at every await / yield, so an exit lowered before the capture site
+// reads the reference the local holds. At the capture site the escaping arm
+// of lowerLambda keeps the frame's reference in that slot itself (#9745's
+// smFrameRefInPreBox entry, which skips this pending entry) and the pending
+// entry comes off, exactly as when the env inherits the reference.
 void Emitter::armClosureLocalPendingRelease(const void* declNode,
                                             llvm::AllocaInst* slot,
                                             const ast::Expr* init,
                                             const ast::Type* declType) {
-    if (!slot || !init || disposeStack_.empty() || smStateStruct_) return;
+    if (!slot || !init || disposeStack_.empty()) return;
     if (currentFn_ != boxCaptureLocalsFn_ ||
         currentFn_ != closureReleaseEligibleFn_)
         return;

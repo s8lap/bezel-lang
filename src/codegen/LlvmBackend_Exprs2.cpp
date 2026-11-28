@@ -4620,9 +4620,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // entry stays what it was registered as: a plain release of the
             // pre-boxing slot. Boxing rebound it to read through the cell,
             // which the env may free, so it is pointed back at the slot. No
-            // entry slot is needed then. Not in a state-machine frame, whose
-            // locals that function never arms: there the #9745 entry below
-            // is the frame's release, flagged for the yield snapshot.
+            // entry slot is needed then. Not in a state-machine frame: there
+            // the #9745 entry below is the frame's release, flagged for the
+            // yield snapshot, and the pending entry the declaration armed
+            // (fix #9788) comes off with the erase below.
             if (contentIsClosure && !smStateStruct_) {
                 for (auto& scope : disposeStack_)
                     for (auto& d : scope)
