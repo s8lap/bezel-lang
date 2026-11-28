@@ -24889,6 +24889,30 @@ bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
         }
         return sawCallBorrow;
     }
+    // fix #9762 (§19 expression position, §28.3 producers table arm-meet row,
+    // §28.6, v0.360): a `case` EXPRESSION is the same K7 join as the `(if …)`
+    // conditional — "borrowed ⊓ borrowed is borrowed", a `null` / `throw` arm
+    // absorbs (K7.5) — so a `case` whose every value-carrying arm is a borrow
+    // (and at least one is a CALL borrow) stored into an owned location is the
+    // same error the conditional draws. An arm that is a BLOCK body, or one that
+    // is neither an absorbing arm, a call borrow nor a borrow read (a fresh
+    // owned arm, a mixed pair), is not classified here: a miss, never an
+    // over-reject (the mixed pair is K7.3's diagnostic).
+    if (auto* cx = dynamic_cast<const ast::CaseExpr*>(e)) {
+        bool sawCallBorrow = false;
+        for (const ast::CaseArm& arm : cx->arms) {
+            if (arm.bodyKind != ast::CaseArmBodyKind::Expression ||
+                !arm.exprBody)
+                return false;
+            if (isAbsorbingCoalesceArm(*arm.exprBody)) continue;
+            if (callResultIsAnnouncedBorrow(*arm.exprBody)) {
+                sawCallBorrow = true;
+                continue;
+            }
+            if (!ownedArgSourceIsBorrow(*arm.exprBody)) return false;
+        }
+        return sawCallBorrow;
+    }
     auto* call = dynamic_cast<const ast::CallExpr*>(e);
     if (!call || !call->callee) return false;
     // The row is keyed on the callee's DECLARED, pre-substitution return

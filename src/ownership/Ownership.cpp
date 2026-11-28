@@ -12278,6 +12278,18 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
         } else {
             checkOwnedArgSource(*as.value, as.value->span.begin);
         }
+        // fix #9762 (§28.3.4 *Producers* "Any call", §28.3.5 row 4, §28.6,
+        // §28.11, v0.360): the CALL face of the owned-slot store — `xs[0] :=
+        // sh.Get();` into an `OwningArray` slot stores a borrow the receiver
+        // still owns (MEASURED: ASan heap-use-after-free). `checkOwnedArgSource`
+        // reads only the place-read borrow forms; the call classification is
+        // `callResultIsAnnouncedBorrow`, the one the `owned` PARAMETER sink
+        // (#9683: `xs.Add(sh.Get())`) already asks, so the setter answers as
+        // `Add` does, with the same diagnostic (`reportOnce`: a pair already
+        // reported by `checkOwnedArgSource` is not reported twice).
+        // // per §28.6, §28.11
+        if (callResultIsAnnouncedBorrow(*as.value))
+            reportBorrowAtOwnedSink(as.value->span.begin);
     }
     if (const auto* id =
             dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
@@ -12702,6 +12714,42 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                         stateMatchRejected = true;
                     }
                 }
+            }
+            // fix #9762 (§28.3 *State match on reassignment* item 1, §28.3.4
+            // *Producers* "Any call", §28.3.5 row 4, §28.6, v0.360): the CALL
+            // face of the owned-state state match — `x := sh.Get();` where
+            // `x` already holds an owned value. §28.6: "A **borrow** stored
+            // into an owned location — ... or an owned-state binding
+            // (§28.3's *State match on reassignment*) — is an **error**", and
+            // a call whose declared return is a plain class or interface
+            // type is a borrow (row 4). The other-binding arm above reads
+            // only a bare identifier RHS, so a CALL (or an `(if …)` / `case`
+            // arm-meet of call borrows) was admitted: the store's
+            // drop-on-overwrite and the local's scope-end auto-drop then
+            // disposed the receiver's value (MEASURED: ASan heap-use-after-
+            // free, both `Shared<T>.Get()` and a user borrow-returning
+            // method). The classifier is `callResultIsAnnouncedBorrow`, the
+            // ONE the `owned` field and slot stores use (#9550 / #9695); a
+            // user `owned`-returning call, `.Dup()` / `.Clone()`, and a
+            // value-typed result are not classified a borrow there. The
+            // diagnostic is the §28.3.3 mixed-write wording. A rejected store
+            // never happens (#8328). // per §28.3, §28.6, v0.360
+            const auto* ols9 = dynamic_cast<const sema::LocalSymbol*>(sym);
+            // LOCALDECL-ONLY: the decl behind a REASSIGNMENT target; §21.1
+            // forbids reassigning a `const` local, so a `LocalConstDecl` is
+            // structurally unreachable here, and `isUsing` is a LocalDecl field.
+            const auto* old9 = ols9 ? dynamic_cast<const ast::LocalDecl*>(ols9->decl) : nullptr;
+            // A `using var` local is not reassignable at all (§28.10); its own
+            // diagnostic reports the store, so this arm leaves it alone.
+            if (!as.valueHasOwnedMarker && !selfRead && !moveOnlyTarget &&
+                !(old9 && old9->isUsing) &&
+                st.state == OwnershipState::Owned &&
+                callResultIsAnnouncedBorrow(*as.value)) {
+                report(Severity::Error, as.value->span.begin,
+                       enumeratorBorrowStoreMessage(std::string(id->name),
+                                                    st.state, std::string(),
+                                                    /*fieldRead=*/false));
+                stateMatchRejected = true;
             }
             // fix #7963 (§28.3.3 first half / §28.3 *State match on
             // reassignment*, v0.355): a BORROW assigned into an OWNED-STATE
@@ -17455,6 +17503,35 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                                            rhsOwnedUnmarked));
                                 break;
                             }
+                        }
+                    }
+                    // fix #9762 (§28.3 *State match on reassignment* item 1,
+                    // §28.3.5 row 4, §28.6, v0.360): the CALL face of the
+                    // owned-state state match in the LAMBDA-BODY spelling —
+                    // the twin of `handleAssignment`'s `x := sh.Get();` arm,
+                    // same classifier (`callResultIsAnnouncedBorrow`), same
+                    // gates (an Owned-state LHS that is not a `using var`, a
+                    // non-move-only target, an unmarked RHS) and the same
+                    // §28.3.3 wording. // per §28.3, §28.6, v0.360
+                    if (as->value && !as->valueHasOwnedMarker &&
+                        st.state == OwnershipState::Owned) {
+                        const auto* ols9 =
+                            dynamic_cast<const sema::LocalSymbol*>(sym);
+                        // LOCALDECL-ONLY: as above — a reassignment target is
+                        // never a `const` local (§21.1).
+                        const auto* old9 =
+                            ols9 ? dynamic_cast<const ast::LocalDecl*>(ols9->decl)
+                                 : nullptr;
+                        const char* moKind9 = nullptr;
+                        if (!(old9 && old9->isUsing) &&
+                            !common::isMoveOnlyValueType(ctx_.exprType(*tid),
+                                                         ctx_, moKind9) &&
+                            callResultIsAnnouncedBorrow(*as->value)) {
+                            report(Severity::Error, as->value->span.begin,
+                                   enumeratorBorrowStoreMessage(
+                                       std::string(tid->name), st.state,
+                                       std::string(), /*fieldRead=*/false));
+                            break;
                         }
                     }
                     // fix #7963 (§28.3.3 first half / §28.3 *State match on
