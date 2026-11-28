@@ -19,7 +19,7 @@ public class Pt
 end Pt;
 
 public class Program
-  public static method Cnt(xs: owned OwningArray<Pt>): int
+  public static method Cnt(owned xs: OwningArray<Pt>): int
     using var hold := move xs;
     return hold.Count;
   end Cnt;

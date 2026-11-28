@@ -18,11 +18,11 @@ public class Pt
 end Pt;
 
 public class Program
-  public static method Take(xs: owned OwningArray<Pt>): int
+  public static method Take(owned xs: OwningArray<Pt>): int
     using var hold := move xs;
     return hold.Count;
   end Take;
-  public static method Helper(p: owned Pt): int
+  public static method Helper(owned p: Pt): int
     var f := lambda() => Program.Take([p]);
     return f();
   end Helper;

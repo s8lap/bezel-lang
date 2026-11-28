@@ -18,7 +18,7 @@ public class Pt
 end Pt;
 
 public class Program
-  public method M(xs: owned OwningArray<Pt>): int
+  public method M(owned xs: OwningArray<Pt>): int
     using var hold := move xs;
     return hold.Count;
   end M;

@@ -19,7 +19,7 @@ end Pt;
 public class Hold
   public owned items: OwningArray<Pt>;
   public n: int;
-  public constructor(xs: owned OwningArray<Pt>) this.items := xs; this.n := 1; end constructor;
+  public constructor(owned xs: OwningArray<Pt>) this.items := xs; this.n := 1; end constructor;
 end Hold;
 
 public class Program
