@@ -21107,6 +21107,9 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
         // CG-nullable: if the formal parameter is a nullable value type (a
         // primitive, or a nullable enum — issue #364) but the argument value is
         // a plain value, wrap it.
+        // fix #9827: set below when this argument's §29.11 wrapper was minted
+        // OVER the argument value (see the `isOwnedTempArg` gate).
+        bool argWrapperMinted = false;
         if (params[idx].type) {
             sema::TypeRef* formalTy = ctx_.resolvedType(*params[idx].type);
             if (isNullableValueTy(formalTy)) {
@@ -21358,6 +21361,7 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                                            // single-consumption wrapper rather than
                                            // being drained at the call site.
                                            /*lazyArgDeferred=*/lazyArgWrapped);
+            argWrapperMinted = wrapMade;
             if (wrapMade && v && v->getType()->isPointerTy() &&
                 !disposeStack_.empty()) {
                 llvm::AllocaInst* eslot = entryAlloca(v->getType());
@@ -21481,6 +21485,18 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             // fresh owned class temporary (`f(Make())` with `Make(): owned Cell`).
             if (common::calleeReturnsOwned(*ce, ctx_)) isOwnedTempArg = true;
         }
+        // fix #9827 (§28.3 *Unbound owned temporaries*, §28.2, §29.11, v0.360):
+        // when the argument was wrapped at an `IEnumerable<T>` formal, `v` is
+        // the §29.11 WRAPPER, not the `new` instance. The wrapper was minted
+        // with `ownsSrc` (a `new` / `move` / owned-call source is no named
+        // owner), so its own slot-1 Dispose, already registered above as an
+        // `iterEnumDispose` scope-end entry (normal AND unwind edges), reclaims
+        // the source instance and its enumerator exactly once. Registering the
+        // #993 / #1019 entry below on top of it disposed the WRAPPER a second
+        // time, through the wrong vtable (`dynamicDispose` reads slot 2, which
+        // on the wrapper is MoveNext) and BEFORE the iterEnumDispose entry ran:
+        // a heap-use-after-free of the 32 B wrapper frame.
+        if (argWrapperMinted) isOwnedTempArg = false;
         if (isOwnedTempArg && !disposeStack_.empty() &&
             v->getType()->isPointerTy() &&
             !llvm::isa<llvm::ConstantPointerNull>(v)) {
