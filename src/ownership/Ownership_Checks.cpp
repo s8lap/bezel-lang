@@ -1577,6 +1577,13 @@ void MethodOwnership::recordDischargeOperandMoves(const ast::Expr& e,
 }
 
 void MethodOwnership::recordMovesIn(const ast::Expr& e) {
+    // fix #9795 (§27.5, §28.3.7, v0.360): forming a lambda whose body writes a
+    // captured local through a borrow `out` argument marks that local a borrow
+    // in the enclosing flow. See `markBorrowOutWritesOfLambda`.
+    if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
+        markBorrowOutWritesOfLambda(*lam);
+        return;
+    }
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
         if (un->op == "move") {
             // §28.8.1 (#1125): unwrap a force-unwrap `move x!` to the underlying
@@ -2046,6 +2053,11 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
                 /*absorbing=*/false, e.span.begin);
             return;
         }
+        // fix #9795 (§27.5, §28.3.7, v0.360): an IIFE's callee lambda is
+        // formed here, so its captured-`out` writes mark the enclosing flow.
+        if (auto* iife =
+                dynamic_cast<const ast::LambdaExpr*>(call->callee.get()))
+            markBorrowOutWritesOfLambda(*iife);
         recordMovesInArgs(call->args, call->callee.get(), ctx_.exprType(e));
         return;
     }
@@ -23935,7 +23947,8 @@ bool MethodOwnership::builtinOutBorrowArg(const ast::Expr* callee,
 }
 
 void MethodOwnership::markBorrowOutArgs(
-        const std::vector<ast::CallArgument>& args, const ast::Expr* callee) {
+        const std::vector<ast::CallArgument>& args, const ast::Expr* callee,
+        const ast::LambdaExpr* capturedBy) {
     std::size_t pos = 0;
     for (const auto& a : args) {
         const std::size_t at = pos++;
@@ -23948,6 +23961,12 @@ void MethodOwnership::markBorrowOutArgs(
         if (!id) continue;
         auto* ls = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
         if (!ls) continue;
+        // fix #9795: a recipient declared inside the lambda is the lambda's
+        // own local, not a capture of the enclosing method's.
+        if (capturedBy && ls->decl &&
+            ls->decl->span.begin.offset >= capturedBy->span.begin.offset &&
+            ls->decl->span.end.offset <= capturedBy->span.end.offset)
+            continue;
         const sema::TypeRef* recipTy = ls->declType;
         if (!recipTy) recipTy = ctx_.exprType(*id);
         // A value-typed element (`Dictionary<string, int>`) is a copy.
@@ -23966,6 +23985,29 @@ void MethodOwnership::markBorrowOutArgs(
         lo.state = OwnershipState::Borrowed;
         lo.elementReadBorrow = true;
         states_[ls] = lo;
+    }
+}
+
+// fix #9795 (§27.5, §28.3.7, §28.8, v0.360): see the declaration.
+void MethodOwnership::markBorrowOutWritesOfLambda(const ast::LambdaExpr& lam) {
+    std::vector<const ast::LambdaExpr*> lams;
+    collectBodyLambdasExpr(lam, lams);  // `lam` and every lambda nested in it
+    for (const ast::LambdaExpr* l : lams) {
+        auto visit = [&](const ast::CallExpr& call) {
+            markBorrowOutArgs(call.args, call.callee.get(), &lam);
+        };
+        if (l->exprBody) forEachBorrowStoreCallInExpr(*l->exprBody, visit);
+        for (const auto& top : l->stmts) {
+            if (!top) continue;
+            forEachNestedStmt(*top, [&](const ast::Stmt& cur) {
+                forEachBorrowStoreCallInStmt(cur, visit);
+                // The walker reads an `if`'s first condition only.
+                if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&cur))
+                    for (const auto& el : ifs->elifBranches)
+                        if (el.condition)
+                            forEachBorrowStoreCallInExpr(*el.condition, visit);
+            });
+        }
     }
 }
 

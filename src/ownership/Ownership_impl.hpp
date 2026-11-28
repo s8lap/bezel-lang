@@ -7341,8 +7341,26 @@ private:
     // element borrow (Borrowed, `elementReadBorrow`), so `move` of it - or of
     // an alias of it - is rejected exactly as for a direct borrow-returning
     // call. A recipient currently tracked as an owner is left untouched.
+    //
+    // fix #9795 (§27.5, §28.3.7, §28.8, v0.360): `capturedBy`, when set, limits
+    // the marking to recipients declared OUTSIDE that lambda (a capture, not
+    // the lambda's own local); the caller is
+    // `markBorrowOutWritesOfLambda`.
     void markBorrowOutArgs(const std::vector<ast::CallArgument>& args,
-                           const ast::Expr* callee);
+                           const ast::Expr* callee,
+                           const ast::LambdaExpr* capturedBy = nullptr);
+
+    // fix #9795 (§27.5, §28.3.7, §28.3.8's closure bullet, §28.8, v0.360): a
+    // lambda body that writes a captured local through a builtin borrow `out`
+    // argument (`var f := lambda() => d.TryGetValue("k", out b);`) is an
+    // assignment to the enclosing method's `b`: §27.5 gives a captured
+    // variable "one source set at every read, inside or outside the lambda: the
+    // union over every assignment to it in any of those bodies". The write's
+    // source is the receiver's element, so `b` is a borrow wherever it is read
+    // after the lambda is formed, whether or not the lambda is ever called
+    // (the union is static). Applies `markBorrowOutArgs` to every such call in
+    // `lam` and in the lambdas nested in it, at the lambda's formation.
+    void markBorrowOutWritesOfLambda(const ast::LambdaExpr& lam);
 
     // §28.3 / §28.11 (issue #860): after a call, mark each argument that is an
     // `out owned` transfer (a call-site `out owned` modifier on a method whose
