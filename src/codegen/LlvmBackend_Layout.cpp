@@ -3663,6 +3663,12 @@ llvm::StructType* Emitter::nullableValueStructTy(const sema::TypeRef* rt) {
         if (!payload) payload = i32();
         return llvm::StructType::get(llvm_, {nullablePrimHasValTy(), payload});
     }
+    // fix #9797 (stdlib §7.4 / §3.2): `TextReader?` and `Encoding?` carry the
+    // i32 value they already have as non-nullable types (the TextReader
+    // descriptor, the Encoding kind tag, fix #7001), exactly as `TextWriter?`
+    // carries its i32 descriptor.
+    if (isNullableI32BuiltinTy(rt))
+        return llvm::StructType::get(llvm_, {nullablePrimHasValTy(), i32()});
     // per §2.5–§2.6 / issue #1954: a nullable value-builtin's payload is the
     // NON-nullable builtin's lowering (DateTime/TimeSpan → i64, DateOnly/TimeOnly →
     // i32, Guid → {i64,i64}), so the leading hasValue tag distinguishes null from

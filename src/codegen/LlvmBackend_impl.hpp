@@ -8583,7 +8583,16 @@ private:
                // type, and that type has no declaration. See the predicate's
                // own declaration for why it needs its own term.
                isNullableDictEntryTy(rt) ||
-               isNullableTextWriterTy(rt);
+               isNullableTextWriterTy(rt) || isNullableI32BuiltinTy(rt);
+    }
+    // fix #9797 (stdlib §7.4 / §3.2): `TextReader?` and `Encoding?`, the
+    // nullable forms of two built-ins whose non-nullable value is already the
+    // i32 (the TextReader descriptor, the Encoding kind tag, fix #7001). A
+    // family member of isNullableValueTy, as `TextWriter?` is.
+    bool isNullableI32BuiltinTy(const sema::TypeRef* rt) {
+        return rt && rt->nullable && rt->kind == sema::TypeRef::Kind::Named &&
+               !rt->declaration &&
+               (rt->headName() == "TextReader" || rt->headName() == "Encoding");
     }
     // narrow #7792 (stdlib §2.1 / §7.4, v0.355): `TextWriter?` — the nullable
     // form of the built-in `TextWriter`, whose value is the i32 descriptor of
@@ -29936,6 +29945,12 @@ private:
         // placeholder, losing the pointer and dropping every store through a
         // narrowed `Stream?` receiver.
         if (name == "Stream") return true;
+        // fix #9797 (stdlib §7.4 / §3.2, v0.360): `TextReader` and `Encoding`
+        // are in neither registry table, so `TextReader?` / `Encoding?` read as
+        // a bare nullable TYPE PARAMETER (the #9787 twin). Named here, as
+        // `Stream` and `TextWriter` are; isNullableI32BuiltinTy gives each its
+        // nullable carrier.
+        if (name == "TextReader" || name == "Encoding") return true;
         // §31.4: a built-in exception type (Exception / a subtype). Kept local
         // because `builtinVtable_` is a live per-module map, not a duplicated
         // name list — it cannot drift from a table it does not copy.
