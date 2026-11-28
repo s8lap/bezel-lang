@@ -12110,6 +12110,15 @@ void Emitter::emitHoleOwnedTempFallback() {
 }
 
 
+void Emitter::flushHeldK8RecvTemps() {
+    if (k8RecvTemps_.empty()) return;
+    // Still inside an enclosing full expression of this function: its own
+    // boundary flushes (lowerExpr's `atBoundary`).
+    if (fullExprDepth_ != 0 && fullExprFn_ == currentFn_) return;
+    flushK8RecvTemps();
+}
+
+
 void Emitter::flushK8RecvTemps() {
     // Mirrors flushFfiExprTemps / flushAwaitedTaskTemps exactly, including the
     // two retains those document: an entry belonging to ANOTHER function is

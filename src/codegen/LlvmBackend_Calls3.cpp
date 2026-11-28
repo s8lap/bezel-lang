@@ -3516,12 +3516,58 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     // a (non-generic, closed-set) implementing class has none to name.
     const sema::TypeRef* wrapSrcTy =
         (recvTy->declaration == wrapTs) ? recvTy : nullptr;
+    // fix #9851 (spec §28.3.11 *Unbound owned temporaries*, §28.2; stdlib §5
+    // element-result table, v0.360): a temporary source is disposed "at the
+    // end of the full expression in which it is produced, after every use of
+    // it within that expression has completed" — NOT at the end of this
+    // drain. An element terminal's result is "a borrow of the element,
+    // sourced from the receiver", so in `new SGen(s).First().Length` the
+    // `.Length` read is a use of the source still to come when the drain
+    // ends. The wrapper used to own the temporary and dispose it at the
+    // drain's end (below), so the element read after it was a
+    // heap-use-after-free (MEASURED on r30-c1 under ASan: a `string` element
+    // whose only other reference was the snapshot's, released by the
+    // terminal, and a class element the source's owned field held).
+    //
+    // So the discharge moves to the K8 boundary: the source is queued on the
+    // full-expression temporary queue (`queueFreshReceiverTempK8` — the
+    // normal edge is the boundary flush, the exception edge the unwind-only
+    // entry it pushes, which also covers the wrapper's `GetEnumerator` call and
+    // the drain-fault gate, both of which route through the scope's unwind
+    // walk) and the wrapper is built NOT owning it. Where the queue cannot
+    // take it (no scope, a disposer body) the wrapper keeps the ownership —
+    // the pre-fix behaviour.
+    llvm::AllocaInst* k8SrcSlot = nullptr;
+    if (ownsSrc && !disposeStack_.empty() && !emittingDisposerBody_ &&
+        currentFn_ && src->getType()->isPointerTy() &&
+        !llvm::isa<llvm::ConstantPointerNull>(src)) {
+        queueFreshReceiverTempK8(src);
+        if (!k8RecvTemps_.empty() && k8RecvTemps_.back().fn == currentFn_) {
+            k8SrcSlot = k8RecvTemps_.back().slot;
+            ownsSrc = false;
+        }
+    }
     llvm::Value* wrapped =
         wrapUserClassAsIEnumerable(src, wrapTs, iEnumTy, ownsSrc, wrapSrcTy);
     // The wrapper DECLINES by returning its input unchanged (no
     // `GetEnumerator`, no concrete enumerator class, no vtable) — the same
     // signal `wrapPropertyArrayAsIEnumerable`'s caller reads.
-    if (!wrapped || wrapped == src) return nullptr;
+    if (!wrapped || wrapped == src) {
+        // #9851: a declined wrap consumed nothing, so the K8 queueing above is
+        // withdrawn (the receiver keeps exactly the disposal it had pre-fix);
+        // the slot store left behind is dead.
+        if (k8SrcSlot) {
+            if (!k8RecvTemps_.empty() && k8RecvTemps_.back().slot == k8SrcSlot)
+                k8RecvTemps_.pop_back();
+            for (auto& scope : disposeStack_)
+                scope.erase(std::remove_if(scope.begin(), scope.end(),
+                                           [&](const Disposal& d) {
+                                               return d.slot == k8SrcSlot;
+                                           }),
+                            scope.end());
+        }
+        return nullptr;
+    }
 
     // The wrapper's §29.11 vtable slots.
     llvm::Value* vt = builder_.CreateLoad(ptrTy(), wrapped);

@@ -27522,6 +27522,20 @@ private:
                                         const sema::TypeRef* resultTy);
     // Emit the queued reclaims at a K8 full-expression boundary.
     void flushK8RecvTemps();
+    // fix #9851 (§28.3.11 *The full expression boundary*, §21.1, v0.360): the
+    // full expression of a declaration or an assignment INCLUDES its binding
+    // store, so a value the store takes its own reference to (a `string`
+    // element borrowed from an unbound temporary source, `var s :=
+    // new SGen(v).First();`) must still be live at the store. While a
+    // statement holds the boundary for its value expression, lowerExpr's
+    // depth-0 exit of THAT expression skips the `k8RecvTemps_` flush, and the
+    // statement runs it (`flushHeldK8RecvTemps`) once its store is emitted.
+    const ast::Expr* k8HeldFullExpr_ = nullptr;
+    // The statement-end half of the hold above: flush when the statement is
+    // itself at a K8 boundary of the current function (depth 0, or the
+    // outermost statement of a nested function body), as lowerExpr's own
+    // boundary test does.
+    void flushHeldK8RecvTemps();
     // fix #5297 / §28.3 *Unbound owned temporaries* rule 1, §22.6 (v0.313):
     // defer the disposal of an unbound owned class/interface temporary parked
     // in `slot` (a pointer alloca) to the enclosing K8 full-expression

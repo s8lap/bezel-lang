@@ -598,7 +598,9 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // value-result family uses would run the receiver's destructor BEFORE the
     // rest of the expression consumed the string, which §28.3 forbids and
     // rule-corpus case s28_3_0043 pins.
-    if (!k8RecvTemps_.empty() && atBoundary)
+    // fix #9851: a declaration / assignment holding the boundary for this
+    // very expression flushes after its store (`k8HeldFullExpr_`).
+    if (!k8RecvTemps_.empty() && atBoundary && &e != k8HeldFullExpr_)
         flushK8RecvTemps();
     // fix #3421 (spec §4.7 *The unit type*, §21.1 *Variable declarations*,
     // v0.283): ONE representation for "this expression produced no lowered

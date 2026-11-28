@@ -464,6 +464,23 @@ bool Emitter::drainReceiverSourceDiesAtScopeEnd(const ast::Expr* recv) const {
 
 bool Emitter::lowerStmt(const ast::Stmt& s) {
     noteFnAtObjectStmt(s);   // #5978: see `fnAtObject_`
+    // fix #9851 (§28.3.11 *The full expression boundary*, §21.1, v0.360): a
+    // declaration's or an assignment's full expression ends AFTER its store,
+    // so the unbound temporaries its value expression queued for the K8
+    // boundary are discharged once the store has taken its own reference
+    // (see `k8HeldFullExpr_`), not when the value expression returns.
+    struct K8BoundaryHold {
+        Emitter& em;
+        const ast::Expr* saved;
+        K8BoundaryHold(Emitter& m, const ast::Expr* e)
+            : em(m), saved(m.k8HeldFullExpr_) {
+            em.k8HeldFullExpr_ = e;
+        }
+        ~K8BoundaryHold() {
+            em.k8HeldFullExpr_ = saved;
+            em.flushHeldK8RecvTemps();
+        }
+    };
     // fix #9763 (§22.4 / §27.5, v0.360): the outermost loop of this body is
     // about to be lowered; record what its inline-`out` recipients' slots
     // were touched by before it (see `noteOutermostLoopStart`).
@@ -485,8 +502,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // a string read out of a local collection holds that string for
             // its scope, so a later `return e;` can hand the copy its own
             // reference (see lowerLocalDeclHoldingRecordStrings).
-            lowerLocalDeclHoldingRecordStrings(ld, ld->initializer.get(),
-                                               ld->type.get(), ld->isUsing);
+            {
+                K8BoundaryHold k8Hold(*this, ld->initializer.get());
+                lowerLocalDeclHoldingRecordStrings(ld, ld->initializer.get(),
+                                                   ld->type.get(), ld->isUsing);
+            }
             deferredRecvScopeBoundInit_ = savedScopeBoundInit;
         }
         // #823 / §27.5: a local declared INSIDE a loop body is re-initialised
@@ -723,8 +743,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     }
     if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
         // narrow #8386: as for the `var` arm above.
-        lowerLocalDeclHoldingRecordStrings(lc, lc->value.get(), lc->type.get(),
-                                           /*isUsing=*/false);
+        {
+            K8BoundaryHold k8Hold(*this, lc->value.get());  // #9851
+            lowerLocalDeclHoldingRecordStrings(lc, lc->value.get(),
+                                               lc->type.get(),
+                                               /*isUsing=*/false);
+        }
         // #823 / §27.5: same loop-body fresh-capture handling as LocalDecl.
         if (!loopStack_.empty()) {
             auto lit = locals_.find(lc);
@@ -759,6 +783,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         return diverged_;  // CG40
     }
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
+        // fix #9851: the store is inside the assignment's full expression.
+        K8BoundaryHold k8Hold(*this, as->value.get());
         // fix #5017 (§5.1 "Nullable conversions", v0.307): the lifted
         // `S? → T?` conversion at an assignment into a nullable-VALUE slot.
         // `rhs` is a `{i8 hasValue; S}` struct and `slotTy` the `{i8; T}`
