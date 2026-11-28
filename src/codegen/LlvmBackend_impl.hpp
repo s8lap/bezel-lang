@@ -19132,6 +19132,14 @@ private:
     // collectStringReleaseEligible; a generic specialization re-lowers the
     // same nodes).
     std::unordered_set<const ast::Expr*> paramRawStoreRetainArgs_;
+    // fix #9853 (§9.7 / §27.3 / §28.9, v0.360): true only while a LAMBDA
+    // body is being scanned (lowerLambda). collectParamRawStoreRetainArgs'
+    // return arm then also marks a by-value `string` parameter (the lambda's
+    // own, or a captured method parameter) stored raw by the returned
+    // construction: a method's returned record is kept alive by its CALLER
+    // (the #4254 return convention), a closure call has no such caller-side
+    // handling.
+    bool rawStoreScanInLambda_ = false;
 
     // fix #4266 (§9.7 / §28.9): the "declare, then assign" twin of the set
     // above — a plain `var outer: P;` (NO initializer) whose SOLE

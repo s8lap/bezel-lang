@@ -56152,10 +56152,19 @@ void Emitter::collectParamRawStoreRetainArgs(
             // keyed on the DECLARED return type, which names `T` and never
             // `string`, so at `T = string` nothing keeps it. A `string`-typed
             // parameter keeps the convention and is not marked.
+            //
+            // fix #9853 (§9.7 / §27.3 / §28.9, v0.360): inside a LAMBDA body a
+            // `string` parameter (the lambda's own, or a captured method
+            // parameter) is marked too. The #4254 convention is the CALLER of
+            // a METHOD keeping a returned record's `string` argument alive; a
+            // closure call has no such handling, so the lambda's returned
+            // construction owns its own reference.
             std::vector<const ast::Expr*> out, kept;
             if (rs->value && gather(rs->value.get(), out))
                 for (const ast::Expr* a : out)
-                    if (isParamTypeParamRead(a)) kept.push_back(a);
+                    if (isParamTypeParamRead(a) ||
+                        (rawStoreScanInLambda_ && isParamStringRead(a)))
+                        kept.push_back(a);
             mark(kept);
         } else if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
             if (auto* call = dynamic_cast<const ast::CallExpr*>(es->expr.get())) {

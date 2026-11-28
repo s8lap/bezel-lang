@@ -5705,7 +5705,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // object alias set), and again AFTER it (fix #8307: the object walk
         // reads `stringBorrowAll_`, which the string walk fills).
         collectObjectStringReleaseEligible(lam.stmts);
+        // fix #9853 (§9.7 / §27.3 / §28.9, v0.360): this scan is of a LAMBDA
+        // body (see rawStoreScanInLambda_).
+        rawStoreScanInLambda_ = true;
         collectStringReleaseEligible(lam.stmts);
+        rawStoreScanInLambda_ = false;
         collectObjectStringReleaseEligible(lam.stmts);
         stringReleaseEligibleFn_ = fn;
         // fix #8599: the object collector's token — the pin that says "these
@@ -5747,7 +5751,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         ret->span = lam.exprBody->span;
         ret->value.reset(const_cast<ast::Expr*>(lam.exprBody.get()));
         synthBody.push_back(std::move(ret));
+        rawStoreScanInLambda_ = true;  // fix #9853
         collectParamRawStoreRetainArgs(synthBody);
+        rawStoreScanInLambda_ = false;
         static_cast<ast::ReturnStmt*>(synthBody[0].get())->value.release();
     }
 
