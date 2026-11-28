@@ -85,6 +85,14 @@ struct TypeRef {
     // ref (SubstArgs, an alias arm) carries it, like `aliasResolvedHead`.
     bool counterView = false;
 
+    // stdlib §5 (#9564): the LAZY sentinel minted for the result of
+    // `OrderBy` / `OrderByDescending` / `ThenBy` / `ThenByDescending` is
+    // stdlib §5's `IOrderedEnumerable<T>`; every other lazy operator mints a
+    // plain `IEnumerable<T>`. The bit is what keeps the two apart, so that
+    // `ThenBy` (declared only on `IOrderedEnumerable<T>`) is refused on a
+    // plain lazy receiver. Read by the `ThenBy` admission gate only.
+    bool orderedLazy = false;
+
     // #1462: the alias-transparent syntactic name-head of a Named TypeRef — the
     // ONE read every builtin-collection/wrapper identity check should use
     // instead of `astNode->name->parts[0]`, so a type alias resolves correctly.

@@ -16137,6 +16137,28 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         !linqOperatorCheck(colName, m, srcElem, ce.span.begin,
                                            ctx_))
                         return false;  // diagnostic reported; do not type
+                    // fix #9564 (stdlib §5 `public extension
+                    // IOrderedEnumerable<T>` declares `ThenBy` /
+                    // `ThenByDescending`, §26.5 rule 1, v0.360): the two are
+                    // declared ONLY on the ordered sequence `OrderBy` /
+                    // `OrderByDescending` / `ThenBy` return. On any other
+                    // receiver (an `Array<T>`, a plain `IEnumerable<T>`, a
+                    // `Where(...)` result) the name is no member.
+                    if ((m == "ThenBy" || m == "ThenByDescending") &&
+                        !(recvTy && (recvTy->orderedLazy ||
+                                     recvTy->headName() ==
+                                         "IOrderedEnumerable"))) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, ce.span.begin,
+                            "no member `" + std::string(m) +
+                                "` on this receiver (stdlib §5): `" +
+                                std::string(m) +
+                                "` is declared only on `IOrderedEnumerable<T>`, "
+                                "the sequence `OrderBy` / `OrderByDescending` "
+                                "returns, not on an `Array<T>` or a plain "
+                                "`IEnumerable<T>`");
+                        return false;
+                    }
                     // fix #3726 (stdlib §5 `System.Collections.Linq`, v0.286):
                     // arity-gate the lazy LINQ typing arms below. The §5 name
                     // exemption in `kBuiltinCollectionLinqOperatorNames`
@@ -16230,7 +16252,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // re-adding it would answer a question #5362 did not ask.
                     if (common::isLinqLazyPassthroughOperatorName(m) ||
                         (m == "Take" && colName != "OwningSet")) {
-                        ctx_.setExprType(&ce, makeLazyEnumerable(srcElem));
+                        auto* lazyTy = makeLazyEnumerable(srcElem);
+                        // stdlib §5 (#9564): `OrderBy`/`OrderByDescending`
+                        // return `IOrderedEnumerable<T>`.
+                        lazyTy->orderedLazy = (m == "OrderBy" ||
+                                               m == "OrderByDescending");
+                        ctx_.setExprType(&ce, lazyTy);
                         return true;
                     }
                     // fix #3763 (stdlib §5 / §5's `Reverse` naming note v0.195
@@ -16349,7 +16376,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // stdlib §5 Ordering: ThenBy/ThenByDescending preserve T,
                     // return IOrderedEnumerable<T> (same lazy sentinel).
                     if (m == "ThenBy" || m == "ThenByDescending") {
-                        ctx_.setExprType(&ce, makeLazyEnumerable(srcElem));
+                        auto* lazyTy = makeLazyEnumerable(srcElem);
+                        lazyTy->orderedLazy = true;
+                        ctx_.setExprType(&ce, lazyTy);
                         return true;
                     }
                     // stdlib §5 *OrNull: return nullable T. Use a nullable copy
