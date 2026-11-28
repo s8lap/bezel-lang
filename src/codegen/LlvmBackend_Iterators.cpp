@@ -950,7 +950,8 @@ void Emitter::collectRefArgSites(
 // `lambdas` (collectAllLambdas' full-descent list) is walked on its own.
 void Emitter::collectOverwritingArgIdents(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
-        std::vector<const ast::IdentifierExpr*>& out) {
+        std::vector<const ast::IdentifierExpr*>& out,
+        std::vector<RefArgSite>* refSitesOut) {
     std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
     std::vector<RefArgSite> refs;
     OutVarSlotCollector c{unused, ptrTy()};
@@ -958,7 +959,10 @@ void Emitter::collectOverwritingArgIdents(
     c.refArgSites = &refs;
     c.descendLambdas = true;
     for (auto& s : body) c.stmt(s.get());
-    for (const RefArgSite& r : refs) out.push_back(r.id);
+    if (refSitesOut)
+        *refSitesOut = std::move(refs);
+    else
+        for (const RefArgSite& r : refs) out.push_back(r.id);
 }
 
 

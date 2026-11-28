@@ -35384,6 +35384,15 @@ static const sema::MethodSymbol* plainBorrowAnalysisCallee(
 }
 
 
+// fix #5275 / fix-forward #9746: the callee's AST body decl, or null for an
+// imported callee (nothing can be proven about its body: refFormalWriteVerdict
+// answers NoWrite, refFormalMayWrite answers "may write"). The single AST read
+// both consumers share.
+static const ast::MethodDecl* calleeBodyDecl(const sema::MethodSymbol* ms) {
+    // SEAM-DEBT: #5275 a body walk needs the AST; an imported callee has none (pre-#5275 behavior)
+    return dynamic_cast<const ast::MethodDecl*>(ms->decl);
+}
+
 // fix #5275 (§22.3 / §28.9, v0.313): the caller's verdict on a `ref` argument's
 // formal. See the declaration in LlvmBackend_impl.hpp for the verdict's three
 // cases and why the `out` modifier is excluded (its own #5253 arm already counts
@@ -35458,8 +35467,7 @@ static RefFormalVerdict refFormalWriteVerdict(const sema::SemaContext& ctx,
     // plainBorrowAnalysisCallee's filter when ctx knows it, but has no body here
     // — nothing can be proven about its writes, so NoWrite, which is exactly the
     // pre-#5275 behavior for it.
-    // SEAM-DEBT: #5275 a body walk needs the AST; an imported callee answers NoWrite (pre-#5275 behavior)
-    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    auto* md = calleeBodyDecl(ms);
     if (!md) return RefFormalVerdict::NoWrite;
     // Abstract / interface body — §22.3's `ref` callee is a true alias of
     // whatever the runtime override does, and that override is not this body.
@@ -35476,6 +35484,28 @@ static RefFormalVerdict refFormalWriteVerdict(const sema::SemaContext& ctx,
     if (!assigned && !onward) return RefFormalVerdict::NoWrite;
     return captured ? RefFormalVerdict::WriteAliased
                     : RefFormalVerdict::WriteOwned;
+}
+
+// fix-forward #9746 (§22.3 / §27.5 / §28.9, v0.360): may the callee at `callee`
+// overwrite the `ref` formal at `index`, whatever its type? FAIL-CLOSED, the
+// inverse default of refFormalWriteVerdict (whose NoWrite means "unknown"):
+// true unless the callee is a resolved, admitted, locally compiled, non-abstract
+// method whose body neither assigns the formal, passes it onward `ref`/`out`,
+// nor captures it in a lambda (the same profile refFormalWriteVerdict reads).
+// Consumed by collectDefinitelyEscapingLambdas, where a read-only `ref` callee
+// must keep #694's capture-cell free.
+static bool refFormalMayWrite(const sema::SemaContext& ctx,
+                              const ast::Expr* callee, size_t index) {
+    const sema::MethodSymbol* ms = plainBorrowAnalysisCallee(ctx, callee);
+    if (!ms || index >= ms->params.size()) return true;
+    auto* ps = dynamic_cast<const sema::ParameterSymbol*>(ms->params[index]);
+    if (!ps || ps->modifier != "ref") return true;
+    auto* md = calleeBodyDecl(ms);
+    if (!md || md->bodyKind == ast::MethodBodyKind::Abstract) return true;
+    bool assigned = false, onward = false, captured = false;
+    profileRefFormalWrites(ctx, ps, md->stmts, md->exprBody.get(),
+                           assigned, onward, captured);
+    return assigned || onward || captured;
 }
 
 // fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): a non-nullable `string` PARAMETER
@@ -63949,9 +63979,18 @@ void Emitter::collectDefinitelyEscapingLambdas(
     // the return, and that lambda's envdtor must not free the capture cell
     // (it dies at the call while the frame still reads the cell). The walk
     // reaches nested lambda bodies too, which the `scan` above does not.
+    // fix-forward: a `ref` argument is an overwrite only per the callee's
+    // write verdict; the earlier "every `ref` counts" dropped #694's cell-free
+    // for a read-only `ref` callee (a leaked capture cell per call).
     {
         std::vector<const ast::IdentifierExpr*> ids;
-        collectOverwritingArgIdents(body, ids);
+        // A `ref` argument counts only when the callee may write it (a callee
+        // proven read-only keeps #694's cell-free); `out` always counts.
+        std::vector<RefArgSite> refSites;
+        collectOverwritingArgIdents(body, ids, &refSites);
+        for (const RefArgSite& site : refSites)
+            if (refFormalMayWrite(ctx_, site.callee, site.index))
+                ids.push_back(site.id);
         for (const ast::IdentifierExpr* id : ids) {
             sema::Symbol* sym = ctx_.exprSymbol(*id);
             if (auto* loc = dynamic_cast<sema::LocalSymbol*>(sym)) {

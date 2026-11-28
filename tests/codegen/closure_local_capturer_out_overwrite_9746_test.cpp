@@ -361,3 +361,17 @@ BEZEL_TEST(closure_local_capturer_out_overwrite_9746,
         "    var x := r() + w() + a;\n"
         "    return lambda() => x;\n"), "1900\n");
 }
+
+// fix-forward #9746 (review probe y03). A `ref` callee that only READS its
+// formal does not overwrite `w`, so the returned `w` is still its initializer
+// lambda and #694's envdtor cell-free of `r`'s capture cell stays armed (§27.5,
+// §28.9). Red when every `ref` argument counts as an overwrite (8-byte cell
+// leaked per call). Sum: (0+1+2+3)*50 + 2*200 = 700.
+BEZEL_TEST(closure_local_capturer_out_overwrite_9746,
+           ref_callee_only_reads_returned_capturer_frees_cell_spec_27_5) {
+    expectClean(syncProgram(
+        "    var r := lambda() => n + 1;\n"
+        "    var w := lambda() => r() + 1;\n"
+        "    Program.Rk(ref w);\n"
+        "    return w;\n"), "700\n");
+}

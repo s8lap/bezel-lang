@@ -19846,11 +19846,15 @@ private:
     // names a variable the call can overwrite. Used by collectBoxCaptureLocals
     // (overwritableCapturerLambdas_) and collectDefinitelyEscapingLambdas (a
     // returned local so overwritten is not its initializer lambda). Every
-    // `ref` counts, whatever the callee does with it: over-inclusion only
-    // costs a reference the frame keeps, never a release.
+    // `ref` counts by default (fail-closed for the first consumer: an extra
+    // reference the frame keeps, never a release). With `refSitesOut` non-null
+    // the `ref` arguments are returned there instead, with callee and index,
+    // so the caller can apply the callee's write verdict: for the #694
+    // consumer over-inclusion is NOT free, it drops the capture-cell free.
     void collectOverwritingArgIdents(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
-        std::vector<const ast::IdentifierExpr*>& out);
+        std::vector<const ast::IdentifierExpr*>& out,
+        std::vector<RefArgSite>* refSitesOut = nullptr);
 
     // fix #5275 (§22.3 / §28.9, v0.313): the caller's verdict on a `ref`
     // argument's formal — can the callee at `callee` DISCHARGE the value the
