@@ -15251,9 +15251,12 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         if (!d.cellRelease) continue;
         llvm::Value* cell =
             loadCaptureCellHolder(d.slot, "cell.rc.ptr");
+        // fix #9848: the cell owns a written `string` content - the last drop
+        // gives it back.
         builder_.CreateCall(
-            declareC("bz_cell_release", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy()}),
+            declareC(d.cellReleaseString ? "bz_cell_release_string"
+                                         : "bz_cell_release",
+                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
             {cell});
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), d.slot);
     }

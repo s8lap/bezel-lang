@@ -7854,7 +7854,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         // where a null field is rebound to the pre-boxing
                         // storage's address, which is not a cell. Without
                         // this, an enumeration abandoned by `break` leaked
-                        // the cell of every captured, written local.
+                        // the cell of every captured, written local. fix
+                        // #9848: a `cellReleaseString` holder (a subset of
+                        // `cellRelease`) rides the same action, and Dispose
+                        // drops it with `bz_cell_release_string`.
                         if (d.cellRelease) {
                             auto* alloca =
                                 llvm::dyn_cast_or_null<llvm::AllocaInst>(d.slot);

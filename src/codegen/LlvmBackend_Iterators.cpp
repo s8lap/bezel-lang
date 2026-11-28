@@ -3816,8 +3816,12 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                                 stateStructTy, self, ac.frameField);
                             llvm::Value* cell =
                                 builder_.CreateLoad(ptrTy(), fptr, "cell.held");
+                            // fix #9848: a cell that owns its written `string`
+                            // content gives it back with the last drop.
                             builder_.CreateCall(
-                                declareC("bz_cell_release",
+                                declareC(ac.disposal.cellReleaseString
+                                             ? "bz_cell_release_string"
+                                             : "bz_cell_release",
                                          llvm::Type::getVoidTy(llvm_),
                                          {ptrTy()}),
                                 {cell});

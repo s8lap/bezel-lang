@@ -2766,6 +2766,15 @@ private:
     // lambda nested within it. The locals capture loop in `lowerLambda` has no
     // early `continue`, so every captured local reaches the decision.
     std::unordered_set<const void*> refcountedCellDecls_;
+    // fix #9848 (§27.5 / §28.9, v0.360): the counted cells (a subset of
+    // `refcountedCellDecls_`) of a WRITTEN `string` local that ONE escaping
+    // env captures. Its content changes under the writes, so no holder gave
+    // the cell a reference of its own to take back: the cell owns the one
+    // reference to the current value, and `bz_cell_release_string` (the
+    // frame's drop and every envdtor's) releases it when the LAST holder lets
+    // go. Insert-only and keyed like `refcountedCellDecls_`, so a nested
+    // lambda that captures the cell onward reads the same verdict.
+    std::unordered_set<const void*> cellOwnsContentDecls_;
     std::unordered_set<const void*> cellRefcountDeclined_;
     // fix #8463 (§27.5 / §28.9 / §28.14, v0.359): the CELL HOLDERS whose
     // capture cell is RECLAIMED BY COUNTING rather than by a scope-end free.
@@ -3854,6 +3863,12 @@ private:
         // `consumeLastLambdaCapturedCells` / LlvmBackend_Stmts.cpp exclusion
         // lists beside them.
         bool cellRelease = false;
+        // fix #9848 (§27.5 / §28.9, v0.360): the `cellRelease` above for a cell
+        // whose WRITTEN `string` content the cell owns (`cellOwnsContentDecls_`):
+        // the release that drops the last cell reference also releases that
+        // string, so the frame's drop gives the content back only when no env
+        // is left to read it. Valid only with `cellRelease`.
+        bool cellReleaseString = false;
         // fix #4165 (§27.5/§28.9, stdlib §4.8, v0.295): parallel to
         // `dictEntryKeyRelease` (LlvmBackend_Setup.cpp) but for a
         // string-keyed `DictionaryEntry<string,V>` local captured by a
@@ -4666,6 +4681,8 @@ private:
         // fix #9822: CellRelease drops the frame's counted reference on the
         // capture cell whose holder lives in frame field `frameField`
         // (Disposal::cellRelease), null-safe, and nulls the field.
+        // fix #9848: with `disposal.cellReleaseString` the drop is
+        // `bz_cell_release_string` (the cell owns its written `string`).
         enum class Kind { Disposal, EnumFrame, Finally, FrameRef, CellRelease };
         Kind kind;
         // Kind::Disposal — the decl node (to rebind the restored alloca slot in

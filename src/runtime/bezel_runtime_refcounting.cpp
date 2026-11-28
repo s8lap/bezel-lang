@@ -1424,3 +1424,30 @@ extern "C" void bz_cell_release(void* cell) {
     }
     free(cell);
 }
+
+// fix #9848 (§27.5 / §28.9, v0.360): `bz_cell_release` for a cell whose
+// CONTENT is a non-null `string` the cell itself owns one reference to: the
+// variable is WRITTEN, so what the cell holds at the end is not what any one
+// holder took at the capture. §27.5 makes every env and the declaring frame
+// holders of the variable, and §28.9 gives the content back when its LAST
+// holder lets go, so the content goes with the cell: the call that drops the
+// last cell reference releases the string it holds, then frees the cell.
+// Every holder (the declaring frame's scope end, each env's envdtor) calls
+// this one, so which of them is last is a runtime fact.
+extern "C" void bz_cell_release_string(void* cell) {
+    if (!cell) return;
+    {
+        std::lock_guard<std::mutex> lk(g_cell_rc_mtx);
+        auto it = g_cell_rc.find(cell);
+        if (it != g_cell_rc.end()) {
+            if (it->second == BZ_CELL_TOMBSTONE)
+                bz_refcount_overrelease_fail("capture cell");
+            if (--it->second > 0) return;
+            bz_cell_tombstone_record(cell);
+        }
+        // Not in the table: no env ever retained it, the frame is the sole
+        // holder.
+    }
+    bz_string_release(*static_cast<void**>(cell));
+    free(cell);
+}

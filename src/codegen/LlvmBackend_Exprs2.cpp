@@ -2042,6 +2042,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // cannot introduce a double free; the worst arithmetic error is a
         // surviving leak. Disjoint from `freeCellInEnvdtor` by construction.
         bool                   retainCellInEnv = false;
+        // fix #9848 (§27.5 / §28.9, v0.360): with `retainCellInEnv`, the cell
+        // owns its WRITTEN `string` content (`cellOwnsContentDecls_`): the
+        // envdtor does not release the content, its cell drop is
+        // `bz_cell_release_string`, which releases it when this env is the
+        // last holder.
+        bool                   cellOwnsContent = false;
         // fix #6721 (§9.4, v0.340, *The receiver value is fixed at the call*):
         // non-null when this is the `this` capture of a COPYABLE value-kind
         // receiver (a record, or a choice that is not owning-classified). The
@@ -5230,7 +5236,39 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         if (armed) {
             // (1) — in every body, declaring or not.
             ce.retainCellInEnv = true;
+            const bool firstArming = !refcountedCellDecls_.count(dkey);
             refcountedCellDecls_.insert(dkey);
+            // fix #9848 (§27.5 / §28.9, v0.360): a WRITTEN `string` local that
+            // one escaping env captures. The base handed the frame's
+            // reference to that env (the envdtor released the cell's CURRENT
+            // content), so an env the frame outlives - a field holder
+            // overwritten, a callback replacing it - released the string the
+            // frame went on to read and write: "§28.9: a runtime-managed
+            // reference is released exactly once, when its last holder lets
+            // go". The cell already counts its holders (the frame and each
+            // env), so the content goes with the cell: it owns the one
+            // reference to the current value (each write releases the value
+            // it displaces), the env's release and the frame's both go
+            // through `bz_cell_release_string`, and the LAST one out gives
+            // the content back. Declined, so the base stands: an env whose
+            // content release is already withheld (several envs sharing the
+            // cell, #2706, which leaks the final value), a local returned by
+            // name (#4198), a loop variable, a pattern or catch binding, a
+            // closure or box content, an inline-`out` recipient.
+            if (firstArming && inDeclaringFrame &&
+                currentFn_ == boxCaptureLocalsFn_ && !isForVar &&
+                !isPatternBinding && !(declSym && declSym->isCatchBinding) &&
+                !ce.suppressContentRcInEnvdtor && !ce.releaseBoxInEnvdtor &&
+                !ce.closureContent && isStringTypeRefNonNull(ce.semaTy) &&
+                assignedCaptureVars_.count(dkey) &&
+                !capturedLocalReturnedByName(dkey, ce.semaTy) &&
+                !inlineOutVarSlots_.count(slot) &&
+                dynamic_cast<const ast::PropertyDecl*>(decl) == nullptr)
+                cellOwnsContentDecls_.insert(dkey);
+            if (cellOwnsContentDecls_.count(dkey)) {
+                ce.cellOwnsContent = true;
+                ce.suppressContentRcInEnvdtor = true;
+            }
             // fix #8463 (§27.5 / §28.9, v0.359): mark the CELL HOLDER, so
             // `emitDisposals` SKIPS the scope-end free for this cell: its
             // reclaim is the counted RELEASE (the `Disposal::cellRelease`
@@ -5271,6 +5309,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 if (!alreadyRegistered) {
                     Disposal dcr{newSlot, nullptr};
                     dcr.cellRelease = true;
+                    dcr.cellReleaseString = ce.cellOwnsContent;
                     disposeStack_[ownerIdx].push_back(dcr);
                 }
             }
@@ -7458,8 +7497,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // are preconditions this classification excludes.
                 if (ce.retainCellInEnv)
                     builder_.CreateCall(
-                        declareC("bz_cell_release", llvm::Type::getVoidTy(llvm_),
-                                 {ptrTy()}),
+                        declareC(ce.cellOwnsContent ? "bz_cell_release_string"
+                                                    : "bz_cell_release",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                         {cell});
                 if (ce.freeCellInEnvdtor) {
                     // fix #4210 (§27.5 / §28.9, v0.298): store the freed cell
