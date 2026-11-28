@@ -171,3 +171,102 @@ BEZEL_TEST(ownership_move_borrowed_call_result_9711,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_TRUE(r.stdoutText.find("19900") != std::string::npos);
 }
+
+// ---------------------------------------------------------------------------
+// fix-forward #9711: OWNED builtin call results. Stdlib §9.6 (v0.360) declares
+// `public method ToCharArray(): owned Array<char>;` and §7.1
+// `public method ReadAll(): owned Array<byte>;` — the result is a fresh owner,
+// so `move b` is §28.3.7's sanctioned transfer. The first #9711 fix classified
+// a builtin call a borrow by SUBTRACTING two incomplete owned lists from
+// `producerState == Borrowed`, so every owned builtin missing from those lists
+// was rejected with a false "`b` is a borrow" diagnostic. Each row is looped
+// 200x so a double disposal (or a leak, under the forced-ASan leg) would show.
+// RED on the refuted fix (8c62e6894, rebased 6b8dd4812): rejected.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void expectRanAndPrinted(const JitResult& r, const char* needle) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_TRUE(r.stdoutText.find(needle) != std::string::npos);
+}
+
+std::string loopProgram(const char* imports, const char* body) {
+    return std::string("module M; import System;") + imports +
+           "\n"
+           "public class Program\n"
+           "  public static method Main(): int\n"
+           "    var sum := 0;\n"
+           "    for var i in 0..<200 do\n" +
+           body +
+           "    end;\n"
+           "    Console.WriteLine(sum);\n"
+           "    return 0;\n"
+           "  end Main;\n"
+           "end Program;\n";
+}
+
+}  // namespace
+
+// ROW 5 — the review's program (stdlib §9.6 `ToCharArray(): owned
+// Array<char>`). RED on the refuted fix: "`b` is a borrow".
+BEZEL_TEST(ownership_move_borrowed_call_result_9711,
+           move_of_owned_builtin_tochararray_result_is_accepted_spec_28_3_7) {
+    expectRanAndPrinted(
+        runAotChecked(loopProgram(
+            "",
+            "      var s := \"abc\";\n"
+            "      var b := s.ToCharArray();\n"
+            "      using var y := move b;\n"
+            "      sum += y.Count;\n")),
+        "600");
+}
+
+// ROW 6 — the REASSIGNMENT arm: `b := s.ToCharArray()` after a move re-binds
+// `b` to a fresh owner, and the second `move b` is a transfer again.
+// RED on the refuted fix: both moves rejected.
+BEZEL_TEST(ownership_move_borrowed_call_result_9711,
+           move_of_owned_builtin_tochararray_reassigned_is_accepted_spec_28_3_7) {
+    expectRanAndPrinted(
+        runAotChecked(loopProgram(
+            "",
+            "      var s := \"abc\";\n"
+            "      var b := s.ToCharArray();\n"
+            "      using var y := move b;\n"
+            "      b := s.ToCharArray();\n"
+            "      using var z := move b;\n"
+            "      sum += y.Count + z.Count;\n")),
+        "1200");
+}
+
+// ROW 7 — the `?.` spelling (`string?` receiver): still the same owned
+// production, now `Array<char>?`. RED on the refuted fix.
+BEZEL_TEST(ownership_move_borrowed_call_result_9711,
+           move_of_owned_builtin_nullcond_tochararray_is_accepted_spec_28_3_7) {
+    expectRanAndPrinted(
+        runAotChecked(loopProgram(
+            "",
+            "      var s: string? := \"abcd\";\n"
+            "      var b := s?.ToCharArray();\n"
+            "      using var y := move b;\n"
+            "      sum += y!.Count;\n")),
+        "800");
+}
+
+// ROW 8 — a second owned builtin outside both owned lists: stdlib §7.1
+// `Stream.ReadAll(): owned Array<byte>` (over `/dev/null`, so the array is
+// empty and the count is the loop's own). RED on the refuted fix.
+BEZEL_TEST(ownership_move_borrowed_call_result_9711,
+           move_of_owned_builtin_stream_readall_is_accepted_spec_28_3_7) {
+    expectRanAndPrinted(
+        runAotChecked(loopProgram(
+            " import System.IO;",
+            "      using var fs := new FileStream(\"/dev/null\", FileMode.Open, "
+            "FileAccess.Read);\n"
+            "      var b := fs.ReadAll();\n"
+            "      using var y := move b;\n"
+            "      sum += 1 + y.Count;\n")),
+        "200");
+}
