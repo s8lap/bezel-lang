@@ -2742,6 +2742,57 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
     return groups;
 }
 
+// fix #9563 (stdlib §5, spec §28.3 *Exception-path discharge*, §28.9, v0.360):
+// see the declaration. A materializing drain (`materializeVtableIEnumerableToArray`,
+// `materializeUserEnumerableToArray`) holds three things no scope's unwind list
+// knows about: the half-built snapshot array, the per-consumption enumerator
+// (or the §29.11 wrapper that owns it) and, for a temporary receiver, the
+// source. The ordinary post-call gate (`emitPendingCheck`) unwinds the ENCLOSING
+// scopes only, so a throw from `MoveNext` / `Current` left all three — MEASURED
+// on r30-c1: 38400 B in 800 allocations over 200 throwing `Count()`s.
+//
+// The test is `emitPendingCheck`'s own (in flight, and — inside a disposer
+// body — new to that body), so a drain reached with an exception already
+// propagating does not free a live snapshot. The disposals run through §29.11
+// vtable slot 1, the SAME call the normal end of the drain makes, and the
+// array's free releases each retained `string` element (the +1 the drain took
+// with `emitStringRetain`) exactly once. Nothing else can see the array: it is
+// not yet wrapped in a lazy source, so there is no second owner.
+void Emitter::emitMaterializeDrainFaultCheck(
+        llvm::Value* arr, bool strElems,
+        const std::vector<llvm::Value*>& slot1Objs) {
+    llvm::Value* exc = builder_.CreateLoad(ptrTy(), emitExcSlot(), "drain.exc");
+    llvm::Value* pending = builder_.CreateICmpNE(
+        exc, llvm::ConstantPointerNull::get(ptrTy()));
+    if (llvm::Value* entryExc = disposerEntryExcHere())
+        pending = builder_.CreateAnd(pending,
+                                     builder_.CreateICmpNE(exc, entryExc));
+    auto* cleanBB = llvm::BasicBlock::Create(llvm_, "drain.fault", currentFn_);
+    auto* contBB = llvm::BasicBlock::Create(llvm_, "drain.cont", currentFn_);
+    builder_.CreateCondBr(pending, cleanBB, contBB);
+
+    builder_.SetInsertPoint(cleanBB);
+    llvm::Value* nullp = llvm::ConstantPointerNull::get(ptrTy());
+    builder_.CreateCall(
+        declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy(), ptrTy()}),
+        {arr, strElems ? static_cast<llvm::Value*>(stringElementReleaseThunk())
+                       : nullp});
+    auto* dispTy =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_), {ptrTy()}, false);
+    for (llvm::Value* obj : slot1Objs) {
+        llvm::Value* vt = builder_.CreateLoad(ptrTy(), obj);
+        llvm::Value* slot = builder_.CreateGEP(ptrTy(), vt, {builder_.getInt32(1)});
+        llvm::Value* fn = builder_.CreateLoad(ptrTy(), slot);
+        builder_.CreateCall(dispTy, fn, {obj});
+    }
+    builder_.CreateBr(contBB);
+
+    builder_.SetInsertPoint(contBB);
+    // Route the fault outward (the cleanup above left it in the slot).
+    emitPendingCheck();
+}
+
 // issue #995 / stdlib §5 / §29.11: materialize a VTABLE-BACKED `IEnumerable<T>`
 // receiver (interface-typed local/param, or a yield-method result) into a fresh
 // owned `Array<T>` (a bz_array_t* of element bytes) by driving the iterator
@@ -2842,11 +2893,29 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
     llvm::Value* moved = builder_.CreateCall(moveNextTy, mnFn, {en}, "mat.moved");
     // §29.2/§31 (#630): MoveNext runs the iterator body; an exception thrown
     // there sets bz$exc and returns false. Surface it (the standard post-call
-    // gate) instead of silently ending the drain. The enumerator/source are not
-    // yet registered on the disposeStack_ here, but emitPendingCheck unwinds to
-    // the enclosing handler; the small temporary leak on a thrown exception is
-    // acceptable (no double-free) and matches the lazy-terminal materialize path.
-    emitPendingCheck();
+    // gate) instead of silently ending the drain.
+    //
+    // fix #9563 (spec §28.3 *Exception-path discharge*, §28.9, v0.360): the
+    // snapshot buffer, the per-consumption enumerator and a temporary source
+    // are owned by THIS drain and are on no scope's unwind list, so the
+    // gate gives them back itself before it routes the fault outward. A
+    // named source is disposed at its own scope end and is left alone.
+    std::vector<llvm::Value*> drainOwned{en};
+    bool matSourceIsNamed = false;
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&recvExpr)) {
+        sema::Symbol* sym = ctx_.exprSymbol(*id);
+        matSourceIsNamed = dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
+                           dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr;
+    } else if (dynamic_cast<const ast::MemberAccessExpr*>(&recvExpr)) {
+        matSourceIsNamed = true;
+    }
+    if (!matSourceIsNamed) drainOwned.push_back(srcObj);
+    const sema::TypeRef* matStrElem = resolveTypeParamRef(elemRef);
+    const bool matStrElems =
+        matStrElem && matStrElem->kind == sema::TypeRef::Kind::Primitive &&
+        matStrElem->primitive == sema::PrimitiveType::String &&
+        elemTy->isPointerTy();
+    emitMaterializeDrainFaultCheck(arr, matStrElems, drainOwned);
     builder_.CreateCondBr(moved, bodyBB, endBB);
 
     builder_.SetInsertPoint(bodyBB);
@@ -2854,6 +2923,9 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
     llvm::Value* curSlot = builder_.CreateGEP(ptrTy(), vt2, {builder_.getInt32(3)});
     llvm::Value* curFn = builder_.CreateLoad(ptrTy(), curSlot);
     llvm::Value* curVal = builder_.CreateCall(currentTy, curFn, {en}, "mat.cur");
+    // fix #9563: `Current` may raise too (a getter that throws) — gate it
+    // BEFORE the element is retained / appended, as the user-class drain does.
+    emitMaterializeDrainFaultCheck(arr, matStrElems, drainOwned);
     // fix #2738 / §28.3 / §29.2 (v0.282): for a non-nullable string element,
     // the iterator's `yield return <+1 producer>` mints a fresh +1 reference
     // that the §29.2 row 3 enumerator-doesn't-dispose assumption relied on the
@@ -3405,13 +3477,23 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     // §29.2 / §31 (#630): MoveNext runs the enumerator's body; an exception
     // thrown there sets bz$exc and returns false — surface it (the standard
     // post-call gate) instead of silently ending the drain.
-    emitPendingCheck();
+    //
+    // fix #9563 (spec §28.3 *Exception-path discharge*, §28.9, v0.360): the
+    // snapshot buffer and the wrapper (which owns the enumerator and, when
+    // `ownsSrc`, the source) are owned by this drain and are on no scope's
+    // unwind list, so the gate gives them back before it routes the fault.
+    const sema::TypeRef* ueStrElem = resolveTypeParamRef(elem);
+    const bool ueStrElems =
+        ueStrElem && ueStrElem->kind == sema::TypeRef::Kind::Primitive &&
+        ueStrElem->primitive == sema::PrimitiveType::String &&
+        elemTy->isPointerTy();
+    emitMaterializeDrainFaultCheck(arr, ueStrElems, {wrapped});
     builder_.CreateCondBr(moved, bodyBB, endBB);
 
     builder_.SetInsertPoint(bodyBB);
     llvm::Value* curVal =
         builder_.CreateCall(currentTy, currentFn, {wrapped}, "ue.cur");
-    emitPendingCheck();
+    emitMaterializeDrainFaultCheck(arr, ueStrElems, {wrapped});
     // The §28.11 string-element take — the same one the vtable-backed drain
     // takes (see the header's "THE STRING ELEMENT" note).
     const sema::TypeRef* strRef = resolveTypeParamRef(elem);

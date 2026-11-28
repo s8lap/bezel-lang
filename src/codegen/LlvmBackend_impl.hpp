@@ -31209,6 +31209,19 @@ private:
     llvm::Value* materializeVtableIEnumerableToArray(const ast::Expr& recvExpr,
                                                      sema::TypeRef*& elemRef);
 
+    // fix #9563 (stdlib §5, spec §28.3 *Exception-path discharge*, §28.9,
+    // v0.360): the exception-edge gate of a materializing drain's MoveNext /
+    // Current. When the call RAISED (the same "in flight, and new to this
+    // disposer body" test `emitPendingCheck` applies), the half-built snapshot
+    // `arr` is freed (releasing each retained `string` element when
+    // `strElems`) and every object in `slot1Objs` is disposed through its
+    // §29.11 vtable slot 1, in order; the fault is then routed outward by the
+    // ordinary `emitPendingCheck`. A call that did not raise falls through
+    // untouched.
+    void emitMaterializeDrainFaultCheck(
+        llvm::Value* arr, bool strElems,
+        const std::vector<llvm::Value*>& slot1Objs);
+
     // fix #9491 (stdlib §5 / §4.12 / §29.11, v0.360): materialize a USER
     // class or interface that IMPLEMENTS `IEnumerable<T>` into a fresh owned
     // `Array<T>` (a bz_array_t* of element bytes), so the §5 operators take
