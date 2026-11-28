@@ -310,128 +310,58 @@ BEZEL_TEST(choice_payload_holders_9719,
 // report.
 // ===========================================================================
 
-// Row 12 — `return w.sh` out of a method whose local `w` holds the fresh
-// choice (the review's min_uaf_return).
+// Rows 12-21 folded into ONE row (the ten copy-out shapes, each on every one
+// of the 200 passes): each shape alone passes on r30-c1 (it only leaked), so
+// ten separate rows were ten base-green controls; they are one row now.
+//  (a) `return w.sh` out of a method whose local holds the fresh choice;
+//  (b) `a.Add(w.sh)` into a local array read after the loop;
+//  (c) `K.Keep := w.sh` (a class property keeps the copy);
+//  (d) the copy goes through a local first (`var t := w.sh; K.Keep := t`);
+//  (e) a record of a record (`K.Keep := o.rw.sh`);
+//  (f) the copy is a constructor argument of a stored record
+//      (`K.KeepRW := new RW(w.sh, 2)`);
+//  (g) `K.Lst.Add(w.sh)`: a holder's array keeps every pass's copy;
+//  (h) the record local comes from a FACTORY returning the fresh construction;
+//  (i) DECLARE, THEN ASSIGN (`var w: RW; w := new RW(..)`);
+//  (j) a COPY of the whole record (`var w2 := w; K.Keep := w2.sh`).
+// Expected stdout: K.Keep and K.KeepRW.sh name the last pass's "p199" (4),
+// then (a) + (b) + (g) each sum 690 ("p" + i lengths over 200 passes) = 2070.
 BEZEL_TEST(choice_payload_holders_9719,
-           fresh_choice_field_returned_out_of_record_local_spec_35_4) {
+           fresh_choice_field_copy_out_shapes_survive_record_spec_35_4) {
     auto r = runAotCheckedLenient(withSink(
-        "  public static method Mk(i: int): Shape "
+        "  public static method MkS(i: int): Shape "
         "    var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
         "    return w.sh; "
-        "  end Mk; ",
-        "      var t := Mk(i); "
-        "      total := total + Nm(t).Length; ",
-        ""));
-    didNotCrash(r, 0, "690\n");
-}
-
-// Row 13 — `a.Add(w.sh)` into a local array read after the loop (the
-// review's min_uaf_array).
-BEZEL_TEST(choice_payload_holders_9719,
-           fresh_choice_field_added_to_local_array_spec_35_4) {
-    auto r = runAotCheckedLenient(withSink(
-        "",
-        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
-        "      a.Add(w.sh); ",
-        "    for var s in a do total := total + Nm(s).Length; end; ",
-        "    var a := new Array<Shape>(); "));
-    didNotCrash(r, 0, "690\n");
-}
-
-// Row 14 — `K.Keep := w.sh`: a class property keeps the copy past the pass.
-BEZEL_TEST(choice_payload_holders_9719,
-           fresh_choice_field_stored_in_property_spec_35_4) {
-    auto r = runAotCheckedLenient(withSink(
-        "",
-        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
-        "      K.Keep := w.sh; ",
-        "    total := Nm(K.Keep).Length; "));
-    didNotCrash(r, 0, "4\n");
-}
-
-// Row 15 — the copy goes through a local first: `var t := w.sh; K.Keep := t`.
-BEZEL_TEST(choice_payload_holders_9719,
-           fresh_choice_field_copied_to_local_then_stored_spec_35_4) {
-    auto r = runAotCheckedLenient(withSink(
-        "",
-        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
-        "      var t := w.sh; "
-        "      K.Keep := t; ",
-        "    total := Nm(K.Keep).Length; "));
-    didNotCrash(r, 0, "4\n");
-}
-
-// Row 16 — a record of a record: `K.Keep := o.rw.sh`.
-BEZEL_TEST(choice_payload_holders_9719,
-           fresh_choice_field_of_nested_record_stored_spec_35_4) {
-    auto r = runAotCheckedLenient(withSink(
-        "",
-        "      var o := new RO(new RW(Shape.Named(\"p\" + i.ToString()), 1), 2); "
-        "      K.Keep := o.rw.sh; ",
-        "    total := Nm(K.Keep).Length; "));
-    didNotCrash(r, 0, "4\n");
-}
-
-// Row 17 — the copy is a constructor argument of a record the holder keeps:
-// `K.KeepRW := new RW(w.sh, 2)`.
-BEZEL_TEST(choice_payload_holders_9719,
-           fresh_choice_field_into_stored_record_spec_35_4) {
-    auto r = runAotCheckedLenient(withSink(
-        "",
-        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
-        "      K.KeepRW := new RW(w.sh, 2); ",
-        "    total := Nm(K.KeepRW.sh).Length; "));
-    didNotCrash(r, 0, "4\n");
-}
-
-// Row 18 — `K.Lst.Add(w.sh)`: a holder's array keeps every pass's copy.
-BEZEL_TEST(choice_payload_holders_9719,
-           fresh_choice_field_added_to_holder_array_spec_35_4) {
-    auto r = runAotCheckedLenient(withSink(
-        "",
-        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
-        "      K.Lst.Add(w.sh); ",
-        "    for var s in K.Lst do total := total + Nm(s).Length; end; "));
-    didNotCrash(r, 0, "690\n");
-}
-
-// Row 19 — the record local comes from a FACTORY whose body returns the fresh
-// construction (`Mk(i): RW => new RW(Shape.Named(..), 1)`): the caller's
-// local is choice-dependent through the factory proof, and `K.Keep := w.sh`
-// keeps a copy past the pass.
-BEZEL_TEST(choice_payload_holders_9719,
-           factory_record_local_choice_field_stored_spec_35_4) {
-    auto r = runAotCheckedLenient(withSink(
-        "  public static method Mk(i: int): RW "
+        "  end MkS; "
+        "  public static method MkR(i: int): RW "
         "    => new RW(Shape.Named(\"p\" + i.ToString()), 1); ",
-        "      var w := Mk(i); "
-        "      K.Keep := w.sh; ",
-        "    total := Nm(K.Keep).Length; "));
-    didNotCrash(r, 0, "4\n");
-}
-
-// Row 20 — DECLARE, THEN ASSIGN (`var w: RW; w := new RW(..)`): the
-// assignment's proof is choice-dependent too.
-BEZEL_TEST(choice_payload_holders_9719,
-           declare_then_assign_record_local_choice_field_stored_spec_35_4) {
-    auto r = runAotCheckedLenient(withSink(
-        "",
-        "      var w: RW; "
-        "      w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
-        "      K.Keep := w.sh; ",
-        "    total := Nm(K.Keep).Length; "));
-    didNotCrash(r, 0, "4\n");
-}
-
-// Row 21 — a COPY of the whole record (`var w2 := w; K.Keep := w2.sh`): the
-// bare read of `w` is itself a use that can carry the choice out.
-BEZEL_TEST(choice_payload_holders_9719,
-           record_local_copy_choice_field_stored_spec_35_4) {
-    auto r = runAotCheckedLenient(withSink(
-        "",
-        "      var w := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
-        "      var w2 := w; "
-        "      K.Keep := w2.sh; ",
-        "    total := Nm(K.Keep).Length; "));
-    didNotCrash(r, 0, "4\n");
+        "      var t1 := MkS(i); "
+        "      total := total + Nm(t1).Length; "
+        "      var w2 := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      a.Add(w2.sh); "
+        "      var w3 := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      K.Keep := w3.sh; "
+        "      var w4 := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      var t4 := w4.sh; "
+        "      K.Keep := t4; "
+        "      var o5 := new RO(new RW(Shape.Named(\"p\" + i.ToString()), 1), 2); "
+        "      K.Keep := o5.rw.sh; "
+        "      var w6 := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      K.KeepRW := new RW(w6.sh, 2); "
+        "      var w7 := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      K.Lst.Add(w7.sh); "
+        "      var w8 := MkR(i); "
+        "      K.Keep := w8.sh; "
+        "      var w9: RW; "
+        "      w9 := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      K.Keep := w9.sh; "
+        "      var w10 := new RW(Shape.Named(\"p\" + i.ToString()), 1); "
+        "      var w10b := w10; "
+        "      K.Keep := w10b.sh; ",
+        "    for var s in a do total := total + Nm(s).Length; end; "
+        "    for var s in K.Lst do total := total + Nm(s).Length; end; "
+        "    Console.WriteLine(Nm(K.Keep).Length); "
+        "    Console.WriteLine(Nm(K.KeepRW.sh).Length); ",
+        "    var a := new Array<Shape>(); "));
+    didNotCrash(r, 0, "4\n4\n2070\n");
 }
