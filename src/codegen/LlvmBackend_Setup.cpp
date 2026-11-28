@@ -32326,6 +32326,48 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             }
         }
     }
+    // fix #9831 (stdlib §3.2, spec §28.9, v0.360): `Encoding.GetString(bytes)`
+    // mints a FRESH +1 managed string (tryLowerEncodingCall's 1-arg arm ->
+    // bz_encoding_*_get_string -> rc := 1), so the producer predicate must
+    // recognise it or the consumer takes the BORROW reading and the minted
+    // string leaks (200x loop: 6400 B). The receiver is the literal singleton
+    // `Encoding.UTF8|UTF16|UTF32|ASCII` or any Encoding-typed VALUE (a local,
+    // parameter, field), and the `?.` spelling (`e?.GetString(b)` on an
+    // `Encoding?`) runs the same `.` twin on its non-null path, so it is the
+    // same producer. The receiver gate is the one tryLowerEncodingCall uses,
+    // so the two decisions stay in lockstep (#7028 / #8126).
+    if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
+        if (call->args.size() == 1 && call->callee &&
+            !calleeResolvedBySema(*call, ctx_)) {
+            const ast::Expr* recv = nullptr;
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                    call->callee.get())) {
+                if (ma->member == "GetString") recv = ma->target.get();
+            } else if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
+                           call->callee.get())) {
+                if (ncm->member == "GetString" && ncm->typeArgs.empty())
+                    recv = ncm->target.get();
+            }
+            if (recv) {
+                bool isEncoding = false;
+                if (auto* lit = dynamic_cast<const ast::MemberAccessExpr*>(recv)) {
+                    if (auto* clsId = dynamic_cast<const ast::IdentifierExpr*>(
+                            lit->target.get())) {
+                        isEncoding = clsId->name == "Encoding" &&
+                                     (lit->member == "UTF8" ||
+                                      lit->member == "UTF16" ||
+                                      lit->member == "UTF32" ||
+                                      lit->member == "ASCII") &&
+                                     sema::receiverMayReachBuiltinStaticArm(
+                                         ctx_.exprSymbol(*clsId));
+                    }
+                }
+                if (!isEncoding)
+                    isEncoding = sema::isStdlibEncodingType(ctx_.exprType(*recv));
+                if (isEncoding) return true;  // tryLowerEncodingCall -> initStringRc -> rc=1
+            }
+        }
+    }
     // fix #9260 (stdlib §7.4 / §2.1 / §4.6 / §28.3 / §28.9, v0.359): the
     // built-in `TextReader.ReadLine(): string?` is a +1 string PRODUCER — the
     // §7.4 sibling of the `ReadToEnd` arm above.
