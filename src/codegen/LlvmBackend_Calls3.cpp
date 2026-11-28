@@ -3019,6 +3019,13 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
         // A field/property read (`this.seq`, `obj.seq`) is owned by the object,
         // not this expression — do not dispose it here.
         sourceIsNamed = true;
+    } else if (isOrderedBorrowCallResult(recvExpr)) {
+        // fix #9801 (§28.3 *Calls mint for the mint-announcing families*
+        // clause 2 and announcement table row 4, v0.360): a call whose
+        // declared return is the plain `IOrderedEnumerable<T>` is a
+        // receiver-(parameter-)sourced BORROW, never an owned frame, so this
+        // expression owes it no dispose — the receiver's storage does.
+        sourceIsNamed = true;
     }
     if (!sourceIsNamed) {
         llvm::Value* svt = builder_.CreateLoad(ptrTy(), srcObj);
@@ -3030,6 +3037,28 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
         builder_.CreateCall(dispTy, sFn, {srcObj});
     }
     return arr;
+}
+
+// fix #9801 (§28.3 *Calls mint for the mint-announcing families* clause 2 and
+// announcement table row 4, v0.360): is `e` a call of a user method whose
+// declared, unmarked return type is the declaration-less `IOrderedEnumerable<T>`?
+// That derived interface stays outside the head set at every declared-type-keyed
+// boundary, so the call is row 4 (an instance or extension callee returns a
+// receiver-sourced borrow) and the caller owes the result no dispose. An
+// `owned IOrderedEnumerable<T>` return is row 1 and is the caller's to dispose.
+bool Emitter::isOrderedBorrowCallResult(const ast::Expr& e) {
+    const ast::Expr* x = &e;
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(x))
+        x = pb->operand.get();
+    auto* call = dynamic_cast<const ast::CallExpr*>(x);
+    if (!call || !call->callee) return false;
+    auto* ms = dynamic_cast<sema::MethodSymbol*>(
+        ctx_.exprSymbol(*call->callee));
+    // A STATIC callee has no receiver to source a borrow from (row 4 rejects it
+    // at the declaration), so its result keeps the caller-disposed treatment.
+    if (!ms || isStaticMethod(ms) || sema::methodReturnsOwned(*ms, ctx_))
+        return false;
+    return isNamedOrderedEnumerableType(sema::methodReturnResolvedType(*ms, ctx_));
 }
 
 // fix #9376 (stdlib §4.8 / §4.9, spec §28.9, v0.360): is `e` a storage place

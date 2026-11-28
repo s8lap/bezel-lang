@@ -15283,6 +15283,9 @@ private:
     llvm::GlobalVariable* orderedSnapshotVtable(const sema::TypeRef* iOrdTy);
     // fix #9781: the declaration-less builtin `IOrderedEnumerable<T>`.
     bool isNamedOrderedEnumerableType(const sema::TypeRef* t);
+    // fix #9801: a call of a user method with an unmarked `IOrderedEnumerable<T>`
+    // return (§28.3 row 4: a receiver-sourced borrow, never an owned frame).
+    bool isOrderedBorrowCallResult(const ast::Expr& e);
 
     // fix #3450 (§28.11; stdlib §4.11, v0.283): the element disposer an OWNING
     // enumerator wrap installs in its slot-1 `bz_array_free`, and the cache-key
