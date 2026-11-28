@@ -118,6 +118,10 @@ struct RefArgSite {
     const ast::IdentifierExpr* id = nullptr;
     const ast::Expr* callee = nullptr;
     size_t index = 0;
+    // fix #9769 (§22.3, v0.360): the explicit-receiver spelling `this.F` of a
+    // `ref` argument; `id` is null then. Only collectOverwritingArgIdents
+    // produces such a site, and only for its own consumer.
+    const ast::MemberAccessExpr* thisField = nullptr;
 };
 
 // fix #5275 (§22.3 / §28.9, v0.313): the caller's write-analysis verdict for a
@@ -19907,7 +19911,8 @@ private:
     void collectOverwritingArgIdents(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::vector<const ast::IdentifierExpr*>& out,
-        std::vector<RefArgSite>* refSitesOut = nullptr);
+        std::vector<RefArgSite>* refSitesOut = nullptr,
+        std::vector<const ast::MemberAccessExpr*>* thisFieldsOut = nullptr);
 
     // fix #5275 (§22.3 / §28.9, v0.313): the caller's verdict on a `ref`
     // argument's formal — can the callee at `callee` DISCHARGE the value the

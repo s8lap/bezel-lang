@@ -64060,10 +64060,19 @@ void Emitter::collectDefinitelyEscapingLambdas(
         // A `ref` argument counts only when the callee may write it (a callee
         // proven read-only keeps #694's cell-free); `out` always counts.
         std::vector<RefArgSite> refSites;
-        collectOverwritingArgIdents(body, ids, &refSites);
-        for (const RefArgSite& site : refSites)
-            if (refFormalMayWrite(ctx_, site.callee, site.index))
-                ids.push_back(site.id);
+        std::vector<const ast::MemberAccessExpr*> thisFields;
+        collectOverwritingArgIdents(body, ids, &refSites, &thisFields);
+        for (const RefArgSite& site : refSites) {
+            if (!refFormalMayWrite(ctx_, site.callee, site.index)) continue;
+            if (site.id) ids.push_back(site.id);
+            else thisFields.push_back(site.thisField);
+        }
+        // fix #9769 (§22.3 / §27.5 / §28.9, v0.360): `out this.F` /
+        // `ref this.F` writes the same field as the implicit `F` below.
+        for (const ast::MemberAccessExpr* ma : thisFields)
+            if (auto* fld = dynamic_cast<sema::FieldSymbol*>(
+                    ctx_.exprSymbol(*ma)))
+                fieldAssignCount[fld]++;
         for (const ast::IdentifierExpr* id : ids) {
             sema::Symbol* sym = ctx_.exprSymbol(*id);
             if (auto* loc = dynamic_cast<sema::LocalSymbol*>(sym)) {

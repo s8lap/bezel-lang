@@ -637,6 +637,11 @@ struct OutVarSlotCollector {
     // carrying the callee and positional index so the caller-side analysis can
     // consult the CALLEE's body (see RefArgSite). Null everywhere else.
     std::vector<RefArgSite>* refArgSites = nullptr;
+    // fix #9769 (§22.3, v0.360): `out this.F` arguments (explicit-receiver
+    // spelling of an implicit-this field); `ref this.F` goes to refArgSites
+    // with a null `id`. Both null except for collectOverwritingArgIdents.
+    std::vector<const ast::MemberAccessExpr*>* thisFieldOutArgs = nullptr;
+    bool collectThisFieldRef = false;
     // fix #5275 (§22.3 / §28.9, v0.313): WRITE-PROFILE mode. With `scanCtx` and
     // `writeTarget` both set, this collector no longer gathers recipients — it
     // profiles the ONE tracked `ref`/`out` formal `writeTarget` over `stmts`,
@@ -702,6 +707,25 @@ struct OutVarSlotCollector {
             if (isWriteTarget(a.value.get()) &&
                 (a.modifier == "ref" || a.modifier == "out"))
                 targetOnward = true;
+            // fix #9769: `out this.F` / `ref this.F` name the same field as
+            // the bare `F`.
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                    a.value.get())) {
+                auto* rid = dynamic_cast<const ast::IdentifierExpr*>(
+                    ma->target.get());
+                if (rid && rid->name == "this") {
+                    if (thisFieldOutArgs && a.modifier == "out")
+                        thisFieldOutArgs->push_back(ma);
+                    if (collectThisFieldRef && refArgSites &&
+                        a.modifier == "ref") {
+                        RefArgSite site;
+                        site.callee = callee;
+                        site.index = i;
+                        site.thisField = ma;
+                        refArgSites->push_back(site);
+                    }
+                }
+            }
             if (refArgSites && a.modifier == "ref")
                 if (auto* id =
                         dynamic_cast<const ast::IdentifierExpr*>(a.value.get()))
@@ -951,18 +975,23 @@ void Emitter::collectRefArgSites(
 void Emitter::collectOverwritingArgIdents(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::vector<const ast::IdentifierExpr*>& out,
-        std::vector<RefArgSite>* refSitesOut) {
+        std::vector<RefArgSite>* refSitesOut,
+        std::vector<const ast::MemberAccessExpr*>* thisFieldsOut) {
     std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
     std::vector<RefArgSite> refs;
     OutVarSlotCollector c{unused, ptrTy()};
     c.byRefArgs = &out;
     c.refArgSites = &refs;
+    c.thisFieldOutArgs = thisFieldsOut;
+    c.collectThisFieldRef = thisFieldsOut != nullptr;
     c.descendLambdas = true;
     for (auto& s : body) c.stmt(s.get());
     if (refSitesOut)
         *refSitesOut = std::move(refs);
     else
-        for (const RefArgSite& r : refs) out.push_back(r.id);
+        for (const RefArgSite& r : refs)
+            if (r.id) out.push_back(r.id);
+            else if (thisFieldsOut) thisFieldsOut->push_back(r.thisField);
 }
 
 
