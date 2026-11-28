@@ -47406,6 +47406,17 @@ struct ClosureEscapeWalker {
     // so the post-walk override arms the local through
     // `closureEscapingScopeEndRelease_` rather than `closureReleaseEligible_`.
     bool storedIntoSharedRefSlot_ = false;
+    // fix #9143 / #9757 (§28.9 / §27.5, v0.360): set when the bare target
+    // was stored, outside any lambda, into a function-typed INSTANCE field
+    // or auto-property of a class (`h.F := target;`,
+    // storeTargetTakesReference). `lowerClosureFieldStore` retains a
+    // borrowed right-hand side, so the field owns a reference of its own
+    // and gives it back when it is overwritten or its holder is disposed;
+    // the local's own reference is still the local's to release at its
+    // scope end. Kept separate from storedIntoSharedRefSlot_ (whose other
+    // readers ask a different question). See the post-walk arm in
+    // collectClosureReleaseEligible.
+    bool storedIntoClassFieldSlot_ = false;
     // True while the walk is inside one of the two reference-taking escape
     // sites named above.
     bool inReferenceTakingSite_ = false;
@@ -49758,8 +49769,11 @@ struct ClosureEscapeWalker {
                 const bool savedSite = inReferenceTakingSite_;
                 if (as->op == ":=" && as->target && as->value &&
                     isTargetIdent(as->value.get()) &&
-                    storeTargetTakesReference(*as->target))
+                    storeTargetTakesReference(*as->target)) {
                     inReferenceTakingSite_ = true;
+                    // fix #9143 / #9757: see storedIntoClassFieldSlot_.
+                    if (!inLambda) storedIntoClassFieldSlot_ = true;
+                }
                 // fix #8723 / #8747: see closureLocalAssignTakesReference.
                 if (closureLocalAssignTakesReference && as->op == ":=" &&
                     as->target && as->value &&
@@ -52800,6 +52814,46 @@ void Emitter::collectClosureReleaseEligible(
         // discipline the #8479 / #8480 arms use).
         if (w.storedIntoSharedRefSlot_ && !w.isCapturedCellSlot_)
             closureEscapingScopeEndRelease_.insert(ldKey);
+        // fix #9143 / #9757 (§28.9 / §27.5, v0.360): the CLASS-FIELD twin of
+        // the arm above. `h.F := target;` into a function-typed instance
+        // field of a class retains the stored value (lowerClosureFieldStore),
+        // so the field owns a reference of its own and gives it back when it
+        // is overwritten or its holder is disposed. The local's reference is
+        // still the local's. Read as a plain escape, the local's scope-end
+        // release was never armed and the field's retain stranded it: one
+        // 64 B closure cell per call (#9143). The capturer of #9757 is the
+        // same local: its env then never died, so a closure local it
+        // captured could not keep the reference its own `return` takes.
+        //
+        // Armed through `closureEscapingScopeEndRelease_` (the closure
+        // outlives the scope through the field, so its capture cells stay
+        // with its env destructor), and only when a WHOLE-body walk finds no
+        // other way out of the frame: every other read of the target is a
+        // site that takes a reference of its own (another such field store,
+        // a reference-taking collection store, a call-bounded argument), the
+        // target is not captured, and no `return` hands over the slot's own
+        // reference. A `return` of the bare target is admitted where the
+        // return MINTS the caller's reference (a function-typed return,
+        // `!coalesceReturnTransfers`): a local in
+        // `closureEscapingScopeEndRelease_` keeps its release on that edge
+        // (`returnedClosureLocalOwnsPlusOne` answers false, fix #8480).
+        // Anything else keeps the escape verdict (a leak at worst, never a
+        // release a holder still needs).
+        if (w.storedIntoClassFieldSlot_ && !w.isCapturedCellSlot_ &&
+            !w.returnedByTransfer_) {
+            ClosureEscapeWalker fw{ctx_, ldKey, &slotPolicy};
+            fw.coalesceReturnTransfers = coalesceReturnTransfers;
+            fw.ownedAliasDecls = &sourceSafeAliases;
+            fw.assignBinds = &assignBinds;
+            fw.scrutineeBorrowMode = true;
+            fw.reassignedLocals = &assignedLocals;
+            fw.walkWholeBody = true;
+            for (auto& st : body) fw.stmt(st.get());
+            if (!fw.keptWithoutReference_ && !fw.isCapturedCellSlot_ &&
+                !fw.returnedByTransfer_ &&
+                (!fw.isReturned_ || !coalesceReturnTransfers))
+                closureEscapingScopeEndRelease_.insert(ldKey);
+        }
         if (w.isReturned_) returnedByName.insert(ldKey);
     }
     // fix #8479 (§27.5 / §28.9, v0.357): a local that an owned alias was
@@ -63745,6 +63799,25 @@ void Emitter::collectBoxCaptureLocals(
         std::unordered_set<const void*> confined;
         std::unordered_map<const void*, const ast::Expr*> localInitLambda;
         std::unordered_set<const void*> readAsValue;
+        // fix #9757: capturer locals stored into a class instance field (see
+        // the AssignmentStmt arm below).
+        std::unordered_set<const void*> fieldStored;
+        // The same test as ClosureEscapeWalker::storeTargetTakesReference: a
+        // function-typed, non-static instance field or auto-property of a
+        // class, the store lowerClosureFieldStore retains.
+        auto classInstanceFnField = [&](const ast::Expr* t) {
+            if (!t) return false;
+            const sema::TypeRef* rt = ctx_.exprType(*t);
+            if (!rt || rt->kind != sema::TypeRef::Kind::Function) return false;
+            auto* ms = dynamic_cast<sema::MemberSymbol*>(ctx_.exprSymbol(*t));
+            if (!ms || !ms->parent ||
+                ms->parent->kind != ast::TypeDeclKind::Class)
+                return false;
+            for (auto mod : ms->modifiers)
+                if (mod == "static") return false;
+            if (dynamic_cast<sema::FieldSymbol*>(ms)) return true;
+            return sema::isAutoPropertyStorageSymbol(ms, ctx_);
+        };
         // The lambda nesting depth a local is declared at: a name used from a
         // deeper lambda is a capture, which reads the value however it is
         // spelled.
@@ -63781,6 +63854,12 @@ void Emitter::collectBoxCaptureLocals(
             auto it = declDepth.find(static_cast<const void*>(ls->decl));
             return it != declDepth.end() && it->second == depth;
         };
+        // A bareLocal() value stored where the store takes a reference.
+        auto noteFieldStored = [&](const ast::Expr* e) {
+            auto* id = static_cast<const ast::IdentifierExpr*>(e);
+            auto* ls = static_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+            fieldStored.insert(static_cast<const void*>(ls->decl));
+        };
         auto walkCase = [&](const ast::Expr* scrut,
                             const std::vector<ast::CaseArm>& arms) {
             walkE(scrut);
@@ -63814,7 +63893,20 @@ void Emitter::collectBoxCaptureLocals(
             if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
                 if (!bareLocal(c->callee.get()) && !confine(c->callee.get()))
                     walkE(c->callee.get());
-                for (auto& a : c->args) walkE(a.value.get());
+                for (std::size_t ai = 0; ai < c->args.size(); ++ai) {
+                    const ast::Expr* av = c->args[ai].value.get();
+                    // fix #9757: the built-in `Array<F>` element store takes
+                    // a reference of its own and its free gives it back
+                    // (isBuiltinArrayFunctionElementStore), exactly like the
+                    // class-field store below.
+                    if (c->args[ai].modifier.empty() && bareLocal(av) &&
+                        isBuiltinArrayFunctionElementStore(c->callee.get(), ai,
+                                                           ctx_)) {
+                        noteFieldStored(av);
+                        continue;
+                    }
+                    walkE(av);
+                }
                 return;
             }
             if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
@@ -63903,10 +63995,30 @@ void Emitter::collectBoxCaptureLocals(
                 // A fresh lambda stored straight into a field is owned by
                 // that field, which releases it (#9143 is the closure LOCAL
                 // stored there, not this spelling).
-                if (!(dynamic_cast<const ast::MemberAccessExpr*>(
-                          as->target.get()) &&
-                      confine(as->value.get())))
-                    walkE(as->value.get());
+                if (dynamic_cast<const ast::MemberAccessExpr*>(
+                        as->target.get()) &&
+                    confine(as->value.get())) {
+                    if (as->op == ":=" &&
+                        classInstanceFnField(as->target.get()))
+                        storedCapturerLambdas_.insert(
+                            static_cast<const void*>(as->value.get()));
+                    return;
+                }
+                // fix #9757 (§27.5 / §28.9, v0.360): a capturer LOCAL stored
+                // into a function-typed instance field of a class. The field
+                // takes a reference of its own and gives it back when it is
+                // overwritten or its holder is disposed, so the env dies once
+                // the local's own reference is released too. That release is
+                // armed only when collectClosureReleaseEligible (which runs
+                // first, over this body) proved the local's other reads keep
+                // it in the frame (closureEscapingScopeEndRelease_, fix
+                // #9143), so the store is recorded here and decided below.
+                if (as->op == ":=" && classInstanceFnField(as->target.get()) &&
+                    bareLocal(as->value.get())) {
+                    noteFieldStored(as->value.get());
+                    return;
+                }
+                walkE(as->value.get());
                 return;
             }
             if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
@@ -63955,9 +64067,20 @@ void Emitter::collectBoxCaptureLocals(
             incomplete = true;
         };
         for (auto& s : body) walkS(s.get());
+        // fix #9757: see storedCapturerLambdas_. Recorded whether or not the
+        // walk is complete: the set only ever adds a reference.
+        for (const void* d : fieldStored) {
+            auto it = localInitLambda.find(d);
+            if (it != localInitLambda.end())
+                storedCapturerLambdas_.insert(
+                    static_cast<const void*>(it->second));
+        }
         if (!incomplete) {
             for (const auto& [d, lam] : localInitLambda)
-                if (!readAsValue.count(d)) confined.insert(lam);
+                if (!readAsValue.count(d) &&
+                    (!fieldStored.count(d) ||
+                     closureEscapingScopeEndRelease_.count(d)))
+                    confined.insert(lam);
             confinedCapturerLambdas_.insert(confined.begin(), confined.end());
         }
     }

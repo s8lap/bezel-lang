@@ -25986,6 +25986,20 @@ private:
     // collectBoxCaptureLocals; INSERT-ONLY and AST-keyed, like
     // overwritableCapturerLambdas_.
     std::unordered_set<const void*> confinedCapturerLambdas_;
+    // fix #9757 (§27.5 / §28.9, v0.360): LambdaExpr nodes stored, directly
+    // or through the local they initialize, into a holder that outlives the
+    // frame and takes a reference of its own: a function-typed instance
+    // field of a class or a built-in `Array<F>` element. Where the #4198
+    // transfer still stands for a closure local such a lambda captures and
+    // the body returns by name (returnedClosureLocalCaptureOwnsRef declined
+    // it, e.g. a local several lambdas capture), the env keeps pointing at
+    // the local after `return <local>;` handed the frame's only reference to
+    // the caller, and calls it once the caller let go. The return then takes
+    // a reference of its own (closureReturnedEnvOwned_) and the env keeps
+    // the frame's: a leak at worst, never a use-after-free. Filled by
+    // collectBoxCaptureLocals; INSERT-ONLY and AST-keyed, like
+    // confinedCapturerLambdas_.
+    std::unordered_set<const void*> storedCapturerLambdas_;
     // fix #9025 / #9026 / §27.5 / §28.1 / §28.9 (v0.359): the PRE-BOXING
     // slots of captured `string` PARAMETERS whose capture CELL mints one
     // reference to its SEED (the value the cell is initialised from) when it

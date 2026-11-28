@@ -4143,16 +4143,34 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             returnedClosureLocalCaptureOwnsRef(static_cast<const void*>(decl),
                                                ce.semaTy) &&
             confinedCapturerLambdas_.count(static_cast<const void*>(&lam));
+        // fix #9757 (§27.5 / §28.9, v0.360): the #4198 transfer hands the
+        // frame's only reference to the caller and leaves every env pointing
+        // at the local without one. That is sound only for an env that dies
+        // with the frame. A capturer stored into a function-typed class field
+        // or an `Array<F>` element (storedCapturerLambdas_) outlives it, and
+        // called the local after the caller released it. Such an env takes a
+        // reference of its own at the capture (below), which its destructor
+        // gives back, so the transfer stays the caller's and the frame's
+        // other capturers keep borrowing. Never written, so the reference
+        // taken and the one released name the same value; not a value kept
+        // without a reference (#8723), whose transfer is a leak trade.
+        const bool returnedLocalTransfers =
+            capturedLocalReturnedByName(static_cast<const void*>(decl),
+                                        ce.semaTy) &&
+            !returnedLocalReturnTakesRef &&
+            // fix #9754: the escaping string twin keeps it too.
+            !capturedStringReturnedEscaping(static_cast<const void*>(decl));
+        const bool storedCapturerTakesRef =
+            ce.closureContent && returnedLocalTransfers &&
+            !capturedLocalKeptWithoutReference &&
+            !assignedCaptureVars_.count(static_cast<const void*>(decl)) &&
+            storedCapturerLambdas_.count(static_cast<const void*>(&lam));
         ce.suppressedAsMutatedSharedLocal = mutatedSharedCaptureCell(
             static_cast<const void*>(decl), ce.semaTy,
             /*freshCellPerIteration=*/forceFresh);
         ce.suppressContentRcInEnvdtor =
             ce.suppressedAsMutatedSharedLocal ||
-            (capturedLocalReturnedByName(static_cast<const void*>(decl),
-                                         ce.semaTy) &&
-             !returnedLocalReturnTakesRef &&
-             // fix #9754: the escaping string twin keeps it too.
-             !capturedStringReturnedEscaping(static_cast<const void*>(decl))) ||
+            (returnedLocalTransfers && !storedCapturerTakesRef) ||
             capturedLocalKeptWithoutReference;
         // fix #3752 (§28.2 / §27.5 / §28.9, v0.286): THE FIRST capture's
         // envdtor is the captured local's DEFERRED SCOPE-END RELEASE — and a
@@ -4495,6 +4513,16 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             !capturedLocalOwnsRef) {
             llvm::Value* cl =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "cl.pcap0");
+            emitClosureRetain(cl);
+        } else if (storedCapturerTakesRef && !ce.suppressContentRcInEnvdtor &&
+                   !isAccessorValueParam &&
+                   (!alreadyBoxed || wasGuardedLocal)) {
+            // fix #9757: the stored capturer's own reference, where neither
+            // arm above took one (the `alreadyBoxed` arm covers a later
+            // capture of an unguarded cell). The frame's reference stays the
+            // one `return <local>;` transfers.
+            llvm::Value* cl =
+                builder_.CreateLoad(ptrTy(), ce.envValue, "cl.storedcap");
             emitClosureRetain(cl);
         }
         // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): the `string` twin of the
