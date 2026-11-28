@@ -53,7 +53,13 @@ const char* kHelpers =
     "  end Cnt; "
     "  public static method Go(xs: Array<int>): int "
     "    => Cnt(xs, lambda(l) => l); "
-    "  public static method Id(l: Array<int>): IEnumerable<int> => l; "
+    // #9783: the method control returns an OWNED collection-literal local, not
+    // its borrowed parameter — `Id(l: Array<int>): IEnumerable<int> => l` is a
+    // compile error (§28.3 *Calls mint* clause 6, v0.360). The method-side
+    // Array -> IEnumerable return coercion is still what the control runs.
+    "  public static method Id(l: Array<int>): IEnumerable<int> "
+    "    var c: Array<int> := []; for var v in l do c.Add(v); end; return c; "
+    "  end Id; "
     "end H; ";
 
 JitResult run(const char* mod, const std::string& body) {

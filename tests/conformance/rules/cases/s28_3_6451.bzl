@@ -1,12 +1,15 @@
 //! case: s28_3_6451
 //! doc: spec
 //! section: 28.3
-//! title: a borrowed Array parameter returned as IEnumerable stays the caller's and
-//!   is enumerated
-//! rule: Parameter `p` (no modifier) | Borrowed (source: caller)
-//! cites: 28.3, 28.3.4
-//! expect: run
-//! stdout: 1800
+//! title: a borrowed Array parameter returned as IEnumerable is rejected
+//! rule: Returning a borrow (a bare field or property read, a plain parameter,
+//!   a captured binding) through an unmarked mint-announcing return is a
+//!   compile error (spec 28.3 Calls mint for the mint-announcing families,
+//!   clause 6); F returns its plain parameter a.
+//! cites: 28.3
+//! expect: reject
+//! diagnostic: borrow may not be returned
+//! issue: 9783
 module Conf;
 public class Consume
   public static method Total(e: IEnumerable<int>): int

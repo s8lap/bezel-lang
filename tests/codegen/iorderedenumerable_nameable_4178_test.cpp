@@ -118,9 +118,13 @@ BEZEL_TEST(iorderedenumerable_nameable_4178, full_grid_local_param_return_generi
         // return type
         "  public static method MakeOrdered(xs: Array<int>): IOrderedEnumerable<int> => "
         "      xs.OrderBy(lambda(x) => x); "
-        // parameter type (+ return type again, pass-through)
+        // parameter type (+ return type again). #9783: the body returns a
+        // FRESH query over the parameter, not the parameter itself — a
+        // borrowed-parameter return through this row-4 return type is a
+        // compile error (§28.3 *Calls mint* clause 2 and the announcement
+        // table's row 4, K2.4, v0.360).
         "  public static method PassThrough(seq: IOrderedEnumerable<int>): IOrderedEnumerable<int> => "
-        "      seq; "
+        "      seq.ThenBy(lambda(x) => x); "
         "  public static method Identity<T>(x: T): T => x; "
         "  public static method Main(): int "
         "    var xs: Array<int> := [30, 10, 20]; "

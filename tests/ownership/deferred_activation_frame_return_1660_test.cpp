@@ -182,17 +182,26 @@ BEZEL_TEST(deferred_activation_frame_return_1660,
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }
 
-// A plain parameter passed straight back through `IEnumerable<T>` — a borrow
-// through a non-consumer-disposed head; admitted.
+// A plain parameter passed straight back through `IEnumerable<T>`. FLIPPED by
+// #9783: this row was an ACCEPT control ("a borrow through a non-consumer-
+// disposed head"). §28.3 *Calls mint for the mint-announcing families*
+// (v0.360) makes the caller the owner of every such call's frame (clauses
+// 1, 4) and clause 6 rejects the passthrough: "Returning a **borrow** — a
+// bare field or property read, a plain parameter, a captured binding — is a
+// compile error". The composed-frame row above stays admitted (clause 5's
+// fresh frame).
 BEZEL_TEST(deferred_activation_frame_return_1660,
-           nonowning_ienumerable_param_passthrough_accepted) {
+           nonowning_ienumerable_param_passthrough_rejected_9783) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class P "
         "  public static method Passthrough(src: IEnumerable<int>): "
         "      IEnumerable<int> => src; "
         "end P;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "a borrow may not be returned through the "
+           "mint-announcing return `IEnumerable<"));
 }
 
 // The `Task<T>` sibling: composing/returning a Task-family frame through the

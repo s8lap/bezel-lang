@@ -60,6 +60,7 @@
 
 #include "support/codegen_support.hpp"
 #include "support/aot_support.hpp"
+#include "support/aot_result_asserts.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;
@@ -158,13 +159,17 @@ BEZEL_TEST(return_ienumerable_collection_leak_2299,
 // spec §28.9 / fix #2299 — REGRESSION the fix must NOT disturb
 // ===========================================================================
 
-// BORROWED source — a parameter (its owner is the caller; the RETURN does
-// NOT take ownership). Pin: a `Seq(xs: Array<int>): IEnumerable<int> => xs`
-// arrow-body passes the Array through unchanged. The wrap is the plain
-// BORROWING enumerator; the caller's array is still alive (still in Main)
-// and is disposed by Main's own scope-end reclaim. 5 + 6 = 11.
+// BORROWED source — a parameter. FLIPPED by #9783: this row pinned
+// `Seq(xs: Array<int>): IEnumerable<int> => xs` as admitted (a borrowing
+// wrap over the caller's array). §28.3 *Calls mint for the mint-announcing
+// families* clause 6 (v0.360) rejects it: "Returning a **borrow** — a bare
+// field or property read, a plain parameter, a captured binding — is a
+// compile error", with the remedy "or at a **concrete collection type**";
+// the clause's own example rejects the field twin (`All():
+// IEnumerable<string> => _lines; // error (clause 6)`). The row now pins the
+// rejection at the return.
 BEZEL_TEST(return_ienumerable_collection_leak_2299,
-           borrowed_array_returned_still_borrows_spec_28_9) {
+           borrowed_array_returned_rejected_9783) {
     std::string src =
         "module M; class C "
         "  public static method Seq(xs: Array<int>): IEnumerable<int> "
@@ -178,7 +183,11 @@ BEZEL_TEST(return_ienumerable_collection_leak_2299,
         "    return n; "
         "  end Main; "
         "end C;";
-    BEZEL_EXPECT_EQ(run(src), 11);
+    bezel::test::JitResult r = runAotChecked(src);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "a borrow may not be returned through the mint-announcing return "
+           "`IEnumerable<"));
 }
 
 // LAZY pipeline — the OWNING-wrap sibling of #2299 (#1916). The pipeline

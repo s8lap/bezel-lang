@@ -28,6 +28,8 @@
 // verified under ASan with a Cell static counter in the lane's manual
 // verification (net Cell.n == 0, no double-free/UAF).
 
+#include "support/aot_result_asserts.hpp"
+#include "support/aot_support.hpp"
 #include "support/codegen_support.hpp"
 #include "support/ownership_support.hpp"
 #include "test_harness.hpp"
@@ -51,6 +53,15 @@ using bezel::test::hasErrorMessage;
 using bezel::test::parseAndCheckOwnership;
 
 namespace {
+// #9783: the AOT rejection oracle for the flipped #1316 rows.
+void expectGenericBorrowReturnRejected(const std::string& src) {
+    bezel::test::JitResult r = bezel::test::runAot(src);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "a borrow may not be returned through the mint-announcing return "
+           "`IEnumerable<"));
+}
+
 // Full-pipeline runner (runs the ownership pass before codegen so scope-end /
 // loop disposals are emitted), then JIT-executes `main` and returns its value.
 int run(const std::string& src) {
@@ -584,6 +595,18 @@ BEZEL_TEST(ienumerable_vtable_linq_995,
         r, "a stored view is re-exposed through the mint-announcing"));
 }
 
+// FLIPPED by #9783 (the three #1316 rows below): `AsSeq<T>(a: Array<T>):
+// IEnumerable<T> => a` returns a borrowed PARAMETER through an unmarked
+// mint-announcing return, and §28.3 *Calls mint for the mint-announcing
+// families* clause 6 (v0.360) makes that a compile error: "Returning a
+// **borrow** — a bare field or property read, a plain parameter, a captured
+// binding — is a compile error" (remedy: return "at a **concrete collection
+// type**"). The rows ran on the deprecated in-process JIT harness and pinned
+// exit codes 7 / 77 / 6; they now pin the rejection through runAot (the strict
+// AOT oracle) for the int, the re-enumerated and the string instantiation.
+// The admitted owned-source twin (`owned a: Array<T>`) leaks today; that is
+// tracked separately (see the #9783 handback).
+//
 // §12.9 / §29.2 / stdlib §4.4 / #1316: a METHOD-LEVEL-GENERIC method returning
 // `Array<T>` coerced to its `IEnumerable<T>` view must wrap the array into the
 // vtable-backed enumerator — the generic sibling of the #1310 return-coercion.
@@ -599,8 +622,8 @@ BEZEL_TEST(ienumerable_vtable_linq_995,
 // protocol; T is substituted under the active genericSubst_ (§12.9) so the
 // enumerator's element type/stride matches the instantiation.
 BEZEL_TEST(ienumerable_vtable_linq_995,
-           generic_method_array_as_ienumerable_iterated_1316) {
-    BEZEL_EXPECT_EQ(run(
+           generic_method_array_as_ienumerable_iterated_rejected_9783) {
+    expectGenericBorrowReturnRejected(
         "module M; class Util "
         "  public static method AsSeq<T>(a: Array<T>): IEnumerable<T> => a; "
         "end Util; "
@@ -610,7 +633,7 @@ BEZEL_TEST(ienumerable_vtable_linq_995,
         "    var s := 0; "
         "    for var x in Util.AsSeq<int>(xs) do s := s + x; end; "
         "    return s; "
-        "  end Main; end C;"), 7);
+        "  end Main; end C;");
 }
 
 // §29.11 / §29.2 / #1316: re-enumerating the generic-returned IEnumerable<T>
@@ -620,8 +643,8 @@ BEZEL_TEST(ienumerable_vtable_linq_995,
 // caller: a raw bz_array_t* has no GetEnumerator slot and would SIGSEGV on the
 // second enumeration just as on the first.
 BEZEL_TEST(ienumerable_vtable_linq_995,
-           generic_method_array_as_ienumerable_reenumerates_1316) {
-    BEZEL_EXPECT_EQ(run(
+           generic_method_array_as_ienumerable_reenumerates_rejected_9783) {
+    expectGenericBorrowReturnRejected(
         "module M; class Util "
         "  public static method AsSeq<T>(a: Array<T>): IEnumerable<T> => a; "
         "end Util; "
@@ -632,15 +655,15 @@ BEZEL_TEST(ienumerable_vtable_linq_995,
         "    var s1 := 0; for var x in e do s1 := s1 + x; end; "
         "    var s2 := 0; for var y in e do s2 := s2 + y; end; "
         "    return s1 * 10 + s2; "
-        "  end Main; end C;"), 77);
+        "  end Main; end C;");
 }
 
 // §12.9 / §29.2 / #1316: a reference element type (string = ptr, stride 8)
 // substituted for T exercises the genericSubst_-driven element-type/stride
 // selection in wrapArrayAsIEnumerable. Sum of "ab"(2)+"cde"(3)+"f"(1) = 6.
 BEZEL_TEST(ienumerable_vtable_linq_995,
-           generic_method_string_array_as_ienumerable_1316) {
-    BEZEL_EXPECT_EQ(run(
+           generic_method_string_array_as_ienumerable_rejected_9783) {
+    expectGenericBorrowReturnRejected(
         "module M; class Util "
         "  public static method AsSeq<T>(a: Array<T>): IEnumerable<T> => a; "
         "end Util; "
@@ -650,5 +673,5 @@ BEZEL_TEST(ienumerable_vtable_linq_995,
         "    var n := 0; "
         "    for var x in Util.AsSeq<string>(xs) do n := n + x.Length; end; "
         "    return n; "
-        "  end Main; end C;"), 6);
+        "  end Main; end C;");
 }

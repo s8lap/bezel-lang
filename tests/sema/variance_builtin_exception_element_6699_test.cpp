@@ -145,13 +145,19 @@ BEZEL_TEST(sema_variance_builtin_exception_element_6699,
 }
 
 // -- A `return` and a single-candidate (no overload) call.
+// #9783: the return converts a fresh query `IEnumerable<InvalidOperation-
+// Exception>` to `IEnumerable<Exception>` (§12.9 covariance at the return).
+// It no longer returns the borrowed `Array` parameter itself, because that is a
+// compile error under §28.3 *Calls mint for the mint-announcing families*
+// clause 6 (v0.360): "Returning a **borrow** — ... a plain parameter ... — is
+// a compile error".
 BEZEL_TEST(sema_variance_builtin_exception_element_6699,
            return_and_single_candidate_call_spec_12_9) {
     expectRuns(
         "module M; "
         "static class S "
         "  public static method View(a: Array<InvalidOperationException>): "
-        "IEnumerable<Exception> => a; "
+        "IEnumerable<Exception> => a.Where(lambda(v) => true); "
         "  public static method Count(xs: IReadOnlyList<Exception>): int "
         "    var n := 0; "
         "    for var v in xs do Console.WriteLine(v.Message); n := n + 1; end; "

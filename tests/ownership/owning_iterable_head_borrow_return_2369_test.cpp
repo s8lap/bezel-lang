@@ -243,38 +243,49 @@ BEZEL_TEST(owning_iterable_head_borrow_return_2369,
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }
 
-// FALSE-POSITIVE GUARD: the NON-owning iterable heads (`IEnumerator<T>`,
-// `IAsyncEnumerable<T>`, `IAsyncEnumerator<T>`) are NOT consumer-disposed — a
-// borrow aliased through them is harmless because no caller ever disposes the
-// result (§28.3 v0.184). They must still ADMIT a parameter passthrough after
-// the #2369 widening: the rejection targets ONLY the four OWNING iterable
-// heads, not the iterator-convention family at large.
+// FLIPPED by #9783: these three rows were v0.184 false-positive guards ("the
+// NON-owning iterable heads are NOT consumer-disposed ... They must still
+// ADMIT a parameter passthrough"). Under v0.360 every iterable head is
+// mint-announcing and the caller owns the call's frame (§28.3 *Calls mint
+// for the mint-announcing families*, clauses 1-2, 4), and clause 6 rejects
+// the passthrough: "Returning a **borrow** — a bare field or property read, a
+// plain parameter, a captured binding — is a compile error". Each row now
+// pins that rejection, per head.
 BEZEL_TEST(owning_iterable_head_borrow_return_2369,
-           nonowning_ienumerator_param_passthrough_accepted) {
+           nonowning_ienumerator_param_passthrough_rejected_9783) {
     auto r = parseAndCheckOwnership(mod(
         "class P "
         "  public static method Id(src: IEnumerator<Cell>): "
         "      IEnumerator<Cell> => src; "
         "end P;"));
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "a borrow may not be returned through the "
+           "mint-announcing return `IEnumerator<"));
 }
 
 BEZEL_TEST(owning_iterable_head_borrow_return_2369,
-           nonowning_iasync_enumerable_param_passthrough_accepted) {
+           nonowning_iasync_enumerable_param_passthrough_rejected_9783) {
     auto r = parseAndCheckOwnership(mod(
         "class P "
         "  public static method Id(src: IAsyncEnumerable<Cell>): "
         "      IAsyncEnumerable<Cell> => src; "
         "end P;"));
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "a borrow may not be returned through the "
+           "mint-announcing return `IAsyncEnumerable<"));
 }
 
 BEZEL_TEST(owning_iterable_head_borrow_return_2369,
-           nonowning_iasync_enumerator_param_passthrough_accepted) {
+           nonowning_iasync_enumerator_param_passthrough_rejected_9783) {
     auto r = parseAndCheckOwnership(mod(
         "class P "
         "  public static method Id(src: IAsyncEnumerator<Cell>): "
         "      IAsyncEnumerator<Cell> => src; "
         "end P;"));
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "a borrow may not be returned through the "
+           "mint-announcing return `IAsyncEnumerator<"));
 }

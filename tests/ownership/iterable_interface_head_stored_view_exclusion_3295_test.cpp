@@ -17,17 +17,18 @@
 //
 // §28.6 distinguishes the stored-frame case ("a stored collection view ... is
 // re-exposed through a property, field, or collection slot") from other borrow
-// shapes (a borrowed parameter passthrough, a local holding a fresh frame, a
-// bare `this` from a `GetEnumerator()` body per axiom A15) — the latter are
-// NOT stored frames and remain admitted; the wrapper holds a borrow of the
-// call-bound value, the non-owning wrapper's `Dispose` is a no-op, and the
-// caller's scope bounds the wrapper's lifetime.
+// shapes (a local holding a fresh frame, a bare `this` from a
+// `GetEnumerator()` body per axiom A15) — the latter are NOT stored frames
+// and remain admitted. A borrowed PARAMETER passthrough was once in that
+// admitted list; v0.360's §28.3 *Calls mint* clause 6 rejects it (#9783),
+// and its two rows below are flipped.
 //
 // #3295's narrow fix: a bare read of an `owned` receiver field returned
 // through an unmarked `IEnumerable<T>` / `IEnumerator<T>` /
-// `IAsyncEnumerable<T>` / `IAsyncEnumerator<T>` return type is rejected. All
-// other borrow shapes through the same heads remain admitted (the existing
-// v0.221 behavior, retained).
+// `IAsyncEnumerable<T>` / `IAsyncEnumerator<T>` return type is rejected.
+// #3295 left the other borrow shapes through the same heads admitted; #9783
+// (v0.360 clause 6) rejects the parameter, borrowed-local, field and property
+// ones too.
 //
 // The four OWNING iterable heads (`IOwningEnumerable<T>`, `IOwningEnumerator<T>`,
 // `IOwningAsyncEnumerable<T>`, `IOwningAsyncEnumerator<T>`) are covered by
@@ -235,33 +236,39 @@ BEZEL_TEST(iterable_interface_head_stored_view_exclusion_3295,
 }
 
 // ===========================================================================
-// ACCEPT controls: the rule rejects ONLY the stored-view case; other borrow
-// shapes through the same heads remain admitted per the v0.221-pre rule.
+// REJECT (flipped by #9783): a borrowed PARAMETER passthrough. These two rows
+// were v0.258 ACCEPT controls ("not a stored frame, remains admitted"); the
+// v0.360 rule is §28.3 *Calls mint for the mint-announcing families* clause
+// 6: "Returning a **borrow** — a bare field or property read, a plain
+// parameter, a captured binding — is a compile error". The caller claims the
+// call result as an owned frame (clause 5), so the admitted passthrough was
+// disposed twice (#9783).
 // ===========================================================================
 
-// A borrowed PARAMETER passthrough through the non-owning iterable heads is
-// NOT a stored-frame re-exposure (the parameter is a call-bound value, not a
-// property/field/slot) and remains admitted: the wrapper holds a borrow of
-// the caller's frame, the wrapper's `Dispose` is a no-op, and the caller's
-// scope bounds the wrapper's lifetime to the parameter's lifetime.
 BEZEL_TEST(iterable_interface_head_stored_view_exclusion_3295,
-           ienumerable_parameter_passthrough_admitted) {
+           ienumerable_parameter_passthrough_rejected_9783) {
     auto r = parseAndCheckOwnership(mod(
         "class P "
         "  public static method AsSeq(a: Array<Cell>): "
         "      IEnumerable<Cell> => a; "
         "end P;"));
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "a borrow may not be returned through the "
+           "mint-announcing return `IEnumerable<"));
 }
 
 BEZEL_TEST(iterable_interface_head_stored_view_exclusion_3295,
-           ienumerator_parameter_passthrough_admitted) {
+           ienumerator_parameter_passthrough_rejected_9783) {
     auto r = parseAndCheckOwnership(mod(
         "class P "
         "  public static method Id(a: IEnumerator<Cell>): "
         "      IEnumerator<Cell> => a; "
         "end P;"));
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "a borrow may not be returned through the "
+           "mint-announcing return `IEnumerator<"));
 }
 
 // The A15 self-returning enumerator (§29.1 / §28.3 / #3289): a class

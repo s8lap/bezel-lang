@@ -14833,13 +14833,12 @@ void MethodOwnership::checkBorrowReturnedThroughOwningType(const ast::Expr& e) {
     // underlying state machine from two callers (the receiver's destructor
     // frees the field; the wrapper's caller iterates through the same storage
     // past the receiver's lifetime — a use-after-free / double-dispose).
-    // Other borrow shapes through the same heads (a borrowed PARAMETER
-    // passthrough, a local holding a fresh frame, an index read, a bare
-    // `this` from a `GetEnumerator()` body per axiom A15) are NOT "stored
-    // frames" and remain admitted — the wrapper holds a borrow of the
-    // call-bound value, the non-owning wrapper's `Dispose` is a no-op, and
-    // the caller's scope bounds the wrapper's lifetime to the source's
-    // lifetime. // per §28.6 (v0.258, #3295)
+    // The other borrow shapes through the same heads (a borrowed PARAMETER
+    // passthrough, a borrowed local, an index read, a plain field or
+    // property read) are refused by the fix-#9783 branch below under
+    // §28.3 *Calls mint* clause 6 (v0.360); a local holding a fresh frame
+    // and a bare `this` (axiom A15) stay admitted. // per §28.6 (v0.258,
+    // #3295)
     if (common::isIterableInterfaceHead(head) &&
         !common::isOwningIterableInterfaceHead(head) &&
         exprIsReceiverOwnedFieldBorrow(e)) {
@@ -14853,6 +14852,132 @@ void MethodOwnership::checkBorrowReturnedThroughOwningType(const ast::Expr& e) {
             "return the storage at the concrete collection type, declare the "
             "return type `owned`, or use a borrowing return type");
         return;
+    }
+    // fix #9783 (§28.3 *Calls mint for the mint-announcing families* clauses
+    // 5-6, announcement table rows 2 and 4, v0.360). The stored-view branch
+    // above is no longer the only borrow this family refuses. Clause 6:
+    // "Returning a **borrow** — a bare field or property read, a plain
+    // parameter, a captured binding — is a compile error (the §29.1
+    // self-returning enumerator's `return this;` is the one admitted receiver
+    // return, axiom A15)". The caller reads every call of an unmarked
+    // mint-announcing return as an OWNED frame (clause 4) and codegen claims a
+    // call-bound local of that type (`registerIterableSourceDisposal`'s
+    // `isCall` arm, and the temporary-receiver dispose of a LINQ chain), so
+    // `PassThrough(seq: IEnumerable<int>): IEnumerable<int> => seq` handed the
+    // caller a second owner of the argument's frame: disposed twice, a
+    // heap-use-after-free (#9783).
+    //
+    // The derived lazy-query interfaces (`IOrderedEnumerable<T>`,
+    // `IGrouping<TKey, T>`) are outside the head set at every declared-type-
+    // keyed boundary (clause 2), so they are row 4: a static callee has no
+    // borrow source at all, and an instance callee may return only a
+    // receiver-sourced borrow. Either way a borrow rooted at a plain
+    // parameter is refused; a static callee refuses every borrow.
+    //
+    // Recorded interpretation / scope: a bare `this` stays admitted here
+    // (A15's self-returning enumerator is the spec's one admission; telling it
+    // apart from other `this` returns is left to the #7720 residual), and so
+    // does any fresh or owned frame (a forwarded mint-announcing call, a local
+    // holding one, an `owned` parameter, a `move`d owned field). A value-typed
+    // operand converted to the interface (`Range<int>`) is not a borrow.
+    // // per §28.3 (v0.360), fix #9783
+    {
+        const bool nonOwningIterHead =
+            common::isIterableInterfaceHead(head) &&
+            !common::isOwningIterableInterfaceHead(head) && !isAsync_;
+        const bool derivedQueryHead =
+            head == "IOrderedEnumerable" || head == "IGrouping";
+        if (nonOwningIterHead || derivedQueryHead) {
+            const ast::Expr* core = &e;
+            while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(core))
+                core = pb->operand.get();
+            const bool isThis = [&] {
+                auto* id = dynamic_cast<const ast::IdentifierExpr*>(core);
+                return id && id->name == "this";
+            }();
+            auto refTyped = [&](const ast::Expr& x) {
+                const sema::TypeRef* t = ctx_.exprType(x);
+                if (!t) return true;
+                if (t->kind == sema::TypeRef::Kind::Error) return true;
+                if (t->kind != sema::TypeRef::Kind::Named) return false;
+                if (isBorrowableOwnedSinkType(t)) return true;
+                std::string_view th = t->headName();
+                return common::isIterableInterfaceHead(th) ||
+                       th == "IOrderedEnumerable" || th == "IGrouping";
+            };
+            bool isBorrow = false;
+            if (!isThis && refTyped(*core)) {
+                isBorrow = ownedArgSourceIsBorrow(e);
+                if (isBorrow) {
+                    // A local holding a collection LITERAL is an owner (§28.3
+                    // producers table: a literal targeting a reference type is
+                    // Owned) whose state the pass records as Borrowed because
+                    // the literal is context-typed (§15.4); read the same
+                    // value fact the #7073 / #7092 alias-source gates read.
+                    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(core)) {
+                        sema::Symbol* ls = ctx_.exprSymbol(*id);
+                        if (isOwnedCollectionLiteralLocal(ls) ||
+                            holdsOwnedCollectionLiteral(ls, states_))
+                            isBorrow = false;
+                    }
+                }
+                if (!isBorrow) {
+                    // ownedArgSourceIsBorrow gates field / property reads on
+                    // the field's TYPE, which misses a builtin iterable-typed
+                    // field; clause 6 names every bare field or property read.
+                    sema::Symbol* s = nullptr;
+                    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(core))
+                        s = ctx_.exprSymbol(*ma);
+                    else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(core))
+                        s = ctx_.exprSymbol(*id);
+                    if (dynamic_cast<sema::FieldSymbol*>(s) ||
+                        dynamic_cast<sema::PropertySymbol*>(s))
+                        isBorrow = true;
+                }
+            }
+            if (isBorrow && derivedQueryHead && !isStatic_) {
+                // Row 4 instance: a receiver-sourced borrow is admitted; only
+                // a parameter-rooted one is refused here.
+                const ast::IdentifierExpr* root = identifierRootThroughCastBang(e);
+                auto* ps = root ? dynamic_cast<sema::ParameterSymbol*>(
+                                      ctx_.exprSymbol(*root))
+                                : nullptr;
+                isBorrow = ps && ps->modifier != "owned" &&
+                           ps->modifier != "out owned";
+            }
+            if (isBorrow) {
+                if (nonOwningIterHead) {
+                    report(
+                        Severity::Error, e.span.begin,
+                        std::string("a borrow may not be returned through the "
+                                    "mint-announcing return `") + head +
+                        "<…>` — an unmarked iterable return transfers the "
+                        "container to the caller as an `owned` return does, so "
+                        "every return path must supply a fresh or owned frame, "
+                        "and returning a plain parameter, a borrowed local, or "
+                        "a field or property read would give the frame a second "
+                        "owner that disposes it again (§28.3 *Calls mint for the "
+                        "mint-announcing families*, clauses 5-6, v0.360); return "
+                        "a fresh frame (an iterator, or a query such as "
+                        "`xs.Where(...)`), take the parameter `owned`, or "
+                        "re-expose stored state through a property");
+                } else {
+                    report(
+                        Severity::Error, e.span.begin,
+                        std::string("a borrow may not be returned through "
+                                    "the `") + head +
+                        "<…>` return — a derived query interface is outside the "
+                        "mint-announcing head set (§28.3 *Calls mint for the "
+                        "mint-announcing families*, clause 2, v0.360), so the "
+                        "return is the announcement table's row 4: a static "
+                        "method has no borrow source and an instance method may "
+                        "return only a receiver-sourced borrow; return a fresh "
+                        "query (`xs.OrderBy(...)`) or declare the return type "
+                        "`owned`");
+                }
+                return;
+            }
+        }
     }
     if (!isOwningTypeNameHead(head) && !plainTaskInSyncBody) return;
     if (!isOwningCollectionNameHead(head)) {

@@ -144,18 +144,22 @@ BEZEL_TEST(stack_ienumerable_coercion_order_2486, localdecl_coercion_pop_order_s
 }
 
 // ── Return-position coercion: `method(...): IEnumerable<int> return s;` ─
+// #9783: the stack is built INSIDE the callee and returned as an owned
+// local. Returning a borrowed parameter through an unmarked `IEnumerable<T>`
+// is a compile error (§28.3 *Calls mint* clause 6, v0.360), so the
+// return-coercion path is exercised on the admitted owned-local source.
 
 BEZEL_TEST(stack_ienumerable_coercion_order_2486, return_coercion_pop_order_sequence) {
     const std::string program =
         "module M; "
-        "class C public static method AsEnum(s: Stack<int>): IEnumerable<int> "
+        "class C public static method AsEnum(): IEnumerable<int> "
+        "  var s := new Stack<int>(); "
+        "  s.Push(1); s.Push(2); s.Push(3); "
         "  return s; "
         "end AsEnum; "
         "public static method Main(): int "
-        "  using var s := new Stack<int>(); "
-        "  s.Push(1); s.Push(2); s.Push(3); "
         "  var n := 0; "
-        "  for var x in C.AsEnum(s) do n := n * 5 + x; end; "
+        "  for var x in C.AsEnum() do n := n * 5 + x; end; "
         "  return n; "
         "end Main; end C;";
     BEZEL_EXPECT_EQ(run(program), 86);
@@ -180,7 +184,12 @@ BEZEL_TEST(stack_ienumerable_coercion_order_2486, all_five_coercion_paths_agree_
         "    for var x in src do acc.Add(x); end; "
         "    return acc; "
         "  end ViaArg; "
-        "  public static method ViaReturn(s: Stack<int>): IEnumerable<int> "
+        // #9783: ViaReturn builds an identical stack itself (a borrowed-
+        // parameter return through `IEnumerable<int>` is rejected, §28.3
+        // *Calls mint* clause 6, v0.360); the sequence comparison is unchanged.
+        "  public static method ViaReturn(): IEnumerable<int> "
+        "    var s := new Stack<int>(); "
+        "    s.Push(10); s.Push(20); s.Push(30); s.Push(40); "
         "    return s; "
         "  end ViaReturn; "
         "  public static method Main(): int "
@@ -196,7 +205,7 @@ BEZEL_TEST(stack_ienumerable_coercion_order_2486, all_five_coercion_paths_agree_
         "    using var viaLocalDecl := new Array<int>(0); "
         "    for var x in src2 do viaLocalDecl.Add(x); end; "
         "    using var viaReturnCoercion := new Array<int>(0); "
-        "    for var x in C.ViaReturn(s) do viaReturnCoercion.Add(x); end; "
+        "    for var x in C.ViaReturn() do viaReturnCoercion.Add(x); end; "
         "    var n := viaFor.Count; "
         "    if viaGetEnum.Count <> n then return 1; end; "
         "    if viaArgCoercion.Count <> n then return 2; end; "
@@ -287,17 +296,21 @@ BEZEL_TEST(stack_ienumerable_coercion_order_2486, queue_localdecl_coercion_uncha
     BEZEL_EXPECT_EQ(run(program), 38);
 }
 
+// #9783: the stack is built INSIDE the callee and returned as an owned
+// local. Returning a borrowed parameter through an unmarked `IEnumerable<T>`
+// is a compile error (§28.3 *Calls mint* clause 6, v0.360), so the
+// return-coercion path is exercised on the admitted owned-local source.
 BEZEL_TEST(stack_ienumerable_coercion_order_2486, queue_return_coercion_unchanged_forward_order) {
     const std::string program =
         "module M; "
-        "class C public static method AsEnum(q: Queue<int>): IEnumerable<int> "
+        "class C public static method AsEnum(): IEnumerable<int> "
+        "  var q := new Queue<int>(); "
+        "  q.Enqueue(1); q.Enqueue(2); q.Enqueue(3); "
         "  return q; "
         "end AsEnum; "
         "public static method Main(): int "
-        "  using var q := new Queue<int>(); "
-        "  q.Enqueue(1); q.Enqueue(2); q.Enqueue(3); "
         "  var n := 0; "
-        "  for var x in C.AsEnum(q) do n := n * 5 + x; end; "
+        "  for var x in C.AsEnum() do n := n * 5 + x; end; "
         "  return n; "
         "end Main; end C;";
     BEZEL_EXPECT_EQ(run(program), 38);
@@ -328,14 +341,15 @@ BEZEL_TEST(stack_ienumerable_coercion_order_2486, owningarray_return_coercion_un
         "class Res public Tag: int; "
         "  public constructor(t: int) Tag := t; end constructor; "
         "end Res; "
-        "class C public static method AsEnum(a: OwningArray<Res>): IEnumerable<Res> "
+        // #9783: built inside the callee (see the Stack row's note).
+        "class C public static method AsEnum(): IEnumerable<Res> "
+        "  var a := new OwningArray<Res>(); "
+        "  a.Add(new Res(1)); a.Add(new Res(2)); a.Add(new Res(3)); "
         "  return a; "
         "end AsEnum; "
         "public static method Main(): int "
-        "  using var a := new OwningArray<Res>(); "
-        "  a.Add(new Res(1)); a.Add(new Res(2)); a.Add(new Res(3)); "
         "  var n := 0; "
-        "  for var x in C.AsEnum(a) do n := n * 5 + x.Tag; end; "
+        "  for var x in C.AsEnum() do n := n * 5 + x.Tag; end; "
         "  return n; "
         "end Main; end C;";
     BEZEL_EXPECT_EQ(run(program), 38);
