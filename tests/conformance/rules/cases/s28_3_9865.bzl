@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: the same rejection holds for an owned parameter captured and consumed in the same
 //!   call
-//! rule: A live closure is a live local borrow of its captures' sources (clause 5):
+//! rule: A borrow of the consumed binding passed as an argument or operand evaluated before a consuming argument of the same call
 //! cites: 28.3.1, 28.3, 22.5
 //! expect: reject
 //! diagnostic: closure captures
@@ -22,7 +22,7 @@ public class Pt
   public constructor(v: int) this.v := v; end constructor;
 end Pt;
 public class Program
-  public static method FnB(f: () -> int, xs: owned OwningArray<Pt>): int
+  public static method FnB(f: () -> int, owned xs: OwningArray<Pt>): int
     using var hold := move xs; return hold.Count + f();
   end FnB;
   public static method OP(owned p: Pt): int

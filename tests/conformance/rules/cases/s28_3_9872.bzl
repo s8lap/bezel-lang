@@ -18,7 +18,7 @@ public class Pt
   public constructor(v: int) this.v := v; end constructor;
 end Pt;
 public class Program
-  public static method FnB(f: () -> int, xs: owned OwningArray<Pt>): int
+  public static method FnB(f: () -> int, owned xs: OwningArray<Pt>): int
     using var hold := move xs; return hold.Count + f();
   end FnB;
   public static method Main(): int

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: the same rejection holds when the owning literal is a constructor argument
-//! rule: A live closure is a live local borrow of its captures' sources (clause 5):
+//! rule: A borrow of the consumed binding passed as an argument or operand evaluated before a consuming argument of the same call
 //! cites: 28.3.1, 28.3, 22.5
 //! expect: reject
 //! diagnostic: closure captures
@@ -20,7 +20,7 @@ import System;
 public class Holder
   public owned items: OwningArray<Pt>;
   public n: int;
-  public constructor(f: () -> int, xs: owned OwningArray<Pt>) this.items := xs; this.n := f(); end constructor;
+  public constructor(f: () -> int, owned xs: OwningArray<Pt>) this.items := xs; this.n := f(); end constructor;
 end Holder;
 public class Pt
   public v: int;

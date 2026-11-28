@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: the same rejection holds when the callee is generic over the owning-array element
 //!   type
-//! rule: A live closure is a live local borrow of its captures' sources (clause 5):
+//! rule: A borrow of the consumed binding passed as an argument or operand evaluated before a consuming argument of the same call
 //! cites: 28.3.1, 28.3, 22.5
 //! expect: reject
 //! diagnostic: closure captures
@@ -22,7 +22,7 @@ public class Pt
   public constructor(v: int) this.v := v; end constructor;
 end Pt;
 public class Program
-  public static method FnG<T>(f: () -> int, xs: owned OwningArray<T>): int
+  public static method FnG<T>(f: () -> int, owned xs: OwningArray<T>): int
     using var hold := move xs; return hold.Count + f();
   end FnG;
   public static method Main(): int
