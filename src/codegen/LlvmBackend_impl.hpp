@@ -25960,6 +25960,43 @@ private:
             return false;
         return returnedCaptureVars_.count(key) != 0;
     }
+    // fix #9718 (§27.5 / §28.9, v0.360): a CLOSURE local this function body
+    // declares, captures and also returns by name (`return r;`) keeps the
+    // #4198 verdict above only where it must. #4198 suppressed EVERY capture's
+    // envdtor content release, so the one reference the first capture takes
+    // over from the frame was given back by nothing on any path that does NOT
+    // return the local by name: an early `return lambda() => r() + 100;` (or
+    // `return w;` over a `w` that captures `r`) leaked the closure and its
+    // environment. The conflict #4198 resolved is only between the envdtor's
+    // release and the return's silent TRANSFER of the same reference. Resolve
+    // it at the return instead: the envdtors release as for any captured local
+    // and `return r;` takes a reference of its own whenever a capture cell
+    // holds the value (`closureReturnedEnvOwned_`, read by lowerStmt's return
+    // arm); with no cell the slot's reference transfers as before.
+    //
+    // Declined (the #4198 verdict stands, a leak at worst): an async / iterator
+    // frame, a capture site inside a loop (a return lowered BEFORE the capture
+    // site could then run after it), a local the body writes, a local captured
+    // by more than one lambda, and a local this function does not declare (a
+    // transitive capture in a nested lambda).
+    bool returnedClosureLocalCaptureOwnsRef(const void* key,
+                                            const sema::TypeRef* semaTy) {
+        if (!capturedLocalReturnedByName(key, semaTy)) return false;
+        if (!semaTy || semaTy->kind != sema::TypeRef::Kind::Function)
+            return false;
+        if (smStateStruct_ || !loopStack_.empty()) return false;
+        if (assignedCaptureVars_.count(key)) return false;
+        // ONE capturing env: a cell shared by several envs is freed by one
+        // designated envdtor, and a sibling env that dies after it (the return
+        // of the local by name kills them in reverse declaration order) would
+        // read its content release through a freed cell.
+        if (!singleCaptureLocals_.count(key) || multiCaptureLocals_.count(key))
+            return false;
+        auto ddf = declScopeDepthFn_.find(key);
+        return ddf != declScopeDepthFn_.end() && ddf->second == currentFn_;
+    }
+    std::unordered_set<const void*> closureReturnedEnvOwned_;
+
     // §27.5 / #694: LambdaExpr nodes that DEFINITELY escape the function (directly
     // returned). Computed once per body by collectDefinitelyEscapingLambdas;
     // consulted in lowerLambda to arm the envdtor cell-free.

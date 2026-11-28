@@ -4125,12 +4125,20 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         const bool capturedLocalKeptWithoutReference =
             ce.closureContent &&
             closureKeptCaptureLocals_.count(static_cast<const void*>(decl));
+        // fix #9718 (§27.5 / §28.9, v0.360): a closure local returned by name
+        // keeps its envdtor release when `return <local>;` can take its own
+        // reference instead (see returnedClosureLocalCaptureOwnsRef).
+        const bool returnedLocalReturnTakesRef =
+            ce.closureContent &&
+            returnedClosureLocalCaptureOwnsRef(static_cast<const void*>(decl),
+                                               ce.semaTy);
         ce.suppressContentRcInEnvdtor =
             mutatedSharedCaptureCell(
                 static_cast<const void*>(decl), ce.semaTy,
                 /*freshCellPerIteration=*/forceFresh) ||
-            capturedLocalReturnedByName(static_cast<const void*>(decl),
-                                         ce.semaTy) ||
+            (capturedLocalReturnedByName(static_cast<const void*>(decl),
+                                         ce.semaTy) &&
+             !returnedLocalReturnTakesRef) ||
             capturedLocalKeptWithoutReference;
         // fix #3752 (§28.2 / §27.5 / §28.9, v0.286): THE FIRST capture's
         // envdtor is the captured local's DEFERRED SCOPE-END RELEASE — and a
@@ -4370,6 +4378,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 }
             }
         }
+        // fix #9718: decided AFTER the #3752 deferral above, which may
+        // suppress the envdtor release again (the owner scope then holds the
+        // single release, and the return's disposal erase is the transfer).
+        if (returnedLocalReturnTakesRef && !ce.suppressContentRcInEnvdtor)
+            closureReturnedEnvOwned_.insert(static_cast<const void*>(decl));
         // fix #9696 (§28.9, §27.5, v0.360): the declaration registered a
         // PENDING owner-scope content release (armStringLocalRefcount) so that
         // exits lowered before this capture site carry it. The first capture

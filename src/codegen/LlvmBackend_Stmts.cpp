@@ -5606,6 +5606,35 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             if (namesParam(namesParam, retCore, false))
                 markOwningChoiceArgMovedFrom(retCore);
         }
+        // fix #9718 (§27.5 / §28.9, v0.360): `return r;` of a CLOSURE local a
+        // lambda captured (its envdtors release the content, as for any captured
+        // local) takes a reference of its own when a capture cell holds the
+        // value, before the scope-exit disposals run. With no cell (the capture
+        // site was not reached) the slot still holds the frame's reference and
+        // it transfers as it always did. See returnedClosureLocalCaptureOwnsRef.
+        if (retSlot && v && v->getType()->isPointerTy() &&
+            currentFn_ == boxCaptureLocalsFn_ && !smStateStruct_ &&
+            !terminatorOrNull(builder_.GetInsertBlock()) &&
+            cellVars_.count(retSlot)) {
+            if (auto* rid = dynamic_cast<const ast::IdentifierExpr*>(
+                    rs->value.get())) {
+                auto* rloc = dynamic_cast<sema::LocalSymbol*>(
+                    ctx_.exprSymbol(*rid));
+                if (rloc && rloc->decl &&
+                    closureReturnedEnvOwned_.count(
+                        static_cast<const void*>(rloc->decl))) {
+                    llvm::Value* cellp =
+                        builder_.CreateLoad(ptrTy(), retSlot, "ret.cell");
+                    llvm::Value* live = builder_.CreateICmpNE(
+                        cellp, llvm::ConstantPointerNull::get(ptrTy()),
+                        "ret.cell.live");
+                    llvm::Value* own = builder_.CreateSelect(
+                        live, v, llvm::ConstantPointerNull::get(ptrTy()),
+                        "ret.cell.ref");
+                    emitClosureRetain(own);
+                }
+            }
+        }
         if (retSlot) {
             for (auto& scope : disposeStack_) {
                 scope.erase(
