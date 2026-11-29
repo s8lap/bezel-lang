@@ -7569,6 +7569,26 @@ bool MethodOwnership::calleeArgIsOwnedSink(
 void MethodOwnership::reportArgConsumeCapturedOwned(const ast::CallArgument& a,
                                                     bool ownedSinkParam) {
     if (!a.value || !isCapturedOwnedBinding(*a.value)) return;
+    // fix #9877 (§28.3 *Captured owned bindings*, §22.3 *ref and out argument
+    // locations*, §28.3.3 *State match on reassignment*, v0.360): a `ref` /
+    // `out` argument NAMING a captured owned binding is a WRITE to it — the
+    // callee stores through the location, the second spelling of `b := e`.
+    // §28.3: inside a closure "assignment to it ... [is a] compile error — a
+    // closure cannot consume, reassign, or dispose a captured owned binding",
+    // and §22.3 forbids `ref`/`out` to name a location of owned state. The
+    // method-body spelling is `checkRefOutOwnedOperand`'s; a lambda body never
+    // reaches it. MEASURED on r30-c1: `var b: Pt? := null; b := new Pt(5);
+    // var f := lambda() => d.TryGetValue("k", out b);` compiled clean and was
+    // an ASan heap-use-after-free (the write drops the owned value; the
+    // binding's scope end disposes the dictionary's element). The text is the
+    // `:=` form's own ("assign to"). // per §28.3, §22.3, v0.360
+    if (a.modifier == "out" || a.modifier == "ref") {
+        const auto* wid =
+            dynamic_cast<const ast::IdentifierExpr*>(a.value.get());
+        if (wid) reportCapturedOwnedConsume(wid->name, wid->span.begin,
+                                            "assign to");
+        return;
+    }
     // MARKED transfer (`owned r`) OR an UNMARKED bare identifier flowing into an
     // owned (consuming) parameter. A `ref`/`out`/`scoped`/`out owned` modifier is
     // NOT an ownership consume of the passed value, and a bare identifier into a
