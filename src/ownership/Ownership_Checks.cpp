@@ -36312,6 +36312,16 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             return;
         }
     } else if (auto* mref = dynamic_cast<const ast::MemberAccessExpr*>(&arg)) {
+        // fix #9888 (§28.14 v1 admission bounds item 3, §27.6, §27.7.1,
+        // v0.360): a TYPE-QUALIFIED property reference (`Box.Size`,
+        // `Box<int>.Size`, `string.Length`) forms the getter `(Receiver) -> P`
+        // over a type name, so it has no receiver to capture. It is a method
+        // reference ("property references follow the method-reference rule
+        // (the getter is the method)", §27.7.1), and bound 3 lists method
+        // references among the verified forms ("whose capture is the
+        // receiver"): its capture set is empty, as for a static method
+        // reference, and capture-free callbacks are always admitted.
+        if (ctx_.typeQualifiedPropertyRef(&arg)) return;
         // Method reference `obj.M`: its captured environment is the receiver
         // (§28.3 / §27.6) — enumerate the receiver's identifier roots.
         if (dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(arg)) &&
