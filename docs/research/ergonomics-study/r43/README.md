@@ -1,6 +1,6 @@
 # Ergonomics recheck on r43
 
-*2026-11-29. Pre-release compiler r43 (`bezelc-0.0.0-c81a9e5f`), compared side by side with r42 (`bezelc-0.0.0-8ccf7ff0`). Both were run in checked disposal mode, as `bezelc --checked-disposal file.bzl -o exe`. Docs on this branch are at v0.361. Evidence only: no proposals, no issues filed.*
+*2026-11-29. Pre-release compiler r43 (`bezelc-0.0.0-c81a9e5f`), compared side by side with r42 (`bezelc-0.0.0-8ccf7ff0`). Both were run in checked disposal mode, as `bezelc --checked-disposal file.bzl -o exe`. Docs on this branch are at v0.361. Evidence only: no proposals. The issues for the frictions that had none were filed on 2026-11-29.*
 
 ## Runner totals
 
@@ -70,42 +70,53 @@ r43 implements all of them. Remove the markers through the spec-change process.
 | **A missing file reads as empty (no `FileNotFoundException`)** | N003 | #7057 |
 | **Trust report silent on a primary-constructor parameter stored by a field initializer** | N032 | #7467 |
 | **`Locked<T>` not implemented, and its cascade** | F094, F095 | #1721 |
-| **Diagnostic cascades and misplaced errors.** These are: nested `case` (215 lines); unknown `"""` literal (17 lines); `out` as a name (5 to 8 lines); t28's 8 conversion errors before the call-bounded cause; t09's typeof plus `Equals` errors; the JSON end-of-object run-time messages; and `return` as an arm body, where the error is reported at the following `end` line. | F027, F060, F066, F077, F085, N011, N039 | none |
+| **Diagnostic cascades and misplaced errors.** These are: nested `case` (215 lines); unknown `"""` literal (17 lines); `out` as a name (5 to 8 lines); t28's 8 conversion errors before the call-bounded cause; t09's typeof plus `Equals` errors; the JSON end-of-object run-time messages; and `return` as an arm body, where the error is reported at the following `end` line. | F027, F060, F066, F077, F085, N011, N039 | #9957, #9959, #9956, #9955, #9953, #9954, #9958 |
 | **Query surface: no `MaxBy`/`MinBy`** | F024, F068 | #1457 (proposal 0026) |
 | **Text stdlib** | | |
 | — no regex | F006, N037 | #1449 (proposal 0020) |
-| — no whitespace split | F001 | none |
-| — no CSV reader | F016 | none |
+| — no whitespace split | F001 | #9960 |
+| — no CSV reader | F016 | #9961 |
 | **Serialization shape** | | |
-| — `JsonOptions` is five positional components with no defaults | F057, N012 | none |
-| — no naming policy | F061, N013 | none |
-| — no end-of-object probe in `IDeserializer` | F059 | none |
-| — no default for `serialized optional` | N014 | none |
+| — `JsonOptions` is five positional components with no defaults | F057, N012 | #9962 |
+| — no naming policy | F061, N013 | #9963 |
+| — no end-of-object probe in `IDeserializer` | F059 | #9964 |
+| — no default for `serialized optional` | N014 | #9965 |
 | **IO and dates** | | |
 | — no file-size API | F051 | none (proposal 0071 not in stdlib) |
-| — `DateOnly` has no arithmetic | F091 | none |
+| — `DateOnly` has no arithmetic | F091 | #9966 |
 | **Design gaps, by design today** | | |
 | — no tuples | F034, F070 | none (DECLINED.md: deferred, D-0002) |
-| — no choice case-name string | F025 | none |
-| — no single-lookup upsert | F039 | none |
+| — no choice case-name string | F025 | #9967 |
+| — no single-lookup upsert | F039 | #9968 |
 
 Known gaps, not probed further: reflection (F029 `typeof(E).EnumValues`, N005 `GetType()`; #3819).
 
-**Frictions with no issue:**
+**Issues filed on 2026-11-29 for the frictions that had none:**
 
-- the diagnostic cascades in the table above: F027, F060, F066, F077, F085, N011 and N039;
-- whitespace split;
-- a CSV reader;
-- the five positional `JsonOptions` components with no defaults;
-- a JSON naming policy;
-- an `IDeserializer` end-of-object probe;
-- a `serialized optional` default;
-- a file-size API;
-- `DateOnly` arithmetic;
-- tuples (a deferred design item);
-- a choice case-name string;
-- a single-lookup upsert;
-- no document warns about N025's sender-minting trap. The trap itself is a language rule (n/a).
+- Diagnostics:
+  - nested statement `case` cascade (F085): #9953;
+  - `"""` literal cascade (N011): #9954;
+  - `out` as a parameter name (F077): #9955;
+  - nested generic calls, spurious conversion errors before the call-bounded cause (F066): #9956;
+  - `typeof` failure followed by a bogus `Equals` arity error (F027): #9957;
+  - `return` as an arm body, reported at the `end` (N039): #9958;
+  - JSON end-of-object run-time messages (F060): #9959.
+- Stdlib gaps:
+  - whitespace split (F001): #9960;
+  - a CSV reader (F016): #9961;
+  - `JsonOptions` positional components with no defaults (F057, N012): #9962;
+  - a JSON naming policy (F061, N013): #9963;
+  - an `IDeserializer` end-of-object probe (F059): #9964;
+  - a `serialized optional` default (N014): #9965;
+  - `DateOnly` arithmetic (F091): #9966;
+  - a choice case-name string (F025): #9967;
+  - a single-lookup upsert (F039): #9968.
+- Docs: the sender-minting trap (N025): #9969.
+
+**Not filed:**
+
+- The file-size API (F051): proposal 0071 is pending and has no tracking issue (its header says "none yet"), so there was nothing to comment on.
+- Tuples (F034, F070): deferred as D-0002.
 
 ## Method
 
