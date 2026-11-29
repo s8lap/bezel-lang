@@ -4005,6 +4005,55 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 }
             }
         }
+        // fix #9878 (§27.5 / §28.9 / §28.3.3, v0.360): a captured `string?`
+        // LOCAL whose slot owns a reference is captured exactly as its
+        // non-nullable `string` twin. §28.9 makes both the same
+        // runtime-managed reference (the nullable one has a null state), and
+        // §27.5 makes a write through the closure the same write as the
+        // frame's. The frame's writes already retained the value stored and
+        // released the one displaced (lowerStringLocalReassign: the slot is
+        // classified, stringLocalSlotOwnsRef), but every arm here asked for
+        // the NON-nullable type: the envdtor did not give the cell's content
+        // back (#9091's leak) and a lambda's write was a plain store, so the
+        // frame's next write released a reference the cell never took —
+        // `refcount over-release (string)` on
+        //     var s: string? := null; var f := lambda() => do s := t; end;
+        //     f(); s := "x" + 2.ToString();
+        // Declined, so the base stands: an unclassified local (its frame
+        // writes are plain stores too), a loop, pattern or catch binding, an
+        // accessor `value`, and an inline-`out` recipient. A local the walk
+        // still releases at its own scope end (one a lambda only WRITES) is
+        // admitted: that entry is rebound onto the cell holder and skipped
+        // there (#9773), so the cell's accounting is the one release.
+        //
+        // The verdict is taken at the FIRST capture (the one that boxes the
+        // slot), in the declaring frame, and re-taken by every lowering of
+        // the declaration (an inlined or specialized body lowers it again,
+        // under its own classification); a later capture, a nested lambda's
+        // included, reads it.
+        if (isStringTypeRef(ce.semaTy) && ce.semaTy->nullable) {
+            const void* dk = static_cast<const void*>(decl);
+            if (!alreadyBoxed) {
+                const bool owned =
+                    currentFn_ == stringReleaseEligibleFn_ && !isForVar &&
+                    !isPatternBinding &&
+                    !(declSym && declSym->isCatchBinding) &&
+                    dynamic_cast<const ast::PropertyDecl*>(decl) == nullptr &&
+                    !inlineOutVarSlots_.count(slot) &&
+                    (stringBorrowAll_.count(dk) ||
+                     stringLocalCandidates_.count(dk));
+                if (owned) {
+                    nullableStringCellOwnedDecls_.insert(dk);
+                    if (declSym) cellOwnedContentParams_.insert(declSym);
+                } else {
+                    nullableStringCellOwnedDecls_.erase(dk);
+                    if (declSym) cellOwnedContentParams_.erase(declSym);
+                }
+            }
+            if (nullableStringCellOwnedDecls_.count(dk))
+                ce.semaTy =
+                    ctx_.primitiveTypeRef(sema::PrimitiveType::String);
+        }
         // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the captured CONTENT is a
         // closure cell when the local's DECLARED TYPE says so …
         ce.closureContent = ce.semaTy &&
@@ -4399,6 +4448,21 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
              // the capture sits in - see capturedStringReturnedOwned.
              (contentIsString &&
               capturedStringReturnedOwned(static_cast<const void*>(decl))) ||
+             // fix #9878 (§28.9, §27.5, v0.360): a `string?` local whose cell
+             // owns its content (nullableStringCellOwnedDecls_, decided
+             // above) and that a lambda writes while another env shares the
+             // cell. Every write retains the new value and releases the old,
+             // and mutatedSharedCaptureCell keeps each envdtor from releasing
+             // the shared content, so the owner scope releases the final
+             // value once. Non-escaping envs only (cellFreeEligible_). The
+             // non-null `string` twin keeps the #9380 residue.
+             (contentIsString &&
+              nullableStringCellOwnedDecls_.count(
+                  static_cast<const void*>(decl)) &&
+              assignedCaptureVars_.count(static_cast<const void*>(decl)) &&
+              mutatedSharedCaptureCell(static_cast<const void*>(decl),
+                                       ce.semaTy,
+                                       /*freshCellPerIteration=*/false)) ||
              (closureLocalCapturedCell_.count(static_cast<const void*>(decl)) &&
               assignedCaptureVars_.count(static_cast<const void*>(decl)) &&
               mutatedSharedCaptureCell(static_cast<const void*>(decl),

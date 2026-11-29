@@ -26227,10 +26227,30 @@ private:
     // own); for the NULLABLE `string?` the whole reassignment was declined,
     // leaving the cell's content a bare borrow of the caller's value — a
     // heap-use-after-free for an escaping closure that reads it.
+    //
+    // fix #9878 (§27.5 / §28.9, v0.360): a captured `string?` LOCAL whose
+    // declaring frame owns a reference for its current value
+    // (`nullableStringCellOwnedDecls_`) has its symbol recorded here too, so a
+    // lambda's write into its cell takes the same retain-new / release-old the
+    // frame's own writes take.
     std::unordered_set<const sema::Symbol*> cellOwnedContentParams_;
+    // fix #9878 (§27.5 / §28.9 / §28.3.3, v0.360): the captured `string?`
+    // LOCALS whose capture cell owns a reference to its content exactly as a
+    // captured non-nullable `string` local's does. The declaring frame's slot
+    // owns one (a `var` the string walk classified: a borrow initializer is
+    // retained at bind, a producer's +1 is transferred), the frame's writes
+    // release what they displace, and the capture hands that reference to the
+    // cell. lowerLambda then classifies the capture at `string` (null-safe
+    // runtime helpers make the null state a no-op), so every env and every
+    // write keep the non-nullable twin's accounting. Decided in the declaring
+    // frame at the capture that boxes the slot, where the classification is
+    // visible, and keyed by the declaration, so a later capture, a nested
+    // lambda's included, reads the same verdict.
+    std::unordered_set<const void*> nullableStringCellOwnedDecls_;
     // fix #9069 (§27.5 / §28.9, v0.359): does `target` name a CAPTURE CELL of a
-    // string parameter whose cell owns a reference to its content (the set
-    // above)? Such a cell may drop the value a write displaces.
+    // string parameter (or, fix #9878, a classified `string?` local) whose cell
+    // owns a reference to its content (the set above)? Such a cell may drop the
+    // value a write displaces.
     bool captureCellOwnsItsContent(const ast::Expr& target) const {
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(&target);
         if (!id) return false;
