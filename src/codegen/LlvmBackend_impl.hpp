@@ -31659,7 +31659,26 @@ private:
                                        sema::TypeRef*& elemRef,
                                        bool ownFreshGroupings = false,
                                        llvm::Value** outRecvArr = nullptr,
-                                       bool ownSourceTemp = true);
+                                       bool ownSourceTemp = true,
+                                       bool snapshotToK8 = false);
+
+    // fix #9829 (stdlib §5, spec §28.3.11, §28.9, §28.11, v0.360): set by
+    // `lowerToLazyEnumerator` when it took the `snapshotToK8` arm for a
+    // `string`-element user / vtable-backed `IEnumerable<T>` receiver: the
+    // snapshot array was queued on the K8 full-expression boundary (every
+    // element's +1 released there) and the lazy source BORROWS it. A direct
+    // `ToArray` reads it to know the drain's +1 is NOT transferred to its
+    // result (the result takes its own).
+    bool lastSnapshotDeferredK8_ = false;
+
+    // fix #9829 (stdlib §5, §28.3.11, §28.11, v0.360): queue the fresh
+    // `Array<string>` snapshot a user / vtable-backed `IEnumerable<string>`
+    // drain materialized, each slot holding the drain's +1, for release (the
+    // `bz_array_free` with the string-release thunk) at the K8 boundary of the
+    // full expression — after every use of an element terminal's result — and
+    // on the exception edge. Returns false (nothing queued, the caller keeps
+    // the owning wrap) when no scope can take it.
+    bool registerStringSnapshotTempK8(llvm::Value* arr);
 
     // fix #9376 (stdlib §4.8 / §4.9, v0.360): a lazy LINQ source `<place>.Keys`
     // on a Dictionary reads the table's reference-counted Keys view (runtime

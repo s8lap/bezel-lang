@@ -3656,8 +3656,10 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
                                             sema::TypeRef*& elemRef,
                                             bool ownFreshGroupings,
                                             llvm::Value** outRecvArr,
-                                            bool ownSourceTemp) {
+                                            bool ownSourceTemp,
+                                            bool snapshotToK8) {
     if (outRecvArr) *outRecvArr = nullptr;
+    lastSnapshotDeferredK8_ = false;
     auto* recvTy = ctx_.exprType(recvExpr);
     // #6380 (§28.3 *unbound owned temporaries*, §28.9, stdlib §4.4–§4.11 /
     // §4.17–§4.18, v0.338): does this receiver have an OWNER of its own? It does
@@ -3768,6 +3770,29 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
         llvm::Type* et = elemRef ? lowerTypeRef(resolveTypeParamRef(elemRef))
                                  : i32();
         int64_t esz = lazyElemSize(et, module_->getDataLayout());
+        // fix #9829 (stdlib §5, spec §28.3.11, §28.9, §28.11, v0.360): a
+        // DIRECT terminal over a `string`-element receiver. The drain took a
+        // +1 per element (`emitStringRetain`) that no owning wrap below ever
+        // gives back (`bz_lazy_from_owned_array` frees the array with a null
+        // element disposer), so every element leaked; and the snapshot may hold
+        // the ONLY reference to an element, which an element terminal's result
+        // reads after the call. Queue the snapshot on the K8 boundary (the
+        // array free releases each +1 there, after every use) and let the lazy
+        // source BORROW it. Everything that is not a direct terminal keeps the
+        // owning wrap (its lifetime is the lazy pipeline's, not the
+        // expression's).
+        if (snapshotToK8 && elemRef) {
+            const sema::TypeRef* sRef = resolveTypeParamRef(elemRef);
+            if (sRef && sRef->kind == sema::TypeRef::Kind::Primitive &&
+                sRef->primitive == sema::PrimitiveType::String &&
+                et->isPointerTy() && registerStringSnapshotTempK8(matArr)) {
+                lastSnapshotDeferredK8_ = true;
+                auto* borrowFn =
+                    declareC("bz_lazy_from_array", ptrTy(), {ptrTy(), i64()});
+                return builder_.CreateCall(
+                    borrowFn, {matArr, builder_.getInt64(esz)}, "lazy.ienum");
+            }
+        }
         // The materialized array is a fresh temporary with no other owner — wrap
         // it as an OWNING lazy ARRAY source so bz_lazy_dispose frees it (leak-free
         // for both the terminal drain and the Where/Select/… for-in consumers).
@@ -4185,6 +4210,18 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
         const bool strElem =
             strRef && strRef->kind == sema::TypeRef::Kind::Primitive &&
             strRef->primitive == sema::PrimitiveType::String;
+        // fix #9829: a DIRECT terminal queues the snapshot on the K8 boundary
+        // instead (see the vtable-backed arm above): the lazy source's own
+        // release at its dispose would free an element the terminal's result
+        // still names.
+        if (snapshotToK8 && strElem && et->isPointerTy() &&
+            registerStringSnapshotTempK8(userArr)) {
+            lastSnapshotDeferredK8_ = true;
+            auto* borrowFn =
+                declareC("bz_lazy_from_array", ptrTy(), {ptrTy(), i64()});
+            return builder_.CreateCall(
+                borrowFn, {userArr, builder_.getInt64(esz)}, "lazy.userenum");
+        }
         auto* ownFn = declareC(strElem ? "bz_lazy_from_owned_str_dict_array"
                                         : "bz_lazy_from_owned_array",
                                ptrTy(), {ptrTy(), i64()});
@@ -5110,8 +5147,15 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         }
 
         sema::TypeRef* elemRef = nullptr;
-        llvm::Value* lazy = lowerToLazyEnumerator(*ma->target, elemRef);
+        // fix #9829 (§28.3.11, §28.9, v0.360): a direct `ToArray` over a
+        // user / vtable-backed `IEnumerable<string>` lets the drain's snapshot
+        // ride the K8 boundary (the result takes its own +1 below).
+        llvm::Value* lazy = lowerToLazyEnumerator(
+            *ma->target, elemRef, /*ownFreshGroupings=*/false,
+            /*outRecvArr=*/nullptr, /*ownSourceTemp=*/true,
+            /*snapshotToK8=*/true);
         if (!lazy) return nullptr;
+        const bool snapshotDeferredK8 = lastSnapshotDeferredK8_;
         int64_t esz = lazyElemSize(elemLlvmOf(elemRef), module_->getDataLayout());
         // fix #6550 / §28.11 / §28.9 / §9.7 (v0.338): when the produced element
         // is a `DictionaryEntry<K, V>` whose Key is a runtime-managed `string`,
@@ -5232,7 +5276,10 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
                 elemStrRef->kind == sema::TypeRef::Kind::Primitive &&
                 elemStrRef->primitive == sema::PrimitiveType::String) {
                 if (auto* recvTy = ctx_.exprType(*ma->target)) {
-                    if (isVtableBackedIEnumerableType(recvTy))
+                    // fix #9829: a deferred snapshot releases its OWN +1 at the
+                    // K8 boundary, so the result's +1 is the outer retain's.
+                    if (isVtableBackedIEnumerableType(recvTy) &&
+                        !snapshotDeferredK8)
                         skipOuterRetain = true;
                 }
             }

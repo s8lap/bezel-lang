@@ -4484,7 +4484,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         isArr = true;  // route through the concrete-array terminal lowerings
     } else if (lazyTerminal) {
         sema::TypeRef* elemRef = nullptr;
-        llvm::Value* lazy = lowerToLazyEnumerator(*ma->target, elemRef);
+        // fix #9829 (stdlib §5, §28.3.11, v0.360): a DIRECT terminal over a
+        // user / vtable-backed `IEnumerable<string>` queues the drain's
+        // snapshot on the K8 boundary (see `lowerToLazyEnumerator`).
+        llvm::Value* lazy = lowerToLazyEnumerator(
+            *ma->target, elemRef, /*ownFreshGroupings=*/false,
+            /*outRecvArr=*/nullptr, /*ownSourceTemp=*/true,
+            /*snapshotToK8=*/true);
         if (!lazy) return nullptr;
         // #1252 / §29.11: a bound lazy var consumed by a prior for-loop or
         // terminal op holds null in its slot (the affine single-consumption null).

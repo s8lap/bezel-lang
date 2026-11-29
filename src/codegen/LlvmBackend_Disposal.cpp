@@ -11718,6 +11718,34 @@ void Emitter::registerDictViewSnapshotTempK8(const ast::Expr* recvExpr,
 }
 
 
+// fix #9829 (stdlib §5, spec §28.3.11 *Unbound owned temporaries*, §28.9,
+// §28.11, v0.360): see the declaration. The twin of
+// `registerDictViewSnapshotTempK8` for the `Array<string>` snapshot a
+// user / vtable-backed `IEnumerable<string>` drain builds: each slot holds the
+// +1 the drain took (`emitStringRetain`), and a string element may be the
+// ONLY reference left once the per-consumption enumerator is disposed. An
+// element terminal's result is read after the call (`First().Length`), so the
+// release is the K8 boundary's, not the terminal's.
+bool Emitter::registerStringSnapshotTempK8(llvm::Value* arr) {
+    if (!arr || !arr->getType()->isPointerTy()) return false;
+    if (llvm::isa<llvm::ConstantPointerNull>(arr)) return false;
+    if (disposeStack_.empty() || emittingDisposerBody_ || !currentFn_)
+        return false;
+    llvm::AllocaInst* slot = entryAllocaNullPtr();
+    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    builder_.CreateStore(arr, slot);
+    Disposal d{slot, nullptr};
+    d.collection = true;
+    d.collectionElemDisposer = stringElementReleaseThunk();
+    d.unwindOnly = false;
+    d.dynamicDispose = false;
+    d.releaseOnUnwindOnly = true;
+    disposeStack_.back().push_back(d);
+    k8RecvTemps_.push_back(K8RecvTemp{slot, currentFn_, "Array"});
+    return true;
+}
+
+
 // fix #7841 (§26.7, §28.3 K8.1, §28.9, v0.355) — see the declaration of
 // `k8ExtStringRecvCalls_` in LlvmBackend_impl.hpp.
 const ast::Expr* Emitter::extStringRecvReadClaimTarget(
