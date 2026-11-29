@@ -64745,6 +64745,10 @@ void Emitter::collectDefinitelyEscapingLambdas(
 // family that can carry a nested expression or statement list (the same
 // enumeration as collectBoxStorageFields's #8216 scan); a form this walk does
 // not descend into would hide a store, so the list is exhaustive.
+// fix #9886 (§19.3, v0.360): a `case` arm's PATTERN is part of that family
+// (`pattern()` below): `case` is the only form that carries a pattern, `is` /
+// `as` take a type, and a lambda parameter's destructuring admits only
+// bindings (§27.4).
 namespace {
 // fix #9867 (§23.4, v0.360): the name an indexer's accessor units are keyed
 // by. An indexer has no name (`property [i: int]`), and `x[i]` names none;
@@ -64932,6 +64936,7 @@ struct FieldStoreUnitWalker9855 {
         } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
             expr(cs->scrutinee.get());
             for (auto& arm : cs->arms) {
+                pattern(arm.pattern.get());
                 expr(arm.guard.get());
                 expr(arm.exprBody.get());
                 body(arm.stmts);
@@ -64940,6 +64945,28 @@ struct FieldStoreUnitWalker9855 {
         // BreakStmt / ContinueStmt carry nothing; a LocalTypeDecl's members
         // are bodies of their own (collectFieldStoreUnits9855 reaches them
         // through their symbols).
+    }
+    // fix #9886 (§19.3, §27.5, §28.9, v0.360): a pattern holds expressions
+    // that run when the pattern is tested: a relational pattern's operand
+    // (`> Lim()`), a range pattern's bounds, a constant alternative, and
+    // those of every nested, positional, named-slot and alternative
+    // sub-pattern (A.7 `Pattern`). A method called there is a named callee
+    // like any other, so its store to the field must be seen.
+    void pattern(const ast::Pattern* p) {
+        if (!p) return;
+        if (auto* r = dynamic_cast<const ast::RelOpPattern*>(p)) {
+            expr(r->expr.get());
+        } else if (auto* rg = dynamic_cast<const ast::RangePattern*>(p)) {
+            expr(rg->rangeExpr.get());
+        } else if (auto* c = dynamic_cast<const ast::ConstantPattern*>(p)) {
+            for (auto& k : c->constants) expr(k.get());
+        } else if (auto* a = dynamic_cast<const ast::AltPattern*>(p)) {
+            for (auto& m : a->members) pattern(m.get());
+        } else if (auto* d = dynamic_cast<const ast::DestructuringPattern*>(p)) {
+            for (auto& sp : d->subPatterns) pattern(sp.pattern.get());
+        }
+        // Discard / Null / Binding / Named / Type patterns carry no
+        // expression that runs.
     }
     void expr(const ast::Expr* e) {
         if (!e) return;
@@ -65052,6 +65079,7 @@ struct FieldStoreUnitWalker9855 {
         } else if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
             expr(ce->scrutinee.get());
             for (auto& arm : ce->arms) {
+                pattern(arm.pattern.get());
                 expr(arm.guard.get());
                 expr(arm.exprBody.get());
                 body(arm.stmts);
