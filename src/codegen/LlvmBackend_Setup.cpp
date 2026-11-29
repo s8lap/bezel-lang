@@ -33839,6 +33839,52 @@ bool Emitter::capturedStringReturnedEscaping(const void* declNode) const {
 }
 
 
+// fix #9772 (§27.5, §28.9, v0.360): see the declaration in
+// LlvmBackend_impl.hpp. The two shapes capturedStringReturnedEscaping
+// declines, each of which kept the #4198 transfer: `return s;` handed the
+// frame's one reference to the caller with every env still reading it.
+//   - WRITTEN (by the frame or by a lambda): the envs share the one cell
+//     (§27.5: "Modifications to a captured variable inside the lambda are
+//     visible outside, and vice versa"), so what the cell holds at the end is
+//     not what any one holder took a reference to.
+//   - a STATE-MACHINE frame: an entry slot does not survive a suspension.
+// Both take #9848's model instead. The cell owns one reference to its current
+// content (every write releases what it displaces, lowerStringLocalReassign),
+// the frame and every env hold a counted reference to the cell, and the last
+// of them releases the content with `bz_cell_release_string`; every `return`
+// of the local mints the caller's reference. An exit lowered before the
+// capture site releases the pre-boxing slot (armStringLocalRefcount; the
+// entry stops releasing once the capture rebinds it to the holder, #9773).
+bool Emitter::capturedStringReturnedCellOwned(const void* declNode) const {
+    if (!declNode || currentFn_ != stringReleaseEligibleFn_ ||
+        currentFn_ != cellFreeEligibleFn_ ||
+        currentFn_ != boxCaptureLocalsFn_)
+        return false;
+    if (!returnedCaptureVars_.count(declNode) ||
+        cellFreeEligible_.count(declNode))
+        return false;
+    if (!assignedCaptureVars_.count(declNode) && !smStateStruct_)
+        return false;
+    if (!singleCaptureLocals_.count(declNode) &&
+        !multiCaptureLocals_.count(declNode))
+        return false;
+    // A local the escape walk kept releasable (a lambda that only WRITES it
+    // is not an escape, #1997) is admitted too: its scope-end `stringRelease`
+    // is the pre-capture release below, and its returns mint (#9712).
+    if (!stringLocalCandidates_.count(declNode) &&
+        !stringBorrowAll_.count(declNode))
+        return false;
+    LocalDeclInitView view =
+        localDeclInitView(static_cast<const ast::Node*>(declNode));
+    if (!view.init || view.isUsing) return false;
+    const sema::TypeRef* lt = nullptr;
+    if (view.type) lt = ctx_.resolvedType(*view.type);
+    if (!lt) lt = ctx_.exprType(*view.init);
+    return lt && !lt->nullable && lt->kind == sema::TypeRef::Kind::Primitive &&
+           lt->primitive == sema::PrimitiveType::String;
+}
+
+
 // #429 (RETURN-escape category) / §4.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. A returned IDENTIFIER names a non-nullable string LOCAL
 // that owns a +1 in its slot when EITHER it was retained at bind (a borrow local
@@ -33863,6 +33909,9 @@ bool Emitter::returnedStringLocalOwnsPlusOne(const ast::Expr* e) const {
     // fix #9754: the escaping twin - the frame's entry slot keeps its
     // reference, so every return of the local mints the caller's.
     if (capturedStringReturnedEscaping(declNode)) return false;
+    // fix #9772: the written / state-machine twin - the capture cell keeps
+    // its reference to the content, so every return mints the caller's.
+    if (capturedStringReturnedCellOwned(declNode)) return false;
     // A borrow local was retained at bind (owns a +1) — but only an ESCAPING
     // one hands that +1 over: a non-escaping borrow local is in
     // stringBorrowRetainEligible_ and is released at scope end, so a consumer
@@ -35356,6 +35405,18 @@ void Emitter::armStringLocalRefcount(const void* declNode,
         Disposal d{frameRef, nullptr};
         d.stringRelease = true;
         d.nullSlotAfterRelease = true;
+        disposeStack_.back().push_back(d);
+        return;
+    }
+    // fix #9772 (§27.5, §28.9, v0.360): its written / state-machine twin. The
+    // frame's reference is the slot's until the capture moves it into the
+    // cell, which then owns it (capturedStringReturnedCellOwned): an exit
+    // lowered before the capture site releases the slot, and once the
+    // capture rebinds this entry onto the cell holder it releases nothing
+    // (#9773) - the frame's counted cell release gives the content back.
+    if (capturedStringReturnedCellOwned(declNode)) {
+        Disposal d{slot, nullptr};
+        d.stringRelease = true;
         disposeStack_.back().push_back(d);
         return;
     }

@@ -24756,6 +24756,12 @@ private:
     // it mints the caller's reference. A sync frame only. Defined beside
     // capturedStringReturnedOwned.
     bool capturedStringReturnedEscaping(const void* declNode) const;
+    // fix #9772 (§27.5, §28.9, v0.360): the shapes the above declines - the
+    // local is WRITTEN, or the frame is a state machine. The capture CELL
+    // owns the content's one reference (#9848's `cellOwnsContentDecls_`,
+    // counted, released with the last holder), and each `return` of the
+    // local mints the caller's reference. Defined beside the above.
+    bool capturedStringReturnedCellOwned(const void* declNode) const;
 
     // #429 / §4.6 / §28.9: store `newVal` (a string) into the CLASS string
     // field/auto-property at `fieldAddr` with retain-new / release-old, giving

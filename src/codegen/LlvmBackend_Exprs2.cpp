@@ -4214,7 +4214,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                                         ce.semaTy) &&
             !returnedLocalReturnTakesRef &&
             // fix #9754: the escaping string twin keeps it too.
-            !capturedStringReturnedEscaping(static_cast<const void*>(decl));
+            !capturedStringReturnedEscaping(static_cast<const void*>(decl)) &&
+            // fix #9772: and so does its written / state-machine twin, whose
+            // cell owns the content (decided below, at the counted cell).
+            !capturedStringReturnedCellOwned(static_cast<const void*>(decl));
         const bool storedCapturerTakesRef =
             ce.closureContent && returnedLocalTransfers &&
             !capturedLocalKeptWithoutReference &&
@@ -4223,10 +4226,17 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         ce.suppressedAsMutatedSharedLocal = mutatedSharedCaptureCell(
             static_cast<const void*>(decl), ce.semaTy,
             /*freshCellPerIteration=*/forceFresh);
+        // fix #9772 (§27.5, §28.9, v0.360): a cell-owned returned string
+        // (capturedStringReturnedCellOwned) never has an env release the
+        // content: the cell does, with its last holder. Suppressed from the
+        // first capture on, so no capture below takes a reference for an
+        // env either.
+        const bool cellOwnedReturnedString =
+            capturedStringReturnedCellOwned(static_cast<const void*>(decl));
         ce.suppressContentRcInEnvdtor =
             ce.suppressedAsMutatedSharedLocal ||
             (returnedLocalTransfers && !storedCapturerTakesRef) ||
-            capturedLocalKeptWithoutReference;
+            capturedLocalKeptWithoutReference || cellOwnedReturnedString;
         // fix #3752 (§28.2 / §27.5 / §28.9, v0.286): THE FIRST capture's
         // envdtor is the captured local's DEFERRED SCOPE-END RELEASE — and a
         // deferred release is only sound when the env dies at or AFTER the
@@ -5211,7 +5221,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 !isForVar && !isPatternBinding &&
                 !(declSym && declSym->isCatchBinding) &&
                 (!ce.suppressContentRcInEnvdtor ||
-                 ce.suppressedAsMutatedSharedLocal) &&
+                 ce.suppressedAsMutatedSharedLocal ||
+                 // fix #9772: suppressed because the cell owns it.
+                 capturedStringReturnedCellOwned(dkey)) &&
                 isStringTypeRefNonNull(ce.semaTy);
             const bool lContentsGateOpen =
                 !contentsAlsoManaged ||
@@ -5322,11 +5334,18 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             if (firstArming && inDeclaringFrame &&
                 currentFn_ == boxCaptureLocalsFn_ && !isForVar &&
                 !isPatternBinding && !(declSym && declSym->isCatchBinding) &&
-                !ce.suppressContentRcInEnvdtor && !ce.releaseBoxInEnvdtor &&
+                !ce.releaseBoxInEnvdtor &&
                 !ce.closureContent && isStringTypeRefNonNull(ce.semaTy) &&
-                assignedCaptureVars_.count(dkey) &&
-                !capturedLocalReturnedByName(dkey, ce.semaTy) &&
                 !inlineOutVarSlots_.count(slot) &&
+                // fix #9772 (§27.5, §28.9, v0.360): a local returned by name
+                // whose returns mint (capturedStringReturnedCellOwned) - the
+                // written one, or any in a state-machine frame - is owned by
+                // its cell too, however many envs share it: each env and the
+                // frame hold the cell, and the content goes with the last.
+                (capturedStringReturnedCellOwned(dkey) ||
+                 (!ce.suppressContentRcInEnvdtor &&
+                  assignedCaptureVars_.count(dkey) &&
+                  !capturedLocalReturnedByName(dkey, ce.semaTy))) &&
                 dynamic_cast<const ast::PropertyDecl*>(decl) == nullptr)
                 cellOwnsContentDecls_.insert(dkey);
             if (cellOwnsContentDecls_.count(dkey)) {

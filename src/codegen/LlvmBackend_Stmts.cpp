@@ -4640,6 +4640,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          stringBorrowRetainEligible_.count(
                              static_cast<const void*>(mloc->decl)) ||
                          capturedStringReturnedOwned(
+                             static_cast<const void*>(mloc->decl)) ||
+                         // fix #9772: the cell keeps its reference too.
+                         capturedStringReturnedCellOwned(
                              static_cast<const void*>(mloc->decl))))
                         emitStringRetain(v);
                 }
@@ -4687,7 +4690,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         currentFn_ == stringReleaseEligibleFn_ &&
                         (stringReleaseEligible_.count(rdecl) ||
                          stringBorrowRetainEligible_.count(rdecl) ||
-                         capturedStringReturnedOwned(rdecl));
+                         capturedStringReturnedOwned(rdecl) ||
+                         capturedStringReturnedCellOwned(rdecl));
                     bool mintResult = false;
                     if (rslot && !mintedAbove)
                         for (const auto& scope : disposeStack_)
@@ -5645,6 +5649,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          // fix #9727: the captured twin - the owner scope's
                          // deferred content release stays armed too.
                          capturedStringReturnedOwned(
+                             static_cast<const void*>(loc->decl)) ||
+                         // fix #9772: an exit lowered before the capture
+                         // site still releases the pre-boxing slot.
+                         capturedStringReturnedCellOwned(
                              static_cast<const void*>(loc->decl)));
                 }
             }
