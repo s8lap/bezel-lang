@@ -14331,6 +14331,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // `mcRoots` behind its arms and a trap behind those.
     bool mcChecked = false;
     std::vector<const sema::TypeSymbol*> mcRoots;
+    std::vector<EnumGenericArm> mcGenArms;  // fix #9907
 
     // If null (builtin IEnumerator<T>), search for a user class that
     // implements it by checking all compiled TypeSymbols.
@@ -14382,6 +14383,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             enumTs = const_cast<sema::TypeSymbol*>(candInfo.representative);
             mcArms = std::move(cands);
             mcRoots = std::move(candInfo.roots);
+            mcGenArms = std::move(candInfo.genericArms);
             mcChecked = true;
         } else if (!cands.empty()) {
             // fix #9858: every class the returned object can be.
@@ -14491,6 +14493,17 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             }
         }
         mcRootSyms.push_back(r);
+    }
+    // fix #9907: each instantiation's arm, built at its bindings.
+    std::vector<llvm::Value*> mcGenDescs;
+    std::vector<llvm::Function*> mcGenMoveNextFns, mcGenCurrentFns;
+    for (const EnumGenericArm& ga : mcGenArms) {
+        llvm::Value* d = nullptr;
+        llvm::Function *mn = nullptr, *cur = nullptr;
+        if (!enumeratorGenericArmFns(ga, d, mn, cur)) continue;
+        mcGenDescs.push_back(d);
+        mcGenMoveNextFns.push_back(mn);
+        mcGenCurrentFns.push_back(cur);
     }
     const bool mcSwitch = !mcArmSyms.empty() || mcChecked;
 
@@ -14805,6 +14818,11 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
                 elemTy = lowerTypeRef(rt);
         }
     }
+    // fix #9907: a checked set's `enumTs` only names the loop's shape (it may
+    // be a generic class whose `Current` is its parameter); every arm's
+    // `Current` lowers to the `IEnumerator<T>` head's argument.
+    if (mcChecked && !enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
+        if (llvm::Type* ga = lowerTypeRef(enumTyRef->genericArgs[0])) elemTy = ga;
     // Fall back to first generic arg of enumerator's return type.
     if (elemTy == ptrTy() && !enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0]) {
         llvm::Type* ga = lowerTypeRef(enumTyRef->genericArgs[0]);
@@ -14957,22 +14975,36 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         if (!mcSwitch) {
             emitDirectMoveNext(moveNextSym);
         } else {
-            std::vector<llvm::BasicBlock*> armBBs, rootBBs;
+            std::vector<llvm::BasicBlock*> armBBs, rootBBs, genBBs;
             for (std::size_t i = 0; i < mcArmSyms.size(); ++i)
                 armBBs.push_back(
                     llvm::BasicBlock::Create(llvm_, "ien.mnarm", currentFn_));
             for (std::size_t k = 0; k < mcRootSyms.size(); ++k)
                 rootBBs.push_back(
                     llvm::BasicBlock::Create(llvm_, "ien.mnroot", currentFn_));
+            for (std::size_t g = 0; g < mcGenDescs.size(); ++g)
+                genBBs.push_back(
+                    llvm::BasicBlock::Create(llvm_, "ien.mninst", currentFn_));
             std::vector<const sema::TypeSymbol*> rootCls;
             for (const McRoot& r : mcRootSyms) rootCls.push_back(r.cls);
             auto* defBB =
                 llvm::BasicBlock::Create(llvm_, "ien.mnarmdefault", currentFn_);
             emitEnumeratorClassSwitch(builder_, enumObj, mcArms, armBBs, defBB,
-                                      &rootCls, &rootBBs);
+                                      &rootCls, &rootBBs, &mcGenDescs, &genBBs);
             for (std::size_t i = 0; i < mcArmSyms.size(); ++i) {
                 builder_.SetInsertPoint(armBBs[i]);
                 emitDirectMoveNext(mcArmSyms[i].moveNext);
+            }
+            // fix #9907: an instantiation's own `MoveNext`, built at it.
+            for (std::size_t g = 0; g < mcGenDescs.size(); ++g) {
+                builder_.SetInsertPoint(genBBs[g]);
+                llvm::Function* mn = mcGenMoveNextFns[g];
+                llvm::Value* mv =
+                    builder_.CreateCall(mn->getFunctionType(), mn, {enumObj});
+                emitPendingCheck();
+                if (mv->getType() != i1()) mv = builder_.CreateTrunc(mv, i1());
+                directIn.push_back({mv, builder_.GetInsertBlock()});
+                builder_.CreateBr(mergeBB);
             }
             // fix #9908: the root's `MoveNext`, dispatched virtually.
             for (std::size_t k = 0; k < mcRootSyms.size(); ++k) {
@@ -15190,16 +15222,29 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
                 for (std::size_t i = 0; i < mcArmSyms.size(); ++i)
                     armBBs.push_back(
                         llvm::BasicBlock::Create(llvm_, "ien.curarm", currentFn_));
-                std::vector<llvm::BasicBlock*> rootBBs;
+                std::vector<llvm::BasicBlock*> rootBBs, genBBs;
                 for (std::size_t k = 0; k < mcRootSyms.size(); ++k)
                     rootBBs.push_back(
                         llvm::BasicBlock::Create(llvm_, "ien.curroot", currentFn_));
+                for (std::size_t g = 0; g < mcGenDescs.size(); ++g)
+                    genBBs.push_back(
+                        llvm::BasicBlock::Create(llvm_, "ien.curinst", currentFn_));
                 std::vector<const sema::TypeSymbol*> rootCls;
                 for (const McRoot& r : mcRootSyms) rootCls.push_back(r.cls);
                 auto* defBB = llvm::BasicBlock::Create(llvm_, "ien.curarmdefault",
                                                        currentFn_);
                 emitEnumeratorClassSwitch(builder_, enumObj2, mcArms, armBBs,
-                                          defBB, &rootCls, &rootBBs);
+                                          defBB, &rootCls, &rootBBs, &mcGenDescs,
+                                          &genBBs);
+                // fix #9907: an instantiation's own `Current`, built at it.
+                for (std::size_t g = 0; g < mcGenDescs.size(); ++g) {
+                    builder_.SetInsertPoint(genBBs[g]);
+                    llvm::Function* cf = mcGenCurrentFns[g];
+                    storeCurrent(
+                        builder_.CreateCall(cf->getFunctionType(), cf, {enumObj2}));
+                    emitPendingCheck();
+                    builder_.CreateBr(contBB);
+                }
                 for (std::size_t i = 0; i < mcArmSyms.size(); ++i) {
                     const McArm& a = mcArmSyms[i];
                     builder_.SetInsertPoint(armBBs[i]);

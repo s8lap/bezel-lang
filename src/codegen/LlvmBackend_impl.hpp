@@ -16133,11 +16133,30 @@ private:
     // through, by virtual dispatch where the member is virtual (an `x is R`
     // test picks the root); an object of no arm and no root traps
     // (`emitEnumeratorTrap`).
+    //
+    // fix #9907 (spec §14.2, stdlib §5, v0.360): a class whose chain is
+    // generic has one descriptor per instantiation, so it is never an exact
+    // arm or a root. `info->genericArms` names each instantiation the set can
+    // still test exactly: a generic class a return names at concrete
+    // arguments (`ty`), and a non-generic class with generic ancestors (`ty`
+    // null; its ancestors' parameters are fixed by its own base clause).
+    // Excluding any such class makes the set `checked`.
+    struct EnumGenericArm {
+        const sema::TypeSymbol* cls = nullptr;
+        const sema::TypeRef* ty = nullptr;
+    };
     struct EnumCandidateInfo {
         bool checked = false;
         std::vector<const sema::TypeSymbol*> roots;
+        std::vector<EnumGenericArm> genericArms;
         const sema::TypeSymbol* representative = nullptr;
     };
+    // fix #9907: the descriptor an instance of `arm` carries in its vtable
+    // slot 0, and its `MoveNext` / `Current` built at that instantiation;
+    // false when any of them cannot be given.
+    bool enumeratorGenericArmFns(const EnumGenericArm& arm, llvm::Value*& desc,
+                                 llvm::Function*& moveNext,
+                                 llvm::Function*& current);
     std::vector<const sema::TypeSymbol*> possibleEnumeratorClasses(
         const sema::MethodSymbol* getEnumSym, const ast::MethodDecl* getEnumDecl,
         const sema::TypeSymbol* srcTs, llvm::Type* elemTy,
@@ -16180,7 +16199,9 @@ private:
                                    const std::vector<llvm::BasicBlock*>& armBBs,
                                    llvm::BasicBlock* defaultBB,
                                    const std::vector<const sema::TypeSymbol*>* roots = nullptr,
-                                   const std::vector<llvm::BasicBlock*>* rootBBs = nullptr);
+                                   const std::vector<llvm::BasicBlock*>* rootBBs = nullptr,
+                                   const std::vector<llvm::Value*>* genDescs = nullptr,
+                                   const std::vector<llvm::BasicBlock*>* genBBs = nullptr);
 
     // §29.2 (#552): generate (or reuse) a standalone thunk function for an
     // expression-form property getter (`property P: T => expr` or

@@ -17739,6 +17739,24 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
             if (t == r) return true;
         return false;
     };
+    // fix #9907: a class with a generic chain left out of the exact arms.
+    bool excludedGeneric = false;
+    std::vector<EnumGenericArm> genericArms;
+    auto addGenericArm = [&](const sema::TypeSymbol* c, const sema::TypeRef* t) {
+        excludedGeneric = true;
+        for (const EnumGenericArm& g : genericArms)
+            if (g.cls == c && (g.ty == t || (g.ty && t &&
+                    typeRefIdentityKey(g.ty) == typeRefIdentityKey(t))))
+                return;
+        genericArms.push_back({c, t});
+    };
+    auto genericChain = [&](const sema::TypeSymbol* c) {
+        std::set<const sema::TypeSymbol*> s2;
+        for (const sema::TypeSymbol* t = c; t && s2.insert(t).second;
+             t = baseClassOf(t))
+            if (!t->genericParams.empty()) return true;
+        return false;
+    };
     // A dispatched `GetEnumerator` may run an override's body, not this one.
     bool open = !md;
     if (md)
@@ -17792,9 +17810,14 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
                 continue;
             }
             // A generic returned class has no single descriptor to test.
+            // fix #9907 (spec §14.2, v0.360): it has one per instantiation,
+            // and the return names the instantiation; its subclasses are
+            // still reached through it.
             if (!cls->genericParams.empty() ||
-                (t && !t->genericArgs.empty()))
-                return out;
+                (t && !t->genericArgs.empty())) {
+                if (!info) return out;
+                addGenericArm(cls, t);
+            }
             if (std::find(roots.begin(), roots.end(), cls) == roots.end())
                 roots.push_back(cls);
         }
@@ -17802,21 +17825,39 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     for (const sema::TypeSymbol* c : classes) {
         // An open set cannot list the instances of a generic enumerator
         // class (one descriptor per instantiation): give no set at all.
-        if (open && !c->genericParams.empty() && findMethodByName(c, "MoveNext"))
-            return {};
+        // fix #9907: unless the caller checks the set at run time; such an
+        // instance is then tested by a returned instantiation's arm or a
+        // root, else traps.
+        if (open && !c->genericParams.empty() && findMethodByName(c, "MoveNext")) {
+            if (!info) return {};
+            excludedGeneric = true;
+            continue;
+        }
         bool reach = open;
         for (const sema::TypeSymbol* r : roots)
             if (!reach && derivesFrom(c, r)) reach = true;
         if (!reach || !qualifies(c)) continue;
         if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
     }
-    std::set<const sema::TypeSymbol*> seen;
-    for (const sema::TypeSymbol* c : out) {
+    for (const sema::TypeSymbol* c : out)
         if (c == srcTs || !descArray_.count(c)) return {};
-        for (const sema::TypeSymbol* t = c; t && seen.insert(t).second;
-             t = baseClassOf(t))
-            if (!t->genericParams.empty()) return {};
-        seen.clear();
+    // fix #9907 (spec §14.2, v0.360): a class with a generic ancestor was
+    // reason to give no set at all, and the caller then drove every object
+    // as one guessed class (MEASURED: `6 3 1 3 6` for `1000 4 100 4 1000`,
+    // an ASan heap-buffer-overflow). A checked set keeps the other classes
+    // and tests such a class by its own arm instead.
+    {
+        std::vector<const sema::TypeSymbol*> kept;
+        for (const sema::TypeSymbol* c : out) {
+            if (!genericChain(c)) {
+                kept.push_back(c);
+                continue;
+            }
+            if (!info) return {};
+            if (c->genericParams.empty()) addGenericArm(c, nullptr);
+            else excludedGeneric = true;
+        }
+        out = std::move(kept);
     }
     // fix #9908 (stdlib §5, spec §29.2, §29.11, v0.360): an open set is
     // complete only for the classes this module sees. A downstream module
@@ -17827,15 +17868,9 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     // `1000 4 1000 1000`, and a SEGV where the abstract base left the set
     // empty). So the caller checks every arm at run time, and an object of
     // no arm is driven through the root it IS an instance of, else traps.
-    if (info && open) {
+    if (info && (open || excludedGeneric)) {
         info->checked = true;
-        auto genericChain = [&](const sema::TypeSymbol* c) {
-            std::set<const sema::TypeSymbol*> s2;
-            for (const sema::TypeSymbol* t = c; t && s2.insert(t).second;
-                 t = baseClassOf(t))
-                if (!t->genericParams.empty()) return true;
-            return false;
-        };
+        info->genericArms = std::move(genericArms);
         std::vector<const sema::TypeSymbol*> rootCands;
         for (const sema::TypeSymbol* c : classes) {
             if (c == srcTs || !descArray_.count(c) || genericChain(c)) continue;
@@ -17850,8 +17885,10 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
                 if (r != c && derivesFrom(c, r)) covered = true;
             if (!covered) info->roots.push_back(c);
         }
-        info->representative = !out.empty() ? out[0]
-                             : !info->roots.empty() ? info->roots[0] : nullptr;
+        info->representative =
+            !out.empty() ? out[0]
+            : !info->roots.empty() ? info->roots[0]
+            : !info->genericArms.empty() ? info->genericArms[0].cls : nullptr;
     }
     return out;
 }
@@ -17891,6 +17928,112 @@ bool Emitter::enumeratorRootCallees(const sema::TypeSymbol* root,
     }
     cur.fn = enumeratorCurrentFn(root);
     return cur.fn != nullptr;
+}
+
+// fix #9907 (spec §14.1, §14.2, stdlib §5, v0.360): the arm of one
+// instantiation. A generic class named at concrete arguments carries its
+// per-instantiation descriptor (`instanceDescriptorFor`, the address `new
+// C<args>` stores in vtable slot 0); a non-generic class keeps its own. Each
+// member declared on a generic class (the class itself or an ancestor) is
+// built under that class's bindings, as an ordinary call at the
+// instantiation does (`buildSpecializedMethodFn` /
+// `buildSpecializedAccessorFn`); a member of a non-generic class is its
+// compiled function.
+bool Emitter::enumeratorGenericArmFns(const EnumGenericArm& arm,
+                                      llvm::Value*& desc,
+                                      llvm::Function*& moveNext,
+                                      llvm::Function*& current) {
+    desc = nullptr;
+    moveNext = nullptr;
+    current = nullptr;
+    const sema::TypeSymbol* cls = arm.cls;
+    if (!cls || ctx_.isImported(cls)) return false;
+    using LlMap = std::unordered_map<std::string_view, llvm::Type*>;
+    using SmMap = std::unordered_map<std::string_view, const sema::TypeRef*>;
+    LlMap ownLl;
+    SmMap ownSm;
+    if (arm.ty) {
+        const std::vector<std::string_view> names = sema::genericParamNames(cls);
+        if (names.empty() || names.size() != arm.ty->genericArgs.size())
+            return false;
+        std::vector<const sema::TypeRef*> args;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const sema::TypeRef* a =
+                substituteTypeRefLocal(arm.ty->genericArgs[i], genericSubstSemaTy_);
+            // An argument still naming an open type parameter is not an
+            // instantiation this arm can prove.
+            if (!a || (a->kind == sema::TypeRef::Kind::Named && !a->declaration &&
+                       a->genericArgs.empty() && !a->astNode &&
+                       a->importedName.empty()))
+                return false;
+            llvm::Type* lt = lowerTypeRef(a);
+            if (!lt) return false;
+            ownLl[names[i]] = lt;
+            ownSm[names[i]] = a;
+            args.push_back(a);
+        }
+        auto dIt = descArray_.find(cls);
+        desc = instanceDescriptorFor(cls, args);
+        if (!desc || (dIt != descArray_.end() && desc == dIt->second))
+            return false;
+    } else {
+        if (!cls->genericParams.empty()) return false;
+        auto dIt = descArray_.find(cls);
+        if (dIt == descArray_.end()) return false;
+        desc = dIt->second;
+    }
+    // The bindings a member declared on `owner` runs under.
+    auto substFor = [&](const sema::TypeSymbol* owner, LlMap& ll, SmMap& sm) {
+        if (owner == cls) {
+            ll = ownLl;
+            sm = ownSm;
+            return arm.ty != nullptr;
+        }
+        if (arm.ty) return computeAncestorGenericSubst(arm.ty, owner, ll, sm);
+        return accessorAncestorGenericSubst(cls, ll, sm);
+    };
+    auto underSubst = [&](const LlMap& ll, const SmMap& sm,
+                          const std::function<void()>& fn) {
+        auto savedLl = genericSubst_;
+        auto savedSm = genericSubstSemaTy_;
+        genericSubst_ = ll;
+        genericSubstSemaTy_ = sm;
+        fn();
+        genericSubst_ = std::move(savedLl);
+        genericSubstSemaTy_ = std::move(savedSm);
+    };
+    auto methodFn = [&](sema::MethodSymbol* ms) -> llvm::Function* {
+        if (!ms || !ms->parent) return nullptr;
+        if (ms->parent->genericParams.empty()) {
+            auto it = methodFns_.find(ms);
+            return it != methodFns_.end() ? it->second : nullptr;
+        }
+        LlMap ll;
+        SmMap sm;
+        CallableInfo ci;
+        if (!substFor(ms->parent, ll, sm) || !callableInfo(ms, ci)) return nullptr;
+        llvm::Function* f = nullptr;
+        underSubst(ll, sm, [&] { f = buildSpecializedMethodFn(ms, ci, {ptrTy()}); });
+        return f;
+    };
+    moveNext = methodFn(findMethodByName(cls, "MoveNext"));
+    if (!moveNext) return false;
+    if (sema::MethodSymbol* cm = findMethodByName(cls, "Current")) {
+        current = methodFn(cm);
+    } else if (sema::PropertySymbol* ps = classPropertyByName(cls, "Current")) {
+        if (!ps->parent || ps->parent->genericParams.empty()) {
+            current = enumeratorCurrentFn(ps->parent ? ps->parent : cls);
+        } else if (propertyDeclOf(ps)) {
+            LlMap ll;
+            SmMap sm;
+            if (substFor(ps->parent, ll, sm))
+                underSubst(ll, sm, [&] {
+                    current = buildSpecializedAccessorFn(ps->parent, ps,
+                                                         /*isSet=*/false);
+                });
+        }
+    }
+    return current != nullptr;
 }
 
 llvm::Value* Emitter::emitEnumArmCall(llvm::IRBuilder<>& b,
@@ -18004,18 +18147,28 @@ void Emitter::emitEnumeratorClassSwitch(
     const std::vector<const sema::TypeSymbol*>& arms,
     const std::vector<llvm::BasicBlock*>& armBBs, llvm::BasicBlock* defaultBB,
     const std::vector<const sema::TypeSymbol*>* roots,
-    const std::vector<llvm::BasicBlock*>* rootBBs) {
+    const std::vector<llvm::BasicBlock*>* rootBBs,
+    const std::vector<llvm::Value*>* genDescs,
+    const std::vector<llvm::BasicBlock*>* genBBs) {
     llvm::Function* fn = b.GetInsertBlock()->getParent();
     llvm::Value* vt = b.CreateLoad(ptrTy(), obj, "enumcls.vt");
     llvm::Value* td = b.CreateLoad(ptrTy(), vt, "enumcls.td");
     const std::size_t nRoots = roots ? roots->size() : 0;
-    for (std::size_t i = 0; i < arms.size(); ++i) {
+    // fix #9907: an instantiation's arm tests its own per-instantiation
+    // descriptor, after the exact classes.
+    std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> exact;
+    for (std::size_t i = 0; i < arms.size(); ++i)
+        exact.push_back({descArray_.at(arms[i]), armBBs[i]});
+    if (genDescs)
+        for (std::size_t i = 0; i < genDescs->size(); ++i)
+            exact.push_back({(*genDescs)[i], (*genBBs)[i]});
+    for (std::size_t i = 0; i < exact.size(); ++i) {
         llvm::BasicBlock* next =
-            (i + 1 < arms.size() || nRoots)
+            (i + 1 < exact.size() || nRoots)
                 ? llvm::BasicBlock::Create(llvm_, "enumcls.next", fn)
                 : defaultBB;
-        llvm::Value* is = b.CreateICmpEQ(td, descArray_.at(arms[i]), "enumcls.is");
-        b.CreateCondBr(is, armBBs[i], next);
+        llvm::Value* is = b.CreateICmpEQ(td, exact[i].first, "enumcls.is");
+        b.CreateCondBr(is, exact[i].second, next);
         if (next != defaultBB) b.SetInsertPoint(next);
     }
     // fix #9908: `obj is R` for each root, the walk `emitIsA` does over the
@@ -18044,7 +18197,7 @@ void Emitter::emitEnumeratorClassSwitch(
         b.CreateBr(loop);
         if (next != defaultBB) b.SetInsertPoint(next);
     }
-    if (arms.empty() && nRoots == 0) b.CreateBr(defaultBB);
+    if (exact.empty() && nRoots == 0) b.CreateBr(defaultBB);
 }
 
 // §29.2 (#552): wrap a user class instance (implementing IEnumerable<T>) in a
@@ -18101,6 +18254,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // behind its arms and a trap behind those.
     bool mcChecked = false;
     std::vector<const sema::TypeSymbol*> mcRoots;
+    std::vector<EnumGenericArm> mcGenArms;  // fix #9907
     if (!enumTs) {
         // GetEnumerator() declares return type as builtin IEnumerator<T> (the
         // ONLY spelling admissible for an interface implementation — §11.2/§12.1
@@ -18161,6 +18315,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             enumTs = const_cast<sema::TypeSymbol*>(candInfo.representative);
             mcArms = std::move(cands);
             mcRoots = std::move(candInfo.roots);
+            mcGenArms = std::move(candInfo.genericArms);
             mcChecked = true;
         } else if (!cands.empty()) {
             // fix #9858: every class the returned object can be. One is
@@ -18651,6 +18806,19 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         mcRootCurrent.push_back(curC);
     }
     mcRoots = std::move(mcLiveRoots);
+    // fix #9907: each instantiation's arm; one that cannot be built traps.
+    std::vector<llvm::Value*> mcGenDescs;
+    std::vector<llvm::Function*> mcGenMoveNextFns, mcGenCurrentFns;
+    std::vector<EnumGenericArm> mcGenLive;
+    for (const EnumGenericArm& ga : mcGenArms) {
+        llvm::Value* d = nullptr;
+        llvm::Function *mn = nullptr, *cur = nullptr;
+        if (!enumeratorGenericArmFns(ga, d, mn, cur)) continue;
+        mcGenLive.push_back(ga);
+        mcGenDescs.push_back(d);
+        mcGenMoveNextFns.push_back(mn);
+        mcGenCurrentFns.push_back(cur);
+    }
     const bool multiClass = !mcArms.empty() || mcChecked;
     // fix #9829 / #9866 (§29.1, §28.9, stdlib §5, v0.360): the wrapper's
     // `Current` is a BORROW of the element (§29.1) -- the consumers (the §5
@@ -18662,6 +18830,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // Only a `string` element, and only a class whose getter body is local.
     std::vector<bool> curPlusOne;  // one per candidate (direct: one entry)
     std::vector<bool> rootPlusOne;  // fix #9908: one per root
+    std::vector<bool> genPlusOne;   // fix #9907: one per instantiation arm
     bool anyPlusOne = false;
     {
         const sema::TypeRef* ge0 =
@@ -18685,8 +18854,23 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                                   (mcRootCurrent[k].fn
                                        ? enumeratorCurrentMintsPlusOne(mcRoots[k])
                                        : true));
+        // fix #9907: an instantiation's getter is declared at `T`, so the
+        // `string` test is the element's; the getter's form decides the mint.
+        for (const EnumGenericArm& ga : mcGenLive) {
+            bool mints = false;
+            if (strElem) {
+                mints = findMethodByName(ga.cls, "Current") != nullptr;
+                sema::PropertySymbol* gps =
+                    mints ? nullptr : classPropertyByName(ga.cls, "Current");
+                if (gps && blockGetterOf(gps)) mints = true;
+                else if (const ast::Expr* ge = gps ? computedGetterOf(gps) : nullptr)
+                    mints = isPlusOneStringProducer(ge);
+            }
+            genPlusOne.push_back(mints);
+        }
         for (bool v : curPlusOne) anyPlusOne = anyPlusOne || v;
         for (bool v : rootPlusOne) anyPlusOne = anyPlusOne || v;
+        for (bool v : genPlusOne) anyPlusOne = anyPlusOne || v;
     }
     std::string key = std::string(srcTs->name) + "$" +
                       (multiClass ? std::string("mc")
@@ -19066,15 +19250,21 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             std::vector<llvm::BasicBlock*> armBBs;
             for (std::size_t i = 0; i < mcArms.size(); ++i)
                 armBBs.push_back(llvm::BasicBlock::Create(llvm_, "wrapmn.arm", f));
-            std::vector<llvm::BasicBlock*> rootBBs;
+            std::vector<llvm::BasicBlock*> rootBBs, genBBs;
             for (std::size_t k = 0; k < mcRoots.size(); ++k)
                 rootBBs.push_back(llvm::BasicBlock::Create(llvm_, "wrapmn.root", f));
+            for (std::size_t g = 0; g < mcGenDescs.size(); ++g)
+                genBBs.push_back(llvm::BasicBlock::Create(llvm_, "wrapmn.inst", f));
             auto* defBB = llvm::BasicBlock::Create(llvm_, "wrapmn.armdefault", f);
             emitEnumeratorClassSwitch(b, enumPtr, mcArms, armBBs, defBB,
-                                      &mcRoots, &rootBBs);
+                                      &mcRoots, &rootBBs, &mcGenDescs, &genBBs);
             for (std::size_t i = 0; i < mcArms.size(); ++i) {
                 b.SetInsertPoint(armBBs[i]);
                 callMoveNext(mcMoveNextFns[i]);
+            }
+            for (std::size_t g = 0; g < mcGenDescs.size(); ++g) {
+                b.SetInsertPoint(genBBs[g]);
+                callMoveNext(mcGenMoveNextFns[g]);
             }
             // fix #9908: an instance of a class no arm lists, driven
             // through the root it is an instance of.
@@ -19136,15 +19326,21 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             std::vector<llvm::BasicBlock*> armBBs;
             for (std::size_t i = 0; i < mcArms.size(); ++i)
                 armBBs.push_back(llvm::BasicBlock::Create(llvm_, "wrapcur.arm", f));
-            std::vector<llvm::BasicBlock*> rootBBs;
+            std::vector<llvm::BasicBlock*> rootBBs, genBBs;
             for (std::size_t k = 0; k < mcRoots.size(); ++k)
                 rootBBs.push_back(llvm::BasicBlock::Create(llvm_, "wrapcur.root", f));
+            for (std::size_t g = 0; g < mcGenDescs.size(); ++g)
+                genBBs.push_back(llvm::BasicBlock::Create(llvm_, "wrapcur.inst", f));
             auto* defBB = llvm::BasicBlock::Create(llvm_, "wrapcur.armdefault", f);
             emitEnumeratorClassSwitch(b, enumPtr, mcArms, armBBs, defBB,
-                                      &mcRoots, &rootBBs);
+                                      &mcRoots, &rootBBs, &mcGenDescs, &genBBs);
             for (std::size_t i = 0; i < mcArms.size(); ++i) {
                 b.SetInsertPoint(armBBs[i]);
                 callCurrent(mcCurrentFns[i], curPlusOne[i]);
+            }
+            for (std::size_t g = 0; g < mcGenDescs.size(); ++g) {
+                b.SetInsertPoint(genBBs[g]);
+                callCurrent(mcGenCurrentFns[g], genPlusOne[g]);
             }
             for (std::size_t k = 0; k < mcRoots.size(); ++k) {
                 b.SetInsertPoint(rootBBs[k]);
