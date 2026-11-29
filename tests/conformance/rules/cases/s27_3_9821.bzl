@@ -13,7 +13,7 @@ module Conf;
 public class C
   private _last: int := 0;
 
-  public property this[f: () -> int?]: int
+  public property [f: () -> int?]: int
     get => do
       var s := f();
       if s <> null then

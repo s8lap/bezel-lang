@@ -11,6 +11,7 @@
 //!   G() is declared to return TextReader without `owned`, so its result is a borrow of H's field (28.3
 //!   K1.5: a call without an owned return lends).
 module Conf;
+import System.IO;
 
 public class R: TextReader
   public override method Read(): int

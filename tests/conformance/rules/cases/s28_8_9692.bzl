@@ -11,6 +11,7 @@
 //!   alone). Both arms are borrows of H's field, and 20's arm-meet makes the if expression a borrow, so
 //!   it cannot be passed at an owned parameter.
 module Conf;
+import System.IO;
 
 public class R: TextReader
   public override method Read(): int

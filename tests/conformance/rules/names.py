@@ -493,6 +493,13 @@ def main(argv, base_dir=None):
             # The diagnostic quotes the name in backticks (`Foo`).
             named = set(re.findall(r'[A-Za-z_]\w*', frag))
             types = [t for t in types if t not in named]
+            # The same holds for an undeclared MEMBER (`Environment.Newline`
+            # where only `NewLine` is declared): the member is the rule under
+            # test when the reject diagnostic names it. The manifest's check
+            # column is case-folded, so compare case-insensitively.
+            named_ci = {n.lower() for n in named}
+            members = [m for m in members
+                       if m.rsplit(".", 1)[-1].lower() not in named_ci]
         if types or members or reserved or imports:
             findings += 1
             print(case_id)

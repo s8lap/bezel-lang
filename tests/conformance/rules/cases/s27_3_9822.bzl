@@ -10,7 +10,7 @@
 module Conf;
 
 public class C<T>
-  public property this[f: () -> T?]: T
+  public property [f: () -> T?]: T
     get => do
       var s := f();
       if s <> null then

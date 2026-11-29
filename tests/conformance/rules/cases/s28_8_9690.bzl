@@ -13,6 +13,7 @@
 //!   not have (the same shape s28_8_0006 pins for StringBuilder). The statement is a single shape, so the
 //!   diagnostic fires at the one intended site.
 module Conf;
+import System.IO;
 
 public class R: TextReader
   public override method Read(): int

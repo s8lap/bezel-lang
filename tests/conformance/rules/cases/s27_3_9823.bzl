@@ -18,7 +18,7 @@ public class Box
 end Box;
 
 public class C
-  public property this[f: () -> int?]: int
+  public property [f: () -> int?]: int
     get => do
       var s := f();
       if s <> null then

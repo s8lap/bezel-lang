@@ -13,6 +13,7 @@
 module Conf;
 
 import System.IO;
+import System.Threading;
 
 public class DiskGone(message: string): IOException(message)
 end DiskGone;
