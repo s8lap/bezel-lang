@@ -3,6 +3,7 @@
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 #include "common/BuiltinRegistry.hpp"  // fix #7286 fix-forward: builtinParamIsNonNullable — the §7 gate's own registry
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/TypeSpelling.hpp"  // fix #9811 follow-up: the getter-table key
 #include "sema/ConstFold.hpp"  // fix #7271: §17.14 constant folding for the radix argument (§5.1)
 
 #include <limits>
@@ -1097,6 +1098,89 @@ llvm::Value* Emitter::emitDictKeysSnapshot(llvm::Value* dictObj,
     return result2;
 }
 
+namespace {
+// fix #9811 follow-up (§27.7.1, v0.360): the structural key of a type, with
+// a Named type's declaration identity, for the per-module getter table.
+void appendGetterTypeKey(const sema::TypeRef* t, std::string& out) {
+    if (!t) { out += "_"; return; }
+    switch (t->kind) {
+        case sema::TypeRef::Kind::Function:
+            out += "F(";
+            for (const auto& p : t->funcParams) {
+                out += std::string(p.modifier) + " ";
+                appendGetterTypeKey(p.type, out);
+                out += ",";
+            }
+            out += t->funcReturnOwned ? ")owned->" : ")->";
+            appendGetterTypeKey(t->funcReturn, out);
+            break;
+        case sema::TypeRef::Kind::Named: {
+            out += sema::spellTypeRefWithArgs(t);
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "@%p",
+                          static_cast<const void*>(t->declaration));
+            out += buf;
+            out += "<";
+            for (const sema::TypeRef* a : t->genericArgs) {
+                appendGetterTypeKey(a, out);
+                out += ",";
+            }
+            out += ">";
+            break;
+        }
+        default:
+            out += sema::spellTypeRefWithArgs(t);
+            break;
+    }
+    if (t->nullable) out += "?";
+}
+}  // namespace
+
+// fix #9811 follow-up (§27.7.1, v0.360): "A reference that captures no
+// receiver ... equals every other such reference to `M`", and "property
+// references follow the method-reference rule (the getter is the method)".
+// A type-qualified property reference `T.P` captures no receiver, so every
+// formation of it is the SAME function value under `=` and GetHashCode. Each
+// formation lowers its own side-table getter lambda (a fresh `lam$N`); this
+// points the fresh cell at the module's ONE getter function for (T, P, formed
+// type) and tags the cell FN_ONLY, the static-reference rule the runtime
+// matches on the fn pointer alone (bz_closure_same / bz_closure_value_hash).
+void Emitter::canonicalizeTypeQualifiedGetter(const ast::MemberAccessExpr& ma,
+                                              const ast::LambdaExpr& getter,
+                                              llvm::Value* closure) {
+    if (!closure) return;
+    const sema::TypeRef* formed = ctx_.exprType(getter);
+    if (!formed || formed->kind != sema::TypeRef::Kind::Function) return;
+    // The fresh cell's fn word: lowerLambda's `store fn, cell` (offset 0).
+    llvm::Function* fresh = nullptr;
+    for (llvm::User* u : closure->users()) {
+        auto* st = llvm::dyn_cast<llvm::StoreInst>(u);
+        if (!st || st->getPointerOperand() != closure) continue;
+        if (auto* f = llvm::dyn_cast<llvm::Function>(st->getValueOperand())) {
+            fresh = f;
+            break;
+        }
+    }
+    if (!fresh || fresh->getParent() != module_.get()) return;
+    std::string key(ma.member);
+    key += "|";
+    appendGetterTypeKey(formed, key);
+    auto [it, inserted] = typeQualifiedGetterFns_.try_emplace(key, fresh);
+    if (!inserted) {
+        llvm::Function* canon = it->second;
+        if (canon != fresh && canon->getParent() == module_.get() &&
+            canon->getFunctionType() == fresh->getFunctionType()) {
+            // The fresh lambda's only use is this cell's fn store; it is left
+            // in place as a dead internal function (other Emitter state may
+            // still name it), never erased.
+            fresh->replaceAllUsesWith(canon);
+        } else if (canon->getParent() != module_.get()) {
+            it->second = fresh;
+        }
+    }
+    initClosureKind(closure, FVK_FN_ONLY);
+}
+
 llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     diverged_ = false;  // CG40: cleared per expression; a `throw` sets it
     // §27.6 (v0.184, #1758): inside a primitive-intrinsic thunk body, a synthetic
@@ -1121,6 +1205,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             expectedFunctionType_ = formed;
         llvm::Value* closure = lowerLambda(*getter);
         expectedFunctionType_ = saved;
+        canonicalizeTypeQualifiedGetter(
+            static_cast<const ast::MemberAccessExpr&>(e), *getter, closure);
         return closure;
     }
     // CG30: an enum constant (`Color.Green`) is its integer value.

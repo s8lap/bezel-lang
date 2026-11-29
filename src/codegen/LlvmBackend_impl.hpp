@@ -4987,6 +4987,14 @@ private:
     // argument for a function-typed parameter.  lowerLambda reads this to
     // infer the LLVM types for unannotated lambda parameters.
     const sema::TypeRef* expectedFunctionType_ = nullptr;
+    // fix #9811 follow-up (§27.7.1, v0.360: "A reference that captures no
+    // receiver ... equals every other such reference to `M`"; "property
+    // references follow the method-reference rule (the getter is the
+    // method)"): the ONE getter function a type-qualified property reference
+    // `T.P` lowers to in this module, keyed by receiver, property and formed
+    // type, so every formation of `T.P` carries the same fn pointer and the
+    // runtime's FN_ONLY rule (same fn) makes them equal and hash alike.
+    std::unordered_map<std::string, llvm::Function*> typeQualifiedGetterFns_;
     // fix #8794 (§27.3, v0.359): the assignment `f := lambda() => k;` supplies
     // the target's function type to THAT lambda literal only (lowerLambda swaps
     // it into expectedFunctionType_ when `&lam == assignRhsLambda_`), so a
@@ -29021,6 +29029,10 @@ private:
     // A closure struct is stored as { ptr fn, ptr env } allocated on the
     // heap; its address (an opaque ptr) is the lambda value.
     llvm::Value* lowerLambda(const ast::LambdaExpr& lam);
+    // fix #9811 follow-up (§27.7.1): see LlvmBackend_Exprs.cpp.
+    void canonicalizeTypeQualifiedGetter(const ast::MemberAccessExpr& ma,
+                                         const ast::LambdaExpr& getter,
+                                         llvm::Value* closure);
 
     // CG8: `new T(...)` — heap-allocate (zeroed) an instance of T and run
     // its field initializers. (Explicit constructors, ownership-driven
