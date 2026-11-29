@@ -16,7 +16,7 @@ Bezel started in April 2026 and is developed specification-first. The design is 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-example-dark.svg">
-  <img alt="A short Bezel program: a Conn class whose destructor prints a line, a Reply choice with Page and Failed cases, and a Main method that moves a connection into an owning array, matches each reply with a case expression and parses a port with a ?? default." src="docs/images/readme-example-light.svg">
+  <img alt="A short Bezel program: a Connection class whose destructor prints a line, a Response choice with Page and Failure cases, and a Main method that moves a connection into an owning array, matches each reply with a case expression and parses a port with a ?? default." src="docs/images/readme-example-light.svg">
 </picture>
 
 <details>
@@ -26,38 +26,40 @@ Bezel started in April 2026 and is developed specification-first. The design is 
 ```bezel
 module Demo;
 
-public class Conn(name: string)
+public class Connection(name: string)
   public method Send(text: string) => Console.WriteLine($"{name} <- {text}");
+
   destructor
     Console.WriteLine($"{name} closed");
   end destructor;
-end Conn;
+end Connection;
 
-public choice Reply
-  Page(body: string), Failed(code: int);
-end Reply;
+public choice Response
+  Page(body: string), Failure(statusCode: int);
+end Response;
 
 public class Program
   public static method Main()
-    using var db := new Conn("db");            // closed as Main exits, on every path
-    using var pool := new OwningArray<Conn>();
-    var cache := new Conn("cache");
-    pool.Add(move cache);                      // the pool owns it now
+    using var database := new Connection("database");  // closed on every exit from Main
+    using var pool := new OwningArray<Connection>();
+    var cache := new Connection("cache");
+    pool.Add(move cache);                              // the pool owns it now
 
-    var replies: Array<Reply> := [Reply.Page("home"), Reply.Failed(503)];
-    for var r in replies do
-      db.Send((case r of                       // a new Reply case is flagged here
+    var responses: Array<Response> := [Response.Page("home"), Response.Failure(503)];
+    for var response in responses do
+      database.Send((case response of                  // a new case is flagged here
           Page(var body) => body,
-          Failed(var code) => $"error {code}"));
+          Failure(var statusCode) => $"error {statusCode}"));
     end;
+
     Console.WriteLine($"port {int.ParseOrNull("80x") ?? 8080}");
-  end Main;                                    // pool closes cache, then db closes
+  end Main;                                            // cache closes, then database
 end Program;
 ```
 
 </details>
 
-It prints `db <- home`, `db <- error 503` and `port 8080`, then `cache closed` and `db closed`: owned objects are released in reverse order as `Main` exits, with no `Dispose` call written. Using `cache` after the `move` is a compile error, and a case added to `Reply` draws a warning at the `case` until it is handled. [A Tour of Bezel](https://s8lap.github.io/bezel-lang/tour/) walks through the rest of the language.
+It prints `database <- home`, `database <- error 503` and `port 8080`, then `cache closed` and `database closed`: owned objects are released in reverse order as `Main` exits, with no `Dispose` call written. Using `cache` after the `move` is a compile error, and a case added to `Response` draws a warning at the `case` until it is handled. [A Tour of Bezel](https://s8lap.github.io/bezel-lang/tour/) walks through the rest of the language.
 
 **Try it:** a prebuilt compiler for Linux x86-64 is on the [releases page](https://github.com/s8lap/bezel-lang/releases). It is a single static download with its own linker, so nothing else needs to be installed ([Getting started](#getting-started)).
 
