@@ -1781,8 +1781,21 @@ static void bz_jder_skip_value_impl(bz_binder_t* d) {
     }
 }
 
+static bool bz_jder_enter_container(bz_binder_t* d);
+
 static void bz_jder_skip_value(bz_binder_t* d) {
+    // fix #9508 (stdlib §2.15, v0.360): a skipped value (an unknown field under
+    // IgnoreUnknownFields) is still input the reader nests into, so its
+    // containers count against `JsonOptions.MaxDepth` exactly as a read one's
+    // do (bz_jder_enter_container) — the nesting guard is not bypassed by
+    // putting the deep structure in a field the target does not declare. This
+    // wrapper is the skip path's only recursion point, so each nested `{`/`[`
+    // passes through here once.
+    const int c = bz_jder_peek(d);
+    const bool container = (c == '{' || c == '[');
+    if (container && !bz_jder_enter_container(d)) return;  // raised inside
     bz_jder_skip_value_impl(d);
+    if (container && d->json_depth > 0) --d->json_depth;
 }
 
 // Parse a JSON number as a 64-bit integer.
@@ -2353,6 +2366,25 @@ static int32_t bz_jder_count_object_fields(bz_binder_t* d) {
     return count;
 }
 
+// fix #9508 (stdlib §2.15, v0.360): the READ side of `JsonOptions.MaxDepth` —
+// "nesting guard; 64 when no options are passed" — and §2.15 Errors: "Malformed
+// input, a type mismatch, a missing required field, or a depth-limit violation
+// raises `SerializationException`". The guard counts the same way the writer's
+// (bz_binser_begin_object: `depth >= max_depth` BEFORE the container opens), so
+// MaxDepth = N admits N nested containers, the root object or array being the
+// first, on both sides. A JSON container is entered only through here (the
+// skip path included: bz_jder_skip_value). Returns
+// false (with the fault raised, positioned at the opening bracket) when the
+// container would exceed the limit.
+static bool bz_jder_enter_container(bz_binder_t* d) {
+    if (d->max_depth > 0 && d->json_depth >= d->max_depth) {
+        bz_ser_throw_at_json("JSON nesting exceeds MaxDepth (stdlib §2.15)", d);
+        return false;
+    }
+    ++d->json_depth;
+    return true;
+}
+
 int32_t bz_binder_begin_object(void* derp) {
     auto* d = static_cast<bz_binder_t*>(derp);
 
@@ -2371,7 +2403,8 @@ int32_t bz_binder_begin_object(void* derp) {
         // bz_binder_read_poly_discriminator ('{' already consumed).
         if (d->kind >= 1) {
             d->json_obj_preread = 0;  // already cleared (we return n directly)
-            ++d->json_depth;          // fix #8129: the object is open
+            // fix #8129: the object is open; fix #9508: MaxDepth guard.
+            if (!bz_jder_enter_container(d)) return -1;
         } else {
             ++d->bin_depth;           // #2349: the object is open
         }
@@ -2390,7 +2423,8 @@ int32_t bz_binder_begin_object(void* derp) {
         if (d->json_obj_preread) {
             d->json_obj_preread = 0;
             d->in_object = true;
-            ++d->json_depth;            // fix #8129: the object is open
+            // fix #8129: the object is open; fix #9508: MaxDepth guard.
+            if (!bz_jder_enter_container(d)) return -1;
             int32_t cnt = bz_jder_count_object_fields(d);
             return cnt;
         }
@@ -2403,9 +2437,10 @@ int32_t bz_binder_begin_object(void* derp) {
             bz_ser_throw_at_json("Expected '{' in JSON object (§2.15)", d);
             return -1;
         }
+        // fix #9508: MaxDepth guard, positioned at the '{'.
+        if (!bz_jder_enter_container(d)) return -1;
         ++d->pos;  // skip '{'
-        d->in_object = true;
-        ++d->json_depth;                // fix #8129: the object is open
+        d->in_object = true;            // fix #8129: the object is open
         int32_t cnt = bz_jder_count_object_fields(d);
         return cnt;
     }
@@ -2632,7 +2667,8 @@ int32_t bz_binder_begin_array(void* derp) {
         // element is taken here.
         if (!bz_jder_take_value_separator(d)) return -1;
         if (!bz_jder_expect_char(d, '[')) return -1;
-        ++d->json_depth;   // fix #8129: the array is open
+        // fix #8129: the array is open; fix #9508: MaxDepth guard.
+        if (!bz_jder_enter_container(d)) return -1;
         return -1;  // count unknown
     }
     uint32_t cnt = 0;

@@ -1921,6 +1921,8 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             auto* arrLlvmTy = llvm::ArrayType::get(elemLlvmTy, n);
             auto* beginFn = declareC("bz_binder_begin_array", i32(), {ptrTy()});
             builder_.CreateCall(beginFn, {derPtr}, "deser.arr.n");
+            // fix #9508 (stdlib §2.15): begin_array can raise (MaxDepth).
+            emitPendingCheck();
             llvm::AllocaInst* slot = entryAlloca(arrLlvmTy);
             builder_.CreateStore(llvm::ConstantAggregateZero::get(arrLlvmTy), slot);
             for (unsigned i = 0; i < n; ++i) {
@@ -1968,6 +1970,8 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             auto* beginFn = declareC("bz_binder_begin_array", i32(), {ptrTy()});
             llvm::Value* count =
                 builder_.CreateCall(beginFn, {derPtr}, "deser.arr.n");
+            // fix #9508 (stdlib §2.15): begin_array can raise (MaxDepth).
+            emitPendingCheck();
             // The capacity: the wire's count when it is known (binary), a
             // small default when it is not (JSON).
             llvm::Value* isCounted = builder_.CreateICmpSGE(
