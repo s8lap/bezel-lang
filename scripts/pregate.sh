@@ -14,6 +14,8 @@
 #   scripts/pregate.sh                       # preflight + all build-free phases
 #   scripts/pregate.sh --filters "a b c"     # + agent_check on both oracles
 #   scripts/pregate.sh --base origin/main    # range for trailers/needles
+#   scripts/pregate.sh --release             # this gate will cut a release:
+#                                            # release-pin drift FAILs
 #
 # Phases (build-free ones run in parallel, each with its own log):
 #   preflight   clean tree, HEAD contains BASE, no live gate, no builders,
@@ -28,6 +30,12 @@
 #   corpus      conformance-rules unittests, corpus.py check,
 #               test_conformance.py, gate_rule_corpus_baseline.py --strict
 #   needles     scripts/pregate_stale_needles.py (WARN only)
+#   relpins     scripts/release_pins_check.py: do the --full release build's
+#               pinned Alpine packages still resolve against the live index?
+#               Drift is a WARN and "could not check" (no podman, offline) a
+#               SKIP, because most gates cut no release; with --release both
+#               are a FAIL. R43 met the drift after its final push and paid a
+#               whole extra gate for a one-line pin bump.
 #   filters     optional: agent_check plain, then ASan (must print
 #               "NATIVE SANITIZER: 0 check(s) skipped")
 #
@@ -46,11 +54,13 @@ cd "$REPO" || exit 1
 
 BASE="origin/main"
 FILTERS=""
+RELEASE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --base) BASE="$2"; shift 2 ;;
     --filters) FILTERS="$2"; shift 2 ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    --release) RELEASE=1; shift ;;
+    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
     *) echo "pregate: unknown argument '$1' (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -154,6 +164,8 @@ if [ "${RESULT[bezelc]}" = PASS ]; then run_bg corpus corpus; fi
 
 run_bg needles python3 scripts/pregate_stale_needles.py --base "$BASE"
 
+run_bg relpins python3 scripts/release_pins_check.py
+
 wait
 
 phase_result() {  # name, pass-note
@@ -194,6 +206,27 @@ if [ "${n_hits:-0}" -gt 0 ]; then
 else
   record needles PASS "$(head -1 "$OUT/needles.log")"
 fi
+
+_rp_rc="$(cat "$OUT/relpins.rc" 2>/dev/null || echo 99)"
+_rp_note="$(tail -1 "$OUT/relpins.log" 2>/dev/null | cut -c1-200)"
+_rp_drift="$(grep '^DRIFT' "$OUT/relpins.log" 2>/dev/null | sed 's/^DRIFT *//' | cut -c1-120 | tr '\n' ';')"
+case "$_rp_rc" in
+  0) record relpins PASS "$_rp_note" ;;
+  1) if [ "$RELEASE" = 1 ]; then
+       record relpins FAIL "$_rp_drift (--release: the release build would fail at apk add; see relpins.log)"
+     else
+       record relpins WARN "$_rp_drift bump before a release gate (see relpins.log)"
+     fi ;;
+  3) if [ "$RELEASE" = 1 ]; then
+       record relpins FAIL "could not check: $_rp_note"
+     else
+       record relpins SKIP "$_rp_note"
+     fi ;;
+  *) # A crash of the checker itself (Python exits 2 for it, below) is
+     # advisory like the rest of this phase unless the gate cuts a release.
+     if [ "$RELEASE" = 1 ]; then record relpins FAIL "rc=$_rp_rc — see $OUT/relpins.log"
+     else record relpins WARN "the checker failed (rc=$_rp_rc) — see $OUT/relpins.log"; fi ;;
+esac
 
 # --- optional targeted filters, both oracles (these DO build) ----------------
 if [ -n "$FILTERS" ]; then
