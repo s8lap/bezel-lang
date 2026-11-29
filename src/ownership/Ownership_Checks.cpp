@@ -13011,6 +13011,33 @@ static bool typeCarriesNoBorrow(const sema::TypeRef* t,
     return false;
 }
 
+// fix #9751 (§3.6 holds-borrows, §28.3.8 provenance clause 1, v0.360): is
+// `t` a VALUE type — a record, a choice or a plain inline array,
+// nullability stripped (§3.6's nullable-forms rule) — that may hold a
+// borrow? Only such a construction
+// carries its arguments' borrows into the value it builds; a class
+// construction produces a fresh owned object, and a value type that holds
+// none (`typeCarriesNoBorrow`) carries nothing, whatever its arguments read.
+static bool owningMatchValueHoldsBorrows(const sema::TypeRef* t,
+                                         sema::SemaContext& ctx) {
+    if (!t) return false;
+    // A plain inline array (§15.1) holds what its element type holds; the
+    // owning form `[N owned]T` owns its slots, so its elements are consumed
+    // into it rather than borrowed.
+    if (t->kind == sema::TypeRef::Kind::InlineArray) {
+        if (t->arrayOwned || !t->arrayElement) return false;
+        std::unordered_set<const sema::TypeRef*> seen;
+        return !typeCarriesNoBorrow(t->arrayElement, ctx, seen);
+    }
+    if (t->kind != sema::TypeRef::Kind::Named || !t->declaration)
+        return false;
+    const ast::TypeDeclKind k = t->declaration->kind;
+    if (k != ast::TypeDeclKind::Record && k != ast::TypeDeclKind::Choice)
+        return false;
+    std::unordered_set<const sema::TypeRef*> seen;
+    return !typeCarriesNoBorrow(t, ctx, seen);
+}
+
 // fix #4663 (§28.3 K8.4, §35.5, v0.307): see the declaration in
 // Ownership_impl.hpp. Mirrors `checkClosureEscapesOnReturn`'s own
 // "find every lambda literal reachable from the expression, then walk each
@@ -13062,7 +13089,20 @@ const ast::IdentifierExpr* MethodOwnership::findOwningMatchCaptureInLambdas(
     findLambdas(e);
     for (const ast::LambdaExpr* lam : lambdas) {
         std::vector<const ast::IdentifierExpr*> ids;
-        collectLambdaIdentifiers(*lam, ids);
+        // fix #9751 (§28.3.8 provenance clause 1, v0.360): every captured
+        // binding contributes, wherever in the body it is read — a capture
+        // read only as a `case` scrutinee (`lambda() => (case x of Has(w) =>
+        // w.v, None => 0)`), or inside an interpolation, a `with`, a
+        // collection literal, a range or a `bind`, is a capture as surely as
+        // `x.I.v` is. The narrow walk skips those kinds (#6653), which hid
+        // every choice-typed capture from this check; the receiver-capture
+        // leg's deep walk (#6630) is the same question asked of `this`.
+        {
+            const bool savedDeep = deepCaptureWalk_;
+            deepCaptureWalk_ = true;
+            collectLambdaIdentifiers(*lam, ids);
+            deepCaptureWalk_ = savedDeep;
+        }
         for (const ast::IdentifierExpr* id : ids) {
             // fix #4715: an ALIASED capture is the same escape — `const c :=
             // w; f := lambda(): int => c.Ping();` captures `c`, whose symbol
@@ -13193,6 +13233,58 @@ void MethodOwnership::collectOwningMatchSourceRoots(
     }
     if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
         if (ce->callee) collectOwningMatchSourceRoots(*ce->callee, aliases, out);
+        // fix #9751: a choice CASE construction (`CB.Has(b)`,
+        // `Mb<Box>.Some(b)`) carries the borrows its payload arguments
+        // contribute. See `collectOwningMatchValueCtorArgRoots`.
+        if (ce->callee &&
+            dynamic_cast<const sema::ChoiceCaseSymbol*>(
+                ctx_.exprSymbol(*ce->callee)))
+            collectOwningMatchValueCtorArgRoots(e, ce->args, ce->callee.get(),
+                                                aliases, out);
+        return;
+    }
+    // fix #9751: a record construction (`new R(b)`, `new G<Box>(b)`) carries
+    // the borrows its arguments contribute; a CLASS construction is a fresh
+    // owned object and roots at nothing, as before.
+    if (auto* ne = dynamic_cast<const ast::NewExpr*>(&e)) {
+        collectOwningMatchValueCtorArgRoots(e, ne->args, nullptr, aliases, out);
+        return;
+    }
+    // fix #9751: `r with(I := b)` carries the source record's borrows and
+    // those of every assigned component (§9.5).
+    if (auto* we = dynamic_cast<const ast::WithExpr*>(&e)) {
+        if (!owningMatchValueHoldsBorrows(ctx_.exprType(e), ctx_)) return;
+        if (we->source) collectOwningMatchSourceRoots(*we->source, aliases, out);
+        for (const auto& as : we->assigns) {
+            if (!as.value) continue;
+            std::unordered_set<const sema::TypeRef*> seen;
+            if (typeCarriesNoBorrow(ctx_.exprType(*as.value), ctx_, seen))
+                continue;
+            collectOwningMatchSourceRoots(*as.value, aliases, out);
+        }
+        return;
+    }
+    // fix #9751: an inline-array literal (`var x: [1]Box := [b];`) holds the
+    // borrows of its elements (§3.6, §15.1). A collection literal of a
+    // REFERENCE collection type is a fresh object and is not followed.
+    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+        const sema::TypeRef* lt = ctx_.exprType(e);
+        if (!lt) {
+            // Sema types the elements against the declared target but leaves
+            // the literal itself untyped; `owningMatchEscapeRoot` records the
+            // declared type of the local whose initializer this literal is.
+            auto h = owningMatchLiteralTypeHints_.find(cl);
+            if (h != owningMatchLiteralTypeHints_.end()) lt = h->second;
+        }
+        if (cl->isDict || !lt || lt->kind != sema::TypeRef::Kind::InlineArray ||
+            !owningMatchValueHoldsBorrows(lt, ctx_))
+            return;
+        for (const auto& el : cl->elements) {
+            if (!el) continue;
+            std::unordered_set<const sema::TypeRef*> seen;
+            if (typeCarriesNoBorrow(ctx_.exprType(*el), ctx_, seen)) continue;
+            collectOwningMatchSourceRoots(*el, aliases, out);
+        }
         return;
     }
     if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
@@ -13251,6 +13343,33 @@ void MethodOwnership::collectOwningMatchSourceRoots(
     }
 }
 
+// fix #9751 (§28.3.8 provenance clause 1, §28.3 *The sources an argument
+// contributes* items 1-3 and 5, §3.6, §35.5, v0.360): see the declaration.
+void MethodOwnership::collectOwningMatchValueCtorArgRoots(
+        const ast::Expr& construction,
+        const std::vector<ast::CallArgument>& args,
+        const ast::Expr* choiceCaseCallee,
+        std::unordered_map<const ast::Node*, const ast::Expr*>& aliases,
+        std::vector<const ast::IdentifierExpr*>& out) {
+    if (!owningMatchValueHoldsBorrows(ctx_.exprType(construction), ctx_))
+        return;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const ast::CallArgument& a = args[i];
+        // Item 5: an `owned` (or `move`d) argument contributes nothing — the
+        // value it builds owns it, which is the §35.5 transfer.
+        if (!a.value || !a.modifier.empty()) continue;
+        if (choiceCaseCallee &&
+            argIsOwnedChoicePayload(args, i, choiceCaseCallee))
+            continue;
+        // Item 5: a scalar, `string`, enum, value-like choice or no-borrow
+        // record argument is a copy (`new RM(other, b.v)` reads `b` but
+        // carries no borrow of it).
+        std::unordered_set<const sema::TypeRef*> seen;
+        if (typeCarriesNoBorrow(ctx_.exprType(*a.value), ctx_, seen)) continue;
+        collectOwningMatchSourceRoots(*a.value, aliases, out);
+    }
+}
+
 // fix #4943 (§19.3, §28.3 K2.2/K8.4, §35.5, v0.307): see the declaration.
 void MethodOwnership::registerOwningMatchCasePatternAliases(
         const ast::CaseExpr& cx,
@@ -13305,6 +13424,12 @@ const ast::IdentifierExpr* MethodOwnership::owningMatchEscapeRoot(
             if (!ls || !ls->decl) continue;
             auto it = aliases.find(ls->decl);
             if (it == aliases.end() || !it->second) continue;
+            // fix #9751: an untyped inline-array literal initializer takes the
+            // declared type of the local it initializes (§15.1).
+            if (ls->declType &&
+                dynamic_cast<const ast::CollectionLiteralExpr*>(it->second) &&
+                !ctx_.exprType(*it->second))
+                owningMatchLiteralTypeHints_[it->second] = ls->declType;
             work.push_back(it->second);  // trace into the alias's initializer
         }
     }

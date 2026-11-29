@@ -4960,6 +4960,27 @@ private:
         const ast::Expr& e,
         std::unordered_map<const ast::Node*, const ast::Expr*>& aliases,
         std::vector<const ast::IdentifierExpr*>& out);
+    // fix #9751 (§28.3.8 provenance clause 1, §28.3 *The sources an argument
+    // contributes*, §3.6, §35.5, v0.360): a VALUE built by a record
+    // construction (`new R(b)`), a choice case construction (`CB.Has(b)`),
+    // a `with` or an inline-array literal (`[b]`) holds the borrows its
+    // arguments carry, so an arm-local
+    // initialized by one is a borrow of the payload binding — captured
+    // (`fs.Add(lambda() => x.I.v)`) or stored, it escapes as `b` itself
+    // does. The trace followed copy chains only (`var x := b`, `b.f`), so
+    // every such shape was accepted and its stored value read the disposed
+    // payload. Appends the roots of every argument that can carry a borrow
+    // (items 1-3); an `owned`/`move` argument, an owned choice payload slot
+    // and an argument whose type carries no borrow contribute nothing
+    // (item 5). Nothing is followed unless the constructed type is a record
+    // or choice that may hold a borrow (§3.6): a class construction is a
+    // fresh owned object. `choiceCaseCallee` is the case callee, or null.
+    void collectOwningMatchValueCtorArgRoots(
+        const ast::Expr& construction,
+        const std::vector<ast::CallArgument>& args,
+        const ast::Expr* choiceCaseCallee,
+        std::unordered_map<const ast::Node*, const ast::Expr*>& aliases,
+        std::vector<const ast::IdentifierExpr*>& out);
 
     // fix #4943 (§19.3, §28.3 K2.2/K8.4, §35.5, v0.307): a pattern binding
     // "is a borrow whose source is the scrutinee's source" (§19.3). So inside
@@ -6642,6 +6663,12 @@ private:
     // fix #6630 / #6634: widens collectIdentifiersIn to every Expr-bearing
     // kind for the receiver-capture leg only (see collectIdentifiersIn).
     mutable bool deepCaptureWalk_ = false;
+    // fix #9751 (§15.1, §3.6, v0.360): the declared type of a local whose
+    // initializer is an inline-array literal sema leaves untyped, recorded by
+    // `owningMatchEscapeRoot` when it traces into that initializer and read
+    // by `collectOwningMatchSourceRoots`'s literal arm.
+    std::unordered_map<const ast::Expr*, const sema::TypeRef*>
+        owningMatchLiteralTypeHints_;
     // fix #5252: see setOwnedAccessorValue above.
     sema::Symbol* ownedAccessorValue_ = nullptr;
 
