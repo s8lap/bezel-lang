@@ -82,6 +82,30 @@ void assertNoLeak(const JitResult& r) {
     BEZEL_EXPECT_TRUE(text.find("ERROR: LeakSanitizer") == std::string::npos);
 }
 
+// fix-forward FF1: at most `maxAllocs` leaked allocations. The Trim rows
+// below overwrite a record property, which never releases the old record's
+// string (the pre-existing record-property-store leak family: r30-c1 leaks
+// exactly 400 allocations on both rows), so they pin a CEILING at that
+// count; the defect FF1 fixes doubled it (800 / 798). LeakSanitizer's exit
+// status replaces the program's, so the stdout is pinned and the run must not
+// trip ASan (no use-after-free, no over-release).
+void leaksAtMost(const JitResult& r, const std::string& out,
+                 unsigned long long maxAllocs) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_EQ(r.stdoutText, out);
+    const std::string text = diagnosticText(r);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") ==
+                      std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary = bezel::test::aot_detail::parseLeakSummary(
+        text, leakedBytes, leakedAllocs);
+    const unsigned long long leakedAllocations = sawSummary ? leakedAllocs : 0ull;
+    std::cout << "    [ LEAK COUNT ] " << leakedAllocations
+              << " allocation(s) leaked (ceiling " << maxAllocs << ")\n";
+    BEZEL_EXPECT_TRUE(leakedAllocations <= maxAllocs);
+}
+
 // The two-module twin of `runAotCheckedLenient`: generated-code ASan on,
 // LeakSanitizer off. aot_support.hpp deliberately ships no shared helper for
 // this until a row needs one ("this is three lines: it is the same
@@ -320,5 +344,108 @@ BEZEL_TEST(declared_record_ctor_string_param_store_9821,
         "  end Main; "
         "end Program;");
     didNotCrash(r, 0, "690\n");
+    assertNoLeak(r);
+}
+
+// FF1 rows (review r43-rev-c291-9821, probes a07 / a07b / a13 / a14): a
+// constructor that REASSIGNS its parameter before the store stores the new
+// value, not the caller's string, so the position is not a raw store. Before
+// FF1 the scan kept reading `s` as the caller's string after the
+// reassignment: the caller's string escaped (caller-local spelling) or was
+// retained by the callee (parameter spelling) and nothing released it. LSan
+// ON (`runAotChecked`).
+
+const char* const kRecordReassignedLiteral =
+    "public record RD "
+    "  public readonly property S: string; "
+    "  public constructor(s: string)  s := \"lit\"; S := s;  end constructor; "
+    "end RD; ";
+
+const char* const kRecordTrimIdiom =
+    "public record RD "
+    "  public readonly property S: string; "
+    "  public constructor(s: string)  s := s.Trim(); S := s;  end constructor; "
+    "end RD; ";
+
+// Row FF1-1 — probe a07b: callee parameter, the constructor reassigns it to a
+// literal. r30-c1 is clean (the record holds the literal); before FF1 it
+// leaked 400 allocations.
+BEZEL_TEST(declared_record_ctor_string_param_store_9821,
+           ff1_param_reassigned_to_literal_before_store_no_leak_spec_9_7) {
+    auto r = runAotChecked(withSink(
+        kRecordReassignedLiteral, "new RD(\"\")",
+        "public static method Put(s: string) K.KeepD := new RD(s); end Put; ",
+        "      Put(\"p\" + i.ToString()); ",
+        "Console.WriteLine(K.KeepD.S.Length); "));
+    didNotCrash(r, 0, "3\n");
+    assertNoLeak(r);
+}
+
+// Row FF1-2 — probe a07: the caller-local spelling of FF1-1 (leaked 398).
+BEZEL_TEST(declared_record_ctor_string_param_store_9821,
+           ff1_caller_local_param_reassigned_to_literal_no_leak_spec_28_9) {
+    auto r = runAotChecked(withSink(
+        kRecordReassignedLiteral, "new RD(\"\")", "",
+        "      var t := \"q\" + i.ToString(); K.KeepD := new RD(t); ",
+        "Console.WriteLine(K.KeepD.S.Length); "));
+    didNotCrash(r, 0, "3\n");
+    assertNoLeak(r);
+}
+
+// Row FF1-3 — probe a14: the normalisation idiom `s := s.Trim(); S := s;`
+// with the callee parameter: 400 leaked allocations on r30-c1 (the record-
+// property-store family), 800 before FF1.
+BEZEL_TEST(declared_record_ctor_string_param_store_9821,
+           ff1_param_trim_idiom_does_not_leak_the_callers_string_spec_9_7) {
+    auto r = runAotChecked(withSink(
+        kRecordTrimIdiom, "new RD(\"\")",
+        "public static method Put(s: string) K.KeepD := new RD(s); end Put; ",
+        "      Put(\"p\" + i.ToString()); ",
+        "Console.WriteLine(K.KeepD.S.Length); "));
+    leaksAtMost(r, "4\n", 400ull);
+}
+
+// Row FF1-4 — probe a13: the caller-local spelling of FF1-3 (798 before FF1).
+BEZEL_TEST(declared_record_ctor_string_param_store_9821,
+           ff1_caller_local_trim_idiom_does_not_leak_the_local_spec_28_9) {
+    auto r = runAotChecked(withSink(
+        kRecordTrimIdiom, "new RD(\"\")", "",
+        "      var t := \"q\" + i.ToString(); K.KeepD := new RD(t); ",
+        "Console.WriteLine(K.KeepD.S.Length); "));
+    leaksAtMost(r, "4\n", 400ull);
+}
+
+// FF1 rows 5-6 — an alias LOCAL of the parameter reassigned before the store
+// (`var x := s; x := "lit"; S := x;`). FF1 ends only the PARAMETER: on r30-c1
+// this shape is `bezel: fatal: refcount over-release (string)` (the
+// reassignment releases the caller's string the local only borrowed), and the
+// reference the #9821 answer arms pays for that release. MEASURED: a variant
+// of FF1 that also ended alias locals brought the fatal over-release back.
+// Red on r30-c1, green with #9821 and with FF1.
+const char* const kRecordAliasLocalReassigned =
+    "public record RD "
+    "  public readonly property S: string; "
+    "  public constructor(s: string)  var x := s; x := \"lit\"; S := x; "
+    "  end constructor; "
+    "end RD; ";
+
+BEZEL_TEST(declared_record_ctor_string_param_store_9821,
+           ff1_param_alias_local_reassigned_before_store_spec_9_7) {
+    auto r = runAotChecked(withSink(
+        kRecordAliasLocalReassigned, "new RD(\"\")",
+        "public static method Put(s: string) K.KeepD := new RD(s); end Put; ",
+        "      Put(\"p\" + i.ToString()); ",
+        "Console.WriteLine(K.KeepD.S.Length); "));
+    didNotCrash(r, 0, "3\n");
+    assertNoLeak(r);
+}
+
+BEZEL_TEST(declared_record_ctor_string_param_store_9821,
+           ff1_caller_local_alias_local_reassigned_before_store_spec_28_9) {
+    auto r = runAotChecked(withSink(
+        kRecordAliasLocalReassigned, "new RD(\"\")", "",
+        "      var t := \"q\" + i.ToString(); K.KeepD := new RD(t); ",
+        "Console.WriteLine(K.KeepD.S.Length); "));
+    didNotCrash(r, 0, "3\n");
     assertNoLeak(r);
 }

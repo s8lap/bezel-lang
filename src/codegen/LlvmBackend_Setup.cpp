@@ -37105,6 +37105,22 @@ struct StringSlotPolicy {
 // hands it to a chained `this(...)` / `base(...)` constructor. An IMPORTED
 // constructor's body is not visible (its `decl` is never assigned, #3152), so
 // it may keep any such parameter: the leak direction, never a free.
+//
+// fix-forward FF1 (review r43-rev-c291-9821): the scan is in source order,
+// and an assignment that gives the PARAMETER a value that is not an alias
+// (`s := "lit";`, `s := s.Trim();`, `s += "x";`) ENDS it for the statements
+// after it. A later `S := s` stores the new value, not the caller's string,
+// so reading it as the caller's raw store escaped (or retained) a string
+// nothing ever released. MEASURED before FF1, 200 passes under
+// LeakSanitizer: `s := "lit"; S := s;` went from clean to 400 leaked
+// allocations, `s := s.Trim(); S := s;` from 400 to 800. The end is taken on
+// ANY such assignment, also one under a branch or a loop (conservative: a
+// parameter that may be reassigned before the store is not treated as raw,
+// the r30-c1 behaviour for that shape). An alias LOCAL is NOT ended by a
+// reassignment: in a record constructor, `var x := s; x := "lit";` releases
+// the caller's string the local only borrowed (MEASURED on r30-c1: `bezel:
+// fatal: refcount over-release (string)`), and the reference this answer
+// arms (the escape / the #9771 retain) is what pays for that release.
 static bool recordDeclaredCtorKeepsStringParamRaw(
         const sema::SemaContext& ctx, const sema::ConstructorSymbol* cs,
         std::size_t i) {
@@ -37127,8 +37143,9 @@ static bool recordDeclaredCtorKeepsStringParamRaw(
     if (!cd) return true;
     // The parameter and the locals copied from it (`var x := s;`, `x := s;`).
     std::unordered_set<const ast::Node*> aliasDecls;
+    bool paramLive = true;  // `ps` still holds the caller's string (FF1)
     auto isAlias = [&](const sema::Symbol* sym) {
-        if (sym == ps) return true;
+        if (sym == ps) return paramLive;
         auto* loc = dynamic_cast<const sema::LocalSymbol*>(sym);
         return loc && loc->decl && aliasDecls.count(loc->decl) > 0;
     };
@@ -37166,16 +37183,22 @@ static bool recordDeclaredCtorKeepsStringParamRaw(
         } else if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
             if (aliasing(lc->value.get())) aliasDecls.insert(lc);
         } else if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
-            if ((as->op == ":=" || as->op == "??=") &&
-                aliasing(as->value.get())) {
-                if (!isPlainLocal(as->target.get())) {
-                    kept = true;
-                } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
-                               as->target.get())) {
-                    if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(
-                            ctx.exprSymbol(*id));
-                        loc && loc->decl)
-                        aliasDecls.insert(loc->decl);
+            const bool aliasValue = (as->op == ":=" || as->op == "??=") &&
+                                    aliasing(as->value.get());
+            if (aliasValue && !isPlainLocal(as->target.get())) {
+                kept = true;
+            } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                           as->target.get());
+                       id && isPlainLocal(id)) {
+                // A plain local or parameter target: an alias value makes it
+                // an alias. Any other value ENDS the parameter (FF1), never
+                // an alias local (see the comment above the function).
+                const sema::Symbol* sym = ctx.exprSymbol(*id);
+                auto* loc = dynamic_cast<const sema::LocalSymbol*>(sym);
+                if (sym == ps) {
+                    paramLive = aliasValue;
+                } else if (aliasValue && loc && loc->decl) {
+                    aliasDecls.insert(loc->decl);
                 }
             }
         } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
@@ -37199,8 +37222,11 @@ static bool recordDeclaredCtorKeepsStringParamRaw(
         }
     };
     // Twice: an alias assigned after the store it feeds, in a loop.
-    for (int pass = 0; pass < 2 && !kept; ++pass)
+    // Each pass starts at the body's entry, where `ps` is the caller's string.
+    for (int pass = 0; pass < 2 && !kept; ++pass) {
+        paramLive = true;
         for (auto& s : cd->body) scan(s.get());
+    }
     return kept;
 }
 
