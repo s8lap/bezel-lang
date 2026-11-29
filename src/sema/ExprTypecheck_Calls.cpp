@@ -51289,7 +51289,7 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // static access below (§27.6: "the static member wins"); an indexer has
     // no name to reference; a plain field is not a property; a write target
     // of any spelling (`Box.Size := 3`, `Box.Size += 1`, `Box.Size++`,
-    // `ref Box.Size`) is no reference and keeps its old handling.
+    // `ref Box.Size`) is no reference and is refused below (#9870).
     //
     // fix #9884 (§27.6 / §26.5 rule 2, v0.360): a CONSTRUCTED generic head
     // (`Box<int>.Size`) names a type to receive just as `Box.Size` does. Its
@@ -51306,10 +51306,11 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         !headId->typeArgs.empty() &&
         !targetType->genericParams.empty() &&
         ctx_.exprSymbol(*headId) == targetType;
-    if ((receiverIsTypeName || constructedTypeHead) && targetType &&
-        &ma != calleeOfCallCtx_ && !isWriteTargetNode(&ma) &&
-        ma.typeArgs.empty()) {
-        bool instanceProperty = false;
+    const bool typeNameHead =
+        (receiverIsTypeName || constructedTypeHead) && targetType &&
+        &ma != calleeOfCallCtx_ && ma.typeArgs.empty();
+    bool instanceProperty = false;
+    if (typeNameHead) {
         if (auto* ps = dynamic_cast<PropertySymbol*>(member)) {
             instanceProperty =
                 !ps->isIndexer &&
@@ -51319,30 +51320,52 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
             instanceProperty = fs->posParam && fs->parent &&
                                fs->parent->kind == ast::TypeDeclKind::Record;
         }
-        if (instanceProperty) {
-            auto* recv = ctx_.makeTypeRef();
-            recv->kind = TypeRef::Kind::Named;
-            recv->declaration = targetType;
-            bool argsResolved = true;
-            if (!targetType->genericParams.empty()) {
-                // The instantiation the type name spells (`Box<int>.Size`);
-                // a bare generic name was refused above (§22.12).
-                auto* tid =
-                    dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
-                if (!tid ||
-                    tid->typeArgs.size() != targetType->genericParams.size())
-                    argsResolved = false;
-                else
-                    for (const auto& ta : tid->typeArgs) {
-                        TypeRef* a = ta ? ctx_.resolvedType(*ta) : nullptr;
-                        if (!a) { argsResolved = false; break; }
-                        recv->genericArgs.push_back(a);
-                    }
-            }
-            if (argsResolved) {
-                formTypeQualifiedPropertyRef(ma, recv);
-                return;
-            }
+    }
+    // fix #9870 (§26.5 rule 2 / §27.6, v0.360): a WRITE through a type name
+    // to an instance property (`Box.Size := 3`, `Box.Size += 1`,
+    // `Box.Size++`, `ref Box.Size`) is no access: "Through a type name ...
+    // the chain resolves against the type's nested types, enum constants
+    // and static members" (§26.5 rule 2), and the one exemption is the
+    // §27.6 formation, which produces the getter and never an assignable
+    // place ("setter references are not supported"). Left untyped, the
+    // write compiled and codegen dropped the store (#4045). The built-in
+    // heads already refuse it (#9541).
+    if (typeNameHead && instanceProperty && isWriteTargetNode(&ma)) {
+        ctx_.diagnostics().report(
+            Severity::Error, ma.span.begin,
+            "cannot write to `" + std::string(targetType->name) + "." +
+                std::string(ma.member) + "`: `" + std::string(ma.member) +
+                "` is an instance property, and through a type name only "
+                "static members are accessed (\xC2\xA7""26.5 rule 2); the "
+                "type-qualified spelling forms only the getter reference "
+                "\xE2\x80\x94 setter references are not supported "
+                "(\xC2\xA7""27.6). Write the property through a value of "
+                "the type");
+        return;
+    }
+    if (typeNameHead && instanceProperty && !isWriteTargetNode(&ma)) {
+        auto* recv = ctx_.makeTypeRef();
+        recv->kind = TypeRef::Kind::Named;
+        recv->declaration = targetType;
+        bool argsResolved = true;
+        if (!targetType->genericParams.empty()) {
+            // The instantiation the type name spells (`Box<int>.Size`);
+            // a bare generic name was refused above (§22.12).
+            auto* tid =
+                dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
+            if (!tid ||
+                tid->typeArgs.size() != targetType->genericParams.size())
+                argsResolved = false;
+            else
+                for (const auto& ta : tid->typeArgs) {
+                    TypeRef* a = ta ? ctx_.resolvedType(*ta) : nullptr;
+                    if (!a) { argsResolved = false; break; }
+                    recv->genericArgs.push_back(a);
+                }
+        }
+        if (argsResolved) {
+            formTypeQualifiedPropertyRef(ma, recv);
+            return;
         }
     }
     ctx_.setExprSymbol(&ma, member);
