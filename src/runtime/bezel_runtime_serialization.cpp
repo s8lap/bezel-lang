@@ -2367,6 +2367,16 @@ void bz_binder_skip_value(void* derp) {
         bz_jder_skip_value(d);
         return;
     }
+    // fix #9509 (stdlib §2.15 *Unknown-field policy*, v0.360): "A field
+    // present in the input that matches no declared component of the target
+    // type is, by default, a SerializationException" -- strictness "lives
+    // entirely in the deserializer's configuration", exactly as the JSON
+    // branch above.  The binary branch never raised: it skipped and the read
+    // went on.
+    if (!d->ignore_unknown) {
+        bz_ser_throw_at_binary("Unknown field in binary input (§2.15)", d->pos);
+        return;
+    }
     if (d->pos >= d->len) return;
     uint32_t maybe_len = 0;
     if (!bz_binder_read_le32_impl(d, &maybe_len)) return;
