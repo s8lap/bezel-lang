@@ -17845,6 +17845,40 @@ llvm::Function* Emitter::enumeratorCurrentFn(const sema::TypeSymbol* cls) {
     return it != importedPropGetterFns_.end() ? it->second : nullptr;
 }
 
+// fix #9829 / #9866 (spec §29.1, §28.9, stdlib §5, v0.360): see the
+// declaration. Mirrors the three spellings `enumeratorCurrentFn` resolves, and
+// the caller-side classification each one has (`isUserMethodStringReturnCall`
+// for the method form, the #6449 return mint for a block getter,
+// `isPlusOneStringProducer` for an expression-bodied one).
+bool Emitter::enumeratorCurrentMintsPlusOne(const sema::TypeSymbol* cls) {
+    if (!cls) return false;
+    // An IMPORTED enumerator class's `Current` is the exporter's compiled
+    // accessor / method, called through its exported symbol: the caller-side
+    // contract is the method one (a `string` return is a +1 mint, #429 /
+    // #2196), whatever the declaration's spelling was (MEASURED: an
+    // imported expression-bodied `=> _v` reads +1, and an unchanged +0
+    // treatment leaked every drained element). Callers only ask for a
+    // `string`-element enumerator.
+    if (ctx_.isImported(cls)) return true;
+    auto isStr = [](const sema::TypeRef* t) {
+        return t && t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive == sema::PrimitiveType::String;
+    };
+    // The method form: a user method's `string` return is a +1 mint
+    // (#429 / #2196), and the caller only asks about a `string`-element
+    // enumerator.
+    if (findMethodByName(cls, "Current")) return true;
+    sema::PropertySymbol* ps = classPropertyByName(cls, "Current");
+    if (!ps) return false;
+    const ast::PropertyDecl* pd = propertyDeclOf(ps);
+    if (!pd || !pd->type || !isStr(ctx_.resolvedType(*pd->type)))
+        return false;
+    if (blockGetterOf(ps)) return true;
+    if (const ast::Expr* ge = computedGetterOf(ps))
+        return isPlusOneStringProducer(ge);
+    return false;
+}
+
 // fix #9858: the run-time half. A class instance's vtable slot 0 is its own
 // type descriptor (`td$C`, the descArray_ entry; an imported class's is the
 // external declaration of the exporter's), so comparing it against each
@@ -18444,6 +18478,32 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         mcCurrentFns.push_back(cur);
     }
     const bool multiClass = !mcArms.empty();
+    // fix #9829 / #9866 (§29.1, §28.9, stdlib §5, v0.360): the wrapper's
+    // `Current` is a BORROW of the element (§29.1) -- the consumers (the §5
+    // drains, `for`-in) take their own reference. A getter that hands back a
+    // fresh +1 `string` (block-bodied, method-form, or an expression over a
+    // +1 producer) would leak it per element, so the wrapper HOLDS that +1 in
+    // slot 4 (`held`), releasing it when the next `Current` replaces it and at
+    // the wrapper's Dispose, and returns it as the borrow the protocol says.
+    // Only a `string` element, and only a class whose getter body is local.
+    std::vector<bool> curPlusOne;  // one per candidate (direct: one entry)
+    bool anyPlusOne = false;
+    {
+        const sema::TypeRef* ge0 =
+            (iEnumTy && !iEnumTy->genericArgs.empty())
+                ? resolveTypeParamRef(iEnumTy->genericArgs[0]) : nullptr;
+        const bool strElem = ge0 && ge0->kind == sema::TypeRef::Kind::Primitive &&
+                             ge0->primitive == sema::PrimitiveType::String;
+        if (multiClass) {
+            for (const sema::TypeSymbol* arm : mcArms)
+                curPlusOne.push_back(strElem &&
+                                     enumeratorCurrentMintsPlusOne(arm));
+        } else {
+            curPlusOne.push_back(strElem && enumTs && !enumSpecUsed &&
+                                 enumeratorCurrentMintsPlusOne(enumTs));
+        }
+        for (bool v : curPlusOne) anyPlusOne = anyPlusOne || v;
+    }
     std::string key = std::string(srcTs->name) + "$" +
                       (multiClass ? std::string("mc")
                        : enumTs   ? std::string(enumTs->name)
@@ -18461,8 +18521,10 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         // stores `false` here regardless (see below) — only the ORIGINAL
         // binding's single scope-end disposal may ever free `src`, never a
         // re-iteration clone (which would multiply-free the shared source).
+        // fix #9829 / #9866: slot 4 `held` -- the +1 `string` a fresh-minting
+        // `Current` getter handed the last `Current` call (see `curPlusOne`).
         stTy = llvm::StructType::create(
-            llvm_, {ptrTy(), ptrTy(), ptrTy(), i1()}, stName);
+            llvm_, {ptrTy(), ptrTy(), ptrTy(), i1(), ptrTy()}, stName);
 
     // Resolve the source class's GetEnumerator LLVM function so the clone can call
     // it directly with the retained source as `this`. If unavailable, the clone
@@ -18775,6 +18837,13 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                 b.CreateBr(afterSrcBB);
             }
             b.SetInsertPoint(afterSrcBB);
+            if (anyPlusOne) {
+                // fix #9829 / #9866: the +1 the last `Current` call held.
+                auto* relFn = declareC("bz_string_release",
+                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                b.CreateCall(relFn, {b.CreateLoad(
+                    ptrTy(), b.CreateStructGEP(stTy, self, 4))});
+            }
             b.CreateCall(freeFnTy, freeFnCallee, {self});
             b.CreateRetVoid();
         });
@@ -18833,17 +18902,30 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             llvm::Value* self = f->arg_begin();
             llvm::Value* enumF = b.CreateStructGEP(stTy, self, 1);
             llvm::Value* enumPtr = b.CreateLoad(ptrTy(), enumF);
-            auto callCurrent = [&](llvm::Function* cf) {
+            auto callCurrent = [&](llvm::Function* cf, bool plusOne) {
                 llvm::Value* r = b.CreateCall(cf->getFunctionType(), cf,
                                               {enumPtr});
                 // Coerce to elemTy if needed (e.g. i32 → i1 for bool).
                 if (r->getType() != elemTy && elemTy->isIntegerTy() &&
                     r->getType()->isIntegerTy())
                     r = b.CreateTrunc(r, elemTy);
+                if (plusOne && r->getType()->isPointerTy()) {
+                    // fix #9829 / #9866: hold the getter's fresh +1 (released
+                    // by the next call / Dispose) and hand out the borrow. The
+                    // new value is stored BEFORE the old one is released, so a
+                    // getter returning the same string twice stays live.
+                    llvm::Value* heldF = b.CreateStructGEP(stTy, self, 4);
+                    llvm::Value* old = b.CreateLoad(ptrTy(), heldF);
+                    b.CreateStore(r, heldF);
+                    auto* relFn = declareC("bz_string_release",
+                                           llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy()});
+                    b.CreateCall(relFn, {old});
+                }
                 b.CreateRet(r);
             };
             if (!multiClass) {
-                callCurrent(currentFn);
+                callCurrent(currentFn, curPlusOne[0]);
                 return;
             }
             // fix #9858: the Current of the class the object IS.
@@ -18860,10 +18942,10 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             emitEnumeratorClassSwitch(b, enumPtr, mcArms, armBBs, defBB);
             for (std::size_t i = 0; i < mcArms.size(); ++i) {
                 b.SetInsertPoint(armBBs[i]);
-                callCurrent(mcCurrentFns[i]);
+                callCurrent(mcCurrentFns[i], curPlusOne[i]);
             }
             b.SetInsertPoint(defBB);
-            callCurrent(mcCurrentFns[0]);
+            callCurrent(mcCurrentFns[0], curPlusOne[0]);
         });
 
     // §29.11 (#943): GetEnumerator(self) → a FRESH independent wrapper enumerator.

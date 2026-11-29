@@ -16127,6 +16127,13 @@ private:
     // fix #9858: the `Current` getter function of enumerator class `cls`
     // (method, local property accessor, or imported `$propget` stub).
     llvm::Function* enumeratorCurrentFn(const sema::TypeSymbol* cls);
+    // fix #9829 / #9866 (spec §29.1, §28.9, stdlib §5, v0.360): does the
+    // `Current` getter of enumerator class `cls` hand its reader a FRESH +1
+    // `string` (a method-form or block-bodied getter, whose return mints one,
+    // #429 / #6449; an expression-bodied getter over a +1 producer such as a
+    // concatenation)? A getter returning a field expression hands a +0
+    // borrow. True for an imported class (its exported accessor mints).
+    bool enumeratorCurrentMintsPlusOne(const sema::TypeSymbol* cls);
     // fix #9858: branch on the exact class of the class instance `obj` (its
     // type descriptor, vtable slot 0) to one block per entry of `arms`; an
     // object of no listed class takes `defaultBB`.
