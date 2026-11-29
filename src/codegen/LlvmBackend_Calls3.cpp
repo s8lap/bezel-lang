@@ -3542,8 +3542,14 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     if (ownsSrc && !disposeStack_.empty() && !emittingDisposerBody_ &&
         currentFn_ && src->getType()->isPointerTy() &&
         !llvm::isa<llvm::ConstantPointerNull>(src)) {
+        // fix #9864 (§28.3.11, K8, v0.360; no behaviour change): the entry
+        // is this call's only when the queue GREW — an early return in
+        // queueFreshReceiverTempK8 leaves `back()` naming an older entry of
+        // this function, which the declined-wrap branch below would then pop.
+        const std::size_t k8Before = k8RecvTemps_.size();
         queueFreshReceiverTempK8(src);
-        if (!k8RecvTemps_.empty() && k8RecvTemps_.back().fn == currentFn_) {
+        if (k8RecvTemps_.size() == k8Before + 1 &&
+            k8RecvTemps_.back().fn == currentFn_) {
             k8SrcSlot = k8RecvTemps_.back().slot;
             ownsSrc = false;
         }

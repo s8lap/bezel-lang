@@ -468,19 +468,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     // declaration's or an assignment's full expression ends AFTER its store,
     // so the unbound temporaries its value expression queued for the K8
     // boundary are discharged once the store has taken its own reference
-    // (see `k8HeldFullExpr_`), not when the value expression returns.
-    struct K8BoundaryHold {
-        Emitter& em;
-        const ast::Expr* saved;
-        K8BoundaryHold(Emitter& m, const ast::Expr* e)
-            : em(m), saved(m.k8HeldFullExpr_) {
-            em.k8HeldFullExpr_ = e;
-        }
-        ~K8BoundaryHold() {
-            em.k8HeldFullExpr_ = saved;
-            em.flushHeldK8RecvTemps();
-        }
-    };
+    // (see `k8HeldFullExpr_`), not when the value expression returns. The
+    // hold is `Emitter::K8BoundaryHold` (fix #9864 shares it with the
+    // `return` / `yield return` / `for` / `case` faces).
     // fix #9763 (§22.4 / §27.5, v0.360): the outermost loop of this body is
     // about to be lowered; record what its inline-`out` recipients' slots
     // were touched by before it (see `noteOutermostLoopStart`).
@@ -3899,6 +3889,17 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             builder_.CreateBr(inlinedAccessorEnd_);
             return true;
         }
+        // fix #9864 (§28.3.11 *The return slot*, K8, v0.360): the return
+        // slot is "established on the cleanup stack at the `return`
+        // statement, after the operand's evaluation and before the scope's
+        // cleanups run", and the operand's unbound temporaries are disposed at
+        // its full expression's end, "after every use of it within that
+        // expression has completed". The return slot's own reference — the
+        // `string` mint below for `return new SGen(v).First();`, whose element
+        // is "sourced from the receiver" (stdlib §5) — is such a use, so the
+        // K8 flush of the operand is held past it and emitted on each edge
+        // just before that edge's cleanups (`flushHeldK8RecvTemps` below).
+        K8BoundaryHold k8ReturnHold(*this, rs->value.get());
         // fix #9622 (§27.3 *Admission at a target-typed non-call position*,
         // §27.1.1, §5.1, v0.360): a lambda LITERAL returned against a declared
         // function-typed return type is at a target-typed position — "a
@@ -4712,6 +4713,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // before the finally freed an enclosing `using var` before a finally
             // that touched it, a use-after-dispose.
             if (!finallyStack_.empty()) {
+                flushHeldK8RecvTemps();  // fix #9864: the operand's boundary
                 auto& fr = finallyStack_.back();
                 // fix #3129 / §30.5 Pattern A kind 2: deferral on the routed-
                 // through-finally edge. The post-finally mode-5 dispatch (lowerTry)
@@ -4836,6 +4838,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             }
             // fix #6052: `v` already holds the result; see asyncKind1LocalSlot.
             // No enclosing finally: dispose all live scopes, then complete.
+            flushHeldK8RecvTemps();  // fix #9864: the operand's boundary
             if (asyncKind1LocalSlot) {
                 llvm::AllocaInst* savedEdgeSlot = asyncReturnEdgeSlot_;
                 moveAsyncKind1LocalToReturnSlot();
@@ -5778,6 +5781,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // finally body runs (see mode=1 in lowerTry). The pre-v0.182 code ran
         // emitAllDisposals() before the finally, disposing an enclosing
         // `using var` BEFORE a finally that may touch it — a use-after-dispose.
+        // fix #9864: the operand's K8 boundary — after every mint above (the
+        // return slot's reference), before this edge's cleanups.
+        flushHeldK8RecvTemps();
         if (!finallyStack_.empty()) {
             auto& fr = finallyStack_.back();
             emitDisposalsInRange(fr.disposeDepthAtEntry, disposeStack_.size());
@@ -7163,7 +7169,23 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // yield return expr: store to current_val, set next state; sync →
             // ret true, async → complete the per-advance task with true + ret void.
             if (ys->value) {
+                // fix #9864 (§28.3.11 *The full expression boundary*, K8,
+                // §29.3, v0.360): the `yield return` operand's full expression
+                // ends AFTER its `Current` store, so its unbound temporaries
+                // (`yield return new SGen(v).First();`) are discharged at the
+                // end of this block, once the store has taken its reference —
+                // not when the operand's lowerExpr returns.
+                K8BoundaryHold k8YieldHold(*this, ys->value.get());
+                const std::size_t k8YieldBefore = k8RecvTempCountHere();
                 llvm::Value* v = lowerExpr(*ys->value);
+                // A rise means the operand produced an unbound temporary the
+                // boundary above discharges; a `string` element that is not a
+                // +1 producer may then be a borrow "sourced from the receiver"
+                // (stdlib §5), so the enumerator takes a reference of its own
+                // (§28.9) and owns it (the owned flag below), released on the
+                // next advance or at Dispose like any +1 yield.
+                const bool yieldBorrowsK8Temp =
+                    k8RecvTempCountHere() > k8YieldBefore;
                 // fix #9166 (§27.5 / §28.9 / §29.3, v0.359): the yield
                 // OPERAND's evaluation can BOX a local of this method — a
                 // lambda literal in the operand that captures such a local
@@ -7507,6 +7529,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             // for `new X()`.
                             bool yieldIsProducer =
                                 isPlusOneStringProducer(ys->value.get());
+                            // fix #9864: see `yieldBorrowsK8Temp` above.
+                            if (!yieldIsProducer && yieldBorrowsK8Temp &&
+                                v->getType()->isPointerTy()) {
+                                emitStringRetain(v);
+                                yieldIsProducer = true;
+                            }
                             builder_.CreateStore(
                                 builder_.getInt8(yieldIsProducer ? 1 : 0),
                                 ownedFld);
@@ -7577,6 +7605,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             // and non-nullable string results.
                             bool yieldIsProducer =
                                 isPlusOneStringProducer(ys->value.get());
+                            // fix #9864: see `yieldBorrowsK8Temp` above.
+                            if (!yieldIsProducer && yieldBorrowsK8Temp &&
+                                v->getType()->isPointerTy()) {
+                                emitStringRetain(v);
+                                yieldIsProducer = true;
+                            }
                             builder_.CreateStore(
                                 builder_.getInt8(yieldIsProducer ? 1 : 0),
                                 ownedFld);
@@ -12116,6 +12150,14 @@ bool Emitter::lowerStringFor(const ast::ForStmt& fs) {
         tt->primitive != sema::PrimitiveType::String)
         return false;
 
+    // fix #9864 (§29.2, §28.3.11 *The full expression boundary*, K8,
+    // v0.360): the source's full expression includes its desugared `__source`
+    // binding, so an unbound temporary it produced (`for c in
+    // new SGen(v).First() do`) is discharged once that binding holds the
+    // string — the flush below — not when the source's lowerExpr returns.
+    std::optional<K8BoundaryHold> k8ForHold;
+    k8ForHold.emplace(*this, fs.iterable.get());
+    const std::size_t k8ForBefore = k8RecvTempCountHere();
     llvm::Value* strPtr = lowerExpr(*fs.iterable);
     if (!strPtr) return false;
     // fix #8647 (§21.4, §28.9, v0.357): the loop is the only holder of an
@@ -12130,8 +12172,18 @@ bool Emitter::lowerStringFor(const ast::ForStmt& fs) {
     // MEASURED on this fix's parent, 200 iterations of
     // `for var c in h.Mint() do … end` (a user method): one leaked string per
     // loop, on every exit.
+    // A rise in the queue means the string may be a borrow "sourced from the
+    // receiver" (stdlib §5) of the temporary the flush disposes: the
+    // `__source` binding takes its own reference (§28.9) and the loop owns it
+    // exactly as it owns a +1 producer's string (the slot below).
+    const bool forBorrowsK8Temp =
+        !emittingDisposerBody_ && k8RecvTempCountHere() > k8ForBefore &&
+        !isPlusOneStringProducer(fs.iterable.get());
+    if (forBorrowsK8Temp) emitStringRetain(strPtr);
+    k8ForHold.reset();  // the K8 boundary: after `__source` holds the string
     llvm::AllocaInst* ownedIterSlot = nullptr;
-    if (!emittingDisposerBody_ && isPlusOneStringProducer(fs.iterable.get())) {
+    if (!emittingDisposerBody_ &&
+        (forBorrowsK8Temp || isPlusOneStringProducer(fs.iterable.get()))) {
         ownedIterSlot = entryAllocaNullPtr();
         builder_.CreateStore(strPtr, ownedIterSlot);
         disposeStack_.push_back({});
@@ -15871,8 +15923,24 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
     // scrutinee at (null when it loaded nothing). A per-arm re-read lowers the
     // same by-pointer `this` and must load it the same way.
     llvm::Type* scrutThisLoadTy = nullptr;
+    // fix #9864 (K8.3, §28.3.11 *`case` scrutinees extend the boundary*,
+    // v0.360): "the scrutinee's full expression is the entire `case`
+    // construct", in statement position as well. An unbound class temporary
+    // the scrutinee's evaluation produced (`case new SGen(v).First() of …`,
+    // whose element is "sourced from the receiver", stdlib §5) is therefore
+    // held past every arm test and arm body: its K8 entry is taken off the
+    // queue and re-armed for every edge out of the construct
+    // (`extendK8RecvTempsToConstruct`), and the construct's completion
+    // discharges it (`dischargeConstructK8RecvTemps`, below).
+    std::vector<llvm::AllocaInst*> k8CaseSlots;
     if (cs.scrutinee) {
-        scrut = lowerExpr(*cs.scrutinee);
+        {
+            K8BoundaryHold k8CaseHold(*this, cs.scrutinee.get());
+            const std::size_t k8CaseFrom = k8RecvTemps_.size();
+            scrut = lowerExpr(*cs.scrutinee);
+            if (scrut && !terminatorOrNull(builder_.GetInsertBlock()))
+                k8CaseSlots = extendK8RecvTempsToConstruct(k8CaseFrom);
+        }  // the hold's flush: every other kind keeps its scrutinee-end timing
         if (!scrut) return false;
         enumTy = enumTypeOf(*cs.scrutinee);
         isStr = isStringExprType(*cs.scrutinee);
@@ -16349,6 +16417,9 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
         builder_.CreateBr(scrutEndBB);
         builder_.SetInsertPoint(scrutEndBB);
     }
+    // fix #9864 (K8.3): the scrutinee's unbound class temporaries, at the
+    // construct's completion (see `k8CaseSlots`).
+    dischargeConstructK8RecvTemps(k8CaseSlots);
     // fix #4552 / §35.5 (v0.306): the owning-CHOICE scrutinee temporary's
     // NORMAL-edge disposal, at the construct's completion — K8.3's boundary,
     // which §35.5 applies "in statement position exactly as in expression

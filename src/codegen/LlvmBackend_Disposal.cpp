@@ -12145,6 +12145,76 @@ void Emitter::flushHeldK8RecvTemps() {
 }
 
 
+std::size_t Emitter::k8RecvTempCountHere() const {
+    std::size_t n = 0;
+    for (const auto& t : k8RecvTemps_)
+        if (t.fn == currentFn_) ++n;
+    return n;
+}
+
+
+std::vector<llvm::AllocaInst*> Emitter::extendK8RecvTempsToConstruct(
+    std::size_t from) {
+    std::vector<llvm::AllocaInst*> taken;
+    if (!currentFn_ || from >= k8RecvTemps_.size()) return taken;
+    std::vector<K8RecvTemp> keep(k8RecvTemps_.begin(),
+                                 k8RecvTemps_.begin() + from);
+    for (std::size_t i = from; i < k8RecvTemps_.size(); ++i) {
+        const K8RecvTemp& t = k8RecvTemps_[i];
+        // Only the plain class temporary (`queueFreshReceiverTempK8`: a
+        // vtable Dispose on both edges). Every other kind keeps its
+        // flush at the scrutinee's end — the pre-#9864 timing.
+        Disposal* reg = nullptr;
+        if (t.fn == currentFn_ && t.vtablelessBuiltin.empty() &&
+            !t.stringRelease && !t.objectFnvalRelease) {
+            for (auto& sc : disposeStack_)
+                for (auto& d : sc)
+                    if (d.slot == t.slot && d.unwindOnly &&
+                        !d.dynamicDispose && !d.collection && !d.dict &&
+                        !d.linkedList && !d.owningChoice &&
+                        !d.iterEnumDispose && !d.iterEnumOrClassDispose &&
+                        d.vtablelessBuiltin.empty())
+                        reg = &d;
+        }
+        if (!reg) {
+            keep.push_back(t);
+            continue;
+        }
+        // The every-edge entry: the scope-end / `return` / `break` /
+        // `continue` passes and the unwind walk all run emitDisposals'
+        // null-guarded `dynamicDispose` arm, which nulls the slot after the
+        // reclaim — exactly once, whichever edge leaves the construct.
+        reg->unwindOnly = false;
+        reg->dynamicDispose = true;
+        taken.push_back(t.slot);
+    }
+    k8RecvTemps_.swap(keep);
+    return taken;
+}
+
+
+void Emitter::dischargeConstructK8RecvTemps(
+    const std::vector<llvm::AllocaInst*>& slots) {
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (slots.empty() || !currentFn_ || !bb || terminatorOrNull(bb)) return;
+    for (llvm::AllocaInst* slot : slots) {
+        llvm::Value* obj = builder_.CreateLoad(ptrTy(), slot, "k8case.load");
+        llvm::Value* isNull = builder_.CreateICmpEQ(
+            obj, llvm::ConstantPointerNull::get(ptrTy()));
+        auto* dispBB =
+            llvm::BasicBlock::Create(llvm_, "k8case.dispose", currentFn_);
+        auto* contBB =
+            llvm::BasicBlock::Create(llvm_, "k8case.cont", currentFn_);
+        builder_.CreateCondBr(isNull, contBB, dispBB);
+        builder_.SetInsertPoint(dispBB);
+        emitDisposeAndReclaim(obj);
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
+        builder_.CreateBr(contBB);
+        builder_.SetInsertPoint(contBB);
+    }
+}
+
+
 void Emitter::flushK8RecvTemps() {
     // Mirrors flushFfiExprTemps / flushAwaitedTaskTemps exactly, including the
     // two retains those document: an entry belonging to ANOTHER function is

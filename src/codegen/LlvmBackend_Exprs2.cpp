@@ -6740,6 +6740,13 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // name, not `move`d, and not returned" to an owner) and the CG60
         // registration is its only disposal. Handing it off there leaked it
         // on every call.
+        // fix #9864 (§28.3.11 *The return slot*, K8, v0.360): the expression
+        // body is the lambda's `return <expr>;`, so its unbound temporaries
+        // are discharged after the return-slot mints below (a `string` element
+        // read from `new SGen(v).First()` is "sourced from the receiver",
+        // stdlib §5), just before the scope's disposals — the ReturnStmt
+        // arm's hold.
+        K8BoundaryHold k8LamHold(*this, lam.exprBody.get());
         if (!v)
             v = (retTy->isVoidTy() || !exprBodyValueReturnsOwned)
                     ? lowerExpr(*lam.exprBody)
@@ -6963,6 +6970,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // retain reads (a use-after-free). §28.3.11 defers the
                 // disposal to "after every use of it within that expression
                 // has completed", and the retain IS such a use.
+                flushHeldK8RecvTemps();  // fix #9864: the body's K8 boundary
                 emitDisposals(disposeStack_.back());
                 // A disposal pass can leave the block terminated (it branches
                 // on a null slot); the `ret` belongs on the live edge only —
@@ -6971,6 +6979,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     builder_.CreateRet(v);
             } else {
                 // fix #6480: the same discharge on the void / null-result arm.
+                flushHeldK8RecvTemps();  // fix #9864
                 emitDisposals(disposeStack_.back());
                 if (!terminatorOrNull(builder_.GetInsertBlock())) {
                     // fix #1255 / §27.5 / §14.2: when the expression body lowered

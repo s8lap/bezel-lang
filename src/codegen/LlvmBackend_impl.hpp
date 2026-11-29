@@ -27670,6 +27670,55 @@ private:
     // outermost statement of a nested function body), as lowerExpr's own
     // boundary test does.
     void flushHeldK8RecvTemps();
+    // fix #9864 (§28.3.11 *The return slot* / *The full expression boundary*,
+    // K8, v0.360): the RAII form of the #9851 hold, shared by every lowering
+    // face whose consumer takes its reference AFTER the operand's lowerExpr
+    // returns — a declaration's or an assignment's store (#9851), a `return`
+    // operand's return-slot mint (the ReturnStmt arm, the arrow body of a
+    // method and of a lambda), a `yield return` operand's `Current` store, a
+    // `for` source's `__source` binding and a `case` scrutinee (K8.3). The
+    // face emits the flush itself at its boundary (`flushHeldK8RecvTemps`,
+    // before the edge's scope disposals); the destructor restores the outer
+    // hold and flushes whatever is left. After a `ret` / `br` the block is
+    // terminated and flushK8RecvTemps only DROPS the entries (their unwind
+    // entry stays), so a face that forgot its explicit flush leaks on that
+    // edge, never frees early.
+    struct K8BoundaryHold {
+        Emitter& em;
+        const ast::Expr* saved;
+        K8BoundaryHold(Emitter& m, const ast::Expr* e)
+            : em(m), saved(m.k8HeldFullExpr_) {
+            em.k8HeldFullExpr_ = e;
+        }
+        ~K8BoundaryHold() {
+            em.k8HeldFullExpr_ = saved;
+            em.flushHeldK8RecvTemps();
+        }
+        K8BoundaryHold(const K8BoundaryHold&) = delete;
+        K8BoundaryHold& operator=(const K8BoundaryHold&) = delete;
+    };
+    // fix #9864: the number of `k8RecvTemps_` entries of the CURRENT function.
+    // A face compares it before and after lowering its operand: a rise means
+    // the operand produced an unbound temporary the boundary discharges, so a
+    // `string` result that is not a +1 producer may be a borrow sourced from
+    // it (stdlib §5: an element terminal's result is "sourced from the
+    // receiver") and the holder must take a reference of its own (§28.9).
+    std::size_t k8RecvTempCountHere() const;
+    // fix #9864 (K8.3, §28.3.11 *`case` scrutinees extend the boundary*,
+    // v0.360): a `case` STATEMENT scrutinee's boundary is the whole construct.
+    // Takes the plain class-temporary entries the scrutinee queued (index >=
+    // `from`, of this function) off the K8 queue and re-arms their unwind-only
+    // registration as an every-edge null-guarded `dynamicDispose` entry, so a
+    // `return` / `break` / `continue` / throw out of an arm disposes them and
+    // the construct's completion discharges them
+    // (`dischargeConstructK8RecvTemps`). Returns the slots taken.
+    std::vector<llvm::AllocaInst*> extendK8RecvTempsToConstruct(
+        std::size_t from);
+    // The normal-completion half of the above: dispose each slot's temporary
+    // (null-guarded) and null the slot, so the every-edge entry left on the
+    // scope reads null afterwards.
+    void dischargeConstructK8RecvTemps(
+        const std::vector<llvm::AllocaInst*>& slots);
     // fix #5297 / §28.3 *Unbound owned temporaries* rule 1, §22.6 (v0.313):
     // defer the disposal of an unbound owned class/interface temporary parked
     // in `slot` (a pointer alloca) to the enclosing K8 full-expression

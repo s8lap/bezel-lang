@@ -28437,6 +28437,10 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                 ci.exprBody))
             rv = lowerReturnCollectionLiteral(
                 cl, ci.returnType ? ctx_.resolvedType(*ci.returnType) : nullptr);
+        // fix #9864 (§28.3.11 *The return slot*, K8, v0.360): emitMethodBody's
+        // arrow-face hold — the body's unbound temporaries outlive the
+        // return-slot mints below and are discharged just before the return.
+        K8BoundaryHold k8ArrowHold(*this, ci.exprBody);
         if (!rv) rv = lowerExpr(*ci.exprBody);
         // Mirror emitMethodBody's `=> expr` handling: a diverging expr (e.g.
         // `=> throw E`) already terminated the block; otherwise box a value-typed
@@ -28497,6 +28501,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                     "internal: return-value expression failed to lower to a "
                     "value (degraded to a zero/null return value) — #2491");
             }
+            flushHeldK8RecvTemps();  // fix #9864: the body's K8 boundary
             if (!emitReturn(specFn, rv)) emitImplicitReturn(specFn);
         }
     } else {

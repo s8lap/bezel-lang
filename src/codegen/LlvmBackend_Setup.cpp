@@ -12555,6 +12555,11 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
                 }
             }
         }
+        // fix #9864 (§28.3.11 *The return slot*, K8, v0.360): the arrow body
+        // IS a `return <exprBody>;`, so its unbound temporaries are discharged
+        // after the return slot's reference is taken (the mints below), not
+        // when the body's lowerExpr returns — the ReturnStmt arm's hold.
+        K8BoundaryHold k8ArrowHold(*this, ci.exprBody);
         if (!v)
             v = (fn->getReturnType()->isVoidTy() || borrowReturnFns_.count(fn))
                     ? lowerExpr(*ci.exprBody)
@@ -12725,6 +12730,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
             // returned value reflects pre-disposal state (§28.3). The scopes
             // are discharged innermost-first, exactly as `lowerScopedBlock`
             // discharges its own.
+            flushHeldK8RecvTemps();  // fix #9864: the body's K8 boundary
             while (disposeStack_.size() > arrowBodyScopeDepth) {
                 emitDisposals(disposeStack_.back());
                 disposeStack_.pop_back();
