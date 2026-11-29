@@ -758,6 +758,20 @@ public:
         auto it = typeQualifiedPropertyRefs_.find(ref);
         return it == typeQualifiedPropertyRefs_.end() ? nullptr : it->second;
     }
+    // Gate-2 fix-forward for #9811 (§2.8.2 clause 2, §27.6, v0.361): ModuleLoader's
+    // body reconstruction forms the getter in a FRESH context, which OWNS the
+    // synthesized lambda and is kept alive with the re-parsed AST
+    // (`ownImportedAuxiliary`). The importer's context records the same
+    // reference -> getter pairs without owning them, so codegen, reading the
+    // importer's context, lowers the getter instead of a degraded zero.
+    void carryTypeQualifiedPropertyRef(const ast::Expr* ref,
+                                       const ast::LambdaExpr* lam) {
+        if (ref && lam) typeQualifiedPropertyRefs_[ref] = lam;
+    }
+    const std::unordered_map<const ast::Expr*, const ast::LambdaExpr*>&
+    allTypeQualifiedPropertyRefs() const {
+        return typeQualifiedPropertyRefs_;
+    }
     // fix #2839 (§14.1/#783, §14/#662c, v0.240): iterate all lambda→param-list
     // entries. Used by ModuleLoader to COPY a re-parsed imported generic body's
     // lambda parameter lists from the fresh context into the main one — the

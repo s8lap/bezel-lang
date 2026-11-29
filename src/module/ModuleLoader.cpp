@@ -3027,6 +3027,8 @@ static bool parseAndAttachCtorBody(
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
+    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
+        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
     for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
         mainCtx.markNarrowedValueRead(nr);  // #6674
     // fix #2839 (§14/#662c / §27.3 Lambda expressions, v0.240): carry the
@@ -3294,6 +3296,8 @@ static bool parseAndAttachDtorBody(
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
+    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
+        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
     for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
         mainCtx.markNarrowedValueRead(nr);  // #6674
     // fix #2855 (§27.3 Lambda expressions, v0.240): and the per-lambda
@@ -3664,6 +3668,8 @@ static bool parseAndAttachBaseCtorArgs(
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
+    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
+        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
     for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
         mainCtx.markNarrowedValueRead(nr);  // #6674
     // Lambda-parameter lists (carried verbatim so `lowerLambda` finds them
@@ -4700,6 +4706,8 @@ static bool parseAndAttachMethodBody(
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
+    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
+        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
     for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
         mainCtx.markNarrowedValueRead(nr);  // #6674
     // fix #2839 (§14.1/#783 / §27.3 Lambda expressions, v0.240): lambdaParams_
@@ -5107,6 +5115,8 @@ static bool parseAndAttachPropertyBody(
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
+    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
+        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
     for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
         mainCtx.markNarrowedValueRead(nr);  // #6674
     // Copy the pattern-symbols side table (#2857 precedent).
@@ -5386,6 +5396,8 @@ static bool parseAndAttachExtensionPropertyBody(
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
+    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
+        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
     for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
         mainCtx.markNarrowedValueRead(nr);  // #6674
 
@@ -5923,6 +5935,8 @@ static bool parseAndAttachFieldInit(
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
+    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
+        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
     for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
         mainCtx.markNarrowedValueRead(nr);  // #6674
     // fix #2856 (§22.8 Field initializers / §27.3 Lambda expressions, v0.240):
@@ -6284,6 +6298,8 @@ static bool parseAndAttachInvariants(const MetaTypeDecl& td,
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
+    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
+        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
     for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
         mainCtx.markNarrowedValueRead(nr);  // #6674
     for (const auto& [lam, syms] : freshCtx.allLambdaParams())
