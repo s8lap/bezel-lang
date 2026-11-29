@@ -31147,6 +31147,23 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     static const ast::Expr* const kMultiStmtProducerSentinel =
         reinterpret_cast<const ast::Expr*>(1);
     if (init == kMultiStmtProducerSentinel) return true;
+    // fix #9871 / #8734 (§7.8, §28.9, v0.360): postfix `!` yields its
+    // operand's value itself once the null check passes (lowerExprInner's
+    // CG23 arm; a null raises and carries no reference), so `Get(i)!` over
+    // a +1 `string?` producer is the SAME +1 string. Without looking
+    // through it every consumer took the `!` for a borrow: MEASURED on
+    // r30-c1, `Get(i)!.Length`, `var t := h.MintQ()!`, an argument, an
+    // interpolation hole, a comparison, a `for` source and a `return` of it
+    // each leaked one string per evaluation. Only a `string` operand is a
+    // candidate (a nullable value type yields its unwrapped payload), and a
+    // named `s!` stays a borrow because `s` is not a producer.
+    if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(init)) {
+        if (!pb->operand) return false;
+        const sema::TypeRef* ot = ctx_.exprType(*pb->operand);
+        return ot && ot->kind == sema::TypeRef::Kind::Primitive &&
+               ot->primitive == sema::PrimitiveType::String &&
+               isPlusOneStringProducer(pb->operand.get());
+    }
     if (dynamic_cast<const ast::InterpolatedStringExpr*>(init)) return true;
     // fix #7728 / §28.3 K8.1 (v0.350): `MkH().S` takes the string's +1 before
     // it disposes the temporary `MkH()` -- see the field-read arm of
