@@ -17708,8 +17708,20 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
         return it != importedPropGetterFns_.end() ? it->second->getReturnType()
                                                   : nullptr;
     };
+    // fix #9898 (spec §12.5, §11.7, v0.360): an `abstract` or `closed` class
+    // has no instances ("`new` on an abstract or `closed` class is a compile
+    // error"), so it can never be the dynamic type of the object
+    // `GetEnumerator` returns; only its concrete subclasses can, and each of
+    // those is a candidate in its own right (it inherits `MoveNext` and
+    // implements every abstract member, `Current` included). Admitting the
+    // abstract class put an arm in the set whose abstract `Current` has no
+    // getter to call, and the wrapper's "a candidate this wrapper cannot
+    // call" fallback then drove the object as `cands[0]`, an unrelated class
+    // (MEASURED on the issue's repro: a heap-buffer-overflow in `EnA`'s
+    // methods over a 16-byte `ConcEn`).
     auto qualifies = [&](const sema::TypeSymbol* c) {
         return c && c->kind == ast::TypeDeclKind::Class &&
+               !sema::typeIsAbstractOrClosed(c) &&
                findMethodByName(c, "MoveNext") && currentTy(c) == elemTy;
     };
     std::vector<const sema::TypeSymbol*> classes;
