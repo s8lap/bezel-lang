@@ -11676,6 +11676,25 @@ private:
         return nullptr;
     }
 
+    // fix #9868 (spec §12.1, §29.11, v0.360): `findMethodByName`, extended to
+    // an `abstract` member. An abstract method has no body, so no
+    // `methodFns_` entry, and `findMethodByName` skips it; it does own a
+    // vtable slot (`vtableSlot_`), and §12.1 dispatch through that slot runs
+    // the concrete subclass's override. For the `IEnumerable<T>` view of a
+    // source whose static class declares `abstract method GetEnumerator()`.
+    sema::MethodSymbol* findDispatchableMethodByName(
+        const sema::TypeSymbol* cls, std::string_view name) const {
+        if (sema::MethodSymbol* ms = findMethodByName(cls, name)) return ms;
+        for (const sema::TypeSymbol* t = cls; t; t = baseClassOf(t))
+            for (sema::Symbol* m : t->members) {
+                auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
+                if (ms && !isStaticMethod(ms) && ms->name == name &&
+                    vtableSlot_.count(ms))
+                    return ms;
+            }
+        return nullptr;
+    }
+
     // #742 / §11.2 / §13: the class method that implements a specific interface
     // method `iface` for v/itable binding. findMethodByName matches by name
     // ONLY, so when the class has multiple overloads of the interface method

@@ -14210,8 +14210,11 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         ts = uniqueGetEnum->parent;  // devirtualize to the implementing class
     }
 
-    // Find GetEnumerator on ts (walks base types).
-    sema::MethodSymbol* getEnumSym = findMethodByName(ts, "GetEnumerator");
+    // Find GetEnumerator on ts (walks base types). fix #9868 (spec §12.1,
+    // v0.360): an `abstract` one counts; `emitMethodCall` below dispatches
+    // it through its vtable slot to the runtime class's override.
+    sema::MethodSymbol* getEnumSym =
+        findDispatchableMethodByName(ts, "GetEnumerator");
     if (!getEnumSym) return false;
 
     // Find the enumerator class. GetEnumerator's return type is typically

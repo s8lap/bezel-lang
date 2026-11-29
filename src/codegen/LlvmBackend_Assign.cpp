@@ -17766,7 +17766,9 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
             returned.push_back(md->exprBody.get());
         else if (md->bodyKind == ast::MethodBodyKind::Block)
             walk(md->stmts);
-        if (returned.empty()) return out;
+        // fix #9868: an `abstract` GetEnumerator has no body to read, and an
+        // open set does not need one.
+        if (returned.empty() && !open) return out;
         for (const ast::Expr* e : returned) {
             const sema::TypeRef* t = ctx_.exprType(*e);
             auto* cls = (t && t->kind == sema::TypeRef::Kind::Named)
@@ -17883,7 +17885,10 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                                                   bool ownsSrc,
                                                   const sema::TypeRef* srcTy) {
     // 1. Find GetEnumerator on the source class.
-    sema::MethodSymbol* getEnumSym = findMethodByName(srcTs, "GetEnumerator");
+    // fix #9868: an `abstract` GetEnumerator counts (it is reached through
+    // its vtable slot below).
+    sema::MethodSymbol* getEnumSym =
+        findDispatchableMethodByName(srcTs, "GetEnumerator");
     if (!getEnumSym) return src;
 
     // 2. Find the concrete enumerator TypeSymbol (same logic as lowerIEnumerableFor).
@@ -18473,6 +18478,26 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         }
     }
 
+    // fix #9868 (spec §12.1, stdlib §5, §29.11, v0.360): `getEnumSym` is the
+    // STATIC source class's `GetEnumerator`. When it dispatches (`virtual` /
+    // `override` / `abstract`), a source held in a base-typed local, parameter
+    // or field may be a subclass whose override is the body §12.1 runs, so the
+    // re-enumeration clone (slot 4) must call through the source object's
+    // vtable slot, exactly as the eager step-9 call (`emitMethodCall`) does.
+    // A direct call of `srcGetEnumFn` ran the BASE body: every §5 terminal
+    // re-fetches its enumerator through slot 4, so `d.Sum()` over a
+    // `DerivedSrc` viewed through a `BaseSrc` local drove the base class's
+    // enumerator (MEASURED: 6 where 30 is expected). The specialized
+    // (`srcSpecUsed`) source keeps its direct call: a generic source's slot
+    // holds the erased template (#580).
+    bool srcGetEnumDispatches =
+        !srcSpecUsed && getEnumSym->parent &&
+        getEnumSym->parent->kind != ast::TypeDeclKind::Interface &&
+        methodCallDispatchesDynamically(getEnumSym, /*baseQualified=*/false) &&
+        (srcGetEnumFn || methodFnType(getEnumSym));
+    unsigned srcGetEnumSlot =
+        srcGetEnumDispatches ? vtableSlot_.at(getEnumSym) : 0u;
+
     // fix #9810: the wrapper family is keyed by the instantiation it drives.
     if (srcSpecUsed) key += "$S<" + srcInst.key + ">";
     if (enumSpecUsed) key += "$E<" + enumInst.key + ">";
@@ -18852,9 +18877,24 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             llvm::Value* srcObj = b.CreateLoad(ptrTy(), b.CreateStructGEP(stTy, self, 2));
             // Fresh inner enumerator: call the source's GetEnumerator(srcObj).
             llvm::Value* innerEnum;
-            if (srcGetEnumFn) {
-                innerEnum = b.CreateCall(srcGetEnumFn->getFunctionType(),
-                                         srcGetEnumFn, {srcObj});
+            if (srcGetEnumFn || srcGetEnumDispatches) {
+                // fix #9868: an `abstract` GetEnumerator has no function of
+                // its own, only its slot.
+                llvm::FunctionType* geFnTy =
+                    srcGetEnumFn ? srcGetEnumFn->getFunctionType()
+                                 : methodFnType(getEnumSym);
+                llvm::Value* geCallee = srcGetEnumFn;
+                if (srcGetEnumDispatches) {
+                    // fix #9868: the class-virtual slot load, the same shape
+                    // as `emitMethodCall`'s class-virtual dispatch.
+                    llvm::Value* vptr = b.CreateLoad(ptrTy(), srcObj, "ge.vt");
+                    geCallee = b.CreateLoad(
+                        ptrTy(),
+                        b.CreateGEP(ptrTy(), vptr,
+                                    {b.getInt32(srcGetEnumSlot)}),
+                        "ge.vfn");
+                }
+                innerEnum = b.CreateCall(geFnTy, geCallee, {srcObj});
                 llvm::Value* excP = b.CreateLoad(
                     ptrTy(), b.CreateCall(declareC("bz_exc_addr", ptrTy(), {})));
                 auto* raisedBB = llvm::BasicBlock::Create(llvm_, "ge.raised", f);
