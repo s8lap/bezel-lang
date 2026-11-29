@@ -64007,6 +64007,9 @@ void Emitter::collectBoxCaptureLocals(
         // fix #9757: capturer locals stored into a class instance field (see
         // the AssignmentStmt arm below).
         std::unordered_set<const void*> fieldStored;
+        // fix #9830: fresh lambdas met in a value position (the LambdaExpr
+        // arm of walkE), recorded into storedCapturerLambdas_ after the walk.
+        std::unordered_set<const void*> escapingCapturers;
         // The same predicate as ClosureEscapeWalker::storeTargetTakesReference
         // (storeTargetTakesReferenceOfItsOwn, fix #9839): a class instance
         // function field or a built-in `Array<F>` indexer element.
@@ -64110,6 +64113,13 @@ void Emitter::collectBoxCaptureLocals(
                 return;
             }
             if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e)) {
+                // fix #9830 (§27.5 / §28.9, v0.360): a fresh lambda in a
+                // value position (an argument, an alias's initializer, a
+                // lambda's result) is not confined, so its env may outlive
+                // the frame (`h.Put(lambda() => r());` into a `scoped`
+                // field, `var mk := lambda() => lambda() => w();`). See
+                // escapingCapturers below.
+                escapingCapturers.insert(static_cast<const void*>(lam));
                 walkBody(lam);
                 return;
             }
@@ -64270,6 +64280,27 @@ void Emitter::collectBoxCaptureLocals(
                 storedCapturerLambdas_.insert(
                     static_cast<const void*>(it->second));
         }
+        // fix #9830 (§27.5 / §28.9, v0.360): #9757 recorded only a capturer
+        // stored STRAIGHT into a class field or an `Array<F>` element. The
+        // same env reaches such a holder by any other route that reads the
+        // capturer as a value: another lambda that captures it
+        // (`h.F := lambda() => w() + 1;`), an alias (`var w2 := w; h.F :=
+        // w2;`), an argument (`h.Put(w);` into a `scoped` field, `h.A.Add(
+        // w2)`), or a value returned by another name. The env then outlives
+        // the frame and calls the local `return <local>;` handed to the
+        // caller after the caller let go: a heap-use-after-free. So every
+        // capturer this walk does not prove confined, a local read as a value
+        // (readAsValue) or any capturer at all when the walk is incomplete,
+        // and every fresh lambda in a value position, takes the reference of
+        // its own that a stored capturer takes. That reference is given back
+        // by the env's destructor, so an env that dies with the frame
+        // balances it, and one that never dies leaks it beside itself: a
+        // leak at worst, never a release a holder still needs.
+        for (const auto& [d, lam] : localInitLambda)
+            if (incomplete || readAsValue.count(d))
+                storedCapturerLambdas_.insert(static_cast<const void*>(lam));
+        storedCapturerLambdas_.insert(escapingCapturers.begin(),
+                                      escapingCapturers.end());
         if (!incomplete) {
             for (const auto& [d, lam] : localInitLambda)
                 if (!readAsValue.count(d) &&
