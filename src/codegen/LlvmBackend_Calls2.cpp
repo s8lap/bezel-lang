@@ -30018,6 +30018,8 @@ llvm::Value* Emitter::emitInlineGenericMethod(
         // most a call the caller would have emitted anyway, while the opposite
         // error executes user code a second time.
         const IrFootprint beforeBody = irFootprint();
+        // fix #9874: the arrow faces' K8 hold (see the flush below).
+        K8BoundaryHold k8InlineArrowHold(*this, ci.exprBody);
         result = lowerExpr(*ci.exprBody);
         bodyEmitted = result != nullptr || emittedSideEffectSince(beforeBody);
         // §8.6 / §29.2 / §4.3 (#1316): apply the SAME return-coercion the
@@ -30088,7 +30090,41 @@ llvm::Value* Emitter::emitInlineGenericMethod(
                 !returnedClosureLocalOwnsPlusOne(ci.exprBody) &&
                 !isCoalescedClosureTransfer(ci.exprBody))
                 emitClosureRetain(result);
+            // fix #9874 (§22.2 / §28.9 / §28.3.11, v0.360): the STRING twin of
+            // the closure mint just above — emitMethodBody's arrow arm's
+            // "#694 residue-1" mint, which this inlined face never had. §22.2:
+            // "`=> expression` replaces the block", so the body IS the
+            // method's `return` operand and must mint what `return <expr>;`
+            // mints. The caller cannot tell the spellings apart:
+            // `isUserMethodStringReturnCall` classifies every call to a user
+            // method with a declared `string` / `string?` return as a +1
+            // producer, so `Get<int>(i, 1).Length` releases the result once.
+            // Without this mint a borrow — an element terminal's result
+            // "sourced from the receiver" (stdlib §5), a field, a parameter —
+            // was handed back at +0 and that release dropped a reference the
+            // value's owner still held: `=> new SGen(v).First()` aborted
+            // "refcount over-release (string)" once the unbound receiver was
+            // discharged, while the block twin (buildSpecializedMethodFn's
+            // ReturnStmt arm) minted +1 and was clean. Same predicate and
+            // transfer exclusions as emitMethodBody's arm. A bare-type-
+            // parameter return (`Id<T>(x: T): T => x` at `T = string`) is
+            // excluded: its copy is minted at the call site instead
+            // (lowerCallDispatch / the method-reference thunk, #5301), and a
+            // second mint here would leak it.
+            if (declRet && declRet->kind == sema::TypeRef::Kind::Primitive &&
+                declRet->primitive == sema::PrimitiveType::String &&
+                result->getType()->isPointerTy() &&
+                !methodReturnsBareTypeParam(ctx_, ms) &&
+                !isPlusOneStringProducer(ci.exprBody) &&
+                !returnedStringLocalOwnsPlusOne(ci.exprBody))
+                emitStringRetain(result);
         }
+        // fix #9874 (§28.3.11 *The return slot*, K8, v0.360): the body's
+        // unbound temporaries outlive the mint above. Inlined into a caller's
+        // full expression they are discharged at THAT boundary (this flush is
+        // then a no-op); in a method-reference thunk, where the body is the
+        // thunk's whole expression, they are discharged here, after the mint.
+        flushHeldK8RecvTemps();
     } else if (ci.bodyKind == ast::MethodBodyKind::Block) {
         // Block body: compile a specialized function and call it.
         // Inlining block bodies is problematic because `return` generates

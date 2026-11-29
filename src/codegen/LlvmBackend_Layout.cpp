@@ -8566,7 +8566,23 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
         const ClosureResultMint mint =
             haveCi && !declMints ? closureResultMint(retSema)
                                  : ClosureResultMint::None;
-        if (mint == ClosureResultMint::String &&
+        // fix #9874 (§22.2 / §28.9, v0.360): an EXPRESSION body whose
+        // DECLARED result is `string` / `string?` (not a bare type parameter)
+        // is now minted inside emitInlineGenericMethod, as the arrow's
+        // `return` operand — under the same producer / owned-local
+        // exclusions as this arm — so a second mint here would leak the
+        // copy (measured: `var f: (string) -> string := a.Echo;` over
+        // `extension Array<T>` / `Echo(s: string): string => s` leaked once
+        // per call). Only the bare-`T` result is left for this arm.
+        const sema::TypeRef* bodyDeclRet =
+            body && rci.returnType ? ctx_.resolvedType(*rci.returnType)
+                                   : nullptr;
+        const bool inlineMintedString =
+            bodyDeclRet &&
+            bodyDeclRet->kind == sema::TypeRef::Kind::Primitive &&
+            bodyDeclRet->primitive == sema::PrimitiveType::String &&
+            !methodReturnsBareTypeParam(ctx_, ms);
+        if (mint == ClosureResultMint::String && !inlineMintedString &&
             !(body && (isPlusOneStringProducer(body) ||
                        returnedStringLocalOwnsPlusOne(body))))
             emitStringRetain(result);
