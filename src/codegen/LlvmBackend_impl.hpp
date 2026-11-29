@@ -16134,6 +16134,8 @@ private:
     // concatenation)? A getter returning a field expression hands a +0
     // borrow. True for an imported class (its exported accessor mints).
     bool enumeratorCurrentMintsPlusOne(const sema::TypeSymbol* cls);
+    // fix #9903: the generated getter of a concrete auto-property, else null.
+    llvm::Function* autoPropertyGetterFn(const sema::PropertySymbol* ps);
     // fix #9858: branch on the exact class of the class instance `obj` (its
     // type descriptor, vtable slot 0) to one block per entry of `arms`; an
     // object of no listed class takes `defaultBB`.

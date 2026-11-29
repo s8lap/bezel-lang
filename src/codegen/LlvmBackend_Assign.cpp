@@ -17820,6 +17820,20 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     return out;
 }
 
+// fix #9903 (spec §23.1, v0.360): "The compiler generates the backing field"
+// of an auto-property, so an enumerator's `public property Current: T;` (or
+// `... private set;`) is read through its generated getter, the backing-field
+// load `ensurePropertyAccessorFn` emits. Null for a property that is not a
+// concrete auto-property (an `abstract property Current: T;` shares the Auto
+// body kind and has no backing field: its overrides are the candidates).
+llvm::Function* Emitter::autoPropertyGetterFn(const sema::PropertySymbol* ps) {
+    const ast::PropertyDecl* pd = ps ? propertyDeclOf(ps) : nullptr;
+    if (!pd || !ps->parent || pd->bodyKind != ast::PropertyBodyKind::Auto ||
+        sema::isAbstractPropertyShorthand(*pd))
+        return nullptr;
+    return ensurePropertyAccessorFn(ps->parent, ps, /*isSet=*/false);
+}
+
 // fix #9858: the `Current` getter function of enumerator class `cls`, by the
 // same three spellings `wrapUserClassAsIEnumerable` resolves for its single
 // class (method, local property accessor, imported `$propget` stub).
@@ -17839,6 +17853,9 @@ llvm::Function* Emitter::enumeratorCurrentFn(const sema::TypeSymbol* cls) {
             llvm::Type* rt = pd->type ? lowerType(pd->type.get()) : nullptr;
             return rt ? ensureExprGetterThunk(ps, ge, rt) : nullptr;
         }
+        // fix #9903 (spec §23.1, v0.360): an auto-property `Current` has a
+        // compiler-generated backing field and getter, so it is callable.
+        if (llvm::Function* f = autoPropertyGetterFn(ps)) return f;
         return nullptr;
     }
     auto it = importedPropGetterFns_.find(ps);
@@ -18403,6 +18420,9 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                 llvm::Type* propRetTy = pd->type ? lowerType(pd->type.get()) : elemTy;
                 if (!propRetTy) propRetTy = elemTy;
                 currentFn = ensureExprGetterThunk(currentPropSym, ge, propRetTy);
+            } else {
+                // fix #9903 (spec §23.1, v0.360): an auto-property `Current`.
+                currentFn = autoPropertyGetterFn(currentPropSym);
             }
         } else {
             auto curIt = importedPropGetterFns_.find(currentPropSym);

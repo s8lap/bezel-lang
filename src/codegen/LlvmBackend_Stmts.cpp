@@ -15048,6 +15048,14 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
                         emitPendingCheck();
                     }
                 }
+                // fix #9903 (spec §23.1, v0.360): an auto-property `Current`
+                // is read through its generated backing-field getter.
+                else if (llvm::Function* getterFn =
+                             autoPropertyGetterFn(currentPropSym)) {
+                    curVal = builder_.CreateCall(getterFn->getFunctionType(),
+                                                 getterFn, {enumObj2});
+                    emitPendingCheck();
+                }
                 thisRecvScope.close();  // fix-forward #8127
                 currentThis_ = savedThis;
             } else {
