@@ -2893,7 +2893,7 @@ static void reportLinqEnumerableLiteralArg(SemaContext& ctx,
         // implements, read by the shared recognizer (the same answer the
         // §5 argument-admission predicate and codegen's §5 source
         // materializer read).
-        elem = userEnumerableElemType(recvTy);
+        elem = userEnumerableElemType(recvTy, &ctx);
     } else {
         elem = recvTy->genericArgs.empty() ? nullptr : recvTy->genericArgs[0];
     }
@@ -16274,7 +16274,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     !(recvTy->declaration->moduleName.empty() &&
                       (recvTy->declaration->name == "Range" ||
                        recvTy->declaration->name == "FrozenArray")))
-                    userEnumElem = userEnumerableClassElemType(recvTy);
+                    userEnumElem = userEnumerableClassElemType(recvTy, &ctx_);
                 const bool userEnumRecv = userEnumElem != nullptr;
                 // stdlib §5 (#3726): the "wrong number of arguments" diagnostic
                 // for a §5 operator called with an arity `kStdlibLinqOverloads`
@@ -37412,7 +37412,7 @@ TypeRef* ExprTC::linqSourceElementType(TypeRef* recvTy) {
         if (recvTy->declaration->name == "Range" &&
             !recvTy->genericArgs.empty() && recvTy->genericArgs[0])
             return recvTy->genericArgs[0];
-        return userEnumerableElemType(recvTy);
+        return userEnumerableElemType(recvTy, &ctx_);
     }
     if (recvTy->genericArgs.empty() || !recvTy->genericArgs[0])
         return nullptr;
@@ -37515,7 +37515,7 @@ std::vector<TypeRef*> ExprTC::aggregateFoldLambdaParamTypes(const ast::CallExpr&
     // `string` element mis-typed). Its element is the `T` of the interface it
     // implements, read by the shared recognizer `linqSourceElementType` uses.
     if (recvTy->declaration && recvTy->declaration->name != "Range") {
-        if (TypeRef* userElem = userEnumerableElemType(recvTy))
+        if (TypeRef* userElem = userEnumerableElemType(recvTy, &ctx_))
             return { seedTy, userElem };                  // {TAccum, T}
         return {};
     }

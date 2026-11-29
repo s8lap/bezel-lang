@@ -2,6 +2,7 @@
 #include "sema/ExprTypecheck_impl.hpp"
 #include "sema/BuiltinInterfaceAncestors.hpp"  // fix #6828: the §26.5 built-in interface table, shared with codegen's cross-module generic gate
 #include "sema/EnumValues.hpp"  // enumDeclaredValues — §10.2/§17.11 (#3044)
+#include "sema/EnumerableElem.hpp"  // fix #9899: userEnumerableElemType — the shared user-IEnumerable element recognizer (§29.2 / §14.1)
 #include "sema/Formattability.hpp"  // fix #8059: namedTypeName / isIntrinsicTemporalOrGuid — the shared stdlib-value-builtin name reader
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/GroupingElem.hpp"  // fix #8542: the ONE IGrouping element-type recognizer (stdlib §5) — shared with `ExprTypecheck_Calls.cpp`'s LINQ sites
@@ -34526,6 +34527,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                 else if (range->hi)
                     lsym->declType = ctx_.exprType(*range->hi);
             } else if (fs->iterable) {
+                TypeRef* userForInElem = nullptr;   // fix #9899
                 // §15.1: `for var x in a` over an inline array — the
                 if (auto* tt = ctx_.exprType(*fs->iterable)) {
                     // §15.1: `for var x in a` over an inline array.
@@ -34561,6 +34563,23 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                                tt->headName() == "ReadOnlyStringSpan") {
                         lsym->declType =
                             ctx_.primitiveTypeRef(PrimitiveType::Char);
+                    // fix #9899 (§29.2, §14.1, v0.360): a USER class or
+                    // interface that IMPLEMENTS `IEnumerable<E>` — "typed as
+                    // `IEnumerable<T>` (or implements `IEnumerable<T>` through
+                    // inheritance)", §29.2's `var x := __enumerator.Current`
+                    // is the implemented interface's `E`, with the receiver's
+                    // instantiation applied to it. It is NOT the user type's
+                    // OWN first generic argument (`GSrc<T>: IEnumerable<int>`
+                    // read at `GSrc<string>` iterates `int`, not `string`;
+                    // `GSrc<K, V>: IEnumerable<V>` iterates `V`). Read by the
+                    // shared recognizer (`sema/EnumerableElem.hpp`) the §5
+                    // operators already use, BEFORE the builtin-collection
+                    // `genericArgs[0]` shortcut below.
+                    } else if (tt->kind == TypeRef::Kind::Named &&
+                               tt->declaration && tt->declaration->decl &&
+                               (userForInElem =
+                                    userEnumerableElemType(tt, &ctx_))) {
+                        lsym->declType = userForInElem;
                     // §3 / §29.2: runtime Array<T> or other IEnumerable<T>
                     // with a Named TypeRef — element type from first generic arg.
                     // Guard: Dictionary<K,V> and OwningDictionary<K,V> are NOT

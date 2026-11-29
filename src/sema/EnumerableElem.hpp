@@ -48,6 +48,8 @@
 #include <vector>
 
 #include "sema/BuiltinInterfaceAncestors.hpp"  // namedTypeSimpleName
+#include "sema/SemaContext.hpp"
+#include "sema/SubstArgs.hpp"                  // substituteGenericArgs
 #include "sema/Symbol.hpp"                    // TypeSymbol, nonSymbolBaseRefsOf
 #include "sema/TypeRef.hpp"
 
@@ -68,7 +70,16 @@ namespace bezel::sema {
 // `rt` is taken by CONST pointer: the walk only READS the type (a user
 // type's base closure), and the callers hold the receiver's type in a
 // `const TypeRef*` half the time.
-inline TypeRef* userEnumerableElemType(const TypeRef* rt) {
+//
+// fix #9899 (spec §14.1, §29.2; v0.360): `ctx`, when given, lets the walk
+// substitute DEEPLY (`IEnumerable<Array<T>>` reached as `GSrc<string>` is
+// `Array<string>`, not `Array<T>`) and compose the instantiation THROUGH a
+// generic base chain (`Mid<U>: Base<U>`, `Base<T>: IEnumerable<T>`, read at
+// `Mid<int>`, is `int`). Without `ctx` the walk substitutes a BARE type
+// parameter only (still through the chain) and answers nullptr for a bare
+// parameter it cannot resolve.
+inline TypeRef* userEnumerableElemType(const TypeRef* rt,
+                                       SemaContext* ctx = nullptr) {
     if (!rt || rt->kind != TypeRef::Kind::Named || !rt->declaration)
         return nullptr;
 
@@ -101,10 +112,13 @@ inline TypeRef* userEnumerableElemType(const TypeRef* rt) {
             if (cur->genericArgs.size() != 1 || !cur->genericArgs[0])
                 return nullptr;
             // The element may be a bare type parameter of the level that
-            // named this base — resolve it through that level's
-            // instantiation arguments (spec §14.1).
+            // named this base, or CONTAIN one (`IEnumerable<Array<T>>`):
+            // resolve it through that level's instantiation arguments
+            // (spec §14.1).
             TypeRef* elem = cur->genericArgs[0];
-            if (elem->kind == TypeRef::Kind::Named && !elem->declaration) {
+            if (ctx) return substituteGenericArgs(elem, {*ctx, lvl.subst});
+            if (elem->kind == TypeRef::Kind::Named && !elem->declaration &&
+                elem->genericArgs.empty() && !elem->isResolvedNonTypeParam()) {
                 auto it = lvl.subst.find(namedTypeSimpleName(elem));
                 if (it == lvl.subst.end()) return nullptr;  // unresolvable
                 elem = it->second;
@@ -116,13 +130,27 @@ inline TypeRef* userEnumerableElemType(const TypeRef* rt) {
         if (!seen.insert(ts).second) continue;
 
         // The instantiation arguments of THIS level, keyed by its own
-        // parameter names (spec §14.1).
+        // parameter names (spec §14.1). An argument is written in the scope
+        // of the level that NAMED this one (`Mid<U>: Base<U>` names `Base`
+        // with `U`), so it is resolved through that level's arguments first:
+        // the instantiation composes down the chain (fix #9899).
         std::unordered_map<std::string_view, TypeRef*> subst;
         for (std::size_t i = 0;
              i < ts->genericParams.size() && i < cur->genericArgs.size(); ++i) {
             Symbol* gp = ts->genericParams[i];
             TypeRef* ga = cur->genericArgs[i];
-            if (gp && ga) subst[gp->name] = ga;
+            if (!gp || !ga) continue;
+            if (!lvl.subst.empty()) {
+                if (ctx) {
+                    ga = substituteGenericArgs(ga, {*ctx, lvl.subst});
+                } else if (ga->kind == TypeRef::Kind::Named &&
+                           !ga->declaration && ga->genericArgs.empty() &&
+                           !ga->isResolvedNonTypeParam()) {
+                    auto it = lvl.subst.find(namedTypeSimpleName(ga));
+                    if (it != lvl.subst.end()) ga = it->second;
+                }
+            }
+            subst[gp->name] = ga;
         }
 
         auto push = [&](TypeRef* base) {
@@ -163,13 +191,14 @@ inline TypeRef* userEnumerableElemType(const TypeRef* rt) {
 // the implementers' `GetEnumerator` methods are distinct. (A user interface in
 // the §5 `other` ARGUMENT position is still refused by sema's
 // `reportUserEnumerableInterfaceRefusal`.)
-inline TypeRef* userEnumerableClassElemType(const TypeRef* rt) {
+inline TypeRef* userEnumerableClassElemType(const TypeRef* rt,
+                                            SemaContext* ctx = nullptr) {
     if (!rt || rt->kind != TypeRef::Kind::Named || !rt->declaration)
         return nullptr;
     if (rt->declaration->kind != ast::TypeDeclKind::Class &&
         rt->declaration->kind != ast::TypeDeclKind::Interface)
         return nullptr;
-    return userEnumerableElemType(rt);
+    return userEnumerableElemType(rt, ctx);
 }
 
 // fix-forward #9491 (spec §26.5 rule 1, §27.7; stdlib §5, v0.360): does the
