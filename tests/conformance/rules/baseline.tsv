@@ -825,7 +825,7 @@ s9_4_0004	pass
 s9_4_0005	pass	
 s9_4_0006	pass	
 s9_4_0007	pass	
-s9_4_0008	fail	v0.361 flip to reject (#8708); the compiler admits it (banked output True)
+s9_4_0008	pass	v0.361 flip to reject (#8708); rejected on r30-c1 @ f7f64b099 (in-place payload borrow live across Dispose)
 s9_4_0009	pass	
 s9_4_0035	pass	
 s9_4_0036	pass	
