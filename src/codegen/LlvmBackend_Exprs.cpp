@@ -3,6 +3,7 @@
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 #include "common/BuiltinRegistry.hpp"  // fix #7286 fix-forward: builtinParamIsNonNullable — the §7 gate's own registry
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/SubstArgs.hpp"  // fix #9916
 #include "sema/TypeSpelling.hpp"  // fix #9811 follow-up: the getter-table key
 #include "sema/ConstFold.hpp"  // fix #7271: §17.14 constant folding for the radix argument (§5.1)
 
@@ -1134,6 +1135,28 @@ void appendGetterTypeKey(const sema::TypeRef* t, std::string& out) {
     }
     if (t->nullable) out += "?";
 }
+
+// fix #9916 (§27.7.1, §14.1, v0.360): `t` re-expressed as the instantiation of
+// `target` it inherits (`IntBox : Box<int>` -> `Box<int>`); null when not found.
+sema::TypeRef* getterBaseInstantiation(sema::SemaContext& ctx,
+                                       sema::TypeRef* t,
+                                       const sema::TypeSymbol* target,
+                                       int depth = 0) {
+    if (!t || !t->declaration || depth > 32) return nullptr;
+    if (t->declaration == target) return t;
+    const sema::TypeSymbol* d = t->declaration;
+    std::unordered_map<std::string_view, sema::TypeRef*> subst;
+    for (std::size_t i = 0; i < d->genericParams.size() &&
+                            i < t->genericArgs.size(); ++i)
+        if (d->genericParams[i])
+            subst[d->genericParams[i]->name] = t->genericArgs[i];
+    for (sema::TypeRef* b : d->baseTypeRefs) {
+        sema::TypeRef* sb = sema::substituteGenericArgs(b, {ctx, subst});
+        if (auto* r = getterBaseInstantiation(ctx, sb, target, depth + 1))
+            return r;
+    }
+    return nullptr;
+}
 }  // namespace
 
 // fix #9811 follow-up (§27.7.1, v0.360): "A reference that captures no
@@ -1179,15 +1202,24 @@ void Emitter::canonicalizeTypeQualifiedGetter(const ast::MemberAccessExpr& ma,
         getter.exprBody ? ctx_.exprSymbol(*getter.exprBody) : nullptr);
     const sema::TypeRef* recv =
         formed->funcParams.size() == 1 ? formed->funcParams[0].type : nullptr;
-    const bool byMember = member && member->parent &&
-                          member->parent->genericParams.empty() && recv &&
-                          recv->kind == sema::TypeRef::Kind::Named &&
-                          recv->declaration;
+    // fix #9916: a generic declaring type is keyed on the instantiation the
+    // receiver inherits (`IntBox : Box<int>` shares `Box<int>.Size`'s getter).
+    const sema::TypeRef* declInst = nullptr;
+    if (member && member->parent && recv &&
+        recv->kind == sema::TypeRef::Kind::Named && recv->declaration &&
+        !member->parent->genericParams.empty())
+        declInst = getterBaseInstantiation(
+            ctx_, const_cast<sema::TypeRef*>(recv), member->parent);
+    const bool byMember =
+        member && member->parent && recv &&
+        recv->kind == sema::TypeRef::Kind::Named && recv->declaration &&
+        (member->parent->genericParams.empty() || declInst);
     if (byMember) {
         char buf[32];
         std::snprintf(buf, sizeof buf, "@%p",
                       static_cast<const void*>(member));
         key += buf;
+        if (declInst) appendGetterTypeKey(declInst, key);
         key += formed->funcReturnOwned ? "|owned->" : "|->";
         appendGetterTypeKey(formed->funcReturn, key);
     } else {
@@ -1199,7 +1231,7 @@ void Emitter::canonicalizeTypeQualifiedGetter(const ast::MemberAccessExpr& ma,
     // resolved member, but only the declaring type's is kept canonical once
     // it is formed. The table marks that with a second row, `key` + "|decl"
     // (no member name contains `|`, so it never collides with a real key).
-    const bool atDeclaring = byMember && recv->declaration == member->parent;
+    const bool atDeclaring = byMember && recv->declaration == member->parent;  // generic: recv is the instantiation itself
     const std::string declKey = key + "|decl";
     auto [it, inserted] = typeQualifiedGetterFns_.try_emplace(key, fresh);
     if (inserted) {
