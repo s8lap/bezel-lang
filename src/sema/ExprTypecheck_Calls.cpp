@@ -51290,8 +51290,25 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // no name to reference; a plain field is not a property; a write target
     // of any spelling (`Box.Size := 3`, `Box.Size += 1`, `Box.Size++`,
     // `ref Box.Size`) is no reference and keeps its old handling.
-    if (receiverIsTypeName && targetType && &ma != calleeOfCallCtx_ &&
-        !isWriteTargetNode(&ma) && ma.typeArgs.empty()) {
+    //
+    // fix #9884 (§27.6 / §26.5 rule 2, v0.360): a CONSTRUCTED generic head
+    // (`Box<int>.Size`) names a type to receive just as `Box.Size` does. Its
+    // target is an IdentifierExpr carrying type arguments, which the
+    // identifier arm types as the instantiated Named TypeRef (#520), so the
+    // receiver arrives here through the typed-target path with
+    // `receiverIsTypeName` unset. The formation is the same, with the
+    // spelled instantiation as the receiver: `(Box<int>) -> int`.
+    const auto* headId =
+        ma.target ? dynamic_cast<const ast::IdentifierExpr*>(ma.target.get())
+                  : nullptr;
+    const bool constructedTypeHead =
+        !receiverIsTypeName && targetType && headId &&
+        !headId->typeArgs.empty() &&
+        !targetType->genericParams.empty() &&
+        ctx_.exprSymbol(*headId) == targetType;
+    if ((receiverIsTypeName || constructedTypeHead) && targetType &&
+        &ma != calleeOfCallCtx_ && !isWriteTargetNode(&ma) &&
+        ma.typeArgs.empty()) {
         bool instanceProperty = false;
         if (auto* ps = dynamic_cast<PropertySymbol*>(member)) {
             instanceProperty =
