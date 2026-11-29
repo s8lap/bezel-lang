@@ -40,20 +40,24 @@ end Response;
 
 public class Program
   public static method Main()
-    using var database := new Connection("database");  // closed on every exit from Main
+    // Closed on every exit from Main.
+    using var database := new Connection("database");
     using var pool := new OwningArray<Connection>();
     var cache := new Connection("cache");
-    pool.Add(move cache);                              // the pool owns it now
+    // The pool owns the connection now.
+    pool.Add(move cache);
 
     var responses: Array<Response> := [Response.Page("home"), Response.Failure(503)];
     for var response in responses do
-      database.Send((case response of                  // a new case is flagged here
+      // Adding a case to Response makes the compiler flag this match.
+      database.Send((case response of
           Page(var body) => body,
           Failure(var statusCode) => $"error {statusCode}"));
     end;
 
     Console.WriteLine($"port {int.ParseOrNull("80x") ?? 8080}");
-  end Main;                                            // cache closes, then database
+    // Leaving Main, the pool closes cache, then database closes.
+  end Main;
 end Program;
 ```
 
