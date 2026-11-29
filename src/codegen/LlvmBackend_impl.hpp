@@ -23818,6 +23818,13 @@ private:
     // clears (a lambda body's walk must not drop the enclosing body's sites).
     void collectParamRawStoreRetainArgs(
         const std::vector<std::unique_ptr<ast::Stmt>>& body);
+    // fix #9823 (§35.3 / §28.9, v0.360): the by-value `string` parameter
+    // payload arguments of value-like choice case constructions in `body`
+    // that are stored into a target the #6170 owner machinery does not own,
+    // directly or through an unarmed local. Inserts into
+    // paramRawStoreRetainArgs_. Runs after the #6170 armed set is final.
+    void collectParamChoiceForeignStoreRetainArgs(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body);
     // fix #6170 step 2/3 (§28.9 / §35.4, v0.338): the #2115 armed set of
     // value-like choice owner locals among `cands` (all declared in `body`):
     // the greatest fixpoint of the choice escape walk, where a copy into or an

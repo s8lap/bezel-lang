@@ -55166,6 +55166,10 @@ void Emitter::collectStringReleaseEligible(
     }
     for (const void* a : retainedCtorArgs)
         valueLikeChoiceStrReleaseEligible_.insert(a);
+    // fix #9823 (§35.3 / §28.9, v0.360): the choice twin of the #9771 retain,
+    // for the stores the #6170 owner machinery does not own. Reads the FINAL
+    // armed set above, so it runs here.
+    collectParamChoiceForeignStoreRetainArgs(body);
     // fix #8307 (§28.9 / §8.6, v0.357): the callee-side summary for a string
     // handed to an `Object`/interface formal — see the walker member
     // `objectFormalNonEscaping`. One object for every walk below.
@@ -56453,6 +56457,175 @@ void Emitter::collectParamRawStoreRetainArgs(
     for (auto& s : body) scan(s.get());
 }
 
+
+// fix #9823 (§35.3 / §28.9 / §35.4, v0.360): see the declaration in
+// LlvmBackend_impl.hpp.
+//
+// THE DEFECT. `K.KeepS := Shape.Named(s)` in a callee whose `s` is a by-value
+// `string` parameter: the §35.3 construction stores the payload with no
+// retain, a by-value `string` parameter is a borrow of the caller's one
+// reference (§28.1), and a store into ANOTHER object's property is not a
+// #6170 value-like choice owner (those are the private fields of a local
+// class, `collectValueLikeChoiceFieldOwners`), so nothing gave the stored
+// value a reference of its own: the caller's release freed the string the
+// property still names (heap-use-after-free). The local spelling
+// (`var c := Shape.Named(s); K.KeepS := c;`) is the same: `c` escapes, so it
+// is not an armed owner local and its construction retains nothing.
+//
+// THE RULE. A by-value `string` parameter read bare (`s`, `s!`) as a `string`
+// payload argument of a value-like choice case construction is retained where
+// it is lowered (`paramRawStoreRetainArgs_`, the #9771 hook) when the
+// constructed value is stored into a target the #6170 owner machinery does
+// not own:
+//   * the construction is the value of `T := …`, where `T` is not a plain
+//     local or parameter and is not an admitted #6170 owner field
+//     (`valueLikeChoiceFieldOwnerType`), or
+//   * the construction initializes, or is assigned to, a plain local that is
+//     NOT an armed #6170 owner local, and that local is the value of such a
+//     store somewhere in the body.
+// An #6170 owner field store (`retainValueLikeChoiceValue`) and an armed owner
+// local's construction (the Calls2 borrow-arg retain) already give the value
+// its own reference, and a second retain there double-counts. That is why
+// #9771 left choices out, and why every such site is excluded here. A
+// construction passed as a call argument, captured, or returned is not touched
+// (#8101 is the return twin). A retain the holder never pairs with a release
+// is a leak, never a free.
+//
+// Declined: making such a property an #6170 OWNER (retain on store, release
+// the old value and at disposal). An owner field's reads are paired with that
+// ownership only where the scan sees them, inside the owning class. A public
+// property is read from other classes and other modules, and those reads do
+// not take the owner's discipline.
+void Emitter::collectParamChoiceForeignStoreRetainArgs(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    auto isStringTy = [](const sema::TypeRef* t) {
+        return t && t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive == sema::PrimitiveType::String;
+    };
+    auto isParamStringRead = [&](const ast::Expr* a) {
+        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(a))
+            a = pb->operand.get();
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(a);
+        if (!id) return false;
+        auto* ps = dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*id));
+        return ps && ps->modifier.empty() && isStringTy(ctx_.exprType(*id));
+    };
+    // The bare parameter payload arguments of `e`, when it is a positional
+    // value-like choice case construction; false when it is not one.
+    auto gather = [&](const ast::Expr* e,
+                      std::vector<const ast::Expr*>& out) -> bool {
+        auto* call = dynamic_cast<const ast::CallExpr*>(e);
+        if (!call || !call->callee) return false;
+        auto* cc = dynamic_cast<sema::ChoiceCaseSymbol*>(
+            ctx_.exprSymbol(*call->callee));
+        if (!cc || !cc->caseDecl) return false;
+        const sema::TypeRef* rt = ctx_.exprType(*call);
+        if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
+            rt->declaration != cc->parent)
+            return false;
+        auto v = common::classifyChoiceType(rt, ctx_);
+        if (!v || *v != common::ChoiceClassification::ValueLike) return false;
+        for (const auto& a : call->args)
+            if (!a.name.empty()) return false;
+        for (std::size_t i = 0;
+             i < cc->caseDecl->payload.size() && i < call->args.size(); ++i) {
+            const ast::CallArgument& a = call->args[i];
+            const ast::Param& pf = cc->caseDecl->payload[i];
+            if (!a.value || !a.modifier.empty() || !pf.type) continue;
+            const sema::TypeRef* ft = common::substitutedChoicePayloadType(
+                pf, rt->declaration, rt, ctx_);
+            if (!isStringTy(ft) || !isParamStringRead(a.value.get())) continue;
+            // An armed owner local's construction already retains it.
+            if (valueLikeChoiceStrReleaseEligible_.count(
+                    static_cast<const void*>(a.value.get())))
+                continue;
+            out.push_back(a.value.get());
+        }
+        return true;
+    };
+    // A store target the #6170 machinery does not own.
+    auto foreignTarget = [&](const ast::Expr* t) {
+        if (!t) return false;
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(t)) {
+            sema::Symbol* sym = ctx_.exprSymbol(*id);
+            if (dynamic_cast<sema::LocalSymbol*>(sym) ||
+                dynamic_cast<sema::ParameterSymbol*>(sym))
+                return false;
+        }
+        return valueLikeChoiceFieldOwnerType(
+                   valueLikeChoiceFieldCandidateOf(t)) == nullptr;
+    };
+    auto unarmedLocalDecl = [&](const ast::Expr* e) -> const ast::Node* {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return nullptr;
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        if (!loc || !loc->decl ||
+            valueLikeChoiceStrReleaseEligible_.count(
+                static_cast<const void*>(loc->decl)))
+            return nullptr;
+        return loc->decl;
+    };
+    // Constructions bound to an unarmed local, by that local's declaration;
+    // the locals stored into a foreign target.
+    std::unordered_map<const ast::Node*, std::vector<const ast::Expr*>> boundArgs;
+    std::unordered_set<const ast::Node*> storedLocals;
+    std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
+        if (!s) return;
+        if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            if (as->op == ":=" && as->value) {
+                if (foreignTarget(as->target.get())) {
+                    std::vector<const ast::Expr*> out;
+                    if (gather(as->value.get(), out))
+                        for (const ast::Expr* a : out)
+                            paramRawStoreRetainArgs_.insert(a);
+                    else if (const ast::Node* d =
+                                 unarmedLocalDecl(as->value.get()))
+                        storedLocals.insert(d);
+                } else if (const ast::Node* d =
+                               unarmedLocalDecl(as->target.get())) {
+                    std::vector<const ast::Expr*> out;
+                    if (gather(as->value.get(), out))
+                        boundArgs[d].insert(boundArgs[d].end(), out.begin(),
+                                            out.end());
+                }
+            }
+        } else {
+            const LocalDeclInitView v = localDeclInitView(s);
+            if (v.init && !valueLikeChoiceStrReleaseEligible_.count(
+                              static_cast<const void*>(s))) {
+                std::vector<const ast::Expr*> out;
+                if (gather(v.init, out))
+                    boundArgs[s].insert(boundArgs[s].end(), out.begin(),
+                                        out.end());
+            }
+        }
+        if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            for (auto& b : is->ifBranch.body) scan(b.get());
+            for (auto& br : is->elifBranches)
+                for (auto& b : br.body) scan(b.get());
+            for (auto& b : is->elseBody) scan(b.get());
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            for (auto& b : ws->body) scan(b.get());
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            for (auto& b : fs->body) scan(b.get());
+        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            for (auto& b : d->body) scan(b.get());
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            for (auto& b : ts->body) scan(b.get());
+            for (auto& c : ts->catches) scan(c.body.get());
+            for (auto& b : ts->finallyBody) scan(b.get());
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            for (auto& arm : cs->arms)
+                for (auto& a : arm.stmts) scan(a.get());
+        }
+    };
+    for (auto& s : body) scan(s.get());
+    for (const ast::Node* d : storedLocals) {
+        auto it = boundArgs.find(d);
+        if (it == boundArgs.end()) continue;
+        for (const ast::Expr* a : it->second) paramRawStoreRetainArgs_.insert(a);
+    }
+}
 
 void Emitter::collectRecordCallResultReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
