@@ -61,6 +61,22 @@ struct bz_binser_t {
     // of the next begin_object call.  write_inline_tag stores the id here; zero
     // means no pending tag.  This defers the emission until after `{` is written.
     int32_t  json_pending_tag_id;
+
+    // fix #9568 / stdlib §2.15 (v0.360) *Binary mapping* + *Unknown-field
+    // policy*: the binary format "is length-prefixed and self-describing
+    // enough to be read back without the schema", and a lenient read skips an
+    // unrecognized field's value via SkipValue, "which consumes the value
+    // including any nested object/array structure".  A scalar value carries no
+    // shape of its own (an `int` is 8 raw bytes), so every FIELD VALUE is
+    // length-prefixed: WriteFieldName writes the name, then a LE32 placeholder
+    // whose offset is recorded here; the next WriteFieldName at the same
+    // object level, that object's EndObject, or ToBytes backpatches it with
+    // the value's byte length.  One entry per open binary object, plus entry 0
+    // for the top level (a hand-written stream may name a field outside any
+    // object).  -1 = no field value pending at that level.
+    int64_t* bin_field_slot;
+    int32_t  bin_field_depth;  // index of the innermost open level (0 = top)
+    int32_t  bin_field_cap;    // allocated entries of bin_field_slot
 };
 
 // fix #1762 finding R5: realloc-into-same-pointer leaks on failure — keep the
@@ -114,6 +130,40 @@ static void bz_binser_write_utf8_bytes(bz_binser_t* s, const char* data, int64_t
     }
 }
 
+// fix #9568 (stdlib §2.15, v0.360): the field-value length prefix stack (see
+// bz_binser_t::bin_field_slot).  Level 0 always exists once touched.
+static void bz_binser_field_levels_ensure(bz_binser_t* s, int32_t depth) {
+    if (depth < s->bin_field_cap) return;
+    int32_t newcap = s->bin_field_cap == 0 ? 8 : s->bin_field_cap;
+    while (newcap <= depth) newcap *= 2;
+    void* tmp = realloc(s->bin_field_slot, (size_t)newcap * sizeof(int64_t));
+    if (!tmp) bz_alloc_fail("binary serializer field-length stack growth");
+    s->bin_field_slot = static_cast<int64_t*>(tmp);
+    for (int32_t i = s->bin_field_cap; i < newcap; ++i) s->bin_field_slot[i] = -1;
+    s->bin_field_cap = newcap;
+}
+
+// Backpatch the pending field-value length at `level` with the bytes written
+// since its placeholder.
+static void bz_binser_patch_field_len(bz_binser_t* s, int32_t level) {
+    if (level < 0 || level >= s->bin_field_cap) return;
+    int64_t slot = s->bin_field_slot[level];
+    if (slot < 0 || slot + 4 > s->used) return;
+    uint32_t v = (uint32_t)(s->used - slot - 4);
+    s->buf[slot+0] = (uint8_t)(v);
+    s->buf[slot+1] = (uint8_t)(v >> 8);
+    s->buf[slot+2] = (uint8_t)(v >> 16);
+    s->buf[slot+3] = (uint8_t)(v >> 24);
+}
+
+// The current level's field value is complete: patch it and clear the slot.
+static void bz_binser_close_field(bz_binser_t* s) {
+    int32_t lv = s->bin_field_depth;
+    if (lv < 0 || lv >= s->bin_field_cap) return;
+    bz_binser_patch_field_len(s, lv);
+    s->bin_field_slot[lv] = -1;
+}
+
 extern "C" {
 
 void* bz_binser_alloc(void) {
@@ -151,12 +201,16 @@ void* bz_jser_alloc_opts(int8_t indented, int32_t indent_width, int32_t max_dept
 static void bz_binser_release_contents(bz_binser_t* s) {
     free(s->buf);
     free(s->tag_ptrs);
+    free(s->bin_field_slot);
     s->buf = nullptr;
     s->used = 0;
     s->cap = 0;
     s->tag_ptrs = nullptr;
     s->tag_count = 0;
     s->tag_cap = 0;
+    s->bin_field_slot = nullptr;
+    s->bin_field_depth = 0;
+    s->bin_field_cap = 0;
 }
 
 void bz_binser_free(void* serp) {
@@ -191,6 +245,15 @@ void* bz_binser_obj_tostring(void* serp) {
 // so further writes start fresh.  Caller owns the returned array.
 void* bz_binser_to_bytes(void* serp) {
     auto* s = static_cast<bz_binser_t*>(serp);
+    // fix #9568: every still-pending field-value length prefix ends here (a
+    // well-formed object stream has only level 0's, a top-level field).
+    if (s->kind == 0) {
+        for (int32_t lv = 0; lv < s->bin_field_cap; ++lv) {
+            bz_binser_patch_field_len(s, lv);
+            s->bin_field_slot[lv] = -1;
+        }
+        s->bin_field_depth = 0;
+    }
     int64_t len = s->used;
     // Allocate a bz_array_t and bulk-copy the bytes directly.
     void* arr = bz_array_alloc(1, len > 0 ? len : 1);
@@ -632,6 +695,9 @@ void bz_binser_begin_object(void* serp, int32_t field_count) {
         return;
     }
     bz_binser_write_le32_impl(s, (uint32_t)field_count);
+    // fix #9568: the object's fields are a new length-prefix level.
+    bz_binser_field_levels_ensure(s, s->bin_field_depth + 1);
+    s->bin_field_slot[++s->bin_field_depth] = -1;
 }
 
 // write_field_name: name is a bz_string* (void*)
@@ -661,7 +727,14 @@ void bz_binser_write_field_name(void* serp, void* name) {
         s->json.after_field_name = true;
         return;
     }
+    // fix #9568 (stdlib §2.15, v0.360): the previous field's value at this
+    // level is complete; write the name, then the LE32 length placeholder of
+    // THIS field's value (backpatched by the next name / EndObject / ToBytes).
+    bz_binser_field_levels_ensure(s, s->bin_field_depth);
+    bz_binser_close_field(s);
     bz_binser_write_string(serp, name);
+    s->bin_field_slot[s->bin_field_depth] = s->used;
+    bz_binser_write_le32_impl(s, 0);
 }
 
 void bz_binser_end_object(void* serp) {
@@ -683,6 +756,9 @@ void bz_binser_end_object(void* serp) {
         return;
     }
     /* no trailer in binary format */
+    // fix #9568: close the object's last field value and pop its level.
+    bz_binser_close_field(s);
+    if (s->bin_field_depth > 0) --s->bin_field_depth;
 }
 
 void bz_binser_begin_array(void* serp, int32_t element_count) {
@@ -882,6 +958,16 @@ struct bz_binder_t {
     // container depth (JSON uses json_depth above).
     int8_t   whole_doc;
     int32_t  bin_depth;
+
+    // fix #9568 / stdlib §2.15 (v0.360): every binary FIELD VALUE is
+    // length-prefixed (see bz_binser_t::bin_field_slot).  ReadFieldName
+    // consumes the prefix and records where the field's value ends, so
+    // SkipValue can consume exactly that value -- "including any nested
+    // object/array structure" -- with no schema.  `bin_field_off` is the
+    // field's start (its name), the location of a strict-policy fault.
+    int8_t   bin_value_pending;
+    int64_t  bin_value_end;
+    int64_t  bin_field_off;
 };
 
 static int bz_binder_read_byte_impl(bz_binder_t* d, uint8_t* out) {
@@ -914,6 +1000,9 @@ static int bz_binder_read_le64_impl(bz_binder_t* d, uint64_t* out) {
 // can raise on binary truncation the same way bz_binder_read_int/_uint/_float
 // already do. Defined further down in this file.
 static void bz_ser_throw_at_binary(const char* msg, int64_t offset);
+// fix #9568: defined beside bz_binder_skip_value, used by ReadFieldName and
+// the discriminator readers.
+static int bz_binder_read_field_value_len(bz_binder_t* d, int64_t field_off);
 
 // Read a LE32-prefixed UTF-8 byte string and return a heap-allocated
 // bz_string_struct* with adaptive-width code-point storage.
@@ -2351,7 +2440,37 @@ void* bz_binder_read_field_name(void* derp) {
         }
         return key;
     }
-    return bz_binder_read_bz_string(d);
+    // fix #9568: the name, then its value's length prefix.
+    int64_t field_off = d->pos;
+    void* name = bz_binder_read_bz_string(d);
+    if (!name) return nullptr;
+    if (!bz_binder_read_field_value_len(d, field_off)) {
+        bz_string_release(name);
+        return nullptr;
+    }
+    return name;
+}
+
+// fix #9568 (stdlib §2.15, v0.360): consume the LE32 length prefix that
+// follows a binary field name and record where the field's value ends.  A
+// truncated prefix is malformed input (the same shape as
+// bz_binder_read_bz_string's prefix fault); returns 0 with the exception
+// raised.  A prefix that declares more bytes than remain is NOT checked here:
+// a field that is then READ reports its own truncation at the value (the
+// value readers' located faults, #2403), and SkipValue checks it before
+// skipping.
+static int bz_binder_read_field_value_len(bz_binder_t* d, int64_t field_off) {
+    int64_t off = d->pos;
+    uint32_t vlen = 0;
+    if (!bz_binder_read_le32_impl(d, &vlen)) {
+        bz_ser_throw_at_binary(
+            "Truncated binary input reading field value length (§2.15)", off);
+        return 0;
+    }
+    d->bin_value_pending = 1;
+    d->bin_value_end = d->pos + (int64_t)vlen;
+    d->bin_field_off = field_off;
+    return 1;
 }
 
 // skip_value: advance past one value at current position.
@@ -2371,17 +2490,26 @@ void bz_binder_skip_value(void* derp) {
     // present in the input that matches no declared component of the target
     // type is, by default, a SerializationException" -- strictness "lives
     // entirely in the deserializer's configuration", exactly as the JSON
-    // branch above.  The binary branch never raised: it skipped and the read
-    // went on.
+    // branch above.  The binary branch never raised: it skipped a guessed
+    // length and the read went on.
     if (!d->ignore_unknown) {
-        bz_ser_throw_at_binary("Unknown field in binary input (§2.15)", d->pos);
+        bz_ser_throw_at_binary("Unknown field in binary input (§2.15)",
+                               d->bin_value_pending ? d->bin_field_off : d->pos);
         return;
     }
-    if (d->pos >= d->len) return;
-    uint32_t maybe_len = 0;
-    if (!bz_binder_read_le32_impl(d, &maybe_len)) return;
-    if (d->pos + (int64_t)maybe_len <= d->len)
-        d->pos += (int64_t)maybe_len;
+    // fix #9568: lenient -- consume exactly the field's length-prefixed value.
+    if (!d->bin_value_pending) {
+        bz_ser_throw_at_binary(
+            "SkipValue: no binary field value to skip (§2.15)", d->pos);
+        return;
+    }
+    d->bin_value_pending = 0;
+    if (d->bin_value_end > d->len) {
+        bz_ser_throw_at_binary(
+            "Truncated binary input skipping a field value (§2.15)", d->pos);
+        return;
+    }
+    d->pos = d->bin_value_end;
 }
 
 void bz_binder_end_object(void* derp) {
@@ -2819,6 +2947,9 @@ void* bz_binder_read_poly_discriminator(void* derp) {
         bz_ser_throw("Polymorphic deserialize: first binary field must be \"$type\" (§9.8)", nullptr);
         return nullptr;
     }
+    // fix #9568 (stdlib §2.15): the field's value-length prefix.
+    if (!bz_binder_read_field_value_len(d, d->pos)) return nullptr;
+    d->bin_value_pending = 0;
     // Read discriminator string value.
     void* disc = bz_binder_read_bz_string(d);
     if (!disc && bz_exc) return nullptr;  // fix #8585: already raised
@@ -3001,6 +3132,9 @@ void* bz_binder_read_case_discriminator(void* derp) {
                      "discriminator (§9.8)", nullptr);
         return nullptr;
     }
+    // fix #9568 (stdlib §2.15): the field's value-length prefix.
+    if (!bz_binder_read_field_value_len(d, d->pos)) return nullptr;
+    d->bin_value_pending = 0;
     void* disc = bz_binder_read_bz_string(d);
     if (!disc && bz_exc) return nullptr;  // fix #8585: already raised
     if (!disc) {
