@@ -42,8 +42,10 @@ public class Program
   public static method Main()
     // Closed on every exit from Main.
     using var database := new Connection("database");
+
     using var pool := new OwningArray<Connection>();
     var cache := new Connection("cache");
+
     // The pool owns the connection now.
     pool.Add(move cache);
 
@@ -56,6 +58,7 @@ public class Program
     end;
 
     Console.WriteLine($"port {int.ParseOrNull("80x") ?? 8080}");
+
     // Leaving Main, the pool closes cache, then database closes.
   end Main;
 end Program;
