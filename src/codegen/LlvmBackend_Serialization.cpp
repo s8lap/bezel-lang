@@ -443,14 +443,55 @@ void Emitter::emitRecordSerialize(const TypeSymbol* ts,
     // written and the reader desynchronizes (fix #1612). They now read the same
     // predicate off the same symbol, which is what makes that structural
     // instead of a convention held by two copies of one rule.
+    //
+    // fix #9510 (spec §9.8, v0.360): `serialized optional` — "On write, if the
+    // component is a nullable `T?` whose value is null, the field is omitted
+    // (rather than written as `WriteNull`)". The count then covers only the
+    // fields actually written (the #8090 / #9420 ruling; binary answers
+    // HasMoreElements from it), so it is computed at run time from the SAME
+    // per-field "omitted" predicate the write loop gates on — the class path's
+    // (emitClassSerialize) shape.
+    auto isOmittableOptional = [&](const sema::Symbol* sym,
+                                   const sema::TypeRef* fty) {
+        return sema::serializedComponentClause(sym).optional && fty &&
+               fty->nullable;
+    };
+    // The i1 "this optional component is null" for a field value.
+    auto optionalIsNull = [&](llvm::Value* v) -> llvm::Value* {
+        if (v->getType()->isPointerTy())
+            return builder_.CreateICmpEQ(
+                v, llvm::ConstantPointerNull::get(ptrTy()), "rser.oisnull");
+        if (v->getType()->isStructTy()) {
+            llvm::Value* hv = builder_.CreateExtractValue(v, {0u}, "rser.ohv");
+            return builder_.CreateICmpEQ(hv, builder_.getInt8(0),
+                                         "rser.oisnull");
+        }
+        return builder_.getFalse();
+    };
     int32_t nonSkipCount = 0;
-    for (const sema::Symbol* sym : storage) {
+    std::unordered_map<unsigned, llvm::Value*> optIsNull;  // mi -> i1
+    for (unsigned mi = 0; mi < storage.size(); ++mi) {
+        const sema::Symbol* sym = storage[mi];
         if (!isSerializedComponent(sym)) continue;
         if (sema::serializedComponentClause(sym).skip) continue;
+        if (isOmittableOptional(sym, recordMemberTypeResolved(sym))) {
+            optIsNull[mi] = optionalIsNull(
+                builder_.CreateExtractValue(recvVal, {mi}, "rser.ofv"));
+            continue;
+        }
         ++nonSkipCount;
     }
+    llvm::Value* fieldCount = builder_.getInt32(nonSkipCount);
+    for (unsigned mi = 0; mi < storage.size(); ++mi) {
+        auto it = optIsNull.find(mi);
+        if (it == optIsNull.end()) continue;
+        fieldCount = builder_.CreateAdd(
+            fieldCount,
+            builder_.CreateZExt(builder_.CreateNot(it->second), i32()),
+            "rser.cnt");
+    }
     auto* beginFn = declareC("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
-    builder_.CreateCall(beginFn, {serPtr, builder_.getInt32(nonSkipCount)});
+    builder_.CreateCall(beginFn, {serPtr, fieldCount});
     // §2.15 / fix #687: bz_binser_begin_object can now set bz_exc (MaxDepth guard).
     // Check for pending exception so a try/catch SerializationException can catch it.
     emitPendingCheck();
@@ -468,6 +509,17 @@ void Emitter::emitRecordSerialize(const TypeSymbol* ts,
         llvm::Value* fieldVal = builder_.CreateExtractValue(recvVal, {mi});
         const sema::TypeRef* fieldTy = recordMemberTypeResolved(sym);
 
+        // fix #9510 (spec §9.8): a null `serialized optional` component is
+        // omitted — neither its name nor a null is written.
+        llvm::BasicBlock* optEnd = nullptr;
+        if (auto it = optIsNull.find(mi); it != optIsNull.end()) {
+            auto* writeBB =
+                llvm::BasicBlock::Create(llvm_, "rser.owrite", currentFn_);
+            optEnd = llvm::BasicBlock::Create(llvm_, "rser.oend", currentFn_);
+            builder_.CreateCondBr(it->second, optEnd, writeBB);
+            builder_.SetInsertPoint(writeBB);
+        }
+
         // WriteFieldName (bz_string* for the wire name)
         llvm::Value* nameStr = lowerStringLiteral(
             std::string("\"") + wireName + "\"", false);
@@ -477,6 +529,10 @@ void Emitter::emitRecordSerialize(const TypeSymbol* ts,
 
         // Write value
         emitSerializeField(fieldVal, fieldTy, serPtr);
+        if (optEnd) {
+            builder_.CreateBr(optEnd);
+            builder_.SetInsertPoint(optEnd);
+        }
     }
 
     // EndObject
@@ -2326,12 +2382,45 @@ void Emitter::emitChoiceSerialize(const TypeSymbol* ts,
         builder_.SetInsertPoint(armBB);
 
         // §9.8: field count = 1 ($case) + the active case's non-skip payloads.
+        //
+        // fix #9510 (spec §9.8, v0.360): a `serialized optional` payload whose
+        // nullable value is null is OMITTED on write ("rather than written as
+        // `WriteNull`"), and the count covers only the fields written (the
+        // #8090 / #9420 ruling), from the same predicate the write gates on.
         int32_t nonSkip = 0;
-        if (cc && cc->caseDecl)
-            for (const auto& pf : cc->caseDecl->payload)
-                if (!positionalFieldIsSkip(pf)) ++nonSkip;
+        std::unordered_map<std::size_t, llvm::Value*> optIsNull;  // pi -> i1
+        if (cc && cc->caseDecl) {
+            for (std::size_t pi = 0; pi < cc->caseDecl->payload.size(); ++pi) {
+                const ast::Param& pf = cc->caseDecl->payload[pi];
+                if (positionalFieldIsSkip(pf)) continue;
+                const sema::TypeRef* pty =
+                    pf.type ? ctx_.resolvedType(*pf.type) : nullptr;
+                if (pf.serialized && pf.serialized->isOptional && pty &&
+                    pty->nullable) {
+                    llvm::Value* fv = builder_.CreateExtractValue(
+                        choiceVal, {static_cast<unsigned>(1 + ci),
+                                    static_cast<unsigned>(pi)}, "chser.ofv");
+                    llvm::Value* isNull = builder_.getFalse();
+                    if (fv->getType()->isPointerTy())
+                        isNull = builder_.CreateICmpEQ(
+                            fv, llvm::ConstantPointerNull::get(ptrTy()));
+                    else if (fv->getType()->isStructTy())
+                        isNull = builder_.CreateICmpEQ(
+                            builder_.CreateExtractValue(fv, {0u}),
+                            builder_.getInt8(0));
+                    optIsNull[pi] = isNull;
+                    continue;
+                }
+                ++nonSkip;
+            }
+        }
+        llvm::Value* caseCount = builder_.getInt32(1 + nonSkip);
+        for (const auto& [pi, isNull] : optIsNull)
+            caseCount = builder_.CreateAdd(
+                caseCount, builder_.CreateZExt(builder_.CreateNot(isNull), i32()),
+                "chser.cnt");
 
-        builder_.CreateCall(beginFn, {serPtr, builder_.getInt32(1 + nonSkip)});
+        builder_.CreateCall(beginFn, {serPtr, caseCount});
         // §2.15 / #687: begin_object can set bz_exc (MaxDepth guard).
         emitPendingCheck();
 
@@ -2350,12 +2439,26 @@ void Emitter::emitChoiceSerialize(const TypeSymbol* ts,
                 llvm::Value* fv = builder_.CreateExtractValue(
                     choiceVal, {static_cast<unsigned>(1 + ci),
                                 static_cast<unsigned>(pi)}, "chser.pf");
+                // fix #9510 (spec §9.8): a null optional payload is omitted.
+                llvm::BasicBlock* optEnd = nullptr;
+                if (auto it = optIsNull.find(pi); it != optIsNull.end()) {
+                    auto* writeBB = llvm::BasicBlock::Create(
+                        llvm_, "chser.owrite", currentFn_);
+                    optEnd = llvm::BasicBlock::Create(llvm_, "chser.oend",
+                                                      currentFn_);
+                    builder_.CreateCondBr(it->second, optEnd, writeBB);
+                    builder_.SetInsertPoint(writeBB);
+                }
                 std::string wn(positionalFieldWireName(pf));
                 llvm::Value* nameStr = lowerStringLiteral("\"" + wn + "\"", false);
                 builder_.CreateCall(writeNameFn, {serPtr, nameStr});
                 const sema::TypeRef* pty =
                     pf.type ? ctx_.resolvedType(*pf.type) : nullptr;
                 emitSerializeField(fv, pty, serPtr);
+                if (optEnd) {
+                    builder_.CreateBr(optEnd);
+                    builder_.SetInsertPoint(optEnd);
+                }
             }
         }
 
