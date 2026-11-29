@@ -12657,6 +12657,19 @@ TypeRef* ExprTC::builtinAncestorTypeRef(std::string_view name) {
     return ref;
 }
 
+// fix #2337 (stdlib §2.15 Errors, v0.360): see ExprTypecheck_impl.hpp.
+TypeRef* ExprTC::excSerLocationTypeRef(BuiltinExcMember k) {
+    switch (k) {
+        case BuiltinExcMember::Offset:
+            return ctx_.primitiveTypeRef(PrimitiveType::Long, /*nullable=*/true);
+        case BuiltinExcMember::Line:
+        case BuiltinExcMember::Column:
+            return ctx_.primitiveTypeRef(PrimitiveType::Int, /*nullable=*/true);
+        default:
+            return nullptr;
+    }
+}
+
 // §31.4 (v0.240, #2971): see ExprTypecheck_impl.hpp. `Exception.CauseChain`'s
 // type, `Array<ExceptionInfo>`, as a synthetic TypeRef over two program-
 // lifetime static AST nodes. Neither `Array` nor `ExceptionInfo` has a user

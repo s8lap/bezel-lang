@@ -7587,6 +7587,27 @@ void Emitter::emitThrowBuiltin(const char* name) {
     builder_.CreateBr(unwindBB());
 }
 
+// fix #2337 (stdlib §2.15 Errors, v0.360): a deserializer's own read fault —
+// emitThrowBuiltin("SerializationException") plus the fault location the
+// stdlib requires ("`Offset` for the binary format, `Line`/`Column` for JSON"),
+// taken from the reader `derPtr` at its current position (bz_ser_locate_exc).
+// The write side keeps emitThrowBuiltin, so its instances carry no location.
+void Emitter::emitThrowSerReadFault(llvm::Value* derPtr) {
+    auto vit = builtinVtable_.find("SerializationException");
+    if (vit == builtinVtable_.end()) return;
+    llvm::Value* obj = builder_.CreateCall(
+        callocFn(), {builder_.getInt64(1), builder_.getInt64(kExcObjSize)});
+    builder_.CreateStore(vit->second, obj);
+    if (derPtr) {
+        auto* fn = declareC("bz_ser_locate_exc",
+                            llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+        builder_.CreateCall(fn, {obj, derPtr});
+    }
+    builder_.CreateStore(obj, emitExcSlot());
+    emitUnwindDisposals();
+    builder_.CreateBr(unwindBB());
+}
+
 // §22.16 (v0.203, #2053): construct + throw a ContractViolationException
 // carrying `msgStr` (a lowered bz_string pointer) as its Message slot. The
 // Message slot is at byte offset 8 of the uniform kExcObjSize block (§31.4);
@@ -9071,8 +9092,12 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         specFieldTys.push_back(ptrTy());       // [2] InnerException
         specFieldTys.push_back(ptrTy());       // [3] CauseChain
         specFieldTys.push_back(ptrTy());       // [4] ParamName
+        specFieldTys.push_back(ptrTy());       // [5] SupersededChain
+        // fix #2337 (stdlib §2.15, v0.360): Offset @48, Line/Column @56.
+        specFieldTys.push_back(llvm::Type::getInt64Ty(llvm_)); // [6]
+        specFieldTys.push_back(llvm::Type::getInt64Ty(llvm_)); // [7]
     }
-    specFieldTys.push_back(disposedFlagTy());  // [1 or 5] disposed flag
+    specFieldTys.push_back(disposedFlagTy());  // [1 or 8] disposed flag
     for (const sema::Symbol* m : storage)
         specFieldTys.push_back(storageType(m));
 

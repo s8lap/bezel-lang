@@ -2596,6 +2596,10 @@ void* bz_binder_read_case_discriminator(void* der);
 // Stores a built-in SerializationException in the global exception slot (bz_exc)
 // and returns (codegen emits the unwind branch after the call).
 void bz_ser_throw(const char* msg, void* ser_exn_vtable);
+// fix #2337 (stdlib §2.15 Errors): record the reader's current position on a
+// compiler-raised SerializationException `exc` (Line/Column for JSON, Offset
+// for binary).
+void bz_ser_locate_exc(void* exc, void* der);
 
 // The SerializationException vtable pointer — registered by the codegen-generated
 // main prologue before any user code runs (bz_ser_exc_vtable_init stores it).

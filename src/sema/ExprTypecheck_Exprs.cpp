@@ -5422,6 +5422,13 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                     // resolve identically either way.
                     ctx_.setExprType(&e, excCauseChainTypeRef());
                     break;
+                case BuiltinExcMember::Offset:
+                case BuiltinExcMember::Line:
+                case BuiltinExcMember::Column:
+                    // fix #2337 (stdlib §2.15, v0.360): long? / int? / int?.
+                    ctx_.setExprType(&e, excSerLocationTypeRef(
+                        builtinExceptionSurfaceMember(currentType_, id->name)));
+                    break;
                 default:
                     // Message / StackTrace — §31.4 declares both `string`.
                     ctx_.setExprType(&e,

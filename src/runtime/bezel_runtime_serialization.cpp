@@ -1182,6 +1182,27 @@ static void bz_jder_line_col_at(const bz_binder_t* d, int64_t pos,
     *out_col  = col;
 }
 
+// fix #2337 (stdlib §2.15 Errors, v0.360): record the fault location on the
+// SerializationException bz_ser_throw just raised (the pending bz_exc). The
+// slots hold the non-null encodings — Offset+1 at BZ_EXC_SER_OFFSET_OFFSET and
+// the 1-based Line / Column at BZ_EXC_SER_LINE_OFFSET / _COLUMN_OFFSET — so a
+// slot calloc left zero reads `null` (the write side never calls these, so all
+// three are `null` there, as §2.15 requires).
+static void bz_ser_set_json_location(int64_t line, int64_t col) {
+    extern thread_local void* bz_exc;
+    if (!bz_exc) return;
+    int32_t l = (line > 0 && line <= INT32_MAX) ? (int32_t)line : 0;
+    int32_t c = (col > 0 && col <= INT32_MAX) ? (int32_t)col : 0;
+    memcpy((uint8_t*)bz_exc + BZ_EXC_SER_LINE_OFFSET, &l, sizeof(l));
+    memcpy((uint8_t*)bz_exc + BZ_EXC_SER_COLUMN_OFFSET, &c, sizeof(c));
+}
+static void bz_ser_set_binary_location(int64_t offset) {
+    extern thread_local void* bz_exc;
+    if (!bz_exc || offset < 0) return;
+    int64_t enc = offset + 1;
+    memcpy((uint8_t*)bz_exc + BZ_EXC_SER_OFFSET_OFFSET, &enc, sizeof(enc));
+}
+
 // fix #688 / stdlib §2.15: build a positioned message and throw.
 // For JSON: appends " at line L, column C".
 // For binary: appends " at byte offset N".
@@ -1204,6 +1225,12 @@ static void bz_ser_throw_at_json(const char* msg, const bz_binder_t* d) {
     buf[msg_len + pos_len] = '\0';
     bz_ser_throw(buf, nullptr);
     free(buf);
+    // fix #2337 (stdlib §2.15 Errors, v0.360): "`SerializationException`
+    // locates the fault through its declared surface — `Offset` for the binary
+    // format, `Line`/`Column` for JSON; the other format's properties are
+    // `null` on each instance". JSON stores Line / Column (1-based, so 0 stays
+    // the null encoding) and leaves the Offset slot zero = null.
+    bz_ser_set_json_location(line, col);
 }
 
 // fix #688 / stdlib §2.15: binary raise with byte-offset annotation.
@@ -1219,6 +1246,41 @@ static void bz_ser_throw_at_binary(const char* msg, int64_t offset) {
     buf[msg_len + pos_len] = '\0';
     bz_ser_throw(buf, nullptr);
     free(buf);
+    // fix #2337 (stdlib §2.15 Errors, v0.360): the binary format locates the
+    // fault by `Offset`; Line / Column stay zero = null.
+    bz_ser_set_binary_location(offset);
+}
+
+// fix #2337 (stdlib §2.15 Errors, v0.360): locate a read fault the COMPILER
+// raised (a missing / duplicate / unknown field, an undeclared case, a
+// float-range overflow — Emitter::emitThrowSerReadFault) at the reader's
+// current position, exactly as the runtime's own positioned raises do
+// (bz_ser_throw_at_json / bz_ser_throw_at_binary): `Line`/`Column` for JSON,
+// `Offset` for the binary format, the other format's properties left null.
+extern "C" void bz_ser_locate_exc(void* exc, void* derp) {
+    if (!exc || !derp) return;
+    auto* d = static_cast<bz_binder_t*>(derp);
+    if (d->kind >= 1) {
+        int64_t line = 1, col = 1;
+        bz_jder_line_col_at(d, d->pos, &line, &col);
+        int32_t l = (line > 0 && line <= INT32_MAX) ? (int32_t)line : 0;
+        int32_t c = (col > 0 && col <= INT32_MAX) ? (int32_t)col : 0;
+        memcpy((uint8_t*)exc + BZ_EXC_SER_LINE_OFFSET, &l, sizeof(l));
+        memcpy((uint8_t*)exc + BZ_EXC_SER_COLUMN_OFFSET, &c, sizeof(c));
+    } else if (d->pos >= 0) {
+        int64_t enc = d->pos + 1;
+        memcpy((uint8_t*)exc + BZ_EXC_SER_OFFSET_OFFSET, &enc, sizeof(enc));
+    }
+}
+
+// fix #2337 (stdlib §2.15 Errors, v0.360): the polymorphic `$type` and
+// choice `$case` discriminator readers raise through this, so their faults are
+// located like every other read fault — the reader's current position, as
+// `Line`/`Column` (JSON) or `Offset` (binary).
+static void bz_ser_throw_read(bz_binder_t* d, const char* msg, void* vt) {
+    extern thread_local void* bz_exc;
+    bz_ser_throw(msg, vt);
+    bz_ser_locate_exc(bz_exc, d);
 }
 
 // Throw a SerializationException with position and return.
@@ -2818,7 +2880,7 @@ void* bz_binder_read_poly_discriminator(void* derp) {
         } else {
             bz_jder_skip_ws(d);
             if (d->pos >= d->len || d->data[d->pos] != '{') {
-                bz_ser_throw("Polymorphic deserialize: expected '{' (§9.8)", nullptr);
+                bz_ser_throw_read(d, "Polymorphic deserialize: expected '{' (§9.8)", nullptr);
                 return nullptr;
             }
             ++d->pos;  // consume '{'
@@ -2835,7 +2897,7 @@ void* bz_binder_read_poly_discriminator(void* derp) {
         // down would otherwise supersede/orphan. Bail out before re-inspecting.
         if (bz_exc) return nullptr;
         if (total_count <= 0) {
-            bz_ser_throw("Polymorphic deserialize: empty object, missing \"$type\" field (§9.8)",
+            bz_ser_throw_read(d, "Polymorphic deserialize: empty object, missing \"$type\" field (§9.8)",
                          nullptr);
             return nullptr;
         }
@@ -2848,12 +2910,12 @@ void* bz_binder_read_poly_discriminator(void* derp) {
         bz_jder_skip_ws(d);
         // Check for '}' (empty object).
         if (d->pos >= d->len || d->data[d->pos] == '}') {
-            bz_ser_throw("Polymorphic deserialize: missing \"$type\" field (§9.8)", nullptr);
+            bz_ser_throw_read(d, "Polymorphic deserialize: missing \"$type\" field (§9.8)", nullptr);
             return nullptr;
         }
         // Parse the key (without allocating: just verify it's "$type").
         if (d->data[d->pos] != '"') {
-            bz_ser_throw("Polymorphic deserialize: expected '\"' for field name (§9.8)", nullptr);
+            bz_ser_throw_read(d, "Polymorphic deserialize: expected '\"' for field name (§9.8)", nullptr);
             return nullptr;
         }
         ++d->pos;  // skip opening '"'
@@ -2869,7 +2931,7 @@ void* bz_binder_read_poly_discriminator(void* derp) {
                           d->data[kStart+3] == 'p' &&
                           d->data[kStart+4] == 'e');
         if (!isTypeKey) {
-            bz_ser_throw("Polymorphic deserialize: first field must be \"$type\" (§9.8)", nullptr);
+            bz_ser_throw_read(d, "Polymorphic deserialize: first field must be \"$type\" (§9.8)", nullptr);
             return nullptr;
         }
         // Skip ':'.
@@ -2880,7 +2942,7 @@ void* bz_binder_read_poly_discriminator(void* derp) {
             // inspection, byte-identical in shape to the LSan-confirmed "$case"
             // sibling a few lines down (bz_binder_read_case_discriminator).
             if (bz_exc) return nullptr;
-            bz_ser_throw("Polymorphic deserialize: expected ':' after \"$type\" (§9.8)", nullptr);
+            bz_ser_throw_read(d, "Polymorphic deserialize: expected ':' after \"$type\" (§9.8)", nullptr);
             return nullptr;
         }
         // fix #2419 (§9.8 / stdlib §2.15, v0.235): skip whitespace between the
@@ -2900,7 +2962,7 @@ void* bz_binder_read_poly_discriminator(void* derp) {
             // inspection, byte-identical in shape to the LSan-confirmed "$case"
             // sibling a few lines down (bz_binder_read_case_discriminator).
             if (bz_exc) return nullptr;
-            bz_ser_throw("Polymorphic deserialize: failed to read \"$type\" value (§9.8)", nullptr);
+            bz_ser_throw_read(d, "Polymorphic deserialize: failed to read \"$type\" value (§9.8)", nullptr);
             return nullptr;
         }
         // Skip optional ',' after "$type" value.
@@ -2918,11 +2980,11 @@ void* bz_binder_read_poly_discriminator(void* derp) {
     // Binary path.
     uint32_t field_count = 0;
     if (!bz_binder_read_le32_impl(d, &field_count)) {
-        bz_ser_throw("Polymorphic deserialize: truncated binary object header (§9.8)", nullptr);
+        bz_ser_throw_read(d, "Polymorphic deserialize: truncated binary object header (§9.8)", nullptr);
         return nullptr;
     }
     if (field_count == 0) {
-        bz_ser_throw("Polymorphic deserialize: empty object, missing \"$type\" field (§9.8)", nullptr);
+        bz_ser_throw_read(d, "Polymorphic deserialize: empty object, missing \"$type\" field (§9.8)", nullptr);
         return nullptr;
     }
     // Read field name (should be "$type").
@@ -2932,7 +2994,7 @@ void* bz_binder_read_poly_discriminator(void* derp) {
     // orphan (leak) the first -- the #2427 / #2432 shape on the binary path.
     if (!keyStr && bz_exc) return nullptr;
     if (!keyStr) {
-        bz_ser_throw("Polymorphic deserialize: missing field name (§9.8)", nullptr);
+        bz_ser_throw_read(d, "Polymorphic deserialize: missing field name (§9.8)", nullptr);
         return nullptr;
     }
     // Verify key is "$type" (length 5, ASCII).
@@ -2944,7 +3006,7 @@ void* bz_binder_read_poly_discriminator(void* derp) {
     }
     bz_string_release(keyStr);
     if (!isTypeKey) {
-        bz_ser_throw("Polymorphic deserialize: first binary field must be \"$type\" (§9.8)", nullptr);
+        bz_ser_throw_read(d, "Polymorphic deserialize: first binary field must be \"$type\" (§9.8)", nullptr);
         return nullptr;
     }
     // fix #9568 (stdlib §2.15): the field's value-length prefix.
@@ -2954,7 +3016,7 @@ void* bz_binder_read_poly_discriminator(void* derp) {
     void* disc = bz_binder_read_bz_string(d);
     if (!disc && bz_exc) return nullptr;  // fix #8585: already raised
     if (!disc) {
-        bz_ser_throw("Polymorphic deserialize: failed to read \"$type\" binary value (§9.8)", nullptr);
+        bz_ser_throw_read(d, "Polymorphic deserialize: failed to read \"$type\" binary value (§9.8)", nullptr);
         return nullptr;
     }
     // Set preread_count so concrete's begin_object returns field_count-1.
@@ -3001,7 +3063,7 @@ void* bz_binder_read_case_discriminator(void* derp) {
             if (!bz_jder_take_value_separator(d)) return nullptr;
             bz_jder_skip_ws(d);
             if (d->pos >= d->len || d->data[d->pos] != '{') {
-                bz_ser_throw("Choice deserialize: expected '{' (§9.8)", nullptr);
+                bz_ser_throw_read(d, "Choice deserialize: expected '{' (§9.8)", nullptr);
                 return nullptr;
             }
             ++d->pos;  // consume '{'
@@ -3024,7 +3086,7 @@ void* bz_binder_read_case_discriminator(void* derp) {
         // codegen caller's own emitPendingCheck() rather than re-inspecting it.
         if (bz_exc) return nullptr;
         if (total_count <= 0) {
-            bz_ser_throw("Choice deserialize: empty object, missing \"$case\" "
+            bz_ser_throw_read(d, "Choice deserialize: empty object, missing \"$case\" "
                          "discriminator (§9.8)", nullptr);
             return nullptr;
         }
@@ -3033,12 +3095,12 @@ void* bz_binder_read_case_discriminator(void* derp) {
         if (d->pos < d->len && d->data[d->pos] == ',') ++d->pos;
         bz_jder_skip_ws(d);
         if (d->pos >= d->len || d->data[d->pos] == '}') {
-            bz_ser_throw("Choice deserialize: missing \"$case\" discriminator (§9.8)",
+            bz_ser_throw_read(d, "Choice deserialize: missing \"$case\" discriminator (§9.8)",
                          nullptr);
             return nullptr;
         }
         if (d->data[d->pos] != '"') {
-            bz_ser_throw("Choice deserialize: expected '\"' for field name (§9.8)",
+            bz_ser_throw_read(d, "Choice deserialize: expected '\"' for field name (§9.8)",
                          nullptr);
             return nullptr;
         }
@@ -3056,7 +3118,7 @@ void* bz_binder_read_case_discriminator(void* derp) {
         if (!isCaseKey) {
             // §9.8: dispatch must select the case before component binding can
             // begin — an object that does not lead with the discriminator faults.
-            bz_ser_throw("Choice deserialize: object does not lead with the "
+            bz_ser_throw_read(d, "Choice deserialize: object does not lead with the "
                          "\"$case\" discriminator (§9.8)", nullptr);
             return nullptr;
         }
@@ -3067,7 +3129,7 @@ void* bz_binder_read_case_discriminator(void* derp) {
             // LSan-confirmed: a non-colon byte after "$case" leaked 123 bytes /
             // 3 allocations behind the wrong exception message).
             if (bz_exc) return nullptr;
-            bz_ser_throw("Choice deserialize: expected ':' after \"$case\" (§9.8)",
+            bz_ser_throw_read(d, "Choice deserialize: expected ':' after \"$case\" (§9.8)",
                          nullptr);
             return nullptr;
         }
@@ -3090,7 +3152,7 @@ void* bz_binder_read_case_discriminator(void* derp) {
             // (Bug-A pattern, LSan-confirmed: an unknown \z escape in the "$case"
             // value leaked 122 bytes / 3 allocations behind the wrong message).
             if (bz_exc) return nullptr;
-            bz_ser_throw("Choice deserialize: failed to read \"$case\" value (§9.8)",
+            bz_ser_throw_read(d, "Choice deserialize: failed to read \"$case\" value (§9.8)",
                          nullptr);
             return nullptr;
         }
@@ -3105,19 +3167,19 @@ void* bz_binder_read_case_discriminator(void* derp) {
     // Binary path.
     uint32_t field_count = 0;
     if (!bz_binder_read_le32_impl(d, &field_count)) {
-        bz_ser_throw("Choice deserialize: truncated binary object header (§9.8)",
+        bz_ser_throw_read(d, "Choice deserialize: truncated binary object header (§9.8)",
                      nullptr);
         return nullptr;
     }
     if (field_count == 0) {
-        bz_ser_throw("Choice deserialize: empty object, missing \"$case\" "
+        bz_ser_throw_read(d, "Choice deserialize: empty object, missing \"$case\" "
                      "discriminator (§9.8)", nullptr);
         return nullptr;
     }
     void* keyStr = bz_binder_read_bz_string(d);
     if (!keyStr && bz_exc) return nullptr;  // fix #8585: already raised
     if (!keyStr) {
-        bz_ser_throw("Choice deserialize: missing field name (§9.8)", nullptr);
+        bz_ser_throw_read(d, "Choice deserialize: missing field name (§9.8)", nullptr);
         return nullptr;
     }
     const auto* kbz = static_cast<const bz_string_struct*>(keyStr);
@@ -3128,7 +3190,7 @@ void* bz_binder_read_case_discriminator(void* derp) {
     }
     bz_string_release(keyStr);
     if (!isCaseKey) {
-        bz_ser_throw("Choice deserialize: object does not lead with the \"$case\" "
+        bz_ser_throw_read(d, "Choice deserialize: object does not lead with the \"$case\" "
                      "discriminator (§9.8)", nullptr);
         return nullptr;
     }
@@ -3138,7 +3200,7 @@ void* bz_binder_read_case_discriminator(void* derp) {
     void* disc = bz_binder_read_bz_string(d);
     if (!disc && bz_exc) return nullptr;  // fix #8585: already raised
     if (!disc) {
-        bz_ser_throw("Choice deserialize: failed to read \"$case\" binary value (§9.8)",
+        bz_ser_throw_read(d, "Choice deserialize: failed to read \"$case\" binary value (§9.8)",
                      nullptr);
         return nullptr;
     }

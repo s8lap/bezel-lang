@@ -744,9 +744,12 @@ const std::vector<TypeRef*>& nonSymbolBaseRefsOf(const TypeSymbol* t);
 // them and admitting a member sema cannot lower is worse than rejecting it
 // (#2972's shape — sema accepts, codegen degrades to a null, the caller
 // faults): `TypeInitializationException.InnerException` (§31.4; implemented
-// only for a receiver statically typed as that built-in) and
-// `SerializationException.{Offset,Line,Column}` (stdlib §2.15) — those three
-// are declared-but-never-implemented at any layer, tracked by #2337/#2408.
+// only for a receiver statically typed as that built-in).
+//
+// fix #2337 (stdlib §2.15 Errors, v0.360) ADMITTED `SerializationException.
+// {Offset,Line,Column}` — declared by SerializationException alone, carried in
+// the uniform exception block's slots at 48 / 56 / 60 (kExcObjSize, codegen)
+// and filled by the runtime's positioned raises.
 //
 // fix #8399 (stdlib §6.8, v0.357) ADMITTED `DomainFaultedException.
 // FaultStackTrace` — the copied stack-trace text of the original exception
@@ -766,6 +769,12 @@ enum class BuiltinExcMember {
     // classification changes"; §31.2 owns the record-before-drop rule.
     SupersededChain,  // Exception.SupersededChain : Array<ExceptionInfo>
     ParamName,   // ArgumentException.ParamName : string?
+    // fix #2337 (stdlib §2.15 Errors, v0.360): SerializationException's
+    // fault location — "`Offset` for the binary format, `Line`/`Column` for
+    // JSON; the other format's properties are `null` on each instance".
+    Offset,      // SerializationException.Offset : long?
+    Line,        // SerializationException.Line   : int?
+    Column,      // SerializationException.Column : int?
 };
 
 // `owner`, when non-null, receives the name of the built-in that DECLARES the

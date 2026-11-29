@@ -13374,18 +13374,44 @@ private:
     // the SAME header (classStruct / LlvmBackend_Layout.cpp), so its
     // SupersededChain lands at byte 40 too and its disposed flag moves from
     // slot 5 to slot 6.
-    static constexpr int64_t kExcObjSize        = 48;
+    // fix #2337 (stdlib §2.15 Errors, v0.360): SerializationException's
+    // declared fault-location surface `Offset: long?` / `Line: int?` /
+    // `Column: int?` is ADDED at 48 / 56 / 60 (block 48 → 64). Each slot holds
+    // the value's non-null encoding — Offset+1 (an i64; offsets are >= 0) and
+    // the 1-based Line / Column (i32s) — so calloc's zero is `null`, which is
+    // what every non-SerializationException instance and every write-side
+    // SerializationException carries. User subclasses mirror both 8-byte slots
+    // and their disposed flag moves from slot 6 to slot 8.
+    static constexpr int64_t kExcObjSize        = 64;
     static constexpr int64_t kExcMsgOffset      = 8;
     static constexpr int64_t kExcInnerOffset    = 16;
     static constexpr int64_t kExcCauseOffset    = 24;
     static constexpr int64_t kExcParamOffset    = 32;
     static constexpr int64_t kExcSupersededOffset = 40;
+    static constexpr int64_t kExcSerOffsetOffset  = 48;  // i64, Offset+1
+    static constexpr int64_t kExcSerLineOffset    = 56;  // i32, Line
+    static constexpr int64_t kExcSerColumnOffset  = 60;  // i32, Column
 
     // fix-forward #3261 (§31.2 / §31.4, v0.357): the one reader of
     // `Exception.SupersededChain`. A runtime call, not a load of the slot at
     // kExcSupersededOffset: the array is lent to the reader and the runtime
     // must know (LlvmBackend_Exprs.cpp).
     llvm::Value* emitExcSupersededChainBorrow(llvm::Value* excObj);
+
+    // fix #2337 (stdlib §2.15 Errors, v0.360): the one reader of
+    // `SerializationException.Offset` (`long?`, slot kExcSerOffsetOffset,
+    // stored as Offset+1) and `.Line` / `.Column` (`int?`, slots
+    // kExcSerLineOffset / kExcSerColumnOffset, stored 1-based). A zero slot
+    // is `null`. Returns the {i8 hasValue, T} nullable-primitive struct, or
+    // nullptr when `member` is not one of the three.
+    // fix #2337: throw a SerializationException located at the reader
+    // `derPtr`'s current position (LlvmBackend_Setup.cpp).
+    void emitThrowSerReadFault(llvm::Value* derPtr);
+    llvm::Value* emitExcSerLocationRead(llvm::Value* excObj,
+                                        std::string_view member);
+    static bool isExcSerLocationMember(std::string_view m) {
+        return m == "Offset" || m == "Line" || m == "Column";
+    }
 
     // §31.4 / #811: build the CauseChain snapshot for `new Exception(msg, cause)`
     // from the (already-lowered) borrowed `cause` object. Reads the cause's type
@@ -13443,9 +13469,9 @@ private:
     //     — the original path, left byte-for-byte unconditional so this change
     //     cannot alter it;
     //   * a receiver typed as a USER SUBCLASS of one — `classStruct` mirrors
-    //     the full 48-byte header into such a class (Message@8, Inner@16,
-    //     CauseChain@24, ParamName@32, SupersededChain@40;
-    //     `disposedFlagIndex` returns 6), so the
+    //     the full 64-byte header into such a class (Message@8, Inner@16,
+    //     CauseChain@24, ParamName@32, SupersededChain@40, #2337's Offset@48
+    //     and Line/Column@56; `disposedFlagIndex` returns 8), so the
     //     very same GEPs are correct. Measured on 0dac23f through a base-typed
     //     receiver over a subclass instance: `pn=pp`, `cc=1`, `cc0=root`;
     //   * `this` / `base` inside such a class, where sema deliberately gives

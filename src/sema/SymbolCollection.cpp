@@ -1274,6 +1274,14 @@ BuiltinExcMember builtinExceptionSurfaceMemberOf(std::string_view builtinBase,
         // same way. fix #8399 (stdlib §6.8, v0.357).
         if (cur == "DomainFaultedException" && member == "FaultStackTrace")
             return found(BuiltinExcMember::StackTrace);
+        // stdlib §2.15 `public class SerializationException: Exception …
+        // public readonly property Offset: long? / Line: int? / Column: int?`
+        // — fix #2337 (v0.360).
+        if (cur == "SerializationException") {
+            if (member == "Offset") return found(BuiltinExcMember::Offset);
+            if (member == "Line")   return found(BuiltinExcMember::Line);
+            if (member == "Column") return found(BuiltinExcMember::Column);
+        }
         // §31.4 `public class Exception … Message / StackTrace / CauseChain`
         if (cur == "Exception") {
             if (member == "Message")    return found(BuiltinExcMember::Message);
@@ -1304,7 +1312,8 @@ std::string builtinExceptionSurfaceList(std::string_view builtinBase) {
     static constexpr std::string_view kNames[] = {"Message", "StackTrace",
                                                   "CauseChain", "SupersededChain",
                                                   "ParamName",
-                                                  "FaultStackTrace"};
+                                                  "FaultStackTrace",
+                                                  "Offset", "Line", "Column"};
     std::string out;
     for (std::string_view n : kNames) {
         if (builtinExceptionSurfaceMemberOf(builtinBase, n) ==

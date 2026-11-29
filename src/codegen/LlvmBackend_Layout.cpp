@@ -2682,17 +2682,20 @@ llvm::StructType* Emitter::classStruct(const sema::TypeSymbol* t) {
         std::vector<llvm::Type*> specFieldTys;
         specFieldTys.push_back(ptrTy());            // [0] vtable pointer
         // #595 / §31.4: a class that directly inherits a built-in exception
-        // mirrors the FULL 48-byte built-in header (Message@8, Inner@16,
-        // CauseChain@24, ParamName@32, SupersededChain@40) — see classStruct.
-        // The disposed flag moves to [6] in that case.
+        // mirrors the FULL 64-byte built-in header (Message@8, Inner@16,
+        // CauseChain@24, ParamName@32, SupersededChain@40, Offset@48,
+        // Line/Column@56) — see classStruct. The disposed flag moves to [8].
         if (hasBuiltinExceptionBase(t)) {
             specFieldTys.push_back(ptrTy());        // [1] inherited Message
             specFieldTys.push_back(ptrTy());        // [2] InnerException
             specFieldTys.push_back(ptrTy());        // [3] CauseChain
             specFieldTys.push_back(ptrTy());        // [4] ParamName
             specFieldTys.push_back(ptrTy());        // [5] SupersededChain
+            // fix #2337 (stdlib §2.15, v0.360): the fault-location slots.
+            specFieldTys.push_back(llvm::Type::getInt64Ty(llvm_)); // [6] Offset@48
+            specFieldTys.push_back(llvm::Type::getInt64Ty(llvm_)); // [7] Line/Column@56
         }
-        specFieldTys.push_back(disposedFlagTy());   // [1 or 6] disposed run-once flag
+        specFieldTys.push_back(disposedFlagTy());   // [1 or 8] disposed run-once flag
         // fix #2897 (§14.1 / §12 / §22.8, v0.240): resolve each slot under the
         // substitution of the class that DECLARES it. The flat name-keyed map
         // cannot hold two bindings of one spelling at once, so a base that reuses
@@ -2857,6 +2860,13 @@ llvm::StructType* Emitter::classStruct(const sema::TypeSymbol* t) {
         fieldTys.push_back(ptrTy());          // [3] CauseChain @24
         fieldTys.push_back(ptrTy());          // [4] ParamName @32
         fieldTys.push_back(ptrTy());          // [5] SupersededChain @40
+        // fix #2337 (stdlib §2.15 Errors, v0.360): the SerializationException
+        // fault-location slots — Offset+1 @48 (0 = null) and Line @56 /
+        // Column @60 (each 0 = null). Mirrored for every built-in-exception
+        // subclass (not only SerializationException's) so the header stays
+        // ONE layout; the disposed flag moves from [6] to [8].
+        fieldTys.push_back(llvm::Type::getInt64Ty(llvm_)); // [6] Offset @48
+        fieldTys.push_back(llvm::Type::getInt64Ty(llvm_)); // [7] Line/Column @56
     }
     // §28.2 / §28.6: the per-object i8 "disposed" run-once flag.  It sits at a
     // fixed index in every class (1 normally, 2 for builtin-exception-derived
@@ -2895,8 +2905,11 @@ llvm::Type* Emitter::disposedFlagTy() { return llvm::Type::getInt8Ty(llvm_); }
 //
 // fix #3261 (§31.2 / §31.4, v0.357): the SupersededChain slot was added, so
 // the flag moves from slot 5 to slot 6.
+//
+// fix #2337 (stdlib §2.15, v0.360): the Offset / Line+Column slots (6, 7) were
+// added, so the flag moves from slot 6 to slot 8.
 unsigned Emitter::disposedFlagIndex(const sema::TypeSymbol* t) {
-    if (t && hasBuiltinExceptionBase(t)) return 6u;
+    if (t && hasBuiltinExceptionBase(t)) return 8u;
     return 1u;
 }
 

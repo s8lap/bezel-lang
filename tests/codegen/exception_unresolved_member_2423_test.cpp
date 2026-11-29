@@ -39,10 +39,11 @@
 // fix #8399 (stdlib §6.8, v0.357) IMPLEMENTED `DomainFaultedException.
 // FaultStackTrace` — the copied stack-trace text of the original exception
 // (spec §30.14) — so it is no longer in that set and no longer rejected;
-// Group 4's row is flipped to expect the program to compile and run. What
-// remains declared-but-unimplemented is `SerializationException.{Offset,
-// Line,Column}` (stdlib §2.15), tracked by #2337 — which is what the
-// remaining diagnostic cites.
+// Group 4's row is flipped to expect the program to compile and run.
+// fix #2337 (stdlib §2.15 Errors, v0.360) then IMPLEMENTED
+// `SerializationException.{Offset,Line,Column}`, so Group 3's rows are
+// flipped the same way and no "declared but not yet implemented" built-in
+// exception member remains.
 // `TypeInitializationException.InnerException` is the fourth type §2.17
 // names — but unlike the others it IS fully implemented in codegen
 // (LlvmBackend_Exprs.cpp reads byte offset 16 by matching
@@ -217,13 +218,17 @@ BEZEL_TEST(codegen_exception_unresolved_member_2423,
 }
 
 // ── Group 3: SerializationException.{Offset,Line,Column} — stdlib §2.15 ────
-// Genuinely declared (stdlib §2.15) but not implemented at any layer
-// (#2337/#2408). Before this fix: silently accepted, reading uninitialized
-// stack memory (the #2408 finding this issue generalized). After: a distinct
-// "declared ... not yet implemented" compile error, NOT the generic
-// "no member" wording (which would misstate a documented fact).
+// FLIPPED by fix #2337 (stdlib §2.15 Errors, v0.360): these rows used to
+// expect the distinct "declared ... but is not yet implemented" diagnostic
+// (citing #2337) that held the members back while no layer implemented them.
+// They ARE implemented now — stdlib §2.15: "`SerializationException` locates
+// the fault through its declared surface — `Offset` for the binary format,
+// `Line`/`Column` for JSON; the other format's properties are `null` on each
+// instance" — so each program COMPILES and RUNS, and a JSON read fault
+// (a type mismatch on a one-line document) carries a null `Offset`, `Line`
+// 1 and a non-null `Column`.
 BEZEL_TEST(codegen_exception_unresolved_member_2423,
-           serializationexception_offset_declared_not_implemented_stdlib_2_15) {
+           serializationexception_offset_implemented_stdlib_2_15) {
     const std::string program =
         "module M; import System.Serialization; "
         "record Pt(X: int): ISerializable, IDeserializable; "
@@ -231,20 +236,19 @@ BEZEL_TEST(codegen_exception_unresolved_member_2423,
         "  using var d := new JsonDeserializer(\"{\\\"X\\\": \\\"bad\\\"}\"); "
         "  try "
         "    var p := Pt.Deserialize(d); "
+        "    return -1; "
         "  catch var e: SerializationException => do "
         "    var o: long? := e.Offset; "
+        "    if o = null then return 7; else return -2; end; "
         "  end end; "
         "  return 0; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(
-        hasError(program,
-                 "member `Offset` on `SerializationException` is declared "
-                 "(stdlib \xC2\xA7""2.15) but is not yet implemented"));
-    BEZEL_EXPECT_TRUE(hasError(program, "#2337"));
+    // stdlib §2.15: JSON locates by Line/Column; its Offset is null.
+    BEZEL_EXPECT_EQ(run(program), 7);
 }
 
 BEZEL_TEST(codegen_exception_unresolved_member_2423,
-           serializationexception_line_declared_not_implemented_stdlib_2_15) {
+           serializationexception_line_implemented_stdlib_2_15) {
     const std::string program =
         "module M; import System.Serialization; "
         "record Pt(X: int): ISerializable, IDeserializable; "
@@ -252,19 +256,19 @@ BEZEL_TEST(codegen_exception_unresolved_member_2423,
         "  using var d := new JsonDeserializer(\"{\\\"X\\\": \\\"bad\\\"}\"); "
         "  try "
         "    var p := Pt.Deserialize(d); "
+        "    return -1; "
         "  catch var e: SerializationException => do "
         "    var l: int? := e.Line; "
+        "    if l = 1 then return 7; else return -2; end; "
         "  end end; "
         "  return 0; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(
-        hasError(program,
-                 "member `Line` on `SerializationException` is declared "
-                 "(stdlib \xC2\xA7""2.15) but is not yet implemented"));
+    // stdlib §2.15: a JSON fault on a one-line document is on Line 1.
+    BEZEL_EXPECT_EQ(run(program), 7);
 }
 
 BEZEL_TEST(codegen_exception_unresolved_member_2423,
-           serializationexception_column_declared_not_implemented_stdlib_2_15) {
+           serializationexception_column_implemented_stdlib_2_15) {
     const std::string program =
         "module M; import System.Serialization; "
         "record Pt(X: int): ISerializable, IDeserializable; "
@@ -272,15 +276,15 @@ BEZEL_TEST(codegen_exception_unresolved_member_2423,
         "  using var d := new JsonDeserializer(\"{\\\"X\\\": \\\"bad\\\"}\"); "
         "  try "
         "    var p := Pt.Deserialize(d); "
+        "    return -1; "
         "  catch var e: SerializationException => do "
         "    var col: int? := e.Column; "
+        "    if col <> null then return 7; else return -2; end; "
         "  end end; "
         "  return 0; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(
-        hasError(program,
-                 "member `Column` on `SerializationException` is declared "
-                 "(stdlib \xC2\xA7""2.15) but is not yet implemented"));
+    // stdlib §2.15: a JSON fault carries a Column.
+    BEZEL_EXPECT_EQ(run(program), 7);
 }
 
 // ── Group 4: DomainFaultedException.FaultStackTrace — stdlib §6.8 ──────────

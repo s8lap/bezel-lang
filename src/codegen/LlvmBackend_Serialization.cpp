@@ -1262,7 +1262,7 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
         auto* liveBB = llvm::BasicBlock::Create(llvm_, "deser.fname.live", currentFn_);
         builder_.CreateCondBr(isNull, nullBB, liveBB);
         builder_.SetInsertPoint(nullBB);
-        emitThrowBuiltin("SerializationException");
+        emitThrowSerReadFault(derPtr);
         if (!terminatorOrNull(builder_.GetInsertBlock()))
             builder_.CreateUnreachable();
         builder_.SetInsertPoint(liveBB);
@@ -1340,7 +1340,7 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
                 builder_.CreateCondBr(isDup, dupBB, freshBB);
 
                 builder_.SetInsertPoint(dupBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
 
@@ -1421,7 +1421,7 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
         auto* okBB   = llvm::BasicBlock::Create(llvm_, "rdeser.ok",   currentFn_);
         builder_.CreateCondBr(notSeen, missBB, okBB);
         builder_.SetInsertPoint(missBB);
-        emitThrowBuiltin("SerializationException");
+        emitThrowSerReadFault(derPtr);
         if (!terminatorOrNull(builder_.GetInsertBlock()))
             builder_.CreateUnreachable();
         builder_.SetInsertPoint(okBB);
@@ -1704,7 +1704,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                 llvm::Value* cond = builder_.CreateICmpUGT(v, builder_.getInt64(255), "deser.byte.c");
                 builder_.CreateCondBr(cond, ovfBB, okBB);
                 builder_.SetInsertPoint(ovfBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(okBB);
@@ -1723,7 +1723,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                 llvm::Value* hi = builder_.CreateICmpSGT(v, builder_.getInt64(127),  "deser.sbyte.hi");
                 builder_.CreateCondBr(builder_.CreateOr(lo, hi, "deser.sbyte.ovf"), ovfBB, okBB);
                 builder_.SetInsertPoint(ovfBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(okBB);
@@ -1742,7 +1742,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                 llvm::Value* hi = builder_.CreateICmpSGT(v, builder_.getInt64(32767),   "deser.short.hi");
                 builder_.CreateCondBr(builder_.CreateOr(lo, hi, "deser.short.ovf"), ovfBB, okBB);
                 builder_.SetInsertPoint(ovfBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(okBB);
@@ -1760,7 +1760,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                 llvm::Value* cond = builder_.CreateICmpUGT(v, builder_.getInt64(65535), "deser.ushort.c");
                 builder_.CreateCondBr(cond, ovfBB, okBB);
                 builder_.SetInsertPoint(ovfBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(okBB);
@@ -1783,7 +1783,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                 llvm::Value* hi = builder_.CreateICmpSGT(v, builder_.getInt64(2147483647LL),   "deser.int.hi");
                 builder_.CreateCondBr(builder_.CreateOr(lo, hi, "deser.int.ovf"), ovfBB, okBB);
                 builder_.SetInsertPoint(ovfBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(okBB);
@@ -1801,7 +1801,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                 llvm::Value* cond = builder_.CreateICmpUGT(v, builder_.getInt64(4294967295LL), "deser.uint.c");
                 builder_.CreateCondBr(cond, ovfBB, okBB);
                 builder_.SetInsertPoint(ovfBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(okBB);
@@ -1835,7 +1835,15 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                 builder_.CreateFCmpOEQ(f, llvm::ConstantFP::getInfinity(fltTy, false)),
                 builder_.CreateFCmpOEQ(f, llvm::ConstantFP::getInfinity(fltTy, true)),
                 "deser.f.isinf");
-            emitGuardThrow(isInf, "SerializationException");
+            {
+                // fix #2337 (stdlib §2.15): a located read fault.
+                auto* errBB = llvm::BasicBlock::Create(llvm_, "deser.f.err", currentFn_);
+                auto* okBB = llvm::BasicBlock::Create(llvm_, "deser.f.ok", currentFn_);
+                builder_.CreateCondBr(isInf, errBB, okBB);
+                builder_.SetInsertPoint(errBB);
+                emitThrowSerReadFault(derPtr);
+                builder_.SetInsertPoint(okBB);
+            }
             return f;
         }
         case sema::PrimitiveType::Double: {
@@ -2399,7 +2407,7 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
         auto* liveBB = llvm::BasicBlock::Create(llvm_, "chdes.disc.livebb", currentFn_);
         builder_.CreateCondBr(isNull, nullBB, liveBB);
         builder_.SetInsertPoint(nullBB);
-        emitThrowBuiltin("SerializationException");
+        emitThrowSerReadFault(derPtr);
         if (!terminatorOrNull(builder_.GetInsertBlock()))
             builder_.CreateUnreachable();
         builder_.SetInsertPoint(liveBB);
@@ -2634,7 +2642,7 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
                     llvm_, "chdes.fname.live", currentFn_);
                 builder_.CreateCondBr(isNull, nullBB, liveBB);
                 builder_.SetInsertPoint(nullBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(liveBB);
@@ -2686,7 +2694,7 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
                         builder_.CreateCondBr(isDup, dupBB, freshBB);
 
                         builder_.SetInsertPoint(dupBB);
-                        emitThrowBuiltin("SerializationException");
+                        emitThrowSerReadFault(derPtr);
                         if (!terminatorOrNull(builder_.GetInsertBlock()))
                             builder_.CreateUnreachable();
 
@@ -2748,7 +2756,7 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
                 auto* okBB   = llvm::BasicBlock::Create(llvm_, "chdes.mok",  currentFn_);
                 builder_.CreateCondBr(miss, missBB, okBB);
                 builder_.SetInsertPoint(missBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(okBB);
@@ -2795,7 +2803,7 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
     builder_.SetInsertPoint(throwBB);
     builder_.CreateCall(relFn, {discPtr});
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), discSlot);
-    emitThrowBuiltin("SerializationException");
+    emitThrowSerReadFault(derPtr);
     if (!terminatorOrNull(builder_.GetInsertBlock()))
         builder_.CreateUnreachable();
 
@@ -2916,7 +2924,7 @@ llvm::Value* Emitter::emitPolyClassDeserialize(const TypeSymbol* baseTs,
         auto* liveDiscBB = llvm::BasicBlock::Create(llvm_, "poly.disc.live", currentFn_);
         builder_.CreateCondBr(isNull, nullBB, liveDiscBB);
         builder_.SetInsertPoint(nullBB);
-        emitThrowBuiltin("SerializationException");
+        emitThrowSerReadFault(derPtr);
         if (!terminatorOrNull(builder_.GetInsertBlock()))
             builder_.CreateUnreachable();
         builder_.SetInsertPoint(liveDiscBB);
@@ -3002,7 +3010,7 @@ llvm::Value* Emitter::emitPolyClassDeserialize(const TypeSymbol* baseTs,
         auto* relFn = declareC("bz_string_release", voidTy, {ptrTy()});
         builder_.CreateCall(relFn, {discPtr});
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), discSlot);
-        emitThrowBuiltin("SerializationException");
+        emitThrowSerReadFault(derPtr);
         if (!terminatorOrNull(builder_.GetInsertBlock()))
             builder_.CreateUnreachable();
     }
@@ -3947,7 +3955,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
         // unwindBB — emitUnwindDisposals() along the way disposes every
         // already-filled component slot correctly, per the #2397/#2460
         // scope above).
-        emitThrowBuiltin("SerializationException");
+        emitThrowSerReadFault(derPtr);
         // emitThrowBuiltin branches to unwindBB; add unreachable as fallback.
         if (!terminatorOrNull(builder_.GetInsertBlock()))
             builder_.CreateUnreachable();
@@ -4021,7 +4029,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 builder_.CreateCondBr(isDup, dupBB, freshBB);
 
                 builder_.SetInsertPoint(dupBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
 
@@ -4130,7 +4138,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                     llvm::BasicBlock::Create(llvm_, "cdeser.sh.ok", currentFn_);
                 builder_.CreateCondBr(isNullR, shCycBB, shOkBB);
                 builder_.SetInsertPoint(shCycBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(shOkBB);
@@ -4200,7 +4208,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                     llvm::BasicBlock::Create(llvm_, "cdeser.wk.ok", currentFn_);
                 builder_.CreateCondBr(wkNullR, wkCycBB, wkOkBB);
                 builder_.SetInsertPoint(wkCycBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(wkOkBB);
@@ -4262,7 +4270,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 auto* cycleBB    = llvm::BasicBlock::Create(llvm_, "cdeser.cycle",    currentFn_);
                 builder_.CreateCondBr(isNullPtr, cycleBB, beResolvBB);
                 builder_.SetInsertPoint(cycleBB);
-                emitThrowBuiltin("SerializationException");
+                emitThrowSerReadFault(derPtr);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(beResolvBB);
@@ -4393,7 +4401,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
         // correctly (including excluding back-edges) and is armed
         // unconditionally before this check ever runs — a second, separately
         // maintained walk here added risk without adding coverage.
-        emitThrowBuiltin("SerializationException");
+        emitThrowSerReadFault(derPtr);
         if (!terminatorOrNull(builder_.GetInsertBlock()))
             builder_.CreateUnreachable();
         builder_.SetInsertPoint(okBB);

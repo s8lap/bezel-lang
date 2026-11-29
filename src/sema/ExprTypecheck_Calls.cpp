@@ -42933,6 +42933,14 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                             // CauseChain gets.
                             ctx_.setExprType(&ma, excCauseChainTypeRef());
                             return;
+                        case BuiltinExcMember::Offset:
+                        case BuiltinExcMember::Line:
+                        case BuiltinExcMember::Column:
+                            // fix #2337 (stdlib §2.15 Errors, v0.360): `Offset: long?`,
+                            // `Line: int?`, `Column: int?` on SerializationException.
+                            ctx_.setExprType(&ma, excSerLocationTypeRef(
+                                builtinExceptionSurfaceMemberOf(bex, bm)));
+                            return;
                         case BuiltinExcMember::None:
                             break;
                     }
@@ -44262,6 +44270,14 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                                     // SupersededChain included.
                                     ctx_.setExprType(&ma, excCauseChainTypeRef());
                                     return;
+                                case BuiltinExcMember::Offset:
+                                case BuiltinExcMember::Line:
+                                case BuiltinExcMember::Column:
+                                    // fix #2337 (stdlib §2.15 Errors, v0.360): `Offset: long?`,
+                                    // `Line: int?`, `Column: int?` on SerializationException.
+                                    ctx_.setExprType(&ma, excSerLocationTypeRef(
+                                        builtinExceptionSurfaceMemberOf(excBase, ma.member)));
+                                    return;
                                 case BuiltinExcMember::None:
                                     break;
                             }
@@ -44862,6 +44878,18 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 ctx_.setExprType(
                     &ma, ctx_.primitiveTypeRef(PrimitiveType::String));
                 return;
+            }
+            // fix #2337 (stdlib §2.15 Errors, v0.360): SerializationException's
+            // declared fault-location surface — `Offset: long?`, `Line: int?`,
+            // `Column: int?` — asked of the same walk, so a SerializationException
+            // receiver and a subclass of one answer identically.
+            if (isExcType(rtt)) {
+                if (TypeRef* lt = excSerLocationTypeRef(
+                        builtinExceptionSurfaceMemberOf(excBuiltinName(rtt),
+                                                        ma.member))) {
+                    ctx_.setExprType(&ma, lt);
+                    return;
+                }
             }
         }
         // issue #494 / §29.2 / §29.3: `e.Current` property access where `e` is
@@ -48822,45 +48850,14 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                             // exception types whose documented surface goes beyond
                             // Exception's: SerializationException.{Offset,Line,
                             // Column} (stdlib §2.15) and DomainFaultedException.
-                            // FaultStackTrace (stdlib §6.8). #2337 tracks the
-                            // SerializationException members as genuinely-
-                            // declared-but-NEVER-implemented at any layer
-                            // (confirmed: no sema case, no codegen lowering, no
-                            // runtime field). Rejecting them with the ordinary
-                            // "no member" text would misstate a documented fact
-                            // (they ARE declared members); reject with distinct,
-                            // accurate wording instead — this closes the same
-                            // uninitialized-stack-read hole for them without
-                            // implementing the getters (#2337's job, kept out of
-                            // this fix's scope per its issue text).
-                            // fix #8399 (stdlib §6.8, v0.357): the OTHER member the
-                            // built-in exception cross-reference lists — `DomainFaultedException.
-                            // FaultStackTrace` (stdlib §6.8) — IS implemented
-                            // now (the copied stack-trace text of the original
-                            // exception, spec §30.14): the §31.4 block above
-                            // types it, so it no longer reaches this reject.
-                            // #2337's citation below therefore names the
-                            // SerializationException members only — which is
-                            // exactly what #2337 tracks (the diagnostic used to
-                            // cite it for this member too, wrongly: issue
-                            // #8399).
-                            bool isDeclaredButUnimplemented =
-                                (rn == "SerializationException" &&
-                                 (mbr == "Offset" || mbr == "Line" ||
-                                  mbr == "Column"));
-                            if (isDeclaredButUnimplemented) {
-                                std::string_view stdlibSec = "2.15";
-                                ctx_.diagnostics().report(
-                                    Severity::Error, loc,
-                                    std::string("member `") +
-                                        std::string(mbr) + "` on `" +
-                                        std::string(rn) +
-                                        "` is declared (stdlib \xC2\xA7"
-                                        + std::string(stdlibSec) +
-                                        ") but is not yet implemented by "
-                                        "this compiler (tracked #2337)");
-                                return;
-                            }
+                            // FaultStackTrace (stdlib §6.8). Both are implemented
+                            // now and typed by the §31.4 block above, so neither
+                            // reaches this reject — fix #8399 for the DFE member,
+                            // fix #2337 (stdlib §2.15 Errors, v0.360) for the
+                            // three SerializationException ones (which this site
+                            // used to refuse as "declared but not yet
+                            // implemented"). The surface list below names them
+                            // for a misspelled member.
                             std::string surface =
                                 isBuiltinExcInfo
                                     ? "TypeName, Message, StackTrace"
@@ -48874,9 +48871,14 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                                                     "CauseChain, "
                                                     "SupersededChain, "
                                                     "FaultStackTrace"
-                                                  : "Message, StackTrace, "
-                                                    "CauseChain, "
-                                                    "SupersededChain"));
+                                                  : (rn == "SerializationException"
+                                                         ? "Message, StackTrace, "
+                                                           "CauseChain, "
+                                                           "SupersededChain, "
+                                                           "Offset, Line, Column"
+                                                         : "Message, StackTrace, "
+                                                           "CauseChain, "
+                                                           "SupersededChain")));
                             ctx_.diagnostics().report(
                                 Severity::Error, loc,
                                 std::string("no member `") +
@@ -50838,6 +50840,15 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     isBuiltinExInheritedMember = true;
                     ctx_.setExprType(&ma, excCauseChainTypeRef());
                     break;
+                case BuiltinExcMember::Offset:
+                case BuiltinExcMember::Line:
+                case BuiltinExcMember::Column:
+                    // fix #2337 (stdlib §2.15 Errors, v0.360): `Offset: long?`,
+                    // `Line: int?`, `Column: int?` on SerializationException.
+                    isBuiltinExInheritedMember = true;
+                    ctx_.setExprType(&ma, excSerLocationTypeRef(
+                        builtinExceptionSurfaceMember(targetType, mm)));
+                    break;
                 case BuiltinExcMember::None:
                     break;
             }
@@ -52018,8 +52029,34 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                     ctx_.setExprType(&nm, arr);
                 }
                 return;
+            case BuiltinExcMember::Offset:
+            case BuiltinExcMember::Line:
+            case BuiltinExcMember::Column:
+                // fix #2337 (stdlib §2.15 Errors, v0.360): `Offset: long?`,
+                // `Line: int?`, `Column: int?` — already nullable, so the §7.5
+                // `?.` result type is the declared type itself.
+                if (TypeRef* lt = excSerLocationTypeRef(
+                        builtinExceptionSurfaceMember(targetType, nm.member))) {
+                    ctx_.setExprType(&nm, lt);
+                    return;
+                }
+                break;
             default:
                 break;
+        }
+    }
+    // fix #2337 (stdlib §2.15 Errors, v0.360): a PURE built-in
+    // SerializationException receiver is a declaration-less Named TypeRef (no
+    // TypeSymbol, so the switch above never runs for it) — the `.` form answers
+    // it from the TypeRef's head name (resolveMemberAccess's #600 block); ask
+    // the same resolver here so `e?.Offset` types exactly as `e.Offset` does.
+    if (!targetType && recvTyForDiag &&
+        recvTyForDiag->kind == TypeRef::Kind::Named &&
+        !recvTyForDiag->declaration) {
+        if (TypeRef* lt = excSerLocationTypeRef(builtinExceptionSurfaceMemberOf(
+                recvTyForDiag->headName(), nm.member))) {
+            ctx_.setExprType(&nm, lt);
+            return;
         }
     }
     // fix #8232 (§7.5, stdlib §4.8 / §5, v0.355): `e?.Key` / `e?.Value` on a

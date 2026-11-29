@@ -196,7 +196,14 @@ private:
 // grows 40 → 48 bytes. This MUST match `kExcObjSize` in
 // src/codegen/LlvmBackend_impl.hpp — the two are the same layout, stated
 // once per side of the compiler/runtime boundary.
-static const int64_t BZ_EXC_OBJ_SIZE = 48;
+//
+// fix #2337 (stdlib §2.15 Errors, v0.360): SerializationException's
+// fault-location slots are added — Offset+1 (i64) at 48, Line (i32) at 56,
+// Column (i32) at 60, each 0 = null — so the block grows 48 → 64.
+static const int64_t BZ_EXC_OBJ_SIZE = 64;
+static const int64_t BZ_EXC_SER_OFFSET_OFFSET = 48;
+static const int64_t BZ_EXC_SER_LINE_OFFSET   = 56;
+static const int64_t BZ_EXC_SER_COLUMN_OFFSET = 60;
 static const int64_t BZ_CLOSURE_ENV_OFFSET = 8;
 
 // §27.7.1 (v0.180, #1544): byte offset of the function-value KIND tag inside

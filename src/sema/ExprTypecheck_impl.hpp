@@ -3357,6 +3357,12 @@ private:
     // to drift from the receiver's.
     TypeRef* excCauseChainTypeRef();
 
+    // fix #2337 (stdlib §2.15 Errors, v0.360): the type of a
+    // SerializationException fault-location member — `Offset: long?`,
+    // `Line: int?`, `Column: int?` — or nullptr for any other member, so every
+    // §31.4 resolution site types the three from ONE statement.
+    TypeRef* excSerLocationTypeRef(BuiltinExcMember k);
+
     // #1621 / §31.2.1: the ancestor-name chain of `ty` (most-specific first,
     // `ty` itself included), walking the TypeSymbol base-type chain, the AST
     // TypeDecl's declared bases (built-in bases have no TypeSymbol and are

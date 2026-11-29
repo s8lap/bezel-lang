@@ -957,6 +957,45 @@ static llvm::Function* makeStringReceiverEnvdtor(llvm::Module& mod,
 // marks the array lent and from then on retires it instead of freeing it
 // (bz_exc_superseded_borrow). A raw load here would hand out an array the
 // runtime believes nobody holds.
+// fix #2337 (stdlib §2.15 Errors, v0.360): see LlvmBackend_impl.hpp. stdlib
+// §2.15: "`SerializationException` locates the fault through its declared
+// surface — `Offset` for the binary format, `Line`/`Column` for JSON; the other
+// format's properties are `null` on each instance, and all three are `null` on
+// an instance raised by the write side". The runtime's positioned raises fill
+// the slots (bz_ser_set_json_location / bz_ser_set_binary_location); every
+// other construction leaves them calloc-zeroed, which reads `null`.
+llvm::Value* Emitter::emitExcSerLocationRead(llvm::Value* excObj,
+                                             std::string_view member) {
+    if (!excObj || !isExcSerLocationMember(member)) return nullptr;
+    auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
+    if (member == "Offset") {
+        llvm::Value* slot = builder_.CreateGEP(
+            i8Ty, excObj, builder_.getInt64(kExcSerOffsetOffset), "ser.off.slot");
+        llvm::Value* enc = builder_.CreateLoad(i64(), slot, "ser.off.enc");
+        llvm::Value* has = builder_.CreateICmpNE(enc, builder_.getInt64(0));
+        llvm::Value* val = builder_.CreateSub(enc, builder_.getInt64(1));
+        llvm::Value* agg = llvm::UndefValue::get(
+            nullablePrimStructTy(sema::PrimitiveType::Long));
+        agg = builder_.CreateInsertValue(
+            agg, builder_.CreateZExt(has, nullablePrimHasValTy()), {0u});
+        agg = builder_.CreateInsertValue(
+            agg, builder_.CreateSelect(has, val, builder_.getInt64(0)), {1u});
+        return agg;
+    }
+    const int64_t off =
+        member == "Line" ? kExcSerLineOffset : kExcSerColumnOffset;
+    llvm::Value* slot = builder_.CreateGEP(
+        i8Ty, excObj, builder_.getInt64(off), "ser.lc.slot");
+    llvm::Value* v = builder_.CreateLoad(i32(), slot, "ser.lc");
+    llvm::Value* has = builder_.CreateICmpNE(v, builder_.getInt32(0));
+    llvm::Value* agg = llvm::UndefValue::get(
+        nullablePrimStructTy(sema::PrimitiveType::Int));
+    agg = builder_.CreateInsertValue(
+        agg, builder_.CreateZExt(has, nullablePrimHasValTy()), {0u});
+    agg = builder_.CreateInsertValue(agg, v, {1u});
+    return agg;
+}
+
 llvm::Value* Emitter::emitExcSupersededChainBorrow(llvm::Value* excObj) {
     return builder_.CreateCall(
         declareC("bz_exc_superseded_borrow", ptrTy(), {ptrTy()}), {excObj},
@@ -6500,6 +6539,52 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 return ncPhi;
             }
         }
+        // fix #2337 (stdlib §2.15 Errors / §7.5, v0.360): `q?.Offset` /
+        // `q?.Line` / `q?.Column` on a SerializationException receiver (or a
+        // user subclass) — the same header reads the `.` form makes
+        // (emitExcSerLocationRead), behind the #2990 arm's receiver gate and a
+        // null-receiver short-circuit. The declared types are already nullable
+        // (`long?` / `int?`), so a null receiver yields the member type's null
+        // and a non-null one the slot's value. Sema's typing of the access as
+        // that nullable primitive is what selects this arm, exactly as in the
+        // `.` form.
+        if (isExcSerLocationMember(nm->member) && ctx_.exprSymbol(e) == nullptr) {
+            const sema::TypeRef* ncRtt = ctx_.exprType(*nm->target);
+            const sema::TypeRef* ncAt = ctx_.exprType(e);
+            bool ncExcReceiver =
+                ncRtt && ncRtt->kind == sema::TypeRef::Kind::Named &&
+                (isBuiltinExceptionTypeRef(ncRtt) ||
+                 (ncRtt->declaration &&
+                  hasBuiltinExceptionBase(ncRtt->declaration)));
+            if (ncExcReceiver && ncAt &&
+                ncAt->kind == sema::TypeRef::Kind::Primitive && ncAt->nullable &&
+                (ncAt->primitive == sema::PrimitiveType::Long ||
+                 ncAt->primitive == sema::PrimitiveType::Int)) {
+                llvm::Value* excObj = lowerExpr(*nm->target);
+                if (!excObj || !excObj->getType()->isPointerTy()) return nullptr;
+                llvm::Value* nullVal = nullablePrimNull(ncAt->primitive);
+                auto* locEntryBB = builder_.GetInsertBlock();
+                auto* locAccessBB = llvm::BasicBlock::Create(
+                    llvm_, "ncexcloc.access", currentFn_);
+                auto* locEndBB = llvm::BasicBlock::Create(
+                    llvm_, "ncexcloc.end", currentFn_);
+                builder_.CreateCondBr(
+                    builder_.CreateICmpEQ(
+                        excObj, llvm::ConstantPointerNull::get(ptrTy())),
+                    locEndBB, locAccessBB);
+                builder_.SetInsertPoint(locAccessBB);
+                llvm::Value* locVal = emitExcSerLocationRead(excObj, nm->member);
+                if (!locVal || locVal->getType() != nullVal->getType())
+                    return nullptr;
+                auto* locAccessEnd = builder_.GetInsertBlock();
+                builder_.CreateBr(locEndBB);
+                builder_.SetInsertPoint(locEndBB);
+                auto* locPhi = builder_.CreatePHI(nullVal->getType(), 2);
+                locPhi->addIncoming(nullVal, locEntryBB);
+                locPhi->addIncoming(locVal, locAccessEnd);
+                return locPhi;
+            }
+        }
         // fix #6512 (stdlib §5 / §7.5, v0.338): `g?.Key` on an
         // `IGrouping<TKey, T>` receiver. stdlib §5 declares exactly one own
         // member on IGrouping — `readonly property Key: TKey` — and §7.5 puts
@@ -10985,11 +11070,17 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             ctx_.exprSymbol(*ma) == nullptr &&
             (ma->member == "Message" || ma->member == "StackTrace" ||
              ma->member == "ParamName" || ma->member == "CauseChain" ||
-             ma->member == "SupersededChain") &&
+             ma->member == "SupersededChain" ||
+             isExcSerLocationMember(ma->member)) &&
             isBareTypeParamRef(
                 resolveTypeParamRef(ctx_.exprType(*ma->target)))) {
             if (ma->member == "Message" || ma->member == "StackTrace")
                 return lowerStringLiteral("\"\"", false);
+            // fix #2337 (stdlib §2.15, v0.360): `long?` / `int?` dead values.
+            if (ma->member == "Offset")
+                return nullablePrimNull(sema::PrimitiveType::Long);
+            if (ma->member == "Line" || ma->member == "Column")
+                return nullablePrimNull(sema::PrimitiveType::Int);
             return llvm::ConstantPointerNull::get(ptrTy());
         }
         if (ma->target && ma->member == "Message") {
@@ -11203,6 +11294,23 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 llvm::Value* pnSlot = builder_.CreateGEP(
                     i8Ty, excObj, builder_.getInt64(kExcParamOffset));
                 return builder_.CreateLoad(ptrTy(), pnSlot, "exc.paramname");
+            }
+            // fix #2337 (stdlib §2.15 Errors, v0.360): SerializationException's
+            // `Offset: long?` / `Line: int?` / `Column: int?`. Gated on sema
+            // having typed the access as the nullable primitive it admits
+            // (sema answers these three only on a SerializationException
+            // surface), so a same-named member elsewhere is never read here.
+            if (isExcSerLocationMember(ma->member) &&
+                isInheritedExcSurfaceAccess(ma)) {
+                const sema::TypeRef* at = ctx_.exprType(*ma);
+                if (at && at->kind == sema::TypeRef::Kind::Primitive &&
+                    at->nullable &&
+                    (at->primitive == sema::PrimitiveType::Long ||
+                     at->primitive == sema::PrimitiveType::Int)) {
+                    llvm::Value* excObj = lowerExpr(*ma->target);
+                    if (!excObj) return nullptr;
+                    return emitExcSerLocationRead(excObj, ma->member);
+                }
             }
         }
         // stdlib §2.17 / §31.4 (#1107/#11-13): `ex.InnerException` on a
@@ -12676,6 +12784,19 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // members (the bare spelling inside a class that derives from
                 // the DFE), and lowers to the same `""` stub.
                 id2->name == "FaultStackTrace";
+            // fix #2337 (stdlib §2.15 Errors, v0.360): the bare
+            // `Offset` / `Line` / `Column` inside a class deriving from
+            // SerializationException, gated on sema having typed it as the
+            // nullable primitive it admits (no symbol, a live `this`).
+            if (isExcSerLocationMember(id2->name) && !ctx_.exprSymbol(e) &&
+                currentThis_) {
+                const sema::TypeRef* at = ctx_.exprType(e);
+                if (at && at->kind == sema::TypeRef::Kind::Primitive &&
+                    at->nullable &&
+                    (at->primitive == sema::PrimitiveType::Long ||
+                     at->primitive == sema::PrimitiveType::Int))
+                    return emitExcSerLocationRead(currentThis_, id2->name);
+            }
             if (bareExcSurface && !ctx_.exprSymbol(e) && currentThis_) {
                 auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
                 // §31.4 `StackTrace: string` — the "" stub (no debug info yet),
