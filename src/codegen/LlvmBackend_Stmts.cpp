@@ -7934,6 +7934,25 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             }
                             continue;
                         }
+                        // fix #9864 fix-forward (§29.7 / K8.3 / §28.3.11,
+                        // v0.360): a `case` scrutinee's plain class
+                        // temporary, extended to the whole construct. It is
+                        // no local, so the node lookup below would DROP it
+                        // and an enumeration abandoned while suspended in an
+                        // arm leaked it; its slot is a spill-area field, and
+                        // Dispose disposes it there (null-safe, then nulled).
+                        if (d.k8ConstructExtended) {
+                            if (auto* alloca =
+                                    llvm::dyn_cast_or_null<llvm::AllocaInst>(
+                                        d.slot)) {
+                                IterCleanup act;
+                                act.kind = IterCleanup::Kind::K8SpillSlot;
+                                act.disposal = d;
+                                act.spillSlot = alloca;
+                                actions.push_back(act);
+                            }
+                            continue;
+                        }
                         if (d.closureRelease || d.boxedCellFree ||
                             d.boxedCellFreeDeferred || d.inlineOwnedArrayCell ||
                             d.capturedCellContentRelease ||

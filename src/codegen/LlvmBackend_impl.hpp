@@ -3354,6 +3354,14 @@ private:
         // rebind it by node: the yield snapshot records it as an
         // IterCleanup::Kind::FrameRef on that field instead.
         bool smFrameRefInPreBox = false;
+        // fix #9864 fix-forward (§29.7 / K8.3 / §28.3.11, v0.360): a `case`
+        // statement scrutinee's plain class temporary whose boundary
+        // `extendK8RecvTempsToConstruct` extended to the whole construct. Its
+        // slot has no node (it is not a local) and, in an iterator or async
+        // body, lives in the frame's SPILL AREA (`asyncHandlerSpillSlots_`),
+        // so the yield snapshot records it as an
+        // IterCleanup::Kind::K8SpillSlot rather than dropping it.
+        bool k8ConstructExtended = false;
         // #422 / §27.5 / §28.9: a `var` closure (function-typed) local that
         // PROVABLY does not escape its scope (a non-escape walk found every use
         // is a non-consuming read) and was initialized once by a
@@ -4683,7 +4691,12 @@ private:
         // (Disposal::cellRelease), null-safe, and nulls the field.
         // fix #9848: with `disposal.cellReleaseString` the drop is
         // `bz_cell_release_string` (the cell owns its written `string`).
-        enum class Kind { Disposal, EnumFrame, Finally, FrameRef, CellRelease };
+        // fix #9864 fix-forward: K8SpillSlot disposes (null-guarded) the
+        // construct-extended `case` scrutinee temporary held in the spill-area
+        // field that `spillSlot` was promoted to (smSpillSlotField_), and
+        // nulls it.
+        enum class Kind { Disposal, EnumFrame, Finally, FrameRef, CellRelease,
+                          K8SpillSlot };
         Kind kind;
         // Kind::Disposal — the decl node (to rebind the restored alloca slot in
         // Dispose) and the Disposal action recorded at snapshot time.
@@ -4694,6 +4707,9 @@ private:
         unsigned frameField = 0;
         // Kind::Finally — the finally-body AST to re-run under Dispose.
         const std::vector<std::unique_ptr<ast::Stmt>>* finallyBody = nullptr;
+        // Kind::K8SpillSlot — the MoveNext alloca the slot was before
+        // promoteDemotedSlotsToFrame moved it into the spill area.
+        llvm::AllocaInst* spillSlot = nullptr;
     };
     std::unordered_map<unsigned, std::vector<IterCleanup>> smIterCleanupAtState_;
 
@@ -21785,6 +21801,22 @@ private:
     // lives (see the definition in LlvmBackend_Async.cpp). A table keyed by an
     // `llvm::AllocaInst*` / `llvm::Value*` must be dropped from there too.
     void retirePromotedSlot(llvm::AllocaInst* a);
+    // fix #9864 fix-forward (§29.7, v0.360): where promoteDemotedSlotsToFrame
+    // put each slot it promoted — the spill struct and the field index — so a
+    // Dispose emitted after the body can reach a slot the yield snapshot
+    // recorded (IterCleanup::Kind::K8SpillSlot). Keyed by the RETIRED alloca,
+    // whose address is never reused (retiredSlots_), so an entry never goes
+    // stale and the table needs no clearing.
+    std::unordered_map<llvm::AllocaInst*, std::pair<llvm::StructType*, unsigned>>
+        smSpillSlotField_;
+    // The Dispose half: in the Dispose being emitted, dispose the temporary in
+    // `slot`'s spill field of frame `self` (null-safe on both the spill area
+    // and the field) and null the field. A slot that was never promoted is
+    // unreachable from Dispose and emits nothing.
+    void emitIterDisposeK8SpillSlot(llvm::Value* self,
+                                    llvm::StructType* stateStructTy,
+                                    unsigned spillPtrField,
+                                    llvm::AllocaInst* slot);
     struct RetiredSlotDeleter {
         void operator()(llvm::AllocaInst* a) const { a->deleteValue(); }
     };

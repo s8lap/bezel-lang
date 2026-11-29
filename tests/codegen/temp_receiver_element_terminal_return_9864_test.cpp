@@ -35,12 +35,23 @@
 // is taken; a `case` statement re-arms the scrutinee's class temporaries for
 // every edge out of the construct and discharges them at its completion.
 //
+// THE FIX-FORWARD (review r43-rev-c281-9864, MEASURED on the first fix): an
+// ITERATOR suspended at a `yield` inside a `case` arm and then ABANDONED left
+// the scrutinee's temporary undisposed -- the §29.7 abandonment snapshot at
+// the `yield` enrolled only entries whose slot is a named local, and the
+// construct-extended temporary's slot is a frame spill field. The base
+// discharged the temporary at the scrutinee's end, so this shape was clean
+// there: a regression of the first fix, pinned by the `iterator_case_*`
+// rows below (spec §29.7 "as if the body had exited at the suspension
+// point", K8.3, v0.360). Those rows also assert LeakSanitizer counted nothing.
+//
 // Rows go through `runAotChecked` (generated-code ASan); every row loops 200x.
 
 #include "support/aot_support.hpp"
 #include "support/aot_result_asserts.hpp"  // checkedToolchainSkipped
 #include "test_harness.hpp"
 
+#include <iostream>
 #include <string>
 
 using bezel::test::runAotChecked;
@@ -94,6 +105,37 @@ const std::string kSources =
     "  end GetEnumerator;\n"
     "end BGen;\n";
 
+// Destructor-counted generators for the abandonment rows: every `CGen` /
+// `CBGen` constructed must be disposed exactly once (`Ctr.New = Ctr.Del`).
+const std::string kCounted =
+    "public class Ctr\n"
+    "  public static New: int := 0;\n"
+    "  public static Del: int := 0;\n"
+    "end Ctr;\n"
+    "public class CGen: IEnumerable<string>\n"
+    "  private _v: string;\n"
+    "  private _n: int;\n"
+    "  public constructor(v: string, n: int) _v := v; _n := n; "
+    "Ctr.New := Ctr.New + 1; end constructor;\n"
+    "  public method GetEnumerator(): owned IEnumerator<string>\n"
+    "    return new SEn(_v, _n);\n"
+    "  end GetEnumerator;\n"
+    "  destructor\n"
+    "    Ctr.Del := Ctr.Del + 1;\n"
+    "  end destructor;\n"
+    "end CGen;\n"
+    "public class CBGen: IEnumerable<Box>\n"
+    "  private owned _b: Box;\n"
+    "  public constructor(v: string) _b := new Box(v); "
+    "Ctr.New := Ctr.New + 1; end constructor;\n"
+    "  public method GetEnumerator(): owned IEnumerator<Box>\n"
+    "    return new BEn(_b);\n"
+    "  end GetEnumerator;\n"
+    "  destructor\n"
+    "    Ctr.Del := Ctr.Del + 1;\n"
+    "  end destructor;\n"
+    "end CBGen;\n";
+
 // `pre` runs before the 200-iteration loop, `body` inside it (`i` is the
 // counter, `acc` the accumulator printed at the end).
 std::string prog(const std::string& members, const std::string& body,
@@ -115,6 +157,52 @@ void expectClean(const std::string& program, const std::string& out) {
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, out);
+}
+
+// The counted form of `prog`: the program also prints `Ctr.New Ctr.Del`.
+// `async` makes Main an async method (for an async iterator consumer).
+std::string progCounted(const std::string& members, const std::string& body,
+                        bool async = false) {
+    return kSources + kCounted + "public class Program\n" + members +
+           (async ? "  public static async method Main(): Task<int>\n"
+                  : "  public static method Main(): int\n") +
+           "    var acc := 0;\n"
+           "    for var i in 0..<200 do\n" + body +
+           "    end for;\n"
+           "    Console.WriteLine(acc);\n"
+           "    Console.WriteLine($\"{Ctr.New} {Ctr.Del}\");\n"
+           "    return 0;\n"
+           "  end Main;\n"
+           "end Program;\n";
+}
+
+std::string diagnosticText(const bezel::test::JitResult& r) {
+    std::string out;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        out += d.message;
+        out += '\n';
+    }
+    return out;
+}
+
+// expectClean plus the leak oracle: LeakSanitizer prints a SUMMARY only on a
+// leak, so no summary and no LeakSanitizer error means nothing leaked.
+void expectNoLeak(const std::string& program, const std::string& out) {
+    auto r = runAotChecked(program);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, out);
+    const std::string text = diagnosticText(r);
+    unsigned long long bytes = 0, allocs = 0;
+    const bool sawSummary =
+        bezel::test::aot_detail::parseLeakSummary(text, bytes, allocs);
+    if (sawSummary)
+        std::cout << "    [ LEAK COUNT ] " << allocs << " allocation(s) / "
+                  << bytes << " byte(s) leaked (expected 0 / 0)\n";
+    BEZEL_EXPECT_FALSE(sawSummary);
+    BEZEL_EXPECT_TRUE(text.find("LeakSanitizer") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
 }
 
 // sum over i in 0..<200 of the length of "<c>" + i.ToString(): 1 + digits.
@@ -294,4 +382,189 @@ BEZEL_TEST(temp_receiver_element_terminal_return_9864, control_named_local_recei
              "  end Get;\n",
              "      acc := acc + Get(i).Length;\n"),
         times(1));
+}
+
+// ---- fix-forward: an iterator abandoned inside a `case` arm (§29.7) ----
+
+// The review's minimal repro (probes/min/m1.bzl): the enumeration is
+// abandoned (`break`) while suspended at the first `yield` in an arm. One
+// SGen per abandonment leaked on the first fix; the base was clean.
+BEZEL_TEST(temp_receiver_element_terminal_return_9864,
+           iterator_case_abandoned_in_arm_spec_29_7) {
+    expectNoLeak(
+        prog("  public static method Each(): IEnumerable<string>\n"
+             "    for var i in 0..<200 do\n"
+             "      case new SGen(\"y\" + i.ToString(), 2).First().Length of\n"
+             "        2 => do yield return \"a\"; yield return \"b\"; end,\n"
+             "        _ => do yield return \"c\"; end\n"
+             "      end case;\n"
+             "    end for;\n"
+             "  end Each;\n",
+             "      for var s in Each() do acc := acc + s.Length; break; end for;\n"),
+        "200\n");
+}
+
+// The review's n8: the scrutinee is a class element's field, and the
+// consumer abandons at the arm's second `yield`.
+BEZEL_TEST(temp_receiver_element_terminal_return_9864,
+           iterator_case_class_element_field_abandoned_spec_29_7) {
+    // Each round yields "y<i>".Length = 2 for i = 0, then 1, then stops.
+    expectNoLeak(
+        progCounted(
+            "  public static method Each(): IEnumerable<int>\n"
+            "    for var i in 0..<200 do\n"
+            "      case new CBGen(\"y\" + i.ToString()).First().Name of\n"
+            "        var s => do yield return s.Length; yield return 1; end\n"
+            "      end case;\n"
+            "    end for;\n"
+            "  end Each;\n",
+            "      var k := 0;\n"
+            "      for var s in Each() do k := k + 1; if k = 3 then break; end; "
+            "acc := acc + s; end for;\n"),
+        "600\n400 400\n");
+}
+
+// Twins: a nested `case` (abandoned at the inner arm's `yield` and at the
+// outer arm's), an arm whose `yield` sits in a `for` over a temporary's
+// element (#9864's `__source` reference), and an arm that yields an element
+// of a second temporary (#9864's `Current` reference).
+BEZEL_TEST(temp_receiver_element_terminal_return_9864,
+           iterator_case_nested_and_extra_reference_arms_abandoned_spec_29_7) {
+    expectNoLeak(
+        progCounted(
+            "  public static method Nested(): IEnumerable<string>\n"
+            "    for var i in 0..<200 do\n"
+            "      case new CGen(\"y\" + i.ToString(), 2).First().Length of\n"
+            "        2 => do\n"
+            "          case new CGen(\"z\" + i.ToString(), 1).First().Length of\n"
+            "            2 => do yield return \"a\"; yield return \"b\"; end,\n"
+            "            _ => do yield return \"c\"; end\n"
+            "          end case;\n"
+            "          yield return \"d\";\n"
+            "        end,\n"
+            "        _ => do yield return \"e\"; end\n"
+            "      end case;\n"
+            "    end for;\n"
+            "  end Nested;\n"
+            "  public static method ForArm(): IEnumerable<string>\n"
+            "    for var i in 0..<200 do\n"
+            "      case new CGen(\"y\" + i.ToString(), 2).First().Length of\n"
+            "        2 => do\n"
+            "          for var c in new CGen(\"w\" + i.ToString(), 1).First() do "
+            "yield return \"a\"; end for;\n"
+            "        end,\n"
+            "        _ => do yield return \"c\"; end\n"
+            "      end case;\n"
+            "    end for;\n"
+            "  end ForArm;\n"
+            "  public static method YieldArm(): IEnumerable<string>\n"
+            "    for var i in 0..<200 do\n"
+            "      case new CGen(\"y\" + i.ToString(), 2).First() of\n"
+            "        var s => do yield return new CGen(s + \"!\", 1).First(); "
+            "yield return s; end\n"
+            "      end case;\n"
+            "    end for;\n"
+            "  end YieldArm;\n",
+            // Nested: "a" then "a","b"... first round 1, second round (k=3
+            // breaks) "a"+"b" = 2; ForArm 1; YieldArm "y0!" = 3.
+            "      for var s in Nested() do acc := acc + s.Length; break; end for;\n"
+            "      var k := 0;\n"
+            "      for var s in Nested() do k := k + 1; if k = 3 then break; end; "
+            "acc := acc + s.Length; end for;\n"
+            "      for var s in ForArm() do acc := acc + s.Length; break; end for;\n"
+            "      for var s in YieldArm() do acc := acc + s.Length; break; end for;\n"),
+        "1400\n1600 1600\n");
+}
+
+// Twins: a `yield break` in the arm (abandoned at the `yield` before it, or
+// completed through it), constant-string arms, and an enumerator driven by
+// hand -- abandoned after one MoveNext, and never advanced at all.
+BEZEL_TEST(temp_receiver_element_terminal_return_9864,
+           iterator_case_yield_break_string_arms_and_manual_enumerator_spec_29_7) {
+    expectNoLeak(
+        progCounted(
+            "  public static method Brk(n: int): IEnumerable<string>\n"
+            "    for var i in 0..<200 do\n"
+            "      case new CGen(\"y\" + i.ToString(), 2).First().Length of\n"
+            "        2 => do yield return \"a\"; if i = n then yield break; end; "
+            "yield return \"b\"; end,\n"
+            "        _ => do yield return \"c\"; end\n"
+            "      end case;\n"
+            "    end for;\n"
+            "  end Brk;\n"
+            "  public static method Str(): IEnumerable<string>\n"
+            "    for var i in 0..<200 do\n"
+            "      case new CGen(\"y\" + i.ToString(), 2).First() of\n"
+            "        \"y0\" => do yield return \"a\"; yield return \"b\"; end,\n"
+            "        _ => do yield return \"c\"; yield return \"d\"; end\n"
+            "      end case;\n"
+            "    end for;\n"
+            "  end Str;\n"
+            "  public static method One(): IEnumerable<string>\n"
+            "    case new CGen(\"y\", 2).First().Length of\n"
+            "      1 => do yield return \"a\"; yield return \"b\"; end,\n"
+            "      _ => do yield return \"c\"; end\n"
+            "    end case;\n"
+            "  end One;\n",
+            "      var k := 0;\n"
+            "      for var s in Brk(i mod 3) do k := k + 1; if k = 2 then break; end; "
+            "acc := acc + s.Length; end for;\n"
+            "      for var s in Str() do acc := acc + s.Length; break; end for;\n"
+            "      using var en := One().GetEnumerator();\n"
+            "      if en.MoveNext() then acc := acc + en.Current.Length; end;\n"
+            "      using var en2 := One().GetEnumerator();\n"),
+        "600\n600 600\n");
+}
+
+// An ASYNC iterator abandoned at a `yield` inside a `case` arm: its Dispose
+// replays the same §29.7 snapshot.
+BEZEL_TEST(temp_receiver_element_terminal_return_9864,
+           async_iterator_case_abandoned_in_arm_spec_29_7) {
+    expectNoLeak(
+        progCounted(
+            "  public static async method Each(): IAsyncEnumerable<string>\n"
+            "    for var i in 0..<200 do\n"
+            "      case new CGen(\"y\" + i.ToString(), 2).First().Length of\n"
+            "        2 => do yield return \"a\"; yield return \"b\"; end,\n"
+            "        _ => do yield return \"c\"; end\n"
+            "      end case;\n"
+            "    end for;\n"
+            "  end Each;\n",
+            "      await for var s in Each() do acc := acc + s.Length; break; end;\n",
+            /*async=*/true),
+        "200\n200 200\n");
+}
+
+// Control (exactly once): the enumeration is abandoned at a `yield` AFTER
+// the `case` construct completed, where the snapshot still names the
+// temporary's slot. The completion nulled it, so Dispose must not dispose it
+// again; an arm without any `yield` is the same.
+BEZEL_TEST(temp_receiver_element_terminal_return_9864,
+           control_iterator_abandoned_after_case_completed) {
+    expectNoLeak(
+        progCounted(
+            "  public static method After(): IEnumerable<string>\n"
+            "    for var i in 0..<200 do\n"
+            "      case new CGen(\"y\" + i.ToString(), 2).First().Length of\n"
+            "        2 => do yield return \"a\"; end,\n"
+            "        _ => do yield return \"c\"; end\n"
+            "      end case;\n"
+            "      yield return \"zz\";\n"
+            "    end for;\n"
+            "  end After;\n"
+            "  public static method NoYield(): IEnumerable<string>\n"
+            "    for var i in 0..<200 do\n"
+            "      var t := 0;\n"
+            "      case new CGen(\"y\" + i.ToString(), 2).First().Length of\n"
+            "        2 => t := 1,\n"
+            "        _ => t := 2\n"
+            "      end case;\n"
+            "      yield return \"zzz\";\n"
+            "    end for;\n"
+            "  end NoYield;\n",
+            "      var k := 0;\n"
+            "      for var s in After() do k := k + 1; acc := acc + s.Length; "
+            "if k = 2 then break; end; end for;\n"
+            "      for var s in NoYield() do acc := acc + s.Length; break; end for;\n"),
+        "1200\n400 400\n");
 }

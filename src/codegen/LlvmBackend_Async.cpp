@@ -5213,6 +5213,11 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);
                             builder_.CreateBr(contBB);
                             builder_.SetInsertPoint(contBB);
+                        } else if (ac.kind == IterCleanup::Kind::K8SpillSlot) {
+                            // fix #9864 fix-forward (§29.7 / K8.3, v0.360).
+                            emitIterDisposeK8SpillSlot(self, stateStructTy,
+                                                       SPILL_PTR_FIELD,
+                                                       ac.spillSlot);
                         } else if (ac.kind == IterCleanup::Kind::FrameRef) {
                             // fix #9745 (§27.5 / §28.9 / §29.7, v0.360): the
                             // frame's reference in a captured local's
@@ -6384,6 +6389,9 @@ void Emitter::promoteDemotedSlotsToFrame(
                                a->getName().str() + ".spill");
         a->replaceAllUsesWith(gep);
         retirePromotedSlot(a);
+        // fix #9864 fix-forward (§29.7): a Dispose emitted after this pass
+        // reaches the slot through this field (emitIterDisposeK8SpillSlot).
+        smSpillSlotField_[a] = {spillStructTy, i};
     }
 }
 

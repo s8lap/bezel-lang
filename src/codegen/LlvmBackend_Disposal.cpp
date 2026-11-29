@@ -12186,6 +12186,10 @@ std::vector<llvm::AllocaInst*> Emitter::extendK8RecvTempsToConstruct(
         // reclaim — exactly once, whichever edge leaves the construct.
         reg->unwindOnly = false;
         reg->dynamicDispose = true;
+        // fix #9864 fix-forward (§29.7, v0.360): an iterator suspended at a
+        // `yield` inside an arm and then abandoned leaves by none of those
+        // edges; the yield snapshot enrols the slot by this flag.
+        reg->k8ConstructExtended = true;
         taken.push_back(t.slot);
     }
     k8RecvTemps_.swap(keep);
@@ -12212,6 +12216,50 @@ void Emitter::dischargeConstructK8RecvTemps(
         builder_.CreateBr(contBB);
         builder_.SetInsertPoint(contBB);
     }
+}
+
+
+void Emitter::emitIterDisposeK8SpillSlot(llvm::Value* self,
+                                         llvm::StructType* stateStructTy,
+                                         unsigned spillPtrField,
+                                         llvm::AllocaInst* slot) {
+    // fix #9864 fix-forward (§29.7 "as if the body had exited at the
+    // suspension point", K8.3, v0.360): the abandonment half of the
+    // construct-extended `case` scrutinee temporary. The slot lives in the
+    // frame's spill area (queueFreshReceiverTempK8 registers it in
+    // asyncHandlerSpillSlots_), so read it there. Exactly once: the normal
+    // completion (dischargeConstructK8RecvTemps) and every edge's
+    // emitDisposals null the field after disposing, so a frame abandoned
+    // after the construct finished reads null here; Dispose stamps the
+    // DISPOSED sentinel before running the snapshot, so no MoveNext resumes
+    // into the arm afterwards.
+    auto it = smSpillSlotField_.find(slot);
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (it == smSpillSlotField_.end() || !self || !stateStructTy || !bb ||
+        !currentFn_)
+        return;
+    llvm::Value* spillField =
+        builder_.CreateStructGEP(stateStructTy, self, spillPtrField);
+    llvm::Value* spill =
+        builder_.CreateLoad(ptrTy(), spillField, "k8spill.area");
+    auto* haveBB = llvm::BasicBlock::Create(llvm_, "k8spill.have", currentFn_);
+    auto* dispBB = llvm::BasicBlock::Create(llvm_, "k8spill.dispose", currentFn_);
+    auto* contBB = llvm::BasicBlock::Create(llvm_, "k8spill.cont", currentFn_);
+    builder_.CreateCondBr(
+        builder_.CreateICmpEQ(spill, llvm::ConstantPointerNull::get(ptrTy())),
+        contBB, haveBB);
+    builder_.SetInsertPoint(haveBB);
+    llvm::Value* fptr =
+        builder_.CreateStructGEP(it->second.first, spill, it->second.second);
+    llvm::Value* obj = builder_.CreateLoad(ptrTy(), fptr, "k8spill.obj");
+    builder_.CreateCondBr(
+        builder_.CreateICmpEQ(obj, llvm::ConstantPointerNull::get(ptrTy())),
+        contBB, dispBB);
+    builder_.SetInsertPoint(dispBB);
+    emitDisposeAndReclaim(obj);
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(contBB);
 }
 
 
