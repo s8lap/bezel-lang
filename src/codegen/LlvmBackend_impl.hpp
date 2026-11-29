@@ -26405,6 +26405,7 @@ private:
         std::string_view name;        // the method / property name ("" else)
         bool onePerObject = false;    // a constructor or destructor body
         bool implicitlyCalled = false;// may run with no call naming it
+        bool runsOnRelease = false;   // fix #9867: a destructor (§28.4)
         bool suspends = false;        // an iterator or async body
         bool opaque = false;          // may run code no name leads to
         bool usesOperators = false;   // an operator expression (user op?)
@@ -26419,6 +26420,7 @@ private:
         fieldStoringUnits9855_;       // field key -> the units storing it
     std::unordered_set<std::string_view> fieldStoreAlwaysNames9855_;
     std::vector<size_t> fieldStoreImplicitUnits9855_;
+    std::vector<size_t> fieldStoreReleaseUnits9867_;  // every destructor
     bool fieldStoreModuleHasOperators9855_ = false;
     void collectFieldStoreUnits9855();
     bool fieldMayBeStoredAgain9855(

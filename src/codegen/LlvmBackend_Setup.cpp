@@ -64696,8 +64696,9 @@ void Emitter::collectDefinitelyEscapingLambdas(
 // A NAME is any identifier, member name or marked-transfer name, plus the
 // protocol method a statement form calls with no name spelled (`for` calls
 // GetEnumerator / MoveNext / Current, `using` calls Dispose, an interpolation
-// hole calls ToString). Which other bodies can run is answered by NAME, not
-// by resolved callee: an interface or virtual call names the method it
+// hole calls ToString; fix #9867: `=` / `<>` call Equals, `x[i]` calls the
+// indexer, `in` calls Contains). Which other bodies can run is answered by
+// NAME, not by resolved callee: an interface or virtual call names the method it
 // dispatches to, and over-matching (two methods of one name) only costs a
 // leaked cell, never a double release. A method named in a non-call position
 // is a METHOD VALUE (§27.5 method reference), callable by whoever holds it:
@@ -64714,6 +64715,10 @@ void Emitter::collectDefinitelyEscapingLambdas(
 // enumeration as collectBoxStorageFields's #8216 scan); a form this walk does
 // not descend into would hide a store, so the list is exhaustive.
 namespace {
+// fix #9867 (§23.4, v0.360): the name an indexer's accessor units are keyed
+// by. An indexer has no name (`property [i: int]`), and `x[i]` names none;
+// every IndexExpr notes this one, which no identifier can spell.
+constexpr std::string_view kIndexerUnitName9867 = "[]";
 struct FieldStoreUnitWalker9855 {
     const sema::SemaContext& ctx;
     std::unordered_set<const void*>& storedFields;
@@ -64724,6 +64729,10 @@ struct FieldStoreUnitWalker9855 {
     bool sawSuspend = false;  // a `yield` or an `await` of this body itself
     bool opaque = false;      // see above (this body itself, not its lambdas)
     bool usesOperators = false;
+    // fix #9867: the declared type a collection literal about to be walked
+    // targets (§15.4: a literal takes its type from context), when the
+    // context is a typed local or an assignment's target; null otherwise.
+    const sema::TypeRef* literalTarget = nullptr;
 
     // A positional field's `decl` is its whole TypeDecl, so its parameter
     // is the key; otherwise the declaration node, which every use site's
@@ -64743,6 +64752,39 @@ struct FieldStoreUnitWalker9855 {
     }
     void noteOperator() {
         if (lambdaDepth == 0) usesOperators = true;
+    }
+    // fix #9867: a standard-library collection reached with no call — an
+    // indexer, `in` — compares and hashes its elements through their
+    // protocol methods (stdlib §4 collection equality and search), or an
+    // ordering's.
+    void noteElementProtocol() {
+        for (std::string_view n : {"Equals", "GetHashCode", "CompareTo", "Compare"})
+            noteName(n);
+    }
+    // A primitive other than `Object` (whose `=` reaches the dynamic type's
+    // `Equals`); nullable admitted (§7.11).
+    bool builtinScalar(const ast::Expr* e) const {
+        const sema::TypeRef* t = e ? ctx.exprType(*e) : nullptr;
+        return t && t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive != sema::PrimitiveType::None &&
+               t->primitive != sema::PrimitiveType::Object;
+    }
+    static bool positionalCollection(const sema::TypeRef* t) {
+        if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
+        std::string_view h = t->headName();
+        return h == "Array" || h == "OwningArray" || h == "Stack" ||
+               h == "OwningStack" || h == "Queue" || h == "OwningQueue" ||
+               h == "LinkedList" || h == "OwningLinkedList";
+    }
+    bool allBuiltinScalar(const std::vector<std::unique_ptr<ast::Expr>>& es) const {
+        for (auto& x : es)
+            if (!builtinScalar(x.get())) return false;
+        return true;
+    }
+    bool allBuiltinScalar(const std::vector<ast::CallArgument>& as) const {
+        for (auto& a : as)
+            if (!builtinScalar(a.value.get())) return false;
+        return true;
     }
     void noteStore(const ast::Expr* target) {
         if (!target) return;
@@ -64795,6 +64837,9 @@ struct FieldStoreUnitWalker9855 {
             noteStore(as->target.get());
             if (as->op != ":=") noteOperator();
             expr(as->target.get());
+            if (as->target &&
+                dynamic_cast<const ast::CollectionLiteralExpr*>(as->value.get()))
+                literalTarget = ctx.exprType(*as->target);
             expr(as->value.get());
         } else if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
             if (ld->isUsing || ld->isAwaitUsing) {
@@ -64802,6 +64847,9 @@ struct FieldStoreUnitWalker9855 {
                 noteName("DisposeAsync");
             }
             if (ld->isAwaitUsing && lambdaDepth == 0) sawSuspend = true;
+            if (ld->type &&
+                dynamic_cast<const ast::CollectionLiteralExpr*>(ld->initializer.get()))
+                literalTarget = ctx.resolvedType(*ld->type);
             expr(ld->initializer.get());
         } else if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
             expr(lc->value.get());
@@ -64890,10 +64938,30 @@ struct FieldStoreUnitWalker9855 {
             args(c->args);
         } else if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
             noteOperator();
+            // fix #9867 (§23.4): `x[i]` / `x[i] := v` runs a user indexer's
+            // getter / setter, a unit no identifier names; a standard-library
+            // indexer (`d[k]` on a Dictionary) runs the key's protocol, which
+            // over built-in scalar indices (`arr[0]`) runs no member.
+            noteName(kIndexerUnitName9867);
+            if (!allBuiltinScalar(ix->indices)) noteElementProtocol();
             expr(ix->target.get());
             args(ix->indices);
         } else if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
             noteOperator();
+            // fix #9867 (§8.4): "For classes, `=` always invokes `Equals`",
+            // and `<>` is its negation; no call spells the name. Over two
+            // built-in scalars (a primitive other than `Object`) no member
+            // runs.
+            if ((b->op == "=" || b->op == "<>") &&
+                !(builtinScalar(b->left.get()) && builtinScalar(b->right.get())))
+                noteName("Equals");
+            // §17.5: `x in c` is the call `c.Contains(x)`, a user
+            // `Contains` or a standard-library one, which runs the element's
+            // protocol.
+            if (b->op == "in") {
+                noteName("Contains");
+                noteElementProtocol();
+            }
             expr(b->left.get());
             expr(b->right.get());
         } else if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
@@ -64926,6 +64994,22 @@ struct FieldStoreUnitWalker9855 {
             expr(w->source.get());
             for (auto& a : w->assigns) expr(a.value.get());
         } else if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+            // fix #9867: a literal runs bodies no call names. §15.4.1: one
+            // aimed at a user class lowers to the static
+            // `C.FromCollectionLiteral(span)`; one aimed at a hashed or
+            // ordered standard-library collection (`Dictionary<K, V> :=
+            // [k: v]`, a set) hashes / compares its keys or elements through
+            // their protocol methods (stdlib §4) — a dictionary's keys, a
+            // sequence's elements — which over built-in scalars, or into a
+            // positional collection (an array, stack, queue or linked list,
+            // which neither hashes nor orders), runs no member.
+            // A target that is not known counts as one that hashes.
+            const sema::TypeRef* target = literalTarget;
+            literalTarget = nullptr;
+            noteName("FromCollectionLiteral");
+            if (!allBuiltinScalar(cl->isDict ? cl->keys : cl->elements) &&
+                (cl->isDict || !positionalCollection(target)))
+                noteElementProtocol();
             for (auto& el : cl->elements) expr(el.get());
             for (auto& k : cl->keys) expr(k.get());
         } else if (auto* is = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
@@ -64981,6 +65065,7 @@ void Emitter::collectFieldStoreUnits9855() {
         if (!u.name.empty())
             fieldStoreMethodUnitsByName9855_[u.name].push_back(idx);
         if (u.implicitlyCalled) fieldStoreImplicitUnits9855_.push_back(idx);
+        if (u.runsOnRelease) fieldStoreReleaseUnits9867_.push_back(idx);
         for (const void* k : stored) fieldStoringUnits9855_[k].insert(idx);
         if (stmts) fieldStoreUnitOfBody9855_[static_cast<const void*>(stmts)] = idx;
         fieldStoreUnits9855_.push_back(std::move(u));
@@ -65026,20 +65111,30 @@ void Emitter::collectFieldStoreUnits9855() {
             u.onePerObject = u.implicitlyCalled = true;
             addUnit(std::move(u), &cd->body, nullptr, false);
         } else if (auto* dd = dynamic_cast<const ast::DestructorDecl*>(d)) {
+            // fix #9867 (§28.4): the destructor body runs from the generated
+            // `Dispose()`, so a `k.Dispose()` or a `using` names it; and it
+            // runs at every release point (`_ := k;`, a callee that drops an
+            // owned argument, a block end, an overwritten owned field), which
+            // no name of the releasing body leads to.
             FieldStoreUnit9855 u;
-            u.onePerObject = u.implicitlyCalled = true;
+            u.name = "Dispose";
+            u.onePerObject = u.implicitlyCalled = u.runsOnRelease = true;
             addUnit(std::move(u), &dd->body, nullptr, false);
         } else if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(d)) {
             // A property's accessors run where its name is used; an indexer
             // (no name) runs on `x[i]`, an operator form.
+            // fix #9867 (§23.4): an indexer's units are named
+            // kIndexerUnitName9867, the name every IndexExpr notes.
+            std::string_view accName =
+                pd->name.empty() ? kIndexerUnitName9867 : pd->name;
             for (auto& acc : pd->accessors) {
                 FieldStoreUnit9855 u;
-                u.name = pd->name;
+                u.name = accName;
                 u.implicitlyCalled = pd->name.empty();
                 addUnit(std::move(u), &acc.stmts, acc.exprBody.get(), false);
             }
             FieldStoreUnit9855 u;
-            u.name = pd->name;
+            u.name = accName;
             u.implicitlyCalled = pd->name.empty();
             addUnit(std::move(u), nullptr, pd->exprBody.get(), false);
             FieldStoreUnit9855 ui;
@@ -65096,7 +65191,11 @@ void Emitter::collectFieldStoreUnits9855() {
 // imported method, or runs a `new`, or an operator of a module that declares
 // one), every lambda, every method value and every body that can run with no
 // call naming it (a constructor, a destructor, an initializer, an operator,
-// an override, an interface or protocol method). Then F may be stored again
+// an override, an interface or protocol method). Code no call names but the
+// frame's own syntax runs is reached without that escalation (fix #9867):
+// `x[i]` names the indexer units, `=` / `<>` names `Equals` (§8.4), and
+// every destructor is reached by every body, since a release point runs one
+// with no syntax at all (§28.4). Then F may be stored again
 // (a "yes" only costs the cell, leaked as #9741 accepts, never a double
 // release) when:
 //   1. a reached body other than `body` stores the field — a callee, a
@@ -65164,6 +65263,11 @@ bool Emitter::fieldMayBeStoredAgain9855(
     };
     pushNames(*u);
     if (isOpaque(*u)) escalate();
+    // fix #9867 (§28.4 / §28.2, v0.360): a destructor runs wherever an
+    // object is released, and a body can release one with no call, no
+    // `new` and nothing opaque (`_ := k;`, `Sink(move k)`, a block end), so
+    // every destructor of the module is reached by every body.
+    for (size_t k : fieldStoreReleaseUnits9867_) reach(k);
     while (!work.empty()) {
         std::string_view n = work.back();
         work.pop_back();
