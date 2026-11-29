@@ -6456,10 +6456,28 @@ bool functionSlotTypeRefEqual(const TypeRef* a, const TypeRef* b) {
             // compare the alias-transparent head name (headName) so distinct
             // builtin heads compare UNEQUAL; identical builtin heads still
             // compare equal and fall through to the generic-args check.
-            if (a->declaration != b->declaration) return false;
-            if (a->declaration == nullptr &&
-                a->headName() != b->headName())
+            //
+            // fix #9811 (§27.6 / §27.1.1, v0.360; stdlib §2.5): a built-in
+            // value head is spelled two ways — the declaration-less Named a
+            // `TimeSpan` annotation resolves to, and the Named carrying the
+            // built-in's synthetic TypeSymbol a built-in member read types
+            // (`sw.Elapsed`, `DateTime.Now`) — and both name ONE type. Two
+            // slots that are such spellings of the same built-in head are
+            // equal; a user type of the same name is never a built-in.
+            if (a->declaration != b->declaration) {
+                auto builtinHead = [](const TypeRef* t) -> std::string_view {
+                    if (!t->declaration) return t->headName();
+                    if (!dynamic_cast<const TypeSymbol*>(t->declaration) ||
+                        isUserDeclaredTypeSym(t->declaration))
+                        return {};
+                    return t->declaration->name;
+                };
+                const std::string_view ha = builtinHead(a);
+                if (ha.empty() || ha != builtinHead(b)) return false;
+            } else if (a->declaration == nullptr &&
+                       a->headName() != b->headName()) {
                 return false;
+            }
             if (a->genericArgs.size() != b->genericArgs.size()) return false;
             for (std::size_t i = 0; i < a->genericArgs.size(); ++i) {
                 if (!functionSlotTypeRefEqual(a->genericArgs[i], b->genericArgs[i]))
@@ -7930,6 +7948,118 @@ bool ExprTC::extensionRefIsUnbound(const ast::MemberAccessExpr& ma) {
         return primitiveFromName(tid->name) != PrimitiveType::None;
     }
     return false;
+}
+
+// fix #9811 (§27.6 / §26.5 rule 2, v0.360): form the TYPE-QUALIFIED reference
+// `T.P` over the INSTANCE property `P` of the receiver type `recvTy`.
+//
+//   §27.6: "A property reference produces the getter; its type is
+//   `(Receiver) -> PropertyType` for instance properties and `() ->
+//   PropertyType` for static properties."
+//   §26.5 rule 2: "The type-qualified references §27.6 forms over an instance
+//   property or an extension method (`string.Length`, `IEnumerable<int>.Count`)
+//   are formations, not such accesses, and are unaffected."
+//
+// The getter a type-qualified reference produces takes the receiver as its
+// one parameter and reads the property on it — it IS `lambda(r: T) => r.P`,
+// the lambda §27.6's opening sentence says a method reference may stand for.
+// So the formation synthesizes exactly that lambda and types it through the
+// ordinary lambda and member-access paths: the getter's result type, the
+// property's dispatch (virtual, interface, auto-storage, computed, built-in)
+// and every receiver-side rule of the read are the ones the same READ on a
+// value of `T` takes, and codegen lowers the lambda in the reference's place
+// (`SemaContext::typeQualifiedPropertyRef`). The reference's type is the
+// lambda's, `(T) -> P` — its FORMED type (§27.6 *formed type*: "a property's
+// getter as `() -> P` or `(Receiver) -> P`") — in every position, a target-
+// less `var f := string.Length;` included.
+//
+// A property whose declared type (nullability stripped) is a mint-announcing
+// type — `Task`-family or iterable-family — is rejected at the formation
+// (§27.6: "A property reference over a property whose declared type ... is a
+// **mint-announcing type** ... is rejected at the formation site").
+//
+// At a function-typed target, `checkAssignable` treats the reference as a
+// formation (the §5.1 slot check, §27.6's adapter clause); the lambda's
+// lowering converts the getter's result to the target's return slot.
+//
+// Returns false only when `recvTy` is null (nothing formed, nothing
+// reported); otherwise the reference was typed or a diagnostic was reported.
+bool ExprTC::formTypeQualifiedPropertyRef(const ast::MemberAccessExpr& ma,
+                                          TypeRef* recvTy) {
+    if (!recvTy) return false;
+    // The synthesized parameter's name cannot be spelled in source, so no
+    // user name in the enclosing scope can capture or shadow it.
+    static constexpr std::string_view kRecvName = "this$getter";
+    // A node can be typed more than once (an overload-resolution revisit, a
+    // re-typed generic body): reuse the lambda formed on the first visit.
+    const ast::LambdaExpr* lam = ctx_.typeQualifiedPropertyRef(&ma);
+    if (!lam) {
+        auto nl = std::make_unique<ast::LambdaExpr>();
+        nl->span = ma.span;
+        ast::Param p;
+        p.name = kRecvName;
+        p.loc = ma.span.begin;
+        nl->params.push_back(std::move(p));
+        auto id = std::make_unique<ast::IdentifierExpr>();
+        id->span = ma.target ? ma.target->span : ma.span;
+        id->name = kRecvName;
+        auto rd = std::make_unique<ast::MemberAccessExpr>();
+        rd->span = ma.span;
+        rd->target = std::move(id);
+        rd->member = ma.member;
+        nl->exprBody = std::move(rd);
+        lam = nl.get();
+        ctx_.setTypeQualifiedPropertyRef(&ma, std::move(nl));
+    }
+    // The getter's parameter is the receiver; nothing the enclosing site
+    // seeded for a lambda ARGUMENT applies to this synthesized one.
+    TypeRef* savedParamType = pendingLambdaParamType_;
+    std::vector<TypeRef*> savedParamTypes = std::move(pendingLambdaParamTypes_);
+    TypeRef* savedRetHint = pendingLambdaReturnType_;
+    TypeRef* savedTargetRet = pendingLambdaTargetReturn_;
+    const bool savedTargetRetOwned = pendingLambdaTargetReturnOwned_;
+    const bool savedTargetAmbiguous = pendingLambdaTargetAmbiguous_;
+    const bool savedArgContext = pendingLambdaArgContext_;
+    pendingLambdaParamType_ = nullptr;
+    pendingLambdaParamTypes_ = {recvTy};
+    pendingLambdaReturnType_ = nullptr;
+    pendingLambdaTargetReturn_ = nullptr;
+    pendingLambdaTargetReturnOwned_ = false;
+    pendingLambdaTargetAmbiguous_ = false;
+    pendingLambdaArgContext_ = false;
+    visitExpr(*lam);
+    pendingLambdaParamType_ = savedParamType;
+    pendingLambdaParamTypes_ = std::move(savedParamTypes);
+    pendingLambdaReturnType_ = savedRetHint;
+    pendingLambdaTargetReturn_ = savedTargetRet;
+    pendingLambdaTargetReturnOwned_ = savedTargetRetOwned;
+    pendingLambdaTargetAmbiguous_ = savedTargetAmbiguous;
+    pendingLambdaArgContext_ = savedArgContext;
+    TypeRef* fnTy = ctx_.exprType(*lam);
+    const TypeRef* propTy =
+        lam->exprBody ? ctx_.exprType(*lam->exprBody) : nullptr;
+    // The read reported its own diagnostic (or typed nothing): leave the
+    // reference untyped behind it.
+    if (!fnTy || fnTy->kind != TypeRef::Kind::Function || !propTy) return true;
+    const bool mintAnnouncing =
+        isTaskFamilyRef(propTy) ||
+        (propTy->kind == TypeRef::Kind::Named &&
+         common::isIterableInterfaceHead(propTy->headName()));
+    if (mintAnnouncing) {
+        ctx_.diagnostics().report(
+            Severity::Error, ma.span.begin,
+            std::string("cannot form the property reference `") +
+                std::string(ma.member) + "` over a property whose declared "
+                "type is `" + std::string(propTy->headName()) +
+                "` \xE2\x80\x94 a mint-announcing type: the reference's "
+                "function type would carry a mint-announcing return slot, "
+                "whose invocation \xC2\xA7""28.3 classifies as an owned mint, "
+                "while the getter lends its storage (\xC2\xA7""27.6, "
+                "\xC2\xA7""28.3); read the property directly");
+        return true;
+    }
+    ctx_.setExprType(&ma, fnTy);
+    return true;
 }
 
 // §27.6 (v0.338, #5814): a bare, built-in `Math.Abs` (no list, no user symbol)
@@ -10942,12 +11072,20 @@ void ExprTC::checkAssignable(
             fromExpr &&
             dynamic_cast<const ast::NullCondMemberExpr*>(fromExpr) &&
             dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*fromExpr));
+        // fix #9811 (§27.6, v0.360): a type-qualified property reference
+        // (`string.Length`, `Box.Size`) is a formation too — its MemberAccess
+        // carries no member symbol (sema formed it as the getter lambda,
+        // `SemaContext::typeQualifiedPropertyRef`), so it is recognized by
+        // that record, and takes the formation-site §5.1 slot check below
+        // ("Where a slot needs a §5.1 conversion, formation synthesizes an
+        // adapter, and the adapter is the function value").
         bool freshReferenceFormation = fromExpr &&
-            ((dynamic_cast<const ast::IdentifierExpr*>(fromExpr) ||
-              dynamic_cast<const ast::MemberAccessExpr*>(fromExpr) ||
-              nullCondMethodRef) &&
-             (dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*fromExpr)) ||
-              dynamic_cast<PropertySymbol*>(ctx_.exprSymbol(*fromExpr))));
+            (((dynamic_cast<const ast::IdentifierExpr*>(fromExpr) ||
+               dynamic_cast<const ast::MemberAccessExpr*>(fromExpr) ||
+               nullCondMethodRef) &&
+              (dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*fromExpr)) ||
+               dynamic_cast<PropertySymbol*>(ctx_.exprSymbol(*fromExpr)))) ||
+             ctx_.typeQualifiedPropertyRef(fromExpr));
         // §27.6 / fix #4978 (v0.307): default to `from`; the overload-selector
         // below may rewrite it to the chosen overload's Function TypeRef for
         // the §5.1 formation-site check, and the #1820 iterable-family fence
@@ -11432,7 +11570,31 @@ void ExprTC::checkAssignable(
             // chosen overload's own function type and the target it was
             // checked against so codegen's thunk can perform each slot's
             // conversion (LlvmBackend_Layout.cpp makeMethodThunk).
-            ctx_.setMethodRefFormation(fromExpr, selFrom, to);
+            //
+            // fix #9811 (§27.6, v0.360): a type-qualified property reference
+            // lowers as its getter LAMBDA, not through a method thunk. Its
+            // adapter is the lambda formed AT the target's return slot —
+            // "the adapter is the function value: its formed type is the
+            // target's" — so the getter's result is converted where the
+            // lambda returns it (the lambda's lowering reads its own
+            // function type's return).
+            if (const ast::LambdaExpr* getter =
+                    ctx_.typeQualifiedPropertyRef(fromExpr)) {
+                // Reached by §27.1.1 variance alone, the target is a view of
+                // the getter's own formed type, which stays.
+                if (!functionSlotTypeRefEqual(selFrom->funcReturn,
+                                              to->funcReturn) &&
+                    !functionSlotConvertible(selFrom->funcReturn,
+                                             to->funcReturn, isSubtype)) {
+                    auto* formed = ctx_.makeTypeRef();
+                    *formed = *selFrom;
+                    formed->funcReturn = to->funcReturn;
+                    ctx_.setExprType(getter, formed);
+                    ctx_.setExprType(fromExpr, formed);
+                }
+            } else {
+                ctx_.setMethodRefFormation(fromExpr, selFrom, to);
+            }
         }
         // §27.6 / fix #1820 (v0.223 ruling delta (5); carried in v0.282): a
         // method reference over a STATIC callee whose declared return type
@@ -31715,9 +31877,12 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         // to a set-only property is a write; a compound `op=` reads first, so it
         // is NOT exempt). Restored after the target is visited.
         const ast::Expr* savedPlainSet = plainSetAssignTargetNode_;
+        const ast::Expr* savedWriteTarget = writeTargetNode_;
         plainSetAssignTargetNode_ = (as->op == ":=") ? as->target.get() : nullptr;
+        writeTargetNode_ = as->target.get();  // fix #9811: any operator
         if (as->target) visitExpr(*as->target);
         plainSetAssignTargetNode_ = savedPlainSet;
+        writeTargetNode_ = savedWriteTarget;
         // §6.6 / A.6 (v0.184, #1690): the lvalue chain's base must be an
         // identifier or `this` — a method-call result (`h.Self().Total`)
         // cannot serve as the chain's base. Checked before the shape-
@@ -35150,7 +35315,13 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             }
         }
     } else if (auto* is = dynamic_cast<const ast::IncrementStmt*>(&s)) {
-        if (is->target) visitExpr(*is->target);
+        {
+            // fix #9811 (§27.6, v0.360): `T.P++` is a write, not a formation.
+            const ast::Expr* savedWriteTarget = writeTargetNode_;
+            writeTargetNode_ = is->target.get();
+            if (is->target) visitExpr(*is->target);
+            writeTargetNode_ = savedWriteTarget;
+        }
         // §6.6 / A.6 (v0.184, #1690): `IncrementStmt ::= LValue ("++"|"--")`
         // consumes the same A.6 `LValue` production as AssignmentStmt — a
         // method-call result cannot serve as the chain's base here either.

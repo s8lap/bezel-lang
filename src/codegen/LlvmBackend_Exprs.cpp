@@ -1106,6 +1106,23 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         if (auto it = exprValueOverride_.find(&e); it != exprValueOverride_.end())
             return it->second;
     }
+    // fix #9811 (§27.6, v0.360): a type-qualified reference over an INSTANCE
+    // property (`string.Length`, `Box.Size`) is the getter `(T) -> P`; sema
+    // formed it as the lambda `lambda(r: T) => r.P`, which lowers here in the
+    // reference's place (a fresh +1 closure, `isPlusOneClosureProducer`).
+    // The getter's sema type is the FORMED type (§27.6: at a target that
+    // needs a §5.1 conversion of the return slot, "its formed type is the
+    // target's"), so it is the expected function type the lambda's return is
+    // converted to (`int` getter at a `(Box) -> double` target).
+    if (const ast::LambdaExpr* getter = ctx_.typeQualifiedPropertyRef(&e)) {
+        const sema::TypeRef* saved = expectedFunctionType_;
+        if (const sema::TypeRef* formed = ctx_.exprType(*getter);
+            formed && formed->kind == sema::TypeRef::Kind::Function)
+            expectedFunctionType_ = formed;
+        llvm::Value* closure = lowerLambda(*getter);
+        expectedFunctionType_ = saved;
+        return closure;
+    }
     // CG30: an enum constant (`Color.Green`) is its integer value.
     if (llvm::Value* ev = enumConstant(e)) return ev;
     // §35.3 (#2045): a payload-free choice case access (`Opt.None`)

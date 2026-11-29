@@ -42634,6 +42634,10 @@ bool Emitter::isClosureArgTemporaryPeelingBang(const ast::Expr* e) const {
 bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
     if (!init) return false;
     if (dynamic_cast<const ast::LambdaExpr*>(init)) return true;
+    // fix #9811 (§27.6, v0.360): a type-qualified property reference
+    // (`string.Length`) lowers as the getter lambda sema formed for it, so it
+    // mints exactly the +1 closure a written lambda does.
+    if (ctx_.typeQualifiedPropertyRef(init)) return true;
     // fix #8763 (§27.5 / §28.9, v0.359): a read of a FUNCTION-TYPED property
     // whose getter is a BLOCK body yields a +1 closure that the READER owns.
     //

@@ -1369,6 +1369,19 @@ private:
     // RHS) is a read and must be rejected.
     const ast::Expr* plainSetAssignTargetNode_ = nullptr;
 
+    // fix #9811 (§27.6, v0.360: "setter references are not supported"): the
+    // DIRECT target of an assignment of ANY operator (`:=` and every compound
+    // `op=`) or of an IncrementStmt (`++`/`--`). Unlike
+    // `plainSetAssignTargetNode_` it is set for a compound target too. A
+    // type-qualified instance property spelled in a write position is not a
+    // §27.6 formation, so resolveMemberAccess does not form its getter there
+    // (with `refOutArgTargetNode_`, the `ref`/`out` argument operand).
+    const ast::Expr* writeTargetNode_ = nullptr;
+    bool isWriteTargetNode(const ast::Expr* e) const {
+        return e != nullptr &&
+               (e == writeTargetNode_ || e == refOutArgTargetNode_);
+    }
+
     // fix #2543 (§23, v0.236): mirror of `plainSetAssignTargetNode_` for
     // `ref`/`out` call/constructor argument operands. The bare-read-of-
     // write-only-indexer gate (ExprTypecheck_Exprs.cpp user-defined-indexer
@@ -5317,6 +5330,12 @@ private:
     // receiver-qualified spelling (`v.Len`) is BOUND: the receiver is
     // captured and the function has the method's own parameters only.
     bool extensionRefIsUnbound(const ast::MemberAccessExpr& ma);
+
+    // fix #9811 (§27.6 / §26.5 rule 2, v0.360): form the type-qualified
+    // reference `T.P` over the INSTANCE property `P` of `recvTy` as the getter
+    // `(T) -> P` (ExprTypecheck.cpp). Returns false only for a null `recvTy`.
+    bool formTypeQualifiedPropertyRef(const ast::MemberAccessExpr& ma,
+                                      TypeRef* recvTy);
 
     // §27.6 (issue #4978, v0.307): the spec's no-target rule — "When no
     // target type is available (e.g., `var f := Math.Abs;` with no

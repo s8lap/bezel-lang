@@ -734,6 +734,30 @@ public:
         auto it = lambdaParams_.find(lam);
         return it == lambdaParams_.end() ? nullptr : &it->second;
     }
+    // fix #9811 (§27.6 / §26.5 rule 2, v0.360): a TYPE-QUALIFIED reference
+    // over an INSTANCE property (`string.Length`, `DateTime.Year`, a user
+    // `Box.Size`) "produces the getter; its type is `(Receiver) ->
+    // PropertyType`". Sema forms it as the getter lambda the reference
+    // denotes — `lambda(r: Receiver) => r.P` — and keys that synthesized
+    // lambda on the reference's MemberAccessExpr; codegen lowers the lambda in
+    // the reference's place. The context owns the synthesized AST.
+    void setTypeQualifiedPropertyRef(const ast::Expr* ref,
+                                     std::unique_ptr<ast::LambdaExpr> lam) {
+        typeQualifiedPropertyRefs_[ref] = lam.get();
+        typeQualifiedPropertyRefAst_.push_back(std::move(lam));
+    }
+    // fix #9811: owns a synthesized type node (the built-in receiver's
+    // `T` spelling a type-qualified property reference's getter takes).
+    ast::Type* ownSyntheticTypeNode(std::unique_ptr<ast::Type> t) {
+        ast::Type* raw = t.get();
+        typeQualifiedPropertyRefTypes_.push_back(std::move(t));
+        return raw;
+    }
+    const ast::LambdaExpr* typeQualifiedPropertyRef(const ast::Expr* ref) const {
+        if (!ref) return nullptr;
+        auto it = typeQualifiedPropertyRefs_.find(ref);
+        return it == typeQualifiedPropertyRefs_.end() ? nullptr : it->second;
+    }
     // fix #2839 (§14.1/#783, §14/#662c, v0.240): iterate all lambda→param-list
     // entries. Used by ModuleLoader to COPY a re-parsed imported generic body's
     // lambda parameter lists from the fresh context into the main one — the
@@ -1479,6 +1503,10 @@ private:
     // §19.3 (#1853): see setPatternSymbol — a bare-name local-const NamedPattern.
     std::unordered_map<const ast::Pattern*, Symbol*> patternSymbols_;
     std::unordered_map<const ast::LambdaExpr*, std::vector<Symbol*>> lambdaParams_;
+    // fix #9811: see setTypeQualifiedPropertyRef.
+    std::unordered_map<const ast::Expr*, const ast::LambdaExpr*> typeQualifiedPropertyRefs_;
+    std::vector<std::unique_ptr<ast::LambdaExpr>> typeQualifiedPropertyRefAst_;
+    std::vector<std::unique_ptr<ast::Type>> typeQualifiedPropertyRefTypes_;
     std::unordered_map<const ast::LambdaExpr*, const TypeSymbol*> lambdaEnclosingType_;  // #5226
     // fix #3196 (§22.5 / §22.10 / v0.254): per-NewExpr §22.5 binding of call
     // arguments to positional primary-ctor field slots. Populated by

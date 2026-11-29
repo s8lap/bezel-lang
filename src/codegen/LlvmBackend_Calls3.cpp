@@ -2675,7 +2675,8 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
     const bool relCl =
         srcCall.args[0].value &&
         (dynamic_cast<const ast::LambdaExpr*>(srcCall.args[0].value.get()) != nullptr ||
-         isPrimIntrinsicMethodRef(srcCall.args[0].value.get()));
+         isPrimIntrinsicMethodRef(srcCall.args[0].value.get()) ||
+         ctx_.typeQualifiedPropertyRef(srcCall.args[0].value.get()));  // #9811
     llvm::Value* closure = nullptr;
     {
         auto* funcRef = ctx_.makeTypeRef();
@@ -5000,7 +5001,8 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
             const bool predIsInline =
                 dynamic_cast<const ast::LambdaExpr*>(
                     call.args[0].value.get()) != nullptr ||
-                isPrimIntrinsicMethodRef(call.args[0].value.get());
+                isPrimIntrinsicMethodRef(call.args[0].value.get()) ||
+                ctx_.typeQualifiedPropertyRef(call.args[0].value.get());  // #9811
             if (predIsInline) emitClosureRelease(closure);
             llvm::Value* found = builder_.CreateLoad(i1(), foundSlot);
             llvm::Value* result = nullptr;
@@ -5567,11 +5569,13 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // also a fresh +1 cell (isPrimIntrinsicMethodRef) we must release.
         if (call.args[0].value &&
             (dynamic_cast<const ast::LambdaExpr*>(call.args[0].value.get()) ||
-             isPrimIntrinsicMethodRef(call.args[0].value.get())))
+             isPrimIntrinsicMethodRef(call.args[0].value.get()) ||
+             ctx_.typeQualifiedPropertyRef(call.args[0].value.get())))  // #9811
             emitClosureRelease(keyClosure);
         if (hasValueSel && call.args[1].value &&
             (dynamic_cast<const ast::LambdaExpr*>(call.args[1].value.get()) ||
-             isPrimIntrinsicMethodRef(call.args[1].value.get())))
+             isPrimIntrinsicMethodRef(call.args[1].value.get()) ||
+             ctx_.typeQualifiedPropertyRef(call.args[1].value.get())))  // #9811
             emitClosureRelease(valClosure);
         return result;
     }
@@ -5773,6 +5777,10 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // cell leaked (40 bytes; #1758 pre-gate review). Keyed off the shared
         // predicate so the owned set matches the produced set exactly.
         if (isPrimIntrinsicMethodRef(a)) return true;
+        // fix #9811 (§27.6, v0.360): a type-qualified property reference
+        // (`Select(DateTime.Year)`, `Select(Person.Name)`) lowers as its
+        // getter lambda — the same fresh +1 cell as a lambda literal.
+        if (ctx_.typeQualifiedPropertyRef(a)) return true;
         // fix #7160 (§27.6 / stdlib §5, v0.343): an ORDINARY method reference
         // (`Select(Identity)`, `Select(c.Identity)`) is a fresh +1 closure cell
         // too — `makeMethodThunk` -> `buildMethodClosureCell` callocs one cell

@@ -13,8 +13,18 @@
 // THE DEFECT: the READ compiled with the #2434 degrade warning and the WRITE
 // with the #4045 dropped-store warning, both exit 0. The compiler already
 // refuses `Array.Count` with "'Array' has no static method or property
-// 'Count' (§3.4)"; these heads escaped it. The rows assert that exact
+// 'Count' (§3.4)"; these heads escaped it. The WRITE rows assert that exact
 // diagnostic at a real source location.
+//
+// The READ rows were flipped by #9811: the same rule 2 closes with "The
+// type-qualified references §27.6 forms over an instance property or an
+// extension method (`string.Length`, `IEnumerable<int>.Count`) are
+// formations, not such accesses, and are unaffected", and §27.6 (v0.360)
+// gives the formation its type: "A property reference produces the getter;
+// its type is `(Receiver) -> PropertyType` for instance properties". So
+// `var y := DateTime.Year;` forms the getter `(DateTime) -> int`, and the
+// rows now assert that the formed getter runs. A WRITE names no getter
+// ("setter references are not supported") and keeps the §3.4 refusal.
 //
 // CONTROLS: a head's STATIC members (`DateTime.Now`, `TimeSpan.Zero`,
 // `Encoding.UTF8`, `Environment.NewLine`) must keep compiling and running,
@@ -59,12 +69,25 @@ void expectRejected(const std::string& body, const std::string& head,
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
+// fix #9811 (§27.6, v0.360): the read forms the getter; calling it reads
+// the property on the argument.
+void expectFormsGetter(const std::string& body, const std::string& out) {
+    auto r = runAot(prog(body));
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, out);
+}
+
 }  // namespace
 
-// §26.5 rule 2 (v0.360), stdlib §2.5: `Year` is an instance property.
+// §26.5 rule 2 (v0.360), stdlib §2.5: `Year` is an instance property; its
+// type-qualified read is the §27.6 getter reference (#9811).
 BEZEL_TEST(sema_builtin_type_path_instance_property_9541,
-           datetime_year_read_refused) {
-    expectRejected("var y := DateTime.Year;", "DateTime", "Year");
+           datetime_year_read_forms_getter_reference) {
+    expectFormsGetter("var y := DateTime.Year;\n"
+                      "    Console.WriteLine(y(new DateTime(2024, 3, 5)));",
+                      "2024\n");
 }
 
 BEZEL_TEST(sema_builtin_type_path_instance_property_9541,
@@ -72,11 +95,15 @@ BEZEL_TEST(sema_builtin_type_path_instance_property_9541,
     expectRejected("DateTime.Year := 2000;", "DateTime", "Year");
 }
 
-// §26.5 rule 2 (v0.360), stdlib §3.1: `Length` is an instance property.
+// §26.5 rule 2 (v0.360), stdlib §3.1: `Length` is an instance property; its
+// type-qualified read is the §27.6 getter reference (#9811).
 BEZEL_TEST(sema_builtin_type_path_instance_property_9541,
-           stringbuilder_length_read_refused) {
-    expectRejected("var n := StringBuilder.Length;", "StringBuilder",
-                   "Length");
+           stringbuilder_length_read_forms_getter_reference) {
+    expectFormsGetter("var n := StringBuilder.Length;\n"
+                      "    var sb := new StringBuilder();\n"
+                      "    sb.Append(\"abcd\");\n"
+                      "    Console.WriteLine(n(sb));",
+                      "4\n");
 }
 
 BEZEL_TEST(sema_builtin_type_path_instance_property_9541,
@@ -84,10 +111,15 @@ BEZEL_TEST(sema_builtin_type_path_instance_property_9541,
     expectRejected("StringBuilder.Length := 3;", "StringBuilder", "Length");
 }
 
-// §26.5 rule 2 (v0.360), stdlib §8.1: `Elapsed` is an instance property.
+// §26.5 rule 2 (v0.360), stdlib §8.1: `Elapsed` is an instance property;
+// its type-qualified read is the §27.6 getter reference (#9811). The fresh
+// stopwatch has measured well under a day, so `.Days` reads 0.
 BEZEL_TEST(sema_builtin_type_path_instance_property_9541,
-           stopwatch_elapsed_read_refused) {
-    expectRejected("var e := Stopwatch.Elapsed;", "Stopwatch", "Elapsed");
+           stopwatch_elapsed_read_forms_getter_reference) {
+    expectFormsGetter("var e := Stopwatch.Elapsed;\n"
+                      "    var sw := new Stopwatch();\n"
+                      "    Console.WriteLine(e(sw).Days);",
+                      "0\n");
 }
 
 BEZEL_TEST(sema_builtin_type_path_instance_property_9541,

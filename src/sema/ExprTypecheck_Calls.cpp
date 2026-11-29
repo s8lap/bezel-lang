@@ -43442,6 +43442,22 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // and the instance-receiver `string` path (#702, "before
                 // reporting 'not yet supported', try a user-defined extension
                 // method"). Mirrors both.
+                //
+                // fix #9811 (§27.6 / §26.5 rule 2, v0.360): `string.Length`
+                // names an INSTANCE property of `string` (stdlib §9.6) through
+                // the type name: §27.6 forms its getter `(string) -> int`, and
+                // §26.5 rule 2 says such a formation is "unaffected" by the
+                // type-name rule. A declared instance member commits the
+                // lookup ahead of any extension (§26.5 rule 1). The CALL
+                // spelling (`string.Length(s)`) and a write (`string.Length
+                // := 3`) are not references and keep the §3.4 rejection.
+                if (pt == PrimitiveType::String && &ma != calleeOfCallCtx_ &&
+                    !isWriteTargetNode(&ma) &&
+                    ma.typeArgs.empty() && stringDeclaredPropertyType(mbr)) {
+                    formTypeQualifiedPropertyRef(
+                        ma, ctx_.primitiveTypeRef(PrimitiveType::String));
+                    return;
+                }
                 if (Symbol* ext = lookupExtensionMember(
                         ctx_.primitiveTypeRef(pt), mbr, nullptr, ma.span.begin,
                         /*reportAmbiguity=*/true, currentCallArity_)) {
@@ -43975,6 +43991,36 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 !common::isBareCollectionTypeName(tid->name)) {
                 const common::BuiltinPropertyDecl* d =
                     common::builtinDeclaredProperty(tid->name, ma.member);
+                // fix #9811 (§27.6 / §26.5 rule 2, v0.360): that type path is
+                // not an ACCESS but a FORMATION — "The type-qualified
+                // references §27.6 forms over an instance property ...
+                // (`string.Length`, ...) are formations, not such accesses,
+                // and are unaffected" — so it forms the getter `(T) -> P`
+                // (§27.6: "its type is `(Receiver) -> PropertyType` for
+                // instance properties"). The receiver is the head's own
+                // Named type in the shape a `T` annotation resolves to (a
+                // declaration-less Named carrying the `T` type node,
+                // `Resolver::resolveType`'s built-in arm), so the formed
+                // `(T) -> P` is the type a written `(T) -> P` names. A GENERIC
+                // head spelled bare names no type to receive (§22.12) and
+                // keeps the refusal below, as does a WRITE of any spelling
+                // (`T.P := v`, `T.P += v`, `T.P++`, `ref T.P`): a formation
+                // produces a getter, never an assignable place (§27.6:
+                // "setter references are not supported").
+                if (d && !d->isStatic && tsym->genericParams.empty() &&
+                    !isWriteTargetNode(&ma)) {
+                    auto node = std::make_unique<ast::Type>();
+                    node->kind = ast::TypeKind::Named;
+                    node->span = tid->span;
+                    node->name = std::make_unique<ast::QualifiedName>();
+                    node->name->parts.push_back(tid->name);
+                    auto* recv = ctx_.makeTypeRef();
+                    recv->kind = TypeRef::Kind::Named;
+                    recv->declaration = nullptr;
+                    recv->astNode = ctx_.ownSyntheticTypeNode(std::move(node));
+                    formTypeQualifiedPropertyRef(ma, recv);
+                    return;
+                }
                 if (d && !d->isStatic) {
                     ctx_.diagnostics().report(
                         Severity::Error, ma.span.begin,
@@ -51231,6 +51277,56 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // access can note a same-named, name-blocked extension.
         const TypeRef* recvTy = ma.target ? ctx_.exprType(*ma.target) : nullptr;
         checkMemberVisibility(msym, ma.member, ma.span.begin, recvTy);
+    }
+    // fix #9811 (§27.6 / §26.5 rule 2, v0.360): a TYPE NAME naming an
+    // INSTANCE property of the type (`Box.Size`) — not as a call's callee —
+    // is the type-qualified property reference: §27.6 "A property reference
+    // produces the getter; its type is `(Receiver) -> PropertyType` for
+    // instance properties", and §26.5 rule 2 exempts it from the type-name
+    // rule ("formations, not such accesses, and are unaffected"). A
+    // positional record field is such a property (§9.1: "Public read-only
+    // properties, one per positional field"). A STATIC property keeps its
+    // static access below (§27.6: "the static member wins"); an indexer has
+    // no name to reference; a plain field is not a property; a write target
+    // of any spelling (`Box.Size := 3`, `Box.Size += 1`, `Box.Size++`,
+    // `ref Box.Size`) is no reference and keeps its old handling.
+    if (receiverIsTypeName && targetType && &ma != calleeOfCallCtx_ &&
+        !isWriteTargetNode(&ma) && ma.typeArgs.empty()) {
+        bool instanceProperty = false;
+        if (auto* ps = dynamic_cast<PropertySymbol*>(member)) {
+            instanceProperty =
+                !ps->isIndexer &&
+                std::find(ps->modifiers.begin(), ps->modifiers.end(),
+                          std::string_view("static")) == ps->modifiers.end();
+        } else if (auto* fs = dynamic_cast<FieldSymbol*>(member)) {
+            instanceProperty = fs->posParam && fs->parent &&
+                               fs->parent->kind == ast::TypeDeclKind::Record;
+        }
+        if (instanceProperty) {
+            auto* recv = ctx_.makeTypeRef();
+            recv->kind = TypeRef::Kind::Named;
+            recv->declaration = targetType;
+            bool argsResolved = true;
+            if (!targetType->genericParams.empty()) {
+                // The instantiation the type name spells (`Box<int>.Size`);
+                // a bare generic name was refused above (§22.12).
+                auto* tid =
+                    dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
+                if (!tid ||
+                    tid->typeArgs.size() != targetType->genericParams.size())
+                    argsResolved = false;
+                else
+                    for (const auto& ta : tid->typeArgs) {
+                        TypeRef* a = ta ? ctx_.resolvedType(*ta) : nullptr;
+                        if (!a) { argsResolved = false; break; }
+                        recv->genericArgs.push_back(a);
+                    }
+            }
+            if (argsResolved) {
+                formTypeQualifiedPropertyRef(ma, recv);
+                return;
+            }
+        }
     }
     ctx_.setExprSymbol(&ma, member);
     // fix #2838 (§12.3 / §12.5 / §23, v0.240): `base.P` where the resolved
