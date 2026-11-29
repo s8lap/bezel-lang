@@ -122,6 +122,10 @@ struct RefArgSite {
     // `ref` argument; `id` is null then. Only collectOverwritingArgIdents
     // produces such a site, and only for its own consumer.
     const ast::MemberAccessExpr* thisField = nullptr;
+    // fix #9778 (§22.5, v0.360): the call passes a NAMED argument, so `index`
+    // (the argument's list position) need not be the formal's position. Read
+    // only by refFormalMayWrite, which then answers "may write".
+    bool named = false;
 };
 
 // fix #5275 (§22.3 / §28.9, v0.313): the caller's write-analysis verdict for a
@@ -164,6 +168,19 @@ void profileRefFormalWrites(
     const std::vector<std::unique_ptr<ast::Stmt>>& body,
     const ast::Expr* exprBody,
     bool& assigned, bool& onward, bool& captured);
+
+// fix #9778 (§22.3 / §27.5 / §28.9, v0.360): the may-write profile of the
+// tracked `ref` formal `sym` over one callee body. True when the body itself
+// may write the formal: it assigns it (`f := ...`, `f++`), moves or transfers
+// it out (`move f`, `owned f`), captures it in a lambda, or passes it onward
+// under any modifier other than `ref`. Each onward `ref` pass is appended to
+// `onwardRefSites` (callee and index, `id` null) for the caller to follow.
+// Unlike profileRefFormalWrites, it also walks binding atoms and `case`
+// pattern operands. Consumed by refFormalMayWrite (LlvmBackend_Setup.cpp).
+bool profileRefFormalMayWrite(
+    const sema::SemaContext& ctx, const sema::Symbol* sym,
+    const std::vector<std::unique_ptr<ast::Stmt>>& body,
+    const ast::Expr* exprBody, std::vector<RefArgSite>& onwardRefSites);
 
 // fix #7526 / #7594 (§17.8 / §29.2 / §29.7, v0.350): `x!` "preserves ownership
 // ... if `x` is borrowed, `x!` is borrowed with the same source", and "over a

@@ -672,6 +672,20 @@ struct OutVarSlotCollector {
     bool targetAssigned = false;
     bool targetOnward = false;
     bool targetCaptured = false;
+    // fix #9778 (§22.3 / §27.5 / §28.9, v0.360): WRITE-PROFILE mode only. When
+    // non-null, each onward `ref` pass of the tracked formal is recorded here
+    // (callee expression and positional index, `id` null), so the may-write
+    // analysis can follow the chain into the next callee instead of stopping
+    // at the first onward pass. `targetOnwardWrite` is set for an onward pass
+    // under any OTHER modifier (`out` and the rest): the callee definitely
+    // writes, or takes, the caller's slot.
+    // `mayWriteProfile` turns on the extra write shapes only that analysis
+    // reads (`targetOtherWrite`: `f++`, `move f`, `owned f`) and the descent
+    // into a binding atom, leaving refFormalWriteVerdict's profile as it was.
+    bool mayWriteProfile = false;
+    std::vector<RefArgSite>* targetOnwardRefSites = nullptr;
+    bool targetOnwardWrite = false;
+    bool targetOtherWrite = false;
     int lambdaDepth = 0;
     // fix #9746 (§22.3, v0.360): descend into lambda bodies as well, for
     // Emitter::collectOverwritingArgIdents, which wants every `out`/`ref`
@@ -693,6 +707,11 @@ struct OutVarSlotCollector {
 
     void considerArgs(const std::vector<ast::CallArgument>& args,
                       const ast::Expr* callee = nullptr) {
+        // fix #9778: with a named argument the list position is not the
+        // formal's index, so every `ref` site of this call says so.
+        bool anyNamed = false;
+        for (const ast::CallArgument& a : args)
+            if (!a.name.empty()) anyNamed = true;
         for (size_t i = 0; i < args.size(); ++i) {
             const ast::CallArgument& a = args[i];
             if (!a.value) continue;
@@ -711,6 +730,18 @@ struct OutVarSlotCollector {
             if (isWriteTarget(a.value.get()) &&
                 (a.modifier == "ref" || a.modifier == "out"))
                 targetOnward = true;
+            // fix #9778: the may-write analysis's view of the same pass.
+            if (isWriteTarget(a.value.get()) && !a.modifier.empty()) {
+                if (a.modifier == "ref") {
+                    if (targetOnwardRefSites) {
+                        RefArgSite site{nullptr, callee, i};
+                        site.named = anyNamed;
+                        targetOnwardRefSites->push_back(site);
+                    }
+                } else {
+                    targetOnwardWrite = true;
+                }
+            }
             // fix #9769 / #9833: `out X.F` / `ref X.F` may name the same field
             // as the bare `F` (X may alias `this`: `var me := this`), so every
             // member-access argument is recorded; the consumer keeps only
@@ -725,13 +756,17 @@ struct OutVarSlotCollector {
                     site.callee = callee;
                     site.index = i;
                     site.thisField = ma;
+                    site.named = anyNamed;
                     refArgSites->push_back(site);
                 }
             }
             if (refArgSites && a.modifier == "ref")
                 if (auto* id =
-                        dynamic_cast<const ast::IdentifierExpr*>(a.value.get()))
-                    refArgSites->push_back({id, callee, i});
+                        dynamic_cast<const ast::IdentifierExpr*>(a.value.get())) {
+                    RefArgSite site{id, callee, i};
+                    site.named = anyNamed;
+                    refArgSites->push_back(site);
+                }
             // fix #3981: "out var" (registerOutVarStringRelease /
             // registerCtorOutVarStringRelease's `string` disposal) and
             // "out using var" (ensureOutVarSlots' / ensureCtorOutVarSlots'
@@ -803,7 +838,14 @@ struct OutVarSlotCollector {
         if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
             expr(b->left.get()); expr(b->right.get()); return; }
         if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
-            expr(u->operand.get()); return; }
+            // fix #9778 (§28.8.1, v0.360): `move f` takes the value out of the
+            // caller's slot, which the may-write analysis counts as a write.
+            if (mayWriteProfile && u->op == "move" &&
+                isWriteTarget(u->operand.get()))
+                targetOtherWrite = true;
+            expr(u->operand.get());
+            if (mayWriteProfile) expr(u->replacement.get());
+            return; }
         if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
             expr(p->operand.get()); return; }
         if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e)) {
@@ -831,9 +873,27 @@ struct OutVarSlotCollector {
         if (auto* is = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
             for (auto& part : is->parts) expr(part.expr.get());
             return; }
+        // fix #9778 (§17.15, v0.360): the may-write profile descends a binding
+        // atom `(var x := E; body)`, whose clauses and body can hold a lambda
+        // capturing the formal or an onward `ref` pass of it. The other walks
+        // keep their pre-#9778 extent.
+        if (auto* be = dynamic_cast<const ast::BindExpr*>(e)) {
+            if (!mayWriteProfile) return;
+            for (auto& c : be->clauses) stmt(c.get());
+            expr(be->body.get());
+            return; }
+        // fix #9778 (§28.3, v0.360): `owned f` names the formal without an
+        // IdentifierExpr; a transfer out of the caller's slot counts as a
+        // write (by name, so a shadowing local only over-counts).
+        if (auto* mt = dynamic_cast<const ast::MarkedTransferExpr*>(e)) {
+            if (mayWriteProfile && writeTarget &&
+                mt->name == writeTarget->name)
+                targetOtherWrite = true;
+            return; }
         if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
             expr(ce->scrutinee.get());
             for (auto& arm : ce->arms) {
+                if (mayWriteProfile) pattern(arm.pattern.get());
                 if (caseExprBindings)
                     collectCasePatternBindings(arm.pattern.get(),
                                                     *caseExprBindings);
@@ -843,6 +903,27 @@ struct OutVarSlotCollector {
             }
             return; }
         // Literals and other leaf expressions: nothing to do.
+    }
+
+    // fix #9778 (§19.3, v0.360): the may-write profile also walks the
+    // expressions a `case` arm's pattern runs when it is tested (the #9886
+    // list: a relational operand, a range's bounds, a constant alternative,
+    // and those of every nested sub-pattern), where a call could pass the
+    // formal onward or a lambda could capture it.
+    void pattern(const ast::Pattern* p) {
+        if (!p) return;
+        if (auto* r = dynamic_cast<const ast::RelOpPattern*>(p)) {
+            expr(r->expr.get());
+        } else if (auto* rg = dynamic_cast<const ast::RangePattern*>(p)) {
+            expr(rg->rangeExpr.get());
+        } else if (auto* c = dynamic_cast<const ast::ConstantPattern*>(p)) {
+            for (auto& k : c->constants) expr(k.get());
+        } else if (auto* a = dynamic_cast<const ast::AltPattern*>(p)) {
+            for (auto& m : a->members) pattern(m.get());
+        } else if (auto* d =
+                       dynamic_cast<const ast::DestructuringPattern*>(p)) {
+            for (auto& sp : d->subPatterns) pattern(sp.pattern.get());
+        }
     }
 
     void stmt(const ast::Stmt* s) {
@@ -871,6 +952,10 @@ struct OutVarSlotCollector {
                 targetAssigned = true;
             expr(as->target.get()); expr(as->value.get()); return; }
         if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
+            // fix #9778: `f++` / `f--` stores to the formal as surely as
+            // `f := ...` does.
+            if (mayWriteProfile && isWriteTarget(inc->target.get()))
+                targetOtherWrite = true;
             expr(inc->target.get()); return; }
         if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
             expr(ds->value.get()); return; }
@@ -907,6 +992,7 @@ struct OutVarSlotCollector {
         if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
             expr(cs->scrutinee.get());
             for (auto& arm : cs->arms) {
+                if (mayWriteProfile) pattern(arm.pattern.get());
                 expr(arm.guard.get());
                 expr(arm.exprBody.get());
                 for (auto& a : arm.stmts) stmt(a.get());
@@ -1030,6 +1116,26 @@ void profileRefFormalWrites(const sema::SemaContext& ctx,
     assigned = c.targetAssigned;
     onward = c.targetOnward;
     captured = c.targetCaptured;
+}
+
+
+// fix #9778 (§22.3 / §27.5 / §28.9, v0.360): see the declaration.
+bool profileRefFormalMayWrite(const sema::SemaContext& ctx,
+                              const sema::Symbol* sym,
+                              const std::vector<std::unique_ptr<ast::Stmt>>& body,
+                              const ast::Expr* exprBody,
+                              std::vector<RefArgSite>& onwardRefSites) {
+    std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
+    // `fieldTy` stays unread, for the reason profileRefFormalWrites gives.
+    OutVarSlotCollector c{unused, /*fieldTy=*/nullptr};
+    c.scanCtx = &ctx;
+    c.writeTarget = sym;
+    c.mayWriteProfile = true;
+    c.targetOnwardRefSites = &onwardRefSites;
+    for (auto& s : body) c.stmt(s.get());
+    c.expr(exprBody);
+    return c.targetAssigned || c.targetCaptured || c.targetOnwardWrite ||
+           c.targetOtherWrite;
 }
 
 

@@ -35640,7 +35640,8 @@ static const sema::MethodSymbol* plainBorrowAnalysisCallee(
 // fix #5275 / fix-forward #9746: the callee's AST body decl, or null for an
 // imported callee (nothing can be proven about its body: refFormalWriteVerdict
 // answers NoWrite, refFormalMayWrite answers "may write"). The single AST read
-// both consumers share.
+// both consumers share (fix #9778: refFormalMayWrite's walk reads every node's
+// body through it).
 static const ast::MethodDecl* calleeBodyDecl(const sema::MethodSymbol* ms) {
     // SEAM-DEBT: #5275 a body walk needs the AST; an imported callee has none (pre-#5275 behavior)
     return dynamic_cast<const ast::MethodDecl*>(ms->decl);
@@ -35739,26 +35740,181 @@ static RefFormalVerdict refFormalWriteVerdict(const sema::SemaContext& ctx,
                     : RefFormalVerdict::WriteOwned;
 }
 
-// fix-forward #9746 (§22.3 / §27.5 / §28.9, v0.360): may the callee at `callee`
-// overwrite the `ref` formal at `index`, whatever its type? FAIL-CLOSED, the
-// inverse default of refFormalWriteVerdict (whose NoWrite means "unknown"):
-// true unless the callee is a resolved, admitted, locally compiled, non-abstract
-// method whose body neither assigns the formal, passes it onward `ref`/`out`,
-// nor captures it in a lambda (the same profile refFormalWriteVerdict reads).
-// Consumed by collectDefinitelyEscapingLambdas, where a read-only `ref` callee
-// must keep #694's capture-cell free.
+// fix-forward #9746 / fix #9778 (§22.3 / §27.5 / §28.9, v0.360): may the call
+// whose callee is `callee` overwrite the `ref` formal at `index`, whatever its
+// type? FAIL-CLOSED, the inverse default of refFormalWriteVerdict (whose
+// NoWrite means "unknown"). Consumed by collectDefinitelyEscapingLambdas, where
+// a read-only `ref` callee must keep #694's capture-cell free.
+//
+// §22.3: a `ref` argument naming a local is a true alias, so the call may
+// write the local exactly when SOME body the call can run writes the formal,
+// directly or through a further `ref` pass. The answer is a reachability
+// question over (method, formal index) nodes:
+//   * a node WRITES when its body assigns the formal, moves it out, captures
+//     it in a lambda, or passes it onward under a modifier other than `ref`
+//     (profileRefFormalMayWrite);
+//   * an onward `ref` pass is an EDGE to every body that call can run;
+//   * a node whose body cannot be read (imported, no declaration, a formal
+//     that is not `ref` at that index, an operator or extension callee, a
+//     named argument) counts as a write.
+// The call may write iff a writing node is reachable. A visited set ends the
+// walk on a recursive or mutually recursive chain: a cycle adds no write of
+// its own, so the least fixpoint is the reachability answer (#9778 probe
+// s05b, a recursive callee that only reads).
+//
+// GENERIC bodies (#9778 probe s12). The walk reads a generic method's (or a
+// generic type's member's) unsubstituted body. Its direct writes are
+// syntactic and the same at every instantiation, so they are read as is; an
+// onward pass inside such a body counts as a write, since an instantiation's
+// call need not run the body the template names.
+//
+// DISPATCHED callees (#9778 probe s18). For an interface member, a
+// `virtual`/`abstract`/`override` method, or an abstract member of a `closed`
+// class, the call runs the override in the receiver's runtime class, so the
+// edge goes to every same-named method of every type deriving from the
+// member's declaring type, including those inherited from their bases (the
+// vtable slot is matched by name). That set is known only when no type
+// outside this compilation can derive from the declaring type: it is
+// declared here, and either the build is an executable (§2.8.4 rule 4:
+// dependency artifacts are library-kind, so an executable has no downstream)
+// or neither it nor any type deriving from it is `public`/`protected`
+// (§13.1, §13.4). Otherwise the set is open and the call may write. A
+// `virtual` method whose own body only reads is no longer enough: an
+// override in this compilation may write.
+namespace {
+struct RefFormalMayWriteWalk {
+    const sema::SemaContext& ctx;
+    bool executableBuild;
+    std::set<std::pair<const sema::MethodSymbol*, size_t>> visited;
+    std::vector<std::pair<const sema::MethodSymbol*, size_t>> work;
+
+    static bool hasModifier(const std::vector<std::string_view>& mods,
+                            std::string_view m) {
+        for (auto x : mods)
+            if (x == m) return true;
+        return false;
+    }
+    static bool exported(const sema::TypeSymbol* t) {
+        return t->visibility == ast::Visibility::Public ||
+               t->visibility == ast::Visibility::Protected;
+    }
+    bool imported(const sema::Symbol* s) const {
+        return s && ctx.isImported(s);
+    }
+    // A member with no body of its own that a call never runs: an interface
+    // member, or an abstract member of an `abstract` or `closed` class.
+    static bool abstractMember(const sema::MethodSymbol* m) {
+        if (hasModifier(m->modifiers, "abstract")) return true;
+        const sema::TypeSymbol* p = m->parent;
+        if (!p) return false;
+        return p->kind == ast::TypeDeclKind::Interface ||
+               hasModifier(p->modifiers, "abstract") ||
+               hasModifier(p->modifiers, "closed");
+    }
+    static bool dispatched(const sema::MethodSymbol* m) {
+        if (m->parent && m->parent->kind == ast::TypeDeclKind::Interface)
+            return true;
+        if (hasModifier(m->modifiers, "virtual") ||
+            hasModifier(m->modifiers, "abstract") ||
+            hasModifier(m->modifiers, "override"))
+            return true;
+        const ast::MethodDecl* md = calleeBodyDecl(m);
+        return md && md->bodyKind == ast::MethodBodyKind::Abstract &&
+               abstractMember(m);
+    }
+    static void typeAndBases(const sema::TypeSymbol* ts,
+                             std::vector<const sema::TypeSymbol*>& out) {
+        std::unordered_set<const sema::TypeSymbol*> seen{ts};
+        out.push_back(ts);
+        for (size_t i = 0; i < out.size(); ++i)
+            for (const sema::TypeSymbol* b : out[i]->baseTypes)
+                if (b && seen.insert(b).second) out.push_back(b);
+    }
+    const sema::MethodSymbol* resolve(const ast::Expr* callee) const {
+        if (!callee) return nullptr;
+        auto* ms = dynamic_cast<const sema::MethodSymbol*>(
+            ctx.exprSymbol(*callee));
+        if (!ms || ms->isOperator || ms->extensionDecl) return nullptr;
+        return ms;
+    }
+    // Queue every body a call naming `ms` can run, at formal `index`. False
+    // when that set is not known (the call may write).
+    bool addTargets(const sema::MethodSymbol* ms, size_t index) {
+        if (!dispatched(ms)) {
+            work.push_back({ms, index});
+            return true;
+        }
+        const sema::TypeSymbol* root = ms->parent;
+        if (!root || !root->decl || imported(root)) return false;
+        if (!executableBuild && exported(root)) return false;
+        auto consider = [&](const sema::TypeSymbol* t) -> bool {
+            if (!t) return true;
+            std::vector<const sema::TypeSymbol*> supers;
+            typeAndBases(t, supers);
+            if (std::find(supers.begin(), supers.end(), root) == supers.end())
+                return true;
+            if (!t->decl || imported(t)) return false;
+            if (!executableBuild && exported(t)) return false;
+            for (const sema::TypeSymbol* s : supers)
+                for (sema::Symbol* m : s->members)
+                    if (auto* cand = dynamic_cast<const sema::MethodSymbol*>(m))
+                        if (cand->name == ms->name)
+                            work.push_back({cand, index});
+            return true;
+        };
+        for (const auto& sym : ctx.symbols())
+            if (!consider(dynamic_cast<const sema::TypeSymbol*>(sym.get())))
+                return false;
+        for (const sema::Symbol* sym : ctx.importedSymbols())
+            if (!consider(dynamic_cast<const sema::TypeSymbol*>(sym)))
+                return false;
+        return true;
+    }
+    // May the body of `m` write its formal `index`? Onward `ref` passes are
+    // queued, not followed here.
+    bool nodeWrites(const sema::MethodSymbol* m, size_t index) {
+        if (m->isOperator || m->extensionDecl) return true;
+        if (imported(m) || imported(m->parent)) return true;
+        if (index >= m->params.size()) return true;
+        auto* ps = dynamic_cast<const sema::ParameterSymbol*>(m->params[index]);
+        if (!ps || ps->modifier != "ref") return true;
+        const ast::MethodDecl* md = calleeBodyDecl(m);
+        if (!md) return true;
+        if (md->bodyKind == ast::MethodBodyKind::Abstract)
+            return !abstractMember(m);
+        std::vector<RefArgSite> onward;
+        if (profileRefFormalMayWrite(ctx, ps, md->stmts, md->exprBody.get(),
+                                     onward))
+            return true;
+        bool generic = !m->genericParams.empty() ||
+                       (m->parent && !m->parent->genericParams.empty());
+        if (generic && !onward.empty()) return true;
+        for (const RefArgSite& site : onward) {
+            if (site.named) return true;
+            const sema::MethodSymbol* next = resolve(site.callee);
+            if (!next || !addTargets(next, site.index)) return true;
+        }
+        return false;
+    }
+    bool run(const RefArgSite& site) {
+        if (site.named) return true;
+        const sema::MethodSymbol* ms = resolve(site.callee);
+        if (!ms || !addTargets(ms, site.index)) return true;
+        while (!work.empty()) {
+            auto node = work.back();
+            work.pop_back();
+            if (!visited.insert(node).second) continue;
+            if (nodeWrites(node.first, node.second)) return true;
+        }
+        return false;
+    }
+};
+}  // namespace
+
 static bool refFormalMayWrite(const sema::SemaContext& ctx,
-                              const ast::Expr* callee, size_t index) {
-    const sema::MethodSymbol* ms = plainBorrowAnalysisCallee(ctx, callee);
-    if (!ms || index >= ms->params.size()) return true;
-    auto* ps = dynamic_cast<const sema::ParameterSymbol*>(ms->params[index]);
-    if (!ps || ps->modifier != "ref") return true;
-    auto* md = calleeBodyDecl(ms);
-    if (!md || md->bodyKind == ast::MethodBodyKind::Abstract) return true;
-    bool assigned = false, onward = false, captured = false;
-    profileRefFormalWrites(ctx, ps, md->stmts, md->exprBody.get(),
-                           assigned, onward, captured);
-    return assigned || onward || captured;
+                              const RefArgSite& site, bool executableBuild) {
+    RefFormalMayWriteWalk walk{ctx, executableBuild, {}, {}};
+    return walk.run(site);
 }
 
 // fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): a non-nullable `string` PARAMETER
@@ -65155,7 +65311,7 @@ void Emitter::collectDefinitelyEscapingLambdas(
                 fieldAssignCount[fld]++;
         }
         for (const RefArgSite& site : refSites) {
-            if (!refFormalMayWrite(ctx_, site.callee, site.index)) continue;
+            if (!refFormalMayWrite(ctx_, site, isMainModule_)) continue;
             if (site.id) ids.push_back(site.id);
             else thisFields.push_back(site.thisField);
         }
