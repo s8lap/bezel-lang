@@ -1162,20 +1162,70 @@ void Emitter::canonicalizeTypeQualifiedGetter(const ast::MemberAccessExpr& ma,
         }
     }
     if (!fresh || fresh->getParent() != module_.get()) return;
+    // fix #9885 (§27.7.1, v0.360): the method M a reference denotes is the
+    // RESOLVED property's getter, not the receiver as spelled. `Bird.Legs`,
+    // where `Bird : Animal` inherits `Legs`, resolves to Animal's property,
+    // exactly as `V.F` resolves to `U.F`'s static method, so it "equals every
+    // other such reference to `M`", `Animal.Legs` included. An overriding
+    // `Fish.Legs` resolves to Fish's own property, a different M. So the key
+    // is the resolved member plus the formed RETURN type (a §27.6 return
+    // adapter is its own function value), with no receiver. That holds only
+    // when the declaring type is not generic: each instantiation of a generic
+    // declaring type is its own getter, and a derived receiver does not spell
+    // which one, so a generic declaring type keeps the full formed type.
     std::string key(ma.member);
     key += "|";
-    appendGetterTypeKey(formed, key);
+    const auto* member = dynamic_cast<const sema::MemberSymbol*>(
+        getter.exprBody ? ctx_.exprSymbol(*getter.exprBody) : nullptr);
+    const sema::TypeRef* recv =
+        formed->funcParams.size() == 1 ? formed->funcParams[0].type : nullptr;
+    const bool byMember = member && member->parent &&
+                          member->parent->genericParams.empty() && recv &&
+                          recv->kind == sema::TypeRef::Kind::Named &&
+                          recv->declaration;
+    if (byMember) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "@%p",
+                      static_cast<const void*>(member));
+        key += buf;
+        key += formed->funcReturnOwned ? "|owned->" : "|->";
+        appendGetterTypeKey(formed->funcReturn, key);
+    } else {
+        appendGetterTypeKey(formed, key);
+    }
+    // The getter at the declaring type is the one every inheriting spelling
+    // shares: its parameter is the widest receiver, so it reads the property
+    // on any subclass instance. A derived spelling's getter reads the same
+    // resolved member, but only the declaring type's is kept canonical once
+    // it is formed. The table marks that with a second row, `key` + "|decl"
+    // (no member name contains `|`, so it never collides with a real key).
+    const bool atDeclaring = byMember && recv->declaration == member->parent;
+    const std::string declKey = key + "|decl";
     auto [it, inserted] = typeQualifiedGetterFns_.try_emplace(key, fresh);
-    if (!inserted) {
+    if (inserted) {
+        if (atDeclaring) typeQualifiedGetterFns_[declKey] = fresh;
+    } else {
         llvm::Function* canon = it->second;
         if (canon != fresh && canon->getParent() == module_.get() &&
             canon->getFunctionType() == fresh->getFunctionType()) {
-            // The fresh lambda's only use is this cell's fn store; it is left
-            // in place as a dead internal function (other Emitter state may
-            // still name it), never erased.
-            fresh->replaceAllUsesWith(canon);
+            if (atDeclaring && !typeQualifiedGetterFns_.count(declKey)) {
+                // Earlier formations were through a derived type name: point
+                // them (every use of their shared getter) at this one.
+                canon->replaceAllUsesWith(fresh);
+                it->second = fresh;
+                typeQualifiedGetterFns_[declKey] = fresh;
+            } else {
+                // The fresh lambda's only use is this cell's fn store; it is
+                // left in place as a dead internal function (other Emitter
+                // state may still name it), never erased.
+                fresh->replaceAllUsesWith(canon);
+            }
         } else if (canon->getParent() != module_.get()) {
             it->second = fresh;
+            if (atDeclaring)
+                typeQualifiedGetterFns_[declKey] = fresh;
+            else
+                typeQualifiedGetterFns_.erase(declKey);
         }
     }
     initClosureKind(closure, FVK_FN_ONLY);
