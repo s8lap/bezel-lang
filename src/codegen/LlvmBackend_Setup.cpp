@@ -37084,6 +37084,126 @@ struct StringSlotPolicy {
     const sema::TypeRef* returnTy = nullptr;
 };
 
+// fix #9821 (§9.7 / §28.9, v0.360): may the DECLARED constructor `cs` of a
+// RECORD keep its plain by-value `string` / `string?` parameter `i` RAW — as a
+// pointer the constructed record holds without a reference of its own?
+//
+// A class constructor's `F := s` takes the field's own reference (the string
+// field store retains), so a string passed to a class constructor is a
+// call-bounded borrow (#2023). A record constructor's is a bare store: §9.7
+// "Reference-typed fields in records are always borrows", and a record has no
+// disposer to give a reference back. So `S := s` in a declared record
+// constructor leaves the record naming the CALLER's string — exactly the
+// synthesized positional constructor's raw store (#4254), which the string
+// walk (#5855) and the callee-side parameter retain (#9771) already treat as
+// one. This predicate is the declared-constructor twin of "the positional
+// field `k` is a string".
+//
+// True when the body stores the parameter — read bare, through `!`, or
+// through a local copied from it — into a
+// target that is not a plain local or parameter (`S := s`, `this.S := s`), or
+// hands it to a chained `this(...)` / `base(...)` constructor. An IMPORTED
+// constructor's body is not visible (its `decl` is never assigned, #3152), so
+// it may keep any such parameter: the leak direction, never a free.
+static bool recordDeclaredCtorKeepsStringParamRaw(
+        const sema::SemaContext& ctx, const sema::ConstructorSymbol* cs,
+        std::size_t i) {
+    if (!cs || cs->isStatic || !cs->parent ||
+        cs->parent->kind != ast::TypeDeclKind::Record ||
+        i >= cs->params.size())
+        return false;
+    auto* ps = dynamic_cast<const sema::ParameterSymbol*>(cs->params[i]);
+    if (!ps || !ps->modifier.empty()) return false;
+    const sema::TypeRef* fty = sema::formalParamResolvedType(*cs, i);
+    if (!fty)
+        if (const ast::Type* t = sema::formalParamDeclType(*cs, i))
+            fty = ctx.resolvedType(*t);
+    if (!fty || fty->kind != sema::TypeRef::Kind::Primitive ||
+        fty->primitive != sema::PrimitiveType::String)
+        return false;
+    // SEAM-ACCESSOR: `cs->decl` is null for an imported constructor (#3152);
+    // that case answers "may keep" below without reading any AST.
+    auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl);
+    if (!cd) return true;
+    // The parameter and the locals copied from it (`var x := s;`, `x := s;`).
+    std::unordered_set<const ast::Node*> aliasDecls;
+    auto isAlias = [&](const sema::Symbol* sym) {
+        if (sym == ps) return true;
+        auto* loc = dynamic_cast<const sema::LocalSymbol*>(sym);
+        return loc && loc->decl && aliasDecls.count(loc->decl) > 0;
+    };
+    std::function<bool(const ast::Expr*)> aliasing =
+        [&](const ast::Expr* e) -> bool {
+        if (!e) return false;
+        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+            return aliasing(pb->operand.get());
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e))
+            return isAlias(ctx.exprSymbol(*id));
+        // Not `??`, an `(if …)` or a `(case …)` expression: each lowers to an
+        // OWNED result (it retains the operand it yields), so the store holds
+        // a reference of its own. MEASURED on r30-c1: `S := s ?? "none"`
+        // emits `bz_string_retain` before the store and is clean.
+        return false;
+    };
+    auto isPlainLocal = [&](const ast::Expr* t) {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(t);
+        if (!id) return false;
+        sema::Symbol* sym = ctx.exprSymbol(*id);
+        return dynamic_cast<sema::LocalSymbol*>(sym) ||
+               dynamic_cast<sema::ParameterSymbol*>(sym);
+    };
+    bool kept = false;
+    std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
+        if (!s || kept) return;
+        bool chainIsThis = false;
+        if (const ast::CallExpr* chain = ast::chainCallOfStmt(*s, chainIsThis)) {
+            for (const ast::CallArgument& a : chain->args)
+                if (aliasing(a.value.get())) kept = true;
+            return;
+        }
+        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
+            if (aliasing(ld->initializer.get())) aliasDecls.insert(ld);
+        } else if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
+            if (aliasing(lc->value.get())) aliasDecls.insert(lc);
+        } else if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            if ((as->op == ":=" || as->op == "??=") &&
+                aliasing(as->value.get())) {
+                if (!isPlainLocal(as->target.get())) {
+                    kept = true;
+                } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                               as->target.get())) {
+                    if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(
+                            ctx.exprSymbol(*id));
+                        loc && loc->decl)
+                        aliasDecls.insert(loc->decl);
+                }
+            }
+        } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            for (auto& b : is->ifBranch.body) scan(b.get());
+            for (auto& br : is->elifBranches)
+                for (auto& b : br.body) scan(b.get());
+            for (auto& b : is->elseBody) scan(b.get());
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            for (auto& b : ws->body) scan(b.get());
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            for (auto& b : fs->body) scan(b.get());
+        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            for (auto& b : d->body) scan(b.get());
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            for (auto& b : ts->body) scan(b.get());
+            for (auto& c : ts->catches) scan(c.body.get());
+            for (auto& b : ts->finallyBody) scan(b.get());
+        } else if (auto* cst = dynamic_cast<const ast::CaseStmt*>(s)) {
+            for (auto& arm : cst->arms)
+                for (auto& a : arm.stmts) scan(a.get());
+        }
+    };
+    // Twice: an alias assigned after the store it feeds, in a loop.
+    for (int pass = 0; pass < 2 && !kept; ++pass)
+        for (auto& s : cd->body) scan(s.get());
+    return kept;
+}
+
 struct StringEscapeWalker {
     // fix-forward #3862 (review r42-rev-m10-3862, FINDING 1): NOT const —
     // `compilerProvidedEnumMemberKind` resolves a `type`-ALIAS of the enum
@@ -40073,6 +40193,16 @@ struct StringEscapeWalker {
                     if (formalIsObjectOrInterface(chosen, i))
                         safeArg = objectFormalNonEscaping &&
                                   (*objectFormalNonEscaping)(chosen, i);
+                    // fix #9821 (§9.7 / §28.9, v0.360): a DECLARED record
+                    // constructor that stores the string raw is the
+                    // positional constructor's #4254 store, not a class
+                    // constructor's retaining one: the record keeps the
+                    // local's own reference, so the position is an escape
+                    // unless the #5855 map (above) proved the record
+                    // call-bounded.
+                    else if (recordDeclaredCtorKeepsStringParamRaw(ctx, chosen,
+                                                                   i))
+                        safeArg = false;
                     else
                         safeArg = true;
                 }
@@ -55810,6 +55940,58 @@ void Emitter::collectCtorRecordBorrowEligible(
             !rt->declaration)
             continue;
         const sema::TypeSymbol* ts = rt->declaration;
+        // fix #9821 (§9.7 / §28.9, v0.360): a non-generic record with a
+        // DECLARED constructor that keeps a `string` parameter raw
+        // (recordDeclaredCtorKeepsStringParamRaw — imported ones included)
+        // borrows the string local passed there, exactly as the synthesized
+        // constructor does: the string walk now reads that position as an
+        // escape unless this map proves the record call-bounded, so a record
+        // that never leaves the frame keeps its source's release armed.
+        if (ts->kind == ast::TypeDeclKind::Record &&
+            sema::genericParamNames(ts).empty()) {
+            bool declared = false;
+            for (const sema::Symbol* m : ts->members)
+                if (auto* cs = dynamic_cast<const sema::ConstructorSymbol*>(m))
+                    if (!cs->isStatic) declared = true;
+            if (declared) {
+                const sema::ConstructorSymbol* chosen = ctorForArgs(ts, ne->args);
+                if (!chosen) continue;
+                std::unordered_set<const void*> sources;
+                bool plain = true;
+                for (std::size_t k = 0; k < ne->args.size(); ++k) {
+                    const ast::CallArgument& a = ne->args[k];
+                    if (!a.modifier.empty() || !a.name.empty() || a.isDiscard ||
+                        !a.value) {
+                        plain = false;
+                        break;
+                    }
+                    auto* id =
+                        dynamic_cast<const ast::IdentifierExpr*>(a.value.get());
+                    if (!id || !isPlainString(ctx_.exprType(*id)) ||
+                        !recordDeclaredCtorKeepsStringParamRaw(ctx_, chosen, k))
+                        continue;
+                    auto* loc =
+                        dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+                    if (!loc) continue;
+                    if (auto* sd = dynamic_cast<const ast::LocalDecl*>(loc->decl)) {
+                        if (!sd->isUsing) sources.insert(sd);
+                    } else if (auto* sc = dynamic_cast<const ast::LocalConstDecl*>(
+                                   loc->decl)) {
+                        sources.insert(sc);
+                    }
+                }
+                if (!plain || sources.empty()) continue;
+                if (!recordLocalStrictlyCallBounded(ld, body)) continue;
+                std::unordered_set<const void*> admitted;
+                for (const void* src : sources)
+                    if (provablyUnwritten(static_cast<const ast::Node*>(src)))
+                        admitted.insert(src);
+                if (!admitted.empty())
+                    ctorRecordBorrowDecl_.emplace(static_cast<const void*>(ne),
+                                                  std::move(admitted));
+                continue;
+            }
+        }
         if (ts->kind != ast::TypeDeclKind::Record || ctx_.isImported(ts) ||
             !recordIsPositional(ts))
             continue;
@@ -56028,6 +56210,34 @@ void Emitter::collectParamRawStoreRetainArgs(
                 !rt->declaration)
                 return false;
             const sema::TypeSymbol* ts = rt->declaration;
+            // fix #9821 (§9.7 / §28.9, v0.360): a DECLARED record constructor
+            // whose body stores the `string` parameter raw (`S := s`) is the
+            // same raw store as the synthesized one — imported ones included,
+            // whose body is not visible (recordDeclaredCtorKeepsStringParamRaw).
+            // A generic record's declared constructor is not admitted.
+            if (ts->kind == ast::TypeDeclKind::Record &&
+                sema::genericParamNames(ts).empty()) {
+                bool declared = false;
+                for (const sema::Symbol* m : ts->members)
+                    if (auto* cs = dynamic_cast<const sema::ConstructorSymbol*>(m))
+                        if (!cs->isStatic) declared = true;
+                if (declared) {
+                    const sema::ConstructorSymbol* chosen =
+                        ctorForArgs(ts, ne->args);
+                    if (!chosen) return false;
+                    for (std::size_t k = 0; k < ne->args.size(); ++k) {
+                        const ast::CallArgument& a = ne->args[k];
+                        if (!a.modifier.empty() || !a.name.empty() ||
+                            a.isDiscard || !a.value)
+                            continue;
+                        if (isParamStringRead(a.value.get()) &&
+                            recordDeclaredCtorKeepsStringParamRaw(ctx_, chosen,
+                                                                  k))
+                            out.push_back(a.value.get());
+                    }
+                    return true;
+                }
+            }
             if (ts->kind != ast::TypeDeclKind::Record || ctx_.isImported(ts) ||
                 !recordIsPositional(ts))
                 return false;
