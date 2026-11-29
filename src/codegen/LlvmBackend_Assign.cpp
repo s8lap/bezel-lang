@@ -21253,7 +21253,9 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 if (!coll) return false;  // unrecognised target — decline cleanly
                 // Spill the collection pointer to a slot (the disposal entry frees
                 // through the alloca, mirroring a `using var` local's slot).
-                llvm::AllocaInst* slot = entryAlloca(coll->getType());
+                // fix #9880 (§7.5, §28.3.11, v0.360): null-initialised entry slot
+                // (#2733), as the argument temporary slots below.
+                llvm::AllocaInst* slot = entryAllocaNullPtr();
                 builder_.CreateStore(coll, slot);
                 // fix #5292 / §28.3 *Unbound owned temporaries* rule 1, §30.1
                 // (v0.313): the borrow-parameter literal temporary is disposed
@@ -21802,7 +21804,11 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             argWrapperMinted = wrapMade;
             if (wrapMade && v && v->getType()->isPointerTy() &&
                 !disposeStack_.empty()) {
-                llvm::AllocaInst* eslot = entryAlloca(v->getType());
+                // fix #9880 (§7.5, §28.3.11, v0.360): a null-initialised entry
+                // slot (#2733), so the disposal entry this registers is a no-op
+                // on a path that never reached the store below, such as the
+                // skipped suffix of a null-receiver `?.` call.
+                llvm::AllocaInst* eslot = entryAllocaNullPtr();
                 builder_.CreateStore(v, eslot);
                 // fix #5292 / §28.3 *Unbound owned temporaries* rule 1, §30.1
                 // (v0.313): the wrapper is disposed at the end of the full
@@ -22020,7 +22026,12 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                   at->declaration->kind == ast::TypeDeclKind::Class) ||
                  isBuiltinExceptionTypeRef(at));
             if (isClassInstance) {
-                llvm::AllocaInst* tslot = entryAlloca(v->getType());
+                // fix #9880 (§7.5, §28.3.11, v0.360): the slot is null-initialised
+                // in the entry block (#2733). The scope-end entry registered below
+                // also runs on the receiver-null edge of a `?.` call, where this
+                // store never ran (§7.5: the skipped suffix's arguments are not
+                // evaluated), so a bare alloca was an undef pointer there.
+                llvm::AllocaInst* tslot = entryAllocaNullPtr();
                 builder_.CreateStore(v, tslot);
                 // fix #5286 / §28.3 *Unbound owned temporaries* + *Deferred-
                 // activation callees*, §30.1 (v0.313): in a state-machine body
