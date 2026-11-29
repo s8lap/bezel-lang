@@ -39,7 +39,8 @@
 //   3. REJECT: combined-form record method body assignment
 //   4. REJECT: cross-instance receiver (`r2.X := 99` from outside)
 //   5. REJECT: compound assignment (`r.X += 99`)
-//   6. REJECT: `Type.X` STATIC-receiver assignment
+//   6. REJECT: `Type.X` assignment through a type name — refused by
+//      §26.5 rule 2 at the name (no static member `X`), not by §9.4
 //   7. REJECT: a CLASS constructor writing to a positional record's
 //      property (the over-broad `inConstructor_` carve-out the BLOCKING
 //      issue named — without the narrow `currentType_ == fs->parent`
@@ -188,12 +189,21 @@ BEZEL_TEST(record_positional_readonly_2309,
     BEZEL_EXPECT_TRUE(hasMsg(r, "auto-generated property `X`"));
 }
 
-// §9.1 / §9.4: assignment through a STATIC receiver (`Type.X := ...`).
-// The receiver-shape coverage is identical to the existing §22.8 readonly
-// check — `checkReadonlyAssignment` resolves the target's member symbol
-// directly, so every receiver shape (`this.f`, `c.f`, `Type.f`, bare
-// `f`) is covered. The check is keyed on `fs->posParam && fs->parent is
-// Record`, so `R.X := 99` reaches the same branch as `r.X := 99`.
+// Assignment through a TYPE NAME (`R.X := ...`) is still rejected, but not
+// by the §9.4 read-only rule: `R.X` names no member to be read-only. §26.5
+// rule 2 (v0.361): "Through a type name ... the chain resolves against the
+// type's nested types, enum constants and static members, declared or
+// inherited", and a positional field's property is an INSTANCE property
+// (§9.1: "Public read-only properties, one per positional field"). The one
+// exemption, "The type-qualified references §27.6 forms over an instance
+// property ... are formations, not such accesses", produces the getter and
+// never an assignable place (§27.6: "setter references are not
+// supported"). So the write is refused at the name, before any readonly
+// check is reached (fix #9870, the gate-2 fix-forward of v0.361). The
+// §9.1/§9.4 read-only rule itself stays pinned by every other reject row in
+// this file, all through a VALUE receiver: `r.X :=`, `r.Y :=`, the
+// combined-form method body, `r2.X :=`, `r.X +=`, the class constructor,
+// `r.X++` and `ref r.X`.
 BEZEL_TEST(record_positional_readonly_2309,
            static_receiver_assignment_rejected_spec_9_1_issue_2309) {
     auto r = parseSemaAll(
@@ -205,7 +215,9 @@ BEZEL_TEST(record_positional_readonly_2309,
         "  end Main; "
         "end Program;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasMsg(r, "auto-generated property `X`"));
+    BEZEL_EXPECT_TRUE(hasMsg(r, "cannot write to `R.X`"));
+    BEZEL_EXPECT_TRUE(hasMsg(
+        r, "through a type name only static members are accessed"));
 }
 
 // BLOCKING (over-broad construction-window guard): a class C's
