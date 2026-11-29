@@ -16121,9 +16121,43 @@ private:
     // `emitEnumeratorClassSwitch`.
     // `getEnumDecl` is the caller's AST face of `getEnumSym` (null when it has
     // none, e.g. imported).
+    //
+    // fix #9908 (stdlib §5, spec §29.2, §29.11, v0.360): an OPEN set (a
+    // dispatched or bodiless `GetEnumerator`, or a return naming no class)
+    // cannot list a class this module never sees (a downstream subclass or
+    // implementation), so `info->checked` tells the caller to test the object
+    // against every arm at run time, even a single one, and never to drive
+    // an unlisted object as a listed class. `info->roots` are the maximal
+    // enumerator classes (abstract ones included) whose own or inherited
+    // `MoveNext` and `Current` an instance of any subclass can be driven
+    // through, by virtual dispatch where the member is virtual (an `x is R`
+    // test picks the root); an object of no arm and no root traps
+    // (`emitEnumeratorTrap`).
+    struct EnumCandidateInfo {
+        bool checked = false;
+        std::vector<const sema::TypeSymbol*> roots;
+        const sema::TypeSymbol* representative = nullptr;
+    };
     std::vector<const sema::TypeSymbol*> possibleEnumeratorClasses(
         const sema::MethodSymbol* getEnumSym, const ast::MethodDecl* getEnumDecl,
-        const sema::TypeSymbol* srcTs, llvm::Type* elemTy);
+        const sema::TypeSymbol* srcTs, llvm::Type* elemTy,
+        EnumCandidateInfo* info = nullptr);
+    // fix #9908: one callee of an enumerator arm: a direct function, or (for
+    // a virtual member reached through a root) the object's own vtable slot.
+    struct EnumArmCallee {
+        llvm::Function* fn = nullptr;
+        llvm::FunctionType* ty = nullptr;
+        unsigned slot = 0;
+        bool ok() const { return fn || ty; }
+    };
+    // fix #9908: the `MoveNext` and `Current` callees an instance of any
+    // subclass of `root` is driven through; false when either is missing.
+    bool enumeratorRootCallees(const sema::TypeSymbol* root, llvm::Type* elemTy,
+                               EnumArmCallee& moveNext, EnumArmCallee& current);
+    llvm::Value* emitEnumArmCall(llvm::IRBuilder<>& b, const EnumArmCallee& c,
+                                 llvm::Value* obj);
+    // fix #9908: the run-time fatal for an enumerator object of no arm.
+    void emitEnumeratorTrap(llvm::IRBuilder<>& b);
     // fix #9858: the `Current` getter function of enumerator class `cls`
     // (method, local property accessor, or imported `$propget` stub).
     llvm::Function* enumeratorCurrentFn(const sema::TypeSymbol* cls);
@@ -16139,10 +16173,14 @@ private:
     // fix #9858: branch on the exact class of the class instance `obj` (its
     // type descriptor, vtable slot 0) to one block per entry of `arms`; an
     // object of no listed class takes `defaultBB`.
+    // fix #9908: then one block per entry of `roots` for an object that IS
+    // one (a descriptor walk, `x is R`), before `defaultBB`.
     void emitEnumeratorClassSwitch(llvm::IRBuilder<>& b, llvm::Value* obj,
                                    const std::vector<const sema::TypeSymbol*>& arms,
                                    const std::vector<llvm::BasicBlock*>& armBBs,
-                                   llvm::BasicBlock* defaultBB);
+                                   llvm::BasicBlock* defaultBB,
+                                   const std::vector<const sema::TypeSymbol*>* roots = nullptr,
+                                   const std::vector<llvm::BasicBlock*>* rootBBs = nullptr);
 
     // §29.2 (#552): generate (or reuse) a standalone thunk function for an
     // expression-form property getter (`property P: T => expr` or

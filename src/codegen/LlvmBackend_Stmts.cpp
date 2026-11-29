@@ -14327,6 +14327,10 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // the returned object can be (`possibleEnumeratorClasses`), told apart at
     // run time below; empty when `enumTs` is exact.
     std::vector<const sema::TypeSymbol*> mcArms;
+    // fix #9908: an open set, checked at run time whatever its size, with
+    // `mcRoots` behind its arms and a trap behind those.
+    bool mcChecked = false;
+    std::vector<const sema::TypeSymbol*> mcRoots;
 
     // If null (builtin IEnumerator<T>), search for a user class that
     // implements it by checking all compiled TypeSymbols.
@@ -14366,11 +14370,19 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         if (!enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
             candElemTy = lowerTypeRef(enumTyRef->genericArgs[0]);
         std::vector<const sema::TypeSymbol*> cands;
+        EnumCandidateInfo candInfo;
         if (!structurallyIsEnumerator(ts))
             cands = possibleEnumeratorClasses(getEnumSym, getEnumDecl, ts,
-                                              candElemTy);
+                                              candElemTy, &candInfo);
         if (structurallyIsEnumerator(ts)) {
             enumTs = const_cast<sema::TypeSymbol*>(ts);
+        } else if (candInfo.checked && candInfo.representative) {
+            // fix #9908 (stdlib §5, spec §29.2, v0.360): `enumTs` only names
+            // the loop's shape; every object is tested at run time.
+            enumTs = const_cast<sema::TypeSymbol*>(candInfo.representative);
+            mcArms = std::move(cands);
+            mcRoots = std::move(candInfo.roots);
+            mcChecked = true;
         } else if (!cands.empty()) {
             // fix #9858: every class the returned object can be.
             enumTs = const_cast<sema::TypeSymbol*>(cands[0]);
@@ -14441,12 +14453,46 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
                 findMethodByName(arm, "Current"), nullptr};
         if (!a.current) a.currentProp = classPropertyByName(arm, "Current");
         if (!a.moveNext || (!a.current && !a.currentProp)) {
-            mcArmSyms.clear();  // a candidate this loop cannot call: one class
-            break;
+            // fix #9908: a candidate this loop cannot call traps rather than
+            // being driven as another class (was: "one class", `mcArms[0]`).
+            mcChecked = true;
+            continue;
         }
         mcArmSyms.push_back(a);
     }
-    if (mcArmSyms.empty()) mcArms.clear();
+    mcArms.clear();
+    for (const McArm& a : mcArmSyms) mcArms.push_back(a.cls);
+    // fix #9908: each root's `MoveNext` (dispatched by `emitMethodCall`) and
+    // `Current` (a method, a virtual property's slot, or the root's own
+    // getter, which no subclass can replace).
+    struct McRoot {
+        sema::TypeSymbol* cls;
+        sema::MethodSymbol* moveNext;
+        sema::MethodSymbol* current;
+        sema::PropertySymbol* currentProp;
+        EnumArmCallee slotCurrent;
+    };
+    std::vector<McRoot> mcRootSyms;
+    for (const sema::TypeSymbol* root : mcRoots) {
+        McRoot r{const_cast<sema::TypeSymbol*>(root),
+                 findMethodByName(root, "MoveNext"),
+                 findMethodByName(root, "Current"), nullptr, {}};
+        if (!r.current) r.currentProp = classPropertyByName(root, "Current");
+        if (!r.moveNext || (!r.current && !r.currentProp)) continue;
+        if (r.currentProp) {
+            auto it = propGetSlot_.find(r.currentProp);
+            llvm::Type* rootElemTy =
+                (!enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
+                    ? lowerTypeRef(enumTyRef->genericArgs[0]) : nullptr;
+            if (it != propGetSlot_.end() && rootElemTy) {
+                r.slotCurrent.slot = it->second;
+                r.slotCurrent.ty =
+                    llvm::FunctionType::get(rootElemTy, {ptrTy()}, false);
+            }
+        }
+        mcRootSyms.push_back(r);
+    }
+    const bool mcSwitch = !mcArmSyms.empty() || mcChecked;
 
     // Evaluate the iterable to get the source object pointer.
     llvm::Value* srcPtr = lowerExpr(*fs.iterable);
@@ -14612,7 +14658,8 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         for (const sema::TypeSymbol* cur = ts; cur; cur = classBaseOf(cur)) {
             if (cur == enumTs) { enumIsTsOrBase = true; break; }
             // fix #9858: any candidate class counts.
-            if (std::find(mcArms.begin(), mcArms.end(), cur) != mcArms.end()) {
+            if (std::find(mcArms.begin(), mcArms.end(), cur) != mcArms.end() ||
+                std::find(mcRoots.begin(), mcRoots.end(), cur) != mcRoots.end()) {
                 enumIsTsOrBase = true;
                 break;
             }
@@ -14623,7 +14670,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // dispatches through the object's own vtable (the class arm of
     // `iterEnumOrClassDispose`), so it is registered whatever `enumTs` has.
     const bool enumHasDisposer =
-        !mcArms.empty() || disposerFns_.count(enumTs) != 0;
+        mcSwitch || disposerFns_.count(enumTs) != 0;
     // Whether the SOURCE and the ENUMERATOR are the same OBJECT is a question
     // about the VALUE, and it is answered ONCE here, at runtime, as
     // `enumPtr == srcPtr` (#2384's compare, whose argument is unchanged by
@@ -14907,22 +14954,34 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             directIn.push_back({directMoved, builder_.GetInsertBlock()});
             builder_.CreateBr(mergeBB);
         };
-        if (mcArmSyms.empty()) {
+        if (!mcSwitch) {
             emitDirectMoveNext(moveNextSym);
         } else {
-            std::vector<llvm::BasicBlock*> armBBs;
+            std::vector<llvm::BasicBlock*> armBBs, rootBBs;
             for (std::size_t i = 0; i < mcArmSyms.size(); ++i)
                 armBBs.push_back(
                     llvm::BasicBlock::Create(llvm_, "ien.mnarm", currentFn_));
+            for (std::size_t k = 0; k < mcRootSyms.size(); ++k)
+                rootBBs.push_back(
+                    llvm::BasicBlock::Create(llvm_, "ien.mnroot", currentFn_));
+            std::vector<const sema::TypeSymbol*> rootCls;
+            for (const McRoot& r : mcRootSyms) rootCls.push_back(r.cls);
             auto* defBB =
                 llvm::BasicBlock::Create(llvm_, "ien.mnarmdefault", currentFn_);
-            emitEnumeratorClassSwitch(builder_, enumObj, mcArms, armBBs, defBB);
+            emitEnumeratorClassSwitch(builder_, enumObj, mcArms, armBBs, defBB,
+                                      &rootCls, &rootBBs);
             for (std::size_t i = 0; i < mcArmSyms.size(); ++i) {
                 builder_.SetInsertPoint(armBBs[i]);
                 emitDirectMoveNext(mcArmSyms[i].moveNext);
             }
+            // fix #9908: the root's `MoveNext`, dispatched virtually.
+            for (std::size_t k = 0; k < mcRootSyms.size(); ++k) {
+                builder_.SetInsertPoint(rootBBs[k]);
+                emitDirectMoveNext(mcRootSyms[k].moveNext);
+            }
+            // fix #9908: an object of no arm and no root (was: arm 0).
             builder_.SetInsertPoint(defBB);
-            emitDirectMoveNext(mcArmSyms[0].moveNext);
+            emitEnumeratorTrap(builder_);
         }
 
         builder_.SetInsertPoint(mergeBB);
@@ -15117,7 +15176,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             builder_.CreateBr(contBB);
 
             builder_.SetInsertPoint(directBB);
-            if (mcArmSyms.empty()) {
+            if (!mcSwitch) {
                 emitDirectCurrent(enumObj2);
                 builder_.CreateBr(contBB);
             } else {
@@ -15131,20 +15190,45 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
                 for (std::size_t i = 0; i < mcArmSyms.size(); ++i)
                     armBBs.push_back(
                         llvm::BasicBlock::Create(llvm_, "ien.curarm", currentFn_));
+                std::vector<llvm::BasicBlock*> rootBBs;
+                for (std::size_t k = 0; k < mcRootSyms.size(); ++k)
+                    rootBBs.push_back(
+                        llvm::BasicBlock::Create(llvm_, "ien.curroot", currentFn_));
+                std::vector<const sema::TypeSymbol*> rootCls;
+                for (const McRoot& r : mcRootSyms) rootCls.push_back(r.cls);
                 auto* defBB = llvm::BasicBlock::Create(llvm_, "ien.curarmdefault",
                                                        currentFn_);
                 emitEnumeratorClassSwitch(builder_, enumObj2, mcArms, armBBs,
-                                          defBB);
-                for (std::size_t i = 0; i <= mcArmSyms.size(); ++i) {
-                    const McArm& a = mcArmSyms[i < mcArmSyms.size() ? i : 0];
-                    builder_.SetInsertPoint(i < mcArmSyms.size() ? armBBs[i]
-                                                                 : defBB);
+                                          defBB, &rootCls, &rootBBs);
+                for (std::size_t i = 0; i < mcArmSyms.size(); ++i) {
+                    const McArm& a = mcArmSyms[i];
+                    builder_.SetInsertPoint(armBBs[i]);
                     enumTs = a.cls;
                     currentSym = a.current;
                     currentPropSym = a.currentProp;
                     emitDirectCurrent(enumObj2);
                     builder_.CreateBr(contBB);
                 }
+                // fix #9908: the root's `Current`: a method or a non-virtual
+                // getter through `emitDirectCurrent`, a virtual property
+                // through the object's own vtable slot.
+                for (std::size_t k = 0; k < mcRootSyms.size(); ++k) {
+                    const McRoot& r = mcRootSyms[k];
+                    builder_.SetInsertPoint(rootBBs[k]);
+                    if (r.slotCurrent.ok()) {
+                        storeCurrent(emitEnumArmCall(builder_, r.slotCurrent,
+                                                     enumObj2));
+                        emitPendingCheck();
+                    } else {
+                        enumTs = r.cls;
+                        currentSym = r.current;
+                        currentPropSym = r.currentProp;
+                        emitDirectCurrent(enumObj2);
+                    }
+                    builder_.CreateBr(contBB);
+                }
+                builder_.SetInsertPoint(defBB);
+                emitEnumeratorTrap(builder_);
                 enumTs = saveTs;
                 currentSym = saveCur;
                 currentPropSym = saveProp;
