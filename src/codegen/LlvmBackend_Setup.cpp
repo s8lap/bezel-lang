@@ -33768,6 +33768,9 @@ bool Emitter::isBaseExceptionToStringCall(const ast::Expr* e) const {
 // reads the cell's CURRENT content. Excluding it kept the #4198 transfer:
 // `return t;` handed the frame's reference over and erased the scope's
 // deferred release, so every exit lowered after it leaked the string.
+//
+// fix #9792 (§27.5, §28.9, v0.360): a local the escape walk kept releasable
+// (a same-scope lambda that only writes it) too; see the body.
 bool Emitter::capturedStringReturnedOwned(const void* declNode) const {
     if (!declNode || currentFn_ != stringReleaseEligibleFn_ ||
         currentFn_ != cellFreeEligibleFn_ ||
@@ -33779,11 +33782,13 @@ bool Emitter::capturedStringReturnedOwned(const void* declNode) const {
     if (!stringLocalCandidates_.count(declNode) &&
         !stringBorrowAll_.count(declNode))
         return false;
-    // A non-escaping local is the eligible-set paths' (#9712); this is the
-    // CAPTURED one, which the walk reads as an escape.
-    if (stringReleaseEligible_.count(declNode) ||
-        stringBorrowRetainEligible_.count(declNode))
-        return false;
+    // fix #9792 (§27.5, §28.9, v0.360): a local the escape walk kept
+    // releasable is admitted too - a lambda that only WRITES it is not an
+    // escape (#1997), so it keeps its scope-end `stringRelease`. That entry
+    // releases the pre-boxing slot on an exit lowered before the capture
+    // site, and nothing once the capture rebinds it onto the cell holder
+    // (#9773); the deferred release this registers from the capture site on
+    // gives the cell's current content back, so each exit releases it once.
     LocalDeclInitView view =
         localDeclInitView(static_cast<const ast::Node*>(declNode));
     if (!view.init || view.isUsing) return false;
