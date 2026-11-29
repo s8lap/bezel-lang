@@ -243,7 +243,10 @@ def tm_grammar(reserved, contextual):
                               '3': {'name': 'entity.name.function.operator.bezel'},
                               '4': {'name': 'entity.name.function.bezel'}}},
             ]},
-            'end-label': {'match': r'\b(end)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?=;)',
+            # spec §1.6: `end NAME;` labels a named construct; a keyword label
+            # (`end destructor;`, `end if;`) is left to #keywords, so it is
+            # coloured as the keyword that opened the block
+            'end-label': {'match': r'\b(end)\s+(?!(?:' + words(reserved) + r')\b)([A-Za-z_][A-Za-z0-9_]*)\s*(?=;)',
                           'captures': {'1': {'name': 'keyword.control.bezel'},
                                        '2': {'name': 'entity.name.label.bezel'}}},
             'contextual': {'patterns': tm_contextual(reserved, contextual)},

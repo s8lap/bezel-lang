@@ -8,7 +8,7 @@
 <tspan x="16" y="108"></tspan>
 <tspan x="16" y="128">  <tspan fill="#ff7b72">destructor</tspan></tspan>
 <tspan x="16" y="148">    <tspan fill="#d2a8ff">Console</tspan>.<tspan fill="#d2a8ff">WriteLine</tspan>(<tspan fill="#a5d6ff">$"</tspan><tspan fill="#a5d6ff">{</tspan>name<tspan fill="#a5d6ff">}</tspan><tspan fill="#a5d6ff"> closed</tspan><tspan fill="#a5d6ff">"</tspan>);</tspan>
-<tspan x="16" y="168">  <tspan fill="#ff7b72">end</tspan> <tspan fill="#d2a8ff">destructor</tspan>;</tspan>
+<tspan x="16" y="168">  <tspan fill="#ff7b72">end</tspan> <tspan fill="#ff7b72">destructor</tspan>;</tspan>
 <tspan x="16" y="188"><tspan fill="#ff7b72">end</tspan> <tspan fill="#d2a8ff">Connection</tspan>;</tspan>
 <tspan x="16" y="208"></tspan>
 <tspan x="16" y="228"><tspan fill="#ff7b72">public</tspan> <tspan fill="#ff7b72">choice</tspan> <tspan fill="#d2a8ff">Response</tspan></tspan>

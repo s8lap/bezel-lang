@@ -5,6 +5,13 @@
 // that must not be inside a string or comment (a rule that leaks a string). The positions are
 // spec Appendix B.2's, with the Appendix A production each comes from.
 module.exports = [
+  // an `end` label (spec §1.6): a keyword label is coloured as the keyword that opened the
+  // block, a named construct's label as a name
+  'destructor\n  Close();\nend «destructor»;',
+  'constructor()\nend «constructor»;',
+  'if ok then Run(); end «if»;',
+  'end ‹Connection›;',
+  'end ‹Main›;',
   // of: the scrutinee/arm delimiter of a `case` (A.6 CaseStmt, A.7 CaseExpr)
   'case x «of»',
   'var y := (case f(z) «of» 1 => 2, _ => 3);',

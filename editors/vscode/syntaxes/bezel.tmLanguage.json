@@ -230,7 +230,7 @@
       ]
     },
     "end-label": {
-      "match": "\\b(end)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=;)",
+      "match": "\\b(end)\\s+(?!(?:constructor|destructor|extension|interface|invariant|protected|abstract|continue|internal|override|property|readonly|requires|decimal|default|ensures|finally|private|virtual|choice|closed|double|extern|import|lambda|method|module|nameof|public|record|return|sealed|static|string|typeof|ushort|async|await|break|catch|class|const|false|float|owned|sbyte|short|throw|ulong|using|where|while|yield|base|bool|byte|case|char|elif|else|enum|long|move|null|then|this|true|type|uint|when|with|and|end|for|int|mod|new|not|out|ref|try|var|as|do|if|in|is|or)\\b)([A-Za-z_][A-Za-z0-9_]*)\\s*(?=;)",
       "captures": {
         "1": {
           "name": "keyword.control.bezel"
