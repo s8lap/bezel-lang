@@ -2799,6 +2799,10 @@ void* bz_binder_read_poly_discriminator(void* derp) {
     }
     // Read field name (should be "$type").
     void* keyStr = bz_binder_read_bz_string(d);
+    // fix #8585: a truncated name has already raised (bz_binder_read_bz_string,
+    // #2403); a second raise would overwrite the pending-exception slot and
+    // orphan (leak) the first -- the #2427 / #2432 shape on the binary path.
+    if (!keyStr && bz_exc) return nullptr;
     if (!keyStr) {
         bz_ser_throw("Polymorphic deserialize: missing field name (§9.8)", nullptr);
         return nullptr;
@@ -2817,6 +2821,7 @@ void* bz_binder_read_poly_discriminator(void* derp) {
     }
     // Read discriminator string value.
     void* disc = bz_binder_read_bz_string(d);
+    if (!disc && bz_exc) return nullptr;  // fix #8585: already raised
     if (!disc) {
         bz_ser_throw("Polymorphic deserialize: failed to read \"$type\" binary value (§9.8)", nullptr);
         return nullptr;
@@ -2979,6 +2984,7 @@ void* bz_binder_read_case_discriminator(void* derp) {
         return nullptr;
     }
     void* keyStr = bz_binder_read_bz_string(d);
+    if (!keyStr && bz_exc) return nullptr;  // fix #8585: already raised
     if (!keyStr) {
         bz_ser_throw("Choice deserialize: missing field name (§9.8)", nullptr);
         return nullptr;
@@ -2996,6 +3002,7 @@ void* bz_binder_read_case_discriminator(void* derp) {
         return nullptr;
     }
     void* disc = bz_binder_read_bz_string(d);
+    if (!disc && bz_exc) return nullptr;  // fix #8585: already raised
     if (!disc) {
         bz_ser_throw("Choice deserialize: failed to read \"$case\" binary value (§9.8)",
                      nullptr);

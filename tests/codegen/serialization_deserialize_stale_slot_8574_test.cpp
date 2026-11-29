@@ -50,11 +50,11 @@
 // driven at least 200 times, so a one-allocation leak cannot hide under a
 // one-shot repro.
 //
-// Two PRE-EXISTING leaks on the exception path are NOT this issue and are
-// kept out of the rows that would otherwise trip them: #8585 (a truncated
-// binary choice / polymorphic payload leaks the exception object) and #8586
-// (a truncated binary `Shared<T>` component leaks the box). The rows say
-// where they steer around them.
+// A PRE-EXISTING leak on the exception path is NOT this issue and is kept
+// out of the row that would otherwise trip it: #8586 (a truncated binary
+// `Shared<T>` component leaks the box). The row says where it steers around
+// it. (#8585, a truncated binary choice / polymorphic payload leaking the
+// exception object, is fixed: its rows below now sweep every cut.)
 //
 // BinarySerializer/BinaryDeserializer and JsonSerializer/JsonDeserializer
 // live in System.Serialization (stdlib §2.15) and are NOT auto-imported.
@@ -146,8 +146,8 @@ const char* kHead = "module M; import System.Serialization;\n";
 // it raises; the whole payload round-trips. The program checks both counts
 // itself and prints two booleans.
 //
-// `skipLo..skipHi` (inclusive) are cuts replaced by cut 0 — used only to
-// steer around the pre-existing leaks #8585 / #8586 named in the header.
+// `skipLo..skipHi` (inclusive) are cuts replaced by cut 0 — for steering
+// around a known pre-existing leak; no row needs it since #8585 was fixed.
 // Each cut is driven 2 * (n + 1) * rounds times on each side of the pair;
 // every row picks `rounds` so that is at least 200.
 std::string callLoopEveryPair(const Shape& sh, const char* format, int rounds,
@@ -535,16 +535,16 @@ BEZEL_TEST(codegen_serialization_deserialize_stale_slot_8574,
 }
 
 // A choice: the `$case` discriminator slot and the payload field-name slot.
-// Cuts 4..20 are replaced by cut 0: they trip the pre-existing exception
-// leak #8585, which is not this defect.
+// Swept whole since #8585 (the exception leak at cuts inside the `$case`
+// region) was fixed.
 BEZEL_TEST(codegen_serialization_deserialize_stale_slot_8574,
            choice_every_ordered_pair_of_cuts_binary_spec_9_8_v0357) {
-    expectClean(runAotChecked(callLoopEveryPair(kChoice, "Binary", 2, 4, 20)),
+    expectClean(runAotChecked(callLoopEveryPair(kChoice, "Binary", 2)),
                 "True\nTrue\n");
 }
 
-// A polymorphic owned component: the `$type` discriminator slot. JSON is
-// swept whole; in binary, cuts 13..31 are replaced by cut 0 (#8585 again).
+// A polymorphic owned component: the `$type` discriminator slot. Both
+// formats are swept whole (#8585, the binary `$type`-region leak, is fixed).
 BEZEL_TEST(codegen_serialization_deserialize_stale_slot_8574,
            polymorphic_component_every_ordered_pair_of_cuts_json_spec_9_8_v0357) {
     expectClean(runAotChecked(callLoopEveryPair(kPolymorphic, "Json", 2)),
@@ -554,7 +554,7 @@ BEZEL_TEST(codegen_serialization_deserialize_stale_slot_8574,
 BEZEL_TEST(codegen_serialization_deserialize_stale_slot_8574,
            polymorphic_component_every_ordered_pair_of_cuts_binary_spec_9_8_v0357) {
     expectClean(
-        runAotChecked(callLoopEveryPair(kPolymorphic, "Binary", 2, 13, 31)),
+        runAotChecked(callLoopEveryPair(kPolymorphic, "Binary", 2)),
         "True\nTrue\n");
 }
 
