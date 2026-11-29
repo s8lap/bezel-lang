@@ -34517,9 +34517,12 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             auto* lsym = ctx_.makeSymbol<LocalSymbol>();
             lsym->name = fs->varName;
             lsym->decl = fs;
-            if (fs->varType) {
-                lsym->declType = ctx_.resolvedType(*fs->varType);
-            } else if (auto* range =
+            // fix #9924 (§21.4, v0.360): an annotation is checked against the
+            // INFERRED element type below, so the element is inferred even
+            // when an annotation is present.
+            TypeRef* forAnnot =
+                fs->varType ? ctx_.resolvedType(*fs->varType) : nullptr;
+            if (auto* range =
                            dynamic_cast<const ast::RangeExpr*>(
                                fs->iterable.get())) {
                 if (range->lo)
@@ -34686,6 +34689,18 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         lsym->declType = ctx_.exprType(*cl->elements[0]);
                     }
                 }
+            }
+            if (forAnnot) {
+                // §21.4 (v0.360): "An optional type annotation must match or
+                // be implicitly convertible from the source's element type."
+                // Conservative: an unresolved element type is not judged.
+                if (lsym->declType && !typeRefEqual(lsym->declType, forAnnot))
+                    checkAssignable(
+                        lsym->declType, forAnnot, fs->span.begin,
+                        "the `for` loop variable annotation (\xC2\xA7""21.4: "
+                        "must match or be implicitly convertible from the "
+                        "source's element type)");
+                lsym->declType = forAnnot;
             }
             forScope.names[fs->varName] = lsym;
         }
