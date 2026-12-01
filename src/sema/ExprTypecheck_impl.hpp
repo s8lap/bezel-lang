@@ -5310,6 +5310,22 @@ private:
     void collectHierarchyOverloads(TypeSymbol* start, std::string_view name,
                                    std::vector<MethodSymbol*>& out);
 
+    // fix #10039 (§14.2 *Interface conformance*, §22.6, v0.361): the §22.6
+    // candidate set of a call whose RECEIVER is a bare type parameter is the
+    // UNION of the same-name members of EVERY bound the parameter's
+    // constraints establish (§14.2: "Inside the generic body, T's surface
+    // includes IFoo's members" — for EVERY bound). Two members that are THE
+    // SAME overload (§22.6's identity) are ONE member of the surface and are
+    // merged; two that agree on the identity but disagree on the declared
+    // result are both kept, and §22.6's ambiguity rule reports them.
+    // `callee` is the call's callee expression (the `.` spelling's member
+    // access or the `?.` spelling's null-conditional member — §7.5 rule 2
+    // resolves `x?.M` as `x.M` does). A receiver that is not a bare type
+    // parameter adds nothing.
+    void collectConstraintBoundOverloads(const ast::Expr* callee,
+                                         std::string_view memberName,
+                                         std::vector<MethodSymbol*>& out);
+
     // §27.6 (issue #4978, v0.307): target-typed overload selection for a
     // bare method reference. When a method reference is formed against a
     // target function type, the compiler selects the overload whose signature

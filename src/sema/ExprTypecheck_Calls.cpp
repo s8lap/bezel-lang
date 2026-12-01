@@ -5013,6 +5013,42 @@ std::string methodSignatureString(std::string_view name,
     return s;
 }
 
+// fix #10039 (§22.6 *Overloading*, §14.2 *Interface conformance*, v0.361):
+// §22.6's overload IDENTITY — "Overload resolution considers number, types,
+// the `ref`/`out` modifiers, and the number of type parameters a method
+// declares of its own — overloads differing in any of these are
+// distinguishable".
+//
+// Two members that agree on all of those are THE SAME overload, whatever type
+// declares them: a call sees ONE `Get(n: int)`, not two. The parameter types
+// are compared through `typeRefEqual` (the resolver's own exact type
+// equality), the modifiers through the parameter's own, and the declared
+// type-parameter count through the symbol's own list.
+//
+// The formal types are read AST-first and symbol-second, exactly as
+// `resolveMethodOverload`'s ranking reads them, so a local candidate and an
+// imported one are compared on the same terms.
+static bool sameOverloadIdentity(const MethodSymbol& a, const MethodSymbol& b,
+                                 SemaContext& ctx) {
+    const std::size_t na = sema::formalParamCount(a);
+    if (na != sema::formalParamCount(b)) return false;
+    if (a.genericParams.size() != b.genericParams.size()) return false;
+    for (std::size_t i = 0; i < na; ++i) {
+        if (sema::formalParamModifier(a, i) !=
+            sema::formalParamModifier(b, i))
+            return false;
+        const ast::Type* ad = sema::formalParamDeclType(a, i);
+        const ast::Type* bd = sema::formalParamDeclType(b, i);
+        const TypeRef* at = ad ? ctx.resolvedType(*ad)
+                                : sema::formalParamResolvedType(a, i);
+        const TypeRef* bt = bd ? ctx.resolvedType(*bd)
+                                : sema::formalParamResolvedType(b, i);
+        if (!at || !bt) return false;
+        if (!typeRefEqual(at, bt)) return false;
+    }
+    return true;
+}
+
 // §22.4 / §14.5 / #1303 / #2280: true when `t` still references one of the
 // method's own type parameters — a bare `T` (or `T?`), a `T` nested inside a
 // constructed generic's arguments (`Pair<T, U>`), or an inline-array element
@@ -6333,6 +6369,110 @@ const TypeRef* ExprTC::formalTypeAtReceiver(const TypeRef* pt,
     return cs.empty() ? sub : substituteReturnType(sub, cs);
 }
 
+// fix #10039 (§14.2 *Interface conformance*, §22.6 *Overloading*, v0.361):
+// the §22.6 CANDIDATE SET of a call whose RECEIVER is a bare type parameter
+// is the UNION of the same-name members of EVERY bound the parameter's
+// constraints establish.
+//
+// THE DEFECT (#10039). The §14.2 member-surface walk
+// (`resolveMemberAccess`'s constraint walk) stopped at the FIRST bound that
+// declared the name, so the receiver's surface was that one bound's members
+// and the overload set was that one bound's overloads. With `where T: IA, IB`
+// where IA declares `Get(n: int): int` and IB declares `Get(s: string):
+// string`, the call `e.Get("x")` was ranked against `IA.Get(n: int)` alone
+// and refused ("the argument `n` to call to `Get` has a type that is not
+// implicitly convertible to the target type (§5.1)"), while `e.Get(1)` was
+// admitted.
+//
+// THE RULE. §14.2: "`where T: IFoo` admits exactly the substitutions for which
+// T conforms to `IFoo` per the rule above. Inside the generic body, T's
+// surface includes IFoo's members, regardless of which conformance category T
+// belongs to." — for EVERY bound, so `where T: IA, IB` puts IA's members AND
+// IB's members on T's surface. The candidate set is therefore the union, and
+// §22.6's ordinary resolution runs over it: "Applicability over the
+// (substituted) signatures" then "Exact-match ranking over the applicable
+// candidates". The `?.` spelling answers the same question (§7.5 rule 2:
+// "`x?.M` resolves `M` as `x.M` does"), so it is answered by the same walk.
+//
+// THE MERGE. Two members that are THE SAME overload (§22.6's identity: number,
+// types, the `ref`/`out` modifiers, the member's own type-parameter count) are
+// ONE member of the surface — the call sees one `Get(n: int)`, not two — so
+// the second is dropped. That is what keeps `where T: IA, IB` with the SAME
+// `Get(n: int): int` declared by both bounds working: at every substitution
+// T has ONE such member, and the body sees one.
+//
+// Two members that agree on the identity but DISAGREE on the declared RESULT
+// type are two members whose results the call cannot settle: both are kept,
+// and §22.6's ambiguity rule reports them ("If no candidate is
+// unambiguously better ... the call is ambiguous and is a compile error. The
+// compiler reports the error and cites the candidate overloads"). No
+// substitution conforms to both bounds in that case (a type's one member
+// cannot have two result types, §11.2's matching rule), so the body is
+// checked once against a surface it cannot settle.
+//
+// The bounds are walked with `forEachConstraintBound` — the ONE §14.2 walk —
+// so a `where T: U` chain contributes U's bounds too.
+void ExprTC::collectConstraintBoundOverloads(
+    const ast::Expr* callee, std::string_view memberName,
+    std::vector<MethodSymbol*>& out) {
+    // The RECEIVER: the `.` spelling's target, or the `?.` spelling's target
+    // (§7.5 rule 2 — the `?.` spelling names the same member the `.` spelling
+    // names, so the same walk answers both).
+    const ast::Expr* recv = nullptr;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+        recv = ma->target.get();
+    else if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+        recv = nm->target.get();
+    if (!recv) return;
+    const TypeRef* rt = ctx_.exprType(*recv);
+    if (!rt || rt->kind != TypeRef::Kind::Named || rt->declaration ||
+        !rt->genericArgs.empty())
+        return;
+    // The same bare-parameter recognizer `constraintReceiverSubst` uses: a
+    // single-part, non-alias-qualified, in-scope type parameter (a
+    // declaration-less Named ref that is a BUILTIN head — `OwningArray` and
+    // friends — is not one).
+    if (!rt->astNode || !rt->astNode->name ||
+        rt->astNode->name->parts.size() != 1 ||
+        rt->astNode->aliasQualifiedBuiltin)
+        return;
+    const std::string_view paramName = rt->headName();
+    if (!isInScopeTypeParam(paramName)) return;
+    // Every bound contributes its own same-name members — the same treatment
+    // the first bound's own hierarchy gets in `collectHierarchyOverloads`.
+    std::vector<MethodSymbol*> found;
+    forEachConstraintBound(
+        paramName, [&](TypeRef* ctr) -> bool {
+            if (!ctr->declaration) return false;
+            Symbol* m = lookupMember(ctr->declaration, memberName);
+            auto* ms = dynamic_cast<MethodSymbol*>(m);
+            if (!ms) return false;
+            std::vector<MethodSymbol*> group;
+            if (ms->parent)
+                collectHierarchyOverloads(ms->parent, memberName, group);
+            if (group.empty()) group.push_back(ms);
+            for (MethodSymbol* c : group) found.push_back(c);
+            return false;  // EVERY bound contributes — §14.2
+        });
+    for (MethodSymbol* ms : found) {
+        if (std::find(out.begin(), out.end(), ms) != out.end()) continue;
+        bool merged = false;
+        for (MethodSymbol* ex : out) {
+            if (!sameOverloadIdentity(*ex, *ms, ctx_)) continue;
+            // Same overload: one member of the surface — unless the two
+            // disagree on the RESULT, which the call cannot settle (§22.6's
+            // ambiguity rule).
+            const TypeRef* er = sema::methodReturnResolvedType(*ex, ctx_);
+            const TypeRef* mr = sema::methodReturnResolvedType(*ms, ctx_);
+            const bool sameResult =
+                (!er && !mr) || (er && mr && typeRefEqual(er, mr));
+            if (sameResult) { merged = true; break; }
+        }
+        if (merged) continue;
+        out.push_back(ms);
+    }
+}
+
 // §22.6 method-overload resolution; see header for contract.
 MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                                             const ast::CallExpr& ce) {
@@ -6347,6 +6487,15 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     bool extensionFilterOnly = false;
     if (initial->parent) {
         collectHierarchyOverloads(initial->parent, initial->name, overloads);
+        // fix #10039 (§14.2 *Interface conformance*, §22.6, v0.361): a
+        // receiver that is a BARE TYPE PARAMETER has the UNION of every
+        // bound's same-name members on its surface (§14.2: "Inside the
+        // generic body, T's surface includes IFoo's members" — for EVERY
+        // bound), so the candidate set is that union, and §22.6's ordinary
+        // resolution ranks it. A receiver that is not a type parameter adds
+        // nothing (the helper returns without touching `overloads`).
+        collectConstraintBoundOverloads(ce.callee.get(), initial->name,
+                                        overloads);
     } else if (initial->extensionDecl) {
         // fix #6258 / #5987 (§26.5 / §22.6, v0.339): an EXTENSION method has
         // no parent type, so this function used to return the member
