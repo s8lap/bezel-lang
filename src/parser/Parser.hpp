@@ -90,6 +90,19 @@ private:
     // the body (issue #9955).
     void reportReservedWordBindingName(std::string_view word,
                                        std::string_view slot);
+    // §1.4 / Appendix B.1 (v0.361): REMEMBER a reserved word a name slot
+    // reported as a NAME, so a later use of the same word in expression
+    // position reads the name the declaration introduced instead of cascading
+    // "expected expression" at every use in the body (issues #9955, #9983).
+    //
+    // A keyword that BEGINS AN EXPRESSION FORM OF ITS OWN keeps that reading
+    // and is therefore NOT remembered: A.5's NewExpr (`new Type "(" … ")"`),
+    // A.7's LambdaExpr (`lambda "(" … ")" => …`) and its `async` prefix commit
+    // at the first token, so remembering one of them would steal its reading.
+    // A.7's MarkedTransfer (`owned Identifier`, §28.8.1) is the one such form
+    // the USE site already guards, so `owned` IS remembered and a bare
+    // `owned` reads the name.
+    void rememberReservedWordName(std::string_view word);
     // The companion test for `reportReservedWordBindingName`: is `word` a
     // reserved word the current declaration already reported as a name? Only
     // the words a slot's own MODIFIER branch can swallow are ever recorded,

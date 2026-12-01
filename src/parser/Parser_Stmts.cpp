@@ -306,6 +306,25 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                 "statement, or `using var _ := e;` to hold it anonymously "
                 "until scope end (§21.1, §28.10)");
             lc->name = "_";  // recovery: keep parsing this declaration
+        } else if (current_.kind == TokenKind::Keyword) {
+            // §1.4 / Appendix B.1 (v0.361): a reserved word in the LOCAL
+            // CONST name slot. A.6's `LocalConstDecl ::= "const" Identifier
+            // (":" Type)? ":=" ConstExpr ";"` admits only an Identifier in the
+            // name slot, so the word the author wrote is a reserved word used
+            // as a local const name: report it AT the word, naming the
+            // construct, and consume it — so the type, the initializer and the
+            // ';' that follow still parse and the declaration does not cascade
+            // into "expected ':' after …", "expected expression" and the
+            // follow-on statement errors (issue #9983).
+            //
+            // The name BINDS, so it is remembered for the declaration being
+            // parsed: a later use of the same word in the body reads the name
+            // this declaration introduced instead of cascading "expected
+            // expression" at every use (the #9955 mechanism, issue #9983).
+            reportReservedWordName(current_.text, "a local const");
+            rememberReservedWordName(current_.text);
+            lc->name = current_.text;
+            advance();
         } else if (current_.kind != TokenKind::Identifier) {
             diagnostics_.report(Severity::Error, current_.location,
                                 "expected name in local const declaration");
@@ -391,6 +410,15 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                     std::string("`") + std::string(current_.text) +
                         "` is a reserved keyword and cannot be used as an "
                         "identifier (Appendix B.1); rename it");
+                // §1.4 / Appendix B.1 (v0.361): the declaration's diagnostic is
+                // already the right shape, but the name the declaration
+                // INTRODUCED was not remembered — so a USE of the word in the
+                // body cascaded behind it ("expected expression" at every use,
+                // "expected ';' after return statement"). Remember it, the same
+                // way the A.4 parameter slot (#9955) and the A.7 lambda
+                // parameter slot (#9971) remember theirs: a use of the word
+                // reads the name this declaration introduced (issue #9983).
+                rememberReservedWordName(current_.text);
                 decl->name = current_.text;
                 advance();
             } else {

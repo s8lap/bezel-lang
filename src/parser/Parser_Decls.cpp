@@ -23,6 +23,17 @@ NodePtr stampSpan(NodePtr node, const SourceLocation& start,
     }
     return node;
 }
+
+// §1.4 / Appendix B.1 (v0.361): is the token at a NAME slot a reserved word
+// used as a NAME? `end` is NOT in a slot whose construct is CLOSED by `end`
+// (an enum body, a choice body): there `end` keeps its own reading, so an
+// empty body keeps its own "… requires at least one" diagnostic instead of
+// being read as a constant / case name (issue #9983).
+bool nameSlotIsReservedWord(const Token& tok, bool bodyClosesWithEnd) {
+    if (tok.kind != TokenKind::Keyword) return false;
+    if (bodyClosesWithEnd && tok.text == "end") return false;
+    return true;
+}
 } // namespace
 
 std::unique_ptr<ast::SourceFile> Parser::parseCompilationUnit() {
@@ -217,8 +228,21 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
         // a compile error — `_` is a reserved token, not an Identifier.
         reportDiscardNotDeclarable("type");
     } else if (current_.kind != TokenKind::Identifier) {
-        diagnostics_.report(Severity::Error, current_.location,
-                            "expected type name");
+        // §1.4 / Appendix B.1 (v0.361): a reserved word in the TYPE-NAME
+        // slot. A.2/A.4's type declarations admit only an Identifier in the
+        // name slot, so the word the author wrote is a reserved word used as a
+        // type name: report it AT the word, naming the construct, and consume
+        // it — so the body that follows still parses and the declaration does
+        // not cascade into "expected '{' to open type body" and the follow-on
+        // member errors (issue #9983).
+        if (current_.kind == TokenKind::Keyword) {
+            reportReservedWordName(current_.text, "a type");
+            decl->name = current_.text;
+            advance();
+        } else {
+            diagnostics_.report(Severity::Error, current_.location,
+                                "expected type name");
+        }
     } else {
         decl->name = current_.text;
         advance();
@@ -460,12 +484,24 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
             // §1.3 / §17.13 (v0.244, #3049): every declaration named `_` is
             // a compile error — `_` is a reserved token, not an Identifier.
             reportDiscardNotDeclarable("enum constant");
-        } else if (current_.kind != TokenKind::Identifier) {
+        } else if (current_.kind != TokenKind::Identifier &&
+                   !nameSlotIsReservedWord(current_, /*bodyClosesWithEnd=*/true)) {
             diagnostics_.report(
                 Severity::Error, current_.location,
                 "expected enum constant name (enum body requires at least "
                 "one)");
         } else {
+            // §1.4 / Appendix B.1 (v0.361): a reserved word in the ENUM
+            // CONSTANT name slot. A.3's `EnumConstant ::= Identifier` admits
+            // only an Identifier, so the word the author wrote is a reserved
+            // word used as an enum constant name: report it AT the word,
+            // naming the construct, and consume it — so the ':=' / ';' that
+            // follow still parse and the enum body does not cascade into
+            // "expected ';' after enum constants" and the follow-on member
+            // errors (issue #9983).
+            if (nameSlotIsReservedWord(current_, /*bodyClosesWithEnd=*/true)) {
+                reportReservedWordName(current_.text, "an enum constant");
+            }
             ast::EnumConstant ec;
             ec.loc = current_.location;  // fix #2482: name token's position
             ec.name = current_.text;
@@ -487,11 +523,20 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
                     reportDiscardNotDeclarable("enum constant");
                     break;
                 }
-                if (current_.kind != TokenKind::Identifier) {
+                if (current_.kind != TokenKind::Identifier &&
+                    !nameSlotIsReservedWord(current_,
+                                            /*bodyClosesWithEnd=*/true)) {
                     diagnostics_.report(
                         Severity::Error, current_.location,
                         "expected enum constant name after ','");
                     break;
+                }
+                // §1.4 / Appendix B.1 (v0.361): the same reserved-word name
+                // slot after a ',' — reported at the word and consumed, so the
+                // rest of the constant list still parses (issue #9983).
+                if (nameSlotIsReservedWord(current_,
+                                           /*bodyClosesWithEnd=*/true)) {
+                    reportReservedWordName(current_.text, "an enum constant");
                 }
                 ast::EnumConstant ec2;
                 ec2.loc = current_.location;  // fix #2482
@@ -538,7 +583,9 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
             // §1.3 / §17.13 (v0.244, #3049): every declaration named `_` is
             // a compile error — `_` is a reserved token, not an Identifier.
             reportDiscardNotDeclarable("choice case");
-        } else if (current_.kind != TokenKind::Identifier) {
+        } else if (current_.kind != TokenKind::Identifier &&
+                   !nameSlotIsReservedWord(current_,
+                                           /*bodyClosesWithEnd=*/true)) {
             diagnostics_.report(
                 Severity::Error, current_.location,
                 "expected choice case name (choice body requires at least "
@@ -550,6 +597,20 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
                     // §1.3 / §17.13 (v0.244, #3049): every declaration named `_` is
                     // a compile error — `_` is a reserved token, not an Identifier.
                     reportDiscardNotDeclarable("choice case");
+                } else if (nameSlotIsReservedWord(current_,
+                                                  /*bodyClosesWithEnd=*/true)) {
+                    // §1.4 / Appendix B.1 (v0.361): a reserved word in the
+                    // CHOICE CASE name slot. A.3's `ChoiceCase ::= Identifier
+                    // CasePayload? SerializedClause?` admits only an
+                    // Identifier, so the word the author wrote is a reserved
+                    // word used as a choice case name: report it AT the word,
+                    // naming the construct, and consume it — so the payload
+                    // list and the ';' that follow still parse and the choice
+                    // body does not cascade (issue #9983).
+                    reportReservedWordName(current_.text, "a choice case");
+                    c.loc = current_.location;  // the word's own token
+                    c.name = current_.text;
+                    advance();
                 } else if (current_.kind != TokenKind::Identifier) {
                     diagnostics_.report(
                         Severity::Error, current_.location,
@@ -612,12 +673,21 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
 
     // §1.6 named-construct termination: `end Identifier? ;`. The optional
     // identifier must match the declared name exactly when supplied.
+    //
+    // §1.4 / Appendix B.1 (v0.361): the label is admitted when it EQUALS the
+    // declared name — and the declared name is a reserved word only when the
+    // type-name slot above already reported it (issue #9983). Without this,
+    // `public class out … end out;` would leave the label unread (a reserved
+    // word is not an Identifier) and the one diagnostic the declaration
+    // carries would cascade into "expected ';' after 'end'" and the
+    // follow-on top-level errors.
     if (!consumeKeyword("end")) {
         diagnostics_.report(Severity::Error, current_.location,
                             "expected 'end'");
         return decl;
     }
-    if (current_.kind == TokenKind::Identifier) {
+    if (current_.kind == TokenKind::Identifier ||
+        (current_.kind == TokenKind::Keyword && current_.text == decl->name)) {
         decl->endLabel = current_.text;
         if (!decl->name.empty() && decl->endLabel != decl->name) {
             diagnostics_.report(
@@ -1508,6 +1578,18 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
             // §1.3 / §17.13 (v0.244, #3049): every declaration named `_` is a
             // compile error — `_` is a reserved token, not an Identifier.
             reportDiscardNotDeclarable("property");
+        } else if (current_.kind == TokenKind::Keyword) {
+            // §1.4 / Appendix B.1 (v0.361): a reserved word in the PROPERTY
+            // NAME slot. A.4's `PropertyDecl ::= … Identifier ":" Type …`
+            // admits only an Identifier in the name slot, so the word the
+            // author wrote is a reserved word used as a property name: report
+            // it AT the word, naming the construct, and consume it — so the
+            // ':' and the type that follow still parse and the property does
+            // not cascade into "expected ':' after property name" and the
+            // accessor-block errors behind it (issue #9983).
+            reportReservedWordName(current_.text, "a property");
+            pd->name = current_.text;
+            advance();
         } else if (current_.kind != TokenKind::Identifier) {
             diagnostics_.report(
                 Severity::Error, current_.location,
@@ -1587,7 +1669,16 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
                 }
                 // §1.6 keyword-labelled construct. For a property, the
                 // Identifier after `end` should match the property name.
-                if (current_.kind == TokenKind::Identifier) {
+                //
+                // §1.4 / Appendix B.1 (v0.361): the label is admitted when it
+                // EQUALS the property's name — and the property's name is a
+                // reserved word only when the name slot above already
+                // reported it (issue #9983). Without this, `public property
+                // out: int … end out;` would leave the label unread and the
+                // one diagnostic the property carries would cascade.
+                if (current_.kind == TokenKind::Identifier ||
+                    (current_.kind == TokenKind::Keyword &&
+                     current_.text == pd->name)) {
                     pd->blockEndLabel = current_.text;
                     advance();
                 }
@@ -1880,7 +1971,19 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
     if (hadEqualityClause) {
         field->equality = parseEqualityClause();
     }
-    if (current_.kind != TokenKind::Identifier) {
+    if (current_.kind == TokenKind::Keyword) {
+        // §1.4 / Appendix B.1 (v0.361): a reserved word in the FIELD NAME
+        // slot. A.4's `FieldDecl ::= Visibility … Identifier ":" Type …`
+        // admits only an Identifier in the name slot, so the word the author
+        // wrote is a reserved word used as a field name: report it AT the
+        // word, naming the construct, and consume it — so the ':' and the type
+        // that follow still parse and the member list does not cascade into
+        // "expected member visibility … or member-kind keyword" at every
+        // following member (issue #9983).
+        reportReservedWordName(current_.text, "a field");
+        field->name = current_.text;
+        advance();
+    } else if (current_.kind != TokenKind::Identifier) {
         if (hadEqualityClause) {
             diagnostics_.report(
                 Severity::Error, current_.location,
@@ -1892,9 +1995,10 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
                 "expected field name or member kind keyword");
         }
         return nullptr;
+    } else {
+        field->name = current_.text;
+        advance();
     }
-    field->name = current_.text;
-    advance();
 
     if (!consumePunctuator(":")) {
         diagnostics_.report(Severity::Error, current_.location,
@@ -2020,6 +2124,13 @@ std::unique_ptr<ast::Member> Parser::parseInterfaceMember() {
             // §1.3 / §17.13 (v0.244, #3049): every declaration named `_` is a
             // compile error — `_` is a reserved token, not an Identifier.
             reportDiscardNotDeclarable("property");
+        } else if (current_.kind == TokenKind::Keyword) {
+            // §1.4 / Appendix B.1 (v0.361): a reserved word in the INTERFACE
+            // PROPERTY name slot — the same slot as the class property's,
+            // reached through A.4's IfaceProperty (issue #9983).
+            reportReservedWordName(current_.text, "a property");
+            pd->name = current_.text;
+            advance();
         } else if (current_.kind != TokenKind::Identifier) {
             diagnostics_.report(
                 Severity::Error, current_.location,
@@ -2053,7 +2164,16 @@ std::unique_ptr<ast::Member> Parser::parseInterfaceMember() {
             // Interface properties have no name to label `end` with; plain
             // `end;` is the only valid form (enforced semantically for named
             // properties; indexers have no name per §23.4).
-            if (current_.kind == TokenKind::Identifier &&
+            //
+            // §1.4 / Appendix B.1 (v0.361): the label is admitted when it
+            // EQUALS the property's name — and the property's name is a
+            // reserved word only when the name slot above already reported it
+            // (issue #9983). Without this, `property out: int … end out;`
+            // would leave the label unread and the one diagnostic the
+            // property carries would cascade.
+            if ((current_.kind == TokenKind::Identifier ||
+                 (current_.kind == TokenKind::Keyword &&
+                  current_.text == pd->name)) &&
                 !pd->isIndexer && !pd->name.empty()) {
                 pd->blockEndLabel = current_.text;
                 advance();
@@ -3412,6 +3532,19 @@ std::vector<ast::Param> Parser::parseCasePayloadList() {
             // §1.3 / §17.13 (v0.244, #3049): every declaration named `_` is
             // a compile error — `_` is a reserved token, not an Identifier.
             reportDiscardNotDeclarable("case payload field");
+        } else if (current_.kind == TokenKind::Keyword) {
+            // §1.4 / Appendix B.1 (v0.361): a reserved word in the CASE
+            // PAYLOAD FIELD name slot. A.3's `CaseField ::= "owned"? Identifier
+            // ":" Type …` admits only an Identifier in the name slot, so the
+            // word the author wrote is a reserved word used as a case payload
+            // field name: report it AT the word, naming the construct, and
+            // consume it — so the ':' and the type that follow still parse and
+            // the payload list does not cascade into "expected ':' after case
+            // payload field name" and "expected ')' to close choice case
+            // payload list" (issue #9983).
+            reportReservedWordName(current_.text, "a case payload field");
+            p.name = current_.text;
+            advance();
         } else if (current_.kind != TokenKind::Identifier) {
             diagnostics_.report(Severity::Error, current_.location,
                                 "expected case payload field name");

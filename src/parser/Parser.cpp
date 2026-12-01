@@ -551,6 +551,23 @@ void Parser::reportReservedWordBindingName(std::string_view word,
     reservedWordNames_.push_back(word);
 }
 
+// §1.4 / Appendix B.1 (v0.361): REMEMBER a reserved word a name slot reported
+// as a NAME, so a later use of the same word in expression position reads the
+// name the declaration introduced instead of cascading "expected expression" at
+// every use in the body (issues #9955, #9983).
+//
+// A keyword that BEGINS AN EXPRESSION FORM OF ITS OWN keeps that reading and
+// is therefore NOT remembered: A.5's NewExpr (`new Type "(" … ")"`), A.7's
+// LambdaExpr (`lambda "(" … ")" => …`) and its `async` prefix commit at the
+// first token, so remembering one of them would steal the reading the word
+// has everywhere else. A.7's MarkedTransfer (`owned Identifier`, §28.8.1) is
+// the one such form the USE site already guards (see `isReservedWordName`'s
+// callers), so `owned` IS remembered and a bare `owned` reads the name.
+void Parser::rememberReservedWordName(std::string_view word) {
+    if (word == "new" || word == "lambda" || word == "async") return;
+    reservedWordNames_.push_back(word);
+}
+
 // The companion test for `reportReservedWordBindingName`.
 bool Parser::isReservedWordName(std::string_view word) const {
     for (std::string_view name : reservedWordNames_) {
