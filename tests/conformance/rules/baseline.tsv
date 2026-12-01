@@ -94,6 +94,7 @@ s2_7_1109	pass
 s2_7_1110	pass	
 s2_7_1111	pass	
 s2_7_6208	pass	
+s2_7_9901	pass	
 s2_8_1_0001	pass	
 s2_8_1_0002	pass	
 s2_8_1_0003	pass	
@@ -608,6 +609,7 @@ s7_5_9924	pass
 s7_5_9940	pass	
 s7_5_9941	fail	#4704
 s7_5_9942	fail	#4704
+s7_5_9966	pass	
 s7_6_0001	pass	
 s7_6_0002	pass	
 s7_6_9980	pass	
@@ -926,6 +928,7 @@ s9_7_6908	pass
 s9_7_7650	pass	
 s9_7_7651	pass	
 s9_7_7652	pass	
+s9_7_9911	pass	
 s9_8_0001	pass	
 s9_8_0002	pass	
 s9_8_0003	pass	
@@ -934,6 +937,9 @@ s9_8_0005	pass
 s9_8_0006	pass	
 s9_8_0007	pass	
 s9_8_0008	pass	
+s9_8_9103	pass	
+s9_8_9104	pass	
+s9_8_9105	pass	
 s9_9_0001	pass	
 s9_9_0002	pass	
 s9_9_0003	pass	
@@ -2053,6 +2059,12 @@ s22_3_9981	pass
 s22_3_9982	pass	
 s22_3_9983	pass	
 s22_3_9984	pass	
+s22_3_9992	pass	
+s22_3_9993	pass	
+s22_3_9994	pass	
+s22_3_9995	pass	
+s22_3_9996	pass	
+s22_3_9997	pass	
 s22_4_0001	pass	
 s22_4_0002	pass	
 s22_4_0003	pass	
@@ -2739,6 +2751,12 @@ s27_7_1_0008	pass
 s27_7_1_0009	pass	
 s27_7_1_7101	pass	
 s27_7_1_7102	pass	
+s27_7_1_9934	pass	
+s27_7_1_9935	pass	
+s27_7_1_9936	pass	
+s27_7_1_9937	pass	
+s27_7_1_9938	pass	
+s27_7_1_9939	pass	
 s27_8_0001	pass	
 s27_8_0002	pass	
 s27_8_0003	pass	
@@ -3073,6 +3091,7 @@ s28_3_1_7629	pass
 s28_3_3_7623	pass	
 s28_3_4_7615	pass	
 s28_3_4_7642	pass	
+s28_3_5_9829	pass	
 s28_3_7_7611	pass	
 s28_3_7_7612	pass	
 s28_3_7_7630	pass	
@@ -3125,6 +3144,10 @@ s28_3_8_7641	pass
 s28_3_8_7643	pass	
 s28_3_8_7655	pass	
 s28_3_8_7656	pass	
+s28_3_8_9962	pass	
+s28_3_8_9963	pass	
+s28_3_8_9967	pass	
+s28_3_8_9968	pass	
 s28_3_9_7540	pass	
 s28_3_9_7546	pass	
 s28_3_10_7400	pass	
@@ -3538,6 +3561,9 @@ s28_11_9913	pass
 s28_11_9914	pass	
 s28_11_9916	pass	
 s28_11_9917	pass	
+s28_11_9929	pass	
+s28_11_9930	pass	
+s28_11_9931	pass	
 s28_12_0001	pass	
 s28_12_0002	pass	
 s28_12_0003	fail	divergence
@@ -4407,6 +4433,19 @@ l2_15_0003	pass
 l2_15_0004	pass	
 l2_15_0005	pass	
 l2_15_0039	pass	
+l2_15_9980	pass	
+l2_15_9981	pass	
+l2_15_9982	pass	
+l2_15_9983	pass	
+l2_15_9984	pass	
+l2_15_9985	pass	
+l2_15_9986	pass	
+l2_15_9988	pass	
+l2_15_9989	pass	
+l2_15_9990	pass	
+l2_15_9991	pass	
+l2_15_9998	pass	
+l2_15_9999	pass	
 l2_16_0001	pass	
 l2_16_0002	pass	
 l2_16_0003	pass	
