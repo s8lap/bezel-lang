@@ -10026,7 +10026,8 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                         : coerceReturnToNullableValue(v, annot, uns, false,
                                                       nullptr);
             } else if (isObjectOrInterfaceTarget(annot) && srcElem &&
-                       isBoxableValueType(srcElem)) {
+                       isBoxableValueType(srcElem) &&
+                       lowerTypeRef(srcElem) == src->getAllocatedType()) {
                 // fix #9987 (§5.1 "Reference conversions" / §8.6, v0.361):
                 // "any type to `Object`: reference types (classes including
                 // the heap arrays, interfaces, `string`, function types)
@@ -10039,6 +10040,15 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                 // element's i32 and the body read it as an `Object` pointer:
                 // "System.Object" for every element (the value's own bytes
                 // read as a vtable pointer).
+                //
+                // fix #10016: `srcElem` above is only the receiver's FIRST
+                // generic argument for a non-array source, which for
+                // `Dictionary<K,V>` / `SortedDictionary<K,V>` is the KEY,
+                // not the iterated `DictionaryEntry<K,V>` (§21.4, stdlib
+                // §4.8). The slot's own type is the authority on what is
+                // stored: the arm is taken only when `srcElem` lowers to the
+                // slot's type, and declines (base behaviour) otherwise
+                // instead of boxing the wrong value.
                 //
                 // `boxValue` is the ONE §8.6 boxing helper (the same one
                 // `boxForTarget` ends in), and it mints the box with rc := 1
