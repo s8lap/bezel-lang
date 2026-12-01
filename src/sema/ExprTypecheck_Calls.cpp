@@ -15274,6 +15274,68 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     typeParamGuaranteesFormattable(rty8247->headName()))
                     constraintFormattableToString = true;
             }
+            // fix #9957 (§8.1 / §17.10 / §22.6, stdlib §9.6, v0.361): the
+            // §8.1 universal-surface arity check must NOT judge a receiver
+            // whose type did not resolve.
+            //
+            // §22.6 makes a call that binds no declared form of the member a
+            // compile error, and the §8.1 universal surface is what a
+            // receiver falls back to when NOTHING ELSE supplies the name. But
+            // when the receiver's own type is already erroneous, that
+            // fallback is a guess about a value the compiler does not have:
+            // the arity it reports is the UNIVERSAL surface's arity, not the
+            // receiver's.
+            //
+            // The repro (issue #9957): `for var name in typeof(Day).
+            // EnumNames do name.Equals("mon", ignoreCase := true) end` —
+            // §17.10's `typeof` is not yet implemented (#3819 / #4630), so
+            // `typeof(Day).EnumNames` has no usable type, the loop variable
+            // has none either, and the two-argument `Equals` (stdlib §9.6:
+            // `String.Equals(other: string?, ignoreCase: bool): bool`) fell
+            // back to the universal `Object.Equals` surface (arity 1) and
+            // was reported as "the universal `Object.Equals` member takes 1
+            // argument(s) but the call supplies 2 (§8.1)". TWO diagnostics for
+            // ONE mistake, and the second blamed arity for the first one's
+            // failure — the author of the report read it as their own wrong
+            // call and rewrote a correct one before finding the real cause.
+            //
+            // The rule this block now follows is the one §22.6 already
+            // applies to a receiver with NO type: the check is skipped, since
+            // the caller has already been told. `TypeRef::Kind::Error` is the
+            // "resolution failed; suppress cascade diagnostics" sentinel, and
+            // an expression with no recorded type at all is the same
+            // situation. The FIRST diagnostic — §17.10's "reflection is not
+            // yet implemented: 'typeof'" — is the one that names the cause,
+            // and it stays: the program is still refused, it is simply not
+            // refused twice.
+            //
+            // NARROW BY CONSTRUCTION: the suppression applies only to a
+            // VALUE receiver whose type is unresolved — one whose RESOLVED
+            // SYMBOL is a value-bearing kind (a local, a parameter, a field,
+            // a property). A TYPE name has no value type BY CONSTRUCTION —
+            // the bare `Object` (§8.1's intrinsic), the QUALIFIED
+            // `System.Object` spelling, a nested type (`Outer.Inner`) — and
+            // the §8.1 universal SURFACE's static arity applies to those
+            // (#9021), so their arity is checked exactly as before. That is
+            // why the discriminator is the receiver's RESOLVED SYMBOL and not
+            // its type: a type name and an untyped value both have no type,
+            // and only the second one is a cascade.
+            bool receiverIsValue = false;
+            if (umTarget) {
+                if (Symbol* rsym9957 = ctx_.exprSymbol(*umTarget)) {
+                    receiverIsValue =
+                        dynamic_cast<LocalSymbol*>(rsym9957) != nullptr ||
+                        dynamic_cast<ParameterSymbol*>(rsym9957) != nullptr ||
+                        dynamic_cast<FieldSymbol*>(rsym9957) != nullptr ||
+                        dynamic_cast<PropertySymbol*>(rsym9957) != nullptr;
+                }
+            }
+            bool receiverTypeUnresolved = false;
+            if (umTarget && receiverIsValue) {
+                const TypeRef* recvTy9957 = ctx_.exprType(*umTarget);
+                receiverTypeUnresolved =
+                    !recvTy9957 || recvTy9957->kind == TypeRef::Kind::Error;
+            }
             int expectedArity = -1;
             if (umName == "Equals")               expectedArity = 1;
             else if (umName == "ToString" ||
@@ -15284,7 +15346,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             if (expectedArity >= 0 &&
                     (!targetIsStaticReceiver || typeNameSuppliesRootStatic) &&
                     !receiverHasTypeSpecificOverloads && !formatSpecRejected &&
-                    !constraintFormattableToString) {
+                    !constraintFormattableToString &&
+                    !receiverTypeUnresolved) {
                 const std::size_t nargs = ce.args.size();
                 if (static_cast<int>(nargs) != expectedArity) {
                     ctx_.diagnostics().report(
