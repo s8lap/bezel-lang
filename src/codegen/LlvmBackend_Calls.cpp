@@ -20187,11 +20187,30 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // the comparator thunks (fix #9444) and the SELECTOR
                 // `Min`/`Max` arm (fix #9976) ask: ONE spelling of the
                 // decision, so the paths cannot disagree.
-                if (sema::MethodSymbol* cm = selfCompareToOverload(
-                        ctx_, t->declaration,
-                        [&](sema::MethodSymbol* m) {
-                            return methodFns_.count(m) != 0;
-                        }))
+                //
+                // fix #9991 (fix-forward; spec §14.2 *Interface conformance*
+                // rule 2 and §11.2, v0.361): for a CLASS operand the
+                // self-typed lookup is the CLASS rule's —
+                // `classSelfCompareToOverload` (fix #9974), the one the class
+                // comparator thunk and the `Array<T>.Sort()`/`Sorted()`/
+                // `Min()`/`Max()` class arms ask. It prefers the exact
+                // `CompareTo(other: C)` and otherwise admits the §11.2
+                // NULLABLE widening `CompareTo(other: C?)`, a legal
+                // `IComparable<C>` witness (a class reference lowers to a
+                // `ptr` either way). The record/enum rule
+                // (`selfCompareToOverload`) admits only the exact form, so
+                // asking it for a class REFUSED a class whose only witness
+                // takes `C?` with the #2786 guard, which the collection arms
+                // and the base both admit.
+                auto hasCompiledBody = [&](sema::MethodSymbol* m) {
+                    return methodFns_.count(m) != 0;
+                };
+                if (sema::MethodSymbol* cm =
+                        t->declaration->kind == ast::TypeDeclKind::Class
+                            ? classSelfCompareToOverload(
+                                  ctx_, t->declaration, hasCompiledBody)
+                            : selfCompareToOverload(
+                                  ctx_, t->declaration, hasCompiledBody))
                     return cm;
                 // fix #9991: a CLASS's witness may be declared at a type the
                 // class CONVERTS TO rather than at the class's own type — at

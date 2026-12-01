@@ -103,6 +103,11 @@ sema::MethodSymbol* convertibleCompareToOverload(
         const std::vector<const sema::TypeSymbol*>& chain,
         const std::vector<const sema::TypeSymbol*>& byRef,
         HasFn&& hasFn) {
+    // fix #9991 (fix-forward; §11.2, v0.361): the NULLABLE widening
+    // (`CompareTo(other: IFoo?)`) is a legal witness for a class, as it is in
+    // `classSelfCompareToOverload` (fix #9974): a class reference lowers to a
+    // `ptr` either way. The exact form wins; the first widened one is kept.
+    sema::MethodSymbol* widened = nullptr;
     for (const sema::TypeSymbol* c : chain) {
         if (!c) continue;
         for (sema::Symbol* m : c->members) {
@@ -120,15 +125,17 @@ sema::MethodSymbol* convertibleCompareToOverload(
             const sema::TypeRef* formal =
                 ps->declType ? ctx.resolvedType(*ps->declType)
                              : ps->resolvedDeclType;
-            if (!formal || formal->nullable ||
-                formal->kind != sema::TypeRef::Kind::Named ||
+            if (!formal || formal->kind != sema::TypeRef::Kind::Named ||
                 !formal->declaration)
                 continue;
-            for (const sema::TypeSymbol* d : byRef)
-                if (d == formal->declaration) return ms;
+            for (const sema::TypeSymbol* d : byRef) {
+                if (d != formal->declaration) continue;
+                if (!formal->nullable) return ms;
+                if (!widened) widened = ms;
+            }
         }
     }
-    return nullptr;
+    return widened;
 }
 
 }  // namespace bezel::codegen

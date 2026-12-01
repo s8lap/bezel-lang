@@ -308,3 +308,113 @@ BEZEL_TEST(math_minmax_clamp_record_compareto_overload_9991,
     BEZEL_EXPECT_EQ(r.stdoutText, "201\n");
     assertNoLeak(r);
 }
+
+// ---------------------------------------------------------------------------
+// fix-forward (review rev-m20m26m28, REJECT of bc62d2785): a CLASS whose ONLY
+// `CompareTo` takes `C?`. spec §14.2 *Interface conformance* rule 2 with §11.2
+// (v0.361): the parameter of a conforming member must match exactly, "only the
+// T -> T? nullability widening admitted", so `CompareTo(other: C?)` IS the
+// class's `IComparable<C>` witness and `Math.Min`/`Max`/`Clamp` (stdlib §2.2)
+// order by it. The first cut of this fix asked the RECORD rule's exact-only
+// lookup (`selfCompareToOverload`) for a class and REFUSED the call with the
+// #2786 guard ("`Math.Min` could not lower a comparison …"), which the base
+// (r30-c1) and the collection arms (fix #9974) both admit.
+//
+// The witness REVERSES the value order (`other!.V - this.V`), so in the
+// class's own order C(2) < C(1) < C(0).
+namespace {
+const char* kNullableClass =
+    "module P;\n"
+    "class C: IComparable<C>\n"
+    "  public V: int;\n"
+    "  public constructor(v: int) this.V := v; end constructor;\n"
+    "  public method CompareTo(other: C?): int => other!.V - this.V;\n"
+    "end C;\n";
+}  // namespace
+
+// The reviewer's probe (p2_nullable_param.bzl): Min(C(0), C(2)) is C(2) and
+// Max is C(0) in the reversed order; the collection arms agree.
+//
+// MEASURED on bc62d2785 (cherry-picked onto r30-c1): REFUSED with the #2786
+// "could not lower a comparison" error.
+BEZEL_TEST(math_minmax_clamp_record_compareto_overload_9991,
+           min_max_over_a_class_whose_only_compare_to_takes_nullable_self) {
+    auto r = runAot(std::string(kNullableClass) +
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    using var c0 := new C(0);\n"
+        "    using var c1 := new C(2);\n"
+        "    using var c2 := new C(1);\n"
+        "    using var a := new Array<C>(3, c0);\n"
+        "    a[0] := c0; a[1] := c1; a[2] := c2;\n"
+        "    Console.WriteLine(Math.Min(c0, c1).V.ToString() + \" \" + Math.Max(c0, c1).V.ToString());\n"
+        "    Console.WriteLine(a.Min().V.ToString() + \" \" + a.Max().V.ToString());\n"
+        "    using var s := a.Sorted();\n"
+        "    Console.WriteLine(s[0].V.ToString() + s[1].V.ToString() + s[2].V.ToString());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "2 0\n2 0\n210\n");
+}
+
+// The `Clamp` sibling, low = C(2), high = C(0) (low below high in the class's
+// reversed order, so stdlib §2.2's precondition holds): C(5) is below low
+// ("2"), C(1) is inside ("1"), C(-1) is above high ("0").
+//
+// MEASURED on bc62d2785: REFUSED with the same #2786 error.
+BEZEL_TEST(math_minmax_clamp_record_compareto_overload_9991,
+           clamp_over_a_class_whose_only_compare_to_takes_nullable_self) {
+    auto r = runAot(std::string(kNullableClass) +
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    using var lo := new C(2);\n"
+        "    using var hi := new C(0);\n"
+        "    using var below := new C(5);\n"
+        "    using var inside := new C(1);\n"
+        "    using var above := new C(-1);\n"
+        "    Console.WriteLine(Math.Clamp(below, lo, hi).V.ToString() + \" \" +\n"
+        "      Math.Clamp(inside, lo, hi).V.ToString() + \" \" +\n"
+        "      Math.Clamp(above, lo, hi).V.ToString());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "2 1 0\n");
+}
+
+// The CONVERTIBLE twin: `class Node: IFoo` whose only witness is
+// `CompareTo(other: IFoo?)` — the §11.2 widening of the interface-typed
+// witness `math_minmax_iface_arg_2782`'s `control_class_argument_unchanged`
+// pins (§14.2 rule 1, "the class declares the matching members"). Reversed
+// order again: Min(Node(0), Node(2)) is Node(2), Max is Node(0).
+//
+// MEASURED on bc62d2785: REFUSED with the same #2786 error
+// (`convertibleCompareToOverload` skipped a nullable formal).
+BEZEL_TEST(math_minmax_clamp_record_compareto_overload_9991,
+           min_max_over_a_class_whose_only_compare_to_takes_nullable_interface) {
+    auto r = runAot(
+        "module P;\n"
+        "interface IFoo: IComparable<IFoo>\n"
+        "  method Key(): int;\n"
+        "end IFoo;\n"
+        "class Node: IFoo\n"
+        "  public V: int;\n"
+        "  public constructor(v: int) this.V := v; end constructor;\n"
+        "  public method Key(): int => this.V;\n"
+        "  public method CompareTo(other: IFoo?): int => other!.Key() - this.V;\n"
+        "end Node;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    using var a := new Node(0);\n"
+        "    using var b := new Node(2);\n"
+        "    Console.WriteLine(Math.Min(a, b).V.ToString() + \" \" + Math.Max(a, b).V.ToString());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "2 0\n");
+}
