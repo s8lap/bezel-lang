@@ -92,8 +92,17 @@ inline FrozenArrayElement frozenArrayElementVerdict(const TypeRef* el,
         // ("For class elements, frozen ownership trees are a designed future
         // extension").
         if (isStdlibValueBuiltinType(el)) {
-            return isSendableType(el, ctx) ? FrozenArrayElement::Eligible
-                                           : FrozenArrayElement::Ineligible;
+            // UNDECIDED, not weighed by `isSendableType` (fix-forward of
+            // #9238's false rejections: `Range<int>`, `DateTime`, `TimeSpan`,
+            // `DateOnly`, `TimeOnly`, `Guid`). Their sendability is an OPEN
+            // owner question (#10002: stdlib states none and
+            // `isSendableType` answers "no"), and §4.19's text
+            // ("sendable value types") does not decide it for them: the
+            // pre-#9238 compiler admitted every one, and a rejection here
+            // would be a rejection no spec sentence requires. The verdict
+            // stays with the pre-#9238 behaviour (admit) until #10002 is
+            // ruled.
+            return FrozenArrayElement::Undecided;
         }
         const TypeSymbol* decl = el->declaration;
         if (decl) {
@@ -101,12 +110,29 @@ inline FrozenArrayElement frozenArrayElementVerdict(const TypeRef* el,
             case ast::TypeDeclKind::Record:
             case ast::TypeDeclKind::Enum:
             case ast::TypeDeclKind::Choice:
+                // A GENERIC user type's own sendability is NOT decidable
+                // here: the §30.14 computation reads a generic type's field
+                // types UNSUBSTITUTED (MEASURED on the house's own
+                // `where X: sendable` path: `record Box<T>(Value: T)` is
+                // rejected at `Box<int>`, with "field `Value` has type `T`
+                // that is not sendable" — a pre-existing defect of the
+                // sendability computation, #9982). A REJECTION
+                // here would therefore be a false reject of a legal program
+                // — §4.19 admits `Box<int>`, a sendable value type — so the
+                // verdict is DEFERRED for a generic user type, and #9982
+                // carries the residual (a generic record holding a
+                // class reference is admitted here too).
+                if (!decl->genericParams.empty())
+                    return FrozenArrayElement::Undecided;
                 // A value type; §30.14 makes it sendable iff it is not
                 // borrow-bearing (§9.7) and not move-only (§15.3).
                 return isSendableType(el, ctx) ? FrozenArrayElement::Eligible
                                                : FrozenArrayElement::Ineligible;
             case ast::TypeDeclKind::Class:
             case ast::TypeDeclKind::Interface:
+                // A class or an interface is not a value type, and §4.19
+                // excludes both — that does not depend on any type
+                // argument, so a generic class is rejected too.
                 return FrozenArrayElement::Ineligible;
             }
             return FrozenArrayElement::Ineligible;
