@@ -51321,6 +51321,13 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         (receiverIsTypeName || constructedTypeHead) && targetType &&
         &ma != calleeOfCallCtx_ && ma.typeArgs.empty();
     bool instanceProperty = false;
+    // fix #9915 (§26.5 rule 2 / §27.6, v0.361): a plain INSTANCE FIELD
+    // through a type name (`Box.field`, `Box.field := 3`). Kept beside the
+    // instance-PROPERTY flag because the two are the same question — is the
+    // member the type-name rule reaches? — and the answers are exclusive: a
+    // positional record field IS the §9.1 auto-generated property (#9811's
+    // formation), so it is the property flag's business, not this one's.
+    bool instanceField = false;
     if (typeNameHead) {
         if (auto* ps = dynamic_cast<PropertySymbol*>(member)) {
             instanceProperty =
@@ -51330,7 +51337,60 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         } else if (auto* fs = dynamic_cast<FieldSymbol*>(member)) {
             instanceProperty = fs->posParam && fs->parent &&
                                fs->parent->kind == ast::TypeDeclKind::Record;
+            instanceField =
+                !instanceProperty &&
+                std::find(fs->modifiers.begin(), fs->modifiers.end(),
+                          std::string_view("static")) == fs->modifiers.end();
         }
+    }
+    // fix #9915 (§26.5 rule 2 / §27.6, v0.361): a READ or a WRITE of an
+    // INSTANCE FIELD through a type name names no member. §26.5 rule 2:
+    // "Through a type name (§2.7 rule 1) the chain resolves against the
+    // type's nested types, enum constants and static members, declared or
+    // inherited — and a call or read `T.M` that none of them supplies names
+    // no member and is the same compile error". A field is none of those
+    // three, and the ONE exemption — "The type-qualified references §27.6
+    // forms over an instance property or an extension method (`string.Length`,
+    // `IEnumerable<int>.Count`) are formations, not such accesses" — names an
+    // instance PROPERTY, not a field. So neither the read nor the write is a
+    // formation and both are compile errors at the name.
+    //
+    // MEASURED on the base r30-c1 (`ff53e1e85`), `bezelc -c`:
+    //
+    //     var x := Box.field;    -> exit 0, one diagnostic, and it is a
+    //                                 WARNING: "internal: lowerLocalDecl's
+    //                                 initializer expression failed to lower
+    //                                 to a value for this local's slot
+    //                                 (degraded to a zero-initialized value)
+    //                                 — #2434"
+    //     Box.field := 3;        -> exit 0, one diagnostic, and it is a
+    //                                 WARNING: "internal: assignment target
+    //                                 lvalue address failed to resolve
+    //                                 (store dropped — target retains its
+    //                                 previous value) — #4045"
+    //     Box.field += 1;        -> exit 0, the same #4045 warning
+    //     Box.field++;          -> exit 0, NO diagnostic at all
+    //
+    // — the silent acceptance #9870 fixed for the instance PROPERTY, and the
+    // same degradation the store / the read took. The program ran and the
+    // value was wrong.
+    //
+    // A STATIC field is NOT this branch: §26.5 rule 2's own list reaches it
+    // ("static members"), and it keeps compiling (`Box.sfield` / `Box.sfield
+    // := 3`). A USER type's own instance field through a VALUE (`b.field`)
+    // is not this branch either — the receiver is a value, not a type name.
+    if (typeNameHead && instanceField) {
+        ctx_.diagnostics().report(
+            Severity::Error, ma.span.begin,
+            "cannot access `" + std::string(targetType->name) + "." +
+                std::string(ma.member) + "` through a type name: `" +
+                std::string(ma.member) +
+                "` is an instance field, and through a type name only "
+                "static members are accessed (\xC2\xA7""26.5 rule 2); a "
+                "field is not one of the type-qualified references "
+                "\xC2\xA7""27.6 forms. Access the field through a value of "
+                "the type");
+        return;
     }
     // fix #9870 (§26.5 rule 2 / §27.6, v0.360): a WRITE through a type name
     // to an instance property (`Box.Size := 3`, `Box.Size += 1`,
