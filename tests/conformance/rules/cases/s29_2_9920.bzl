@@ -7,7 +7,7 @@
 //! cites: 29.2, 14.1, 12.1
 //! expect: run
 //! output: 10000000014 ssss
-//! issue: 10005
+//! issue: 9997
 //! notes: Harvested from the #10005 review (rev-m30m34, probe B_two_leaves_same_generic_ancestor, which
 //!   spells Current as a method: re-spelled here as the `property Current` that IEnumerator<T>
 //!   declares, written fresh from 29.2 and 14.1). MidL and MidL2 both derive from AbsG<long>, MidS from

@@ -7,7 +7,7 @@
 //! cites: 29.2, 14.1, 12.1, 13.4
 //! expect: run
 //! output: 10000000000
-//! issue: 10005
+//! issue: 9997
 //! notes: Harvested from the #10005 review (rev-m30m34, probe B_xm_app and B_xm_lib, which spell Current
 //!   as a method: re-spelled here as the `property Current` that IEnumerator<T> declares; written fresh
 //!   from 29.2 and 14.1). The generic enumerator ancestor lives in the imported module Lib; Mid in this
