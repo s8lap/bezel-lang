@@ -6,7 +6,7 @@
 //!   EqualityClause? Identifier ":" Type (":=" Expression)? ";"
 //! cites: 1.4, A.4
 //! expect: reject
-//! diagnostic: expected member visibility
+//! diagnostic: expected field name or member kind keyword
 //! issue: 10011
 //! notes: Harvested from the #10011 review (rev-c16m16m25, probe a_dangling_visibility_reject). A
 //!   member starts with a visibility keyword (A.4), and a field declaration continues with an
