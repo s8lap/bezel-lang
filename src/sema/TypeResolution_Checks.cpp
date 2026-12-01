@@ -15022,27 +15022,47 @@ bool Resolver::outerParamGuaranteesTypeBound(const GenericParamSymbol& p,
 // SELF bound `where T: IComparable<T>` (whose guarantee is the
 // *Type-parameter bounds* question, not this one). The deferred path then
 // decides, exactly as before.
+//
+// fix #10081 (§14.2 *A type parameter as the type argument* case 2, v0.361):
+// the NULLABLE half of the question IS decidable at this site for a METHOD's
+// own type parameter too — the `?` is on the naming's argument, and a nullable
+// argument fails every type bound whatever the argument parameter binds to —
+// so the refusal fires for the method-level spelling as well, at the naming.
 bool Resolver::decideOpenParamTypeBound(const ast::Type& t, TypeSymbol* tsym,
                                          std::size_t pi,
                                          const GenericParamSymbol& gp,
                                          const ast::Type& argAst,
                                          const std::vector<TypeRef*>& argRefs,
                                          Scope* scope) {
-    // The argument parameter must be a TYPE parameter of the type whose body
-    // is being resolved — a METHOD's own parameter binds at the call site.
-    if (!currentOuterType_ || !argAst.name || argAst.name->parts.empty())
-        return false;
+    // The argument parameter must be a TYPE parameter in scope — one of the
+    // type whose body is being resolved, or one of the METHOD whose
+    // signature/body is being resolved. A METHOD's own parameter binds at the
+    // call site (§14.2 case 1), so the guarantee question this function asks
+    // cannot be answered for it; the NULLABLE spelling of the argument can
+    // (fix #10081).
+    if (!argAst.name || argAst.name->parts.empty()) return false;
     // fix #9209: the re-entrancy guard — resolving the bound below re-enters
     // the resolver, and a bound that names a generic whose own parameter it
     // constrains (`interface IZ<T> where T: IZ<T>`) re-enters THIS check.
     if (inOpenParamTypeBound_) return false;
     std::string_view argName = argAst.name->parts.front();
     const GenericParamSymbol* argParam = nullptr;
-    for (Symbol* s : currentOuterType_->genericParams) {
-        auto* gpSym = dynamic_cast<GenericParamSymbol*>(s);
-        if (gpSym && gpSym->name == argName) { argParam = gpSym; break; }
+    if (currentOuterType_) {
+        for (Symbol* s : currentOuterType_->genericParams) {
+            auto* gpSym = dynamic_cast<GenericParamSymbol*>(s);
+            if (gpSym && gpSym->name == argName) { argParam = gpSym; break; }
+        }
     }
-    if (!argParam) return false;
+    // fix #10081 (§14.2, v0.361): the argument parameter may be the METHOD's
+    // OWN type parameter — `method M<B>(c: C<B?>?) where B: IFoo`. A method's
+    // parameters and the enclosing type's are ONE name scope but TWO different
+    // bindings, so the enclosing type's list does not carry the method's.
+    // Such an argument binds at the call site (§14.2 case 1), which is why the
+    // guarantee question below cannot be answered here — but the `?` ON THE
+    // ARGUMENT is decided here, at the naming: a nullable argument fails every
+    // type bound whatever the method's parameter binds to.
+    const bool methodLevelArg = !argParam && methodBindsTypeParam(argName);
+    if (!argParam && !methodLevelArg) return false;
 
     // The scope the bound resolves in: the naming site's scope (the enclosing
     // type's own parameters, and the module through the scope chain) plus the
@@ -15113,6 +15133,15 @@ bool Resolver::decideOpenParamTypeBound(const ast::Type& t, TypeSymbol* tsym,
                 "` (§14.2)");
             return true;
         }
+        // fix #10081 (§14.2, v0.361): the argument parameter is the METHOD's
+        // OWN type parameter, which binds at the call site (§14.2 case 1). The
+        // guarantee question below reads the argument parameter's OWN declared
+        // constraints — a mechanism that does not reach a method's parameter
+        // (the method's `where` clause states a guarantee for the CALL site's
+        // substitution, which this site cannot see). So leave the rest of the
+        // question to the deferred path, exactly as before this fix (when the
+        // method's parameter was not found at all).
+        if (!argParam) return false;
         // A bound that names a TYPE PARAMETER (`where T: U`) is the
         // *Type-parameter bounds* question — "the substitution for `T` must be
         // a subtype of the substitution for `U`" — not the interface

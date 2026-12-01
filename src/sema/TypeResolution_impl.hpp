@@ -2297,12 +2297,34 @@ private:
     // call site; a bound that cannot be resolved at this site; the self-bound
     // `where T: IComparable<T>`, whose guarantee is a different question) —
     // the deferred path then decides, as before.
+    //
+    // fix #10081 (§14.2 *A type parameter as the type argument* case 2,
+    // v0.361): a NULLABLE argument (`C<B?>`) is refused for a type bound here
+    // whatever the argument parameter binds to, and that question IS decidable
+    // at this site for a METHOD's own type parameter too (the `?` is on the
+    // naming's argument) — so the refusal fires for the method-level spelling
+    // as well, at the naming.
     bool decideOpenParamTypeBound(const ast::Type& t, TypeSymbol* tsym,
                                   std::size_t pi,
                                   const GenericParamSymbol& gp,
                                   const ast::Type& argAst,
                                   const std::vector<TypeRef*>& argRefs,
                                   Scope* scope);
+
+    // fix #10081 (§14.2 *A type parameter as the type argument* case 1 and
+    // case 2, v0.361): does the METHOD whose signature/body is being resolved
+    // bind the named type parameter? A method's type parameters and the
+    // enclosing type's are ONE name scope but TWO different bindings (#2713):
+    // the enclosing type's list (`currentOuterType_->genericParams`) does not
+    // carry the method's, so a naming whose argument is the METHOD's own
+    // parameter (`method M<B>(c: C<B?>?) where B: IFoo`) is invisible to the
+    // enclosing type's lookup.
+    bool methodBindsTypeParam(std::string_view name) const {
+        if (!currentMethodGenericParams_) return false;
+        for (const ast::GenericParam& gp : *currentMethodGenericParams_)
+            if (gp.name == name) return true;
+        return false;
+    }
 
     // fix #9209 (§14.2 *A type parameter as the type argument* case 1,
     // v0.361): the RE-ENTRANCY guard for `decideOpenParamTypeBound`.
