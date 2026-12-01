@@ -132,7 +132,8 @@ private:
     // `out` are §22.3's parameter modifiers, which a field is not. The word
     // is reported AT the modifier and CONSUMED, so the name that follows
     // still parses and the slot does not cascade into follow-on errors.
-    void reportPositionalFieldModifier();
+    void reportPositionalFieldModifier(
+        const char* slot = "a positional field");
     // A.6 `DiscardStmt ::= "_" ":=" Expression ";"` (§17.13). current_ is the
     // `_` token; §17.13 states the form "is recognized lexically by the
     // leading `_` token", which since v0.244 is the ONLY way to reach it —

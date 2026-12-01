@@ -3542,6 +3542,14 @@ std::vector<ast::Param> Parser::parseCasePayloadList() {
         // fix #2482: stamp the field's own location at its first token (the
         // optional `owned` marker, else the name).
         p.loc = current_.location;
+        // §22.3 / Appendix A.3 (v0.361, #10015): A.3's `CaseField ::= "owned"?
+        // Identifier ":" Type …` admits `owned` and NO other modifier; `ref` /
+        // `out [owned]` / `scoped` are §22.3's parameter modifiers, which a
+        // payload field is not. ONE diagnostic AT the modifier, consumed so
+        // the name behind it still parses (the #9993 shape).
+        if (!isKeyword("owned") && parameterModifierFollowsName()) {
+            reportPositionalFieldModifier("a choice payload field");
+        }
         // Optional leading `owned` marker.
         if (isKeyword("owned")) {
             p.modifier = "owned";

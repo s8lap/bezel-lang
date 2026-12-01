@@ -626,7 +626,7 @@ bool Parser::parameterModifierFollowsName() {
 //
 // `out owned` is §22.3's only modifier compound, so its two words are
 // reported as one modifier.
-void Parser::reportPositionalFieldModifier() {
+void Parser::reportPositionalFieldModifier(const char* slot) {
     std::string modifier(current_.text);
     const SourceLocation loc = current_.location;
     advance();
@@ -637,8 +637,9 @@ void Parser::reportPositionalFieldModifier() {
     }
     std::string msg = "`";
     msg += modifier;
-    msg += "` is a parameter modifier and a positional field takes no "
-           "modifier (\xc2\xa7""22.3, Appendix A.3); drop it";
+    msg += "` is a parameter modifier and ";
+    msg += slot;
+    msg += " takes no modifier (\xc2\xa7""22.3, Appendix A.3); drop it";
     diagnostics_.report(Severity::Error, loc, std::move(msg));
 }
 
