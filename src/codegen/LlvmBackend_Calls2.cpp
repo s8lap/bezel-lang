@@ -30007,6 +30007,10 @@ llvm::Value* Emitter::emitInlineGenericMethod(
     // caller. Never inferred from `result`: a §4.7 unit body emits everything
     // and yields no value.
     bool bodyEmitted = false;
+    // fix #9922 (§31.2 / §22.2, v0.361): an arrow body that is a `throw`
+    // expression terminates the block it was inlined into (CG40 marks
+    // `diverged_`, which the restore below discards).
+    bool bodyDiverged = false;
     if (ci.bodyKind == ast::MethodBodyKind::Expression && ci.exprBody) {
         // fix #3497: #2963's discriminator, taken around the body's lowering.
         // A value came back ⇒ the body lowered. No value but real work emitted
@@ -30022,6 +30026,7 @@ llvm::Value* Emitter::emitInlineGenericMethod(
         K8BoundaryHold k8InlineArrowHold(*this, ci.exprBody);
         result = lowerExpr(*ci.exprBody);
         bodyEmitted = result != nullptr || emittedSideEffectSince(beforeBody);
+        bodyDiverged = diverged_;
         // §8.6 / §29.2 / §4.3 (#1316): apply the SAME return-coercion the
         // non-generic return sites and buildSpecializedMethodFn use — a generic
         // expression-body method like `AsSeq<T>(a: Array<T>): IEnumerable<T>
@@ -30170,6 +30175,19 @@ llvm::Value* Emitter::emitInlineGenericMethod(
                 "that defines it, or give it a non-generic parameter");
             break;
         }
+    }
+
+    // fix #9922: the caller keeps emitting after this call, so open a fresh
+    // (unreachable) block for it and hand back a placeholder of the declared
+    // result type, never consumed at run time.
+    if (bodyDiverged && builder_.GetInsertBlock() &&
+        builder_.GetInsertBlock()->getTerminator()) {
+        builder_.SetInsertPoint(llvm::BasicBlock::Create(
+            llvm_, "inline.throw.after", currentFn_));
+        const sema::TypeRef* declRet =
+            ci.returnType ? ctx_.resolvedType(*ci.returnType) : nullptr;
+        llvm::Type* rt = declRet ? lowerTypeRef(declRet) : nullptr;
+        if (rt && !rt->isVoidTy()) result = llvm::PoisonValue::get(rt);
     }
 
     if (emitted) *emitted = bodyEmitted;
