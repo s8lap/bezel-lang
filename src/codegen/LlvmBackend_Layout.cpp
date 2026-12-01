@@ -12395,7 +12395,33 @@ void Emitter::emitFieldWatermarkGuard(const ast::Expr& e, llvm::Value* val,
     // already relies on) — this fix adds no NEW guess in the raising
     // direction; it only stops MIS-guessing on the one shape (a resolvable
     // bare T) that #1748's original fix did not consider.
-    fty = resolveTypeParamRef(fty);
+    // fix #9603 (§7.1 / §7.10 / §22.7, v0.361): `resolveTypeParamRef` resolves
+    // a bare type parameter to its CONCRETE substitution and DROPS the `?` (see
+    // its own comment), while §7.10's "`?` is idempotent under substitution"
+    // keeps it: `T?` denotes the nullable form of the substituted `T`, so a
+    // field declared `V: T?` is a NULLABLE field at every instantiation. The
+    // stripped resolution turned `T?` into the non-nullable `string`, and
+    // §22.7's backstop — which is scoped to "a read of a NON-NULLABLE
+    // reference field still at that null watermark" — then raised
+    // NullReferenceException on the field's legitimately-null value. Measured:
+    // `class W<T> { public V: T?; public property EP: T? => V; }` read through
+    // `w.EP` on a `W<string>` raised System.NullReferenceException in checked
+    // disposal mode, where the same field read directly (`w.V`, no
+    // substitution in scope) correctly yielded null.
+    //
+    // Resolve through the NULLABLE form (`nullableTypeParamConcrete`, #568 —
+    // the same resolution the #567/#568 mechanisms use for a `T?` operand)
+    // whenever the DECLARED type is nullable, so the classification below
+    // reads the field's true nullability. The other arm is unchanged: a field
+    // declared `V: T` (bare) still resolves to the concrete type, so the
+    // guard still fires for a non-nullable reference instantiation and still
+    // declines for a nullable one (`T` substituted at `string?`), exactly as
+    // the #1748 follow-up measured.
+    sema::TypeRef nullableSubst;
+    if (fty && fty->nullable && nullableTypeParamConcrete(fty, nullableSubst))
+        fty = &nullableSubst;
+    else
+        fty = resolveTypeParamRef(fty);
     if (!fty || !sema::isNonNullableReferenceType(fty)) return;
     emitGuardThrow(
         builder_.CreateICmpEQ(val, llvm::ConstantPointerNull::get(ptrTy())),
