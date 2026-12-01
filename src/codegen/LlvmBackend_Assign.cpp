@@ -17873,7 +17873,15 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
         info->genericArms = std::move(genericArms);
         std::vector<const sema::TypeSymbol*> rootCands;
         for (const sema::TypeSymbol* c : classes) {
-            if (c == srcTs || !descArray_.count(c) || genericChain(c)) continue;
+            // fix #9937 (spec §14.2, §29.2, v0.360): a NON-generic class
+            // whose ancestors are closed instantiations (`Mid: AbsG<string>`)
+            // has ONE descriptor, so it is a root like any other: a subclass
+            // at any instantiation (`Leaf<int>: Mid`) is an `isA` of it, and
+            // its members are reached through the vtable slot or built at the
+            // ancestors' bindings (`enumeratorRootCallees`). Only a GENERIC
+            // class (one descriptor per instantiation) stays out.
+            if (c == srcTs || !descArray_.count(c) || !c->genericParams.empty())
+                continue;
             if (!findMethodByName(c, "MoveNext") || currentTy(c) != elemTy)
                 continue;
             if (std::find(rootCands.begin(), rootCands.end(), c) == rootCands.end())
@@ -17911,6 +17919,26 @@ bool Emitter::enumeratorRootCallees(const sema::TypeSymbol* root,
             out.ty = methodFnType(ms);
             return out.ty != nullptr;
         }
+        // fix #9937 (spec §14.2, §29.2, v0.360): a non-virtual member of a
+        // generic ANCESTOR (`Mid: AbsG<string>`, `MoveNext` declared on
+        // `AbsG<T>`) is the function every subclass runs, at the root's own
+        // bindings for the ancestor's parameters, not the erased template.
+        if (ms->parent && !ms->parent->genericParams.empty()) {
+            std::unordered_map<std::string_view, llvm::Type*> ll;
+            std::unordered_map<std::string_view, const sema::TypeRef*> sm;
+            CallableInfo ci;
+            if (!accessorAncestorGenericSubst(root, ll, sm) ||
+                !callableInfo(ms, ci))
+                return false;
+            auto savedLl = genericSubst_;
+            auto savedSm = genericSubstSemaTy_;
+            genericSubst_ = ll;
+            genericSubstSemaTy_ = sm;
+            out.fn = buildSpecializedMethodFn(ms, ci, {ptrTy()});
+            genericSubst_ = std::move(savedLl);
+            genericSubstSemaTy_ = std::move(savedSm);
+            return out.fn != nullptr;
+        }
         auto it = methodFns_.find(ms);
         if (it == methodFns_.end()) return false;
         out.fn = it->second;
@@ -17925,6 +17953,22 @@ bool Emitter::enumeratorRootCallees(const sema::TypeSymbol* root,
         cur.slot = it->second;
         cur.ty = llvm::FunctionType::get(elemTy, {ptrTy()}, false);
         return true;
+    }
+    if (ps->parent && !ps->parent->genericParams.empty()) {
+        // fix #9937: a concrete `Current` of a generic ancestor, at the
+        // root's bindings.
+        std::unordered_map<std::string_view, llvm::Type*> ll;
+        std::unordered_map<std::string_view, const sema::TypeRef*> sm;
+        if (!propertyDeclOf(ps) || !accessorAncestorGenericSubst(root, ll, sm))
+            return false;
+        auto savedLl = genericSubst_;
+        auto savedSm = genericSubstSemaTy_;
+        genericSubst_ = ll;
+        genericSubstSemaTy_ = sm;
+        cur.fn = buildSpecializedAccessorFn(ps->parent, ps, /*isSet=*/false);
+        genericSubst_ = std::move(savedLl);
+        genericSubstSemaTy_ = std::move(savedSm);
+        return cur.fn != nullptr;
     }
     cur.fn = enumeratorCurrentFn(root);
     return cur.fn != nullptr;

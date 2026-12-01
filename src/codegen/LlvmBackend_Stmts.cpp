@@ -14527,14 +14527,37 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         sema::MethodSymbol* current;
         sema::PropertySymbol* currentProp;
         EnumArmCallee slotCurrent;
+        EnumArmCallee callMoveNext;  // fix #9937: generic-ancestor roots only
     };
     std::vector<McRoot> mcRootSyms;
     for (const sema::TypeSymbol* root : mcRoots) {
         McRoot r{const_cast<sema::TypeSymbol*>(root),
                  findMethodByName(root, "MoveNext"),
-                 findMethodByName(root, "Current"), nullptr, {}};
+                 findMethodByName(root, "Current"), nullptr, {}, {}};
         if (!r.current) r.currentProp = classPropertyByName(root, "Current");
         if (!r.moveNext || (!r.current && !r.currentProp)) continue;
+        // fix #9937 (spec §14.2, §29.2, v0.360): a root with a generic
+        // ancestor (`Mid: AbsG<string>`) is driven through the callees the
+        // §5 view uses (`enumeratorRootCallees`: the vtable slot, or the
+        // ancestor's member built at the root's bindings), not the erased
+        // template `emitMethodCall` would name.
+        bool rootGenericChain = false;
+        for (const sema::TypeSymbol* t = baseClassOf(root); t;
+             t = baseClassOf(t))
+            if (!t->genericParams.empty()) rootGenericChain = true;
+        if (rootGenericChain) {
+            llvm::Type* rootElemTy2 =
+                (!enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
+                    ? lowerTypeRef(enumTyRef->genericArgs[0]) : nullptr;
+            EnumArmCallee mnC, curC;
+            if (!rootElemTy2 ||
+                !enumeratorRootCallees(root, rootElemTy2, mnC, curC))
+                continue;
+            r.callMoveNext = mnC;
+            r.slotCurrent = curC;
+            mcRootSyms.push_back(r);
+            continue;
+        }
         if (r.currentProp) {
             auto it = propGetSlot_.find(r.currentProp);
             llvm::Type* rootElemTy =
@@ -15155,7 +15178,17 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             // fix #9908: the root's `MoveNext`, dispatched virtually.
             for (std::size_t k = 0; k < mcRootSyms.size(); ++k) {
                 builder_.SetInsertPoint(rootBBs[k]);
-                emitDirectMoveNext(mcRootSyms[k].moveNext);
+                if (mcRootSyms[k].callMoveNext.ok()) {
+                    // fix #9937: a generic-ancestor root's callee.
+                    llvm::Value* mv = emitEnumArmCall(
+                        builder_, mcRootSyms[k].callMoveNext, enumObj);
+                    emitPendingCheck();
+                    if (mv->getType() != i1()) mv = builder_.CreateTrunc(mv, i1());
+                    directIn.push_back({mv, builder_.GetInsertBlock()});
+                    builder_.CreateBr(mergeBB);
+                } else {
+                    emitDirectMoveNext(mcRootSyms[k].moveNext);
+                }
             }
             // fix #9908: an object of no arm and no root (was: arm 0).
             builder_.SetInsertPoint(defBB);
