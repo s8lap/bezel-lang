@@ -1,4 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/LlvmBackend_CompareTo.hpp"  // fix #9444 / #9976: the ONE `CompareTo`
+                                    // overload lookup — "the overload whose parameter IS
+                                    // the declaring type" (§14.2 rule 2 / §22.6)
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
                                        // value record (fix #8237; the SAME
                                        // predicate sema's §4.4 gate consults)
@@ -8347,25 +8350,29 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // so this arm checks the shape itself and FAILS CLOSED
                     // (an INHERITED `CompareTo(other: Base)` would be called
                     // with the wrong ABI).
-                    sema::MethodSymbol* recCmpMs =
-                        findMethodByName(uRef->declaration, "CompareTo");
-                    bool cmpTakesSelf = false;
-                    if (recCmpMs && recCmpMs->params.size() == 1) {
-                        const auto* ps =
-                            dynamic_cast<const sema::ParameterSymbol*>(
-                                recCmpMs->params[0]);
-                        const sema::TypeRef* formal =
-                            (ps && ps->declType)
-                                ? ctx_.resolvedType(*ps->declType)
-                                : (ps ? ps->resolvedDeclType : nullptr);
-                        cmpTakesSelf = formal && !formal->nullable &&
-                            formal->kind == sema::TypeRef::Kind::Named &&
-                            formal->declaration == uRef->declaration;
-                    }
+                    //
+                    // fix #9976 (spec §14.2 *Interface conformance* rule 2 and
+                    // §22.6, v0.361; stdlib §2.8): the shape is decided by the
+                    // ONE `selfCompareToOverload` lookup (fix #9444) — the
+                    // one the two thunk builders below use — NOT by a copy
+                    // of it. `findMethodByName` returns the FIRST member of a
+                    // name and overloads are legal (§22.6), so with
+                    // `CompareTo(other: int)` declared BEFORE
+                    // `CompareTo(other: Pt)` this arm's own copy read the
+                    // `int` overload, judged it NOT self-taking, and refused
+                    // the call with "its `CompareTo` could not be resolved
+                    // for dispatch" — even though the record DOES declare the
+                    // matching member, the one the thunks dispatch. One
+                    // spelling of that decision, not two.
+                    sema::MethodSymbol* recCmpMs = selfCompareToOverload(
+                        ctx_, uRef->declaration,
+                        [&](sema::MethodSymbol* m) {
+                            return methodFns_.count(m) != 0;
+                        });
                     llvm::Function* recCmpThunk = nullptr;
-                    if (cmpTakesSelf)
+                    if (recCmpMs)
                         recCmpThunk = buildRecordCompareToThunk(uRef);
-                    if (!recCmpThunk && cmpTakesSelf)
+                    if (!recCmpThunk && recCmpMs)
                         recCmpThunk = buildGenericRecordCompareToThunk(uRef);
                     if (!recCmpThunk) {
                         const std::string_view en = uRef->declaration->name;

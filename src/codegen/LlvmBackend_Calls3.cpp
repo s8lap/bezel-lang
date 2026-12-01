@@ -1,4 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/LlvmBackend_CompareTo.hpp"  // fix #9444 / #9976: the ONE `CompareTo`
+                                    // overload lookup — "the overload whose parameter IS
+                                    // the declaring type" (§14.2 rule 2 / §22.6)
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
 #include "sema/EnumerableElem.hpp"  // fix #9491: sema::userEnumerableElemType — the ONE
@@ -1310,43 +1313,12 @@ llvm::Function* Emitter::specializedClassCompareToFn(
     return specFn;
 }
 
-// fix #9444 (spec §14.2 *Interface conformance* rule 2 and §22.6, v0.360;
-// stdlib §2.8): the element's OWN `IComparable<T>.CompareTo(other: T)` -- the
-// non-static, single-parameter `CompareTo` of `decl` whose parameter type IS
-// `decl` itself (not nullable). `findMethodByName` returns the FIRST member of
-// a name, and overloads are legal (§22.6), so a `CompareTo(other: int)`
-// declared before `CompareTo(other: E)` was selected in its place by the
-// record, generic-record and enum comparator thunks below, and (for an
-// `int`-backed enum, whose two overloads share a lowered signature) the ABI
-// check could not tell them apart. `hasFn` is the caller's "this member has a
-// compiled body" test (`methodFns_.count`), the same demand `findMethodByName`
-// makes. Null when `decl` declares no such overload; the caller treats that
-// as "not comparable", exactly as it does for a type with no `CompareTo`.
-template <class HasFn>
-static sema::MethodSymbol* selfCompareToOverload(sema::SemaContext& ctx,
-                                                 const sema::TypeSymbol* decl,
-                                                 HasFn&& hasFn) {
-    if (!decl) return nullptr;
-    for (sema::Symbol* m : decl->members) {
-        auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-        if (!ms || ms->isOperator || ms->name != "CompareTo" ||
-            ms->params.size() != 1 || !hasFn(ms))
-            continue;
-        bool isStatic = false;
-        for (auto mod : ms->modifiers)
-            if (mod == "static") isStatic = true;
-        if (isStatic) continue;
-        const auto* ps = dynamic_cast<const sema::ParameterSymbol*>(ms->params[0]);
-        if (!ps) continue;
-        const sema::TypeRef* formal =
-            ps->declType ? ctx.resolvedType(*ps->declType) : ps->resolvedDeclType;
-        if (formal && !formal->nullable &&
-            formal->kind == sema::TypeRef::Kind::Named &&
-            formal->declaration == decl)
-            return ms;
-    }
-    return nullptr;
-}
+// fix #9444 (spec §14.2 *Interface conformance* rule 2 and §22.6, v0.361;
+// stdlib §2.8): the `CompareTo` lookup this file's comparator thunks share
+// with the SELECTOR `Min`/`Max` arm — `selfCompareToOverload` — lives in
+// LlvmBackend_CompareTo.hpp: ONE spelling of "the overload whose parameter IS
+// the declaring type", so the thunks and the selector arm cannot disagree
+// (fix #9976, which found the selector arm still holding its own copy).
 
 // fix #3740 (stdlib §4.18 / §14.2, v0.291): is `ty` a RECORD that declares a
 // dispatchable single-parameter `CompareTo`? A PURE predicate (no IR side
