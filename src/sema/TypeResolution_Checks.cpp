@@ -14116,6 +14116,29 @@ std::string argSpelling(const ast::Type* argAst) {
 
 }  // namespace
 
+// fix #10069 (§14.2 *Interface conformance*, v0.361): is this bound's symbol a
+// USER-declared type (a class, interface, record, enum or choice the user
+// wrote), as opposed to a synthesized BUILT-IN interface?
+//
+// `isUserDeclaredTypeSym` (Symbol.hpp) answers "is this a user type symbol at
+// all", and that answer is TRUE for the synthesized built-in interfaces too:
+// `SemaContext::builtinInterfaceSym` mints them with a synthesized
+// `ast::TypeDecl` and a `moduleName` ("System"), so `IComparable<T>` — the
+// bound a stdlib value builtin conforms to BY ITS STDLIB DECLARATION (§14.2
+// rule 5; #8578's `TimeSpan`/`Guid`/`DateOnly` cases) — would read as a user
+// bound, and a built-in argument against it would be refused.
+//
+// The `isSynthesizedBuiltinInterface` flag is the house discriminator for
+// exactly this distinction (Symbol.hpp: `declaresBuiltinInterface` reads it,
+// and it is what separates a synthesized built-in interface from a USER type
+// of the same name). A built-in CLASS symbol carries no declaration at all
+// (`builtinClassSym`: `decl == nullptr`, empty `moduleName`), so
+// `isUserDeclaredTypeSym` already answers false for it.
+static bool isUserDeclaredBoundSym(const TypeSymbol* ts) {
+    return ts && isUserDeclaredTypeSym(ts) &&
+           !ts->isSynthesizedBuiltinInterface;
+}
+
 // §14.2 (fix #3146): when `item` is a type bound whose bound is a BARE
 // single-part name — the shape a `where T: U` type-PARAMETER bound takes — the
 // name; otherwise "".
@@ -14431,8 +14454,45 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
                 report(boundText());
             return;
         }
-        if (arg->kind != TypeRef::Kind::Named || !arg->declaration) {
-            return;  // built-in / generic-param arg: defer
+        // fix #10069 (§14.2 *Interface conformance*, v0.361): a BUILT-IN type
+        // argument — a declaration-less Named ref (`Array<int>`,
+        // `Dictionary<int, int>`) — against a USER-declared bound conforms to
+        // nothing, and the naming is refused.
+        //
+        // §14.2 *Interface conformance* enumerates the ways a type conforms to
+        // an interface: rules 1-4 and 7 read the CANDIDATE's own declaration's
+        // inheritance clause (its interface list, or its extension chain),
+        // rule 5 reads a PRIMITIVE's standard-library declaration, and rule 6
+        // reads a TYPE PARAMETER's own constraints. A built-in type has no user
+        // declaration at all — the compiler knows `Array<T>` intrinsically and
+        // resolves it to a declaration-less Named ref — so it lists no user
+        // interface in any inheritance clause, extends none, and is neither a
+        // primitive nor a type parameter: it conforms to no user interface and
+        // to no user class.
+        //
+        // The deferral this replaces was written for the BUILT-IN BOUND case
+        // ("Built-in bounds/args carry no base-type chain here; defer to avoid
+        // false positives") and skipped the WHOLE check for a declaration-less
+        // ARGUMENT, so a built-in generic argument was admitted silently
+        // (#10069). A BUILT-IN BOUND keeps the deferral: the compiler's own
+        // conformance tables decide that question (`Array<int>` conforms to
+        // `IEnumerable<int>`, and a stdlib value builtin conforms to
+        // `IComparable<Self>` by its stdlib declaration).
+        //
+        // An OPEN type-parameter marker is declaration-less too, and is NOT
+        // refused here: §14.2 *A type parameter as the type argument* cases 1
+        // and 2 decide that question at the naming site, by the parameter's own
+        // constraints (`isOpenParamLeaf` is the marker test — a declaration-less
+        // ref whose leaf name is not a built-in type name).
+        if (arg->kind != TypeRef::Kind::Named) {
+            return;  // a function type / inline array: defer (unchanged)
+        }
+        if (!arg->declaration) {
+            if (!isOpenParamLeaf(arg) &&
+                isUserDeclaredBoundSym(bound->declaration)) {
+                report(boundText());
+            }
+            return;  // built-in bound, or an open parameter marker: defer
         }
         const std::string boundName = boundText();
         if (arg->nullable) { report(boundName); return; }
