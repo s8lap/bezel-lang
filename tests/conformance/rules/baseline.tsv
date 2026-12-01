@@ -18,6 +18,9 @@ s1_4_0006	pass
 s1_4_0007	pass	
 s1_4_0008	pass	
 s1_4_0009	pass	
+s1_4_0010	pass	
+s1_4_0011	pass	
+s1_4_0012	pass	
 s1_5_0001	pass	
 s1_6_0001	pass	
 s1_6_0002	pass	
@@ -84,6 +87,7 @@ s2_7_0036	pass
 s2_7_0037	pass	
 s2_7_0038	pass	
 s2_7_0039	pass	
+s2_7_0045	pass	
 s2_7_0801	pass	
 s2_7_0802	pass	
 s2_7_0803	pass	
@@ -1369,6 +1373,10 @@ s14_2_0910	pass
 s14_2_0911	pass	
 s14_2_0912	pass	
 s14_2_0913	pass	
+s14_2_0914	pass	
+s14_2_0915	pass	
+s14_2_0916	pass	
+s14_2_0917	pass	
 s14_2_1101	pass	
 s14_2_1102	pass	
 s14_2_1103	pass	
@@ -1752,6 +1760,10 @@ s17_12_0001	pass
 s17_12_0002	pass	
 s17_12_0003	pass	
 s17_12_0004	pass	
+s17_12_0005	pass	
+s17_12_0006	pass	
+s17_12_0007	pass	
+s17_12_0008	pass	
 s17_12_7201	pass	
 s17_13_0001	pass	
 s17_13_0003	pass	
@@ -1837,6 +1849,9 @@ s19_1_0001	pass
 s19_1_0002	pass	
 s19_2_0001	pass	
 s19_2_0002	pass	
+s19_2_0003	pass	
+s19_2_0004	pass	
+s19_2_0005	pass	
 s19_2_9980	pass	
 s19_3_0001	pass	
 s19_3_0002	pass	
@@ -1960,6 +1975,12 @@ s21_4_0001	pass
 s21_4_0002	pass	
 s21_4_0003	pass	
 s21_4_0004	pass	
+s21_4_0005	pass	
+s21_4_0006	pass	
+s21_4_0007	pass	
+s21_4_0008	pass	
+s21_4_0009	pass	
+s21_4_0010	pass	
 s21_4_6499	pass	
 s21_4_6501	pass	
 s21_5_0001	pass	
@@ -2391,6 +2412,7 @@ s23_1_0004	pass
 s23_1_0005	pass	
 s23_1_0006	pass	
 s23_1_0007	pass	
+s23_1_0008	pass	
 s23_1_9920	pass	
 s23_2_0001	pass	
 s23_2_0002	pass	
@@ -2526,6 +2548,11 @@ s26_5_0060	pass
 s26_5_0061	pass	
 s26_5_0062	pass	
 s26_5_0063	pass	
+s26_5_0075	pass	
+s26_5_0076	pass	
+s26_5_0077	pass	
+s26_5_0078	pass	
+s26_5_0080	pass	
 s26_5_6214	pass	
 s26_5_6215	pass	
 s26_5_6801	pass	
@@ -3711,6 +3738,10 @@ s29_2_0013	pass
 s29_2_0014	pass	
 s29_2_0015	fail	divergence
 s29_2_0017	pass	
+s29_2_0034	pass	
+s29_2_0035	pass	
+s29_2_0036	pass	
+s29_2_0037	pass	
 s29_2_6901	pass	
 s29_3_0001	pass	
 s29_3_0002	pass	
@@ -4748,6 +4779,9 @@ l4_14_0014	pass
 l4_14_0015	pass	
 l4_14_0019	pass	
 l4_14_0020	pass	
+l4_14_0021	pass	
+l4_14_0022	pass	
+l4_14_0023	pass	
 l4_14_0061	pass	
 l4_15_0001	pass	
 l4_15_0002	pass	
@@ -4830,6 +4864,7 @@ l5_0021	pass
 l5_0022	pass	
 l5_0023	pass	
 l5_0060	pass	
+l5_0100	pass	
 l5_0201	pass	
 l5_0801	pass	
 l5_0802	pass	
