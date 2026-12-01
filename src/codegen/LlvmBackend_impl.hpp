@@ -26217,6 +26217,12 @@ private:
     void collectBoxReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body);
 
+    // fix #9987 (§8.6 / §28.9 / §21.4, v0.361): may the §8.6 BOX an
+    // annotated `for` loop variable holds outlive the iteration that minted
+    // it? TRUE (the safe direction — a leak, never a use-after-free) when the
+    // loop variable's value can reach a longer-lived place. See the .cpp.
+    bool forVarBoxEscapes(const ast::ForStmt* fs);
+
     // fix #2900 / §28.9 / §28.3 (v0.240): the set of `var` Object/interface
     // LocalDecl nodes whose initializer is a bare string-typed IDENTIFIER (e.g.
     // `var o: Object := s;` with `s: string`). These are the cross-type alias

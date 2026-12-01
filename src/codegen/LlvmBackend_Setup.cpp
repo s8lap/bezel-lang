@@ -63988,6 +63988,40 @@ void Emitter::collectBoxReleaseEligible(
     }
 }
 
+// fix #9987 (§8.6 / §28.9 / §21.4, v0.361): may the §8.6 BOX that an
+// ANNOTATED `for` loop variable holds outlive the ITERATION that minted it?
+//
+// The loop variable is re-bound on every iteration (§21.4: "The loop variable
+// is freshly bound on each iteration"), and the §8.6 box the conversion mints
+// is a FRESH +1 per iteration, so the box may be released at the end of THAT
+// iteration only if nothing can hold it longer. This is the same question
+// `collectBoxReleaseEligible` asks for an Object/interface LOCAL, asked here
+// about the loop VARIABLE — whose `LocalSymbol::decl` IS the `ForStmt`
+// (§21.4 / §29.2), the very node `BoxEscapeWalker` keys on, so the SAME
+// conservative over-approximation answers it (an unrecognised position
+// escapes; only a provably non-consuming read does not).
+//
+// The two answers that differ from the LOCAL case, and both are the safe
+// direction (a leak, never a use-after-free):
+//   * `assignmentSourceKind` is left EMPTY, so an assignment TO the loop
+//     variable — a REBIND of the slot, whose value at the end of the
+//     iteration is then not the box this iteration minted — is "unknown
+//     provenance", which the walker answers as an escape;
+//   * `boxAliasBorrowTargets` is left EMPTY, so binding the loop variable
+//     into another local is an escape (the #6309 alias relaxation needs the
+//     whole-function verdict map this per-`for` question does not build).
+//
+// The verdict is a property of the AST, so it is computed ONCE per `for`
+// statement — not once per iteration.
+bool Emitter::forVarBoxEscapes(const ast::ForStmt* fs) {
+    if (!fs) return true;
+    BoxEscapeWalker w{ctx_, static_cast<const void*>(fs),
+                      /*assignmentSourceKind=*/{},
+                      /*isKnownBoxReceiver=*/{}};
+    w.stmt(fs);
+    return w.escaped;
+}
+
 // fix-forward #6753 (§7.4 / §8.5 / §18.5 / §22.3, v0.340): the scan root for
 // `opaqueLocalProvablyUnwritten`. Set at every function-emission entry point
 // that lowers a user body: `emitFunctionBody` (which also routes the async and

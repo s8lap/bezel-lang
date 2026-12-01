@@ -9963,6 +9963,12 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
     // body reading a value of the wrong LLVM type. Convert once here, with the
     // §5.1 helpers the local-declaration path uses, into a slot of the
     // annotated type that the body (and a capture cell, below) then sees.
+    // fix #9987: the §8.6 BOX an `Object`-annotated variable holds is a
+    // fresh +1 per ITERATION (§28.9), so the slot that holds it is recorded
+    // here and released at the end of that iteration — but only once the
+    // escape question (may the box outlive the iteration?) is answered.
+    bool forVarBoxed = false;
+    llvm::AllocaInst* forVarBoxSlot = nullptr;
     if (fs.varType) {
         auto lit = locals_.find(&fs);
         const sema::TypeRef* annot = ctx_.resolvedType(*fs.varType);
@@ -10019,6 +10025,28 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                         ? lifted
                         : coerceReturnToNullableValue(v, annot, uns, false,
                                                       nullptr);
+            } else if (isObjectOrInterfaceTarget(annot) && srcElem &&
+                       isBoxableValueType(srcElem)) {
+                // fix #9987 (§5.1 "Reference conversions" / §8.6, v0.361):
+                // "any type to `Object`: reference types (classes including
+                // the heap arrays, interfaces, `string`, function types)
+                // directly; value types (primitives, records, enums, choices,
+                // non-owning inline arrays, the unit type) by boxing (§8.6)".
+                // The loop variable's type IS the annotation (§21.4), so an
+                // `Object`-annotated variable over a VALUE-typed element holds
+                // a §8.6 BOX — a heap-allocated wrapper holding the value —
+                // not the raw element. Without the box the slot kept the
+                // element's i32 and the body read it as an `Object` pointer:
+                // "System.Object" for every element (the value's own bytes
+                // read as a vtable pointer).
+                //
+                // `boxValue` is the ONE §8.6 boxing helper (the same one
+                // `boxForTarget` ends in), and it mints the box with rc := 1
+                // — the producer's single reference (§28.9: a boxed value is
+                // runtime-managed). The release is registered per ITERATION
+                // below, once the escape question is answered.
+                v = boxValue(v, srcElem);
+                forVarBoxed = true;
             } else {
                 v = coerceNumericToType(v, want, uns);
             }
@@ -10027,6 +10055,8 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                 llvm::AllocaInst* conv = entryAlloca(want);
                 builder_.CreateStore(v, conv);
                 locals_[&fs] = conv;
+                if (forVarBoxed)
+                    forVarBoxSlot = conv;
                 // In an async / iterator body the converted variable is live
                 // across a suspension like the source slot: give it the same
                 // spill-area home (no-op unless the body suspends).
@@ -10238,7 +10268,42 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
     }
 
     bool terminated = false;
-    if (forVarRefcountCell) {
+    if (forVarBoxSlot && !forVarFreshCell && !forVarRefcountCell &&
+        !forVarBoxEscapes(&fs) && !smStateStruct_) {
+        // fix #9987 (§8.6 / §28.9, v0.361): the §8.6 BOX the annotated loop
+        // variable holds is a fresh +1 PER ITERATION (the variable is re-bound
+        // on every iteration, §21.4), so it is released at the end of THAT
+        // iteration — the same place the loop variable's own lifetime ends.
+        //
+        // The release is registered only when the escape question answers
+        // "the box cannot outlive the iteration" (`forVarBoxEscapes`): a
+        // non-consuming read (`Console.WriteLine(x)`, a member call's
+        // receiver, a type test) is a call-bounded borrow, while a binding
+        // into a longer-lived place, a capture, or a call that may store the
+        // value is an ESCAPE — and then the box is left to the runtime
+        // (a leak, the safe direction; a release would be a use-after-free).
+        // A CAPTURED loop variable is excluded by the same test (the walk
+        // forces an escape for a read inside a lambda), and the two capture
+        // flags are excluded again so the cell's own lifetime machinery
+        // (below) keeps its say.
+        //
+        // A state-machine body (an async / iterator method) is excluded: its
+        // disposal scopes are discharged by the frame teardown, not per
+        // iteration, so a per-iteration release would fire at the wrong point
+        // (before the resumed iteration's last use). The box then leaks —
+        // the safe direction.
+        disposeStack_.emplace_back();
+        Disposal d{forVarBoxSlot, nullptr};
+        d.boxRelease = true;
+        // The loop body re-enters this scope on every iteration, so the
+        // release must not run twice on one box: null the slot after it, and
+        // `bz_box_release` is null-safe for the iterations that re-bind it.
+        d.nullSlotAfterRelease = true;
+        disposeStack_.back().push_back(d);
+        terminated = lowerScopedBlock(fs.body);
+        if (!terminated) emitDisposals(disposeStack_.back());
+        disposeStack_.pop_back();
+    } else if (forVarRefcountCell) {
         // fix #7611: the scope a `break`, `continue`, `return` or throw out of
         // the body also unwinds (it sits above the loopStack_ depth the caller
         // recorded), so the frame's release runs on every exit, once per
