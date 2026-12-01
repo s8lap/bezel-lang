@@ -45218,6 +45218,26 @@ bool Emitter::computeIsBoxReturnProperty(const sema::PropertySymbol* ps) {
 }
 
 
+// fix #10035 (§8.6 / §28.9, v0.361): is this source expression the `null`
+// LITERAL? A null literal is the ABSENCE of a value: it holds neither a §8.6
+// box nor a value of unknown provenance, so every "what kind of thing does
+// this slot hold now?" question must answer "definitely not a box" for it.
+//
+// The null literal's static type is the polymorphic-null annotation `Object?`
+// (ExprTypecheck_Exprs.cpp), so a source-kind test that asks only about the
+// STATIC TYPE cannot tell it from an `Object`-typed value of unknown
+// provenance — the answer "unknown", which every consumer reads as "cannot be
+// managed" (a leak). That is the whole defect this predicate closes: the null
+// source is the one source whose KIND IS KNOWN.
+//
+// It is a file-local helper (not a member) because both of its users live in
+// this TU: `boxLocalAssignmentSourceKind` (the LOCAL / `for`-variable slot)
+// and `isBoxFieldLvalue` (the FIELD slot).
+static bool isNullLiteralSource(const ast::Expr* e) {
+    return e && dynamic_cast<const ast::NullLiteralExpr*>(e) != nullptr;
+}
+
+
 // #429 (box RETURN + FIELD-STORE) / §8.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. A target expression is a box-storage-eligible
 // Object/interface-typed class instance field / auto-property lvalue iff:
@@ -45247,7 +45267,23 @@ bool Emitter::isBoxFieldLvalue(const ast::Expr& target,
         // a fresh box (see isUserMethodBoxReturnCall). The source type is
         // Object/interface (the callee's return type), not itself boxable, but
         // the value IS a box pointer from the callee's boxForTarget.
-        if (!isUserMethodBoxReturnCall(valueExpr)) return false;
+        if (!isUserMethodBoxReturnCall(valueExpr)) {
+            // fix #10035 (§8.6 / §28.9, v0.361): a `null` LITERAL source is a
+            // "box or null" store — it puts NO value in the slot, so it cannot
+            // put a class instance there, and the class-reference hazard this
+            // gate exists to prevent (a `bz_box_retain`/`bz_box_release` on a
+            // class instance) cannot arise from it. Admitting it here is what
+            // lets the STORE SITE's own discipline run: without it a
+            // `h.o := null` store fell through to the plain store and the box
+            // the field held was never released (MEASURED: 4800 B / 200
+            // allocations).
+            //
+            // This gate says only that the SOURCE may take a box-store; the
+            // FIELD's own kind (box-only / dynamic / neither) and the
+            // discipline that follows from it are decided by
+            // `collectBoxStorageFields` and by `lowerBoxFieldStore`, NOT here.
+            if (!isNullLiteralSource(valueExpr)) return false;
+        }
     }
     // Exclude locals, ref params, and static fields.
     if (localSlot(target)) return false;
@@ -45292,6 +45328,18 @@ bool Emitter::lowerBoxFieldStore(const ast::Expr& target,
     if (!fieldAddr || !newVal) return false;
     if (!newVal->getType()->isPointerTy()) return false;
     sema::Symbol* sym = ctx_.exprSymbol(target);
+    // fix #10035 (§8.6 / §28.9, v0.361): a `null` LITERAL source is admitted by
+    // `isBoxFieldLvalue` (the null source is not a class reference, so the
+    // hazard that gate exists to prevent cannot arise from it), but the
+    // DISCIPLINE below is the box-only one — it retains the new value and
+    // releases the displaced one WITHOUT a run-time box test. That is sound
+    // only for a field whose displaced value is provably a box or null, i.e.
+    // a BOX-storage member (the `collectBoxStorageFields` verdict). A DYNAMIC
+    // box-storage field keeps its own run-time discipline
+    // (`lowerDynBoxFieldStore`, which already releases the displaced box for a
+    // null source), and a field that is neither keeps the plain store.
+    if (isNullLiteralSource(valueExpr) && !(sym && isBoxStorageMember(sym)))
+        return false;
     // fix #8344 (§8.6 / §28.9, v0.355): THE DISPLACED VALUE'S KIND MUST BE
     // ESTABLISHED AT THIS STORE SITE.
     //
@@ -62397,6 +62445,33 @@ void Emitter::collectSafeViewAliases(
 // direction).
 int Emitter::boxLocalAssignmentSourceKind(const ast::Expr* valueExpr) {
     if (!valueExpr) return -1;
+    // fix #10035 (§8.6 / §28.9, v0.361): a `null` LITERAL source is a
+    // DEFINITELY-NON-BOX source (0), not an Object/interface value of UNKNOWN
+    // provenance (-1). The null literal's static type is the polymorphic-null
+    // annotation `Object?` (ExprTypecheck_Exprs.cpp), so the static-type arms
+    // below cannot tell it from an `Object`-typed value whose provenance the
+    // type does not say — and the UNKNOWN answer (-1) is read by every
+    // consumer as "cannot be managed", which is where the leak came from:
+    //
+    //   * the escape walk (`BoxEscapeWalker`) marks the local ESCAPING on an
+    //     unknown-provenance assignment, so `collectBoxReleaseEligible` never
+    //     admitted it to `boxReleaseEligible_` / `boxReassignedLocals_`, so
+    //     `lowerLocalDecl` armed NO box state bit for it — and the
+    //     reassignment arm (LlvmBackend_Stmts.cpp) has no state bit to
+    //     release the displaced box through. The §8.6 box the local held
+    //     leaked (MEASURED on the base: 4800 B / 200 allocations for the
+    //     issue's repro, one box per iteration);
+    //   * the reassignment arm suppresses the displaced-box release whenever
+    //     the source kind is -1 ("an unknown source defensively suppresses the
+    //     old release and clears the bit (safe leak)").
+    //
+    // A null source is DEFINITELY not a box — it holds no value at all — so it
+    // is exactly the source that DISPLACES a box, and the answer must be 0:
+    // the reassignment releases the displaced box, and the slot's state bit
+    // records false ("a class/string/null source records false after the
+    // store"). The sibling classifier `isBoxBorrowPinSource` already treats a
+    // null literal as a non-pin source for the same reason.
+    if (isNullLiteralSource(valueExpr)) return 0;
     const sema::TypeRef* srcTy = ctx_.exprType(*valueExpr);
     if (!srcTy) return -1;
     if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(valueExpr)) {
