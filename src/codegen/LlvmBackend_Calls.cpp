@@ -10253,31 +10253,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 return nullptr;
             if (elemTy->declaration->kind != ast::TypeDeclKind::Record)
                 return nullptr;
-            // The §2.8 `IComparable<T>` shape: the single parameter must BE
-            // the record (`CompareTo(other: Pair)`), because the thunk's
-            // second operand is the record's own bytes, passed BY VALUE
-            // (§9.4/CG29). A `CompareTo` whose parameter is some OTHER type
-            // does not match the interface's member (spec §14.2 rule 2: the
-            // record must "declare matching members"), and lowering it
-            // through this ABI would type the callee's parameter wrongly — so
-            // it is declined here, exactly as
-            // `buildGenericRecordCompareToThunk` declines it. (The class arm
-            // needs no such check: a class's `CompareTo` takes its operand
-            // BY REFERENCE, so the thunk's pointer ABI is the same whatever
-            // the declared parameter type is.)
-            sema::MethodSymbol* cmpMs =
-                findMethodByName(elemTy->declaration, "CompareTo");
-            if (!cmpMs || cmpMs->params.size() != 1) return nullptr;
-            const auto* ps =
-                dynamic_cast<const sema::ParameterSymbol*>(cmpMs->params[0]);
-            if (!ps) return nullptr;
-            const sema::TypeRef* formal =
-                ps->declType ? ctx_.resolvedType(*ps->declType)
-                             : ps->resolvedDeclType;
-            if (!formal || formal->nullable ||
-                formal->kind != sema::TypeRef::Kind::Named ||
-                formal->declaration != elemTy->declaration)
-                return nullptr;
+            // The §2.8 `IComparable<T>` shape (the single parameter must BE
+            // the record, §14.2 rule 2: the record must "declare matching
+            // members") is decided INSIDE the two thunk builders below, by
+            // the one `selfCompareToOverload` lookup (fix #9444: with
+            // overloads legal, §22.6, the first `CompareTo` BY NAME is not
+            // necessarily that member). A copy of the check here would be a
+            // second spelling that could disagree with them.
             // A GENERIC record's `CompareTo` in `methodFns_` is the ERASED
             // template (its `T`-typed fields sit at the placeholder offsets),
             // so it must be MONOMORPHIZED at the element's own instantiation

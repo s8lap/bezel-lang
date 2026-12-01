@@ -1310,6 +1310,44 @@ llvm::Function* Emitter::specializedClassCompareToFn(
     return specFn;
 }
 
+// fix #9444 (spec §14.2 *Interface conformance* rule 2 and §22.6, v0.360;
+// stdlib §2.8): the element's OWN `IComparable<T>.CompareTo(other: T)` -- the
+// non-static, single-parameter `CompareTo` of `decl` whose parameter type IS
+// `decl` itself (not nullable). `findMethodByName` returns the FIRST member of
+// a name, and overloads are legal (§22.6), so a `CompareTo(other: int)`
+// declared before `CompareTo(other: E)` was selected in its place by the
+// record, generic-record and enum comparator thunks below, and (for an
+// `int`-backed enum, whose two overloads share a lowered signature) the ABI
+// check could not tell them apart. `hasFn` is the caller's "this member has a
+// compiled body" test (`methodFns_.count`), the same demand `findMethodByName`
+// makes. Null when `decl` declares no such overload; the caller treats that
+// as "not comparable", exactly as it does for a type with no `CompareTo`.
+template <class HasFn>
+static sema::MethodSymbol* selfCompareToOverload(sema::SemaContext& ctx,
+                                                 const sema::TypeSymbol* decl,
+                                                 HasFn&& hasFn) {
+    if (!decl) return nullptr;
+    for (sema::Symbol* m : decl->members) {
+        auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
+        if (!ms || ms->isOperator || ms->name != "CompareTo" ||
+            ms->params.size() != 1 || !hasFn(ms))
+            continue;
+        bool isStatic = false;
+        for (auto mod : ms->modifiers)
+            if (mod == "static") isStatic = true;
+        if (isStatic) continue;
+        const auto* ps = dynamic_cast<const sema::ParameterSymbol*>(ms->params[0]);
+        if (!ps) continue;
+        const sema::TypeRef* formal =
+            ps->declType ? ctx.resolvedType(*ps->declType) : ps->resolvedDeclType;
+        if (formal && !formal->nullable &&
+            formal->kind == sema::TypeRef::Kind::Named &&
+            formal->declaration == decl)
+            return ms;
+    }
+    return nullptr;
+}
+
 // fix #3740 (stdlib §4.18 / §14.2, v0.291): is `ty` a RECORD that declares a
 // dispatchable single-parameter `CompareTo`? A PURE predicate (no IR side
 // effects — mirrors `hasObjectHeaderEquality`'s role for the class/interface
@@ -1355,8 +1393,12 @@ bool Emitter::recordHasDispatchableCompareTo(const sema::TypeRef* ty) const {
         ty->declaration->kind != ast::TypeDeclKind::Record)
         return false;
     if (!sema::genericParamNames(ty->declaration).empty()) return false;
-    sema::MethodSymbol* cm = findMethodByName(ty->declaration, "CompareTo");
-    return cm && cm->params.size() == 1;
+    // fix #9444: the overload that takes the record itself, not the first
+    // `CompareTo` by name.
+    return selfCompareToOverload(ctx_, ty->declaration,
+                                 [&](sema::MethodSymbol* m) {
+                                     return methodFns_.count(m) != 0;
+                                 }) != nullptr;
 }
 
 // fix #3740 (stdlib §4.18 / §14.2, v0.291): the record analogue of
@@ -1396,7 +1438,12 @@ bool Emitter::recordHasDispatchableCompareTo(const sema::TypeRef* ty) const {
 llvm::Function* Emitter::buildRecordCompareToThunk(const sema::TypeRef* ty) {
     if (!recordHasDispatchableCompareTo(ty)) return nullptr;
     const sema::TypeSymbol* rec = ty->declaration;
-    sema::MethodSymbol* cmpMs = findMethodByName(rec, "CompareTo");
+    // fix #9444 (§14.2 rule 2 / §22.6, v0.360): the overload whose parameter
+    // IS the record, not the first `CompareTo` by name.
+    sema::MethodSymbol* cmpMs = selfCompareToOverload(
+        ctx_, rec,
+        [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; });
+    if (!cmpMs) return nullptr;
     auto fnIt = methodFns_.find(cmpMs);
     // `findMethodByName` already demands `methodFns_.count(ms)`; kept
     // well-formed rather than trusting that (mirrors buildObjectCompareToThunk).
@@ -1475,8 +1522,14 @@ llvm::Function* Emitter::buildEnumCompareToThunk(const sema::TypeRef* ty) {
         return nullptr;
     if (ty->nullable) return nullptr;
     const sema::TypeSymbol* en = ty->declaration;
-    sema::MethodSymbol* cmpMs = findMethodByName(en, "CompareTo");
-    if (!cmpMs || cmpMs->params.size() != 1) return nullptr;
+    // fix #9444 (§14.2 rule 2 / §22.6, v0.360): the overload whose parameter
+    // IS the enum, not the first `CompareTo` by name (for an `int`-backed
+    // enum `CompareTo(other: int)` and `CompareTo(other: E)` share a lowered
+    // signature, so the ABI check below cannot tell them apart).
+    sema::MethodSymbol* cmpMs = selfCompareToOverload(
+        ctx_, en,
+        [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; });
+    if (!cmpMs) return nullptr;
     auto fnIt = methodFns_.find(cmpMs);
     if (fnIt == methodFns_.end() || !fnIt->second) return nullptr;
     llvm::Type* et = enumLlvmType(en);
@@ -1573,8 +1626,13 @@ llvm::Function* Emitter::buildGenericRecordCompareToThunk(
         sema::genericParamNames(rec);
     if (gpNames.empty() || gpNames.size() != ty->genericArgs.size())
         return nullptr;
-    sema::MethodSymbol* cmpMs = findMethodByName(rec, "CompareTo");
-    if (!cmpMs || cmpMs->params.size() != 1) return nullptr;
+    // fix #9444 (§14.2 rule 2 / §22.6, v0.360): the overload whose parameter
+    // IS the record (`CompareTo(other: W<T>)`), not the first by name. The
+    // helper already checks the §2.8 shape the `formal` test below used to.
+    sema::MethodSymbol* cmpMs = selfCompareToOverload(
+        ctx_, rec,
+        [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; });
+    if (!cmpMs) return nullptr;
     if (isStaticMethod(cmpMs)) return nullptr;  // `this` is the thunk's first arg
     // The §2.8 `IComparable<T>` shape: the single parameter must BE the record
     // (`CompareTo(other: W<T>)`), because the thunk's second operand is the
