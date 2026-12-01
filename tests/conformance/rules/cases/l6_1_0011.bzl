@@ -9,7 +9,7 @@
 //! cites: 6.1, 1
 //! expect: run
 //! stdout: deadline
-//! issue: 8414
+//! issue: 8415
 module Conf;
 
 import System.Threading;

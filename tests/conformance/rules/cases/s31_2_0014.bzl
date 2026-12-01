@@ -11,7 +11,7 @@
 //! cites: 31.2, 31.4
 //! expect: run
 //! stdout: 1
-//! issue: 8414
+//! issue: 8415
 module Conf;
 
 public class ConfigError(message: string): Exception(message), IFailure
