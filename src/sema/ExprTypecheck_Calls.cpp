@@ -11251,11 +11251,18 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         // reports that at the arity check below, and the inference then keeps
         // the positional pairing it always had, so a REJECTED program's
         // diagnostics are unchanged.
+        //
+        // fix #10060 (§22.5 / §14.5 / §2.8.3 rule 2, v0.361): an IMPORTED
+        // callee (no `md`) is bound too, through the symbol's both-sources
+        // formal view, so the imported arm's phase-1 loop below (#4611) runs
+        // against the same correspondence the local arm does.
         std::vector<int> callBinding;
         bool callBindingOk = false;
-        if (md) {
+        {
             BindResult cb = bindArgsToParams(
-                sema::FormalsView::of(md->params), ce.args, ce.span.begin,
+                md ? sema::FormalsView::of(md->params)
+                   : sema::FormalsView::of(*ms),
+                ce.args, ce.span.begin,
                 /*calleeDesc=*/std::string(), /*emit=*/false);
             if (cb.ok) {
                 callBinding = cb.paramToArg;
@@ -14205,21 +14212,48 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 mParamNames.insert(gp->name);
                         std::unordered_map<std::string_view, TypeRef*> argSubst;
                         bool consistent = true;
+                        // fix #10060 (§22.5 / §14.5, v0.361): the unification
+                        // runs against the §22.5 BINDING (`callBinding`, the
+                        // local arm's own map, computed above for an imported
+                        // callee too) — not against the argument's written
+                        // position. §22.5: "Each supplied argument binds
+                        // exactly one parameter"; a named argument binds the
+                        // parameter it NAMES. §14.5, *Inputs and phases*:
+                        // "Inference runs after arity filtering and named-
+                        // argument binding (§22.5) fix the argument-to-
+                        // parameter correspondence". The pre-fix loop paired
+                        // argument `pi` with formal `pi`, so `H.Id(x := 5,
+                        // n := true)` over an imported `Id<T>(n: bool, x: T):
+                        // T` bound T from `true` and typed the call `bool`,
+                        // while the same program in one module typed it `int`.
+                        // A call that does not bind keeps the positional
+                        // pairing (§22.5 reports it).
+                        const std::size_t formalCount =
+                            callBindingOk ? callBinding.size()
+                                          : ce.args.size();
                         for (std::size_t pi = 0;
-                             pi < ce.args.size() && consistent; ++pi) {
-                            if (!ce.args[pi].value) continue;
+                             pi < formalCount && consistent; ++pi) {
+                            const int ai = callBindingOk
+                                               ? callBinding[pi]
+                                               : static_cast<int>(pi);
+                            // A parameter no argument binds (a DEFAULTED
+                            // one) contributes nothing (§14.5).
+                            if (ai < 0) continue;
+                            const ast::CallArgument& iArg =
+                                ce.args[static_cast<std::size_t>(ai)];
+                            if (!iArg.value) continue;
                             // §14.1 / §22.4 / #1164: an inline out-var
                             // argument has no type of its own — the parameter
                             // binds it, not the other way round. Same skip the
                             // local phase-1 loop performs.
-                            std::string_view amod = ce.args[pi].modifier;
+                            std::string_view amod = iArg.modifier;
                             if (amod == "out var" || amod == "out using var" ||
                                 amod == "out owned var")
                                 continue;
                             const TypeRef* pt =
                                 formalParamResolvedType(*ms, pi);
                             if (!pt) continue;
-                            TypeRef* argTy = ctx_.exprType(*ce.args[pi].value);
+                            TypeRef* argTy = ctx_.exprType(*iArg.value);
                             if (!argTy) continue;
                             // §14.5: "a bare `null` literal argument is not
                             // self-determined and contributes no binding" —
