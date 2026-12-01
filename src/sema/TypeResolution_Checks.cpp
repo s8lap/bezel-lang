@@ -7,6 +7,7 @@
 #include "sema/CollectionShape.hpp"  // serializationSequenceCollectionElement — §9.8 (#8391)
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §17.11 default(E) (#3044)
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — §28.9/§15.1.1 (#3650)
+#include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
 #include "sema/GenericParams.hpp"  // detail::astGenericParams — §14.6 in-scope name set (#3271)
 #include "sema/NestedTypeWalk.hpp"  // fix #3597: promoted so PureChecker.cpp can share it too
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation
@@ -6203,6 +6204,59 @@ void Resolver::checkOwningElementInstantiations() {
                     std::string(s.container.substr(6)) +
                     "<\xE2\x80\xA6>` for value elements.");
             }
+        }
+    }
+}
+
+// stdlib §4.19 / spec §3.6 rule 2 (#9238) — Pass 2 for the `FrozenArray<T>`
+// element-type restriction.
+//
+// §4.19 restricts the element type T to "sendable value types and `string`",
+// "checked at instantiation per language spec §3.6". At a DECLARATION site
+// the element type may be a bare generic parameter of the enclosing type
+// (`FrozenArray<T>` inside `class Box<T>`): no concrete element type is
+// known there, so the recorder (recordFrozenArrayElementSite) stores the
+// site and this pass re-checks the concrete binding at each instantiation of
+// the enclosing type — the same two-pass shape as
+// checkOwningElementInstantiations above, and the same §3.6 rule 2 rule
+// ("the property is evaluated at each instantiation, after substituting the
+// type arguments").
+//
+// The predicate is the SAME one the declaration-site check reads
+// (`frozenArrayElementVerdict`, sema/FrozenArrayElement.hpp), so the two
+// sites cannot give different answers for the same element type.
+void Resolver::checkFrozenArrayElementInstantiations() {
+    // One diagnostic per instantiation site: §3.6 rule 2 puts it at the
+    // instantiation that made the binding concrete.
+    std::set<const void*> reported;
+    for (const FrozenArrayElementSite& s : frozenArrayElementSites_) {
+        if (!s.enclosingType) continue;
+        // Index of the recorded parameter within the enclosing type's list.
+        std::size_t paramIdx = s.enclosingType->genericParams.size();
+        for (std::size_t i = 0; i < s.enclosingType->genericParams.size(); ++i) {
+            if (s.enclosingType->genericParams[i] &&
+                s.enclosingType->genericParams[i]->name == s.paramName) {
+                paramIdx = i;
+                break;
+            }
+        }
+        // Not a parameter of the enclosing TYPE — a generic METHOD's own
+        // parameter, whose bindings are not recorded in `instantiations_`.
+        // Nothing to re-check, and (deliberately) nothing to reject: the
+        // house posture for an untrackable binding is to drop the obligation
+        // rather than to risk a false reject.
+        if (paramIdx >= s.enclosingType->genericParams.size()) continue;
+        for (const GenericInstantiation& inst : instantiations_) {
+            if (inst.type != s.enclosingType) continue;
+            if (paramIdx >= inst.argRefs.size()) continue;
+            const TypeRef* arg = inst.argRefs[paramIdx];
+            // Kind::Error → resolution already failed; suppress the cascade.
+            if (!arg || arg->kind == TypeRef::Kind::Error) continue;
+            if (frozenArrayElementVerdict(arg, ctx_) !=
+                FrozenArrayElement::Ineligible)
+                continue;
+            if (!reported.insert(inst.siteKey).second) continue;
+            reportFrozenArrayElementRejected(ctx_, inst.loc);
         }
     }
 }

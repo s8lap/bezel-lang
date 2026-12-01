@@ -873,6 +873,40 @@ private:
     // at the instantiation site per §3.6 rule 2.
     void checkOwningElementInstantiations();
 
+    // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the recorder and the Pass 2
+    // for the `FrozenArray<T>` element-type restriction.
+    //
+    // `recordFrozenArrayElementSite` is called by the two spellings that can
+    // name `FrozenArray<T>` over a bare generic parameter (the TYPE position
+    // in resolveNamed and the factory-call position in resolveTypesInExpr's
+    // IdentifierExpr arm). It records the site only when the parameter is
+    // bound by the ENCLOSING TYPE — a generic METHOD's own parameter is
+    // skipped, exactly as the owning-element recorder does (#2742's
+    // misattribution guard): `instantiations_` knows nothing about a
+    // method's bindings, so validating the method's `T` against the type's
+    // would be a false reject.
+    //
+    // `checkFrozenArrayElementInstantiations` is the Pass 2: it walks the
+    // recorded instantiations of the enclosing generic type, re-runs the
+    // SAME predicate on the concrete binding, and reports at the
+    // instantiation site (§3.6 rule 2).
+    void recordFrozenArrayElementSite(const TypeRef* el, const ast::Type* site);
+    void checkFrozenArrayElementInstantiations();
+
+    // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the FACTORY-CALL position of
+    // the `FrozenArray<T>` element-type restriction.
+    //
+    // `FrozenArray<T>.From(…)` spells the type on an `ast::IdentifierExpr`'s
+    // `typeArgs`, NOT as an `ast::Type` node, so `resolveNamed` is never
+    // reached for it (the same obstacle #4582 records for the generic-type
+    // static receiver) — the check needs its own site.
+    //
+    // A USER-declared `class FrozenArray<T>` wins the bare name (§2.2), so
+    // the built-in's restriction does not apply to it: the scope lookup
+    // decides, exactly as `recordStaticReceiverInstantiation` does.
+    void checkFrozenArrayFactoryReceiver(const ast::IdentifierExpr& id,
+                                         Scope* scope);
+
     // §15.1.1 / §3.6 rule 2 (fix #4678) — Pass 2 for the OWNING-INLINE-ARRAY
     // element check, the `[N owned]T` sibling of checkOwningElementInstantiations
     // above. The declaration-site check in resolveType() admits a bare generic
@@ -2128,6 +2162,23 @@ private:
         TypeSymbol* enclosingType = nullptr;  // the generic body it sits in
     };
     std::vector<OwningElementSite> owningElementSites_;
+
+    // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the `FrozenArray<T>`
+    // element-type restriction's DEFERRED half. §4.19 restricts the element
+    // type T to "sendable value types and `string`", checked "at
+    // instantiation"; the declaration-site check admits a BARE generic
+    // parameter (`FrozenArray<T>` inside `class Box<T>`) because no concrete
+    // element type is known there, and this table re-checks the concrete
+    // binding at each instantiation of the enclosing type — the same
+    // two-pass shape as OwningElementSite / checkOwningElementInstantiations
+    // above (§3.6 rule 2: "the property is evaluated at each instantiation,
+    // after substituting the type arguments").
+    struct FrozenArrayElementSite {
+        std::string_view paramName;       // the bare type parameter, e.g. "T"
+        const void* siteKey = nullptr;    // the `ast::Type` node (dedup key)
+        TypeSymbol* enclosingType = nullptr;  // the generic body it sits in
+    };
+    std::vector<FrozenArrayElementSite> frozenArrayElementSites_;
 
     // §15.1.1 / §3.6 rule 2 (fix #4678): one `[N owned]T` inline-array
     // annotation whose element T is a bare generic parameter of the ENCLOSING

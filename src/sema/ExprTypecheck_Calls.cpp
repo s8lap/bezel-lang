@@ -16,6 +16,7 @@
 #include "sema/EnumValues.hpp"  // enumDeclaresValue — §5.4's checked enum cast (#3044)
 #include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
+#include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
                                    // vocabulary predicate (fix #7333)
 #include "sema/LinqStdlibOverloads.hpp"  // fix #3726: shared stdlib §5 overload table (name + arity + where)
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation (shared with Resolver)
@@ -22515,6 +22516,29 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 argTy->headName() == "Array" &&
                                 !argTy->genericArgs.empty()) {
                                 TypeRef* elementTy = argTy->genericArgs[0];
+                                // stdlib §4.19 / spec §3.6 rule 2 (#9238): the
+                                // BARE factory form instantiates
+                                // `FrozenArray<T>` with T INFERRED from the
+                                // source array's element type, so §4.19's
+                                // element restriction ("sendable value types
+                                // and `string`", checked at instantiation)
+                                // is read here too — the inferred T is the
+                                // element type this instantiation names.
+                                //
+                                // The receiver carries NO TypeRef for the
+                                // BUILT-IN (a built-in class identifier is
+                                // given a symbol but no type — the colName
+                                // lambda's own note), while a USER-declared
+                                // `class FrozenArray<T>` does carry one; the
+                                // built-in's restriction does not apply to
+                                // the user's own type (§2.2 — a user
+                                // declaration wins the bare name).
+                                if (!recvTy &&
+                                    frozenArrayElementVerdict(elementTy, ctx_) ==
+                                        FrozenArrayElement::Ineligible) {
+                                    reportFrozenArrayElementRejected(
+                                        ctx_, ce.span.begin);
+                                }
                                 auto* fTy = ctx_.makeTypeRef();
                                 fTy->kind = TypeRef::Kind::Named;
                                 fTy->declaration = builtinClassSym("FrozenArray");

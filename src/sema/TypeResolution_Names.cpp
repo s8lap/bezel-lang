@@ -11,6 +11,7 @@
 #include "sema/ConstFold.hpp"
 #include "sema/ExprTypecheck_impl.hpp"  // isValidRangeElementType / rangeElementTypeName — fix #3247 / §16.3
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — fix #5082 (§14.6, v0.307)
+#include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 
 namespace bezel::sema {
@@ -4152,6 +4153,83 @@ void Resolver::recordGenericInstantiation(
     instantiations_.push_back(std::move(inst));
 }
 
+// stdlib §4.19 / spec §3.6 rule 2 (#9238) — the `FrozenArray<T>`
+// element-type restriction at the FACTORY-CALL position.
+//
+// `FrozenArray<T>.From(…)` spells the type on the `ast::IdentifierExpr`'s
+// `typeArgs` — there is no `ast::Type` node on that path, so the TYPE
+// position (`resolveNamed`) never sees it. §4.19 (v0.361) restricts the
+// element type to "sendable value types and `string`", checked "at
+// instantiation per language spec §3.6", with the diagnostic §4.19 quotes.
+//
+// A USER-declared `class FrozenArray<T>` wins the bare name (§2.2), so the
+// built-in's restriction does not apply to it — the scope lookup decides,
+// exactly as `recordStaticReceiverInstantiation` does for the same spelling.
+void Resolver::checkFrozenArrayFactoryReceiver(const ast::IdentifierExpr& id,
+                                               Scope* scope) {
+    if (id.name != "FrozenArray") return;
+    // The arity rule (§14.1) is `checkExprTypeRefArity`'s business; a
+    // wrong count must not produce a SECOND diagnostic here.
+    if (id.typeArgs.size() != 1) return;
+    // A type of that name in scope is a USER declaration (or an imported
+    // one) — the built-in's restriction does not apply to it.
+    if (dynamic_cast<TypeSymbol*>(lookupName(id.name, scope))) return;
+    const ast::Type* ta = id.typeArgs[0].get();
+    if (!ta) return;
+    const TypeRef* el = ctx_.resolvedType(*ta);
+    if (!el) return;
+    switch (frozenArrayElementVerdict(el, ctx_)) {
+    case FrozenArrayElement::Ineligible:
+        reportFrozenArrayElementRejected(ctx_, id.span.begin);
+        break;
+    case FrozenArrayElement::Undecided:
+        // A bare generic parameter: the verdict belongs to the instantiation
+        // that binds it (§3.6 rule 2).
+        recordFrozenArrayElementSite(el, ta);
+        break;
+    case FrozenArrayElement::Eligible:
+        break;
+    }
+}
+
+// stdlib §4.19 / spec §3.6 rule 2 (#9238) — the recorder for the
+// `FrozenArray<T>` element-type restriction's DEFERRED half.
+//
+// §4.19 restricts the element type T to "sendable value types and `string`",
+// checked "at instantiation" (§3.6). At a DECLARATION site the element type
+// may be a bare generic parameter of the enclosing type (`FrozenArray<T>`
+// inside `class Box<T>`): no concrete element type is known there, so the
+// site is recorded and re-checked against each instantiation of the
+// enclosing type by checkFrozenArrayElementInstantiations().
+//
+// The misattribution guard is the SAME one the owning-element recorder uses
+// (#2742): a generic METHOD may declare a parameter that shadows the
+// enclosing type's — `class Box<T>` with `method M<T>()` — and inside such a
+// method the name denotes the METHOD's parameter, whose bindings
+// `instantiations_` knows nothing about. Validating the method's `T`
+// against the type's would be a FALSE REJECT, so such a site is skipped.
+void Resolver::recordFrozenArrayElementSite(const TypeRef* el,
+                                            const ast::Type* site) {
+    if (!el || !el->isResolvedTypeParam()) return;
+    // The parameter must be bound by the ENCLOSING TYPE: without an
+    // enclosing type there is no instantiation to re-check against, and
+    // `instantiations_` would never bind this name.
+    if (!currentOuterType_) return;
+    std::string_view paramName = el->headName();
+    if (paramName.empty()) return;
+    // Is the name one the enclosing type binds at all? A name the type does
+    // not bind is not its parameter, and there is nothing to re-check.
+    bool boundByType = false;
+    for (const Symbol* gp : currentOuterType_->genericParams) {
+        if (gp && gp->name == paramName) { boundByType = true; break; }
+    }
+    if (!boundByType) return;
+    // A method that binds the same name shadows the type's — skip it.
+    if (nameBoundByCurrentMethod(paramName)) return;
+    frozenArrayElementSites_.push_back(
+        {paramName, site, currentOuterType_});
+}
+
 // fix #4582 (§3.6 rule 2, v0.306) — the static-member-access receiver half of
 // the recorder above. `Fac<string>.Make(…)` parses as a CallExpr whose callee
 // is a MemberAccessExpr whose target is an `ast::IdentifierExpr` carrying
@@ -5692,6 +5770,45 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                             // counterpart (e.g. OwningArray → Array).
                             std::string(first.substr(6)) +
                             "<\xE2\x80\xA6>` for value elements.");
+                    }
+                }
+                // stdlib §4.19 / spec §3.6 rule 2 (issue #9238):
+                // `FrozenArray<T>`'s element-type restriction. §4.19 (v0.361)
+                // restricts T "to sendable value types and `string`", "a
+                // compiler-intrinsic restriction in the `Atomic<T>` style,
+                // checked at instantiation per language spec §3.6", with the
+                // diagnostic §4.19 quotes: "FrozenArray<T> requires a sendable
+                // value type or string; T is not eligible. For class elements,
+                // frozen ownership trees are a designed future extension."
+                //
+                // This is the TYPE position: the annotation, the alias body,
+                // the field and parameter types, the return type, a type
+                // argument (`Shared<FrozenArray<T>>`) and `new FrozenArray<T>`
+                // all spell the type as an `ast::Type` and are resolved HERE.
+                // §3.6 rule 2 makes the check a per-instantiation one, so it
+                // runs at every such site — not only at the construction.
+                //
+                // A USER-declared `class FrozenArray<T>` never reaches this
+                // arm: it resolves to a TypeSymbol in scope, so the builtin
+                // branch is not taken (§2.2 — a user declaration wins the
+                // bare name).
+                if (first == "FrozenArray" && ok &&
+                    !ref.genericArgs.empty() && ref.genericArgs[0]) {
+                    const TypeRef* el = ref.genericArgs[0];
+                    switch (frozenArrayElementVerdict(el, ctx_)) {
+                    case FrozenArrayElement::Ineligible:
+                        reportFrozenArrayElementRejected(ctx_, t.span.begin);
+                        break;
+                    case FrozenArrayElement::Undecided:
+                        // A bare generic parameter: no concrete element type
+                        // is known here, so the verdict belongs to the
+                        // instantiation that binds it (§3.6 rule 2). The
+                        // per-instantiation sweep
+                        // (checkFrozenArrayElementInstantiations) reads it.
+                        recordFrozenArrayElementSite(el, &t);
+                        break;
+                    case FrozenArrayElement::Eligible:
+                        break;
                     }
                 }
                 // §14.2/§14.4 (fix #4305, SHARPENED by send-back review): a
@@ -8854,6 +8971,12 @@ void Resolver::resolveTypesInExpr(const ast::Expr& e, Scope* scope) {
         // spelling. Runs after the loop above so every argument already has a
         // resolved TypeRef to record.
         recordStaticReceiverInstantiation(*id, scope);
+        // stdlib §4.19 / spec §3.6 rule 2 (#9238): the `FrozenArray<T>`
+        // element-type restriction at the FACTORY-CALL position
+        // (`FrozenArray<T>.From(…)`). The type argument rides on the
+        // identifier's `typeArgs`, so this spelling never reaches
+        // `resolveNamed`'s type position.
+        checkFrozenArrayFactoryReceiver(*id, scope);
         // fix #7164 (§14.1 / §2.2 / Appendix C.1, v0.343): the §14.1 arity
         // rule at this EXPRESSION position.  The type position enforces it
         // (`resolveNamed`'s "Generic-arity check"); this spelling is not an

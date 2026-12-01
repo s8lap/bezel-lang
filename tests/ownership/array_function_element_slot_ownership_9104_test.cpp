@@ -268,6 +268,16 @@ const char* kIListIndexerSet =
 // §4.19) COPIES the array's slots. The copy's free gave the element reference
 // back while the copy never took one, so a `Clear()` of the source freed the
 // closure the frozen copy still read: a use-after-free at `z[0]()`.
+//
+// fix #9238 (stdlib §4.19 / spec §3.6 rule 2, v0.361): this program is now
+// REJECTED at compile time — §4.19 restricts `FrozenArray<T>`'s element type
+// to "sendable value types and `string`", and a function value is never
+// sendable (spec §30.14). The row's expectation is therefore FLIPPED from
+// "runs and prints 400" to "rejected with §4.19's diagnostic"; the
+// copy/clear codegen this row exercised becomes unreachable, which the
+// issue itself records ("That codegen becomes dead once sema rejects the
+// instantiation. It is harmless, but it can be removed together with the
+// rejection.").
 const char* kFrozenFromThenClear =
     "module P;\n"
     "import System;\n"
@@ -295,6 +305,28 @@ void expectClean(const char* src, const char* out) {
     BEZEL_EXPECT_TRUE(r.ran);          // no leak (the bug), no double-free
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string(out));
+}
+
+// fix #9238 (stdlib §4.19 / spec §3.6 rule 2, v0.361): a `FrozenArray<T>`
+// over a FUNCTION element type is rejected at compile time — §4.19 restricts
+// the element type to "sendable value types and `string`", and a function
+// value is never sendable (spec §30.14). The diagnostic is asserted BY TEXT
+// (the stdlib's §4.19 wording) so a rejection for an unrelated reason cannot
+// pass.
+void expectFrozenArrayElementRejected(const char* src) {
+    JitResult r = runAotChecked(src);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    bool saw = false;
+    for (const auto& d : r.diagnostics.diagnostics())
+        if (d.severity == bezel::Severity::Error &&
+            d.message.find("FrozenArray<T> requires a sendable value type or "
+                           "string; T is not eligible") != std::string::npos &&
+            d.message.find("4.19") != std::string::npos) {
+            saw = true;
+            break;
+        }
+    BEZEL_EXPECT_TRUE(saw);
 }
 
 }  // namespace
@@ -350,6 +382,6 @@ BEZEL_TEST(ownership_array_function_element_slot_ownership_9104,
 }
 
 BEZEL_TEST(ownership_array_function_element_slot_ownership_9104,
-           frozen_array_from_copy_takes_its_own_references_spec_28_11) {
-    expectClean(kFrozenFromThenClear, "400\n");
+           frozen_array_of_a_function_element_is_rejected_spec_4_19) {
+    expectFrozenArrayElementRejected(kFrozenFromThenClear);
 }

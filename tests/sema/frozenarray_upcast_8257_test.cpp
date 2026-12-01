@@ -54,6 +54,7 @@
 
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
@@ -70,6 +71,19 @@ bool hasNotImplicitlyConvertible(const JitResult& r) {
         if (d.severity == bezel::Severity::Error &&
             d.message.find("not implicitly convertible") != std::string::npos &&
             d.message.find("5.1") != std::string::npos)
+            return true;
+    return false;
+}
+
+// stdlib §4.19's element-type diagnostic, VERBATIM as the stdlib quotes it
+// (fix #9238, stdlib §4.19 / spec §3.6 rule 2, v0.361). Asserted by TEXT so
+// a rejection for an unrelated reason cannot pass.
+bool hasFrozenArrayElementRejected(const JitResult& r) {
+    for (const auto& d : r.diagnostics.diagnostics())
+        if (d.severity == bezel::Severity::Error &&
+            d.message.find("FrozenArray<T> requires a sendable value type or "
+                           "string; T is not eligible") != std::string::npos &&
+            d.message.find("4.19") != std::string::npos)
             return true;
     return false;
 }
@@ -504,10 +518,17 @@ BEZEL_TEST(frozenarray_upcast_8257,
 // The ANNOTATED twin at the covariant target: ADMITTED, and the elements are
 // enumerated (the §29.2 wrap applies here too).
 //
-// WITHOUT the fix: compiles, the program SEGVs — `AddressSanitizer: SEGV ...
-// in bz$M.C$Cnt`.
+// fix #9238 (stdlib §4.19 / spec §3.6 rule 2, v0.361): this row's element
+// type is a CLASS (`Dog`), and §4.19 restricts `FrozenArray<T>`'s element
+// type to "sendable value types and `string`" — "For class elements, frozen
+// ownership trees are a designed future extension". The instantiation is
+// therefore REJECTED at compile time, and the row's expectation is FLIPPED
+// from "enumerates" to "rejected with §4.19's diagnostic". The covariant
+// REFERENCE-element conversion this row exercised is no longer expressible
+// (a class element is ineligible), so the covariant case is not lost
+// silently: the §4.19 rejection is what the row now pins.
 BEZEL_TEST(frozenarray_upcast_8257,
-           annotated_twin_dog_to_ienumerable_animal_enumerates) {
+           annotated_twin_class_element_rejected_spec_4_19) {
     JitResult r = runAot(
         "module M;\n"
         "class Animal\n"
@@ -527,29 +548,23 @@ BEZEL_TEST(frozenarray_upcast_8257,
         "    return 0;\n"
         "  end Main;\n"
         "end C;\n");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
-    // The twin's failure on an UNFIXED compiler must be the RIGHT one: an
-    // accepting row may never fail because of the §5.1 over-rejection (that
-    // is the INFERRED twin's symptom), so assert the over-rejection
-    // diagnostic is ABSENT. On an unfixed compiler this row then fails on
-    // its own symptom alone — the ANNOTATED twin's crash
-    // ("program terminated by signal 11") — and the INFERRED twin's row
-    // fails on this very assertion. That is what makes the two twins'
-    // failures UNAMBIGUOUS.
-    BEZEL_EXPECT_FALSE(hasNotImplicitlyConvertible(r));
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(printed(r), std::string("1"));
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejected(r));
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
 // The INFERRED twin at the SAME covariant target: the same conformance facts
-// as the annotated twin above, so it is admitted and enumerates too. Before
-// the fix this position was REJECTED at compile time — the over-rejection the
-// issue is about.
+// as the annotated twin above — and, since fix #9238 (stdlib §4.19 / spec
+// §3.6 rule 2, v0.361), the same §4.19 REJECTION: the element type is a
+// class, and §4.19 restricts the element type to "sendable value types and
+// `string`". The twins' parity — both spellings get the SAME verdict — is
+// what this pair of rows still pins.
 //
-// WITHOUT the fix: the program does not compile at all.
+// WITHOUT the fix: the program does not compile at all (the §5.1
+// over-rejection was the inferred twin's symptom on the unfixed compiler).
 BEZEL_TEST(frozenarray_upcast_8257,
-           inferred_twin_dog_to_ienumerable_animal_enumerates) {
+           inferred_twin_class_element_rejected_spec_4_19) {
     JitResult r = runAot(
         "module M;\n"
         "class Animal\n"
@@ -569,19 +584,10 @@ BEZEL_TEST(frozenarray_upcast_8257,
         "    return 0;\n"
         "  end Main;\n"
         "end C;\n");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
-    // The twin's failure on an UNFIXED compiler must be the RIGHT one: an
-    // accepting row may never fail because of the §5.1 over-rejection (that
-    // is the INFERRED twin's symptom), so assert the over-rejection
-    // diagnostic is ABSENT. On an unfixed compiler this row then fails on
-    // its own symptom alone — the ANNOTATED twin's crash
-    // ("program terminated by signal 11") — and the INFERRED twin's row
-    // fails on this very assertion. That is what makes the two twins'
-    // failures UNAMBIGUOUS.
-    BEZEL_EXPECT_FALSE(hasNotImplicitlyConvertible(r));
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(printed(r), std::string("1"));
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejected(r));
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
 // ---------------------------------------------------------------------------

@@ -799,6 +799,11 @@ void Resolver::run(const ast::SourceFile& src) {
     // each instantiation of the enclosing generic binds (runs after all member
     // types are resolved, so every instantiation has been recorded).
     checkOwningElementInstantiations();
+    // stdlib §4.19 / §3.6 rule 2 (#9238): a `FrozenArray<T>` whose element
+    // slot is a bare generic parameter is re-checked against the type each
+    // instantiation of the enclosing generic binds (runs after all member
+    // types are resolved, so every instantiation has been recorded).
+    checkFrozenArrayElementInstantiations();
     // §15.1.1 / §3.6 rule 2 (#4678): the `[N owned]T` inline-array sibling of
     // checkOwningElementInstantiations above — an owning inline array whose
     // element slot is a bare generic parameter is re-checked against the
