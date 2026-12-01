@@ -1977,8 +1977,38 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
     // keyword of the NEXT member, or some other stray token, and keeps the
     // generic "expected field name or member kind keyword" diagnostic
     // (issue #10011).
-    if (current_.kind == TokenKind::Keyword &&
-        peekNext().kind == TokenKind::Punctuator && peekNext().text == ":") {
+    //
+    // A keyword that is not one of those, followed by something that continues
+    // a FIELD declaration (`:=`, `(`, `<` or an Identifier — the shapes of
+    // `public out := 1;`, `public out(x: int);`, `public out<T>: int;`,
+    // `public out int;`), is a reserved word the author wrote AS the name and
+    // mistyped the rest of: it keeps #9983's one diagnostic at the word
+    // (issue #10025).
+    const auto keywordIsFieldName = [&]() {
+        if (current_.kind != TokenKind::Keyword) return false;
+        const Token& n = peekNext();
+        if (n.kind == TokenKind::Punctuator && n.text == ":") return true;
+        const std::string_view w = current_.text;
+        if (w == "end" || w == "public" || w == "private" ||
+            w == "internal" || w == "protected") {
+            return false;
+        }
+        // The type that would follow the name, spelled as a primitive-type
+        // keyword (`int`, `bool`, ...) or an Identifier.
+        static constexpr std::string_view kTypeKeywords[] = {
+            "bool", "byte", "char", "decimal", "double", "float", "int",
+            "long", "sbyte", "short", "string", "uint", "ulong", "ushort"};
+        if (n.kind == TokenKind::Keyword) {
+            for (std::string_view t : kTypeKeywords) {
+                if (n.text == t) return true;
+            }
+            return false;
+        }
+        return n.kind == TokenKind::Identifier ||
+               (n.kind == TokenKind::Punctuator &&
+                (n.text == ":=" || n.text == "(" || n.text == "<"));
+    };
+    if (keywordIsFieldName()) {
         // §1.4 / Appendix B.1 (v0.361): a reserved word in the FIELD NAME
         // slot. A.4's `FieldDecl ::= Visibility … Identifier ":" Type …`
         // admits only an Identifier in the name slot, so the word the author
@@ -1990,6 +2020,18 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
         reportReservedWordName(current_.text, "a field");
         field->name = current_.text;
         advance();
+        if (!isPunctuator(":")) {
+            // The word was not followed by its field's ':' (issue #10025):
+            // the one diagnostic at the word is the whole report, so the
+            // rest of the declaration is skipped to its ';' (stepped over by the member loop) rather than
+            // cascading into "expected ':' after field name" and friends.
+            while (current_.kind != TokenKind::EndOfFile &&
+                   !isPunctuator(";") && !isKeyword("end")) {
+                advance();
+            }
+            // The member loop's nullptr recovery steps over the `;` itself.
+            return nullptr;
+        }
     } else if (current_.kind != TokenKind::Identifier) {
         if (hadEqualityClause) {
             diagnostics_.report(
