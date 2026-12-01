@@ -13138,9 +13138,78 @@ TypeRef* ExprTC::commonTypeOf(TypeRef* a, TypeRef* b) {
         }
         if (from->kind == TypeRef::Kind::Named) {
             if (from->declaration && to->declaration) {
-                // Defer generics to the variance slice (conservative skip).
-                if (!from->genericArgs.empty() || !to->genericArgs.empty())
-                    return true;
+                // fix #9996 (§20, v0.361): the GENERIC pair has the SAME
+                // common-type rule as the non-generic one. The old "Defer
+                // generics to the variance slice (conservative skip)" returned
+                // TRUE for ANY two `Named` types carrying a generic argument,
+                // so §20's rule ("the common type of branch types A and B is
+                // whichever of the two the other implicitly converts into ...
+                // If neither converts into the other, the expression is a
+                // compile error directing to an explicit conversion or upcast
+                // -- there is no sibling-class least-upper-bound search")
+                // never fired for a GENERIC pair: an `if`/`case` join of two
+                // sibling generic classes took the FIRST branch's class as
+                // its type, and every use of the value then ran that class's
+                // members over the other branch's object (MEASURED: the §29.2
+                // enumerator of the joined `IEnumerable<int>` was the FIRST
+                // branch's enumerator, so the second branch's elements were
+                // read at the first branch's field offsets -- `5,5,` for
+                // `5,66,5,`). The non-generic twin was already rejected (the
+                // conformance case s20_0007, "sibling classes with no
+                // reciprocal conversion have no common type -- no LUB
+                // search"), and #9474 removed the same blanket for function
+                // types. The generic-ness of the pair is no part of the rule:
+                // what decides it is whether one of the two is a subtype of
+                // the other (or of its base class) — but read on the
+                // INSTANTIATIONS, because §20's rule IS the §5.1 implicit
+                // conversion rule and §5.1's conversion to a GENERIC target
+                // is §12.9's instantiation-aware one.
+                //
+                // The declaration-only `isSubtype` is NOT §5.1's reference
+                // conversion for a generic pair: it compares the
+                // DECLARATIONS, so it read `Gen<int>` as convertible into
+                // `Base<string>` — the class chain reaches `Base<int>`, not
+                // `Base<string>`, and a class's type arguments are invariant
+                // (§12.9: "Classes, records, and concrete generic types are
+                // always invariant"). That unsound accept is the mirror
+                // image of the unsound accept this fix removes, so the pair
+                // is read the way `checkAssignable`'s §12.9 branch reads it
+                // (#4892):
+                //   * SAME declaration → §12.9's variance over the type
+                //     arguments (identity for an invariant parameter);
+                //   * DIFFERENT declarations → §5.1's NOMINAL relation (a
+                //     subtype into its base class or implemented interface)
+                //     AND the instantiation reached along that chain — what
+                //     a class implements is an INSTANTIATION (§12.9), so
+                //     `Gen<int>` reaches `Base<int>`.
+                if (!from->genericArgs.empty() || !to->genericArgs.empty()) {
+                    const std::unordered_set<std::string_view> freeNames =
+                        currentScopeGenericParamNames();
+                    if (from->declaration == to->declaration) {
+                        // Same declaration: §12.9's variance over the
+                        // arguments (a class's parameter is invariant, so
+                        // `Gen<int>` and `Gen<string>` are not convertible).
+                        return variantGenericAssignable(from, to, isSubtype,
+                                                        &freeNames);
+                    }
+                    // Different declarations: the nominal relation must hold.
+                    if (!isSubtype(from->declaration, to->declaration))
+                        return false;
+                    if (to->genericArgs.empty()) return true;
+                    // ... and the instantiation REACHED must match `to`'s
+                    // arguments. An empty collection (a chain the walk cannot
+                    // follow) keeps the prior conservative accept rather
+                    // than over-rejecting.
+                    std::vector<TypeRef*> impls;
+                    collectAncestorInstantiationsOf(from, to->declaration,
+                                                    impls);
+                    if (impls.empty()) return true;
+                    for (TypeRef* impl : impls)
+                        if (variantGenericAssignable(impl, to, isSubtype,
+                                                     &freeNames))
+                            return true;
+                    return false;
+                }
                 if (from->declaration == to->declaration) return true;
                 return isSubtype(from->declaration, to->declaration);
             }
