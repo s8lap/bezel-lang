@@ -34595,11 +34595,52 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
         // name it by the §5 receiver interface it stands for.
         std::string_view diagName =
             colName.empty() ? std::string_view("IEnumerable") : colName;
+        // fix #9975 (§5.1, stdlib §4.8, v0.361): the entry-shaped
+        // `ICollection<DictionaryEntry<K, V>>` members of `Dictionary<K, V>`
+        // — `Add(entry)`, `Contains(entry)`, `Remove(entry)` (stdlib §4.8's
+        // prose, and stdlib §1's elision rule, which makes the interface's
+        // `Add(item: DictionaryEntry<K, V>)` a public member of the class
+        // BESIDE the class's own `Add(key: K, value: V)`) — take an ENTRY, so
+        // the entry is admitted at those positions.
+        //
+        // This helper types every one of those positions against the KEY
+        // parameter (`itemTy` is `recvTy->genericArgs[0]`), so the entry
+        // arrives at `checkAssignable` with a PRIMITIVE target and #9975's
+        // arm — the rule that §5.1's closed table has no record→primitive
+        // row — would refuse it. The exemption is stated HERE, at the one
+        // site that knows the position is entry-shaped, and ONLY for the
+        // arity-1 forms: at arity 2 `Add` is the class's own
+        // `Add(key: K, value: V)` (stdlib §4.8), whose first parameter is a
+        // KEY, not an entry.
+        //
+        // `OwningDictionary<K, V>` (stdlib §4.9) conforms to `IDisposable`
+        // ONLY and `SortedDictionary<K, V>` (stdlib §4.17) conforms to the
+        // READ-ONLY `IReadOnlyCollection<DictionaryEntry<K, V>>`, so NEITHER
+        // declares an entry form: their `Contains(key: K)` / `Remove(key: K)`
+        // positions are keyed and take no entry. (MEASURED on the base:
+        // `sd.Contains(entry)` and `od.Contains(entry)` compiled and then
+        // emitted MALFORMED IR — "Invalid operand types for ICmp
+        // instruction" — so refusing the entry there is a fix, not a
+        // regression.)
+        const bool entryShapedPos =
+            colName == "Dictionary" && i == 0 && ce.args.size() == 1 &&
+            (m == "Add" || m == "Contains" || m == "Remove") &&
+            argTy->kind == TypeRef::Kind::Named && !argTy->declaration &&
+            argTy->headName() == "DictionaryEntry";
         checkAssignable(
             argTy, paramTy, a.value->span.begin,
             std::string("argument to `") + std::string(diagName) + "<T>." +
             std::string(m) + "`",
-            a.value.get());  // §7.4 / §27.6 (#1191) — narrowing-aware
+            a.value.get(),  // §7.4 / §27.6 (#1191) — narrowing-aware
+            /*freeTypeParamNames=*/nullptr,
+            /*allowMethodRefOverloadSelection=*/true,
+            // `callAlreadyRefused` joins the entry-shaped exemption for the
+            // ONE-diagnostic-per-call discipline above: a call the arity
+            // table has already refused (`sd.Add(entry)` / `od.Add(entry)` —
+            // §4.17 declares no arity-1 `Add`, §4.9 declares no entry form)
+            // keeps that refusal as its only diagnostic, and the entry is
+            // not diagnosed a second time.
+            /*allowDictionaryEntrySource=*/entryShapedPos || callAlreadyRefused);
     }
 }
 

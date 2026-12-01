@@ -9159,7 +9159,7 @@ void ExprTC::checkAssignable(
     TypeRef* from, TypeRef* to, SourceLocation loc, const std::string& what,
     const ast::Expr* fromExpr,
     const std::unordered_set<std::string_view>* freeTypeParamNames,
-    bool allowMethodRefOverloadSelection) {
+    bool allowMethodRefOverloadSelection, bool allowDictionaryEntrySource) {
     // fix #4897 (§27.1.1 v0.307 / §27.6): a bare (unqualified) method-group
     // identifier resolves its symbol (ctx_.setExprSymbol, ExprTypecheck_Exprs
     // .cpp's IdentifierExpr handling) but is never assigned a Function
@@ -10148,6 +10148,82 @@ void ExprTC::checkAssignable(
         reportNotConvertible(
             "a deferred stdlib §5 operator yields a lazy `IEnumerable<T>` "
             "sequence, which converts to no primitive type");
+        return;
+    }
+    // fix #9975 (§5.1, stdlib §4.8, v0.361): the `DictionaryEntry<K, V>` RECORD
+    // as the SOURCE of a conversion to a PRIMITIVE.
+    //
+    // stdlib §4.8 declares the entry type a RECORD:
+    //   `public record DictionaryEntry<K, V>(Key: K, Value: V);`
+    // and §5.1's implicit-conversion table is CLOSED — it lists numeric
+    // widening/narrowing rows, the nullable rows, the reference conversions
+    // and the boxing row, and NO record→primitive row. So
+    // `var n: int := e` over an entry has no row to satisfy and must be
+    // REFUSED.
+    //
+    // MEASURED on the base (r30-c1 @ 7dfe30c70), before this arm:
+    //   * `var n: int := e` COMPILED and the `int` slot held the entry's
+    //     ADDRESS — the program printed 924713024 (the issue's own run
+    //     printed 870417968; the same defect, a different address);
+    //   * at a `string` / `char` / `bool` target the same read emitted
+    //     MALFORMED IR ("Call parameter type does not match function
+    //     signature!", "Trunc only operates on integer") and the LLVM
+    //     verifier ABORTED the compile;
+    //   * `e in d` (the §17.5 key-membership form) emitted malformed IR too
+    //     ("Invalid operand types for ICmp instruction"), and
+    //   * `Take(e)` at a user `method Take(s: string)` emitted malformed IR
+    //     ("Call parameter type does not match function signature!").
+    // So the conversion was not a silent wrong value only: it reached the
+    // back end as a mis-typed slot.
+    //
+    // WHY THE ENTRY NEEDS AN ARM OF ITS OWN. `DictionaryEntry<K, V>` has no
+    // user TypeSymbol under EITHER carrier of the name (`declaration ==
+    // nullptr`), and every record arm of this function keys on
+    // `from->declaration` — the mixed class/primitive gate, the Named-Named
+    // gate, the value-builtin gate — so the entry fell through all of them
+    // to the catch-all accept. `headName()` is the ONE spelling that
+    // recognises BOTH carriers: the synthetic `importedName="DictionaryEntry"`
+    // tag (the `for`-handler element type) and the WRITTEN annotation's
+    // astNode head (§29.2's wrap face, `var e: IEnumerable<DictionaryEntry<
+    // string, V>> := d;`) — the same pair the §9.4 `DictionaryEntry` guard
+    // reads (the `.Key`/`.Value` read-only arm in the assignment handler),
+    // so the two carriers cannot drift apart again.
+    //
+    // `Object` stays admitted: §8.6's boxing is the one conversion a record
+    // has, and the §4.8 entry is a value record, so `var o: Object := e` is
+    // legal (MEASURED: it compiles on the base and must keep compiling).
+    //
+    // THE ONE EXEMPTION, and why it is not in this function. The
+    // entry-shaped members of `Dictionary<K, V>` — `Add(entry)`,
+    // `Contains(entry)`, `Remove(entry)`, the
+    // `ICollection<DictionaryEntry<K, V>>` forms of stdlib §4.8 (and stdlib
+    // §1's elision rule) — take an ENTRY, so the entry is admitted THERE.
+    // This compiler types those positions against the KEY parameter
+    // (`checkBuiltinCollectionCallArgs` reads `recvTy->genericArgs[0]`), so
+    // the entry arrives here with a PRIMITIVE target and would be refused
+    // here. The exemption is therefore stated at the ONE call site that
+    // knows the position is entry-shaped (`allowDictionaryEntrySource`), not
+    // here — a position that merely HOLDS an entry (a local, a field, a
+    // `string` parameter) gets no exemption. `OwningDictionary` (§4.9) and
+    // `SortedDictionary` (§4.17) declare NO entry form — `IDisposable` only /
+    // read-only — so their keyed `Contains(key: K)` / `Remove(key: K)`
+    // positions refuse the entry, as they must.
+    //
+    // The same flag is set when the call has ALREADY been refused by another
+    // gate, so that a refused call keeps ONE diagnostic (the one-diagnostic-
+    // per-call discipline): `sd.Add(entry)` / `od.Add(entry)` are refused by
+    // the §22.6 arity table (§4.17 declares no arity-1 `Add`; §4.9 declares
+    // no entry form), and the entry is not diagnosed a second time.
+    if (!allowDictionaryEntrySource &&
+        from->kind == TypeRef::Kind::Named && !from->declaration &&
+        from->headName() == "DictionaryEntry" &&
+        to->kind == TypeRef::Kind::Primitive &&
+        to->primitive != PrimitiveType::Object) {
+        reportNotConvertible(
+            "the source is the record `DictionaryEntry<K, V>` (stdlib §4.8), "
+            "and §5.1's implicit-conversion table is closed and lists no "
+            "conversion from a record to a primitive type — read the entry's "
+            "`.Key` or `.Value` instead");
         return;
     }
     // fix #8098 (§5.1, stdlib §5 / §4.1 / §4.12, v0.355): the SAME lazy

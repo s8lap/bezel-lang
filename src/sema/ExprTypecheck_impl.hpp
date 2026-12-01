@@ -3017,12 +3017,24 @@ private:
     void checkBorrowErasingPosition(TypeRef* from, TypeRef* to,
                                     SourceLocation loc);
 
+    // fix #9975 (§5.1, stdlib §4.8, v0.361): `allowDictionaryEntrySource`
+    // admits a `DictionaryEntry<K, V>` SOURCE at a position where the
+    // standard library DECLARES an entry-shaped parameter — the
+    // `ICollection<DictionaryEntry<K, V>>` forms of `Dictionary<K, V>`
+    // (stdlib §4.8 / stdlib §1's elision rule): `Add(entry)`,
+    // `Contains(entry)`, `Remove(entry)`. Every other conversion site
+    // refuses the entry, because §5.1's closed table has no record→primitive
+    // row. The flag is set by the ONE call site that knows the position is
+    // entry-shaped (`checkBuiltinCollectionCallArgs`), never by a caller that
+    // merely holds an entry; the same call site also sets it when the call
+    // has ALREADY been refused, so that a refused call keeps one diagnostic.
     void checkAssignable(
         TypeRef* from, TypeRef* to, SourceLocation loc,
         const std::string& what, const ast::Expr* fromExpr = nullptr,
         const std::unordered_set<std::string_view>* freeTypeParamNames =
             nullptr,
-        bool allowMethodRefOverloadSelection = true);
+        bool allowMethodRefOverloadSelection = true,
+        bool allowDictionaryEntrySource = false);
 
     // §5.1 "Constant narrowing" (#2925) — the ONE definition of the rule, for
     // every §5.1 conversion site. Verbatim (v0.240):
