@@ -1973,6 +1973,21 @@ llvm::Function* Emitter::buildSortedKeyComparator(const sema::TypeRef* keyTy) {
         return fn;
     }
 
+    // fix #9397 (stdlib §4.18 / §4.17 / §4.4 / §2.8, spec §10.5 / §14.2 rule 4,
+    // v0.360): an ENUM key/element that declares `CompareTo` is ordered by
+    // THAT member. Before this arm an enum (a Named VALUE type stored INLINE
+    // as its underlying integer, §10.3, CG24/CG30) fell to the integer
+    // `bz$sdcmp$i32` comparator below, which ranks by the ORDINAL, so
+    // `SortedSet<E>` / `SortedDictionary<E, V>` ignored the enum's own order.
+    // The thunk is the one the `Array<T>.Sort()` (#8652) and LINQ `OrderBy`
+    // (#8384) arms share, and its slot ABI (the address of the inline enum
+    // value) is the one this comparator's callers pass. An enum that declares
+    // no matching `CompareTo` (the thunk declines it) keeps the ordinal
+    // comparator below, as before.
+    if (llvm::Function* enumCmp =
+            buildEnumCompareToThunk(resolveTypeParamRef(keyTy)))
+        return enumCmp;
+
     // Build a unique name per key LLVM type to cache it per module.
     std::string name = "bz$sdcmp$";
     // per stdlib §2.5 (#7716): a DateTime is an i64 carrying its Kind in bits
