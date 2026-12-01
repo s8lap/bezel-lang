@@ -419,11 +419,25 @@ Token Lexer::next() {
         return scanCharLiteral();
     }
     if (b == '"') {
+        // §18.4 / §18.6 / §18.5: there is no triple-quoted string form, so
+        // the `"""` opening is recognised here and reported once — see
+        // scanTripleQuotedString.
+        if (position_ + 2 < source_.size() && source_[position_ + 1] == '"' &&
+            source_[position_ + 2] == '"') {
+            return scanTripleQuotedString(0);
+        }
         return scanStringLiteral();
     }
     if (b == '@' && position_ + 1 < source_.size() &&
         source_[position_ + 1] == '"') {
         return scanVerbatimString();
+    }
+    if (b == '$' && position_ + 3 < source_.size() &&
+        source_[position_ + 1] == '"' && source_[position_ + 2] == '"' &&
+        source_[position_ + 3] == '"') {
+        // §18.5: the interpolated string with a triple-quoted opening — the
+        // same unsupported form, and the same cascade, so it is named too.
+        return scanTripleQuotedString(1);
     }
     if (b == '$' && position_ + 1 < source_.size() &&
         source_[position_ + 1] == '"') {
@@ -583,6 +597,69 @@ Token Lexer::scanStringLiteral() {
         diagnostics_.report(Severity::Error, startLoc,
                             "unterminated string literal");
     }
+    return Token{TokenKind::StringLiteral,
+                 source_.substr(start, position_ - start),
+                 startLoc};
+}
+
+// §18.4 / §18.6 / §18.5 (v0.361): Bezel's string forms are `"…"` (§18.4),
+// `@"…"` (§18.6), `$"…"` (§18.5) and `$@"…"` (§18.7) — there is NO
+// triple-quoted form, and §1.2's token taxonomy is closed (a token is a
+// keyword, identifier, literal, operator or punctuation symbol — there is no
+// "unknown literal" token). So a `"""` opening is recognised HERE and
+// reported once, at the opening quote.
+//
+// `prefixLen` is the length of what PRECEDES the opening `"""`: 0 for the
+// plain form (§18.4), 1 for the interpolated one (§18.5, `$"""`), which is the
+// same unsupported form and drew the same cascade.
+//
+// Before this, the lexer read `"""` as `""` + `"` — an empty string literal
+// and the start of another — so the text the writer meant as one literal was
+// lexed as ordinary tokens, and the parser reported one `expected ';'` per
+// token of it: 4 lines for the issue's repro, 17 for the ergonomics study's
+// JSON text (row N011), none of them naming the literal.
+//
+// The literal's extent is skipped whole, so its content never becomes a token
+// stream: the scan runs to the closing `"""` (which may be on a later line —
+// a triple-quoted literal in a language that HAS one spans lines), and with no
+// closing `"""` at all it ends at the end of its own line, leaving the rest
+// of the file to lex normally.
+//
+// The token that stands in for the rejected literal is a StringLiteral, so
+// the parser sees ONE expression where the literal was and does not cascade:
+// the diagnostic above is the only one the program draws.
+Token Lexer::scanTripleQuotedString(std::size_t prefixLen) {
+    const std::size_t start = position_;
+    const SourceLocation startLoc = locationAt(start);
+    // The diagnostic points at the OPENING QUOTES, which is where the
+    // unsupported form begins (for the interpolated form that is one column
+    // in, past the `$`).
+    const SourceLocation quoteLoc = locationAt(start + prefixLen);
+    diagnostics_.report(
+        Severity::Error, quoteLoc,
+        "triple-quoted string literal is not a Bezel string form — use a "
+        "string literal (§18.4), a verbatim string (§18.6) or an interpolated "
+        "string (§18.5)");
+    position_ += prefixLen + 3;  // past the prefix and the opening `"""`
+    std::size_t lineEnd = 0;
+    bool sawLineEnd = false;
+    while (position_ < source_.size()) {
+        const char c = source_[position_];
+        if (c == '\n' || c == '\r') {
+            if (!sawLineEnd) {
+                lineEnd = position_;
+                sawLineEnd = true;
+            }
+        } else if (c == '"' && position_ + 2 < source_.size() &&
+                   source_[position_ + 1] == '"' && source_[position_ + 2] == '"') {
+            position_ += 3;  // past the closing `"""`
+            return Token{TokenKind::StringLiteral,
+                         source_.substr(start, position_ - start),
+                         startLoc};
+        }
+        ++position_;
+    }
+    if (sawLineEnd) position_ = lineEnd;
     return Token{TokenKind::StringLiteral,
                  source_.substr(start, position_ - start),
                  startLoc};

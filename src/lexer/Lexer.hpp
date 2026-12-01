@@ -53,6 +53,13 @@ private:
     Token scanCharLiteral();
     Token scanStringLiteral();
     Token scanVerbatimString();
+    // §18.4 / §18.6 / §18.5 (v0.361): Bezel has no triple-quoted string
+    // form, so a `"""` opening is recognised and reported ONCE, at the
+    // opening quote — instead of being lexed as `""` + `"`, which made the
+    // parser report one `expected ';'` per token of the text that followed.
+    // `prefixLen` is what precedes the opening `"""`: 0 for the plain form
+    // (§18.4), 1 for the interpolated one (§18.5, `$"""`).
+    Token scanTripleQuotedString(std::size_t prefixLen);
     // Slice 51: `$"..."` and `$@"..."` interpolated-string literals (§18.5/
     // §18.7). The scan tracks `{` / `}` balanced runs inside the string so
     // `{ ... }` interpolation parts are taken as opaque (the parser will

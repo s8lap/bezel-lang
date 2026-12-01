@@ -8,6 +8,7 @@
 #include "support/lex_support.hpp"
 #include "test_harness.hpp"
 
+using bezel::DiagnosticEngine;
 using bezel::TokenKind;
 using bezel::test::expectLexError;
 using bezel::test::expectTokens;
@@ -86,4 +87,20 @@ BEZEL_TEST(lexer_string_literals, spec_18_8_surrogate_via_U_is_error) {
 // requires the closing quote.
 BEZEL_TEST(lexer_string_literals, unterminated_is_error) {
     expectLexError("\"hello");
+}
+
+// §18.4 / §18.6 / §18.5: Bezel's string forms are `"…"` (§18.4), `@"…"`
+// (§18.6), `$"…"` (§18.5) and `$@"…"` (§18.7) — there is NO triple-quoted
+// form, and §1.2's token taxonomy is closed (a token is a keyword,
+// identifier, literal, operator or punctuation symbol). So a `"""` opening is
+// a lexical error: the lexer recognises it and reports it ONCE, at the
+// opening quote, and takes the whole literal as ONE token — so the text
+// inside is not lexed as ordinary tokens (fix #9954; before the fix the
+// opening read as `""` + `"`, and the parser then reported one
+// `expected ';'` per token of the text that followed).
+BEZEL_TEST(lexer_string_literals, spec_18_4_no_triple_quoted_string_form) {
+    DiagnosticEngine diagnostics;
+    auto tokens = lexAll("\"\"\"abc\"\"\"", diagnostics);
+    BEZEL_EXPECT_TRUE(diagnostics.hasErrors());
+    expectTokens(tokens, {{TokenKind::StringLiteral, "\"\"\"abc\"\"\""}});
 }
