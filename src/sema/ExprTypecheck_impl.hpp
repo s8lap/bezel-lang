@@ -4816,9 +4816,26 @@ private:
     // slipped past `checkAssignable`'s free-type-var fallback and
     // reached codegen as a SIGSEGV at the interface dispatch
     // (measured, identical to #4302's signature).
+    // fix #9956 (§14.5 phase 1 + §22.6, v0.361): `inferredSubst` is the
+    // METHOD's own type-parameter → concrete-TypeRef binding for the type
+    // arguments INFERRED from this call's arguments (§14.5 phase 1), built
+    // by `typeCall` and threaded into `checkArgsAgainstParams` so the
+    // per-argument §5.1 assignability check runs against the SUBSTITUTED
+    // parameter type — §14.5 phase 1: "Conversions get their say
+    // afterward, argument by argument, at the §22.6 applicability check
+    // against the substituted signature"; §22.6 step 3: "Applicability
+    // over the (substituted) signatures". Without it a type parameter
+    // that appears only INSIDE a function-typed parameter slot
+    // (`Reverse<T>(cmp: (T, T) -> int)`) reached the check unsubstituted,
+    // so the argument was compared against the unsubstituted `(T, T) -> int`
+    // and drew a spurious "not implicitly convertible to the target type
+    // (§5.1)" at the CALL SITE — before the call-bounded (§28.14)
+    // diagnostics the same program really has.
     void checkCallArity(
         const ast::CallExpr& ce, MethodSymbol* ms,
         const std::unordered_map<std::string_view, TypeRef*>* explicitSubst =
+            nullptr,
+        const std::unordered_map<std::string_view, TypeRef*>* inferredSubst =
             nullptr);
 
     // §2.2 / §2.5 / §2.6 step 3 (issue #328 inc 3): type-check a call to an
@@ -5440,6 +5457,18 @@ private:
     // #4310's suite) reject this one too — `IHolder` is a Named with a
     // declaration, so `Widget3` is not a subtype and the diagnostic
     // fires.
+    // fix #9956 (§14.5 phase 1 + §22.6, v0.361): `inferredSubst` is the
+    // type-argument binding INFERRED for this call (§14.5 phase 1). The
+    // §5.1 check above runs against the SUBSTITUTED parameter type: §14.5
+    // phase 1 puts the conversions "afterward, argument by argument, at the
+    // §22.6 applicability check against the substituted signature", and §22.6
+    // step 3 runs "applicability over the (substituted) signatures". The
+    // EXPLICIT binding above is one half of that; this is the INFERRED half.
+    // A type parameter that appears only INSIDE a function-typed parameter
+    // slot (`Reverse<T>(cmp: (T, T) -> int)`) has no deferral in the
+    // function-value slot comparison (§27.1.1), so an unsubstituted
+    // `(T, T) -> int` target rejected the argument that the substituted
+    // signature admits.
     void checkArgsAgainstParams(
         const std::vector<ast::Param>& params,
         const std::vector<ast::CallArgument>& args, SourceLocation loc,
@@ -5450,6 +5479,8 @@ private:
         const std::vector<std::pair<std::string, TypeRef*>>* extBinding =
             nullptr,
         const std::unordered_map<std::string_view, TypeRef*>* explicitSubst =
+            nullptr,
+        const std::unordered_map<std::string_view, TypeRef*>* inferredSubst =
             nullptr);
 
     // fix-forward #5469 (§14.2 / §5.1, v0.315): the CONSTRAINT's own

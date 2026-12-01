@@ -10957,6 +10957,18 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
     // the address of this map, and `checkArgsAgainstParams` substitutes
     // it into each parameter's declared type before the §5.1 check.
     std::unordered_map<std::string_view, TypeRef*> explicitSubst;
+    // fix #9956 (§14.5 phase 1 + §22.6, v0.361): the INFERRED type-argument
+    // substitution map, hoisted the same way as `explicitSubst` above, so
+    // the per-argument §5.1 assignability check can be run against the
+    // SUBSTITUTED signature — §14.5 phase 1: "Conversions get their say
+    // afterward, argument by argument, at the §22.6 applicability check
+    // against the substituted signature"; §22.6 step 3: "Applicability
+    // over the (substituted) signatures". Stays empty unless this call's
+    // inference (§14.5 phase 1) bound a type parameter; `checkCallArity` is
+    // told the address of this map, and `checkArgsAgainstParams`
+    // substitutes it into each parameter's declared type before the §5.1
+    // check.
+    std::unordered_map<std::string_view, TypeRef*> inferredSubst;
     // §22.6: overload resolution. The callee initially resolved to one
     // method of its name (first-in-source); re-select among the same-named
     // overloads. When the name has multiple same-arity all-positional
@@ -13104,6 +13116,24 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         }
                         return;  // skip constraint check + codegen for this call
                     }
+                    // fix #9956 (§14.5 phase 1 + §22.6, v0.361): publish the
+                    // INFERRED type-argument binding for the per-argument
+                    // §5.1 check below (`checkCallArity` →
+                    // `checkArgsAgainstParams`), which must judge each
+                    // argument against the SUBSTITUTED signature — §14.5
+                    // phase 1: "Conversions get their say afterward,
+                    // argument by argument, at the §22.6 applicability check
+                    // against the substituted signature"; §22.6 step 3:
+                    // "Applicability over the (substituted) signatures".
+                    //
+                    // Only a DETERMINED binding is published (a non-null,
+                    // non-error type): an unresolved one substitutes
+                    // nothing, and §14.5's own inference failure is reported
+                    // above (the #4089 "cannot infer the type argument"
+                    // check), never as a conversion failure.
+                    for (const auto& [nm, ty] : argSubst)
+                        if (ty && ty->kind != TypeRef::Kind::Error)
+                            inferredSubst[nm] = ty;
                     // §14.2 (v0.327, #5685): inferred type arguments at a dispatched
                     // generic method call also reject inline array and move-only types
                     // — the inference produces the same malformed type argument that
@@ -13770,6 +13800,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         checkMethodGenericConstraints(argSubst);
                         checkAsyncInstantiationBorrowBearing(argSubst);
                     }
+                    // fix #9956 (§14.5 phase 1 + §22.6, v0.361): the same
+                    // publication the non-void arm makes above — a call to a
+                    // void generic method is checked against the SUBSTITUTED
+                    // signature just the same (§14.5 phase 1: the
+                    // applicability check runs "against the substituted
+                    // signature"; §22.6 step 3).
+                    for (const auto& [nm, ty] : argSubst)
+                        if (ty && ty->kind != TypeRef::Kind::Error)
+                            inferredSubst[nm] = ty;
                     // §14.2 (v0.327, #5685): inferred type arguments at a dispatched
                     // void-returning generic method call also reject inline array and
                     // move-only types — mirrors the non-void arm's check above.
@@ -26451,7 +26490,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         // params into each parameter's declared type before the §5.1 check
         // — see that function's header for why the unsubstituted `T` would
         // otherwise silently accept a non-conforming argument.
-        checkCallArity(ce, ms, &explicitSubst);
+        //
+        // fix #9956 (§14.5 phase 1 + §22.6, v0.361): pass the INFERRED
+        // type-argument substitution map as well — the applicability check
+        // runs "against the substituted signature" (§14.5 phase 1; §22.6
+        // step 3), and the inferred half was the one that was missing.
+        checkCallArity(ce, ms, &explicitSubst, &inferredSubst);
     }
 
     // §7 / stdlib §9.6 (#2315): a primitive `string` instance-method call
@@ -26975,7 +27019,8 @@ void ExprTC::checkNullableCastConstantOperand(const ast::Expr& operand,
 
 void ExprTC::checkCallArity(
     const ast::CallExpr& ce, MethodSymbol* ms,
-    const std::unordered_map<std::string_view, TypeRef*>* explicitSubst) {
+    const std::unordered_map<std::string_view, TypeRef*>* explicitSubst,
+    const std::unordered_map<std::string_view, TypeRef*>* inferredSubst) {
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     // §2.2 / §2.5 (issue #328 inc 3): an imported method has no ast::MethodDecl;
     // type-check the call against the imported signature (§2.6 step 3) using the
@@ -27061,7 +27106,7 @@ void ExprTC::checkCallArity(
             md->params, ce.args, ce.span.begin,
             std::string("call to `") + std::string(ms->name) + "`",
             recvTarget, /*classParent=*/nullptr, md, extBinding,
-            explicitSubst);
+            explicitSubst, inferredSubst);
         return;
     }
     if (!md || !ms->parent) {
@@ -27148,7 +27193,8 @@ void ExprTC::checkCallArity(
                                    std::string("call to `") +
                                    std::string(ms->name) + "`",
                                    recvTarget, ms->parent, md,
-                                   /*extBinding=*/nullptr, explicitSubst);
+                                   /*extBinding=*/nullptr, explicitSubst,
+                                   inferredSubst);
             return;
         }
         // Multi-overload set: overload resolution already validated the call
@@ -27163,7 +27209,7 @@ void ExprTC::checkCallArity(
                                    std::string("call to `") +
                                    std::string(ms->name) + "`",
                                    recvTarget, ms->parent, md, /*extBinding=*/nullptr,
-                                   explicitSubst);
+                                   explicitSubst, inferredSubst);
         else if (md->genericParams.empty()) {
             // fix #5684 (§5.1 / §14.1, v0.313): overload resolution validated
             // the call by applicability (arity, named args), but checkAssignable
@@ -27180,7 +27226,8 @@ void ExprTC::checkCallArity(
                                   std::string("call to `") +
                                       std::string(ms->name) + "`",
                                   recvTarget, ms->parent, md,
-                                  /*extBinding=*/nullptr, explicitSubst);
+                                  /*extBinding=*/nullptr, explicitSubst,
+                                  inferredSubst);
             // fix #5208 (§27.6, v0.313): overload resolution validated the
             // call by applicability, never through checkAssignable, so a
             // method reference bound to a function-typed parameter of the
@@ -27218,7 +27265,7 @@ void ExprTC::checkCallArity(
                            std::string("call to `") +
                            std::string(ms->name) + "`",
                            recvTarget, ms->parent, md, /*extBinding=*/nullptr,
-                           explicitSubst);
+                           explicitSubst, inferredSubst);
 }
 
 // §2.2 / §2.5 / §2.6 step 3 (issue #328 inc 3): type-check a call to an imported
@@ -34802,6 +34849,19 @@ ExprTC::constraintReceiverSubst(const ast::Expr* receiver,
     return out;
 }
 
+// fix #9956 (§14.5 phase 1, v0.361): true iff `t` is a BARE type-parameter
+// reference — the shape a method's own type parameter resolves to at a
+// parameter position (a declaration-less Named with a single name part, no
+// generic arguments, and no alias-qualified builtin spelling). Mirrors
+// `substituteReturnType`'s bare-parameter branch (above, this file) and
+// `isFreeGenericTypeVarRef` (ExprTypecheck.cpp, file-local).
+static bool isBareTypeParamRef(const TypeRef* t) {
+    return t && t->kind == TypeRef::Kind::Named && !t->declaration &&
+           t->astNode && t->astNode->name &&
+           t->astNode->name->parts.size() == 1 &&
+           !t->astNode->aliasQualifiedBuiltin && t->genericArgs.empty();
+}
+
 // Slices T5/T6/T7: shared check of an argument list against a parameter
 // list — §22.5 binding (positional then named, arity, no-duplicate,
 // required-supplied), then per-argument assignability over the bound
@@ -34813,7 +34873,8 @@ void ExprTC::checkArgsAgainstParams(
     TypeSymbol* classParent,
     const ast::MethodDecl* calleeMethodDecl,
     const std::vector<std::pair<std::string, TypeRef*>>* extBinding,
-    const std::unordered_map<std::string_view, TypeRef*>* explicitSubst) {
+    const std::unordered_map<std::string_view, TypeRef*>* explicitSubst,
+    const std::unordered_map<std::string_view, TypeRef*>* inferredSubst) {
     // per §22.5: bind arguments to parameters. The binding emits its own
     // arity / named-arg diagnostics; on failure there is no consistent
     // per-parameter mapping to type-check, so stop here.
@@ -35166,12 +35227,58 @@ void ExprTC::checkArgsAgainstParams(
                 *cl, paramTy, &calleeFreeParamNames);
         }
         TypeRef* argTy_ = ctx_.exprType(*a.value);
+        // fix #9956 (§14.5 phase 1 + §22.6, v0.361): the §5.1 check below
+        // runs against the SUBSTITUTED signature — §14.5 phase 1: "Conversions
+        // get their say afterward, argument by argument, at the §22.6
+        // applicability check against the substituted signature"; §22.6 step
+        // 3: "Applicability over the (substituted) signatures". The EXPLICIT
+        // type-argument binding is substituted into `paramTy` above (fix
+        // #4325); the INFERRED one is substituted here.
+        //
+        // MEASURED (#9956): `Compare.Reverse(Compare.By<int, int>(…))` against
+        // `Reverse<T>(cmp: (T, T) -> int)` inferred `T := int` (§14.5 phase
+        // 1), so the substituted signature's parameter is `(int, int) -> int`
+        // and the argument — a `(int, int) -> int` value — is admissible. The
+        // check ran against the UNSUBSTITUTED `(T, T) -> int` instead, and
+        // §27.1.1's function-value slot comparison has no deferral for a
+        // target slot that still names a type parameter: the slot comparison
+        // failed, and the call site drew a spurious "not implicitly
+        // convertible to the target type (§5.1)" — a conversion failure the
+        // program does not have, reported BEFORE the §28.14 call-bounded
+        // diagnostics the same program really has (and at the call site,
+        // not at the declaration that causes them).
+        //
+        // A BARE type parameter is left unsubstituted: §14.5 phase 1's own
+        // rule for that position is "a parameter type that is a bare type
+        // parameter X binds X to the argument's static type", so the
+        // argument IS the target there, and `checkAssignable`'s
+        // free-type-parameter arm already defers it (fix #5178). Substituting
+        // it instead would judge a lambda argument (§14.5 phase 2 — a lambda
+        // is target-typed, not self-determined) against its own inferred type
+        // and ADMIT a program whose type argument the inference never
+        // determined.
+        //
+        // The name is looked up in the CALLEE's own generic parameters, not
+        // in `calleeFreeParamNames` (which has the receiver class's
+        // same-spelled parameters erased, fix #4915): a method type
+        // parameter that SHADOWS its receiver class's is a bare type
+        // parameter of the callee too, and #4915 keeps that call REJECTED
+        // ("Excluding the name keeps the pre-#4915 reject, which is spurious
+        // for a shadowing method but never an unsound accept" — codegen's
+        // substitution maps are keyed by name and cannot bind both `T`s,
+        // #4862). Substituting there would turn that deliberate rejection
+        // into an accept.
+        TypeRef* assignTargetTy = paramTy;
+        if (assignTargetTy && inferredSubst && !inferredSubst->empty() &&
+            !(isBareTypeParamRef(assignTargetTy) &&
+              calleeMethodGenericParamNames.count(assignTargetTy->headName())))
+            assignTargetTy = substituteReturnType(assignTargetTy, *inferredSubst);
         // fix #6998 review: a call argument admits `Range<T>` ->
         // `IEnumerable<T>`; a record field / choice payload does not (#7029).
         RangeIEnumSite rangeSite(
             *this, rangeIEnumArgsAreFieldStores_ ? nullptr : a.value.get());
         checkAssignable(argTy_,
-                        paramTy,
+                        assignTargetTy,
                         a.value->span.begin,
                         std::string("argument `") + std::string(p.name) +
                         "` to " + calleeDesc,
