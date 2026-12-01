@@ -1732,6 +1732,13 @@ int32_t bz_identity_hash_table_size(void);
 // only the cell + env block, never a captured value. null is a no-op.
 void bz_closure_retain(void* c);
 void bz_closure_release(void* c);
+// #9543 (§28.9 / §3.1, v0.361): retain / release the occupant of an
+// `Object`-typed slot iff it is a function value (null and every non-function
+// occupant are no-ops). The occupant of an `Object` slot is the cell's object
+// view; a function value at its function type (the cell base) is left alone.
+// `bz_obj_fnval_release` is a `void(void*)` per-slot disposer.
+void bz_obj_fnval_retain(void* o);
+void bz_obj_fnval_release(void* o);
 // fix #4509 (§27.5 / §28.9, v0.306): CAPTURE-CELL reference counting.
 //
 // A captured local is promoted to a shared heap CELL (`boxLocalSlot`). The

@@ -36993,28 +36993,29 @@ static bool isBuiltinArrayComparerArg(const ast::Expr* callee, size_t i,
 // element category is fixed at the INSTANTIATION (§3.6 rule 2 / §14.4) — a
 // body whose instantiation is not visible here keeps the conservative escape
 // (a leak, never a use-after-free).
+//
+// #9543 (§28.9 / §28.11, v0.361): the store spellings and their pairing are no
+// longer spelled here. The (receiver head, member, argument) triple maps to a
+// SINK KIND (`fnSlotSinkForBuiltinStore`, LlvmBackend_FnSlotSink.hpp), and the
+// relief applies iff that kind is PAIRED (`isFnSlotSinkPaired`), the same
+// predicate the store's take and the slot's give-back read. Only the
+// `ArrayElement` rows (`Add` / `Insert` / `Set` on `Array` / `IList`) are
+// paired today, so the answer is the Array row's; a sink that is paired later
+// gets its relief here from its own table row.
 static bool isBuiltinArrayFunctionElementStore(const ast::Expr* callee, size_t i,
                                                const sema::SemaContext& ctx) {
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
     if (!ma || !ma->target) return false;
-    // The VALUE argument's position: `Add(v)` takes one argument, `Insert(i,
-    // v)` and `Set(i, v)` take the index first.
-    size_t valueArg = 0;
-    if (ma->member == "Add") {
-        valueArg = 0;
-    } else if (ma->member == "Insert" || ma->member == "Set") {
-        valueArg = 1;
-    } else {
-        return false;
-    }
-    if (i != valueArg) return false;
     const sema::TypeRef* rt = ctx.exprType(*ma->target);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;
-    if (rt->headName() != "Array" && rt->headName() != "IList") return false;
-    if (rt->genericArgs.empty() || !rt->genericArgs[0]) return false;
-    const sema::TypeRef* el = rt->genericArgs[0];
-    return el->kind == sema::TypeRef::Kind::Function;
+    const FnSlotSink kind =
+        fnSlotSinkForBuiltinStore(rt->headName(), ma->member, i);
+    if (!isFnSlotSinkPaired(kind)) return false;
+    const std::size_t slotArg = fnSlotSinkElementTypeArg(kind);
+    if (slotArg >= rt->genericArgs.size() || !rt->genericArgs[slotArg])
+        return false;
+    return rt->genericArgs[slotArg]->kind == sema::TypeRef::Kind::Function;
 }
 
 // fix #9839 (§28.9 / §28.11 / §27.5, v0.360): is a store into `t` one that
@@ -37031,6 +37032,12 @@ static bool isBuiltinArrayFunctionElementStore(const ast::Expr* callee, size_t i
 //     as written; an unknown instantiation answers false (fails closed).
 // A local, a `ref`/`out` parameter, a dictionary element, a static field and
 // a record field are plain stores and answer false.
+//
+// #9543 (§28.9 / §28.11, v0.361): the indexer row reads the receiver head's
+// SINK KIND (`fnSlotSinkForIndexerStore`, LlvmBackend_FnSlotSink.hpp) and
+// relieves iff that kind is PAIRED (`isFnSlotSinkPaired`), the same predicate
+// the indexer-set's take reads. Only `ArrayElement` (`Array` / `IList`) is
+// paired today, so a dictionary element still answers false.
 static bool storeTargetTakesReferenceOfItsOwn(const ast::Expr& t,
                                               const sema::SemaContext& ctx) {
     const sema::TypeRef* rt = ctx.exprType(t);
@@ -37040,10 +37047,12 @@ static bool storeTargetTakesReferenceOfItsOwn(const ast::Expr& t,
         const sema::TypeRef* at = ctx.exprType(*ix->target);
         if (!at || at->kind != sema::TypeRef::Kind::Named || at->declaration)
             return false;
-        if (at->headName() != "Array" && at->headName() != "IList")
+        const FnSlotSink kind = fnSlotSinkForIndexerStore(at->headName());
+        if (!isFnSlotSinkPaired(kind)) return false;
+        const std::size_t slotArg = fnSlotSinkElementTypeArg(kind);
+        if (slotArg >= at->genericArgs.size() || !at->genericArgs[slotArg])
             return false;
-        if (at->genericArgs.empty() || !at->genericArgs[0]) return false;
-        return at->genericArgs[0]->kind == sema::TypeRef::Kind::Function;
+        return at->genericArgs[slotArg]->kind == sema::TypeRef::Kind::Function;
     }
     sema::Symbol* sym = ctx.exprSymbol(t);
     auto* ms = dynamic_cast<sema::MemberSymbol*>(sym);

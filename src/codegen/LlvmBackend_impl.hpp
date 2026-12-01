@@ -29,6 +29,7 @@
 
 #include "ast/Node.hpp"
 #include "codegen/LlvmBackend.hpp"
+#include "codegen/LlvmBackend_FnSlotSink.hpp"  // #9543: the function-value slot SINK KINDS and their one pairing predicate
 #include "common/BuiltinRegistry.hpp"  // #1414 stage 3: builtin name registry
 #include "common/IntLiteral.hpp"       // #2936: the one integer-literal parser
 #include "common/OwnershipFacts.hpp"   // fix #3634: common::isCapturedOwnedPrimaryParam
@@ -17361,19 +17362,40 @@ private:
     // is the copy `From(items: Array<T>)` makes of such slots (stdlib
     // §4.19); it takes at that copy and gives back at its own free, so a
     // `Clear()` of the source can no longer free what the copy still reads.
+    //
+    // #9543 (§28.9 / §28.11, v0.361): the set is no longer spelled here. A
+    // head maps to its SINK KIND (`fnSlotSinkForCollectionHead`, every head
+    // above maps to `FnSlotSink::ArrayElement`), and whether that kind is
+    // paired is the one predicate every sink's take, give-back and escape
+    // relief read (`isFnSlotSinkPaired`, LlvmBackend_FnSlotSink.hpp).
     static bool isFunctionSlotPairedCollectionName(std::string_view collName) {
-        return collName == "Array" || collName == "IList" ||
-               collName == "IReadOnlyList" || collName == "FrozenArray";
+        return isFnSlotSinkPaired(fnSlotSinkForCollectionHead(collName));
+    }
+
+    // #9543 (§28.9 / §28.11, v0.361): the paired-kind test for a function
+    // value's SLOT, keyed on its SINK KIND (LlvmBackend_FnSlotSink.hpp): is
+    // `slotTy` a function type held at a slot of a PAIRED kind, whose store
+    // takes a reference of the slot's own (`emitFnSlotTake`) and whose release
+    // gives it back (`fnSlotReleaseThunk`)? `slotTy` is read RESOLVED (see
+    // above), so a monomorphized generic body's take and give-back agree.
+    //
+    // Every kind paired today keeps a FUNCTION-typed slot. A kind whose slot
+    // is typed otherwise (`FnSlotSink::ObjectSlot`: an `Object`-typed slot
+    // holding the cell's object view) is unpaired here, and its own pairing
+    // commit gives it its slot-type test.
+    bool isFnSlotPaired(FnSlotSink kind, const sema::TypeRef* slotTy) const {
+        if (!isFnSlotSinkPaired(kind)) return false;
+        return isFunctionElementSlotType(slotTy);
     }
 
     // The paired-kind test for a collection SLOT: is this slot a
     // function-typed shared-reference slot whose reference the collection
     // gives back itself? `collName` is the collection type's head name, `el`
     // the element type (resolved inside a monomorphized generic body).
+    // #9543: the collection spelling of `isFnSlotPaired`.
     bool isFunctionElementSlotPaired(std::string_view collName,
                                      const sema::TypeRef* el) const {
-        if (!isFunctionSlotPairedCollectionName(collName)) return false;
-        return isFunctionElementSlotType(el);
+        return isFnSlotPaired(fnSlotSinkForCollectionHead(collName), el);
     }
 
     // fix-forward #9104 (§28.11, v0.359): the same test keyed on the
@@ -17395,6 +17417,23 @@ private:
     // is the owning family's disposer, a value element has none.
     llvm::Function* functionElementReleaseThunk();
 
+    // #9543 (§28.9 / §28.11 / §3.1, v0.361): the GIVE-BACK half of a sink
+    // kind (LlvmBackend_FnSlotSink.hpp): the `void(void*)` callback the slot's
+    // release (a container's free, Remove, Clear, overwrite, teardown) calls
+    // on the reference the slot holds.
+    //   * A slot that holds the function value at its FUNCTION type holds the
+    //     cell base: `functionElementReleaseThunk` (`bz_closure_release`).
+    //   * An `Object`-typed slot (`FnSlotSink::ObjectSlot`, and the
+    //     `Task<Object>` result `FnSlotSink::TaskResult`) holds the cell's
+    //     OBJECT VIEW (§3.1: a function value reaches `Object` with no box),
+    //     and its occupant may be any `Object`: `bz_obj_fnval_release`
+    //     releases a function-value occupant and leaves every other occupant
+    //     alone.
+    //   * `FnSlotSink::None` has no give-back (null).
+    // A thunk is returned whether or not the kind is paired: the caller asks
+    // `isFnSlotPaired` first, and no IR is emitted until a thunk is used.
+    llvm::Function* fnSlotReleaseThunk(FnSlotSink kind);
+
     // fix #9104 / #9112 (§28.11, §28.9, v0.359): the TAKE half of the
     // function row — the store into a shared-reference slot takes a reference
     // of the collection's OWN, and the collection's free gives it back.
@@ -17405,7 +17444,21 @@ private:
     // reference would be orphaned (the producer has no other holder). Any
     // other value is RETAINED: the slot takes a reference of its own and the
     // source keeps its own (the source may die while the collection lives).
-    void emitFunctionElementSlotRetain(llvm::Value* v, const ast::Expr* arg);
+    //
+    // #9543 (§28.9 / §28.11, v0.361): the take is the same for every sink
+    // kind whose slot holds the function value at its function type, so it is
+    // `emitFnSlotTake`; this name is the collection-element spelling of it.
+    void emitFunctionElementSlotRetain(llvm::Value* v, const ast::Expr* arg) {
+        emitFnSlotTake(v, arg);
+    }
+
+    // #9543 (§28.9 / §28.11, v0.361): the TAKE half of a sink kind
+    // (LlvmBackend_FnSlotSink.hpp), for a slot that holds a function-typed
+    // value: a +1 producer's reference (`isClosureSlotProducer`) is
+    // TRANSFERRED into the slot, any other value is RETAINED. The caller asks
+    // `isFnSlotPaired(kind, slotTy)` first: a take into an unpaired slot has
+    // no give-back and strands the reference.
+    void emitFnSlotTake(llvm::Value* v, const ast::Expr* arg);
 
     // #2608 / #2635 / §28.11 / stdlib §4.3: record an OWNING array-backed
     // collection's element disposer in its `bz_array_t` header at CONSTRUCTION,

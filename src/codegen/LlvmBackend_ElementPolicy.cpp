@@ -586,6 +586,40 @@ llvm::Function* Emitter::functionElementReleaseThunk() {
     return fn;
 }
 
+// #9543 (§28.9 / §28.11 / §3.1, v0.361): the GIVE-BACK half of a sink kind
+// (LlvmBackend_FnSlotSink.hpp), keyed on what the slot holds.
+//
+// A function value held at its FUNCTION type is the closure cell's base, and
+// its slot gives the reference back through `functionElementReleaseThunk`.
+// A function value held at `Object` is the cell's OBJECT VIEW: §3.1 has a
+// function type "reach `Object` directly through the inheritance chain", so
+// there is no box, and the `Object` slot's occupant is only known at run time.
+// That slot gives the reference back through the runtime's
+// `bz_obj_fnval_release`, which is already a `void(void*)` callback: it
+// releases a function-value occupant (null-safe) and leaves every other
+// occupant (a class instance, a string, a box) alone, so a wrong guess is a
+// leak, never a release of a non-closure (the rule `emitObjectSlotFnvalOp`
+// follows inline). Declaring it emits nothing until a sink installs it.
+llvm::Function* Emitter::fnSlotReleaseThunk(FnSlotSink kind) {
+    switch (kind) {
+    case FnSlotSink::None:
+        return nullptr;
+    case FnSlotSink::ObjectSlot:
+    case FnSlotSink::TaskResult:   // a `Task<Object>` result: an `Object` slot
+        return declareC("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
+                        {ptrTy()});
+    case FnSlotSink::ArrayElement:
+    case FnSlotSink::DictionaryValue:
+    case FnSlotSink::QueueElement:
+    case FnSlotSink::StackElement:
+    case FnSlotSink::LinkedListElement:
+    case FnSlotSink::RecordField:
+    case FnSlotSink::ChoicePayload:
+        return functionElementReleaseThunk();
+    }
+    return nullptr;
+}
+
 // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): does the value expression own
 // a +1 closure reference of its OWN — a producer whose single reference the
 // collection's element slot can TAKE OVER (a TRANSFER), rather than a borrow
@@ -635,8 +669,12 @@ bool Emitter::isClosureSlotProducer(const ast::Expr* e) const {
 // RETAINED: the slot takes a reference of its own and the source keeps its
 // own, so the source may die while the collection lives (the
 // heap-use-after-free issue #9112 measured).
-void Emitter::emitFunctionElementSlotRetain(llvm::Value* v,
-                                             const ast::Expr* arg) {
+//
+// #9543 (§28.9 / §28.11, v0.361): this is the take of EVERY sink kind whose
+// slot holds the function value at its function type
+// (LlvmBackend_FnSlotSink.hpp); `emitFunctionElementSlotRetain` is its
+// collection-element spelling.
+void Emitter::emitFnSlotTake(llvm::Value* v, const ast::Expr* arg) {
     if (!v || !v->getType()->isPointerTy()) return;
     // A +1 producer's reference is transferred into the slot (no retain).
     if (isClosureSlotProducer(arg)) return;

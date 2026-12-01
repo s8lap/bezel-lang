@@ -920,6 +920,34 @@ extern "C" void bz_closure_release(void* c) {
     free(c);
 }
 
+// #9543 (§28.9 / §3.1, v0.361): retain / release the OCCUPANT of an
+// `Object`-typed slot when it is a function value, and leave every other
+// occupant alone.
+//
+// §3.1 has a function type "reach `Object` directly through the inheritance
+// chain" (no box), so an `Object` slot that holds a function value holds the
+// closure cell's OBJECT VIEW (BZ_CLOSURE_OBJVIEW_OFFSET), and that slot must
+// hold a reference of its own to keep the cell alive (§28.9: "Runtime
+// management governs the *function value itself*"). What an `Object` slot
+// holds is known only at run time: a class instance, a string, a box or a
+// built-in is not a closure, so these entries test the occupant first
+// (null, then bz_obj_is_fnval) and touch nothing else. A wrong guess is a
+// leak, never a release of a non-closure: the same rule codegen's inline
+// `emitObjectSlotFnvalOp` follows.
+//
+// `bz_obj_fnval_release` is a `void(void*)` callback, so a container whose
+// slot holds an `Object` can install it directly as its per-slot disposer
+// (codegen's `fnSlotReleaseThunk(FnSlotSink::ObjectSlot)`). A function value
+// passed at its FUNCTION type (the cell base) is not an `Object` occupant,
+// and both entries leave it alone.
+extern "C" void bz_obj_fnval_retain(void* o) {
+    if (bz_obj_is_fnval(o)) bz_closure_retain(o);
+}
+
+extern "C" void bz_obj_fnval_release(void* o) {
+    if (bz_obj_is_fnval(o)) bz_closure_release(o);
+}
+
 // #4475 (§28.2): mark a closure-typed value as disposed. Called by codegen
 // BEFORE the explicit `c.Dispose()` release under --checked-disposal, so the
 // release's last-drop path sees the flag and quarantines instead of freeing.
