@@ -3119,11 +3119,32 @@ std::vector<ast::Param> Parser::parseParamList() {
             (current_.text == "ref" || current_.text == "out" ||
              current_.text == "owned") &&
             peekAt(1).kind == TokenKind::Punctuator && peekAt(1).text == ":";
+        // §22.3 (v0.361): `out owned` is the ONLY modifier compound (A.4's
+        // `ParamModifiers ::= "ref" | "out" "owned"? | "owned" | "scoped"`),
+        // so the `owned` after `out` is the compound's second half — UNLESS
+        // the NAME slot begins at it. A compound is always followed by the
+        // name it modifies, and the ':' that A.4's name slot requires can
+        // never follow a modifier, so a ':' behind the `owned` means the name
+        // slot begins AT the `owned`: the author wrote the reserved word
+        // `owned` as the parameter's name. The reserved-word reading wins
+        // because it is the COMPLETE production — `out` as the modifier,
+        // `owned` as the name and the ':' as A.4's name slot — while the
+        // compound reading leaves the name slot empty (issue #9994).
+        bool ownedIsTheName = false;
         if (!nameIsReservedWord && consumeKeyword("ref")) {
             p.modifier = "ref";
         } else if (!nameIsReservedWord && consumeKeyword("out")) {
-            if (consumeKeyword("owned")) {
-                p.modifier = "out owned";
+            if (current_.kind == TokenKind::Keyword &&
+                current_.text == "owned") {
+                if (peekAt(1).kind == TokenKind::Punctuator &&
+                    peekAt(1).text == ":") {
+                    // The name slot begins at the `owned` (issue #9994).
+                    p.modifier = "out";
+                    ownedIsTheName = true;
+                } else {
+                    advance();  // the compound's second half
+                    p.modifier = "out owned";
+                }
             } else {
                 p.modifier = "out";
             }
@@ -3187,12 +3208,12 @@ std::vector<ast::Param> Parser::parseParamList() {
                 "a LAMBDA parameter differs: `lambda(_) => …` is the true "
                 "ignore (§27.3)");
             p.name = "_";  // recovery: keep parsing this parameter
-        } else if (nameIsReservedWord) {
+        } else if (nameIsReservedWord || ownedIsTheName) {
             // §1.4 / Appendix B.1 (v0.361): the reserved word is the NAME.
             // Report it at the word the author wrote — the modifier branches
             // above stood between it and this slot — and accept it, so the
             // parameter list still parses and the body's uses of the name
-            // resolve to it instead of cascading (issue #9955).
+            // resolve to it instead of cascading (issues #9955, #9994).
             reportReservedWordBindingName(current_.text, "a parameter");
             p.name = current_.text;
             advance();

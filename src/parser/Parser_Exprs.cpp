@@ -1240,8 +1240,29 @@ ast::Param Parser::parseLambdaParam() {
         hasMod = true;
     } else if (!nameIsReservedWord && consumeKeyword("out")) {
         hasMod = true;
-        if (consumeKeyword("owned")) {
-            mod = "out owned";
+        // §22.3 (v0.361): `out owned` is the ONLY modifier compound (A.5's
+        // `FuncParamMods ::= "ref" | "scoped" | "out" "owned"? | "owned"`, the
+        // set A.7's `LambdaParam ::= FuncParamMods? Identifier (":" Type)?`
+        // uses — "Same set as the method-declaration ParamModifiers (§A.4)"),
+        // so the `owned` after `out` is the compound's second half — UNLESS
+        // the NAME slot begins at it. A compound is always followed by the
+        // name it modifies, and the ':' that A.7's optional `":" Type`
+        // annotation follows can never follow a modifier, so a ':' behind the
+        // `owned` means the name slot begins AT the `owned`: the author wrote
+        // the reserved word `owned` as the lambda parameter's name. The
+        // reserved-word reading wins because it is the COMPLETE production —
+        // `out` as the modifier, `owned` as the name — while the compound
+        // reading leaves the name slot empty (issue #9994).
+        if (current_.kind == TokenKind::Keyword &&
+            current_.text == "owned") {
+            if (peekAt(1).kind == TokenKind::Punctuator &&
+                peekAt(1).text == ":") {
+                // The name slot begins at the `owned` (issue #9994).
+                mod = "out";
+            } else {
+                advance();  // the compound's second half
+                mod = "out owned";
+            }
         } else {
             mod = "out";
         }
