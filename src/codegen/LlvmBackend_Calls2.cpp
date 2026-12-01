@@ -18394,8 +18394,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                              ast::TypeDeclKind::Enum ||
                          concrete->declaration->kind ==
                              ast::TypeDeclKind::Choice)) {
-                        if (sema::MethodSymbol* impl = findMethodByName(
-                                concrete->declaration, ms->name))
+                        // fix #10062 (§14.2, §11.2, §22.6, v0.361): the
+                        // implementing member is the WITNESS of the bound's
+                        // method `ms` (same name, same parameter types), not
+                        // the first same-name member: a record that declares
+                        // two overloads of `Get` (one per bound) would run
+                        // the wrong one and emit a mistyped call.
+                        if (sema::MethodSymbol* impl = findInterfaceImpl(
+                                concrete->declaration, ms))
                             ms = impl;  // devirtualize to the value type's method
                     }
                 }
