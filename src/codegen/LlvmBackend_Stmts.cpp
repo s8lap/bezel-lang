@@ -1,5 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "common/AwaitScan.hpp"  // #7867: forEachSyncSubExpr — the returned-frame provenance walk (§28.3)
+#include "sema/EnumerableElem.hpp"  // fix #9934: sema::userEnumerableElemType — the source element's signedness for an annotated for variable
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 
@@ -9953,6 +9954,59 @@ bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
 // spill area (asyncHandlerSpillSlots_) for a collection loop in an async body,
 // and the pre-boxing slot keeps a pre-box field of its own (fix #6211).
 bool Emitter::lowerForBody(const ast::ForStmt& fs) {
+    // fix #9934 (§21.4, v0.361): "An optional type annotation must match or be
+    // implicitly convertible from the source's element type", and the loop
+    // variable then HAS the annotated type (sema types it so). Every
+    // lowerXxxFor path above allocates the slot at the SOURCE element's LLVM
+    // type and has just stored the element there, so a widening (`: double` /
+    // `: long` over `Array<int>`) or nullable (`: int?`) annotation left the
+    // body reading a value of the wrong LLVM type. Convert once here, with the
+    // §5.1 helpers the local-declaration path uses, into a slot of the
+    // annotated type that the body (and a capture cell, below) then sees.
+    if (fs.varType) {
+        auto lit = locals_.find(&fs);
+        const sema::TypeRef* annot = ctx_.resolvedType(*fs.varType);
+        llvm::AllocaInst* src = lit != locals_.end() ? lit->second : nullptr;
+        llvm::Type* want = annot ? lowerTypeRef(annot) : nullptr;
+        if (src && want && src->getAllocatedType() != want) {
+            // Signedness of the SOURCE element drives sext/zext and
+            // sitofp/uitofp (LLVM integer types carry none).
+            const sema::TypeRef* srcElem = nullptr;
+            if (auto* range =
+                    dynamic_cast<const ast::RangeExpr*>(fs.iterable.get())) {
+                srcElem = range->lo ? ctx_.exprType(*range->lo)
+                                    : (range->hi ? ctx_.exprType(*range->hi)
+                                                 : nullptr);
+            } else if (fs.iterable) {
+                if (const sema::TypeRef* tt = ctx_.exprType(*fs.iterable)) {
+                    if (tt->kind == sema::TypeRef::Kind::InlineArray)
+                        srcElem = tt->arrayElement;
+                    else if (const sema::TypeRef* ue =
+                                 sema::userEnumerableElemType(tt))
+                        srcElem = ue;
+                    else if (!tt->genericArgs.empty())
+                        srcElem = tt->genericArgs[0];
+                }
+            }
+            bool uns = srcElem && typeRefIsUnsigned(srcElem);
+            llvm::Value* v =
+                builder_.CreateLoad(src->getAllocatedType(), src, "for.src");
+            if (isNullableValueTy(annot))
+                v = coerceReturnToNullableValue(v, annot, uns, false, nullptr);
+            else
+                v = coerceNumericToType(v, want, uns);
+            // A pair no §5.1 conversion covers is left as before.
+            if (v->getType() == want) {
+                llvm::AllocaInst* conv = entryAlloca(want);
+                builder_.CreateStore(v, conv);
+                locals_[&fs] = conv;
+                // In an async / iterator body the converted variable is live
+                // across a suspension like the source slot: give it the same
+                // spill-area home (no-op unless the body suspends).
+                registerForLoopSpillSlots(fs, {conv});
+            }
+        }
+    }
     // #793 / §27.5: the fresh-per-iteration for-var capture cell (set below) when
     // the for-var is captured ONLY by non-escaping lambdas — eligible to free at
     // the end of each iteration's body.
