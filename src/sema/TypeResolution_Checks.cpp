@@ -13032,6 +13032,53 @@ bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
             const TypeRef* bRef = (k < t->baseTypeRefs.size())
                                       ? t->baseTypeRefs[k]
                                       : nullptr;
+            // fix #9208 (§14.1 *Instantiation and its site* / §14.2
+            // *Interface conformance* rules 1 and 3, v0.361): the base a
+            // generic type DECLARES is spelled OPEN — the base ref of
+            // `interface IFoo<K>: IEntity<K>` is `IEntity<K>`, and the base
+            // ref of `class W<Q>: IEntity<Q>` is `IEntity<Q>` — so the walk
+            // must substitute the CURRENT node's own type parameters with
+            // the ARGUMENTS of the instantiation it reached that node
+            // through, before the comparison below reads the inherited
+            // interface.
+            //
+            // §14.1: "An instantiation of a generic declaration is the
+            // constructed type or constructed member obtained by SUBSTITUTING
+            // type arguments for its type parameters." §14.2 *Interface
+            // conformance* rule 1 reads the inheritance clause "I (or any
+            // interface extending I)" at the INSTANTIATION, and rule 3 reads
+            // an interface's extension chain the same way. Reading the
+            // declared (open) spelling compares `IEntity<K>` with the
+            // candidate's own `IEntity<int>` — never equal — so the walk
+            // refused a candidate that conforms (§14.2 rule 1 for a class
+            // listing a GENERIC interface extension, rule 3 for the
+            // extension chain itself).
+            //
+            // The substitution map is the node's own parameters against the
+            // instantiation's arguments — the same map §14.1 names. It is
+            // applied ONLY when both sides are complete (the node declares
+            // as many parameters as the instantiation supplies); an
+            // incomplete pair leaves the declared spelling in place, which
+            // is the conservative reading (the walk then cannot confirm the
+            // conformance and the caller's defer/reject policy applies).
+            if (bRef && ctx && tRef &&
+                t->genericParams.size() == tRef->genericArgs.size() &&
+                !t->genericParams.empty()) {
+                std::unordered_map<std::string_view, TypeRef*> ownSubst;
+                bool complete = true;
+                for (std::size_t ki = 0; ki < t->genericParams.size(); ++ki) {
+                    Symbol* gp = t->genericParams[ki];
+                    TypeRef* ga = tRef->genericArgs[ki];
+                    if (!gp || !ga) { complete = false; break; }
+                    ownSubst[gp->name] = ga;
+                }
+                if (complete) {
+                    SubstArgs sa = {*ctx, ownSubst};
+                    if (TypeRef* sub = sema::substituteGenericArgs(
+                            const_cast<TypeRef*>(bRef), sa))
+                        bRef = sub;
+                }
+            }
             frontier.push_back(b);
             frontierRef.push_back(bRef);
         }
