@@ -17100,6 +17100,34 @@ private:
     // scope's own box / string releases read the slot afterwards).
     void emitObjectSlotDisposal(llvm::Value* obj);
 
+    // fix #10035 fix-forward / #10068 (§28.7 / §8.6 / §28.9, v0.361): does a
+    // RUNTIME-MANAGED release arm own the value `slot` holds RIGHT NOW? An
+    // `Object`/interface-typed local can carry, beside its owned-class
+    // disposal, a §8.6 box state bit (`boxRelease` + `boxReleaseState`) and a
+    // `string` state bit (`objectStringRelease` + `objectStringReleaseState`);
+    // each bit, when set, says "the slot's current value is MINE to release".
+    // Returns the OR of those bits (an i1 loaded at the insertion point), or
+    // nullptr when the slot has no such bit. `scope` is searched first (the
+    // scope-end pass, whose scope may already be popped); then every scope of
+    // `disposeStack_` (the reassignment site).
+    //
+    // The owned-class disposal of the same slot must not touch a value one of
+    // these arms owns: at a reassignment the box / string arm has ALREADY
+    // released it (it runs first and leaves the bit at its OLD value until
+    // after the store), so even reading the value's word 0 would be a
+    // use-after-free.
+    llvm::Value* objectSlotHeldByRuntimeRelease(
+        llvm::AllocaInst* slot, const std::vector<Disposal>* scope);
+
+    // fix #10035 fix-forward / #10068 (§28.7 / §8.6, v0.361): is this owned
+    // plain local's DECLARED type `Object` / `Object?` / an interface — a slot
+    // whose current value may be a §8.6 box, a `string` or a function value
+    // although its initializer was a class instance? Its §28.7
+    // drop-on-overwrite then discriminates at run time
+    // (`emitObjectSlotDisposal`) instead of running the class protocol on
+    // whatever the slot holds.
+    bool ownedClassLocalSlotIsObjectTyped(const ast::LocalDecl* ld);
+
     // #4602 (§28.2, v0.338) — checked-disposal bounded retention, layer 1.
     // A checked build quarantines a disposed block so a surviving borrow's
     // member-entry guard can read its disposed flag; a block no surviving

@@ -9593,6 +9593,43 @@ void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
         return;  // not an owned plain class local
     llvm::Value* old = builder_.CreateLoad(elemTy, addr, "reassign.old");
     if (!old->getType()->isPointerTy()) return;
+    // fix #10035 fix-forward / #10068 (§28.7 / §8.6 / §28.9, v0.361): an owned
+    // local whose DECLARED type is `Object` / an interface was classified
+    // owned by its INITIALIZER (`var o: Object? := new Foo(k);`), but §5.1
+    // lets every later store put
+    // any reference or boxed value in the slot: `o := 5` leaves a §8.6 box,
+    // `o := "s"` a `string`. §28.7 disposes the displaced value of an OWNED
+    // location; §28.1 / §8.7 say a runtime-managed value there "carries no
+    // obligation, the discharge points disposing nothing for it", and §28.9
+    // gives a box and a string their own release rule. The class protocol
+    // below disposed EVERY displaced value as a class instance, so:
+    //   * `o := 5; o := 6;` — the box arm (LlvmBackend_Stmts.cpp, run just
+    //     before this pass) released the displaced box and this pass then
+    //     disposed + freed the SAME pointer: heap-use-after-free (MEASURED
+    //     on r30-c1 under ASan, 200 iterations). #10035 made the null source
+    //     box-release-eligible, which opened the same double release on
+    //     `o := 5; o := null;`, a shape that was clean before;
+    //   * `o := "s"; o := null;` — the displaced string LITERAL (a global) was
+    //     read as a vtable and handed to free(): global-buffer-overflow.
+    // Each displaced value has exactly ONE owner now:
+    //   (1) a value a box / string release arm of this slot owns (its state
+    //       bit is set — still at the OLD value here, because the bit is
+    //       rewritten only after the store) is skipped WITHOUT being read: that
+    //       arm has already released it;
+    //   (2) anything else is discharged through the runtime discrimination
+    //       `emitObjectSlotDisposal` — a class instance is disposed + reclaimed
+    //       exactly as before, a box / string / function value is left to its
+    //       own rule (§28.9; an UNTRACKED box leaks, the safe direction, where
+    //       the old pass freed a block another holder could still reference).
+    // A slot whose declared type is a CLASS cannot hold a runtime-managed
+    // value, so it keeps the plain class protocol below unchanged.
+    // // per §28.7, §28.1, §8.6, §28.9, v0.361, #10035, #10068
+    const bool objectTypedSlot = ownedClassLocalSlotIsObjectTyped(ld);
+    llvm::Value* heldElsewhere = nullptr;
+    if (objectTypedSlot) {
+        if (auto* slotAlloca = localSlot(*target))
+            heldElsewhere = objectSlotHeldByRuntimeRelease(slotAlloca, nullptr);
+    }
     // Null-guard (a moved-out slot holds null) AND identity-guard (a self-
     // assignment `c := c` would otherwise dispose the value being stored → UAF).
     llvm::Value* nullp = llvm::ConstantPointerNull::get(ptrTy());
@@ -9601,13 +9638,55 @@ void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
     if (newVal && newVal->getType()->isPointerTy())
         doDispose = builder_.CreateAnd(
             live, builder_.CreateICmpNE(old, newVal, "reassign.diff"));
+    if (heldElsewhere)
+        doDispose = builder_.CreateAnd(
+            doDispose, builder_.CreateNot(heldElsewhere, "reassign.notheld"));
     auto* dispBB = llvm::BasicBlock::Create(llvm_, "reassign.dispose", currentFn_);
     auto* contBB = llvm::BasicBlock::Create(llvm_, "reassign.cont", currentFn_);
     builder_.CreateCondBr(doDispose, dispBB, contBB);
     builder_.SetInsertPoint(dispBB);
-    emitDisposeAndReclaim(old);
+    if (objectTypedSlot)
+        emitObjectSlotDisposal(old);
+    else
+        emitDisposeAndReclaim(old);
     builder_.CreateBr(contBB);
     builder_.SetInsertPoint(contBB);
+}
+
+
+// fix #10035 fix-forward / #10068 (§28.7 / §8.6 / §28.9, v0.361): see the
+// declaration.
+bool Emitter::ownedClassLocalSlotIsObjectTyped(const ast::LocalDecl* ld) {
+    if (!ld || !ld->type) return false;
+    return isObjectOrInterfaceTarget(ctx_.resolvedType(*ld->type));
+}
+
+
+// fix #10035 fix-forward / #10068 (§28.7 / §8.6 / §28.9, v0.361): see the
+// declaration.
+llvm::Value* Emitter::objectSlotHeldByRuntimeRelease(
+    llvm::AllocaInst* slot, const std::vector<Disposal>* scope) {
+    if (!slot) return nullptr;
+    std::vector<llvm::AllocaInst*> bits;
+    auto collect = [&](const std::vector<Disposal>& ds) {
+        for (const auto& d : ds) {
+            if (d.slot != slot) continue;
+            llvm::AllocaInst* b = nullptr;
+            if (d.boxRelease) b = d.boxReleaseState;
+            else if (d.objectStringRelease) b = d.objectStringReleaseState;
+            if (b && std::find(bits.begin(), bits.end(), b) == bits.end())
+                bits.push_back(b);
+        }
+    };
+    if (scope) collect(*scope);
+    for (const auto& ds : disposeStack_) collect(ds);
+    llvm::Value* held = nullptr;
+    for (llvm::AllocaInst* b : bits) {
+        llvm::Value* v = builder_.CreateLoad(llvm::Type::getInt1Ty(llvm_), b,
+                                             "objslot.held");
+        held = held ? builder_.CreateOr(held, v) : v;
+    }
+    return held;
 }
 
 // fix #5421 (§28.7 / §28.9, v0.315): drop-on-overwrite for collection locals.

@@ -212,3 +212,28 @@ BEZEL_TEST(object_slot_null_rebind_leak_10035, object_for_string_element_null_as
     Console.WriteLine(n);
 )BZL"), 0, "600\n");
 }
+
+// 6. FIX-FORWARD (review rev-m45 of 6c3c6ca19, its rc01): an `Object?` local
+// INITIALIZED with a class instance, rebound to a box, then to `null`. The
+// null source is now box-release-eligible, so the box arm releases the
+// displaced box at `o2 := null`; the §28.7 displaced-class pass
+// (`disposeDisplacedOwnedClassLocal`) must not then dispose the same pointer
+// as a class (§28.1 / §8.7: the box "carries no obligation"; §28.9 gives it
+// its own release rule). heap-use-after-free on 6c3c6ca19 (clean on r30-c1,
+// where the null source never armed the box arm for this local).
+BEZEL_TEST(object_slot_null_rebind_leak_10035, class_initialized_object_local_box_rebound_to_null_releases_box_once) {
+    expectClean(run(R"BZL(
+  public class Foo
+    public V: int;
+    public constructor(v: int) V := v; end constructor;
+  end Foo;
+)BZL", R"BZL(
+    var n := 0;
+    for var k in 0..<200 do
+      var o2: Object? := new Foo(k);
+      o2 := 5;
+      o2 := null;
+    end for;
+    Console.WriteLine(n);
+)BZL"), 0, "0\n");
+}
