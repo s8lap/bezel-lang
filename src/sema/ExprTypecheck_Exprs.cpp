@@ -12634,11 +12634,65 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
                     SourceLocation inLoc =
                         be.left->span.begin.line != 0 ? be.left->span.begin
                                                       : be.span.begin;
+                    // fix #10023 (spec §17.5, stdlib §4.8, v0.361): the
+                    // ENTRY-SHAPED left operand. `e in d` IS `d.Contains(e)` —
+                    // §17.5: "`x in collection` evaluates to `true` if
+                    // `collection.Contains(x)` is true", and "the left operand
+                    // is admitted exactly when it is admissible as that call's
+                    // argument" — and `Dictionary<K, V>` declares the
+                    // ENTRY-SHAPED `Contains(item: DictionaryEntry<K, V>)`: the
+                    // `ICollection<DictionaryEntry<K, V>>` form stdlib §4.8
+                    // states, reachable on the concrete class per stdlib §1's
+                    // elision rule. #9975's `allowDictionaryEntrySource` admits
+                    // the entry at that CALL position; the `in` site is the
+                    // SAME position (§17.5 makes it the same call), so it
+                    // draws the SAME exemption. WITHOUT it the entry arrived
+                    // here with a PRIMITIVE target (the KEY type) and §5.1's
+                    // closed table has no record→primitive row, so the
+                    // spec-legal `e in d` was refused with a rationale that
+                    // does not apply to a `Contains(entry)` argument.
+                    //
+                    // The exemption is keyed on the plain `Dictionary` head:
+                    // `OwningDictionary<K, V>` (stdlib §4.9) conforms to
+                    // `IDisposable` ONLY and `SortedDictionary<K, V>`
+                    // (stdlib §4.17) to the read-only
+                    // `IReadOnlyCollection<T>` — which declares no
+                    // `Contains` (stdlib §4.1) — so NEITHER declares an entry
+                    // form, and both keep refusing the entry, as they must.
+                    //
+                    // The entry's type arguments must MATCH the receiver's
+                    // (K and V): the entry form's parameter is the receiver's
+                    // OWN element type, and the CALL path's entry-form block
+                    // disambiguates the keyed and the entry forms by exactly
+                    // that identity (LlvmBackend_Calls.cpp's `dictEntryForm`).
+                    // A mismatched entry is not this overload at all, so it
+                    // stays refused here rather than reaching a lowering that
+                    // would read the entry struct as a key.
+                    bool inEntrySource = false;
+                    if (inHead == "Dictionary" && inLt &&
+                        inLt->kind == TypeRef::Kind::Named &&
+                        !inLt->declaration &&
+                        inLt->headName() == "DictionaryEntry" &&
+                        inLt->genericArgs.size() >= 2 &&
+                        keyT && inRt->genericArgs.size() >= 2 &&
+                        typeRefEqual(inLt->genericArgs[0],
+                                     inRt->genericArgs[0]) &&
+                        typeRefEqual(inLt->genericArgs[1],
+                                     inRt->genericArgs[1]))
+                        inEntrySource = true;
                     checkAssignable(
                         inLt, keyT, inLoc,
                         std::string("left operand of `in` over `") +
                             std::string(inHead) + "`",
-                        be.left.get());  // §7.4 / §27.6 — narrowing-aware
+                        be.left.get(),  // §7.4 / §27.6 — narrowing-aware
+                        /*freeTypeParamNames=*/nullptr,
+                        // §27.6's target-typed overload selection over a bare
+                        // method-group `fromExpr` is the ORDINARY formation
+                        // behaviour here (`checkAssignable`'s own default) —
+                        // kept explicit so the two flags below cannot be
+                        // read in the wrong order.
+                        /*allowMethodRefOverloadSelection=*/true,
+                        /*allowDictionaryEntrySource=*/inEntrySource);
                     // fix #8260 (§17.5, stdlib §4 *Equality search*, §14.2):
                     // the `Contains` ADMISSION gate, at the heads where the
                     // `Contains` call applies one. stdlib §4 states it for the

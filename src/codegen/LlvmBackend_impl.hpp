@@ -7733,6 +7733,28 @@ private:
         return coerceNumericToType(k, want, srcUns);
     }
 
+    // fix #10023 (spec §17.5, stdlib §4.8, v0.361): §4.8's ENTRY-SHAPED
+    // `Dictionary<K, V>` members — the `ICollection<DictionaryEntry<K, V>>`
+    // forms (`Add(entry)` / `Contains(entry)` / `Remove(entry)`) — are ONE
+    // question asked from TWO paths: the CALL path (`d.Contains(e)`) and the
+    // OPERATOR path (`e in d`, which §17.5 makes IS `d.Contains(e)`).
+    //
+    // DECLARED here, DEFINED in `codegen/LlvmBackend_DictEntry.hpp` — the ONE
+    // place both paths read, so the two cannot drift (the operator path had
+    // no entry arm at all and lowered the entry as a KEY, which emitted
+    // malformed IR: "Invalid operand types for ICmp instruction").
+    //
+    // `emitDictEntryFields` reads the entry's own `Key` and `Value` out of the
+    // `{K, V}` struct; `emitDictEntryMatch` is §4.8's probe — the key is
+    // present AND the stored value equals the entry's Value under the type's
+    // standard equality.
+    bool emitDictEntryFields(const ast::Expr* entryExpr,
+                             const sema::TypeRef* entryTy,
+                             llvm::Value*& keyOut, llvm::Value*& valOut);
+    llvm::Value* emitDictEntryMatch(llvm::Value* recv, llvm::Value* ek,
+                                    llvm::Value* ev,
+                                    const sema::TypeRef* recvTy);
+
     // Return the total byte size of the string data (len * width).
     llvm::Value* loadStringByteSize(llvm::Value* strPtr) {
         llvm::Value* len = loadStringLen(strPtr);

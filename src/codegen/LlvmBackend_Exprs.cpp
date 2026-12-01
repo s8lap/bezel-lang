@@ -1,4 +1,8 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/LlvmBackend_DictEntry.hpp"  // fix #10023: the ONE §4.8 entry-shaped
+                                    // `Dictionary<K, V>` probe — the OPERATOR
+                                    // path's `e in d` (§17.5) and the CALL
+                                    // path's `d.Contains(e)` both read it
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 #include "common/BuiltinRegistry.hpp"  // fix #7286 fix-forward: builtinParamIsNonNullable — the §7 gate's own registry
@@ -15120,6 +15124,70 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         if (bin.right) {
             auto* rTy = ctx_.exprType(*bin.right);
             if (isDictTypeName(rTy)) {
+                // fix #10023 (spec §17.5, stdlib §4.8, v0.361): the ENTRY
+                // arm. `e in d` IS `d.Contains(e)` — §17.5: "`x in collection`
+                // evaluates to `true` if `collection.Contains(x)` is true" —
+                // and `Dictionary<K, V>` declares the ENTRY-SHAPED
+                // `Contains(entry)`: the `ICollection<DictionaryEntry<K, V>>`
+                // form stdlib §4.8 states ("`Contains(entry)` is `true` iff the
+                // key is present **and** the stored value equals `entry.Value`
+                // under the type's standard equality"), reachable on the
+                // concrete class per stdlib §1's elision rule.
+                //
+                // The KEYED arm below lowers the left operand as a KEY, so
+                // the entry form needs its own arm: pre-fix the operator path
+                // had none, and the entry struct reached the key encoder,
+                // which emitted MALFORMED IR ("Invalid operand types for ICmp
+                // instruction" — `icmp eq { ptr, i32 } %52, zeroinitializer`).
+                //
+                // `OwningDictionary<K, V>` (stdlib §4.9) and
+                // `SortedDictionary<K, V>` (stdlib §4.17) declare NO entry
+                // form — `IReadOnlyCollection<T>` declares no `Contains`
+                // (stdlib §4.1) — so the arm is keyed on the plain
+                // `Dictionary` head, the same ruling the call path's
+                // entry-form block makes.
+                const sema::TypeRef* inLt = ctx_.exprType(*bin.left);
+                // Is the left operand an ENTRY of a `Dictionary` at all? (The
+                // entry's own type arguments are checked separately below.)
+                const bool inLeftIsEntry =
+                    inLt && inLt->kind == sema::TypeRef::Kind::Named &&
+                    !inLt->declaration && inLt->headName() == "DictionaryEntry" &&
+                    inLt->genericArgs.size() >= 2 &&
+                    rTy->genericArgs.size() >= 2;
+                if (rTy->headName() == "Dictionary" && inLeftIsEntry &&
+                    typeRefIdentityKey(inLt->genericArgs[0]) ==
+                        typeRefIdentityKey(rTy->genericArgs[0]) &&
+                    typeRefIdentityKey(inLt->genericArgs[1]) ==
+                        typeRefIdentityKey(rTy->genericArgs[1])) {
+                    llvm::Value* dict = lowerExpr(*bin.right);
+                    if (!dict) return nullptr;
+                    llvm::Value* ek = nullptr;   // the entry's Key
+                    llvm::Value* ev = nullptr;   // the entry's Value
+                    if (!emitDictEntryFields(bin.left.get(), inLt, ek, ev))
+                        return nullptr;
+                    // §4.8's probe — the SAME implementation the call path's
+                    // `d.Contains(e)` uses (`codegen/LlvmBackend_DictEntry.hpp`),
+                    // so the two spellings of the question cannot drift.
+                    llvm::Value* matched = emitDictEntryMatch(dict, ek, ev, rTy);
+                    if (!matched) return nullptr;
+                    return matched;
+                }
+                // The entry's type arguments do NOT match the receiver's, so
+                // this is NOT the entry-shaped overload — §4.8's parameter is
+                // the RECEIVER'S OWN element type, and the keyed arm below
+                // would read the entry STRUCT as a key (malformed IR: "Invalid
+                // operand types for ICmp instruction"). Refuse loudly instead:
+                // sema already refuses this shape (§5.1's record-to-primitive
+                // row), so reaching here means sema and codegen disagree
+                // about the entry's identity — a loud refusal is the safe
+                // answer, and the keyed arm is NOT.
+                if (rTy->headName() == "Dictionary" && inLeftIsEntry) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, bin.span.begin,
+                        "not yet implemented: codegen for this `in` expression "
+                        "form");
+                    return nullptr;
+                }
                 const sema::TypeRef* keyTy =
                     genericBackingType(rTy, 0, /*isSet=*/false, nullptr);
                 bool keyIsRecord = keyTy && hashKeyRecordOfRef(keyTy) != nullptr;

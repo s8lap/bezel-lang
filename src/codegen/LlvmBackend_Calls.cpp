@@ -1,4 +1,9 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/LlvmBackend_DictEntry.hpp"  // fix #10023 / #8169: the ONE §4.8
+                                    // entry-shaped `Dictionary<K, V>` probe — the
+                                    // CALL path's `Contains(entry)` /
+                                    // `Remove(entry)` and the OPERATOR path's
+                                    // `e in d` (§17.5) both read it
 #include "codegen/LlvmBackend_CompareTo.hpp"  // fix #9444 / #9976: the ONE `CompareTo`
                                     // overload lookup — "the overload whose parameter IS
                                     // the declaring type" (§14.2 rule 2 / §22.6)
@@ -13845,42 +13850,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             typeRefIdentityKey(dictEntryArgTy->genericArgs[1]) ==
                 typeRefIdentityKey(recvTy->genericArgs[1]))
             dictEntryForm = true;
-        // Read the entry's `Key` and `Value` fields — the SAME {K, V} struct
-        // the §4.8 field-read arm (`entry.Key` / `entry.Value`; #548 / #2471 /
-        // #3876) reads, with the same capture-cell handling: a CAPTURED entry
-        // local's `locals_` entry is REBOUND to the ptr-sized cell-HOLDER
-        // alloca and the real {K,V} struct lives in the heap cell the holder
-        // points AT (`boxedStorage` is the funnel every other boxed read/write
-        // already goes through).
-        auto readDictEntryFields = [&](const ast::Expr* entryExpr,
-                                        llvm::Value*& keyOut,
-                                        llvm::Value*& valOut) -> bool {
-            if (!entryExpr || !dictEntryArgTy) return false;
-            llvm::Type* kTy = lowerTypeRef(dictEntryArgTy->genericArgs[0]);
-            llvm::Type* vTy = lowerTypeRef(dictEntryArgTy->genericArgs[1]);
-            if (!kTy || !vTy) return false;
-            llvm::StructType* entryStTy =
-                llvm::StructType::get(llvm_, {kTy, vTy});
-            llvm::Value* base = nullptr;
-            if (llvm::AllocaInst* slot = localSlot(*entryExpr)) {
-                llvm::Type* baseElemTy = nullptr;
-                base = boxedStorage(slot, baseElemTy);
-            } else if (llvm::Value* v = lowerExpr(*entryExpr)) {
-                if (!v->getType()->isStructTy()) return false;
-                llvm::AllocaInst* tmp = entryAlloca(entryStTy);
-                builder_.CreateStore(v, tmp);
-                base = tmp;
-            } else {
-                return false;
-            }
-            keyOut = builder_.CreateLoad(
-                kTy, builder_.CreateStructGEP(entryStTy, base, 0, "de.key"),
-                "de.key");
-            valOut = builder_.CreateLoad(
-                vTy, builder_.CreateStructGEP(entryStTy, base, 1, "de.val"),
-                "de.val");
-            return true;
-        };
+        // Reading the entry's `Key` and `Value` fields, and §4.8's entry-form
+        // PROBE, both live in `codegen/LlvmBackend_DictEntry.hpp` (fix #10023):
+        // the ONE place the CALL path (`d.Contains(e)` / `d.Remove(e)`) and
+        // the OPERATOR path (`e in d`, §17.5) read, so the two spellings of
+        // the same question cannot drift.
 
 
         // narrow #3576 / stdlib §5 / §4.8 / §4.17 (v0.286); fix #3761:
@@ -15668,7 +15642,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         if (dictEntryForm) {
             llvm::Value* ek = nullptr;   // the entry's Key
             llvm::Value* ev = nullptr;   // the entry's Value
-            if (!readDictEntryFields(call.args[0].value.get(), ek, ev))
+            if (!emitDictEntryFields(call.args[0].value.get(), dictEntryArgTy,
+                                     ek, ev))
                 return nullptr;
             if (m == "Add") {
                 // §4.8: "`Add(entry)` is `Add(entry.Key, entry.Value)`" — the
@@ -15685,118 +15660,57 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // equality"; "`Remove(entry)` removes only when both match, else
             // returns `false` with no change."
             //
-            // The lookup is ONE probe: `bz_dict_try_get_*` answers "present"
-            // AND yields the stored value in one call. The stored value is
-            // then compared with the entry's own Value under the type's
-            // standard equality — the SAME authority the collection equality
-            // search uses (`emitRemoveElementEquality`: §8.3 record
+            // The lookup is ONE probe — `emitDictEntryMatch`, the shared
+            // implementation in `codegen/LlvmBackend_DictEntry.hpp` (fix
+            // #10023): the ONE place the CALL path and the OPERATOR path
+            // (`e in d`, which §17.5 makes IS `d.Contains(e)`) read, so the
+            // two spellings of the question cannot drift. `bz_dict_try_get_*`
+            // answers "present" AND yields the stored value in one call, and
+            // the stored value is compared with the entry's own Value under
+            // the type's standard equality — the SAME authority the collection
+            // equality search uses (`emitRemoveElementEquality`: §8.3 record
             // structural equality, §8.4 class `Equals`/reference identity,
             // §4.6 string content, §9.2 value equality).
-            llvm::Type* valLlvm = valTy ? lowerTypeRef(valTy) : ptrTy();
-            if (!valLlvm) valLlvm = ptrTy();
-            auto* tmpSlot = entryAlloca(ptrTy());
-            // §28.11, #891: pre-null the slot so the miss path — where
-            // `bz_dict_try_get_*` does NOT write — reads null, not stack
-            // garbage (the same pre-null TryGetValue does).
-            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
-                                 tmpSlot);
-            llvm::Value* found;
-            if (keyTy) {
-                auto* fn = declareC("bz_dict_try_get_gen", i1(),
-                                    {ptrTy(), ptrTy(), ptrTy()});
-                found = builder_.CreateCall(fn, {recv, genKeyPtr(ek), tmpSlot},
-                                            "de.found");
-            } else {
-                auto [kd, kl, kw] = strDataLen(ek);
-                auto* fn = declareC("bz_dict_try_get_str", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
-                found = builder_.CreateCall(fn, {recv, kd, kl, kw, tmpSlot},
-                                            "de.found");
-            }
-            // The value comparison runs ONLY on the present path: an
-            // aggregate V is heap-boxed, and the miss path's slot holds null —
-            // loading the box there would be a null dereference.
-            auto* missBB = llvm::BasicBlock::Create(llvm_, "de.miss", currentFn_);
-            auto* hitBB  = llvm::BasicBlock::Create(llvm_, "de.hit", currentFn_);
-            auto* eqBB   = llvm::BasicBlock::Create(llvm_, "de.eq", currentFn_);
-            auto* neqBB  = llvm::BasicBlock::Create(llvm_, "de.neq", currentFn_);
-            auto* endBB  = llvm::BasicBlock::Create(llvm_, "de.end", currentFn_);
-            builder_.CreateCondBr(found, hitBB, missBB);
-            // missBB: the key is absent — §4.8's answer is `false` for both
-            // `Contains(entry)` and `Remove(entry)`, and nothing changes.
-            builder_.SetInsertPoint(missBB);
-            llvm::Value* missVal = builder_.getFalse();
-            builder_.CreateBr(endBB);
-            llvm::BasicBlock* missEnd = builder_.GetInsertBlock();
-            // hitBB: the key is present — compare the stored value with the
-            // entry's Value.
-            builder_.SetInsertPoint(hitBB);
-            llvm::Value* valPtr = builder_.CreateLoad(ptrTy(), tmpSlot, "de.vptr");
-            // Decode the stored void* into the value's own representation —
-            // the same decode TryGetValue/GetOrNull perform (issue D4 / #685:
-            // an aggregate V is heap-boxed and the bytes are loaded back).
-            llvm::Value* dv;
-            if (valLlvm->isStructTy()) {
-                dv = builder_.CreateLoad(valLlvm, valPtr, "de.rec");
-            } else if (!valLlvm->isPointerTy()) {
-                llvm::Value* asI64 = builder_.CreatePtrToInt(valPtr, i64());
-                dv = asI64;
-                if (valLlvm->isFloatingPointTy()) {
-                    if (valLlvm->isDoubleTy())
-                        dv = builder_.CreateBitCast(asI64, valLlvm);
-                    else
-                        dv = builder_.CreateBitCast(
-                            builder_.CreateTrunc(asI64, i32()), valLlvm);
-                } else if (!valLlvm->isIntegerTy(64)) {
-                    dv = builder_.CreateTrunc(asI64, valLlvm);
-                }
-            } else {
-                dv = valPtr;  // pointer value (string / class)
-            }
-            // The value slot's class-ness, read off the §28.11 element policy
-            // exactly as the array family reads its element (`arrElemIsClass`):
-            // a class/interface value compares by `Equals`/identity, a string
-            // by CONTENT (§4.6) — so the string row must NOT widen into the
-            // class row.
-            bool dictEntryValIsClass =
-                dictValPol.cat == ElementPolicy::Category::ClassOwned ||
-                dictValPol.cat == ElementPolicy::Category::ClassBorrow ||
-                hasObjectHeaderEquality(valTy);
-            llvm::Value* eq =
-                emitRemoveElementEquality(dv, ev, valTy, dictEntryValIsClass);
-            if (!eq) return nullptr;
-            builder_.CreateCondBr(eq, eqBB, neqBB);
-            // eqBB: both the key and the value match.
-            builder_.SetInsertPoint(eqBB);
-            llvm::Value* eqVal;
+            llvm::Value* matched = emitDictEntryMatch(recv, ek, ev, recvTy);
+            if (!matched) return nullptr;
             if (m == "Contains") {
-                // §4.8: the key is present and the value matches → `true`.
-                eqVal = builder_.getTrue();
-            } else {
-                // §4.8: "`Remove(entry)` removes only when both match" — the
-                // keyed remove (the SAME call `Remove(key)` makes, so the
-                // value's disposal obligation is discharged exactly as it is
-                // there: §4.9's owning dispose / §28.9's string release /
-                // #3787's box free).
-                eqVal = emitDictRemoveKey(ek, /*keyExpr=*/nullptr);
+                // §4.8: the key is present and the value matches → `true`;
+                // otherwise `false` (the probe's own answer).
+                // fix #6419 (§28.3 *Unbound owned temporaries*): the receiver's
+                // §28.3 reclaim runs at the end of the full expression — ONE
+                // call, on the single edge this arm returns through.
+                freeUnboundOwnedBorrowingArrayTemp(ma->target.get(), recv, recvTy);
+                return matched;
             }
-            builder_.CreateBr(endBB);
-            llvm::BasicBlock* eqEnd = builder_.GetInsertBlock();
-            // neqBB: the key is present but the value differs → `false`, and
-            // (for `Remove`) NOTHING changes.
-            builder_.SetInsertPoint(neqBB);
-            llvm::Value* neqVal = builder_.getFalse();
-            builder_.CreateBr(endBB);
-            llvm::BasicBlock* neqEnd = builder_.GetInsertBlock();
-            builder_.SetInsertPoint(endBB);
-            auto* phi = builder_.CreatePHI(i1(), 3, "de.res");
-            phi->addIncoming(missVal, missEnd);
-            phi->addIncoming(eqVal, eqEnd);
-            phi->addIncoming(neqVal, neqEnd);
-            // fix #6419 (§28.3 *Unbound owned temporaries*): the receiver's
-            // §28.3 reclaim runs at the end of the full expression — ONE
-            // call, on the single edge this arm returns through, whichever
-            // of the three outcomes fired.
+            // §4.8: "`Remove(entry)` removes only when both match" — the
+            // keyed remove (the SAME call `Remove(key)` makes, so the value's
+            // disposal obligation is discharged exactly as it is there:
+            // §4.9's owning dispose / §28.9's string release / #3787's box
+            // free) runs ONLY on the matched edge: a key that is present with
+            // a DIFFERENT value must leave the table unchanged.
+            //
+            // The three-block shape: the merge block's PREDECESSORS are the
+            // removal block and the skip block, and the phi's incoming list
+            // must be exactly those two (a phi whose entries do not match its
+            // predecessors is malformed IR).
+            auto* rmBB = llvm::BasicBlock::Create(llvm_, "de.rm", currentFn_);
+            auto* rmSkipBB =
+                llvm::BasicBlock::Create(llvm_, "de.rmskip", currentFn_);
+            auto* rmEndBB =
+                llvm::BasicBlock::Create(llvm_, "de.rmend", currentFn_);
+            builder_.CreateCondBr(matched, rmBB, rmSkipBB);
+            builder_.SetInsertPoint(rmBB);
+            llvm::Value* removed = emitDictRemoveKey(ek, /*keyExpr=*/nullptr);
+            llvm::BasicBlock* rmEnd = builder_.GetInsertBlock();
+            builder_.CreateBr(rmEndBB);
+            builder_.SetInsertPoint(rmSkipBB);
+            builder_.CreateBr(rmEndBB);
+            builder_.SetInsertPoint(rmEndBB);
+            auto* phi = builder_.CreatePHI(i1(), 2, "de.rmres");
+            phi->addIncoming(removed, rmEnd);
+            phi->addIncoming(builder_.getFalse(), rmSkipBB);
+            // fix #6419 (§28.3): the receiver's reclaim runs on the single edge
+            // this arm returns through, whichever outcome fired.
             freeUnboundOwnedBorrowingArrayTemp(ma->target.get(), recv, recvTy);
             return phi;
         }
