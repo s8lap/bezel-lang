@@ -25,9 +25,10 @@ REMEDY = "scripts/dev_heavy.sh build cmake --build build --target bezel_tests be
 _CPP = (".cpp", ".hpp", ".h")
 
 
-def _inputs(root):
-    """Yield every build-input path under root (build/ and .git excluded)."""
-    for top in ("src", "cmake", "tests"):
+def _inputs(root, tops=("src", "cmake", "tests")):
+    """Yield every build-input path under root (build/ and .git excluded).
+    `tops` limits the walk; the root CMakeLists.txt is always included."""
+    for top in tops:
         for dp, dns, fns in os.walk(os.path.join(root, top)):
             for fn in fns:
                 if fn == "CMakeLists.txt" or top != "tests" or fn.endswith(_CPP):
@@ -35,10 +36,10 @@ def _inputs(root):
     yield os.path.join(root, "CMakeLists.txt")
 
 
-def newest_input_time(root):
+def newest_input_time(root, tops=("src", "cmake", "tests")):
     """Return (epoch seconds, description) of the newest build input's mtime."""
     newest, what = 0.0, "no build inputs found"
-    for p in _inputs(root):
+    for p in _inputs(root, tops):
         try:
             m = os.stat(p).st_mtime
         except OSError:
@@ -89,7 +90,15 @@ def main(argv=None):
     ap.add_argument("--build-dir", default="build")
     a = ap.parse_args(argv)
     threshold, what = newest_input_time(a.root)
-    problems = check(binaries(a.root, a.build_dir), threshold, what)
+    # #9945: bezelc does not depend on tests/, so it is held to src/ + cmake/ +
+    # CMakeLists only; a test-only edit must not stale it (the remedy would not
+    # relink it, and the row would stay FAIL). Test binaries get every input.
+    c_threshold, c_what = newest_input_time(a.root, ("src", "cmake"))
+    bezelc = os.path.join(a.root, a.build_dir, "bezelc")
+    problems = []
+    for b in binaries(a.root, a.build_dir):
+        t, w = (c_threshold, c_what) if b == bezelc else (threshold, what)
+        problems += check([b], t, w)
     for p in problems:
         print(p)
     if problems:

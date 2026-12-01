@@ -135,6 +135,30 @@ class FreshnessTest(unittest.TestCase):
             _touch(os.path.join(d, "tests", "sub", "CMakeLists.txt"), T0 + 30)
             self.assertEqual(self._run(d).returncode, 1)
 
+    def test_test_only_edit_does_not_stale_bezelc(self):
+        # #9945: bezelc does not depend on tests/; a tests/support edit made after
+        # bezelc was built must stale the test binary only, so the remedy (which
+        # does not relink bezelc) can clear the row.
+        with _scratch() as d:
+            self._fake_repo(d, support_t=T0 + 10)
+            _touch(os.path.join(d, "tests", "support", "aot_support.hpp"), T0 + 30)
+            r = self._run(d)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("bezel_tests_support", r.stdout)
+            self.assertNotIn(os.path.join("build", "bezelc") + " ", r.stdout)
+            # the remedy rebuilds the test binary (bezelc stays put): now fresh
+            _touch(os.path.join(d, "build", "tests", "bezel_tests_support"), T0 + 40)
+            self.assertEqual(self._run(d).returncode, 0)
+
+    def test_src_edit_still_stales_bezelc(self):
+        with _scratch() as d:
+            self._fake_repo(d, support_t=T0 + 50)
+            _touch(os.path.join(d, "src", "a.cpp"), T0 + 30, "edited")
+            r = self._run(d)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn(os.path.join("build", "bezelc") + " built", r.stdout)
+            self.assertIn("newest build input src/a.cpp", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
