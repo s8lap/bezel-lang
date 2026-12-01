@@ -15087,6 +15087,32 @@ bool Resolver::decideOpenParamTypeBound(const ast::Type& t, TypeSymbol* tsym,
             decided = false;
             continue;
         }
+        // fix #10065 (§14.2, v0.361): "A type-bound constraint — naming a
+        // class or interface — implies non-null T", and a nullable `MyClass?`
+        // does not itself implement the interfaces of its non-nullable
+        // counterpart (§7.1). So a NULLABLE argument (`Repo<A, B?>`) never
+        // satisfies a type bound, whatever the argument parameter's own
+        // constraints guarantee for the non-null `B` — the same refusal a
+        // concrete `Repo<int, User?>` gets. The `?` is on the naming's
+        // argument, so this is decided here, at the site, before the
+        // guarantee question below (and for every bound shape, the
+        // `where T: U` chain included, as the concrete arm does).
+        if (argAst.nullable) {
+            TypeRef* shown = bound;
+            if (!ownerArgs.empty() &&
+                !(bound->kind == TypeRef::Kind::Named && !bound->declaration)) {
+                SubstArgs sa{ctx_, ownerArgs};
+                if (TypeRef* sub = sema::substituteGenericArgs(bound, sa))
+                    shown = sub;
+            }
+            ctx_.diagnostics().report(
+                Severity::Error, t.span.begin,
+                std::string("type argument `") + std::string(argName) +
+                "?` does not satisfy the constraint `where " +
+                std::string(gp.name) + ": " + spellTypeRefWithArgs(shown) +
+                "` (§14.2)");
+            return true;
+        }
         // A bound that names a TYPE PARAMETER (`where T: U`) is the
         // *Type-parameter bounds* question — "the substitution for `T` must be
         // a subtype of the substitution for `U`" — not the interface
