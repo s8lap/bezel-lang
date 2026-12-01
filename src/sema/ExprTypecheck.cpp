@@ -7216,6 +7216,69 @@ bool ExprTC::isCurrentScopeTypeParamConstrained(std::string_view name)
     return false;
 }
 
+// fix #9585 (§14.2 *A type parameter as the type argument* case 1, v0.361):
+// the DECLARED constraint kinds of the type parameter `name` in scope.
+//
+// §14.2 case 1: "The argument is a type parameter `P` ... the constraint is
+// decided at that site, by `P`'s own constraints." So the CALL site reads
+// the clauses `P` declares — the same three sources the DECLARATION site
+// reads (#5998's `paramGuarantees` in TypeResolution_Checks.cpp, whose rule
+// is now `sema::typeParamGuarantees`, shared with this site).
+//
+// THE THREE SOURCES.
+//
+//   * The enclosing METHOD's own clauses (`currentMethodDecl_`, the AST —
+//     always local). A method's type parameters live in the AST, not in a
+//     sema symbol, so this arm is AST-only.
+//
+//   * The enclosing TYPE's parameter clauses, read off its sema
+//     `GenericParamSymbol::constraints` (§14.2 #3146) — NOT off the AST
+//     `decl`, which is null for an IMPORTED type. Reading the symbol is
+//     what makes an imported enclosing type's clauses decidable here
+//     instead of unknown.
+//
+//   * The enclosing EXTENSION's clauses (`currentExtension_->decl`, the AST
+//     — always local). An extension contributes only its exported MEMBERS
+//     to an importer, so this arm is local by construction.
+//
+// ⚠ THE ENCLOSING TYPE IS NOT A SOURCE INSIDE AN EXTENSION BLOCK. There
+// `currentType_` is the EXTENDED type, and the block's parameters are FRESH
+// ones the head binds (§26.4: "each bare single-segment non-nullable
+// identifier introduces a fresh block-level type parameter — always"), whose
+// constraints are "the block's `where` clause and nothing else" (§26.4). The
+// extended type's own clauses are not the block parameter's clauses, so the
+// enclosing-type arm is skipped while an extension is being visited.
+//
+// The historical `where T is owned` / `is not owned` modifier form (§14.4)
+// carries no instantiation-time obligation and leaves `items` empty; it
+// contributes nothing here for the same reason it contributes nothing to
+// `GenericParamSymbol::constraints`.
+TypeParamConstraintKinds ExprTC::inScopeTypeParamConstraintKinds(
+    std::string_view name) const {
+    TypeParamConstraintKinds kinds;
+    if (name.empty()) return kinds;
+    auto collectAst = [&](const std::vector<ast::GenericConstraint>& gcs) {
+        for (const auto& gc : gcs) {
+            if (gc.typeParam != name) continue;
+            if (!gc.modifierConstraint.empty()) continue;
+            for (const auto& item : gc.items)
+                if (!item.kind.empty()) kinds.add(item.kind);
+        }
+    };
+    if (currentMethodDecl_) collectAst(currentMethodDecl_->genericConstraints);
+    if (currentType_ && !currentExtension_)
+        for (const Symbol* gs : currentType_->genericParams)
+            if (gs && gs->name == name)
+                if (auto* gp = dynamic_cast<const GenericParamSymbol*>(gs))
+                    for (const GenericParamConstraint& c : gp->constraints)
+                        kinds.add(c.kind);
+    if (currentExtension_ && currentExtension_->decl)
+        if (auto* ed = dynamic_cast<const ast::ExtensionDecl*>(
+                currentExtension_->decl))
+            collectAst(ed->genericConstraints);
+    return kinds;
+}
+
 // fix #6295 item 1 (§14.2, §27.6, stdlib §2.2, v0.355), generalised by the
 // #8198 fix-forward (§14.2 *Interface conformance* rules 1, 3 and 6,
 // §26.5.1, v0.355): the helper that decides a TYPE-PARAMETER type argument

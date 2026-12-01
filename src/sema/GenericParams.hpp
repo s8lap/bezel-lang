@@ -150,4 +150,107 @@ inline std::vector<std::string_view> genericParamNames(const TypeSymbol* ts) {
     return names;
 }
 
+// -- §14.2 "A type parameter as the type argument" ---------------------------
+//
+// fix #9585 (§14.2 *A type parameter as the type argument* case 1, v0.361):
+// the answer to "does a type parameter `P`'s OWN declared constraint set
+// GUARANTEE the constraint `kind` at every substitution `P` admits?" — ONE
+// answer, read by BOTH sites that ask it, so the two cannot drift:
+//
+//   * the DECLARATION site — a field's type `C<W>` in `class Box<W>` —
+//     #5998's `paramGuarantees`, in TypeResolution_Checks.cpp; and
+//   * the CALL site — a type argument `T` in `G.Id<T>(x)` inside a generic
+//     body — #9585, in ExprTypecheck_Calls.cpp.
+//
+// §14.2 case 1 (v0.361): "The argument is a type parameter `P` ... the
+// constraint is decided at that site, by `P`'s own constraints. `P` satisfies
+// the constraint exactly when its constraints guarantee it at every
+// substitution they admit, as a matter of language rule — an ordinary
+// interface's conforming set is open, so an interface bound excludes only
+// what a language rule excludes. ... A derived-property constraint is
+// guaranteed only by `P`'s carrying the same constraint, since nothing is
+// inferred."
+//
+// THE DECLARED KINDS. A parameter's clauses live in two shapes in this tree:
+// `ast::ConstraintItem` (the AST of a LOCAL declaration) and
+// `GenericParamConstraint` (the sema symbol, filled for LOCAL and IMPORTED
+// types alike, #3146). Both spell the same closed vocabulary — A.4's
+// `Constraint` production admits exactly these — so both sites read the SAME
+// set.
+enum class TypeParamGuarantee { Yes, No, Undecided };
+
+// The DECLARED constraint kinds ONE type parameter carries.
+struct TypeParamConstraintKinds {
+    enum Kind : unsigned char {
+        kClass = 1u << 0,
+        kValue = 1u << 1,
+        kNotNull = 1u << 2,
+        kNew = 1u << 3,
+        kType = 1u << 4,
+        kSendable = 1u << 5,
+        kHashable = 1u << 6,
+    };
+    unsigned char mask = 0;
+
+    // The A.4 spelling. An UNKNOWN spelling contributes NOTHING: it
+    // guarantees nothing, and it is not a `type` bound.
+    void add(std::string_view kind) {
+        if (kind == "class") mask |= kClass;
+        else if (kind == "value") mask |= kValue;
+        else if (kind == "notnull") mask |= kNotNull;
+        else if (kind == "new") mask |= kNew;
+        else if (kind == "type") mask |= kType;
+        else if (kind == "sendable") mask |= kSendable;
+        else if (kind == "hashable") mask |= kHashable;
+    }
+    bool has(std::string_view kind) const {
+        if (kind == "class") return (mask & kClass) != 0;
+        if (kind == "value") return (mask & kValue) != 0;
+        if (kind == "notnull") return (mask & kNotNull) != 0;
+        if (kind == "new") return (mask & kNew) != 0;
+        if (kind == "type") return (mask & kType) != 0;
+        if (kind == "sendable") return (mask & kSendable) != 0;
+        if (kind == "hashable") return (mask & kHashable) != 0;
+        return false;
+    }
+    // A TYPE bound (`where T: IFoo`, `where T: C`) — §14.2 case 1 sends it to
+    // the interface-conformance rule rather than deciding it here.
+    bool hasType() const { return (mask & kType) != 0; }
+    bool hasClass() const { return (mask & kClass) != 0; }
+    bool hasValue() const { return (mask & kValue) != 0; }
+    // A DERIVED-property constraint (`sendable` / `hashable`).
+    bool hasDerived() const { return (mask & (kSendable | kHashable)) != 0; }
+};
+
+// THE GUARANTEE RULE (§14.2 case 1). `kind` is the constraint being checked;
+// `kinds` is what the parameter declares.
+//
+//   * `type` is never decided here — §14.2 case 1 routes it to
+//     *Interface conformance* rule 6.
+//   * The SAME kind guarantees itself: a parameter declared `where P: value`
+//     is a value type at every substitution, so it satisfies `where T: value`.
+//   * `notnull` is guaranteed by `class`, `value` and a type bound (each
+//     implies a non-null T) and by `notnull` itself.
+//   * `class`, `value` and `new()` are guaranteed by NOTHING else: `class`
+//     admits only reference types, `value` only value types, and `new()`
+//     admits both, so no one of them entails another. A TYPE bound leaves
+//     the question undecided — the `where T: U` chain may carry it.
+//   * A derived-property constraint (`sendable` / `hashable`) is guaranteed
+//     only by carrying the same one ("nothing is inferred").
+inline TypeParamGuarantee typeParamGuarantees(TypeParamConstraintKinds kinds,
+                                               std::string_view kind) {
+    if (kind == "type") return TypeParamGuarantee::Undecided;
+    if (kinds.has(kind)) return TypeParamGuarantee::Yes;
+    if (kind == "notnull") {
+        if (kinds.hasClass() || kinds.hasValue() || kinds.hasType())
+            return TypeParamGuarantee::Yes;
+        return kinds.hasDerived() ? TypeParamGuarantee::Undecided
+                                   : TypeParamGuarantee::No;
+    }
+    if (kind == "class" || kind == "value" || kind == "new")
+        return kinds.hasType() ? TypeParamGuarantee::Undecided
+                               : TypeParamGuarantee::No;
+    return TypeParamGuarantee::No;
+}
+
 }  // namespace bezel::sema

@@ -36,6 +36,7 @@
 #include "sema/SemaContext.hpp"
 #include "sema/SymbolCollection.hpp"
 #include "sema/Symbol.hpp"
+#include "sema/GenericParams.hpp"  // TypeParamConstraintKinds — §14.2 case 1 (#9585)
 #include "sema/TypeRef.hpp"
 
 namespace bezel::sema {
@@ -3211,6 +3212,26 @@ private:
     SelfBoundVerdict typeParamGuaranteesSelfInterface(
         std::string_view paramName, const TypeRef* paramRef,
         TypeSymbol* target);
+
+    // fix #9585 (§14.2 *A type parameter as the type argument* case 1,
+    // v0.361): the DECLARED constraint kinds of the type parameter `name` in
+    // scope — the three §14.2 sources, the ones `forEachConstraintBound` and
+    // `linqElemTypeParamClauseUnsatisfied` read:
+    //
+    //   * the enclosing METHOD's own `where` clauses (its AST — always
+    //     local);
+    //   * the enclosing TYPE's parameter clauses, read off its sema
+    //     `GenericParamSymbol::constraints` (§14.2 #3146) — populated for
+    //     LOCAL and IMPORTED types alike, so an imported enclosing type's
+    //     clauses are decided here too, not deferred;
+    //   * the enclosing EXTENSION's `where` clauses (its AST — always
+    //     local).
+    //
+    // The result feeds `sema::typeParamGuarantees` (sema/GenericParams.hpp)
+    // — the ONE authority for §14.2 case 1, shared with the DECLARATION site
+    // (#5998's `paramGuarantees` in TypeResolution_Checks.cpp).
+    TypeParamConstraintKinds inScopeTypeParamConstraintKinds(
+        std::string_view name) const;
 
     // fix #4229 (§31.2.1 / §12.7 / §2.8.3 rule 4 / §17.4, §19.3, v0.300): does
     // `t` mention a free/rigid type parameter of the ENCLOSING scope anywhere —

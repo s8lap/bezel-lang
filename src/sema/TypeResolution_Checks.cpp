@@ -14757,32 +14757,23 @@ void Resolver::checkGenericConstraintsAtUseSite(
 // derived property only by its own item). Undecided: a type bound is present
 // where the rule would need its resolved declaration, or a derived property
 // is involved for `notnull`; the caller keeps the instantiation-time deferral.
+//
+// fix #9585 (§14.2, v0.361): the rule itself moved to `sema::
+// typeParamGuarantees` (sema/GenericParams.hpp) so the CALL site answers the
+// same question the same way.
 namespace {
-enum class ParamGuarantee { Yes, No, Undecided };
-
-ParamGuarantee paramGuarantees(const GenericParamSymbol& p,
-                               std::string_view kind) {
-    bool hasType = false, hasClass = false, hasValue = false;
-    bool hasDerived = false, hasSame = false;
-    for (const GenericParamConstraint& c : p.constraints) {
-        if (c.kind == kind) hasSame = true;
-        if (c.kind == "type") hasType = true;
-        if (c.kind == "class") hasClass = true;
-        if (c.kind == "value") hasValue = true;
-        if (c.kind == "sendable" || c.kind == "hashable") hasDerived = true;
-    }
-    if (kind == "type") return ParamGuarantee::Undecided;
-    if (hasSame) return ParamGuarantee::Yes;
-    if (kind == "notnull") {
-        if (hasClass || hasValue || hasType) return ParamGuarantee::Yes;
-        return hasDerived ? ParamGuarantee::Undecided : ParamGuarantee::No;
-    }
-    if (kind == "class") return hasType ? ParamGuarantee::Undecided
-                                        : ParamGuarantee::No;
-    if (kind == "value" || kind == "new")
-        return hasType ? ParamGuarantee::Undecided : ParamGuarantee::No;
-    // sendable / hashable: guaranteed only by the same item (§14.2 L2391).
-    return ParamGuarantee::No;
+// fix #9585 (§14.2 "A type parameter as the type argument" case 1, v0.361):
+// the GUARANTEE RULE itself is `sema::typeParamGuarantees`
+// (sema/GenericParams.hpp) — the ONE authority, now shared with the CALL
+// site (ExprTypecheck_Calls.cpp's `checkMethodGenericConstraints`), which
+// asks the same question of the same declared clauses. This adapter only
+// reduces the parameter's symbol-carried clauses to the declared KINDS the
+// rule reads.
+TypeParamGuarantee paramGuarantees(const GenericParamSymbol& p,
+                                    std::string_view kind) {
+    TypeParamConstraintKinds kinds;
+    for (const GenericParamConstraint& c : p.constraints) kinds.add(c.kind);
+    return typeParamGuarantees(kinds, kind);
 }
 } // namespace
 
@@ -14820,7 +14811,7 @@ void Resolver::recordDeferredNested(const ast::Type& argAst,
             // that is never instantiated (`class Keep<W>` with `Box<W>` and
             // `Box` requiring `W: new()`) was admitted with no check at all.
             if (outerSym && paramGuarantees(*outerSym, item.kind) ==
-                                ParamGuarantee::No) {
+                                TypeParamGuarantee::No) {
                 std::string req = item.kind == "new" ? "new()"
                                                      : std::string(item.kind);
                 ctx_.diagnostics().report(

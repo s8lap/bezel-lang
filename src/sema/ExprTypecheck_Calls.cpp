@@ -12290,6 +12290,43 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 isStdlibValueBuiltinType(argRef))
                                 report("class");
                         } else if (item.kind == "value") {
+                            // fix #9585 (§14.2 *A type parameter as the type
+                            // argument* case 1, v0.361): when the type
+                            // argument IS a type parameter in scope, the
+                            // constraint is decided by THAT PARAMETER'S OWN
+                            // declared constraints, not by the argument's own
+                            // shape: "the constraint is decided at that site,
+                            // by `P`'s own constraints. `P` satisfies the
+                            // constraint exactly when its constraints
+                            // guarantee it at every substitution they admit,
+                            // as a matter of language rule".
+                            //
+                            // A parameter declared `where P: value` is a
+                            // value type at EVERY substitution, so it
+                            // satisfies `where T: value` — and the call
+                            // `G.Id<T>(x)` inside such a body is legal.
+                            //
+                            // WITHOUT this the argument — a declaration-less
+                            // Named, the shape of a type parameter in scope —
+                            // fell through to `refKindOf`, whose
+                            // declaration-less fallback reads EVERY such
+                            // Named as a REFERENCE type (`return 1`, the
+                            // built-in-named case), so `G.Id<T>(x)` inside
+                            // `Fwd<T> where T: value` was REFUSED with
+                            // "type argument `T` does not satisfy the
+                            // constraint `where T: value` (§14.2)".
+                            //
+                            // The DECLARATION site already read the same
+                            // clauses the same way (#5998's
+                            // `paramGuarantees`); the rule itself is
+                            // `sema::typeParamGuarantees` (sema/
+                            // GenericParams.hpp), shared by the two.
+                            if (linqElemIsInScopeTypeParam(argRef) &&
+                                typeParamGuarantees(
+                                    inScopeTypeParamConstraintKinds(
+                                        argRef->headName()),
+                                    "value") == TypeParamGuarantee::Yes)
+                                continue;
                             // §14.2: non-nullable value type only.
                             int r = refKindOf(argRef);
                             // fix #8733 (stdlib §2.5/§2.6, v0.359): a stdlib
