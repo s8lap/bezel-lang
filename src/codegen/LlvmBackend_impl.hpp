@@ -32727,7 +32727,8 @@ private:
     bool accessorAncestorGenericSubst(
         const sema::TypeSymbol* t,
         std::unordered_map<std::string_view, llvm::Type*>& outSubst,
-        std::unordered_map<std::string_view, const sema::TypeRef*>& outSema);
+        std::unordered_map<std::string_view, const sema::TypeRef*>& outSema,
+        const sema::TypeSymbol* owner = nullptr);
 
     // fix #3353 (§14.1 / §22.7 / §23.3 / §23.4, v0.240): emit a per-call-site
     // InternalLinkage wrapper that reads the inherited-base indexer's body

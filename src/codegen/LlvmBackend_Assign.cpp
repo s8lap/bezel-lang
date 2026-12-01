@@ -9930,7 +9930,8 @@ llvm::Function* Emitter::importedVirtualAccessorSlotFn(
 bool Emitter::accessorAncestorGenericSubst(
         const sema::TypeSymbol* t,
         std::unordered_map<std::string_view, llvm::Type*>& outSubst,
-        std::unordered_map<std::string_view, const sema::TypeRef*>& outSema) {
+        std::unordered_map<std::string_view, const sema::TypeRef*>& outSema,
+        const sema::TypeSymbol* owner) {
     if (!t) return false;
     // The same synthesized bare receiver `instanceStorageTypes` Phase 1 builds
     // (LlvmBackend_Layout.cpp): a Named TypeRef carrying only `t`, which is
@@ -9942,6 +9943,11 @@ bool Emitter::accessorAncestorGenericSubst(
     for (const sema::TypeSymbol* anc = baseClassOf(t); anc;
          anc = baseClassOf(anc)) {
         if (anc->genericParams.empty()) continue;
+        // fix #10058 (§14.1, §14.2, v0.361): the bindings are keyed by
+        // parameter NAME, so merging every ancestor level lets a middle
+        // class's `T` shadow the declaring ancestor's own `T`. A member
+        // declared on `owner` runs under `owner`'s bindings alone.
+        if (owner && anc != owner) continue;
         std::unordered_map<std::string_view, llvm::Type*> ancSubst;
         std::unordered_map<std::string_view, const sema::TypeRef*> ancSema;
         if (!computeAncestorGenericSubst(&synth, anc, ancSubst, ancSema))
@@ -17770,7 +17776,7 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
                 if (callableInfo(ms, ci) && ci.returnType) {
                     std::unordered_map<std::string_view, llvm::Type*> ll;
                     std::unordered_map<std::string_view, const sema::TypeRef*> sm;
-                    if (accessorAncestorGenericSubst(c, ll, sm)) {
+                    if (accessorAncestorGenericSubst(c, ll, sm, ms->parent)) {
                         auto savedLl = genericSubst_;
                         auto savedSm = genericSubstSemaTy_;
                         genericSubst_ = ll;
@@ -17792,7 +17798,7 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
                 c->genericParams.empty() && pd->type) {
                 std::unordered_map<std::string_view, llvm::Type*> ll;
                 std::unordered_map<std::string_view, const sema::TypeRef*> sm;
-                if (accessorAncestorGenericSubst(c, ll, sm)) {
+                if (accessorAncestorGenericSubst(c, ll, sm, ps->parent)) {
                     auto savedLl = genericSubst_;
                     auto savedSm = genericSubstSemaTy_;
                     genericSubst_ = ll;
@@ -18041,7 +18047,7 @@ bool Emitter::enumeratorRootCallees(const sema::TypeSymbol* root,
             std::unordered_map<std::string_view, llvm::Type*> ll;
             std::unordered_map<std::string_view, const sema::TypeRef*> sm;
             CallableInfo ci;
-            if (!accessorAncestorGenericSubst(root, ll, sm) ||
+            if (!accessorAncestorGenericSubst(root, ll, sm, ms->parent) ||
                 !callableInfo(ms, ci))
                 return false;
             auto savedLl = genericSubst_;
@@ -18073,7 +18079,7 @@ bool Emitter::enumeratorRootCallees(const sema::TypeSymbol* root,
         // root's bindings.
         std::unordered_map<std::string_view, llvm::Type*> ll;
         std::unordered_map<std::string_view, const sema::TypeRef*> sm;
-        if (!propertyDeclOf(ps) || !accessorAncestorGenericSubst(root, ll, sm))
+        if (!propertyDeclOf(ps) || !accessorAncestorGenericSubst(root, ll, sm, ps->parent))
             return false;
         auto savedLl = genericSubst_;
         auto savedSm = genericSubstSemaTy_;
@@ -18326,7 +18332,7 @@ bool Emitter::enumeratorGenericArmFns(const EnumGenericArm& arm,
             return arm.ty != nullptr;
         }
         if (arm.ty) return computeAncestorGenericSubst(arm.ty, owner, ll, sm);
-        return accessorAncestorGenericSubst(cls, ll, sm);
+        return accessorAncestorGenericSubst(cls, ll, sm, owner);
     };
     auto underSubst = [&](const LlMap& ll, const SmMap& sm,
                           const std::function<void()>& fn) {
