@@ -11214,30 +11214,92 @@ llvm::Value* Emitter::implicitFieldAddr(const ast::Expr& e, llvm::Type*& elemTy)
         // T→i32 placeholder spec, the inlined GEP reads only the first 4 bytes
         // of `_v`, and `V()` returns X=7 with Y=garbage. Case (a) is unaffected:
         // currentSpecMethodSymbol_ is unset during standalone body emission.
-        const sema::TypeSymbol* enclosingCls = nullptr;
-        if (currentSpecMethodSymbol_ && currentSpecMethodSymbol_->parent)
-            enclosingCls = currentSpecMethodSymbol_->parent;
-        if (!enclosingCls && currentFn_) {
+        // fix #9977 (§14.1 / §12.1, v0.361): the ENCLOSING class — the class
+        // whose BASE CLAUSE names the instantiation the inherited field's
+        // layout is read at. Candidates, most specific first:
+        //
+        //  (a) the INLINED SPECIALIZED method's class (#3347's rule, unchanged);
+        //  (b) `thisReceiverOwner`'s answer — THE one recovery of "whose body
+        //      is `this` in": its step 0 is the FRAME a body opened OUT of its
+        //      own type's emission context pushes (an inlined getter / setter,
+        //      a lazily emitted block accessor, a field initializer), and its
+        //      steps 2-4 are the constructor / property-accessor /
+        //      indexer-accessor memos. Those name the body's OWN owner, where
+        //      the HOST scan below names the CALLER. Before the fix none of
+        //      them was consulted here, so the ancestor generic substitution
+        //      was never installed for such a body and `classStruct(ms->parent)`
+        //      fell to the ERASED `T -> i32` template layout: an inherited
+        //      field of a CLOSED generic base (`class Mid: AbsG<string>`) was
+        //      read at the template's byte offset instead of the
+        //      instantiation's — a wrong ANSWER (the field sits at a
+        //      different byte offset in the object), not a crash;
+        //  (c) the HOST function's own method (the #989 scan).
+        //
+        // Each candidate is tried by walking the base chain, and the FIRST one
+        // that can PROVE the binding wins — a candidate that cannot is
+        // skipped. The order matters for the shape where the accessor's owner
+        // IS the class that DECLARES the field (`class Sub: Box<string>`
+        // reading `Box<T>`'s own field through the inherited property `P`):
+        // the walk from `Box` is vacuous — the instantiation is named by
+        // `Sub`'s BASE CLAUSE — so the HOST's class is the one that answers.
+        const sema::TypeSymbol* specCls =
+            (currentSpecMethodSymbol_ && currentSpecMethodSymbol_->parent)
+                ? currentSpecMethodSymbol_->parent
+                : nullptr;
+        const sema::TypeSymbol* hostCls = nullptr;
+        if (currentFn_) {
             for (const auto& [sym, fn] : methodFns_)
                 if (fn == currentFn_ && sym->parent) {
-                    enclosingCls = sym->parent;
+                    hostCls = sym->parent;
                     break;
                 }
         }
-        if (enclosingCls && enclosingCls != ms->parent) {
+        const ThisReceiverOwner owner = thisReceiverOwner();
+        const sema::TypeSymbol* cands[3] = { specCls, owner.type, hostCls };
+        for (int ci = 0; ci < 3; ++ci) {
+            const sema::TypeSymbol* c = cands[ci];
+            if (!c || c == ms->parent) continue;
+            bool dup = false;
+            for (int cj = 0; cj < ci; ++cj)
+                if (cands[cj] == c) { dup = true; break; }
+            if (dup) continue;
             // Build a synthetic TypeRef for the enclosing class (concrete,
             // no generic args of its own) and walk the base chain to bind
             // ms->parent's generic params to their concrete types.
             sema::TypeRef synth;
             synth.kind = sema::TypeRef::Kind::Named;
-            synth.declaration = const_cast<sema::TypeSymbol*>(enclosingCls);
+            synth.declaration = const_cast<sema::TypeSymbol*>(c);
             std::unordered_map<std::string_view, llvm::Type*> ancSubst;
             std::unordered_map<std::string_view, const sema::TypeRef*> ancSema;
-            if (computeAncestorGenericSubst(&synth, ms->parent, ancSubst,
-                                            ancSema)) {
+            if (!computeAncestorGenericSubst(&synth, ms->parent, ancSubst,
+                                             ancSema))
+                continue;
+            // REPLACE for the host function's own class (the pre-existing
+            // #989 answer) and for #3347's inlined-method class; MERGE for the
+            // MORE SPECIFIC answer of (b) — an accessor / inlined body is
+            // lowered under the OWNER's own substitution (a per-instantiation
+            // accessor tag, §14.1), and that map can carry the owner's own
+            // parameter bindings, which the ancestor's map does not name:
+            // `class Box<U>: Base<U>` with `property P: int => _i` is built
+            // under `U -> int` and the ancestor's map is `T -> int`; replacing
+            // would drop `U` and leave the rest of the accessor body on the
+            // ERASED `U`. A name the ambient map already binds is left alone
+            // (the flat name-keyed map cannot hold two bindings of one
+            // spelling — the limitation `ancestorGenericSubstAdditions`
+            // records).
+            if (ci == 1 && owner.type != hostCls) {
+                for (const auto& [nm, ty] : ancSubst) {
+                    if (genericSubst_.count(nm)) continue;
+                    genericSubst_[nm] = ty;
+                    auto sit = ancSema.find(nm);
+                    if (sit != ancSema.end())
+                        genericSubstSemaTy_[nm] = sit->second;
+                }
+            } else {
                 genericSubst_ = std::move(ancSubst);
                 genericSubstSemaTy_ = std::move(ancSema);
             }
+            break;
         }
     }
     if (idxIt == fieldIndex_.end()) {
@@ -12108,6 +12170,76 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
                 // §14.1 (#786): install the parallel sema-type map so an
                 // inherited generic-base nullable field also resolves.
                 genericSubstSemaTy_ = std::move(ancSema);
+            }
+        }
+    } else if (!ms->parent->genericParams.empty()) {
+        // fix #9977 (§14.1 / §12.1, v0.361): the receiver has NO static type —
+        // the `this` / `base` keywords (sema attaches no exprType to either,
+        // so the branch above cannot fire), and `classStruct(ms->parent)` fell
+        // to the ERASED `T -> i32` template layout: `this._i` read an
+        // inherited field of a CLOSED generic base (`class Mid: AbsG<string>`)
+        // at the TEMPLATE's byte offset instead of the instantiation's — a
+        // wrong ANSWER (the field sits at a different byte offset in the
+        // object), not a crash. The receiver's static type is the ENCLOSING
+        // class — `thisReceiverOwner` is THE one recovery of "whose body is
+        // `this` in" — so ask it, and bind the ancestor's parameters to the
+        // CLOSED instantiation the enclosing class's base clause induces.
+        // (`base._i` is the same reader: the base instance IS at the closed
+        // instantiation's layout, and the enclosing class's base clause names
+        // it — measured broken on the base, `base._i` GEP'd `%class.AbsG`.)
+        //
+        // MERGE, most-derived wins (the ambient map may already carry the
+        // enclosing class's own parameter bindings, which the ancestor's map
+        // does not name) — the same discipline as `implicitFieldAddr`'s twin
+        // above.
+        const auto* thisId =
+            dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
+        if (thisId && (thisId->name == "this" || thisId->name == "base")) {
+            // fix #9977: the same candidate order as `implicitFieldAddr`'s
+            // twin — the body's OWN owner (`thisReceiverOwner`: the frame a
+            // body opened out of its own type's emission context pushes, the
+            // accessor memos) first, the HOST function's own method second,
+            // and the FIRST candidate that can PROVE the binding wins. The
+            // order matters where the body's owner IS the class that
+            // DECLARES the field (`class Sub: Box<string>` reading `Box<T>`'s
+            // own field): the walk from `Box` is vacuous — the instantiation
+            // is named by `Sub`'s BASE CLAUSE — so the HOST's class answers.
+            const sema::TypeSymbol* hostCls = nullptr;
+            if (currentFn_) {
+                for (const auto& [sym, fn] : methodFns_)
+                    if (fn == currentFn_ && sym->parent) {
+                        hostCls = sym->parent;
+                        break;
+                    }
+            }
+            const ThisReceiverOwner owner = thisReceiverOwner();
+            const sema::TypeSymbol* cands[2] = { owner.type, hostCls };
+            for (int ci = 0; ci < 2; ++ci) {
+                const sema::TypeSymbol* c = cands[ci];
+                if (!c || c == ms->parent) continue;
+                if (ci == 1 && cands[0] == c) continue;
+                sema::TypeRef synth;
+                synth.kind = sema::TypeRef::Kind::Named;
+                synth.declaration = const_cast<sema::TypeSymbol*>(c);
+                std::unordered_map<std::string_view, llvm::Type*> ancSubst;
+                std::unordered_map<std::string_view, const sema::TypeRef*>
+                    ancSema;
+                if (!computeAncestorGenericSubst(&synth, ms->parent, ancSubst,
+                                                 ancSema))
+                    continue;
+                if (ci == 0 && owner.type != hostCls) {
+                    for (const auto& [nm, ty] : ancSubst) {
+                        if (genericSubst_.count(nm)) continue;
+                        genericSubst_[nm] = ty;
+                        auto sit = ancSema.find(nm);
+                        if (sit != ancSema.end())
+                            genericSubstSemaTy_[nm] = sit->second;
+                    }
+                } else {
+                    genericSubst_ = std::move(ancSubst);
+                    genericSubstSemaTy_ = std::move(ancSema);
+                }
+                break;
             }
         }
     }
