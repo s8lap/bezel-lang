@@ -5936,6 +5936,23 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // method `?.` are deferred.
     if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(&e)) {
         if (!nm->target) return nullptr;
+        // fix #10022 (§14.2 / §7.5 rule 2, v0.361): a member a USER bound
+        // declares, read through `?.` on a bare type parameter (`e?.Code`
+        // under `where T: IHasCode`). The generic TEMPLATE body (§14.1) is
+        // lowered once with the parameter UNBOUND — the receiver has no value
+        // to read, and every live call is a specialization — so the access
+        // lowers to its dead (null, §7.5-nullable) value here, silently, as
+        // the `.` spelling's template arm does. A substituted receiver
+        // resolves to its concrete type and is not affected.
+        if (emittingGenericTemplateBody_ && ctx_.exprSymbol(e) != nullptr &&
+            isBareTypeParamRef(
+                resolveTypeParamRef(ctx_.exprType(*nm->target)))) {
+            if (const sema::TypeRef* ncDeadTy = ctx_.exprType(e)) {
+                if (isNullableValueTy(ncDeadTy))
+                    return nullableValueNull(ncDeadTy);
+                return llvm::ConstantPointerNull::get(ptrTy());
+            }
+        }
         // fix #7896 / #7981 (§30.3 / §7.5, v0.355): `t?.IsCompleted` /
         // `t?.IsFaulted` / `t?.IsCancelled` / `t?.Result` on a `Task` /
         // `Task<T>` / `OwningTask<T>` receiver. §30.3 declares all four as

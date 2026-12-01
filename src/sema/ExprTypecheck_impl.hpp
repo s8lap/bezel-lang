@@ -6302,6 +6302,17 @@ private:
                                   TypeSymbol* parent,
                                   const std::unordered_set<std::string_view>* excludeNames = nullptr);
 
+    // fix #10022 (§14.1 / §14.2, v0.361): `substituteMemberType` for a member
+    // read through the null-conditional `?.` whose receiver is a bare type
+    // parameter bound to a GENERIC user interface/class (`where T: IBox<int>`,
+    // `e?.Get()`): the member's type is read at the BOUND's own arguments,
+    // which the receiver `T` does not carry. Any other receiver is
+    // `substituteMemberType`'s own.
+    TypeRef* substituteNullCondMemberType(TypeRef* declared,
+                                          const ast::Expr* target,
+                                          std::string_view member,
+                                          TypeSymbol* parent);
+
     // per §14.1/§14.2 + §A.7 (issue #391): return-target generic
     // type-argument inference. A generic method whose type parameter appears
     // ONLY in the return type (`Create<T>(): T`) cannot have T inferred from

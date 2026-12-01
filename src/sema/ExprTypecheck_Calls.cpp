@@ -12845,8 +12845,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // same fail-safe as the parameter-side fix at the bottom
                     // of `checkCallArity` (~L13595).
                     if (ncm->target && ms->parent)
-                        rt = substituteMemberType(rt, ncm->target.get(),
-                                                  ms->parent);
+                        rt = substituteNullCondMemberType(
+                            rt, ncm->target.get(), ncm->member, ms->parent);
                 } else if (dynamic_cast<const ast::IdentifierExpr*>(
                                ce.callee.get()) &&
                            ms->parent && !ms->parent->genericParams.empty()) {
@@ -38313,6 +38313,46 @@ static bool ancestorGenericSubst(
     return false;
 }
 
+// fix #10022 (§14.1 / §14.2, v0.361): see the declaration comment.
+TypeRef* ExprTC::substituteNullCondMemberType(TypeRef* declared,
+                                              const ast::Expr* target,
+                                              std::string_view member,
+                                              TypeSymbol* parent) {
+    const TypeRef* rtt = target ? ctx_.exprType(*target) : nullptr;
+    if (declared && parent && !parent->genericParams.empty() && rtt &&
+        rtt->kind == TypeRef::Kind::Named && !rtt->declaration &&
+        rtt->astNode && rtt->astNode->name &&
+        rtt->astNode->name->parts.size() == 1 &&
+        !rtt->astNode->aliasQualifiedBuiltin &&
+        isInScopeTypeParam(rtt->headName())) {
+        TypeRef* bound = nullptr;
+        forEachConstraintBound(
+            rtt->headName(), [&](TypeRef* ctr) -> bool {
+                if (!ctr->declaration || ctr->genericArgs.empty() ||
+                    !lookupMember(ctr->declaration, member))
+                    return false;
+                bound = ctr;
+                return true;
+            });
+        if (bound) {
+            // Heap-owned for the run (an expression's TypeRef is keyed by its
+            // address), parked beside the other `?.` twins.
+            auto recv = std::make_unique<ast::IdentifierExpr>();
+            recv->name = "<nullcond-bound-receiver>";  // unspellable (#6681)
+            recv->span = target->span;
+            ctx_.setExprType(recv.get(), bound);
+            auto holder = std::make_unique<ast::MemberAccessExpr>();
+            holder->member = member;
+            holder->target = std::move(recv);
+            TypeRef* out =
+                substituteMemberType(declared, holder->target.get(), parent);
+            nullCondChainSynth_.push_back(std::move(holder));
+            return out;
+        }
+    }
+    return substituteMemberType(declared, target, parent);
+}
+
 // per §14.1/§14.2: substitute a member's declared type against the receiver's
 // concrete generic arguments. A field/property declared `v: T` on a generic
 // type `Holder<T>`, accessed off `b: Holder<Inner>`, has type `Inner` — not
@@ -52567,6 +52607,40 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
             }
         }
     }
+    // fix #10022 (§14.2 / §7.5 rule 2, v0.361): the `?.` twin of the `.`
+    // spelling's constraint walk (resolveMemberAccess, issue #484) for a bare
+    // type parameter whose bound is a USER interface or class.
+    //
+    // §14.2: inside a generic body `T`'s surface is what its constraints
+    // establish ("T's surface includes IFoo's members"), and §7.5 rule 2:
+    // "`x?.M` resolves `M` as `x.M` does." The `.` spelling looks the member up
+    // through the bound's declaration; this resolver looked only at the
+    // receiver TypeRef's own declaration, which a bare `T` does not have, so a
+    // bound member read through `?.` was left UNTYPED and lowered to nothing
+    // behind the #2491 warning (`e?.Code` read 0 where `e.Code` read 7).
+    //
+    // Taking the bound's declaration as the receiver's `targetType` hands the
+    // access to the ordinary member path below (visibility, property-call
+    // refusal, §14.1 substitution, §7.5's nullable lift), exactly as the `.`
+    // spelling does for the same receiver.
+    if (!targetType && !member && recvTyForDiag &&
+        recvTyForDiag->kind == TypeRef::Kind::Named &&
+        !recvTyForDiag->declaration && recvTyForDiag->astNode &&
+        recvTyForDiag->astNode->name &&
+        recvTyForDiag->astNode->name->parts.size() == 1 &&
+        !(recvTyForDiag->astNode->aliasQualifiedBuiltin) &&
+        isInScopeTypeParam(recvTyForDiag->headName())) {
+        forEachConstraintBound(
+            recvTyForDiag->headName(), [&](TypeRef* ctr) -> bool {
+                if (!ctr->declaration) return false;
+                Symbol* cm = preferVisibleOverload(
+                    lookupMember(ctr->declaration, nm.member));
+                if (!cm) return false;
+                targetType = ctr->declaration;
+                member = cm;
+                return true;
+            });
+    }
     // fix #8232 (§7.5, stdlib §4.8 / §5, v0.355): `e?.Key` / `e?.Value` on a
     // `DictionaryEntry<K, V>?` receiver -- the type §5's
     // `ElementAtOrNull(index: int): T?` yields on a dictionary, or a written
@@ -54181,6 +54255,54 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                                 bareTypeParamNoMemberMessage(pn, mbr));
                             return;
                         }
+                    } else if (excBase.empty() && !universal &&
+                               !ctx_.exprType(nm)) {
+                        // fix #10022 (§14.2 / §7.5 rule 2, v0.361): a type
+                        // parameter bound to a USER interface or class (or to
+                        // no type at all, `where T: class`) is judged by the
+                        // `.` spelling exactly — §7.5 rule 2: "`x?.M`
+                        // resolves `M` as `x.M` does." A member the bound
+                        // DECLARES was typed above (the constraint walk), so
+                        // what reaches here is one it does not. The `.`
+                        // spelling's refusal is not one predicate but a
+                        // chain of arms (the #7086 collection-bound surface,
+                        // the ISerializable `Serialize`, ...), so the `?.`
+                        // spelling asks the `.` resolver itself over a
+                        // receiver placeholder and keeps ITS refusal, never
+                        // a refusal of its own: a member the `.` spelling
+                        // admits stays admitted here.
+                        auto ph = std::make_unique<ast::IdentifierExpr>();
+                        ph->name = "<nullcond-typeparam-receiver>";  // unspellable (#6681)
+                        ph->span = nm.target->span;
+                        TypeRef* rcvTy = ctx_.makeTypeRef(*rtt);
+                        rcvTy->nullable = false;  // the path where `?.` runs
+                        ctx_.setExprType(ph.get(), rcvTy);
+                        if (Symbol* targetSym = ctx_.exprSymbol(*nm.target))
+                            ctx_.setExprSymbol(ph.get(), targetSym);
+                        auto dot = std::make_unique<ast::MemberAccessExpr>();
+                        dot->span = nm.span;
+                        dot->span.begin = nmLoc;
+                        dot->member = nm.member;
+                        dot->target = std::move(ph);
+                        const ast::MemberAccessExpr* dotPtr = dot.get();
+                        const std::size_t mark =
+                            ctx_.diagnostics().diagnostics().size();
+                        const std::size_t errsBefore =
+                            ctx_.diagnostics().errorCount();
+                        {
+                            const ast::Expr* savedCallee = calleeOfCallCtx_;
+                            // The twin IS the callee when `?.` is (a call's
+                            // callee position decides which `.` arm answers).
+                            if (&nm == calleeOfCallCtx_)
+                                calleeOfCallCtx_ = dotPtr;
+                            resolveMemberAccess(*dotPtr);
+                            calleeOfCallCtx_ = savedCallee;
+                        }
+                        const bool refused =
+                            ctx_.diagnostics().errorCount() != errsBefore;
+                        nullCondChainSynth_.push_back(std::move(dot));
+                        if (refused) return;  // the `.` spelling's own diagnostic
+                        ctx_.diagnostics().rollbackTo(mark);
                     }
                 } else if (rtt && rtt->kind == TypeRef::Kind::Named &&
                     !rtt->declaration) {
@@ -54390,10 +54512,14 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
     auto* accessedMem = dynamic_cast<MemberSymbol*>(member);
     TypeRef* memberTy =
         const_cast<TypeRef*>(storageComponentType(member, ctx_));
-    if (memberTy)
-        memberTy = substituteMemberType(memberTy, nm.target.get(),
-                                        accessedMem ? accessedMem->parent
-                                                    : nullptr);
+    if (memberTy) {
+        // fix #10022 (§14.1 / §14.2): a member read through a GENERIC bound
+        // (`where T: IBox<int>`, `e?.Value`) is typed at the bound's own
+        // arguments — the receiver `T` carries none.
+        memberTy = substituteNullCondMemberType(
+            memberTy, nm.target.get(), nm.member,
+            accessedMem ? accessedMem->parent : nullptr);
+    }
     // fix #7543 (spec §26.5 rule 1, §27.1, §27.7, v0.355): the `?.` twin of
     // the `.` form's property-call refusal, for a USER-declared property.
     //

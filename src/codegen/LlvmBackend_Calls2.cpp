@@ -30612,6 +30612,23 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         reportUniversalGetTypeRefusal(ctx_, call.span.begin);
         return llvm::PoisonValue::get(ptrTy());
     }
+    // fix #10022 (§14.2 / §7.5 rule 2, v0.361): `e?.M(..)` where `M` is a
+    // method a USER bound declares on a bare type parameter. The generic
+    // TEMPLATE body (§14.1) is lowered once with the parameter UNBOUND, so the
+    // receiver has no value to dispatch on and every live call is a
+    // specialization (which clears the flag); the call lowers to its dead
+    // value here, silently, as the `.` spelling's template arm does for
+    // `e.M(..)`. A substituted receiver resolves to its concrete type and is
+    // not affected.
+    if (emittingGenericTemplateBody_ && nm.target &&
+        dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee)) &&
+        isBareTypeParamRef(resolveTypeParamRef(ctx_.exprType(*nm.target)))) {
+        const sema::TypeRef* deadTy = ctx_.exprType(call);
+        if (!deadTy || deadTy->kind == sema::TypeRef::Kind::Unit)
+            return nullptr;  // a unit result, as the `.` spelling
+        if (isNullableValueTy(deadTy)) return nullableValueNull(deadTy);
+        return llvm::ConstantPointerNull::get(ptrTy());
+    }
     // narrow #7792 (stdlib §2.1 / §7.4, spec §7.5, v0.355): `w?.WriteLine(x)`,
     // `w?.Write(x)` and `w?.Flush()` on a `TextWriter?` receiver. The receiver
     // is the `{i8 hasValue; i32 descriptor}` carrier (isNullableTextWriterTy),
