@@ -1051,7 +1051,23 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
         advance();
         auto ret = std::make_unique<ast::ReturnStmt>();
         if (!isPunctuator(";")) {
-            ret->value = parseExpression();
+            // #9958 (§19.2): the return's value expression is OPTIONAL
+            // (`return Expression? ";"`, A.6) — §19.2 lists `=> return;` as an
+            // admitted arm body, so a VALUELESS `return` is a statement an
+            // arm body may hold.
+            //
+            // In an arm body the statement's terminating `;` ends the ARM
+            // BODY and the arm separator `,` follows (§19.2), so a valueless
+            // `return` whose `;` is missing ends at the arm separator. The
+            // parser must not look for a value expression there: it produced
+            // a FALSE "expected expression" at the arm separator — a SECOND
+            // diagnostic for the ONE cause (the missing `;`), and at a line
+            // away from the mistake (MEASURED on r30-c1: the #9958 residual
+            // drew `7:5: expected expression` for a mistake at 6:12). With
+            // the value left out, the ONE diagnostic is the arm body's own
+            // "expected ';'" AT THE ARM (see reportMissingStmtSemicolon).
+            if (!(inArmBody() && atArmBodyTerminator()))
+                ret->value = parseExpression();
         }
         if (!consumePunctuator(";")) {
             // v0.217 (§27.3, #2101): retired `(params) => body` spelling.

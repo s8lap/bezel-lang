@@ -180,6 +180,22 @@ private:
     // message text stays greppable in src/.
     void reportMissingStmtSemicolon(std::string_view ordinaryMsg);
 
+    // #9958 (§19.2): is the statement being parsed the ARM BODY itself? The
+    // same test reportMissingStmtSemicolon uses — `armBodyDepth_` is the
+    // statement depth the arm body is parsed at, so the arm body's OWN
+    // statement is at `armBodyDepth_ == stmtDepth_` while a NESTED statement
+    // (the body of an `if`/`while`/`for` arm body, or a statement inside the
+    // arm body's `do … end` block) is deeper.
+    bool inArmBody() const;
+
+    // #9958 (§19.2): the token that ENDS an arm body when the statement's own
+    // terminating `;` is missing — the arm separator `,` (§19.2: "The
+    // statement's terminating `;` ends the arm body, and the arm separator `,`
+    // follows") or the construct's closer. None of them can begin an
+    // expression, so a statement that ends there cannot have a value
+    // expression.
+    bool atArmBodyTerminator() const;
+
     // §1.6 / §21.5 (v0.201, #2051): the closer of a `while`/`for`/`await for`.
     // Call after `consumeKeyword("end")`. `keyword` is the loop's introducing
     // keyword (`"while"`/`"for"`); `loopLabel` is its loop label (empty when

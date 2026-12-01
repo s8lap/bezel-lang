@@ -57,6 +57,24 @@ public class Program
 end Program;
 )BZL";
 
+// The RESIDUAL shape of the same defect (#9958): a VALUELESS `return` as the
+// arm body, with its terminating `;` missing. §19.2 lists `=> return;` as an
+// ADMITTED arm body — "A single statement (e.g. `=> _x := y;`, `=> return;`,
+// `=> throw new ArgumentException("nope");`). Valid in *statement-position*
+// `case` only. The statement's terminating `;` ends the arm body, and the arm
+// separator `,` follows." — so the return carries NO value expression and the
+// ONE mistake is the missing `;`.
+const char* kValueLessReturnArmBody = R"BZL(module Probe.ReturnArmValueLess;
+
+public class Program
+  public static method Main()
+    case 1 of
+      _ => return
+    end;
+  end Main;
+end Program;
+)BZL";
+
 // The AOT harness reports a compile REJECT as ONE Error diagnostic carrying
 // the captured compiler output (aot_support.hpp: "on a compile/link reject …
 // one Error diagnostic carrying the driver stderr"). So the COUNT of
@@ -115,4 +133,47 @@ BEZEL_TEST(parser_case_arm_9958, return_arm_body_reports_at_the_arm) {
     // rows pin that.)
     BEZEL_EXPECT_TRUE(captured.find("expected ';' after return statement") ==
                       std::string::npos);
+}
+
+// §19.2, v0.361 — a VALUELESS `return` as the arm body (§19.2's own
+// arm-body example, `=> return;`) whose terminating `;` is missing is ONE
+// diagnostic AT THE ARM.
+//
+// The base drew TWO for that one cause: the arm body's own "expected ';'"
+// AT THE `return`, plus a FALSE "expected expression" at the arm SEPARATOR —
+// because the parser, not seeing the `;`, went looking for the return's value
+// expression and found the arm separator instead. That second line is a
+// cascade artefact of the ONE missing `;`, and it sat on the line AFTER the
+// mistake (MEASURED on r30-c1: `7:5: expected expression` for a mistake at
+// 6:12) — the same wrong-lines symptom the issue reports.
+BEZEL_TEST(parser_case_arm_9958,
+           value_less_return_arm_body_is_one_diagnostic_at_the_arm) {
+    auto r = runAot(kValueLessReturnArmBody);
+
+    // REJECTED (the arm body's `;` is missing), and rejected by the FRONT
+    // END (an infrastructure failure leaves hasErrors() false).
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    if (r.diagnostics.diagnostics().empty()) return;
+    const std::string captured = r.diagnostics.diagnostics().front().message;
+
+    // THE COUNT. Exactly ONE diagnostic line for the ONE cause — the missing
+    // `;`. (The base drew two: the arm body's own, and the false "expected
+    // expression" at the arm separator.)
+    BEZEL_EXPECT_EQ(diagnosticLineCount(captured), std::size_t{1});
+
+    // THE LOCATION — AT THE ARM: the `return` on line 6, column 12 of the
+    // program above. The base put the extra diagnostic on the arm separator
+    // (line 7, column 5) — the line after the mistake.
+    BEZEL_EXPECT_TRUE(
+        captured.find(":6:12: expected ';' after the arm-body statement") !=
+        std::string::npos);
+
+    // The arm body's own message, naming the two shapes §19.2 admits.
+    BEZEL_EXPECT_TRUE(
+        captured.find("the other arm-body form is a `do … end` block") !=
+        std::string::npos);
+
+    // AND the false "expected expression" — the cascade artefact — is gone.
+    BEZEL_EXPECT_TRUE(captured.find("expected expression") == std::string::npos);
 }

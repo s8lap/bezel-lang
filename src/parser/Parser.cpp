@@ -451,6 +451,26 @@ bool Parser::consumePunctuator(std::string_view text) {
     return true;
 }
 
+// #9958 (§19.2): is the statement being parsed the ARM BODY itself?
+//
+// The same test reportMissingStmtSemicolon uses: the arm parser sets
+// `armBodyDepth_` to the statement depth the arm body is parsed at, so the
+// arm body's OWN statement is at `armBodyDepth_ == stmtDepth_`, while a
+// NESTED statement (the body of an `if`/`while`/`for` arm body, or a
+// statement inside the arm body's `do … end` block) is deeper.
+bool Parser::inArmBody() const {
+    return armBodyDepth_ == stmtDepth_ && armBodyAnchor_.line != 0;
+}
+
+// #9958 (§19.2): the token that ENDS an arm body when the statement's own
+// terminating `;` is missing — the arm separator `,` (§19.2: "The
+// statement's terminating `;` ends the arm body, and the arm separator `,`
+// follows") or the construct's closer. None of them can begin an expression.
+bool Parser::atArmBodyTerminator() const {
+    return isPunctuator(",") || isKeyword("end") || isKeyword("catch") ||
+           isKeyword("finally");
+}
+
 // #9958 (§19.2, A.7 ArmBody): report a statement's missing terminating `;`.
 //
 // The ordinary report points at the token that SHOULD have carried the `;` —
@@ -473,7 +493,7 @@ bool Parser::consumePunctuator(std::string_view text) {
 // token that should have carried the `;`, so that the message text stays
 // greppable in src/ (the stale-needle sweep reads it there).
 void Parser::reportMissingStmtSemicolon(std::string_view ordinaryMsg) {
-    if (armBodyDepth_ == stmtDepth_ && armBodyAnchor_.line != 0) {
+    if (inArmBody()) {
         diagnostics_.report(
             Severity::Error, armBodyAnchor_,
             "expected ';' after the arm-body statement — an arm body that is "
