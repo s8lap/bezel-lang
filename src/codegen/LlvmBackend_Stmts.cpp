@@ -14523,6 +14523,11 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     bool mcChecked = false;
     std::vector<const sema::TypeSymbol*> mcRoots;
     std::vector<EnumGenericArm> mcGenArms;  // fix #9907
+    // fix #9995: the generic source's enumerator SET was taken (the arms are
+    // in `mcGenArms` below); the source's own `GetEnumerator` still runs at
+    // the source's instantiation (§14.1), so it is built even though every
+    // enumerator is tested at run time.
+    bool gsSourceSet = false;
 
     // If null (builtin IEnumerator<T>), search for a user class that
     // implements it by checking all compiled TypeSymbols.
@@ -14566,6 +14571,19 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         if (!structurallyIsEnumerator(ts))
             cands = possibleEnumeratorClasses(getEnumSym, getEnumDecl, ts,
                                               candElemTy, &candInfo);
+        // fix #9995 (spec §29.2, §14.1, §14.2, v0.361): a GENERIC source's
+        // `GetEnumerator` can name SEVERAL enumerator classes, one per return
+        // expression, each at the source's own type parameter. The set is read
+        // at the source's instantiation (`EnA<T>` under `T -> int` is
+        // `EnA<int>`), and every enumerator is then tested at run time
+        // against its per-instantiation descriptor (§14.2) instead of being
+        // driven as the FIRST class the return expressions name (#9841's
+        // guess: MEASURED `1600` for `4000`, and an ASan SEGV at
+        // `T = string`).
+        std::vector<EnumGenericArm> gsArms;
+        if (!structurallyIsEnumerator(ts))
+            gsArms = genericSourceEnumeratorArms(getEnumSym, getEnumDecl, ts,
+                                                 iterTy);
         if (structurallyIsEnumerator(ts)) {
             enumTs = const_cast<sema::TypeSymbol*>(ts);
         } else if (candInfo.checked && candInfo.representative) {
@@ -14576,6 +14594,12 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             mcRoots = std::move(candInfo.roots);
             mcGenArms = std::move(candInfo.genericArms);
             mcChecked = true;
+        } else if (!gsArms.empty()) {
+            // fix #9995: the generic source's enumerator set.
+            enumTs = const_cast<sema::TypeSymbol*>(gsArms[0].cls);
+            mcGenArms = std::move(gsArms);
+            mcChecked = true;
+            gsSourceSet = true;
         } else if (!cands.empty()) {
             // fix #9858: every class the returned object can be.
             enumTs = const_cast<sema::TypeSymbol*>(cands[0]);
@@ -14731,7 +14755,13 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // kept, so a specialized and an erased member never meet on one object.
     llvm::Function *specGetEnum = nullptr, *specMoveNext = nullptr,
                    *specCurrent = nullptr;
-    if (!mcSwitch && enumTs && !ctx_.isImported(enumTs)) {
+    // fix #9995: the source's `GetEnumerator` runs at the source's
+    // instantiation (§14.1) even when the enumerator SET is checked at run
+    // time — the erased template would hand out an ERASED enumerator
+    // (`new EnA<i32>` for a `Two<string>`), which the arms' descriptors can
+    // never match. The enumerator's own `MoveNext` / `Current` are NOT built
+    // here in that case: each arm carries its own, at its own instantiation.
+    if ((!mcSwitch || gsSourceSet) && enumTs && !ctx_.isImported(enumTs)) {
         EnumInstSubst fSrcInst = enumSourceInstSubst(ts, iterTy, getEnumSym);
         const bool enumGeneric = !enumTs->genericParams.empty();
         EnumInstSubst fEnumInst;
@@ -14762,7 +14792,11 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
                     ge = buildSpecializedMethodFn(getEnumSym, geCi, {ptrTy()});
                 });
             bool ok = ge != nullptr;
-            if (ok && enumGeneric) {
+            // fix #9995: with the enumerator SET checked at run time, each
+            // arm carries its own `MoveNext` / `Current` (at its own
+            // instantiation) — building them here would drive every arm
+            // through the FIRST class's members.
+            if (ok && enumGeneric && !mcSwitch) {
                 CallableInfo mnCi;
                 if (!isDispatchedUserMethod(moveNextSym) &&
                     callableInfo(moveNextSym, mnCi))
@@ -15127,6 +15161,13 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // instantiated element (`string` -> ptr), not the template's `T -> i32`.
     if (specCurrent && !specCurrent->getReturnType()->isVoidTy())
         elemTy = specCurrent->getReturnType();
+    // fix #9995: the generic source's SET is checked at run time, so there is
+    // no single specialized `Current` above — but each ARM's `Current` is
+    // built at its own instantiation, and its return type IS the instantiated
+    // element (`EnA<int>.Current` -> i32, `EnA<string>.Current` -> ptr).
+    if (gsSourceSet && !mcGenCurrentFns.empty() &&
+        !mcGenCurrentFns[0]->getReturnType()->isVoidTy())
+        elemTy = mcGenCurrentFns[0]->getReturnType();
 
     // Loop variable slot — the body sees `x` here.
     auto* varSlot = entryAlloca(elemTy);

@@ -18088,6 +18088,84 @@ bool Emitter::enumeratorRootCallees(const sema::TypeSymbol* root,
     return cur.fn != nullptr;
 }
 
+// fix #9995 (spec §29.2, §14.1, §14.2, v0.361): the enumerator classes a
+// GENERIC source's `GetEnumerator` can return, each at the instantiation the
+// source's own instantiation gives it.
+//
+// The walk of the return expressions is the one `returnedEnumeratorClass` uses
+// (the same shape, read for the SET rather than for the first class); the
+// class of each returned expression is the enumerator class it names, and the
+// returned expression's type names it at the SOURCE's own type parameter
+// (`return new EnA<T>(_v);` in `Two<T>`), so the source's bindings turn it
+// into the instantiation the source runs at (`EnA<int>` for `Two<int>`).
+std::vector<Emitter::EnumGenericArm> Emitter::genericSourceEnumeratorArms(
+    sema::MethodSymbol* getEnumSym, const ast::MethodDecl* getEnumDecl,
+    const sema::TypeSymbol* srcTs, const sema::TypeRef* srcTy) {
+    std::vector<EnumGenericArm> arms;
+    if (!getEnumSym || !getEnumDecl || !srcTs || !srcTy) return arms;
+    if (srcTs->genericParams.empty()) return arms;
+    if (srcTy->kind != sema::TypeRef::Kind::Named ||
+        srcTy->declaration != srcTs)
+        return arms;
+    // The source's own instantiation's bindings (§14.1). Without them the arms
+    // would name the ERASED template, which is the very thing #9810/#9838
+    // forbid mixing with a specialized member.
+    EnumInstSubst srcInst = enumSourceInstSubst(srcTs, srcTy, getEnumSym);
+    if (!srcInst.active()) return arms;
+    std::vector<const ast::Expr*> returned;
+    std::function<void(const std::vector<std::unique_ptr<ast::Stmt>>&)> walk;
+    std::function<void(const ast::Stmt*)> walkOne;
+    walkOne = [&](const ast::Stmt* st) {
+        if (!st) return;
+        if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(st)) {
+            if (rs->value) returned.push_back(rs->value.get());
+        } else if (auto* ifs = dynamic_cast<const ast::IfStmt*>(st)) {
+            walk(ifs->ifBranch.body);
+            for (const auto& el : ifs->elifBranches) walk(el.body);
+            if (ifs->hasElse) walk(ifs->elseBody);
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(st)) {
+            walk(ws->body);
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(st)) {
+            walk(fs->body);
+        } else if (auto* db = dynamic_cast<const ast::DoEndBlock*>(st)) {
+            walk(db->body);
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(st)) {
+            walk(ts->body);
+            for (const auto& arm : ts->catches) walkOne(arm.body.get());
+            walk(ts->finallyBody);
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(st)) {
+            for (const auto& arm : cs->arms) walk(arm.stmts);
+        }
+    };
+    walk = [&](const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+        for (const auto& st : stmts) walkOne(st.get());
+    };
+    if (getEnumDecl->bodyKind == ast::MethodBodyKind::Expression &&
+        getEnumDecl->exprBody)
+        returned.push_back(getEnumDecl->exprBody.get());
+    else if (getEnumDecl->bodyKind == ast::MethodBodyKind::Block)
+        walk(getEnumDecl->stmts);
+    for (const ast::Expr* e : returned) {
+        const sema::TypeRef* t = ctx_.exprType(*e);
+        if (!t || t->kind != sema::TypeRef::Kind::Named || !t->declaration)
+            continue;
+        auto* c = dynamic_cast<const sema::TypeSymbol*>(t->declaration);
+        if (!c || c->kind != ast::TypeDeclKind::Class) continue;
+        if (ctx_.isImported(c)) continue;
+        bool dup = false;
+        for (const EnumGenericArm& a : arms)
+            if (a.cls == c) dup = true;
+        if (dup) continue;
+        // The class at the instantiation the source's bindings give it.
+        const sema::TypeRef* inst = substituteTypeRefLocal(t, srcInst.sm);
+        if (!inst) continue;
+        arms.push_back({c, inst});
+    }
+    // ONE class is not a set: that shape keeps the caller's own resolution.
+    if (arms.size() < 2) return {};
+    return arms;
+}
+
 // fix #9810 (spec §14.1, v0.360): a method with no body to specialize.
 bool Emitter::isDispatchedUserMethod(const sema::MethodSymbol* ms) {
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms ? ms->decl : nullptr);

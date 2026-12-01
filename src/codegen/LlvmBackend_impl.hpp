@@ -16245,6 +16245,28 @@ private:
         const sema::MethodSymbol* getEnumSym, const ast::MethodDecl* getEnumDecl,
         const sema::TypeSymbol* srcTs, llvm::Type* elemTy,
         EnumCandidateInfo* info = nullptr);
+    // fix #9995 (spec §29.2, §14.1, §14.2, v0.361): THE ENUMERATOR CLASSES A
+    // GENERIC SOURCE'S `GetEnumerator` CAN RETURN, each at the instantiation
+    // the source's own instantiation gives it.
+    //
+    // A generic source names its enumerator at the source's OWN type parameter
+    // (`return new EnA<T>(_v);`), so the CLASS is known but its INSTANTIATION
+    // is not. `possibleEnumeratorClasses` gives no set for a generic source (an
+    // instance carries a per-instantiation descriptor, #9907), so the caller
+    // fell back to #9841's "the first class the return expressions name" — a
+    // GUESS — and drove every enumerator as that one class (MEASURED: `1600`
+    // for `4000`; at `T = string` an ASan SEGV).
+    //
+    // So the SET is read here, at the source's instantiation: each returned
+    // class becomes an arm at the instantiation the source's bindings give it
+    // (`EnA<T>` under `T -> int` is `EnA<int>`), and the caller tests the
+    // enumerator's per-instantiation descriptor at run time (§14.2). ONE
+    // returned class is not a set — that case keeps the caller's own resolution
+    // (the #9935/#9838 trio) — so this declines unless two or more DISTINCT
+    // classes are named.
+    std::vector<EnumGenericArm> genericSourceEnumeratorArms(
+        sema::MethodSymbol* getEnumSym, const ast::MethodDecl* getEnumDecl,
+        const sema::TypeSymbol* srcTs, const sema::TypeRef* srcTy);
     // fix #9908: one callee of an enumerator arm: a direct function, or (for
     // a virtual member reached through a root) the object's own vtable slot.
     struct EnumArmCallee {
