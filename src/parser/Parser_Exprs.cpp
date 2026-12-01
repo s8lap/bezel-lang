@@ -2153,7 +2153,23 @@ std::unique_ptr<ast::Expr> Parser::parseBindExprAtom() {
             // §28.3 / §17.15: the `owned` binding-position transfer marker —
             // `var y := owned x;` is K3.4's marked binding transfer inside
             // the atom exactly as at statement level (#1962).
-            if (consumeKeyword("owned"))
+            //
+            // §1.4 / Appendix B.1 (v0.361, #10067): the marker names a
+            // BINDING (`owned x` — the ownership pass admits only a bare
+            // identifier as the marker's source, §28.8), so the word is the
+            // marker only when an Identifier follows it. A word with NO
+            // Identifier after it is a USE of the reserved-word NAME a
+            // declaration introduced (#9955's parameter slot, #9983's local
+            // slot), and the expression path reads that use as an identifier
+            // reference to the name (the guard in parsePrimaryAtom) — so the
+            // hook leaves it to parseExpression. Swallowing it here instead
+            // left the initializer empty and cascaded "expected expression"
+            // behind the declaration's own diagnostic. (Same test as the
+            // statement-level binding hook, Parser_Stmts.cpp.)
+            const bool ownedIsNameUse =
+                isKeyword("owned") && isReservedWordName("owned") &&
+                peekAt(1).kind != TokenKind::Identifier;
+            if (!ownedIsNameUse && consumeKeyword("owned"))
                 clause->initializerHasOwnedMarker = true;
             clause->initializer = parseExpression();
         }

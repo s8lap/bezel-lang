@@ -182,7 +182,20 @@ ast::CaseArm Parser::parseCaseStmtArm(bool scrutineeLess) {
             // §28.3 / §28.7 / §28.10 (v0.180, #1965): the `owned`
             // assignment-position transfer marker — `y := owned x;` — in a
             // case/when arm body. See parseStatementImpl for the rationale.
-            if (a->op == ":=" && consumeKeyword("owned"))
+            //
+            // §1.4 / Appendix B.1 (v0.361, #10067): the marker names a
+            // BINDING (`owned x`), so the word is the marker only when an
+            // Identifier follows it; otherwise it is a USE of the reserved-word
+            // NAME a declaration introduced (#9955, #9983), which the
+            // expression path reads as an identifier reference
+            // (Parser_Exprs.cpp). The hook leaves such a token to
+            // parseExpression, or the use cascades "expected expression"
+            // behind the declaration's own diagnostic. (Same test as the
+            // local-declaration hook.)
+            const bool ownedIsNameUse =
+                isKeyword("owned") && isReservedWordName("owned") &&
+                peekAt(1).kind != TokenKind::Identifier;
+            if (a->op == ":=" && !ownedIsNameUse && consumeKeyword("owned"))
                 a->valueHasOwnedMarker = true;
             a->value = parseExpression();
             consumePunctuator(";");
@@ -437,12 +450,26 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
             // transfer marker — `var y := owned x;` / `using var y := owned x;`.
             // This parallels the call-site marker (§22.3, `M(owned x)`): the
             // keyword announces that the initializer MOVES a named owned binding
-            // (leaving it moved-from) rather than borrowing it. `owned` is a
-            // modifier keyword that can never begin an expression, so consuming
-            // it here is unambiguous. The ownership pass validates the source and
-            // records the move; the flag routes the binding to the same
-            // move-transfer handling as an `owned` call argument.
-            if (consumeKeyword("owned"))
+            // (leaving it moved-from) rather than borrowing it. The ownership
+            // pass validates the source and records the move; the flag routes
+            // the binding to the same move-transfer handling as an `owned` call
+            // argument.
+            //
+            // §1.4 / Appendix B.1 (v0.361, #10067): the marker names a
+            // BINDING (`owned x` — the ownership pass admits only a bare
+            // identifier as the marker's source, §28.8), so the word is the
+            // marker only when an Identifier follows it. A word with NO
+            // Identifier after it is a USE of the reserved-word NAME a
+            // declaration introduced (#9955's parameter slot, #9983's local
+            // slot), and the expression path reads that use as an identifier
+            // reference to the name (Parser_Exprs.cpp) — so the hook leaves it
+            // to parseExpression. Swallowing it here instead left the
+            // initializer empty and cascaded "expected expression" behind the
+            // declaration's own diagnostic.
+            const bool ownedIsNameUse =
+                isKeyword("owned") && isReservedWordName("owned") &&
+                peekAt(1).kind != TokenKind::Identifier;
+            if (!ownedIsNameUse && consumeKeyword("owned"))
                 decl->initializerHasOwnedMarker = true;
             decl->initializer = parseExpression();
         } else if (decl->isUsing) {
@@ -785,7 +812,22 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                         // §28.3 / §28.7 / §28.10 (v0.180, #1965): the `owned`
                         // assignment-position transfer marker `y := owned x;`
                         // in a catch-arm body. See parseStatementImpl.
-                        if (a->op == ":=" && consumeKeyword("owned"))
+                        //
+                        // §1.4 / Appendix B.1 (v0.361, #10067): the marker
+                        // names a BINDING (`owned x`), so the word is the marker
+                        // only when an Identifier follows it; otherwise it is a
+                        // USE of the reserved-word NAME a declaration
+                        // introduced (#9955, #9983), which the expression path
+                        // reads as an identifier reference (Parser_Exprs.cpp).
+                        // The hook leaves such a token to parseExpression, or
+                        // the use cascades "expected expression" behind the
+                        // declaration's own diagnostic. (Same test as the
+                        // local-declaration hook.)
+                        const bool ownedIsNameUse =
+                            isKeyword("owned") && isReservedWordName("owned") &&
+                            peekAt(1).kind != TokenKind::Identifier;
+                        if (a->op == ":=" && !ownedIsNameUse &&
+                            consumeKeyword("owned"))
                             a->valueHasOwnedMarker = true;
                         a->value = parseExpression();
                         if (!consumePunctuator(";")) {
@@ -1182,9 +1224,20 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
         // marker (`M(owned x)`, §22.3): the keyword announces that the value
         // MOVES a named owned binding (leaving it moved-from) rather than
         // borrowing it. Only for a plain `:=` (a compound assign never takes an
-        // ownership transfer). `owned` is a modifier keyword that can never begin
-        // an expression, so consuming it here is unambiguous.
-        if (a->op == ":=" && consumeKeyword("owned"))
+        // ownership transfer).
+        //
+        // §1.4 / Appendix B.1 (v0.361, #10067): the marker names a BINDING
+        // (`owned x`), so the word is the marker only when an Identifier
+        // follows it; otherwise it is a USE of the reserved-word NAME a
+        // declaration introduced (#9955, #9983), which the expression path
+        // reads as an identifier reference (Parser_Exprs.cpp). The hook leaves
+        // such a token to parseExpression, or the use cascades "expected
+        // expression" behind the declaration's own diagnostic. (Same test as
+        // the local-declaration hook.)
+        const bool ownedIsNameUse =
+            isKeyword("owned") && isReservedWordName("owned") &&
+            peekAt(1).kind != TokenKind::Identifier;
+        if (a->op == ":=" && !ownedIsNameUse && consumeKeyword("owned"))
             a->valueHasOwnedMarker = true;
         a->value = parseExpression();
         if (!consumePunctuator(";")) {
