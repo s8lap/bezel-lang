@@ -44868,149 +44868,35 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // when the NCB is reached only via the built-in exception hierarchy
         // table, e.g. the `Exception` common to sibling `OverflowException` and
         // `ArgumentException`) which carries no astNode at all.
-        if (ma.target && ma.member == "Message") {
-            if (auto* tt = ctx_.exprType(*ma.target)) {
-                std::string_view ttName = tt->headName();
-                if (tt->kind == TypeRef::Kind::Named && !tt->declaration &&
-                        !ttName.empty()) {
-                    auto beName = [](std::string_view n) -> bool {
-                        return n == "Exception"                 ||
-                               n == "ArgumentException"         ||
-                               n == "ArgumentNullException"     ||
-                               // stdlib §2.5/§4.4 (v0.183, #1396).
-                               n == "ArgumentOutOfRangeException" ||
-                               n == "ArithmeticException"       ||
-                               n == "OverflowException"         ||
-                               n == "DivideByZeroException"     ||
-                               n == "InvalidOperationException" ||
-                               n == "DisposedAccessException"   ||
-                               n == "NotImplementedException"   ||
-                               n == "NullReferenceException"    ||
-                               n == "IndexOutOfRangeException"  ||
-                               n == "KeyNotFoundException"      ||
-                               n == "MatchFailureException"     ||
-                               n == "OperationCanceledException"||
-                               n == "TypeInitializationException" ||
-                               n == "FormatException"           ||
-                               n == "StackOverflowException"    ||
-                               // §9.8 / #688 / stdlib §2.15: SerializationException
-                               // lives in System.Serialization (not §31.4) but is
-                               // registered as a built-in exception (declaration==null).
-                               // Add it here so `e.Message` is typed as string when
-                               // `catch var e: SerializationException` is used.
-                               n == "SerializationException"    ||
-                               n == "ChannelClosedException"    ||  // §30.15 #600c
-                               n == "ChannelFullException"      ||  // §6.9 v0.174 #809
-                               n == "DomainFaultedException"    ||  // §30.14 #600c
-                               // #976 / stdlib §7.4 / §7.5: System.Threading +
-                               // System.IO exception families.
-                               n == "TimeoutException"          ||
-                               n == "IOException"               ||
-                               n == "FileNotFoundException"     ||
-                               n == "DirectoryNotFoundException"||
-                               n == "EndOfStreamException"      ||
-                               n == "PathTooLongException"      ||
-                               // §22.16 (v0.203, #2053): clause-violation type.
-                               n == "ContractViolationException";
-                    };
-                    if (beName(ttName)) {
-                        ctx_.setExprType(
-                            &ma, ctx_.primitiveTypeRef(PrimitiveType::String));
-                        return;
-                    }
-                }
-            }
-        }
-        // §31.4 (v0.162/v0.163): the built-in Exception surface beyond Message —
-        // StackTrace (string), CauseChain (Array<ExceptionInfo>),
-        // ArgumentException.ParamName (string?), and the ExceptionInfo record's
-        // TypeName/Message/StackTrace fields (string). None has a user TypeSymbol;
-        // type them by name here, mirroring the Message handler above. A built-in
-        // exception is a declaration-less Named type whose name ends in
-        // "Exception"; ExceptionInfo is the declaration-less "ExceptionInfo".
-        // #1621: name via `headName()` — see the comment on the Message handler
-        // above for why (a catch-arm NCB may be a synthetic, astNode-less
-        // built-in-ancestor TypeRef).
-        {
-            auto excBuiltinName = [](const TypeRef* t) -> std::string_view {
-                if (t && t->kind == TypeRef::Kind::Named && !t->declaration)
-                    return t->headName();
-                return {};
-            };
-            auto isExcType = [&](const TypeRef* t) {
-                std::string_view n = excBuiltinName(t);
-                return n.size() >= 9 && n.substr(n.size() - 9) == "Exception";
-            };
-            auto isExcInfo = [&](const TypeRef* t) {
-                return excBuiltinName(t) == "ExceptionInfo";
-            };
-            const TypeRef* rtt = ma.target ? ctx_.exprType(*ma.target) : nullptr;
-            if (ma.member == "StackTrace" && (isExcType(rtt) || isExcInfo(rtt))) {
-                ctx_.setExprType(
-                    &ma, ctx_.primitiveTypeRef(PrimitiveType::String));
-                return;
-            }
-            if ((ma.member == "TypeName" || ma.member == "Message") &&
-                isExcInfo(rtt)) {
-                ctx_.setExprType(
-                    &ma, ctx_.primitiveTypeRef(PrimitiveType::String));
-                return;
-            }
-            if (ma.member == "ParamName") {
-                std::string_view n = excBuiltinName(rtt);
-                // stdlib §2.5/§4.4 (v0.183, #1396): ArgumentOutOfRangeException
-                // derives from ArgumentException and inherits ParamName.
-                if (n == "ArgumentException" || n == "ArgumentNullException" ||
-                    n == "ArgumentOutOfRangeException") {
-                    ctx_.setExprType(&ma, ctx_.primitiveTypeRef(
-                                              PrimitiveType::String,
-                                              /*nullable=*/true));
-                    return;
-                }
-            }
-            if (ma.member == "CauseChain" && isExcType(rtt)) {
-                ctx_.setExprType(&ma, excCauseChainTypeRef());
-                return;
-            }
-            // fix #3261 (§31.4, v0.357): `SupersededChain: Array<ExceptionInfo>`
-            // on a built-in exception receiver — the same type CauseChain gets.
-            if (ma.member == "SupersededChain" && isExcType(rtt)) {
-                ctx_.setExprType(&ma, excCauseChainTypeRef());
-                return;
-            }
-            // fix #8399 (stdlib §6.8, v0.357): `DomainFaultedException.
-            // FaultStackTrace` — "stack trace text of the original exception",
-            // a COPIED string (spec §30.14: "whose `Message` and
-            // `FaultStackTrace` carry copies of the original exception's
-            // message and stack-trace text"). The DFE declares it ALONE (it is
-            // not one of `Exception`'s members), so it is asked of the ONE walk
-            // that states a built-in exception's surface
-            // (`sema::builtinExceptionSurfaceMemberOf`, SymbolCollection.cpp) —
-            // the same walk the user-subclass path asks — so a DFE receiver
-            // and a subclass of one answer identically. The member is a
-            // `string`; the value is the §31.4 `""` stub (the compiler formats
-            // no stack traces), which is exactly the original exception's own
-            // stack-trace text — the copy the stdlib mandates.
-            if (ma.member == "FaultStackTrace" && isExcType(rtt) &&
-                builtinExceptionSurfaceMemberOf(excBuiltinName(rtt),
-                                                ma.member) !=
-                    BuiltinExcMember::None) {
-                ctx_.setExprType(
-                    &ma, ctx_.primitiveTypeRef(PrimitiveType::String));
-                return;
-            }
-            // fix #2337 (stdlib §2.15 Errors, v0.360): SerializationException's
-            // declared fault-location surface — `Offset: long?`, `Line: int?`,
-            // `Column: int?` — asked of the same walk, so a SerializationException
-            // receiver and a subclass of one answer identically.
-            if (isExcType(rtt)) {
-                if (TypeRef* lt = excSerLocationTypeRef(
-                        builtinExceptionSurfaceMemberOf(excBuiltinName(rtt),
-                                                        ma.member))) {
-                    ctx_.setExprType(&ma, lt);
-                    return;
-                }
-            }
+        // §31 / #600 phase c: `e.Message` where `e` is typed as a PURE built-in
+        // exception (declaration==nullptr, no user TypeSymbol — e.g. a caught
+        // `DomainFaultedException e` or `ChannelClosedException e`), and the
+        // rest of the §31.4 surface beside it.
+        //
+        // fix #9980 (§31.4 / §7.5 rule 2, v0.361): the whole block — `Message`
+        // / `StackTrace` / `CauseChain` / `SupersededChain` / `ParamName` /
+        // `FaultStackTrace` and stdlib §2.15's fault-location members — is now
+        // ONE helper (`builtinExcSurfaceMemberType`), so the `?.` spelling can
+        // ask the SAME question and get the SAME type (§7.5 rule 2: "`x?.M`
+        // resolves `M` as `x.M` does"). The helper keeps this spelling's
+        // receiver tests and member types exactly as they were:
+        //   * a DECLARATION-LESS receiver only (a receiver WITH a user
+        //     TypeSymbol takes the inherited-surface path below);
+        //   * `Message` for a BUILT-IN exception name (the built-in exception
+        //     hierarchy table — the same names the old inline list named),
+        //     `StackTrace` / `CauseChain` / `SupersededChain` for ANY built-in
+        //     exception receiver, `TypeName` / `Message` / `StackTrace` for
+        //     `ExceptionInfo`, `ParamName` for the ArgumentException family,
+        //     `FaultStackTrace` for the DFE (stdlib §6.8), and `Offset` /
+        //     `Line` / `Column` for `SerializationException` (stdlib §2.15).
+        //
+        // Codegen reads the message-ptr at byte offset 8 (LlvmBackend_Exprs.cpp
+        // CG22+ handler) — same slot for ALL built-in exception objects.
+        if (TypeRef* excSurfTy = builtinExcSurfaceMemberType(
+                ma.target ? ctx_.exprType(*ma.target) : nullptr,
+                ma.member)) {
+            ctx_.setExprType(&ma, excSurfTy);
+            return;
         }
         // issue #494 / §29.2 / §29.3: `e.Current` property access where `e` is
         // typed as the builtin IEnumerator<T> (no sema TypeDecl). Current returns
@@ -52109,6 +51995,117 @@ void ExprTC::checkEqualityMemberUseSite(TypeSymbol* targetType,
     }
 }
 
+// fix #9980 (§31.4 / §7.5 rule 2, v0.361): the DECLARED type of a §31.4
+// built-in exception surface member read on a DECLARATION-LESS built-in
+// exception (or `ExceptionInfo`) receiver — the `.` spelling's "#600 phase c"
+// block, now ONE helper asked by BOTH spellings.
+//
+// §7.5 rule 2 (v0.359): "`x?.M` resolves `M` as `x.M` does." The two
+// spellings of ONE member must agree about the member's TYPE as well as
+// about its existence (fix #9942 gave the two spellings ONE refusal
+// sentence). The `?.` spelling had no twin of the `.` spelling's block, so a
+// §31.4 member read through `?.` on a declaration-less built-in receiver was
+// left UNTYPED — a SILENT ACCEPT (issue #9980): `var m: int := e?.Message;`
+// compiled, where the `.` spelling refuses it with §5.1's sentence.
+//
+// THE RECEIVER is a declaration-less Named type — a built-in exception
+// (§31.4's "public class Exception … end Exception;" — no user TypeSymbol, so
+// the ordinary member walk finds no member at all) or the §31.4
+// `ExceptionInfo` record. A receiver WITH a user TypeSymbol is not this
+// surface: a user class that INHERITS from a built-in exception is typed by
+// the inherited-surface path (the `isBuiltinExInheritedMember` block), and
+// the `?.` spelling types it in its own block (the `targetType` switch in
+// resolveNullCondMember).
+//
+// THE MEMBERS, and each one's type — exactly the `.` spelling's:
+//   * `Message` — `string` — on a BUILT-IN exception receiver;
+//   * `StackTrace` — `string` — on any built-in exception receiver (and on
+//     `ExceptionInfo`); the "" stub (the compiler formats no stack traces);
+//   * `CauseChain` / `SupersededChain` — `Array<ExceptionInfo>` — on any
+//     built-in exception receiver;
+//   * `TypeName` / `Message` — `string` — on `ExceptionInfo`;
+//   * `ParamName` — `string?` — on the ArgumentException family;
+//   * `FaultStackTrace` — `string` — on the DFE (stdlib §6.8): the copied
+//     stack-trace text of the original exception, which lowers to the same
+//     "" stub as `Exception.StackTrace`;
+//   * `Offset` / `Line` / `Column` — `long?` / `int?` / `int?` — on
+//     `SerializationException` (stdlib §2.15).
+//
+// Returns nullptr when the member is not on that receiver's surface, so the
+// caller falls through to its own path.
+TypeRef* ExprTC::builtinExcSurfaceMemberType(const TypeRef* recvTy,
+                                             std::string_view member) {
+    if (!recvTy || recvTy->kind != TypeRef::Kind::Named) return nullptr;
+    // A receiver WITH a user TypeSymbol is not this surface (see the header).
+    if (recvTy->declaration) return nullptr;
+    // #1621 / §31.2.1: the name comes from `headName()` (the astNode's
+    // syntactic name when the type was written directly in source, falling
+    // back to `importedName`) rather than reading `recvTy->astNode` directly
+    // — a multi-type catch-arm binding's nearest-common-base can be a
+    // SYNTHETIC built-in-ancestor TypeRef (`ExprTC::builtinAncestorTypeRef`,
+    // minted when the NCB is reached only via the built-in exception hierarchy
+    // table) which carries no astNode at all.
+    const std::string_view name = recvTy->headName();
+    if (name.empty()) return nullptr;
+    // §31.4's `ExceptionInfo` record: `TypeName` / `Message` / `StackTrace`,
+    // all `string`.
+    if (name == "ExceptionInfo") {
+        if (member == "TypeName" || member == "Message" ||
+            member == "StackTrace")
+            return ctx_.primitiveTypeRef(PrimitiveType::String);
+        return nullptr;
+    }
+    // §31.4's built-in exception family — the `.` spelling's `isExcType`
+    // test, which is what types `StackTrace` / `CauseChain` /
+    // `SupersededChain` on ANY built-in exception receiver.
+    if (name.size() < 9 || name.substr(name.size() - 9) != "Exception")
+        return nullptr;
+    if (member == "Message") {
+        // §31.4 `Exception.Message: string`. The receiver must be a BUILT-IN
+        // exception: the built-in exception hierarchy table (`Exception` and
+        // its descendants) is the ONE statement of that set — the same names
+        // the `.` spelling's inline list named, so the admission set is
+        // unchanged.
+        if (!common::isBuiltinExceptionName(name)) return nullptr;
+        return ctx_.primitiveTypeRef(PrimitiveType::String);
+    }
+    if (member == "StackTrace")
+        // §31.4 `Exception.StackTrace: string`.
+        return ctx_.primitiveTypeRef(PrimitiveType::String);
+    if (member == "CauseChain" || member == "SupersededChain")
+        // §31.4 `CauseChain` / `SupersededChain`: `Array<ExceptionInfo>`.
+        return excCauseChainTypeRef();
+    if (member == "ParamName") {
+        // §31.4 `ArgumentException.ParamName: string?` — already nullable.
+        // Asked of the ONE statement of the §31.4 surface, so a subclass of
+        // `ArgumentException` inherits it.
+        if (builtinExceptionSurfaceMemberOf(name, member) !=
+            BuiltinExcMember::ParamName)
+            return nullptr;
+        return ctx_.primitiveTypeRef(PrimitiveType::String,
+                                     /*nullable=*/true);
+    }
+    if (member == "FaultStackTrace") {
+        // fix #8399 (stdlib §6.8, v0.357): the DFE's own member — the copied
+        // stack-trace text of the ORIGINAL exception (spec §30.14). It is
+        // declared by the DFE alone and lowers to the same "" stub as
+        // `Exception.StackTrace`, so the walk answers it as the `StackTrace`
+        // member: a `string`.
+        if (builtinExceptionSurfaceMemberOf(name, member) !=
+            BuiltinExcMember::StackTrace)
+            return nullptr;
+        return ctx_.primitiveTypeRef(PrimitiveType::String);
+    }
+    // fix #2337 (stdlib §2.15 Errors, v0.360): SerializationException's
+    // declared fault-location surface — `Offset: long?`, `Line: int?`,
+    // `Column: int?` — asked of the same walk, so a SerializationException
+    // receiver and a subclass of one answer identically.
+    if (TypeRef* lt = excSerLocationTypeRef(
+            builtinExceptionSurfaceMemberOf(name, member)))
+        return lt;
+    return nullptr;
+}
+
 // §7.5 null-conditional member access `x?.M`. Resolves the member on
 // the target's (non-nullable) type exactly like `.`, but the result
 // type is ALWAYS nullable (the access yields null when the target is
@@ -52197,12 +52194,50 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
     // TypeSymbol, so the switch above never runs for it) — the `.` form answers
     // it from the TypeRef's head name (resolveMemberAccess's #600 block); ask
     // the same resolver here so `e?.Offset` types exactly as `e.Offset` does.
+    //
+    // fix #9980 (§31.4 / §7.5 rule 2, v0.361): this arm is the `?.` twin of
+    // the `.` spelling's WHOLE "#600 phase c" block — the §31.4 surface
+    // member's DECLARED type, lifted to nullable per §7.5 — so a member the
+    // `.` spelling types is typed here as well.
+    //
+    // THE DEFECT (issue #9980). The `.` spelling types the §31.4 surface
+    // members BY NAME for a declaration-less built-in receiver (`Message` /
+    // `StackTrace` / `CauseChain` / `SupersededChain` / `ParamName` — §31.4,
+    // v0.235), but the `?.` spelling had no twin of that block: only the
+    // three stdlib §2.15 fault-location members were typed here (the #2337
+    // arm above). A §31.4 member read through `?.` on a declaration-less
+    // built-in receiver was therefore left UNTYPED — and an UNTYPED `?.` node
+    // is a SILENT ACCEPT: `var m: int := e?.Message;` compiled (the `.`
+    // spelling refuses it with §5.1's sentence, "the initializer for `m` has
+    // a type that is not implicitly convertible to the target type"), and the
+    // program read the message POINTER's bits as the int. A chained access
+    // (`e?.Message.Length`) degraded to nothing behind #2434, because
+    // codegen's chain lowering needs the SEGMENT's type.
+    //
+    // §7.5 rule 2 (v0.359): "`x?.M` resolves `M` as `x.M` does." The member's
+    // type is now the `.` spelling's type, with the ONE difference §7.5
+    // states: "The result type is always nullable." So the member's DECLARED
+    // type (`string` / `Array<ExceptionInfo>` / `string?` / `long?` / …) is
+    // lifted to its nullable form — the §7.5 lift is a no-op for the members
+    // whose declared type is ALREADY nullable (`ParamName: string?`, stdlib
+    // §2.15's `Offset: long?` / `Line: int?` / `Column: int?`).
+    //
+    // The member set and each member's type come from ONE helper
+    // (`builtinExcSurfaceMemberType`), the `.` spelling's own block — so the
+    // two spellings of ONE member cannot disagree about its type.
     if (!targetType && recvTyForDiag &&
         recvTyForDiag->kind == TypeRef::Kind::Named &&
         !recvTyForDiag->declaration) {
-        if (TypeRef* lt = excSerLocationTypeRef(builtinExceptionSurfaceMemberOf(
-                recvTyForDiag->headName(), nm.member))) {
-            ctx_.setExprType(&nm, lt);
+        if (TypeRef* excSurfTy =
+                builtinExcSurfaceMemberType(recvTyForDiag, nm.member)) {
+            if (excSurfTy->nullable) {
+                ctx_.setExprType(&nm, excSurfTy);
+            } else {
+                // §7.5: "The result type is always nullable."
+                TypeRef* nn = ctx_.makeTypeRef(*excSurfTy);
+                nn->nullable = true;
+                ctx_.setExprType(&nm, nn);
+            }
             return;
         }
     }

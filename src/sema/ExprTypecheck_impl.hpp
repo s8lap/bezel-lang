@@ -3384,6 +3384,17 @@ private:
     // §31.4 resolution site types the three from ONE statement.
     TypeRef* excSerLocationTypeRef(BuiltinExcMember k);
 
+    // fix #9980 (§31.4 / §7.5 rule 2, v0.361): the DECLARED type of a §31.4
+    // built-in exception surface member read on a DECLARATION-LESS built-in
+    // exception (or `ExceptionInfo`) receiver — the `.` spelling's "#600
+    // phase c" block, now ONE helper asked by BOTH spellings, so §7.5 rule 2
+    // ("`x?.M` resolves `M` as `x.M` does") holds for the member's TYPE as
+    // well as for its existence (fix #9942 gave the two spellings ONE
+    // refusal sentence). Null when the member is not on that receiver's
+    // surface.
+    TypeRef* builtinExcSurfaceMemberType(const TypeRef* recvTy,
+                                         std::string_view member);
+
     // #1621 / §31.2.1: the ancestor-name chain of `ty` (most-specific first,
     // `ty` itself included), walking the TypeSymbol base-type chain, the AST
     // TypeDecl's declared bases (built-in bases have no TypeSymbol and are
