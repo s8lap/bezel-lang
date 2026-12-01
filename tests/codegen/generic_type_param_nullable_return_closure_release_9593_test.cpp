@@ -263,6 +263,8 @@ BEZEL_TEST(generic_type_param_nullable_return_closure_release_9593,
                   << " byte(s) leaked (expected the unchanged leak)\n";
     BEZEL_EXPECT_TRUE(sawSummary);
     BEZEL_EXPECT_TRUE(leakedAllocs != 0ull);
+    BEZEL_EXPECT_TRUE(leakedBytes <= 64ull);
+    BEZEL_EXPECT_TRUE(leakedAllocs <= 1ull);
 }
 
 // ===========================================================================
@@ -314,4 +316,10 @@ BEZEL_TEST(generic_type_param_nullable_return_closure_release_9593,
     BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("use-after-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("over-release") == std::string::npos);
+    // The measured leak is the row's CEILING (#9952): a leak that grows fails.
+    unsigned long long bytes = 0, allocs = 0;
+    bezel::test::aot_detail::parseLeakSummary(text, bytes, allocs);
+    std::cout << "    [ LEAK COUNT ] " << allocs << " allocation(s) / "
+              << bytes << " byte(s) leaked\n";
+    BEZEL_EXPECT_TRUE(bytes <= 12800ull);
 }

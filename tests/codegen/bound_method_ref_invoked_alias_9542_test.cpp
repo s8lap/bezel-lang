@@ -57,8 +57,20 @@ std::string diagnosticText(const JitResult& r) {
     return out;
 }
 
-// Memory SAFETY: the whole output, and no AddressSanitizer report.
-void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out) {
+// LeakSanitizer's byte count (0 when it printed no summary); prints it.
+unsigned long long leakedBytes(const std::string& text) {
+    unsigned long long bytes = 0, allocs = 0;
+    if (!bezel::test::aot_detail::parseLeakSummary(text, bytes, allocs))
+        return 0ull;
+    std::cout << "    [ LEAK COUNT ] " << allocs << " allocation(s) / "
+              << bytes << " byte(s) leaked\n";
+    return bytes;
+}
+
+// Memory SAFETY: the whole output, no AddressSanitizer report, and at most
+// `maxLeakBytes` leaked (#9952).
+void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out,
+                               unsigned long long maxLeakBytes) {
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_EQ(r.stdoutText, out);
     const std::string text = diagnosticText(r);
@@ -67,11 +79,13 @@ void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out) {
     BEZEL_EXPECT_TRUE(text.find("heap-use-after-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("double-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
+    // The measured leak is the row's CEILING (#9952): a leak that grows fails.
+    BEZEL_EXPECT_TRUE(leakedBytes(text) <= maxLeakBytes);
 }
 
 // The controls: memory safety, a clean exit, and NO leak.
 void expectClean(const JitResult& r, const std::string& out) {
-    expectNoUseOfFreedPayload(r, out);
+    expectNoUseOfFreedPayload(r, out, 0ull);
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     const std::string text = diagnosticText(r);
@@ -124,7 +138,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- local_receiver_dup_result_kept_in_a_field_spec_27_6_28_9
@@ -166,7 +180,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- local_receiver_dup_result_kept_in_a_collection_spec_27_6_28_9
@@ -205,7 +219,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- local_receiver_dup_result_returned_spec_27_6_28_9
@@ -244,7 +258,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- local_receiver_unit_method_storing_this_spec_27_6_28_9
@@ -295,7 +309,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- local_receiver_record_field_result_kept_spec_27_6_28_9
@@ -336,7 +350,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 15200ull);
 }
 
 // ---- generic_record_local_receiver_record_field_result_kept_spec_27_6_28_9
@@ -375,7 +389,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- param_receiver_dup_bound_then_invoked_and_returned_spec_27_6_28_9
@@ -419,7 +433,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- param_receiver_dup_passed_to_an_invoker_spec_27_6_28_9
@@ -459,7 +473,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- param_receiver_dup_result_stored_into_a_field_spec_27_6_28_9
@@ -504,7 +518,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- param_receiver_record_field_result_returned_spec_27_6_28_9
@@ -547,7 +561,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 15200ull);
 }
 
 // ---- generic_record_param_receiver_record_field_result_returned_spec_27_6_28_9
@@ -589,7 +603,7 @@ BEZEL_TEST(bound_method_ref_invoked_alias_9542,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- CONTROL 1 (base-green): a STRING-field result over a LOCAL ------------

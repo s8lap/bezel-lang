@@ -557,7 +557,18 @@ BEZEL_TEST(bound_method_ref_this_receiver_9492,
 // The expected total: "p1000".."p1199" is 5 characters — 200 × 5 = 1000
 // (the `int` row's `Stash` answers 0, which adds nothing).
 namespace {
-void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out) {
+// LeakSanitizer's byte count (0 when it printed no summary); prints it.
+unsigned long long leakedBytes(const std::string& text) {
+    unsigned long long bytes = 0, allocs = 0;
+    if (!bezel::test::aot_detail::parseLeakSummary(text, bytes, allocs))
+        return 0ull;
+    std::cout << "    [ LEAK COUNT ] " << allocs << " allocation(s) / "
+              << bytes << " byte(s) leaked\n";
+    return bytes;
+}
+
+void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out,
+                               unsigned long long maxLeakBytes) {
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_EQ(r.stdoutText, out);
     const std::string text = diagnosticText(r);
@@ -565,6 +576,8 @@ void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out) {
     BEZEL_EXPECT_TRUE(text.find("heap-use-after-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("double-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
+    // The measured leak is the row's CEILING (#9952): a leak that grows fails.
+    BEZEL_EXPECT_TRUE(leakedBytes(text) <= maxLeakBytes);
 }
 
 // The shared program: a `Holder` the stashed copy lands in, a record whose
@@ -613,7 +626,7 @@ BEZEL_TEST(bound_method_ref_this_receiver_9492,
             kUnitStash,
             "  public method Outer(): (Holder) -> () => Stash;\n",
             "        g(h);\n")),
-        "1000\n");
+        "1000\n", 7600ull);
 }
 
 // The review's s1c_scalar_stash: the same channel through a SCALAR-result
@@ -628,7 +641,7 @@ BEZEL_TEST(bound_method_ref_this_receiver_9492,
             "  end Stash;\n",
             "  public method Outer(): (Holder) -> int => Stash;\n",
             "        total := total + g(h);\n")),
-        "1000\n");
+        "1000\n", 7600ull);
 }
 
 // The review's s1d_local_then_return: the `this.Stash` spelling bound to a
@@ -643,5 +656,5 @@ BEZEL_TEST(bound_method_ref_this_receiver_9492,
             "    return f;\n"
             "  end Outer;\n",
             "        g(h);\n")),
-        "1000\n");
+        "1000\n", 7600ull);
 }

@@ -64,13 +64,26 @@ std::string program(const std::string& call, const std::string& members) {
         "end Program;\n";
 }
 
-void expectNoUaf(const std::string& src, const std::string& out) {
+// LeakSanitizer's byte count (0 when it printed no summary); prints it.
+unsigned long long leakedBytes(const std::string& text) {
+    unsigned long long bytes = 0, allocs = 0;
+    if (!bezel::test::aot_detail::parseLeakSummary(text, bytes, allocs))
+        return 0ull;
+    std::cout << "    [ LEAK COUNT ] " << allocs << " allocation(s) / "
+              << bytes << " byte(s) leaked\n";
+    return bytes;
+}
+
+void expectNoUaf(const std::string& src, const std::string& out,
+                 unsigned long long maxLeakBytes) {
     JitResult r = runAotChecked(src);
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_EQ(r.stdoutText, out);
     std::string text;
     for (const auto& d : r.diagnostics.diagnostics()) text += d.message + "\n";
     BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    // The measured leak is the row's CEILING (#9952): a leak that grows fails.
+    BEZEL_EXPECT_TRUE(leakedBytes(text) <= maxLeakBytes);
 }
 
 // With the callee's store: Use(n) = (n+1) + (n+11) + 7, summed over 200
@@ -86,7 +99,7 @@ BEZEL_TEST(closure_field_store_by_callee_9855,
                         "  public method SetF()\n"
                         "    F := lambda() => 7;\n"
                         "  end SetF;\n"),
-                kCalleeStores);
+                kCalleeStores, 1600ull);
 }
 
 // The plain-method callee stores the field from a lambda it calls.
@@ -97,7 +110,7 @@ BEZEL_TEST(closure_field_store_by_callee_9855,
                         "    var g := lambda() => do F := lambda() => 7; return 0; end;\n"
                         "    var z := g();\n"
                         "  end SetF;\n"),
-                kCalleeStores);
+                kCalleeStores, 1600ull);
 }
 
 // An iterator method stores the field through an alias of the receiver while
@@ -109,7 +122,7 @@ BEZEL_TEST(closure_field_store_by_callee_9855,
                         "    me.F := lambda() => 7;\n"
                         "    yield return 1;\n"
                         "  end Gen;\n"),
-                kCalleeStores);
+                kCalleeStores, 1600ull);
 }
 
 // The iterator stores the field from a lambda it calls.
@@ -121,7 +134,7 @@ BEZEL_TEST(closure_field_store_by_callee_9855,
                         "    var z := g();\n"
                         "    yield return 1;\n"
                         "  end Gen;\n"),
-                kCalleeStores);
+                kCalleeStores, 1600ull);
 }
 
 // An async method stores the field (§30.1).
@@ -132,7 +145,7 @@ BEZEL_TEST(closure_field_store_by_callee_9855,
                         "    F := lambda() => 7;\n"
                         "    return 1;\n"
                         "  end Als;\n"),
-                kCalleeStores);
+                kCalleeStores, 1600ull);
 }
 
 // The async method stores the field from a lambda it calls.
@@ -144,7 +157,7 @@ BEZEL_TEST(closure_field_store_by_callee_9855,
                         "    var z := g();\n"
                         "    return 1;\n"
                         "  end Als;\n"),
-                kCalleeStores);
+                kCalleeStores, 1600ull);
 }
 
 // The callee is the method itself: the recursive activation's own store
@@ -153,7 +166,7 @@ BEZEL_TEST(closure_field_store_by_callee_9855,
 BEZEL_TEST(closure_field_store_by_callee_9855,
            recursive_call_stores_the_field_again_spec_27_5_28_9) {
     expectNoUaf(program("if n > 0 then var q := Use(n - 1, o); end if;", ""),
-                "5200\n");
+                "5200\n", 4000ull);
 }
 
 // §29.11: two enumerations of one iterator method on one object, the second
@@ -186,7 +199,7 @@ public class Program
   end Main;
 end Program;
 )BZL",
-                "11600\n");
+                "11600\n", 4800ull);
 }
 
 // CONTROL (base-green): the callee stores a DIFFERENT field, and nothing in
@@ -198,5 +211,5 @@ BEZEL_TEST(closure_field_store_by_callee_9855,
                         "  public static method SetG(x: Box)\n"
                         "    x.G := lambda() => 7;\n"
                         "  end SetG;\n"),
-                "5500\n");
+                "5500\n", 0ull);
 }

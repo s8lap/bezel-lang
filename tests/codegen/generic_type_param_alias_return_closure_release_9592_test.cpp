@@ -258,6 +258,8 @@ BEZEL_TEST(generic_type_param_alias_return_closure_release_9592,
                   << " byte(s) leaked (expected the unchanged leak)\n";
     BEZEL_EXPECT_TRUE(sawSummary);
     BEZEL_EXPECT_TRUE(leakedAllocs != 0ull);
+    BEZEL_EXPECT_TRUE(leakedBytes <= 64ull);
+    BEZEL_EXPECT_TRUE(leakedAllocs <= 1ull);
 }
 
 // ===========================================================================
@@ -280,13 +282,26 @@ BEZEL_TEST(generic_type_param_alias_return_closure_release_9592,
 // ===========================================================================
 namespace {
 
-void expectNoMemoryError(const JitResult& r, const std::string& out) {
+// LeakSanitizer's byte count (0 when it printed no summary); prints it.
+unsigned long long leakedBytes(const std::string& text) {
+    unsigned long long bytes = 0, allocs = 0;
+    if (!bezel::test::aot_detail::parseLeakSummary(text, bytes, allocs))
+        return 0ull;
+    std::cout << "    [ LEAK COUNT ] " << allocs << " allocation(s) / "
+              << bytes << " byte(s) leaked\n";
+    return bytes;
+}
+
+void expectNoMemoryError(const JitResult& r, const std::string& out,
+                       unsigned long long maxLeakBytes) {
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     const std::string text = diagnosticText(r);
     BEZEL_EXPECT_EQ(r.stdoutText, out);
     BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("use-after-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("over-release") == std::string::npos);
+    // The measured leak is the row's CEILING (#9952): a leak that grows fails.
+    BEZEL_EXPECT_TRUE(leakedBytes(text) <= maxLeakBytes);
 }
 
 // The ALIAS-RETURN callee (#9592's own arm). RED on 667d8b81d (the two
@@ -342,12 +357,12 @@ end Program;
 // RED on 667d8b81d (heap-use-after-free); GREEN with the fix-forward.
 BEZEL_TEST(generic_type_param_alias_return_closure_release_9592,
            reassigned_source_of_an_alias_return_result_is_not_released_early_spec_28_9) {
-    expectNoMemoryError(runAotChecked(kReassignedSourceAlias), "1000\n");
+    expectNoMemoryError(runAotChecked(kReassignedSourceAlias), "1000\n", 12800ull);
 }
 
 // ROW 5 — the identity callee, the same shape. RED on staging and on
 // 667d8b81d (heap-use-after-free); GREEN with the fix-forward.
 BEZEL_TEST(generic_type_param_alias_return_closure_release_9592,
            reassigned_source_of_an_identity_result_is_not_released_early_spec_28_9) {
-    expectNoMemoryError(runAotChecked(kReassignedSourceIdentity), "1000\n");
+    expectNoMemoryError(runAotChecked(kReassignedSourceIdentity), "1000\n", 12800ull);
 }

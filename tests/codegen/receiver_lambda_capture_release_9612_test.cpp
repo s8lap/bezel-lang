@@ -93,7 +93,18 @@ void assertNoLeak(const JitResult& r) {
 // Memory SAFETY only (the controls): the whole output, and no AddressSanitizer
 // report. A leak is NOT checked — `runAotChecked` reports one as `ran ==
 // false`, and the controls' base verdict is a leak.
-void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out) {
+// LeakSanitizer's byte count (0 when it printed no summary); prints it.
+unsigned long long leakedBytes(const std::string& text) {
+    unsigned long long bytes = 0, allocs = 0;
+    if (!bezel::test::aot_detail::parseLeakSummary(text, bytes, allocs))
+        return 0ull;
+    std::cout << "    [ LEAK COUNT ] " << allocs << " allocation(s) / "
+              << bytes << " byte(s) leaked\n";
+    return bytes;
+}
+
+void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out,
+                               unsigned long long maxLeakBytes) {
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_EQ(r.stdoutText, out);
     const std::string text = diagnosticText(r);
@@ -102,6 +113,8 @@ void expectNoUseOfFreedPayload(const JitResult& r, const std::string& out) {
     BEZEL_EXPECT_TRUE(text.find("heap-use-after-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("double-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
+    // The measured leak is the row's CEILING (#9952): a leak that grows fails.
+    BEZEL_EXPECT_TRUE(leakedBytes(text) <= maxLeakBytes);
 }
 
 void expectClean(const JitResult& r, int exitCode, const std::string& out) {
@@ -256,7 +269,7 @@ BEZEL_TEST(receiver_lambda_capture_release_9612,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }
 
 // ---- CONTROL 5: a lambda BODY that stores `this` stays an escape -----------
@@ -298,5 +311,5 @@ BEZEL_TEST(receiver_lambda_capture_release_9612,
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n");
+    expectNoUseOfFreedPayload(runAotChecked(source), "1000\n", 7600ull);
 }

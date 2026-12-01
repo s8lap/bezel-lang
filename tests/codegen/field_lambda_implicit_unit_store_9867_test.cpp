@@ -84,13 +84,26 @@ std::string program(const std::string& stmt, const std::string& members,
         "end Program;\n";
 }
 
-void expectNoUaf(const std::string& src, const std::string& out) {
+// LeakSanitizer's byte count (0 when it printed no summary); prints it.
+unsigned long long leakedBytes(const std::string& text) {
+    unsigned long long bytes = 0, allocs = 0;
+    if (!bezel::test::aot_detail::parseLeakSummary(text, bytes, allocs))
+        return 0ull;
+    std::cout << "    [ LEAK COUNT ] " << allocs << " allocation(s) / "
+              << bytes << " byte(s) leaked\n";
+    return bytes;
+}
+
+void expectNoUaf(const std::string& src, const std::string& out,
+                 unsigned long long maxLeakBytes) {
     JitResult r = runAotChecked(src);
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_EQ(r.stdoutText, out);
     std::string text;
     for (const auto& d : r.diagnostics.diagnostics()) text += d.message + "\n";
     BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    // The measured leak is the row's CEILING (#9952): a leak that grows fails.
+    BEZEL_EXPECT_TRUE(leakedBytes(text) <= maxLeakBytes);
 }
 
 // Use(n) = n + 2, summed over 200 calls with n = j mod 4.
@@ -149,13 +162,13 @@ const char* kBag =
 // §23.4: `this[0] := 1;` runs the indexer's setter, which stores F.
 BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            indexer_setter_stores_the_field_spec_23_4_27_5) {
-    expectNoUaf(program("this[0] := 1;", kIndexerSetter, false), kUse);
+    expectNoUaf(program("this[0] := 1;", kIndexerSetter, false), kUse, 0ull);
 }
 
 // §23.4: `this[0]` read runs the indexer's getter, which stores F.
 BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            indexer_getter_stores_the_field_spec_23_4_27_5) {
-    expectNoUaf(program("x := x + this[0];", kIndexerGetter, false), kUse);
+    expectNoUaf(program("x := x + this[0];", kIndexerGetter, false), kUse, 0ull);
 }
 
 // §8.4: `me = o` on a class invokes the `Equals` override, which stores F.
@@ -163,7 +176,7 @@ BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            equals_run_by_eq_stores_the_field_spec_8_4_27_5) {
     expectNoUaf(program("var me := this; if me = o then x := x + 100; end;",
                         kEqualsStores, false),
-                kUse);
+                kUse, 0ull);
 }
 
 // §8.4: `<>` is the negation of `=`, so it invokes `Equals` too. Equals
@@ -172,14 +185,14 @@ BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            equals_run_by_ne_stores_the_field_spec_8_4_27_5) {
     expectNoUaf(program("var me := this; if me <> o then x := x + 1; end;",
                         kEqualsStores, false),
-                "900\n");
+                "900\n", 0ull);
 }
 
 // §28.4: `_ := k;` releases the owned parameter, running K's destructor,
 // which stores `tgt.F` (tgt is the receiver).
 BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            destructor_run_by_discard_stores_the_field_spec_28_4_27_5) {
-    expectNoUaf(program("_ := k;", "", true), kUse);
+    expectNoUaf(program("_ := k;", "", true), kUse, 0ull);
 }
 
 // §28.4: the callee `Sink` releases the moved argument; the destructor runs
@@ -191,21 +204,21 @@ BEZEL_TEST(field_lambda_implicit_unit_store_9867,
                         "    _ := q;\n"
                         "  end Sink;\n",
                         true),
-                kUse);
+                kUse, 0ull);
 }
 
 // §28.4 / §28.2: the `using` block's end disposes `q`, running K's
 // destructor.
 BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            destructor_run_at_a_using_block_end_stores_the_field_spec_28_4_27_5) {
-    expectNoUaf(program("do using var q := move k; end;", "", true), kUse);
+    expectNoUaf(program("do using var q := move k; end;", "", true), kUse, 0ull);
 }
 
 // §28.4 / §28.2: the end of the `do` block releases the local `q` the
 // owned parameter was moved into, running K's destructor.
 BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            destructor_run_at_a_block_end_stores_the_field_spec_28_4_27_5) {
-    expectNoUaf(program("do var q := move k; end;", "", true), kUse);
+    expectNoUaf(program("do var q := move k; end;", "", true), kUse, 0ull);
 }
 
 // §28.4: overwriting an `owned` field releases its old value, running K's
@@ -214,7 +227,7 @@ BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            destructor_run_by_an_owned_field_overwrite_stores_the_field_spec_28_4_27_5) {
     expectNoUaf(program("kf := k; kf := null;",
                         "  public owned kf: K? := null;\n", true),
-                kUse);
+                kUse, 0ull);
 }
 
 // §17.5: `1 in me` is the call `me.Contains(1)`, which stores F.
@@ -226,7 +239,7 @@ BEZEL_TEST(field_lambda_implicit_unit_store_9867,
                         "    return false;\n"
                         "  end Contains;\n",
                         false),
-                kUse);
+                kUse, 0ull);
 }
 
 // §17.5 / stdlib §4: `me in lst` over a standard-library Array compares
@@ -236,7 +249,7 @@ BEZEL_TEST(field_lambda_implicit_unit_store_9867,
     expectNoUaf(program("var me := this; if me in lst then x := x + 100; end;",
                         kEqualsStores, false, ", lst: Array<Box>",
                         "    var lst: Array<Box> := [c, b];\n", ", lst"),
-                kUse);
+                kUse, 0ull);
 }
 
 // stdlib §4: `d[me]` on a Dictionary hashes the key through its
@@ -248,14 +261,14 @@ BEZEL_TEST(field_lambda_implicit_unit_store_9867,
                         "    var d: Dictionary<Box, int> := [];\n"
                         "    d[b] := 0;\n",
                         ", d"),
-                kUse);
+                kUse, 0ull);
 }
 
 // §23.4: the compound assignment `this[0] += 1;` runs the indexer's getter
 // and then its setter, which stores F.
 BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            indexer_setter_run_by_a_compound_assignment_stores_the_field_spec_23_4_27_5) {
-    expectNoUaf(program("this[0] += 1;", kIndexerSetter, false), kUse);
+    expectNoUaf(program("this[0] += 1;", kIndexerSetter, false), kUse, 0ull);
 }
 
 // §15.4 / stdlib §4: a dictionary literal hashes each key through its
@@ -265,7 +278,7 @@ BEZEL_TEST(field_lambda_implicit_unit_store_9867,
     expectNoUaf(program("var me := this; var d: Dictionary<Box, int> := [me: 1, o: 2]; "
                         "x := x + d.Count - 2;",
                         kHashStores, false),
-                kUse);
+                kUse, 0ull);
 }
 
 // §15.4.1: `[me]` aimed at the user class Bag lowers to the static
@@ -274,5 +287,5 @@ BEZEL_TEST(field_lambda_implicit_unit_store_9867,
            from_collection_literal_run_by_a_sequence_literal_stores_the_field_spec_15_4_1_27_5) {
     expectNoUaf(program("var me := this; var bag: Bag := [me];", "", false, "",
                         "", "", kBag),
-                kUse);
+                kUse, 3200ull);
 }
