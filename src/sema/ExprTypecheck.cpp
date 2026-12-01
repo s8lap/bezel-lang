@@ -12849,9 +12849,28 @@ void ExprTC::checkAssignable(
 
 // Slice S18: a condition must be `bool` (§21.2 if, §21.3 while,
 // §20 if-expression). Only flags when the condition has a resolved
-// primitive type that is not bool — conditions whose type isn't yet
+// type that is not bool — conditions whose type isn't yet
 // inferred (unresolved identifiers, un-typed calls) are left alone
 // so this pass never produces false positives on incomplete typing.
+//
+// fix #10026 (§21.2 / §4.1, v0.361): "only a resolved PRIMITIVE type that
+// is not bool" was too narrow a reading of the rule. §4.1 says it outright:
+// "`bool` … Two values: `true` and `false`. No implicit conversion to or
+// from any other type. Conditions of `if`/`elif` and `while` … require
+// `bool`" — so a condition whose type is a CLASS, a RECORD, an ENUM, a
+// CHOICE, a unit-returning CALL, a function value or an inline array is
+// just as not-a-`bool` as an `int` is, and §21.2's "The condition must be
+// `bool`" rejects it the same way.
+//
+// Those shapes were ADMITTED here: the gate returned early for every
+// non-Primitive kind, so the program reached codegen, which branched on the
+// value and emitted `br ptr %2` (a class) or `br { ptr, i32 } %50` (a
+// `DictionaryEntry` record) — IR the LLVM verifier rejects ("Branch
+// condition is not 'i1' type!"), so the compile ABORTED with a codegen
+// error instead of reporting a diagnostic.
+// The rejection is the SAME one a non-bool PRIMITIVE condition already got
+// — the same message on the same span — so this fix adds no new
+// diagnostic; it only widens the kind set the existing message covers.
 void ExprTC::checkConditionIsBool(const ast::Expr& cond, std::string_view ctx) {
     // fix #5137 (§7.11, v0.313): "an operand whose static type is a nullable
     // value type is a compile error … the rule reads the operand's STATIC
@@ -12880,8 +12899,38 @@ void ExprTC::checkConditionIsBool(const ast::Expr& cond, std::string_view ctx) {
             "(e.g. `x = true`) or coalesce it (`x ?? false`)");
         return;
     }
-    if (t->kind != TypeRef::Kind::Primitive) return;
-    if (t->primitive == PrimitiveType::Bool) return;
+    if (t->kind == TypeRef::Kind::Primitive) {
+        if (t->primitive == PrimitiveType::Bool) return;
+        ctx_.diagnostics().report(
+            Severity::Error, cond.span.begin,
+            std::string("the ") + std::string(ctx) +
+            " condition must be `bool` (§21.2)");
+        return;
+    }
+    // fix #10026: every OTHER resolved kind is a non-`bool` condition and
+    // takes the same §21.2 rejection the primitive arm above reports — a
+    // class, a record, an enum, a choice, a unit-returning call's unit, a
+    // function value, an inline array, a type parameter.
+    //
+    // `Kind::Error` is the ONE kind left alone: the condition's type did
+    // not resolve, so the resolution diagnostic is the report, and a second
+    // one here would only cascade. An UNTYPED condition — a call the
+    // builtin-collection path leaves untyped on purpose (#8305) — has no
+    // type at all and is left alone for the same reason; that shape is
+    // issue #6660's and it is not this gate's to see.
+    //
+    // A TYPE PARAMETER (§14.1) is not carved out: inside a generic body the
+    // condition's type is the parameter itself, which is not a `bool`
+    // either — and §14.1's "Instantiation and its site" enumerates the
+    // rules that fire at an INSTANTIATION site (§3.6 rule 2's derived-type
+    // properties, §14.2's constraint checks, §14.4's owning-element
+    // restriction, §15.1.1's owning-inline-array element check, §28.5's
+    // generic-owned-field check, §15.3's and §28.11's move-only
+    // exclusions) and §21.2's condition rule is NOT among them — the rule
+    // fires where the body is written. This is the same reading the §6
+    // operator gates (`and`/`or`/`not`) already take: they refuse a
+    // type-parameter operand in a boolean position.
+    if (t->kind == TypeRef::Kind::Error) return;
     ctx_.diagnostics().report(
         Severity::Error, cond.span.begin,
         std::string("the ") + std::string(ctx) +

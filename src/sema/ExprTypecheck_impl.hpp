@@ -3295,9 +3295,14 @@ private:
 
     // Slice S18: a condition must be `bool` (§21.2 if, §21.3 while,
     // §20 if-expression). Only flags when the condition has a resolved
-    // primitive type that is not bool — conditions whose type isn't yet
+    // type that is not bool — conditions whose type isn't yet
     // inferred (unresolved identifiers, un-typed calls) are left alone
     // so this pass never produces false positives on incomplete typing.
+    // fix #10026 (§21.2 / §4.1, v0.361): the kind set is every resolved
+    // kind, not only the primitive ones — a class, a record, an enum, a
+    // user-declared unit-returning call, a function value or an inline array
+    // condition is the same §21.2 rejection as an `int` condition, and was
+    // reaching codegen (where the IR verifier aborted the compile) before.
     void checkConditionIsBool(const ast::Expr& cond, std::string_view ctx);
 
     // §21.5 (v0.201, #2051): reject a loop label that duplicates the label of an
