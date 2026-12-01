@@ -23079,6 +23079,40 @@ bool Emitter::computeAncestorGenericSubst(
                     // body) is already caught at the end check by the
                     // resolver's `isResolvedTypeParam()` term below.
                     if (it != curArgs.end()) arg = it->second;
+                } else {
+                    // fix #10042 (§14.1 / §14.2, v0.361): a base-clause
+                    // argument that WRAPS this level's parameter is COMPOSED,
+                    // not merely matched: the level's binding is substituted
+                    // THROUGH the wrapper, so the ancestor's argument is the
+                    // CONCRETE `Pair<long>` and not the still-open `Pair<U>`.
+                    //
+                    // Before this the wrapper survived the walk untouched
+                    // (`Mid<U>: AbsG<Pair<U>>`), so the ancestor's parameter
+                    // was bound to `Pair<U>`; `lowerTypeRef` then read the
+                    // open `U` as the i32 PLACEHOLDER and produced a
+                    // `Pair<i32>` where the object holds a `Pair<long>`.
+                    // That is what #9997 / #10005's closed-ancestor binding
+                    // could not see through, so the enumerator's `Current`
+                    // never matched the element type and the class stayed
+                    // out of the checked enumerator set: the object was
+                    // driven through the ERASED template's own members and
+                    // the element read as `0` (MEASURED on #10042's repro:
+                    // `AbsG$spec1` was built at `%record.Pair`, the erased
+                    // record, while the object held `record.Pair$spec0`).
+                    //
+                    // §14.1: the base clause is an INSTANTIATION of the
+                    // ancestor, so the ancestor's argument is the
+                    // instantiation's argument -- and the instantiation's
+                    // argument is the wrapper with the level's parameter
+                    // substituted through it. `substituteTypeRefLocal`
+                    // recurses through a CONSTRUCTED type's arguments (the
+                    // same helper the seed above uses), and the map it is
+                    // given holds exactly this level's DECLARED parameter
+                    // names -- the same set `levelParams` names -- so a
+                    // built-in spelled like a parameter is untouched.
+                    if (const sema::TypeRef* sub =
+                            substituteTypeRefLocal(arg, curArgs))
+                        arg = sub;
                 }
                 nextArgs[baseParams[gi]] = arg;
             }
