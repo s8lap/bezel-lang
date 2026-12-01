@@ -35451,6 +35451,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                 ArmGuardFacts guardFacts(*this);
                 if (arm.guard) {
                     visitExpr(*arm.guard);
+                    // fix #10043 (§4.1, §19.4, §21.2, v0.361): "a `case`/`catch` arm's
+                    // `when` guard require `bool`" — the same gate if/elif/while take.
+                    checkConditionIsBool(*arm.guard, "`when` guard");
                     // fix #6730 (§7.4 *Narrowing across `try`*, §31.2.1,
                     // v0.340): "a later arm's entry further loses what an
                     // earlier arm's guard invalidates (a guard runs whether
@@ -36727,6 +36730,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                     ArmGuardFacts guardFacts(*this);  // fix #6082 (§7.4)
                     if (arm.guard) {
                         visitExpr(*arm.guard);
+                        // fix #10043 (§4.1, §19.4, §21.2, v0.361): "a `case`/`catch` arm's
+                        // `when` guard require `bool`" — the same gate if/elif/while take.
+                        checkConditionIsBool(*arm.guard, "`when` guard");
                         guardFacts.seed(*arm.guard);
                     }
                     if (arm.exprBody) visitExpr(*arm.exprBody);
@@ -36921,6 +36927,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                             ArmGuardFacts guardFacts(*this);  // fix #6082 (§7.4)
                             if (arm.guard) {
                                 visitExpr(*arm.guard);
+                                // fix #10043 (§4.1, §19.4, §21.2, v0.361): "a `case`/`catch` arm's
+                                // `when` guard require `bool`" — the same gate if/elif/while take.
+                                checkConditionIsBool(*arm.guard, "`when` guard");
                                 guardFacts.seed(*arm.guard);
                             }
                             if (arm.exprBody) visitExpr(*arm.exprBody);
@@ -37311,6 +37320,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                     ArmGuardFacts guardFacts(*this);  // fix #6082 (§7.4)
                     if (arm.guard) {
                         visitExpr(*arm.guard);
+                        // fix #10043 (§4.1, §19.4, §21.2, v0.361): "a `case`/`catch` arm's
+                        // `when` guard require `bool`" — the same gate if/elif/while take.
+                        checkConditionIsBool(*arm.guard, "`when` guard");
                         guardFacts.seed(*arm.guard);
                     }
                     if (arm.exprBody) visitExpr(*arm.exprBody);
@@ -37377,6 +37389,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         ArmGuardFacts guardFacts(*this);  // fix #6082 (§7.4)
                         if (arm.guard) {
                             visitExpr(*arm.guard);
+                            // fix #10043 (§4.1, §19.4, §21.2, v0.361): "a `case`/`catch` arm's
+                            // `when` guard require `bool`" — the same gate if/elif/while take.
+                            checkConditionIsBool(*arm.guard, "`when` guard");
                             guardFacts.seed(*arm.guard);
                         }
                         if (arm.exprBody) visitExpr(*arm.exprBody);

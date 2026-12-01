@@ -20088,6 +20088,9 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     ArmGuardFacts guardFacts(*this);  // fix #6082 (§7.4)
                     if (arm.guard) {
                         visitExpr(*arm.guard);
+                        // fix #10043 (§4.1, §19.4, §21.2, v0.361): "a `case`/`catch` arm's
+                        // `when` guard require `bool`" — the same gate if/elif/while take.
+                        checkConditionIsBool(*arm.guard, "`when` guard");
                         guardFacts.seed(*arm.guard);
                     }
                     if (arm.exprBody) {
@@ -20273,6 +20276,9 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                             ArmGuardFacts guardFacts(*this);  // fix #6082 (§7.4)
                             if (arm.guard) {
                                 visitExpr(*arm.guard);
+                                // fix #10043 (§4.1, §19.4, §21.2, v0.361): "a `case`/`catch` arm's
+                                // `when` guard require `bool`" — the same gate if/elif/while take.
+                                checkConditionIsBool(*arm.guard, "`when` guard");
                                 guardFacts.seed(*arm.guard);
                             }
                             if (arm.exprBody) {
@@ -20710,6 +20716,9 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     ArmGuardFacts guardFacts(*this);  // fix #6082 (§7.4)
                     if (arm.guard) {
                         visitExpr(*arm.guard);
+                        // fix #10043 (§4.1, §19.4, §21.2, v0.361): "a `case`/`catch` arm's
+                        // `when` guard require `bool`" — the same gate if/elif/while take.
+                        checkConditionIsBool(*arm.guard, "`when` guard");
                         guardFacts.seed(*arm.guard);
                     }
                     if (arm.exprBody) {
@@ -20768,6 +20777,9 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     ArmGuardFacts guardFacts(*this);  // fix #6082 (§7.4)
                     if (arm.guard) {
                         visitExpr(*arm.guard);
+                        // fix #10043 (§4.1, §19.4, §21.2, v0.361): "a `case`/`catch` arm's
+                        // `when` guard require `bool`" — the same gate if/elif/while take.
+                        checkConditionIsBool(*arm.guard, "`when` guard");
                         guardFacts.seed(*arm.guard);
                     }
                     if (arm.exprBody) {
