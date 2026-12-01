@@ -588,6 +588,13 @@ bool Parser::isReservedWordName(std::string_view word) const {
 // lambda-parameter path uses (Parser_Exprs.cpp), so the two slots read a
 // modifier the same way.
 bool Parser::parameterModifierFollowsName() {
+    // A.3 ParamModifiers' `"scoped"` is CONTEXTUAL (Appendix B.2): it is lexed
+    // as an Identifier, so it is the modifier exactly when a name follows it;
+    // a field NAMED `scoped` is followed by its own ':' (issue #10014).
+    if (current_.kind == TokenKind::Identifier && current_.text == "scoped") {
+        const Token& n = peekAt(1);
+        return n.kind == TokenKind::Identifier || n.kind == TokenKind::Discard;
+    }
     if (current_.kind != TokenKind::Keyword) return false;
     if (current_.text != "ref" && current_.text != "out" &&
         current_.text != "owned") {
