@@ -30011,7 +30011,31 @@ llvm::Value* Emitter::emitInlineGenericMethod(
     // expression terminates the block it was inlined into (CG40 marks
     // `diverged_`, which the restore below discards).
     bool bodyDiverged = false;
-    if (ci.bodyKind == ast::MethodBodyKind::Expression && ci.exprBody) {
+    // fix #9017 (§30.1 / §14.1, v0.361): an ASYNC method's result is a
+    // `Task<R>` WHATEVER its body form. §30.1: "Calling an async method begins
+    // execution synchronously on the calling thread until the first `await` of
+    // an incomplete task, at which point the method suspends and returns its
+    // `Task` to the caller", and "the returned task is a fresh, caller-owned
+    // value at every call site" — so an `async` method with an EXPRESSION body
+    // (`=> expr`) still produces a Task, exactly like its block-bodied twin.
+    //
+    // An EXPRESSION-bodied async method therefore cannot be INLINED here: the
+    // inlined expression is the awaited RESULT VALUE, not a Task, so the await
+    // site reads it as the Task pointer (`bz_task_is_done(i32 1)` → "Call
+    // parameter type does not match function signature!" — #9017). The
+    // BLOCK-bodied twin was already correct because it takes the
+    // MONOMORPHIZATION route below (emitGenericSpecialization ->
+    // buildSpecializedMethodFn -> emitAsyncMethod), which mints a real Task.
+    // The expression body must take the SAME route: buildSpecializedMethodFn
+    // carries the expression-body arm that synthesizes `return <exprBody>` and
+    // lowers it through the async state machine (§30.1) exactly as the
+    // non-generic route does (LlvmBackend_Setup.cpp's emitFunctionBody, #799).
+    // That arm was UNREACHABLE while the only caller of
+    // emitGenericSpecialization passed a BLOCK-bodied CallableInfo.
+    const bool asyncExprBody = ci.bodyKind == ast::MethodBodyKind::Expression &&
+                                ci.exprBody && isAsyncMethod(ms);
+    if (ci.bodyKind == ast::MethodBodyKind::Expression && ci.exprBody &&
+        !asyncExprBody) {
         // fix #3497: #2963's discriminator, taken around the body's lowering.
         // A value came back ⇒ the body lowered. No value but real work emitted
         // ⇒ the body lowered and its result is unit — the shape that ran twice.
@@ -30035,8 +30059,9 @@ llvm::Value* Emitter::emitInlineGenericMethod(
         // (SIGSEGV). This inline path is reached for method-level generics
         // (emitMethodCall forces specialization when md->genericParams is bound
         // in genericSubst_), but expression bodies are inlined HERE — they never
-        // reach buildSpecializedMethodFn (only block bodies do), so the wrap that
-        // #1310 added there was missed. boxForTarget boxes a value-typed result
+        // reach buildSpecializedMethodFn (only block bodies do, and #9017's
+        // ASYNC expression bodies), so the wrap that #1310 added there was
+        // missed. boxForTarget boxes a value-typed result
         // returned through an Object/interface return (no-op for a reference
         // source like Array); wrapAsIEnumerableForTarget wraps an Array<T> /
         // user-class into the vtable-backed enumerator. resolvedType under the
@@ -30130,11 +30155,17 @@ llvm::Value* Emitter::emitInlineGenericMethod(
         // then a no-op); in a method-reference thunk, where the body is the
         // thunk's whole expression, they are discharged here, after the mint.
         flushHeldK8RecvTemps();
-    } else if (ci.bodyKind == ast::MethodBodyKind::Block) {
+    } else if (ci.bodyKind == ast::MethodBodyKind::Block || asyncExprBody) {
         // Block body: compile a specialized function and call it.
         // Inlining block bodies is problematic because `return` generates
         // `ret` in the outer function. Instead, monomorphize: compile a
         // concrete version of the function with the active substitution.
+        //
+        // fix #9017 (§30.1, v0.361): an EXPRESSION-bodied ASYNC method joins
+        // the block body HERE — `ci` is passed UNCHANGED (bodyKind ==
+        // Expression, exprBody set), so buildSpecializedMethodFn's
+        // expression-body arm synthesizes the `return <exprBody>` and routes it
+        // through the async state machine, minting a Task like the block twin.
         result = emitGenericSpecialization(ms, args, ci, argExprs);
         // fix #3497: exact for this arm without the footprint — emitGeneric
         // Specialization returns the `CallInst` (void-typed for a unit method,
