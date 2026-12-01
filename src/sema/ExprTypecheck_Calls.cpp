@@ -54253,6 +54253,38 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                 }
             }
         }
+        // fix #9990 (§8.1 / §7.5 rule 2 / §27.6, v0.361): the `?.` twin of the
+        // `.` spelling's typing of the universal members' READ (the tail of
+        // resolveMemberAccess's no-member arm, #608 / §8.5 and §8.2 / #487).
+        //
+        // THE DEFECT. `ToString` / `GetType` are declared on every type
+        // (§8.1) and have no MemberSymbol, so this resolver found no member —
+        // the §8.1 exemption in the gates above let the access through, and
+        // the `?.` node was then left UNTYPED, silently. `var s: int :=
+        // q?.ToString;` therefore COMPILED (the initializer degraded to a
+        // zero behind #2434, and the program printed `0`) where the `.`
+        // spelling of the same access refuses it with §5.1's sentence.
+        //
+        // THE RULE. §7.5 rule 2 (v0.359): "`x?.M` resolves `M` as `x.M`
+        // does." — so the member's type is the `.` spelling's (`string` /
+        // `Type`), with the one difference §7.5 states: "The result type is
+        // always nullable."
+        //
+        // The CALL spelling (`q?.ToString()`) is not this arm's: typeCall
+        // owns the call's type, and the callee node is left as it was.
+        if (&nm != calleeOfCallCtx_ && !ctx_.exprType(nm)) {
+            if (nm.member == "ToString") {
+                ctx_.setExprType(
+                    &nm, ctx_.primitiveTypeRef(PrimitiveType::String,
+                                              /*nullable=*/true));
+            } else if (nm.member == "GetType") {
+                auto* typeTy = ctx_.makeTypeRef();
+                typeTy->kind = TypeRef::Kind::Named;
+                typeTy->declaration = builtinClassSym("Type");
+                typeTy->nullable = true;
+                ctx_.setExprType(&nm, typeTy);
+            }
+        }
         return;
     }
     // §13.1 (issue #432): full visibility check — delegates to the shared
