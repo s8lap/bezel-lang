@@ -2,6 +2,8 @@
 #include "codegen/LlvmBackend_CompareTo.hpp"  // fix #9444 / #9976: the ONE `CompareTo`
                                     // overload lookup — "the overload whose parameter IS
                                     // the declaring type" (§14.2 rule 2 / §22.6)
+#include "codegen/LlvmBackend_CompareToOverload.hpp"  // fix #9974: bezel::codegen::classCompareToOverload
+                                                        // — the CLASS element's self-typed `CompareTo`
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
 #include "sema/EnumerableElem.hpp"  // fix #9491: sema::userEnumerableElemType — the ONE
@@ -1002,7 +1004,23 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
         return nullptr;
     }
 
-    sema::MethodSymbol* cmpMs = findMethodByName(ty->declaration, "CompareTo");
+    // fix #9974 (spec §14.2 *Interface conformance* rule 2, §22.6, §11.2,
+    // v0.361; stdlib §2.8 / §4.4): the overload whose parameter IS the
+    // element type, NOT the first member of the name. `findMethodByName`
+    // returns the first `CompareTo` it meets, and overloads are legal
+    // (§22.6), so a `CompareTo(other: int)` declared before
+    // `CompareTo(other: C)` was dispatched in the class thunk's place: the
+    // `int` overload's ABI is `int CompareTo(ptr, i32)`, so the thunk
+    // called it with the ELEMENT POINTER where the callee wanted an `i32`
+    // and the IR verifier ABORTED the compiler. The `vtableSlot_` lookup
+    // below follows the CHOSEN symbol, so the virtual arm dispatches the
+    // self-typed overload's own slot.
+    sema::MethodSymbol* cmpMs = classCompareToOverload(
+        ctx_, ty->declaration,
+        [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
+        [&](const sema::TypeSymbol* d) {
+            return findMethodByName(d, "CompareTo");
+        });
     if (!cmpMs || cmpMs->params.size() != 1) return nullptr;
 
     // fix #3512 (spec §2.8.3 rule 3, v0.283): the cache key is the

@@ -2,6 +2,8 @@
 #include "codegen/LlvmBackend_CompareTo.hpp"  // fix #9444 / #9976: the ONE `CompareTo`
                                     // overload lookup — "the overload whose parameter IS
                                     // the declaring type" (§14.2 rule 2 / §22.6)
+#include "codegen/LlvmBackend_CompareToOverload.hpp"  // fix #9974: bezel::codegen::classCompareToOverload
+                                                        // — the CLASS element's self-typed `CompareTo`
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
                                        // value record (fix #8237; the SAME
                                        // predicate sema's §4.4 gate consults)
@@ -4386,6 +4388,28 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
 
     if (!isArr && !isDict && !isStrBld && !lazyTerminal) return nullptr;
 
+    // fix #9974 (spec §14.2 *Interface conformance* rule 2, §22.6, §11.2,
+    // v0.361; stdlib §2.8 / §4.4): the CLASS element's `CompareTo` — the
+    // overload whose parameter IS the element type, NOT the first member of
+    // the name (`findMethodByName`). Overloads are legal (§22.6), so a
+    // `CompareTo(other: int)` declared before `CompareTo(other: C)` was
+    // selected in its place by the class arms below; the `int` overload's
+    // ABI is `int CompareTo(ptr, i32)`, so the ordering call passed the
+    // ELEMENT POINTER where the callee wanted an `i32` and the IR verifier
+    // ABORTED the compiler. The lookup itself lives in
+    // LlvmBackend_CompareToOverload.hpp — ONE spelling, shared with the
+    // comparator thunk (LlvmBackend_Calls3.cpp), so an arm and the thunk
+    // cannot disagree about which member orders the element.
+    auto classCompareTo =
+        [&](const sema::TypeSymbol* d) -> sema::MethodSymbol* {
+        return classCompareToOverload(
+            ctx_, d,
+            [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
+            [&](const sema::TypeSymbol* dd) {
+                return findMethodByName(dd, "CompareTo");
+            });
+    };
+
     // The materialized-array temp to free before the terminal returns its
     // result (null unless we materialized a lazy receiver above).
     llvm::Value* lazyTempArr = nullptr;
@@ -7267,7 +7291,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     (elemResolved->declaration->kind == ast::TypeDeclKind::Class ||
                      elemResolved->declaration->kind == ast::TypeDeclKind::Interface)) {
                     if (sema::MethodSymbol* cm =
-                            findMethodByName(elemResolved->declaration, "CompareTo"))
+                            classCompareTo(elemResolved->declaration))
                         if (cm->params.size() == 1) cmpMs = cm;
                 }
                 // fix #8272 (spec §14.2 rule 1 / §14.1, stdlib §5.1 / §2.8,
@@ -8115,7 +8139,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     (uRef->declaration->kind == ast::TypeDeclKind::Class ||
                      uRef->declaration->kind == ast::TypeDeclKind::Interface)) {
                     if (sema::MethodSymbol* cm =
-                            findMethodByName(uRef->declaration, "CompareTo"))
+                            classCompareTo(uRef->declaration))
                         if (cm->params.size() == 1) uCmpMs = cm;
                 }
                 // fix #2770: the SELECTOR sibling of the defect fixed above —
@@ -8961,8 +8985,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                      ast::TypeDeclKind::Interface)) {
                 if (elemTypeRef->declaration) {
                     if (sema::MethodSymbol* cm =
-                            findMethodByName(elemTypeRef->declaration,
-                                             "CompareTo"))
+                            classCompareTo(elemTypeRef->declaration))
                         if (cm->params.size() == 1) cmpMs = cm;
                 }
                 if (!cmpMs) {
@@ -10315,7 +10338,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 elemTRResolved->declaration &&
                 elemTRResolved->declaration->kind == ast::TypeDeclKind::Class) {
                 sema::MethodSymbol* cm =
-                    findMethodByName(elemTRResolved->declaration, "CompareTo");
+                    classCompareTo(elemTRResolved->declaration);
                 if (cm && cm->params.size() == 1) classCompareMs = cm;
             }
             // fix #8584 (stdlib §4.4 / §2.8, spec §14.2 *Interface conformance*
@@ -10784,7 +10807,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 elemTR2Resolved->declaration &&
                 elemTR2Resolved->declaration->kind == ast::TypeDeclKind::Class) {
                 sema::MethodSymbol* cm =
-                    findMethodByName(elemTR2Resolved->declaration, "CompareTo");
+                    classCompareTo(elemTR2Resolved->declaration);
                 if (cm && cm->params.size() == 1) classCompareMs2 = cm;
             }
             // fix #8584 (stdlib §4.4 / §2.8, spec §14.2 *Interface conformance*
@@ -20092,6 +20115,26 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     }
 
     if (cls == "Math") {
+        // fix #9974 (spec §14.2 *Interface conformance* rule 2, §22.6, §11.2,
+        // v0.361; stdlib §2.2 / §2.8): the CLASS operand's `CompareTo` — the
+        // overload whose parameter IS the operand type, not the first member
+        // of the name (`findMethodByName`). Overloads are legal (§22.6), so a
+        // `CompareTo(other: int)` declared before `CompareTo(other: C)` was
+        // selected in its place: the `int` overload's ABI is
+        // `int CompareTo(ptr, i32)`, so the comparison passed the operand
+        // POINTER where the callee wanted an `i32` and the IR verifier
+        // ABORTED the compiler. The lookup itself lives in
+        // LlvmBackend_CompareToOverload.hpp — ONE spelling, shared with the
+        // comparator thunk (LlvmBackend_Calls3.cpp) and the collection arms.
+        auto classCompareTo =
+            [&](const sema::TypeSymbol* d) -> sema::MethodSymbol* {
+            return classCompareToOverload(
+                ctx_, d,
+                [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
+                [&](const sema::TypeSymbol* dd) {
+                    return findMethodByName(dd, "CompareTo");
+                });
+        };
         // #1141 / stdlib §1: Math.Min/Max/Clamp are declared ONLY as the generic
         // `Min<T>(a, b): T where T: IComparable<T>` (no numeric overload). For a
         // non-numeric value-type argument (a record/enum that implements
@@ -20145,8 +20188,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                  // (override/virtual) it dispatches through the vtable; otherwise the
                  // concrete class's compiled body is called directly.
                  t->declaration->kind == ast::TypeDeclKind::Class)) {
-                if (sema::MethodSymbol* cm =
-                        findMethodByName(t->declaration, "CompareTo"))
+                if (sema::MethodSymbol* cm = classCompareTo(t->declaration))
                     if (cm->params.size() == 1) return cm;
             }
             // fix #2782 (stdlib §2.2, spec §14.2, v0.240): an INTERFACE
