@@ -7316,6 +7316,119 @@ bool ExprTC::isCurrentScopeTypeParamConstrained(std::string_view name)
     return false;
 }
 
+// fix #8808 (§14.2 *Type-parameter bounds*, §5.1, §3.6 rule 2, v0.361): see the
+// declaration in ExprTypecheck_impl.hpp. Is the type parameter `from` a
+// SUBTYPE of the type parameter `to` under the ENCLOSING scope's constraints?
+//
+// §14.2 *Type-parameter bounds* (`where T: U`): "a substitution S for `T`
+// satisfies `where T: U` exactly when S is non-nullable and is a *subtype of*
+// the substitution for `U` — identical to it, a class derived from a class
+// substitution (§12), or a type conforming to an interface substitution — and
+// by these three relations only: no other implicit conversion of §5.1 satisfies
+// the bound, neither boxing to `Object`, numeric widening, nullable wrapping
+// nor a variance-induced conversion".
+//
+// So the relation is exactly the `where`-clause graph of this scope, walked
+// TRANSITIVELY (§5.1's type-parameter row reaches the bound "directly or
+// through a `where T: U` chain"). It is DIRECTIONAL: `where T: U` makes a
+// `T`-typed value a `U`-typed value and says NOTHING about the reverse.
+//
+// THE THREE SOURCES — the same three `inScopeTypeParamConstraintKinds` reads
+// (§14.2's clauses live on the enclosing method's AST, on the enclosing type's
+// `GenericParamSymbol`s — the channel that also covers an IMPORTED enclosing
+// type — and on the enclosing extension's AST). The enclosing TYPE is not a
+// source inside an extension block: there `currentType_` is the EXTENDED type
+// and the block's parameters are FRESH ones the head binds (§26.4), whose
+// constraints are the block's own `where` clause and nothing else.
+//
+// A bound that names a CLASS or an INTERFACE is NOT a type-parameter relation
+// — it is §5.1's "a type parameter to an interface or class its constraints
+// guarantee conformance to" row — so a bound name is followed only when it is
+// one of this scope's own type parameters.
+bool ExprTC::typeParamIsSubtypeOfTypeParam(std::string_view from,
+                                           std::string_view to) const {
+    if (from.empty() || to.empty()) return false;
+    if (from == to) return true;
+    // The scope's own type parameters — the ones this body is generic over.
+    const std::unordered_set<std::string_view> scopeNames =
+        currentScopeGenericParamNames();
+    if (!scopeNames.count(from) || !scopeNames.count(to)) return false;
+    // owner -> the type parameters it is bounded by.
+    std::unordered_map<std::string_view, std::vector<std::string_view>> bounds;
+    auto addBound = [&](std::string_view owner, std::string_view boundName) {
+        if (owner.empty() || boundName.empty()) return;
+        if (!scopeNames.count(owner)) return;
+        if (!scopeNames.count(boundName)) return;  // a class/interface bound
+        auto& b = bounds[owner];
+        if (std::find(b.begin(), b.end(), boundName) == b.end())
+            b.push_back(boundName);
+    };
+    // The enclosing METHOD's own `where` clauses (the AST — a method's type
+    // parameters live there, not in a sema symbol, so this arm is AST-only).
+    if (currentMethodDecl_)
+        for (const auto& gc : currentMethodDecl_->genericConstraints) {
+            if (gc.typeParam.empty()) continue;
+            for (const auto& item : gc.items) {
+                if (item.kind != "type" || !item.typeArg) continue;
+                const ast::Type* bound = item.typeArg.get();
+                if (!bound->name || bound->name->parts.size() != 1) continue;
+                addBound(gc.typeParam, bound->name->parts.back());
+            }
+        }
+    // The enclosing TYPE's parameters (the sema symbol — the same channel
+    // `inScopeTypeParamConstraintKinds` reads, so an IMPORTED enclosing type's
+    // clauses are decidable here too). The EXTENSION case is excluded: there
+    // `currentType_` is the extended type, whose clauses are not the block
+    // parameters' clauses (§26.4).
+    if (currentType_ && !currentExtension_)
+        for (const Symbol* gs : currentType_->genericParams) {
+            const auto* gps = dynamic_cast<const GenericParamSymbol*>(gs);
+            if (!gps) continue;
+            for (const auto& c : gps->constraints) {
+                if (c.kind != "type") continue;
+                if (c.astBound) {
+                    if (!c.astBound->name ||
+                        c.astBound->name->parts.size() != 1)
+                        continue;
+                    addBound(gps->name, c.astBound->name->parts.back());
+                } else if (c.importedBound) {
+                    const TypeRef* b = c.importedBound;
+                    if (b->kind != TypeRef::Kind::Named || b->declaration)
+                        continue;
+                    if (!b->genericArgs.empty()) continue;
+                    addBound(gps->name, b->importedName);
+                }
+            }
+        }
+    // The enclosing EXTENSION's own `where` clauses (the AST — always local).
+    if (currentExtension_ && currentExtension_->decl)
+        if (const auto* ed = dynamic_cast<const ast::ExtensionDecl*>(
+                currentExtension_->decl))
+            for (const auto& gc : ed->genericConstraints) {
+                if (gc.typeParam.empty()) continue;
+                for (const auto& item : gc.items) {
+                    if (item.kind != "type" || !item.typeArg) continue;
+                    const ast::Type* bound = item.typeArg.get();
+                    if (!bound->name || bound->name->parts.size() != 1) continue;
+                    addBound(gc.typeParam, bound->name->parts.back());
+                }
+            }
+    if (bounds.empty()) return false;
+    // Transitive closure over the `where` graph.
+    std::vector<std::string_view> work{from};
+    std::unordered_set<std::string_view> seen{from};
+    while (!work.empty()) {
+        std::string_view cur = work.back();
+        work.pop_back();
+        if (cur == to) return true;
+        auto it = bounds.find(cur);
+        if (it == bounds.end()) continue;
+        for (std::string_view b : it->second)
+            if (seen.insert(b).second) work.push_back(b);
+    }
+    return false;
+}
+
 // fix #9585 (§14.2 *A type parameter as the type argument* case 1, v0.361):
 // the DECLARED constraint kinds of the type parameter `name` in scope.
 //
@@ -12781,6 +12894,141 @@ void ExprTC::checkAssignable(
                     std::string(toTpHead) +
                     "` to the class or an interface it implements, "
                     "or construct the target type directly");
+                return;
+            }
+        }
+    }
+    // fix #8808 (§5.1, §14.2 *Type-parameter bounds*, §3.6 rule 2, v0.361): a
+    // type-parameter SOURCE at a DIFFERENT type-parameter TARGET.
+    //
+    // THE RULE. §5.1's implicit reference conversions are a CLOSED list (see
+    // the #8408 arm above): identity, class to base class, any type to
+    // `Object`, a type to an interface it implements or conforms to, interface
+    // to extended interface, "a type parameter to an interface or class its
+    // constraints guarantee conformance to" (§14.2 — a type-bound constraint
+    // `where T: IFoo`/`where T: SomeClass`, directly or through a
+    // `where T: U` chain), and §12.9's variance-induced conversions. TWO type
+    // parameters of the same scope are NONE of those rows: the identity row
+    // ("every type converts to itself") covers `T` at a `T`, and the
+    // type-parameter row covers a parameter at the CLASS or INTERFACE its
+    // constraints guarantee — not at a sibling parameter. §14.2 *Type-
+    // parameter bounds* gives `where T: U` SUBTYPE semantics ("a substitution
+    // S for `T` satisfies `where T: U` exactly when S is non-nullable and is a
+    // *subtype of* the substitution for `U`"), so a `T`-typed value IS a
+    // `U`-typed value under that clause — and only under it.
+    //
+    // §3.6 rule 2 fixes WHERE that is judged: "A generic body type-checks under
+    // the weakest assumption its constraints establish". Under NO constraint,
+    // `T` and `U` are distinct types with no conversion between them, so each
+    // program below is a compile error at the DECLARATION (the body is checked
+    // once, against the parameters abstract — not per substitution).
+    //
+    //   var x: U := a;              // a: T   — a local initializer
+    //   x := a;                     // a: T, x: U — an assignment
+    //   return a;                   // a: T, the result type U — a return
+    //   Take(a);                    // a: T, the parameter type U — an argument
+    //   i.Put(a, b);                // i: IM<U, T> — an argument through a
+    //                               //   generic-interface receiver
+    //
+    // WHAT WAS BROKEN. The pair is a declaration-less Named on BOTH sides, so
+    // every declaration-keyed arm in this function skips it (they require
+    // `from->declaration && to->declaration`), the §12.9 variance arm has no
+    // declaration to compare, and the function's final "Mixed /
+    // generic-parameter / null-literal cases: skip" catch-all ACCEPTED it.
+    // MEASURED on the base (r30-c1 @ 48282a486):
+    //   * `var x: U := a;` compiled with only the `internal:` note "lowerLocal-
+    //     Decl's initializer expression failed to lower … (degraded to a zero-
+    //     initialized value) — #2434" and printed `1`;
+    //   * `i.Put(a, b)` over `i: IM<U, T>` compiled and SEGVed under ASan in
+    //     `bz$M.Impl$Put` — the arguments reach the witness at the WRONG types.
+    // The `where T: U` arm below is what makes the pair ADMITTED where the
+    // spec admits it.
+    //
+    // WHAT STAYS ADMITTED, each for its own §5.1 row:
+    //   * `T` at a `T` — "identity: every type converts to itself";
+    //   * `T` at `T?` — §5.1's "Nullable conversions" ("For any type `T`, `T`
+    //     implicitly converts to `T?`"), which lifts the identity row;
+    //   * `T` at `Object` — "any type to `Object`" (handled far above by the
+    //     root-type early return, before this arm);
+    //   * `T` at the CLASS or INTERFACE its constraints guarantee — §5.1's
+    //     type-parameter row (a declared bound, so `to` carries a
+    //     declaration and this arm does not see it);
+    //   * `T` at a sibling `U` under `where T: U` — §14.2's type-parameter
+    //     bounds, read through `typeParamIsSubtypeOfTypeParam` (the relation
+    //     is TRANSITIVE: `where T: V where V: U` admits `T` at `U`).
+    {
+        // The shape of a BARE type parameter: a declaration-less Named with no
+        // generic arguments (the same shape #4768's and #4810's arms read).
+        auto bareTypeParamName = [](const TypeRef* t) -> std::string_view {
+            if (!t) return {};
+            if (t->kind != TypeRef::Kind::Named) return {};
+            if (t->declaration) return {};
+            if (!t->genericArgs.empty()) return {};
+            if (t->isAliasQualifiedBuiltin()) return {};
+            return t->headName();
+        };
+        const std::string_view fromTpHead = bareTypeParamName(from);
+        const std::string_view toTpHead = bareTypeParamName(to);
+        if (fromTpHead.empty() || toTpHead.empty()) {
+            // Not a type-parameter pair — leave every other arm's answer
+            // standing.
+        } else {
+            std::unordered_set<std::string_view> scopeNames =
+                currentScopeGenericParamNames();
+            // ⚠ INSIDE AN EXTENSION BLOCK (§26.4) the type-parameter
+            // vocabulary is TWO-WAY: the EXTENDED TYPE's own parameters and
+            // the BLOCK's fresh parameters denote the SAME type at the
+            // corresponding argument position, under two different names —
+            // `extension Box<W>` over `class Box<U>` binds the block's fresh
+            // `W` to Box's `U` argument position — and the compiler's
+            // member-access substitution keeps the EXTENDED type's name where
+            // the block's own signatures use the BLOCK's name (`this._v`
+            // reads as `U` where `Peek(): W` writes `W`). A name-keyed
+            // comparison therefore cannot decide "the same type" across the
+            // two vocabularies, so the EXTENDED type's parameter names are
+            // excluded from the scope set here: a pair that mixes them is
+            // LEFT ALONE (this arm does not fire) rather than rejected on a
+            // name that does not decide the question.
+            //
+            // MEASURED: without this exclusion the well-typed
+            // `extension Box<W> { public method Peek(): W => this._v; }` (whose
+            // `this._v` is Box's `U` at Box's `U` argument position — the very
+            // position `W` is bound to) was REJECTED, breaking
+            // `generic_extension_773.self_call_free_var_signature_member-
+            // resolves_and_runs_4238` and `.self_call_to_computed_property_4292`.
+            if (currentExtension_ && currentExtension_->decl && currentType_)
+                for (const Symbol* gp : currentType_->genericParams)
+                    if (gp) scopeNames.erase(gp->name);
+            // `toIsCalleeFreeParam`: a callee's own unsubstituted method type
+            // parameter is an INFERENCE slot (`Id(5)` infers `T = int`), not a
+            // conversion target — the same exemption narrow #4915 gave
+            // #4810's arm, read the same way (the caller's `freeTypeParamNames`).
+            const bool toIsCalleeFreeParam =
+                freeTypeParamNames && freeTypeParamNames->count(toTpHead) > 0;
+            if (scopeNames.count(fromTpHead) && scopeNames.count(toTpHead) &&
+                !toIsCalleeFreeParam) {
+                if (fromTpHead == toTpHead) return;  // identity (§5.1)
+                // §14.2 *Type-parameter bounds*: `where T: U` (and the chains
+                // through it) makes a `T`-typed value a `U`-typed value.
+                if (typeParamIsSubtypeOfTypeParam(fromTpHead, toTpHead))
+                    return;
+                reportNotConvertible(
+                    std::string("the type parameter `") +
+                    std::string(fromTpHead) +
+                    "` is not implicitly convertible to the type parameter `" +
+                    std::string(toTpHead) +
+                    "` — §5.1 lists no conversion between two type parameters "
+                    "of the same declaration (its identity row covers a type "
+                    "parameter only at itself), and §3.6 rule 2 checks the body "
+                    "under the weakest assumption its constraints establish: "
+                    "without a `where " + std::string(fromTpHead) + ": " +
+                    std::string(toTpHead) +
+                    "` bound the two are unrelated types; convert explicitly "
+                    "(§5.2), or constrain `" +
+                    std::string(fromTpHead) + "` to `" +
+                    std::string(toTpHead) +
+                    "` (or to an interface both conform to) if that relation "
+                    "is what you mean");
                 return;
             }
         }

@@ -3191,6 +3191,35 @@ private:
     // clause the parameter is unconstrained and we fire.
     bool isCurrentScopeTypeParamConstrained(std::string_view name) const;
 
+    // fix #8808 (§14.2 *Type-parameter bounds*, §5.1, §3.6 rule 2, v0.361):
+    // does the ENCLOSING scope's constraint set make the type parameter `from`
+    // a SUBTYPE of the type parameter `to`?
+    //
+    // §14.2 *Type-parameter bounds* (`where T: U`): "a substitution S for `T`
+    // satisfies `where T: U` exactly when S is non-nullable and is a *subtype
+    // of* the substitution for `U` — identical to it, a class derived from a
+    // class substitution (§12), or a type conforming to an interface
+    // substitution — and by these three relations only". So inside the body, a
+    // `T`-typed value IS a `U`-typed value when the scope declares `where
+    // T: U` — and the relation is DIRECTIONAL: `where T: U` says nothing about
+    // `U`'s value being a `T`.
+    //
+    // The relation is read over the SAME three sources `inScopeTypeParam-
+    // ConstraintKinds` reads (§14.2's clauses live on the enclosing method's
+    // AST, on the enclosing type's `GenericParamSymbol`s — the channel that
+    // also covers an IMPORTED enclosing type — and on the enclosing
+    // extension's AST), and it is TRANSITIVE: `where T: V where V: U` makes a
+    // `T`-typed value a `U`-typed value (§5.1's type-parameter row says the
+    // bound is reached "directly or through a `where T: U` chain").
+    //
+    // Only a bound that names a TYPE PARAMETER of this scope counts: a class
+    // or interface bound (`where T: IFoo`) is §5.1's "a type parameter to an
+    // interface or class its constraints guarantee conformance to" row, not a
+    // type-parameter-to-type-parameter relation, and it is not this
+    // predicate's question.
+    bool typeParamIsSubtypeOfTypeParam(std::string_view from,
+                                        std::string_view to) const;
+
     // fix #6295 item 1 (§14.2, §27.6, stdlib §2.2, v0.355): does the type
     // parameter `paramName` satisfy the SELF-RECURRENT bound `where T:
     // IComparable<T>`?
