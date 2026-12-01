@@ -5092,6 +5092,20 @@ std::string builtinExceptionSurfaceRejectMessage(std::string_view rn,
            "\xC2\xA7""2.17)";
 }
 
+// fix #9999 (§3.6 rule 2 / §14.2, v0.361): the refusal sentence for a member a
+// bare type parameter's constraints do not establish — ONE text, asked by the
+// `.` spelling (resolveMemberAccess) and the `?.` spelling
+// (resolveNullCondMember), so the two cannot quote different wording.
+std::string bareTypeParamNoMemberMessage(std::string_view paramName,
+                                         std::string_view mbr) {
+    return "no member `" + std::string(mbr) + "` on bare type parameter `" +
+           std::string(paramName) +
+           "`: a bare type parameter exposes only the members "
+           "its constraints establish (§3.6 rule 2 / §14.2); "
+           "add a `where " + std::string(paramName) +
+           ": <constraint>` that declares `" + std::string(mbr) + "`";
+}
+
 // Does the DECLARATION-LESS built-in exception receiver `rn` DECLARE the
 // member `mbr`?
 //
@@ -44612,14 +44626,7 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                             return;
                         ctx_.diagnostics().report(
                             Severity::Error, ma.span.begin,
-                            "no member `" + std::string(ma.member) +
-                            "` on bare type parameter `" +
-                            std::string(paramName) +
-                            "`: a bare type parameter exposes only the members "
-                            "its constraints establish (§3.6 rule 2 / §14.2); "
-                            "add a `where " + std::string(paramName) +
-                            ": <constraint>` that declares `" +
-                            std::string(ma.member) + "`");
+                            bareTypeParamNoMemberMessage(paramName, ma.member));
                         return;
                     }
                 }
@@ -52474,9 +52481,46 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
             if (std::string_view excBase =
                     typeParamBuiltinExceptionBase(paramName);
                 !excBase.empty()) {
-                if (TypeRef* lt = excSerLocationTypeRef(
-                        builtinExceptionSurfaceMemberOf(excBase, nm.member))) {
-                    ctx_.setExprType(&nm, lt);
+                // fix #9999 (§14.2 / §31.4 / §7.5 rule 2, v0.361): the WHOLE
+                // §31.4 surface the bound brings, not only stdlib §2.15's
+                // three fault-location members — the `?.` twin of the `.`
+                // spelling's #6757 switch (resolveMemberAccess), each
+                // member's DECLARED type lifted to nullable per §7.5 ("The
+                // result type is always nullable"; a no-op for the members
+                // whose declared type already is: `ParamName: string?`,
+                // `Offset: long?`, `Line: int?`, `Column: int?`).
+                TypeRef* declared = nullptr;
+                switch (builtinExceptionSurfaceMemberOf(excBase, nm.member)) {
+                    case BuiltinExcMember::Message:
+                    case BuiltinExcMember::StackTrace:
+                        declared =
+                            ctx_.primitiveTypeRef(PrimitiveType::String);
+                        break;
+                    case BuiltinExcMember::ParamName:
+                        declared = ctx_.primitiveTypeRef(
+                            PrimitiveType::String, /*nullable=*/true);
+                        break;
+                    case BuiltinExcMember::CauseChain:
+                    case BuiltinExcMember::SupersededChain:
+                        declared = excCauseChainTypeRef();
+                        break;
+                    case BuiltinExcMember::Offset:
+                    case BuiltinExcMember::Line:
+                    case BuiltinExcMember::Column:
+                        declared = excSerLocationTypeRef(
+                            builtinExceptionSurfaceMemberOf(excBase,
+                                                            nm.member));
+                        break;
+                    case BuiltinExcMember::None:
+                        break;
+                }
+                if (declared) {
+                    TypeRef* res = declared;
+                    if (!res->nullable) {
+                        res = ctx_.makeTypeRef(*declared);
+                        res->nullable = true;
+                    }
+                    ctx_.setExprType(&nm, res);
                     return;
                 }
             }
@@ -54047,7 +54091,57 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
             // two spellings quote the same surface and the same wording.
             {
                 const TypeRef* rtt = recvTyForDiag;
-                if (rtt && rtt->kind == TypeRef::Kind::Named &&
+                // fix #9999 (§14.2 / §31.4 / §7.5 rule 2, v0.361): an
+                // IN-SCOPE TYPE PARAMETER is declaration-less too, and the
+                // name test below ("ends in `Exception`") cannot tell
+                // `TException` (a type parameter, `where TException:
+                // Exception`) from a built-in exception type — so it refused
+                // `e?.Message` on the former with "no member `Message` on
+                // `TException`; documented surface: …", a false rejection:
+                // §14.2 gives the parameter its BOUND's surface and §7.5
+                // rule 2 resolves `x?.M` as `x.M` does (the `.` spelling
+                // admits it). The §31.4 surface members were typed above (the
+                // type-parameter arm), so what reaches here is a member the
+                // bound does not establish; the receiver is judged by the
+                // `.` spelling's own question — a bare type parameter's
+                // surface is what its constraints establish — and refused
+                // with the `.` spelling's sentence.
+                const bool recvIsTypeParam =
+                    rtt && rtt->kind == TypeRef::Kind::Named &&
+                    !rtt->declaration && rtt->astNode && rtt->astNode->name &&
+                    rtt->astNode->name->parts.size() == 1 &&
+                    !rtt->astNode->aliasQualifiedBuiltin &&
+                    isInScopeTypeParam(rtt->headName());
+                if (recvIsTypeParam) {
+                    const std::string_view pn = rtt->headName();
+                    const std::string_view excBase =
+                        typeParamBuiltinExceptionBase(pn);
+                    const bool universal =
+                        mbr == "ToString" || mbr == "Equals" ||
+                        mbr == "GetHashCode" || mbr == "GetType" ||
+                        mbr == "ReferenceEquals" || mbr == "Dispose";
+                    if (!excBase.empty() && !universal &&
+                        !ctx_.exprType(nm) &&
+                        !builtinExceptionReceiverDeclares(excBase, mbr)) {
+                        // A member another constraint declares is the bound's
+                        // surface too (§14.2) — the `.` spelling's walk.
+                        bool boundDeclares = false;
+                        forEachConstraintBound(
+                            pn, [&](TypeRef* ctr) -> bool {
+                                if (!ctr->declaration ||
+                                    !lookupMember(ctr->declaration, mbr))
+                                    return false;
+                                boundDeclares = true;
+                                return true;
+                            });
+                        if (!boundDeclares) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, nmLoc,
+                                bareTypeParamNoMemberMessage(pn, mbr));
+                            return;
+                        }
+                    }
+                } else if (rtt && rtt->kind == TypeRef::Kind::Named &&
                     !rtt->declaration) {
                     const std::string_view rn = rtt->headName();
                     const bool isBuiltinExcType =

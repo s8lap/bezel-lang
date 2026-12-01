@@ -6467,7 +6467,26 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             nm->member == "CauseChain" || nm->member == "SupersededChain" ||
             nm->member == "ParamName" ||
             nm->member == "FaultStackTrace") {
-            const sema::TypeRef* ncRtt = ctx_.exprType(*nm->target);
+            // fix #9999 (§14.2 / §31.4 / §7.5 rule 2, v0.361): the receiver
+            // is resolved through the ACTIVE monomorphization binding first,
+            // as the #9941 arm below and the `.` spelling's
+            // `isInheritedExcSurfaceAccess` do — a bare type parameter's
+            // receiver (`e: T` under `where T: Exception`) denotes the
+            // CONCRETE substituted type; without this the arm saw the
+            // placeholder `T` (neither a built-in exception nor a class with
+            // a built-in exception base) and the read lowered to NOTHING
+            // behind the #2491 / #2434 warnings.
+            const sema::TypeRef* ncRtt =
+                resolveTypeParamRef(ctx_.exprType(*nm->target));
+            // The generic TEMPLATE body (§14.1) is lowered once with the
+            // parameter UNBOUND — a placeholder receiver with no value to
+            // read — so the access lowers to its dead (null, §7.5-nullable)
+            // value here, silently, exactly as the `.` spelling's template
+            // arm does (the `emittingGenericTemplateBody_` block above the
+            // `Message` handler); a substituted receiver is not affected.
+            if (emittingGenericTemplateBody_ &&
+                ctx_.exprSymbol(e) == nullptr && isBareTypeParamRef(ncRtt))
+                return llvm::ConstantPointerNull::get(ptrTy());
             bool ncExcReceiver = false;
             if (ncRtt && ncRtt->kind == sema::TypeRef::Kind::Named &&
                 ctx_.exprSymbol(e) == nullptr) {
