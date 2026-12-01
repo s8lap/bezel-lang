@@ -12713,6 +12713,25 @@ bool isOpenParamLeaf(const TypeRef* t) {
            !Resolver::isBuiltinTypeName(namedLeafName(t));
 }
 
+// fix #9209 (§14.2 *A type parameter as the type argument* case 1, v0.361):
+// does the type `t` name the type PARAMETER `name` — as an open parameter
+// marker — anywhere in its type arguments?
+//
+// The SELF bound (`where T: IComparable<T>`) is the shape this answers: the
+// bound names the constraint's OWN parameter, so the guarantee the caller
+// wants is a DIFFERENT question (§14.2 *Type-parameter bounds*: the
+// substitution for `T` must be a subtype of ITSELF), and this check must not
+// mistake the self-reference for a sibling parameter.
+bool mentionsParamName(const TypeRef* t, std::string_view name) {
+    if (!t) return false;
+    if (t->kind == TypeRef::Kind::Named && !t->declaration &&
+        namedLeafName(t) == name)
+        return true;
+    for (const TypeRef* g : t->genericArgs)
+        if (mentionsParamName(g, name)) return true;
+    return false;
+}
+
 }  // namespace
 
 // fix #8578 (spec §14.2 *Interface conformance* rule 2, stdlib §2.5/§2.6,
@@ -14654,7 +14673,26 @@ void Resolver::checkGenericConstraints(const ast::Type& t, TypeSymbol* tsym,
             // record and its visited-set key to become symbol-shaped too, which
             // is a separate change from this family's three reader sites; the
             // DIRECT check below now runs for an imported `tsym` either way.
-            if (td) recordDeferredNested(*argAst, *gp, *td, t);
+            //
+            // fix #9209 (§14.2 *A type parameter as the type argument* case 1
+            // and *Interface conformance* rule 6, v0.361): the TYPE bound this
+            // naming states is decided AT THIS SITE, by the argument
+            // parameter's own declared constraints — the same question #5998
+            // asks (and answers) for the other constraint kinds. The deferred
+            // obligation cannot decide it: it reads the bound UNSUBSTITUTED,
+            // so it refuses a naming the enclosing declaration's own bounds
+            // DO imply, and it never examines a naming at all when the
+            // enclosing type is never instantiated — which admitted an
+            // unsatisfiable naming outright.
+            //
+            // `decideOpenParamTypeBound` reports the §14.2 refusal itself
+            // and answers true when it reached a verdict; the deferred
+            // obligation is then redundant for the type bound (the
+            // parameter's own constraints decide it at EVERY substitution).
+            const bool typeBoundDecided = decideOpenParamTypeBound(
+                t, tsym, pi, *gp, *argAst, argRefs, scope);
+            if (td) recordDeferredNested(*argAst, *gp, *td, t,
+                                         typeBoundDecided);
             continue;
         }
         if (arg->kind == TypeRef::Kind::Error) continue;
@@ -14878,10 +14916,239 @@ TypeParamGuarantee paramGuarantees(const GenericParamSymbol& p,
 }
 } // namespace
 
+// fix #9209 (spec §14.2 *A type parameter as the type argument* case 1 and
+// *Interface conformance* rule 6, v0.361): does the type parameter `p`'s OWN
+// declared constraint set GUARANTEE the type bound `required`?
+//
+// §14.2 case 1: "The argument is a type parameter `P` ... the constraint is
+// decided at that site, by `P`'s own constraints. `P` satisfies the constraint
+// exactly when its constraints guarantee it at every substitution they admit,
+// as a matter of language rule — an ordinary interface's conforming set is
+// open, so an interface bound excludes only what a language rule excludes."
+//
+// §14.2 *Interface conformance* rule 6: "T is a type parameter whose
+// constraints guarantee conformance to I: a type-bound constraint naming I or
+// an interface extending I, or a class bound naming a class that conforms to I
+// under rule 1, directly or through a `where T: U` chain."
+//
+// So the guarantee is a CONFORMANCE question, and `openBoundAdmits` — the
+// walk that compares an instantiation of a declaration against the
+// instantiation of the declaration it must reach, structurally, over open
+// parameters — answers it: the declared bound reaches the required bound
+// (identity, or through the bound's own extension chain) exactly when the
+// parameter guarantees it. A `where P: U` chain (the bound is another type
+// PARAMETER) is read through U's own declared constraints, as rule 6's
+// "directly or through a `where T: U` chain" states.
+//
+// The OTHER kinds (`class`, `value`, `notnull`, `new()`, the derived
+// properties) do NOT guarantee a type bound: an ordinary interface's
+// conforming set is open, so only what a language rule excludes is excluded —
+// and §14.2 rule 6 lists exactly the type bounds (and the class bounds that
+// conform) as the guarantee sources.
+bool Resolver::outerParamGuaranteesTypeBound(const GenericParamSymbol& p,
+                                              const TypeRef* required,
+                                              Scope* scope, int depth) {
+    if (!required || depth > 8) return false;
+    for (const GenericParamConstraint& c : p.constraints) {
+        if (c.kind != "type") continue;
+        TypeRef* declared = c.importedBound;
+        if (!declared) {
+            if (!c.astBound) continue;
+            declared = ctx_.resolvedType(*c.astBound);
+            if (!declared) declared = resolveType(*c.astBound, scope);
+        }
+        if (!declared || declared->kind == TypeRef::Kind::Error) continue;
+        // A nullable bound admits nothing (§14.2: "A type-bound constraint —
+        // naming a class or interface — implies non-null T").
+        if (declared->nullable) continue;
+        if (!declared->declaration &&
+            declared->kind == TypeRef::Kind::Named) {
+            // `where P: U` — U is another type PARAMETER of the enclosing
+            // declaration; rule 6 reads the chain through U's own
+            // constraints.
+            if (!currentOuterType_) continue;
+            std::string_view uname = namedLeafName(declared);
+            for (Symbol* s : currentOuterType_->genericParams) {
+                auto* ugp = dynamic_cast<GenericParamSymbol*>(s);
+                if (!ugp || ugp->name != uname) continue;
+                if (outerParamGuaranteesTypeBound(*ugp, required, scope,
+                                                  depth + 1))
+                    return true;
+            }
+            continue;
+        }
+        if (openBoundAdmits(ctx_, declared, required)) return true;
+    }
+    return false;
+}
+
+// fix #9209 (spec §14.2 *A type parameter as the type argument* case 1 and
+// *Interface conformance* rule 6, v0.361): decide the TYPE bound a naming
+// states for an OPEN type parameter, at THAT SITE, by the argument
+// parameter's own declared constraints.
+//
+// THE DEFECT. `checkGenericConstraints` DEFERRED every naming whose argument
+// is a type parameter of the enclosing type: the obligation was recorded and
+// discharged against the enclosing type's INSTANTIATION sites. Two shapes
+// were wrong:
+//
+//   * a naming the enclosing type's own parameters NEVER had its bound
+//     checked when the enclosing type is never instantiated — the obligation
+//     had nothing to discharge against, so an unsatisfiable naming was
+//     ADMITTED (the silent acceptance #9209 reports: `Repo<B, A>` inside
+//     `class Wrap<A, B> where B: IEntity<A>` states the bound
+//     `A: IEntity<B>`, which the enclosing declaration's own bounds do NOT
+//     imply);
+//   * a naming whose bound IS discharged was refused for the WRONG reason —
+//     the deferred check reads the bound UNSUBSTITUTED, so `Repo<A, B>`
+//     inside the same `Wrap` was refused as `where T: IEntity` (the bound's
+//     own type argument open) instead of being admitted, which §14.2's rule
+//     1 admits: `B`'s own declared bound IS `IEntity<A>`.
+//
+// THE RULE. §14.2 case 1 decides the constraint at the naming site, by the
+// argument parameter's own constraints; rule 6 says which of them guarantee a
+// type bound. So the question here is exactly `outerParamGuaranteesTypeBound`
+// — and the answer is asked ONCE, at the site, for every naming.
+//
+// This is the SAME question #5998 asks for the other constraint kinds (its
+// `paramGuarantees` call), so the two cannot drift: #5998's arm answers it
+// for `class` / `value` / `notnull` / `new()` / the derived properties, and
+// this arm answers it for the TYPE bound.
+//
+// The answer is `false` — "not decidable here" — when the question does not
+// belong to this site: a METHOD-level parameter binds at the call site
+// (§14.2 case 1's "the constraint is decided at that site" then reads the
+// call's arguments), the bound cannot be resolved here, or the bound is the
+// SELF bound `where T: IComparable<T>` (whose guarantee is the
+// *Type-parameter bounds* question, not this one). The deferred path then
+// decides, exactly as before.
+bool Resolver::decideOpenParamTypeBound(const ast::Type& t, TypeSymbol* tsym,
+                                         std::size_t pi,
+                                         const GenericParamSymbol& gp,
+                                         const ast::Type& argAst,
+                                         const std::vector<TypeRef*>& argRefs,
+                                         Scope* scope) {
+    // The argument parameter must be a TYPE parameter of the type whose body
+    // is being resolved — a METHOD's own parameter binds at the call site.
+    if (!currentOuterType_ || !argAst.name || argAst.name->parts.empty())
+        return false;
+    // fix #9209: the re-entrancy guard — resolving the bound below re-enters
+    // the resolver, and a bound that names a generic whose own parameter it
+    // constrains (`interface IZ<T> where T: IZ<T>`) re-enters THIS check.
+    if (inOpenParamTypeBound_) return false;
+    std::string_view argName = argAst.name->parts.front();
+    const GenericParamSymbol* argParam = nullptr;
+    for (Symbol* s : currentOuterType_->genericParams) {
+        auto* gpSym = dynamic_cast<GenericParamSymbol*>(s);
+        if (gpSym && gpSym->name == argName) { argParam = gpSym; break; }
+    }
+    if (!argParam) return false;
+
+    // The scope the bound resolves in: the naming site's scope (the enclosing
+    // type's own parameters, and the module through the scope chain) plus the
+    // INNER type's parameter names as markers — a bound may name either.
+    Scope siteScope;
+    siteScope.parent = scope;
+    if (tsym) {
+        for (Symbol* gpSym : tsym->genericParams)
+            if (gpSym) siteScope.names[gpSym->name] = nullptr;
+    }
+
+    // The INNER type's own arguments at this naming, keyed by the INNER
+    // type's parameter names (§14.1: an instantiation substitutes type
+    // arguments for the declaration's type parameters). The constrained
+    // parameter is left out — it substitutes to the candidate, which the
+    // conformance walk applies.
+    std::unordered_map<std::string_view, TypeRef*> ownerArgs;
+    if (tsym) {
+        for (std::size_t k = 0; k < tsym->genericParams.size() &&
+             k < argRefs.size(); ++k) {
+            if (k == pi) continue;
+            Symbol* owner = tsym->genericParams[k];
+            if (owner && argRefs[k]) ownerArgs[owner->name] = argRefs[k];
+        }
+    }
+
+    bool decided = true;
+    inOpenParamTypeBound_ = true;
+    struct Guard {
+        bool& flag;
+        ~Guard() { flag = false; }
+    } guard{inOpenParamTypeBound_};
+    for (const GenericParamConstraint& item : gp.constraints) {
+        if (item.kind != "type") continue;
+        TypeRef* bound = item.importedBound;
+        if (!bound) {
+            if (!item.astBound) { decided = false; continue; }
+            bound = ctx_.resolvedType(*item.astBound);
+            if (!bound) bound = resolveType(*item.astBound, &siteScope);
+        }
+        if (!bound || bound->kind == TypeRef::Kind::Error) {
+            decided = false;
+            continue;
+        }
+        // A bound that names a TYPE PARAMETER (`where T: U`) is the
+        // *Type-parameter bounds* question — "the substitution for `T` must be
+        // a subtype of the substitution for `U`" — not the interface
+        // conformance this check answers. §14.2 rule 6 speaks of the
+        // guarantee a parameter's OWN type bound gives, and the guarantee for
+        // a `where T: U` bound is read where `U`'s own constraints are, which
+        // is the deferred path's question. Leave it there.
+        if (bound->kind == TypeRef::Kind::Named && !bound->declaration) {
+            decided = false;
+            continue;
+        }
+        // The SELF bound (`where T: IComparable<T>`) names the constraint's
+        // OWN parameter: the guarantee for it is the *Type-parameter bounds*
+        // question (the substitution must be a subtype of ITSELF), not this
+        // one — leave it to the deferred path.
+        if (mentionsParamName(bound, gp.name)) { decided = false; continue; }
+        // §14.2's opening sentence scopes the site decision: "Where a
+        // constraint's satisfaction turns on a type parameter in scope, it is
+        // decided at the instantiation site (§14.1) that names the argument,
+        // by the constraints of the parameters it turns on." So the decision
+        // belongs here when the bound NAMES a type parameter in scope — the
+        // shape `where T: IEntity<K>` on `class Repo<K, T>`, whose
+        // satisfaction turns on `K`.
+        //
+        // A bound that names NO type parameter in scope (a plain interface
+        // bound, `where T: IFoo`) turns on no parameter, so §14.2's opening
+        // sentence does not reach it and its satisfaction is decided where
+        // §14.1 says a constraint check fires: "A site in a user declaration
+        // whose type arguments are or contain a type parameter in scope
+        // forms, at each instantiation of the declaration that declares the
+        // parameter ... the instantiation its arguments substitute to, and
+        // that instantiation's site is then an instantiation site of the
+        // formed one" (§14.1 *Instantiation and its site*). That is the
+        // deferred path — unchanged, and the shape the lit track pins
+        // (`tests/lit/sema/sema_generic_constraints__nested_iface_bound_*`).
+        if (!mentionsOpenParam(bound)) { decided = false; continue; }
+        // The bound AS THIS NAMING STATES IT: the inner type's own arguments
+        // substituted (§14.1). `where T: IEntity<K>` on `class Repo<K, T>`,
+        // named `Repo<A, B>`, states `IEntity<A>` here.
+        if (!ownerArgs.empty()) {
+            SubstArgs sa{ctx_, ownerArgs};
+            if (TypeRef* sub = sema::substituteGenericArgs(bound, sa))
+                bound = sub;
+        }
+        if (outerParamGuaranteesTypeBound(*argParam, bound, scope)) continue;
+        // §14.2: the constraint is not satisfied at this site — the
+        // diagnostic is the §14.2 bound diagnostic every other site emits.
+        ctx_.diagnostics().report(
+            Severity::Error, t.span.begin,
+            std::string("type argument `") + std::string(argName) +
+            "` does not satisfy the constraint `where " + std::string(gp.name) +
+            ": " + spellTypeRefWithArgs(bound) + "` (§14.2)");
+        return true;
+    }
+    return decided;
+}
+
 void Resolver::recordDeferredNested(const ast::Type& argAst,
                                     const GenericParamSymbol& innerParam,
                                     const ast::TypeDecl& innerDecl,
-                                    const ast::Type& innerSite) {
+                                    const ast::Type& innerSite,
+                                    bool skipTypeItems) {
     // §14.2: only obligations parameterised by a generic param of the type
     // whose body we are resolving can be discharged by re-checking that
     // type's concrete instantiation sites. A *method*-level generic param
@@ -14907,6 +15174,23 @@ void Resolver::recordDeferredNested(const ast::Type& argAst,
         if (gc.typeParam != innerParam.name) continue;
         if (!gc.modifierConstraint.empty()) continue;
         for (const auto& item : gc.items) {
+            // fix #9209 (§14.2 *A type parameter as the type argument* case 1
+            // and *Interface conformance* rule 6, v0.361): the TYPE bound of
+            // the inner parameter is DECIDED AT THIS SITE, by the argument
+            // parameter's own declared constraints — so there is nothing to
+            // defer for it. The deferred obligation (discharged against the
+            // enclosing type's instantiation sites) cannot decide it: it
+            // reads the bound UNSUBSTITUTED, so a naming whose bound is
+            // stated over the enclosing type's own parameters was either
+            // refused for the wrong reason (the bound's type argument open) or
+            // — when the enclosing type is never instantiated — never
+            // examined at all, which is the silent acceptance #9209 reports.
+            //
+            // `skipTypeItems` is set when `decideOpenParamTypeBound` reached
+            // a verdict for the type bound (either admitted — the parameter's
+            // own constraints guarantee it at EVERY substitution — or refused,
+            // with the §14.2 diagnostic reported at the naming site).
+            if (skipTypeItems && item.kind == "type") continue;
             // fix #5998: decided at this naming site by `P`'s own constraints
             // (§14.2 L2391), not at `P`'s instantiation sites: a declaration
             // that is never instantiated (`class Keep<W>` with `Box<W>` and

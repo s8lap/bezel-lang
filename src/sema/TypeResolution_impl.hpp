@@ -2267,10 +2267,66 @@ private:
     // resolved. `innerParam` is the inner generic's parameter the argument
     // binds (its constraints, looked up in `innerDecl`'s `where` clauses, are
     // the obligations); `innerSite` is the inner `Named<...>` AST node.
+    //
+    // fix #9209 (§14.2 *A type parameter as the type argument* case 1, v0.361):
+    // `skipTypeItems` is true when the TYPE bound of the inner parameter was
+    // already DECIDED at this site (by the argument parameter's own declared
+    // constraints — see `decideOpenParamTypeBound`), so the deferred
+    // obligation would be redundant: the parameter's own constraints decide
+    // the bound at EVERY substitution, which is strictly stronger than the
+    // instantiation-site discharge this list performs.
     void recordDeferredNested(const ast::Type& argAst,
                               const GenericParamSymbol& innerParam,
                               const ast::TypeDecl& innerDecl,
-                              const ast::Type& innerSite);
+                              const ast::Type& innerSite,
+                              bool skipTypeItems = false);
+
+    // fix #9209 (§14.2 *A type parameter as the type argument* case 1 and
+    // *Interface conformance* rule 6, v0.361): the constraint a naming states
+    // for an OPEN type parameter is decided AT THAT SITE, by the parameter's
+    // OWN declared constraints — not by the enclosing type's instantiation
+    // sites. §14.2 case 1: "The argument is a type parameter `P` ... the
+    // constraint is decided at that site, by `P`'s own constraints. `P`
+    // satisfies the constraint exactly when its constraints guarantee it at
+    // every substitution they admit, as a matter of language rule".
+    //
+    // `decideOpenParamTypeBound` performs that decision for the TYPE bound of
+    // the inner parameter and REPORTS the §14.2 refusal when the argument
+    // parameter's declared bounds do not imply it. It answers false when the
+    // question is not decidable here (a method-level parameter binds at the
+    // call site; a bound that cannot be resolved at this site; the self-bound
+    // `where T: IComparable<T>`, whose guarantee is a different question) —
+    // the deferred path then decides, as before.
+    bool decideOpenParamTypeBound(const ast::Type& t, TypeSymbol* tsym,
+                                  std::size_t pi,
+                                  const GenericParamSymbol& gp,
+                                  const ast::Type& argAst,
+                                  const std::vector<TypeRef*>& argRefs,
+                                  Scope* scope);
+
+    // fix #9209 (§14.2 *A type parameter as the type argument* case 1,
+    // v0.361): the RE-ENTRANCY guard for `decideOpenParamTypeBound`.
+    //
+    // Resolving the bound AST re-enters the resolver: the bound may NAME a
+    // generic whose own parameter is constrained by that same bound — the
+    // stdlib's `where T: INumber<T>` recurrence, spelled by a user as
+    // `interface IZ<T> where T: IZ<T>` — and resolving THAT naming runs this
+    // check again. Without the guard the two calls recurse until the stack
+    // overflows. The inner call decides nothing (the guard answers "not
+    // decidable here"), and the outer one then reads the bound's own shape —
+    // the self bound, which this check does not decide.
+    bool inOpenParamTypeBound_ = false;
+
+    // fix #9209 (§14.2 *Interface conformance* rule 6, v0.361): does the type
+    // parameter `p`'s OWN declared constraint set GUARANTEE the type bound
+    // `required`? Rule 6: "T is a type parameter whose constraints guarantee
+    // conformance to I: a type-bound constraint naming I or an interface
+    // extending I, or a class bound naming a class that conforms to I under
+    // rule 1, directly or through a `where T: U` chain." `depth` bounds the
+    // `where T: U` chain walk (a cyclic chain decides nothing).
+    bool outerParamGuaranteesTypeBound(const GenericParamSymbol& p,
+                                        const TypeRef* required, Scope* scope,
+                                        int depth = 0);
 
     // §14.2: final join — for every deferred inner obligation, re-check it
     // against each concrete binding the outer type's instantiation sites
