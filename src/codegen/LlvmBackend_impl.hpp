@@ -578,6 +578,23 @@ inline bool methodReturnsBareTypeParam(const sema::SemaContext& ctx,
     return false;
 }
 
+// fix #9912 (§14.1 / §28.9 / §27.5, v0.361): a GENERIC method whose declared
+// result is a plain scalar primitive (not `string`, not `Object`, not a type
+// parameter), so the result can neither alias nor embed a `string` argument.
+// Read from the resolved signature, local methods only (an imported body is
+// never reconstructed, so the answer is false there, fail-closed).
+inline bool genericMethodReturnsScalarPrimitive(const sema::SemaContext& ctx,
+                                                const sema::MethodSymbol* ms) {
+    if (!ms || ms->genericParams.empty() || ctx.isImported(ms)) return false;
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md || !md->returnType || md->returnOwned) return false;
+    const sema::TypeRef* rt = ctx.resolvedType(*md->returnType);
+    return rt && rt->kind == sema::TypeRef::Kind::Primitive && !rt->nullable &&
+           rt->primitive != sema::PrimitiveType::String &&
+           rt->primitive != sema::PrimitiveType::Object &&
+           rt->primitive != sema::PrimitiveType::None;
+}
+
 inline bool calleeReturnMayAliasStringArgUnretained(
         const sema::SemaContext& ctx, const sema::MethodSymbol* ms) {
     if (!ms) return false;

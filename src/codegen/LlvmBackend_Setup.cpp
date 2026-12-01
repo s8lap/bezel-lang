@@ -35653,10 +35653,14 @@ static const sema::MethodSymbol* plainBorrowAnalysisCallee(
     if (!callee) return nullptr;
     auto* ms = dynamic_cast<const sema::MethodSymbol*>(
         ctx.exprSymbol(*callee));
+    // fix #9912 (§14.1 / §28.9 / §27.5, v0.361): the walker also admits a
+    // generic method with a scalar-primitive result; it then restricts the
+    // admission to formals declared as a concrete `string` (walkCallArgs).
     if (ms && (ms->isOperator || ms->extensionDecl ||
                (!ms->genericParams.empty() &&
                 !(admitBareTypeParamReturn &&
-                  methodReturnsBareTypeParam(ctx, ms))) ||
+                  (methodReturnsBareTypeParam(ctx, ms) ||
+                   genericMethodReturnsScalarPrimitive(ctx, ms)))) ||
                (ms->decl == nullptr && !ctx.isImported(ms))))
         return nullptr;
     return ms;
@@ -39123,6 +39127,22 @@ struct StringEscapeWalker {
                 }
             }
         }
+        // fix #9912 (§14.1 / §28.9 / §27.5, v0.361): a scalar-result generic
+        // callee is admitted (plainBorrowAnalysisCallee) for a concrete
+        // `string` formal only; a `T` formal's store discipline is not
+        // asserted. A non-generic callee, and the bare-`T`-result admission
+        // of #5300, are unchanged.
+        auto genericFormalAdmitted = [&](std::size_t fi) {
+            if (!ms || ms->genericParams.empty() ||
+                methodReturnsBareTypeParam(ctx, ms))
+                return true;
+            const sema::TypeRef* ft = sema::formalParamResolvedType(*ms, fi);
+            if (!ft)
+                if (const ast::Type* dt = sema::formalParamDeclType(*ms, fi))
+                    ft = ctx.resolvedType(*dt);
+            return ft && ft->kind == sema::TypeRef::Kind::Primitive &&
+                   ft->primitive == sema::PrimitiveType::String;
+        };
         for (size_t i = 0; i < args.size(); ++i) {
             const ast::CallArgument& a = args[i];
             bool safeArg = false;
@@ -39181,7 +39201,8 @@ struct StringEscapeWalker {
                  isTargetThroughAsString(a.value.get()))) {
                 auto* ps =
                     dynamic_cast<sema::ParameterSymbol*>(ms->params[i]);
-                if (ps && ps->modifier.empty()) {
+                const bool genericFormalOk = genericFormalAdmitted(i);
+                if (ps && ps->modifier.empty() && genericFormalOk) {
                     if (stringReleaseMode &&
                         formalIsObjectOrInterface(ms, i))
                         safeArg = objectFormalNonEscaping &&
@@ -39243,7 +39264,8 @@ struct StringEscapeWalker {
             // safe direction: leak, not UAF.
             if (recordFieldReleaseMode && paramNonEscaping && ms &&
                 a.modifier.empty() && a.name.empty() && a.value &&
-                i < ms->params.size() && isTargetIdent(a.value.get())) {
+                i < ms->params.size() && isTargetIdent(a.value.get()) &&
+                genericFormalAdmitted(i)) {
                 auto* ps =
                     dynamic_cast<sema::ParameterSymbol*>(ms->params[i]);
                 if (ps && ps->modifier.empty() && ms->decl) {
@@ -39380,7 +39402,13 @@ struct StringEscapeWalker {
             // analysis — whose armed release is exactly what was missing —
             // gains the closure spelling, and its escape exclusion remains a
             // leak-over-UAF fallback for every other shape.
-            if (!safeArg && stringReleaseMode && ms == nullptr && !xd &&
+            // fix #9912: a scalar-result generic callee admitted above for its
+            // concrete `string` formals only keeps this function-typed-callee
+            // arm for every other formal, as when it was not admitted.
+            if (!safeArg && stringReleaseMode &&
+                (ms == nullptr ||
+                 (!ms->genericParams.empty() && !genericFormalAdmitted(i))) &&
+                !xd &&
                 !calleeReturnMayAliasArgUnretained &&
                 a.modifier.empty() && a.name.empty() && callee) {
                 const sema::TypeRef* ct = ctx.exprType(*callee);
