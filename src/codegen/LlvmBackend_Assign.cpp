@@ -17930,6 +17930,106 @@ bool Emitter::enumeratorRootCallees(const sema::TypeSymbol* root,
     return cur.fn != nullptr;
 }
 
+// fix #9810 (spec §14.1, v0.360): a method with no body to specialize.
+bool Emitter::isDispatchedUserMethod(const sema::MethodSymbol* ms) {
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms ? ms->decl : nullptr);
+    if (!md) return true;  // imported: no AST body to specialize
+    for (auto mod : md->modifiers)
+        if (mod == "virtual" || mod == "override" || mod == "abstract")
+            return true;
+    return false;
+}
+
+// fix #9810 / #9838 (spec §14.1, §29.2, stdlib §5, v0.360): the bindings the
+// source's `GetEnumerator` runs under at the instantiation `srcTy` names;
+// inactive when `srcTy` is absent, is not the source class, or names an
+// argument that is still an open type parameter.
+Emitter::EnumInstSubst Emitter::enumSourceInstSubst(
+    const sema::TypeSymbol* srcTs, const sema::TypeRef* srcTy,
+    sema::MethodSymbol* getEnumSym) {
+    EnumInstSubst srcInst;
+    if (srcTy && srcTy->kind == sema::TypeRef::Kind::Named &&
+        srcTy->declaration == srcTs && getEnumSym->parent &&
+        !getEnumSym->parent->genericParams.empty() &&
+        !isDispatchedUserMethod(getEnumSym) && !ctx_.isImported(srcTs)) {
+        EnumInstSubst is;
+        bool ok = true;
+        if (getEnumSym->parent == srcTs) {
+            const std::vector<std::string_view> names =
+                sema::genericParamNames(srcTs);
+            if (names.size() == srcTy->genericArgs.size()) {
+                for (std::size_t gi = 0; gi < names.size() && ok; ++gi) {
+                    const sema::TypeRef* a = substituteTypeRefLocal(
+                        srcTy->genericArgs[gi], genericSubstSemaTy_);
+                    // An argument still naming an open type parameter is not
+                    // an instantiation this wrapper can prove.
+                    if (!a || (a->kind == sema::TypeRef::Kind::Named &&
+                               !a->declaration && a->genericArgs.empty() &&
+                               !a->astNode && a->importedName.empty()))
+                        ok = false;
+                    llvm::Type* lt = ok ? lowerTypeRef(a) : nullptr;
+                    if (!lt) ok = false;
+                    if (ok) {
+                        is.ll[names[gi]] = lt;
+                        is.sm[names[gi]] = a;
+                        is.key += typeRefIdentityKey(a) + ",";
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        } else {
+            // `GetEnumerator` is inherited from a generic ancestor.
+            ok = computeAncestorGenericSubst(srcTy, getEnumSym->parent, is.ll,
+                                             is.sm);
+            if (ok) {
+                std::vector<std::string_view> names;
+                for (auto& [n, t] : is.sm) names.push_back(n);
+                std::sort(names.begin(), names.end());
+                for (auto n : names) is.key += typeRefIdentityKey(is.sm[n]) + ",";
+            }
+        }
+        if (ok && is.active()) srcInst = std::move(is);
+    }
+    return srcInst;
+}
+
+// fix #9810 / #9838: the bindings the enumerator class's `MoveNext` /
+// `Current` run under. `elemArg` is the element type the consumer drives
+// (the `IEnumerable<E>`'s `E`, in the source's own terms).
+Emitter::EnumInstSubst Emitter::enumEnumeratorInstSubst(
+    const sema::TypeSymbol* enumTs, const sema::TypeSymbol* srcTs,
+    const EnumInstSubst& srcInst, const sema::TypeRef* elemArg) {
+    if (enumTs == srcTs) return srcInst;
+    // The enumerator class's own parameters are pinned by its
+    // `IEnumerator<X>` base (X a bare parameter) against the
+    // element type the consumer drives (spec §14.1).
+    const std::vector<std::string_view> names = sema::genericParamNames(enumTs);
+    EnumInstSubst is;
+    if (elemArg && names.size() == 1) {
+        for (const sema::TypeRef* b : sema::nonSymbolBaseRefsOf(enumTs)) {
+            if (!b || b->kind != sema::TypeRef::Kind::Named ||
+                b->declaration || b->genericArgs.size() != 1 ||
+                sema::namedTypeSimpleName(b) != "IEnumerator")
+                continue;
+            const sema::TypeRef* x = b->genericArgs[0];
+            if (!x || x->kind != sema::TypeRef::Kind::Named ||
+                x->declaration || !x->genericArgs.empty() ||
+                sema::namedTypeSimpleName(x) != names[0])
+                continue;
+            const sema::TypeRef* a =
+                substituteTypeRefLocal(elemArg, genericSubstSemaTy_);
+            llvm::Type* lt = a ? lowerTypeRef(a) : nullptr;
+            if (!lt) break;
+            is.ll[names[0]] = lt;
+            is.sm[names[0]] = a;
+            is.key = typeRefIdentityKey(a) + ",";
+            break;
+        }
+    }
+    return is;
+}
+
 // fix #9907 (spec §14.1, §14.2, stdlib §5, v0.360): the arm of one
 // instantiation. A generic class named at concrete arguments carries its
 // per-instantiation descriptor (`instanceDescriptorFor`, the address `new
@@ -18461,12 +18561,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // (`buildSpecializedMethodFn`, and `buildSpecializedAccessorFn` for the
     // `Current` property) — and the wrapper's generated functions are keyed by
     // the instantiation so `Gen<int>` and `Gen<string>` never share one.
-    struct InstSubst {
-        std::unordered_map<std::string_view, llvm::Type*> ll;
-        std::unordered_map<std::string_view, const sema::TypeRef*> sm;
-        std::string key;
-        bool active() const { return !ll.empty(); }
-    };
+    using InstSubst = EnumInstSubst;
     auto withSubst = [&](const InstSubst& is, const std::function<void()>& fn) {
         auto savedLl = genericSubst_;
         auto savedSm = genericSubstSemaTy_;
@@ -18477,100 +18572,22 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         genericSubstSemaTy_ = std::move(savedSm);
     };
     auto isDispatchedMethod = [](const sema::MethodSymbol* ms) {
-        auto* md = dynamic_cast<const ast::MethodDecl*>(ms ? ms->decl : nullptr);
-        if (!md) return true;  // imported: no AST body to specialize
-        for (auto mod : md->modifiers)
-            if (mod == "virtual" || mod == "override" || mod == "abstract")
-                return true;
-        return false;
+        return isDispatchedUserMethod(ms);
     };
-    InstSubst srcInst, enumInst;
-    if (srcTy && srcTy->kind == sema::TypeRef::Kind::Named &&
-        srcTy->declaration == srcTs && getEnumSym->parent &&
-        !getEnumSym->parent->genericParams.empty() &&
-        !isDispatchedMethod(getEnumSym) && !ctx_.isImported(srcTs)) {
-        InstSubst is;
-        bool ok = true;
-        if (getEnumSym->parent == srcTs) {
-            const std::vector<std::string_view> names =
-                sema::genericParamNames(srcTs);
-            if (names.size() == srcTy->genericArgs.size()) {
-                for (std::size_t gi = 0; gi < names.size() && ok; ++gi) {
-                    const sema::TypeRef* a = substituteTypeRefLocal(
-                        srcTy->genericArgs[gi], genericSubstSemaTy_);
-                    // An argument still naming an open type parameter is not
-                    // an instantiation this wrapper can prove.
-                    if (!a || (a->kind == sema::TypeRef::Kind::Named &&
-                               !a->declaration && a->genericArgs.empty() &&
-                               !a->astNode && a->importedName.empty()))
-                        ok = false;
-                    llvm::Type* lt = ok ? lowerTypeRef(a) : nullptr;
-                    if (!lt) ok = false;
-                    if (ok) {
-                        is.ll[names[gi]] = lt;
-                        is.sm[names[gi]] = a;
-                        is.key += typeRefIdentityKey(a) + ",";
-                    }
-                }
-            } else {
-                ok = false;
-            }
-        } else {
-            // `GetEnumerator` is inherited from a generic ancestor.
-            ok = computeAncestorGenericSubst(srcTy, getEnumSym->parent, is.ll,
-                                             is.sm);
-            if (ok) {
-                std::vector<std::string_view> names;
-                for (auto& [n, t] : is.sm) names.push_back(n);
-                std::sort(names.begin(), names.end());
-                for (auto n : names) is.key += typeRefIdentityKey(is.sm[n]) + ",";
-            }
-        }
-        if (ok && is.active()) srcInst = std::move(is);
-    }
+    InstSubst srcInst = enumSourceInstSubst(srcTs, srcTy, getEnumSym);
     // fix #9844: a GENERIC source whose GetEnumerator stays the ERASED
     // template (no instantiation named by the caller) hands out an erased
     // enumerator object, so MoveNext/Current must stay erased too; mixing a
     // specialized pair with it read the wrong layout (v0.360, spec §14.1).
     const bool srcErasedGeneric =
         srcTs && !srcInst.active() && !sema::genericParamNames(srcTs).empty();
+    InstSubst enumInst;
     if (enumTs && !enumTs->genericParams.empty() && !ctx_.isImported(enumTs) &&
         !srcErasedGeneric) {
-        if (enumTs == srcTs) {
-            enumInst = srcInst;
-        } else {
-            // The enumerator class's own parameters are pinned by its
-            // `IEnumerator<X>` base (X a bare parameter) against the
-            // element type the consumer drives (spec §14.1).
-            const sema::TypeRef* elemArg =
-                (iEnumTy && !iEnumTy->genericArgs.empty())
-                    ? iEnumTy->genericArgs[0] : nullptr;
-            const std::vector<std::string_view> names =
-                sema::genericParamNames(enumTs);
-            InstSubst is;
-            if (elemArg && names.size() == 1) {
-                for (const sema::TypeRef* b : sema::nonSymbolBaseRefsOf(enumTs)) {
-                    if (!b || b->kind != sema::TypeRef::Kind::Named ||
-                        b->declaration || b->genericArgs.size() != 1 ||
-                        sema::namedTypeSimpleName(b) != "IEnumerator")
-                        continue;
-                    const sema::TypeRef* x = b->genericArgs[0];
-                    if (!x || x->kind != sema::TypeRef::Kind::Named ||
-                        x->declaration || !x->genericArgs.empty() ||
-                        sema::namedTypeSimpleName(x) != names[0])
-                        continue;
-                    const sema::TypeRef* a =
-                        substituteTypeRefLocal(elemArg, genericSubstSemaTy_);
-                    llvm::Type* lt = a ? lowerTypeRef(a) : nullptr;
-                    if (!lt) break;
-                    is.ll[names[0]] = lt;
-                    is.sm[names[0]] = a;
-                    is.key = typeRefIdentityKey(a) + ",";
-                    break;
-                }
-            }
-            if (is.active()) enumInst = std::move(is);
-        }
+        const sema::TypeRef* elemArg =
+            (iEnumTy && !iEnumTy->genericArgs.empty())
+                ? iEnumTy->genericArgs[0] : nullptr;
+        enumInst = enumEnumeratorInstSubst(enumTs, srcTs, srcInst, elemArg);
     }
 
     // 3. Find MoveNext, Current, and Dispose on the enumerator class.

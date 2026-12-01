@@ -14561,13 +14561,93 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     }
     const bool mcSwitch = !mcArmSyms.empty() || mcChecked;
 
+    // fix #9838 (spec §14.1, §29.2, stdlib §4.12, v0.360): a for-in over a
+    // user generic `Gen<string>: IEnumerable<string>` drives `GetEnumerator`,
+    // and the enumerator class's `MoveNext` / `Current`, AT the source's
+    // instantiation (the one path `wrapUserClassAsIEnumerable` takes for the
+    // §5 operators, #9810), not through the erased `T -> i32` template (which
+    // read the string slot as an int and printed `0`). Only when the whole
+    // trio can be built at the instantiation; otherwise the erased trio is
+    // kept, so a specialized and an erased member never meet on one object.
+    llvm::Function *specGetEnum = nullptr, *specMoveNext = nullptr,
+                   *specCurrent = nullptr;
+    if (!mcSwitch && enumTs && !ctx_.isImported(enumTs)) {
+        EnumInstSubst fSrcInst = enumSourceInstSubst(ts, iterTy, getEnumSym);
+        const bool enumGeneric = !enumTs->genericParams.empty();
+        EnumInstSubst fEnumInst;
+        if (fSrcInst.active() && enumGeneric) {
+            const sema::TypeRef* elemArg =
+                !enumTyRef->genericArgs.empty() ? enumTyRef->genericArgs[0]
+                                                : nullptr;
+            auto savedSm = genericSubstSemaTy_;
+            genericSubstSemaTy_ = fSrcInst.sm;
+            fEnumInst = enumEnumeratorInstSubst(enumTs, ts, fSrcInst, elemArg);
+            genericSubstSemaTy_ = std::move(savedSm);
+        }
+        auto underSubst = [&](const EnumInstSubst& is,
+                              const std::function<void()>& fn) {
+            auto savedLl = genericSubst_;
+            auto savedSm = genericSubstSemaTy_;
+            genericSubst_ = is.ll;
+            genericSubstSemaTy_ = is.sm;
+            fn();
+            genericSubst_ = std::move(savedLl);
+            genericSubstSemaTy_ = std::move(savedSm);
+        };
+        if (fSrcInst.active() && (!enumGeneric || fEnumInst.active())) {
+            llvm::Function *ge = nullptr, *mn = nullptr, *cur = nullptr;
+            CallableInfo geCi;
+            if (callableInfo(getEnumSym, geCi))
+                underSubst(fSrcInst, [&] {
+                    ge = buildSpecializedMethodFn(getEnumSym, geCi, {ptrTy()});
+                });
+            bool ok = ge != nullptr;
+            if (ok && enumGeneric) {
+                CallableInfo mnCi;
+                if (!isDispatchedUserMethod(moveNextSym) &&
+                    callableInfo(moveNextSym, mnCi))
+                    underSubst(fEnumInst, [&] {
+                        mn = buildSpecializedMethodFn(moveNextSym, mnCi,
+                                                      {ptrTy()});
+                    });
+                if (currentSym) {
+                    CallableInfo curCi;
+                    if (!isDispatchedUserMethod(currentSym) &&
+                        callableInfo(currentSym, curCi))
+                        underSubst(fEnumInst, [&] {
+                            cur = buildSpecializedMethodFn(currentSym, curCi,
+                                                           {ptrTy()});
+                        });
+                } else if (currentPropSym) {
+                    underSubst(fEnumInst, [&] {
+                        cur = buildSpecializedAccessorFn(
+                            enumTs, currentPropSym, /*isSet=*/false);
+                    });
+                }
+                ok = mn && cur;
+            }
+            if (ok) {
+                specGetEnum = ge;
+                specMoveNext = mn;
+                specCurrent = cur;
+            }
+        }
+    }
+
     // Evaluate the iterable to get the source object pointer.
     llvm::Value* srcPtr = lowerExpr(*fs.iterable);
     if (!srcPtr) return false;
 
     // Call GetEnumerator() → enumerator object (ptr).
     std::vector<llvm::Value*> geArgs = {srcPtr};
-    llvm::Value* enumPtr = emitMethodCall(getEnumSym, geArgs, false);
+    llvm::Value* enumPtr = nullptr;
+    if (specGetEnum) {
+        enumPtr = builder_.CreateCall(specGetEnum->getFunctionType(),
+                                      specGetEnum, geArgs);
+        emitPendingCheck();
+    } else {
+        enumPtr = emitMethodCall(getEnumSym, geArgs, false);
+    }
     if (!enumPtr) return false;
 
     // Store the enumerator in a slot so it can be disposed at loop exit.
@@ -14883,6 +14963,11 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         if (ga != ptrTy()) elemTy = ga;
     }
 
+    // fix #9838: `Current` built at the source's instantiation yields the
+    // instantiated element (`string` -> ptr), not the template's `T -> i32`.
+    if (specCurrent && !specCurrent->getReturnType()->isVoidTy())
+        elemTy = specCurrent->getReturnType();
+
     // Loop variable slot — the body sees `x` here.
     auto* varSlot = entryAlloca(elemTy);
     locals_[&fs] = varSlot;
@@ -15015,7 +15100,14 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> directIn;
         auto emitDirectMoveNext = [&](sema::MethodSymbol* mn) {
             std::vector<llvm::Value*> mnArgs2 = {enumObj};
-            llvm::Value* directMoved = emitMethodCall(mn, mnArgs2, false);
+            llvm::Value* directMoved = nullptr;
+            if (specMoveNext) {  // fix #9838: at the source's instantiation
+                directMoved = builder_.CreateCall(
+                    specMoveNext->getFunctionType(), specMoveNext, mnArgs2);
+                emitPendingCheck();
+            } else {
+                directMoved = emitMethodCall(mn, mnArgs2, false);
+            }
             if (!directMoved) directMoved = builder_.getFalse();
             if (directMoved->getType() != i1())
                 directMoved = builder_.CreateTrunc(directMoved, i1());
@@ -15078,7 +15170,14 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         moved = movedPhi;
     } else {
         std::vector<llvm::Value*> mnArgs = {enumObj};
-        moved = emitMethodCall(moveNextSym, mnArgs, false);
+        if (specMoveNext) {  // fix #9838: at the source's instantiation
+            moved = builder_.CreateCall(specMoveNext->getFunctionType(),
+                                        specMoveNext, mnArgs);
+            emitPendingCheck();
+            if (moved->getType() != i1()) moved = builder_.CreateTrunc(moved, i1());
+        } else {
+            moved = emitMethodCall(moveNextSym, mnArgs, false);
+        }
         if (!moved) {
             // If MoveNext can't be resolved via vtable, fall back to false.
             moved = builder_.getFalse();
@@ -15097,7 +15196,12 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         // that still takes it.
         auto emitDirectCurrent = [&](llvm::Value* enumObj2) -> llvm::Value* {
         llvm::Value* curVal = nullptr;
-        if (currentSym) {
+        if (specCurrent) {
+            // fix #9838: `Current` at the source's instantiation.
+            curVal = builder_.CreateCall(specCurrent->getFunctionType(),
+                                         specCurrent, {enumObj2});
+            emitPendingCheck();
+        } else if (currentSym) {
             // Method-form Current.
             std::vector<llvm::Value*> curArgs = {enumObj2};
             curVal = emitMethodCall(currentSym, curArgs, false);

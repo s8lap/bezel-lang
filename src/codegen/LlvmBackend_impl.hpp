@@ -16147,6 +16147,29 @@ private:
                                             bool ownsSrc = false,
                                             const sema::TypeRef* srcTy = nullptr);
 
+    // fix #9810 / #9838 (spec §14.1, §29.2, stdlib §5, v0.360): the bindings a
+    // user generic source's `GetEnumerator`, and its enumerator class's
+    // `MoveNext` / `Current`, run under at the source's instantiation. Shared
+    // by `wrapUserClassAsIEnumerable` and the `for`-in lowering, so both drive
+    // one instantiation-driven path. `active()` is false when no instantiation
+    // can be proven (the erased template path stays).
+    struct EnumInstSubst {
+        std::unordered_map<std::string_view, llvm::Type*> ll;
+        std::unordered_map<std::string_view, const sema::TypeRef*> sm;
+        std::string key;
+        bool active() const { return !ll.empty(); }
+    };
+    // A dispatched (`virtual` / `override` / `abstract`) or imported method
+    // has no body to specialize.
+    static bool isDispatchedUserMethod(const sema::MethodSymbol* ms);
+    EnumInstSubst enumSourceInstSubst(const sema::TypeSymbol* srcTs,
+                                      const sema::TypeRef* srcTy,
+                                      sema::MethodSymbol* getEnumSym);
+    EnumInstSubst enumEnumeratorInstSubst(const sema::TypeSymbol* enumTs,
+                                          const sema::TypeSymbol* srcTs,
+                                          const EnumInstSubst& srcInst,
+                                          const sema::TypeRef* elemArg);
+
     // fix #9841 (stdlib §5, §29.11, v0.360): the enumerator class a user
     // source's `GetEnumerator` returns, read from its return expressions'
     // static types; null when none names a class `isEnumerator` accepts.
