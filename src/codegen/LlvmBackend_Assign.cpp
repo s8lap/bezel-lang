@@ -17730,6 +17730,58 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     // class stays out, exactly as before).
     auto currentTy = [&](const sema::TypeSymbol* c) -> llvm::Type* {
         if (sema::MethodSymbol* ms = findMethodByName(c, "Current")) {
+            // fix #10005 (spec §14.1, §14.2, §29.2, v0.361): the METHOD
+            // spelling of a `Current` DECLARED ON A GENERIC ANCESTOR
+            // (`AbsG<T>` declares `Current(): T`) is read at the bindings THIS
+            // class fixes for that ancestor (`Mid: AbsG<long>` fixes
+            // `T := long`) -- the same closed-ancestor binding #9997 gave the
+            // PROPERTY spelling right above. Read off the ERASED template the
+            // method's return type is the `i32` placeholder (`T -> i32`), so it
+            // never matched the element type (`long` -> i64): the class was
+            // neither an arm nor a root of the checked enumerator set, and the
+            // object was driven through the erased template's own members --
+            // the erased LAYOUT as well as the erased width, so the element
+            // read as `0` with exit 0 and no diagnostic (MEASURED on #10005's
+            // repro: the erased `MoveNext` wrote its counter over the
+            // specialized `_t` slot and the erased `Current` read padding).
+            // The type is read under the SAME ancestor substitution the
+            // specialized member is built under
+            // (`accessorAncestorGenericSubst`), so the admission test and the
+            // callee agree. A chain the substitution cannot prove keeps the
+            // erased type (the class stays out, exactly as before), and so
+            // does a GENERIC class (one descriptor per instantiation; its own
+            // parameters are not fixed by its base clause -- #9997's reading,
+            // unchanged).
+            //
+            // A member the enumerator drives through the object's VTABLE SLOT
+            // (`vtableSlot_`) keeps the erased read, because the SLOT holds
+            // the erased template: the slot of a non-generic class over a
+            // generic base is filled with the ancestor's erased member (the
+            // METHOD twin of #6377's vtable-accessor repair, which repairs the
+            // ACCESSOR slots only). Reading the closed binding here while the
+            // callee reads the slot would break the agreement the whole
+            // admission test rests on -- the class would be admitted and then
+            // driven through the erased member. So this arm and the callee
+            // agree on the erased read, and the class stays out exactly as
+            // before (a separate defect, filed as its own issue).
+            if (ms->parent && !ms->parent->genericParams.empty() &&
+                c->genericParams.empty() && !vtableSlot_.count(ms)) {
+                CallableInfo ci;
+                if (callableInfo(ms, ci) && ci.returnType) {
+                    std::unordered_map<std::string_view, llvm::Type*> ll;
+                    std::unordered_map<std::string_view, const sema::TypeRef*> sm;
+                    if (accessorAncestorGenericSubst(c, ll, sm)) {
+                        auto savedLl = genericSubst_;
+                        auto savedSm = genericSubstSemaTy_;
+                        genericSubst_ = ll;
+                        genericSubstSemaTy_ = sm;
+                        llvm::Type* t = lowerType(ci.returnType);
+                        genericSubst_ = std::move(savedLl);
+                        genericSubstSemaTy_ = std::move(savedSm);
+                        if (t) return t;
+                    }
+                }
+            }
             auto it = methodFns_.find(ms);
             return it != methodFns_.end() ? it->second->getReturnType() : nullptr;
         }
