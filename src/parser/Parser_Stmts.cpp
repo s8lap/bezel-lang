@@ -117,7 +117,18 @@ ast::CaseArm Parser::parseCaseStmtArm(bool scrutineeLess) {
         // Statement-only keywords → parse as statement (form 2). The
         // statement consumes its own `;`, leaving `,` or `end` for the
         // outer case-arm loop.
+        //
+        // #9958 (§19.2, A.7 ArmBody): the statement's terminating `;` ends
+        // the ARM BODY, and the arm separator `,` follows. A missing `;` is
+        // therefore a mistake AT THE ARM, but the statement parsers report it
+        // at the token that FOLLOWS the statement — for the LAST arm that is
+        // the construct's `end` (MEASURED: the #9958 repro reported 8:5 for a
+        // mistake at 7:12). The anchor makes the statement's own missing-`;`
+        // report land on the arm instead; see reportMissingStmtSemicolon.
+        armBodyAnchor_ = current_.location;
+        armBodyDepth_ = stmtDepth_ + 1;
         auto s = parseStatement();
+        armBodyDepth_ = -1;
         if (s) arm.stmts.push_back(std::move(s));
     } else {
         // Identifier-led body (forms 2/3): parse the leading expression, then —
@@ -223,7 +234,12 @@ std::unique_ptr<ast::Stmt> Parser::parseCaseStmt() {
 
 std::unique_ptr<ast::Stmt> Parser::parseStatement() {
     SourceLocation start = current_.location;
-    return stampSpan(parseStatementImpl(), start, current_.location);
+    // #9958: the statement-nesting depth, so that the arm-body anchor applies
+    // to the arm body's OWN missing-`;` and not to a nested statement's.
+    ++stmtDepth_;
+    auto s = stampSpan(parseStatementImpl(), start, current_.location);
+    --stmtDepth_;
+    return s;
 }
 
 std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
@@ -414,8 +430,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
             // lambda spelling parses its head as a parenthesized expression
             // and trips here on the `=>`; name the migration instead.
             if (!checkRetiredExprSpelling() || !consumePunctuator(";"))
-                diagnostics_.report(Severity::Error, current_.location,
-                                    "expected ';' after local declaration");
+                reportMissingStmtSemicolon("expected ';' after local declaration");
         }
         return std::unique_ptr<ast::Stmt>(decl.release());
     }
@@ -498,8 +513,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
         }
         consumeOptionalEndKeyword("if"); // §1.6 / v0.170 (#1374)
         if (!consumePunctuator(";")) {
-            diagnostics_.report(Severity::Error, current_.location,
-                                "expected ';' after 'end' of 'if'");
+            reportMissingStmtSemicolon("expected ';' after 'end' of 'if'");
         }
         return std::unique_ptr<ast::Stmt>(stmt.release());
     }
@@ -533,8 +547,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
         // applies only to unlabeled loops.
         consumeOptionalLoopEndLabel("while", loopLabel);
         if (!consumePunctuator(";")) {
-            diagnostics_.report(Severity::Error, current_.location,
-                                "expected ';' after 'end' of 'while'");
+            reportMissingStmtSemicolon("expected ';' after 'end' of 'while'");
         }
         return std::unique_ptr<ast::Stmt>(stmt.release());
     }
@@ -686,7 +699,15 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                     isKeyword("continue") || isKeyword("using")  ||
                     isKeyword("await")) {
                     // Statement-leading: delegate to parseStatement() as before.
+                    //
+                    // #9958 (§19.2, A.7 ArmBody): the catch arm admits the same
+                    // Statement arm-body form, so the statement's terminating
+                    // `;` ends the ARM BODY here too — a missing `;` is a
+                    // mistake at the arm, not at the token that follows.
+                    armBodyAnchor_ = current_.location;
+                    armBodyDepth_ = stmtDepth_ + 1;
                     arm.body = parseStatement();
+                    armBodyDepth_ = -1;
                 } else if (atDiscard()) {
                     // §17.13 / A.6 (v0.244): `_ := e;` in a catch-arm body.
                     // The discard is committed on its leading token, so it can
@@ -823,8 +844,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                                 "`catch` or `finally` must be present (§31.2)");
         }
         if (!consumePunctuator(";")) {
-            diagnostics_.report(Severity::Error, current_.location,
-                                "expected ';' after 'end' of 'try'");
+            reportMissingStmtSemicolon("expected ';' after 'end' of 'try'");
         }
         return std::unique_ptr<ast::Stmt>(stmt.release());
     }
@@ -923,8 +943,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
         // `end;`); `end for;` applies only to unlabeled loops.
         consumeOptionalLoopEndLabel("for", loopLabel);
         if (!consumePunctuator(";")) {
-            diagnostics_.report(Severity::Error, current_.location,
-                                "expected ';' after 'end' of 'for'");
+            reportMissingStmtSemicolon("expected ';' after 'end' of 'for'");
         }
         return std::unique_ptr<ast::Stmt>(stmt.release());
     }
@@ -964,8 +983,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
             advance();
         }
         if (!consumePunctuator(";")) {
-            diagnostics_.report(Severity::Error, current_.location,
-                                "expected ';' after 'break'");
+            reportMissingStmtSemicolon("expected ';' after 'break'");
         }
         return std::unique_ptr<ast::Stmt>(stmt.release());
     }
@@ -976,8 +994,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
             advance();
         }
         if (!consumePunctuator(";")) {
-            diagnostics_.report(Severity::Error, current_.location,
-                                "expected ';' after 'continue'");
+            reportMissingStmtSemicolon("expected ';' after 'continue'");
         }
         return std::unique_ptr<ast::Stmt>(stmt.release());
     }
@@ -996,8 +1013,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                 "expected 'return' or 'break' after 'yield'");
         }
         if (!consumePunctuator(";")) {
-            diagnostics_.report(Severity::Error, current_.location,
-                                "expected ';' after yield statement");
+            reportMissingStmtSemicolon("expected ';' after yield statement");
         }
         return std::unique_ptr<ast::Stmt>(y.release());
     }
@@ -1012,8 +1028,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
         if (!consumePunctuator(";")) {
             // v0.217 (§27.3, #2101): retired `(params) => body` spelling.
             if (!checkRetiredExprSpelling() || !consumePunctuator(";"))
-                diagnostics_.report(Severity::Error, current_.location,
-                                    "expected ';' after return statement");
+                reportMissingStmtSemicolon("expected ';' after return statement");
         }
         return std::unique_ptr<ast::Stmt>(ret.release());
     }
@@ -1146,8 +1161,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
     auto es = std::make_unique<ast::ExpressionStmt>();
     es->expr = std::move(lhs);
     if (!consumePunctuator(";")) {
-        diagnostics_.report(Severity::Error, current_.location,
-                            "expected ';' after expression statement");
+        reportMissingStmtSemicolon("expected ';' after expression statement");
     }
     return std::unique_ptr<ast::Stmt>(es.release());
 }

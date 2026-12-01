@@ -114,6 +114,28 @@ private:
     // is left untouched (bare `end;` form — always valid).
     void consumeOptionalEndKeyword(std::string_view expected);
 
+    // #9958 (§19.2, A.7 ArmBody): a statement-case / catch-arm body that is a
+    // STATEMENT ends with the statement's terminating `;`, and the arm
+    // separator `,` follows. The statement parsers report a missing `;` at
+    // the token that FOLLOWS the statement — for the LAST arm that token is
+    // the construct's `end`, so the diagnostic lands a line away from the
+    // mistake (MEASURED: the #9958 repro reported 8:5 for a mistake at 7:12,
+    // and the author searched the wrong lines). The missing `;` is a mistake
+    // AT THE ARM, so the arm reports it, naming the arm-body construct.
+    //
+    // `armBodyAnchor_` is the arm body's own location; the arm parser sets it
+    // (with `armBodyDepth_`) before parsing the body statement, and the first
+    // missing-`;` report made by THAT statement consumes it.
+    // `stmtDepth_` counts the statement nesting so that a NESTED statement's
+    // own missing `;` — the body of an `if`/`while`/`for` arm body — is still
+    // reported at that nested statement, not at the arm.
+    //
+    // `ordinaryMsg` is the caller's ordinary statement-list message for this
+    // statement (e.g. "expected ';' after return statement"); it is reported
+    // VERBATIM at the token that should have carried the `;`, so that the
+    // message text stays greppable in src/.
+    void reportMissingStmtSemicolon(std::string_view ordinaryMsg);
+
     // §1.6 / §21.5 (v0.201, #2051): the closer of a `while`/`for`/`await for`.
     // Call after `consumeKeyword("end")`. `keyword` is the loop's introducing
     // keyword (`"while"`/`"for"`); `loopLabel` is its loop label (empty when
@@ -438,6 +460,17 @@ private:
     DiagnosticEngine& diagnostics_;
     Token current_{};
     std::deque<Token> peeked_; // see peekAt()
+    // #9958 (§19.2, A.7 ArmBody): the ARM-BODY anchor for a statement's
+    // missing terminating `;` — see reportMissingStmtSemicolon.
+    // `armBodyAnchor_` is the arm body's own location; the arm parser sets it
+    // (with `armBodyDepth_`) before parsing the body statement, and the first
+    // missing-`;` report made by THAT statement consumes it.
+    // `stmtDepth_` counts statement nesting so that a NESTED statement's own
+    // missing `;` — the body of an `if`/`while`/`for` arm body — is still
+    // reported at that nested statement, not at the arm.
+    SourceLocation armBodyAnchor_;
+    int armBodyDepth_ = -1;
+    int stmtDepth_ = 0;
     // Slice 50: when true, the postfix `with` suffix (record copy-with /
     // object initializer block) is *not* consumed by parsePostfix. Used to
     // parse the iterable expression of an `await for` so its trailing

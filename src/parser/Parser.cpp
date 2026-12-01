@@ -451,6 +451,42 @@ bool Parser::consumePunctuator(std::string_view text) {
     return true;
 }
 
+// #9958 (§19.2, A.7 ArmBody): report a statement's missing terminating `;`.
+//
+// The ordinary report points at the token that SHOULD have carried the `;` —
+// the token after the statement. That is right for a statement in a statement
+// list. It is wrong for a statement that IS a case/catch ARM BODY: §19.2
+// says the statement's terminating `;` ends the arm body and the arm
+// separator `,` follows, so the missing `;` is a mistake AT THE ARM. The
+// ordinary location for the LAST arm is the construct's `end` — a line away
+// from the mistake (MEASURED: the #9958 repro reported 8:5 for a mistake at
+// 7:12, and the author searched the wrong lines).
+//
+// So when the statement being parsed IS the arm body, the diagnostic is
+// anchored at the arm and names the arm-body construct and its two sanctioned
+// shapes (§19.2: "An expression", "A single statement", "A `do … end` block").
+// `armBodyDepth_` is the statement-nesting depth the arm body is parsed at, so
+// a NESTED statement's own missing `;` (the body of an `if`/`while`/`for` arm
+// body) is still reported at that nested statement.
+// `ordinaryMsg` is the ORDINARY statement-list message for this statement —
+// the text the caller uses outside an arm body. It is reported VERBATIM at the
+// token that should have carried the `;`, so that the message text stays
+// greppable in src/ (the stale-needle sweep reads it there).
+void Parser::reportMissingStmtSemicolon(std::string_view ordinaryMsg) {
+    if (armBodyDepth_ == stmtDepth_ && armBodyAnchor_.line != 0) {
+        diagnostics_.report(
+            Severity::Error, armBodyAnchor_,
+            "expected ';' after the arm-body statement — an arm body that is "
+            "a statement ends with the statement's `;` (`=> return 2;`); the "
+            "other arm-body form is a `do … end` block (\xc2\xa7""19.2, A.7 "
+            "ArmBody)");
+        armBodyDepth_ = -1;  // consumed
+        return;
+    }
+    diagnostics_.report(Severity::Error, current_.location,
+                        std::string(ordinaryMsg));
+}
+
 // §1.3 / §17.13 / A.1 / B.1 (v0.244, proposal 0083; #3049). The bare `_` is a
 // reserved TOKEN — "held out of the identifier namespace like a punctuation
 // symbol" (B.1) — so §17.13's rejected-position list is grammatical, not a
