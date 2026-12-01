@@ -511,38 +511,73 @@ void Parser::reportDiscardNotDeclarable(std::string_view what,
     advance();  // consume the `_` so one token does not cascade
 }
 
-// §1.4 / Appendix B.1 (v0.361): a reserved word used as a PARAMETER NAME.
+// §1.4 / Appendix B.1 (v0.361): a reserved word used as a NAME.
 //
 // §1.4: "Reserved words may not be used as identifiers, except for the
 // contextual keywords listed in Appendix B which have meaning only in specific
 // syntactic positions." Appendix B.1 lists the unconditionally reserved words,
-// and A.4's `Param ::= ParamModifiers? Identifier ":" Type` admits only an
-// Identifier in the name slot.
+// and every name slot of the grammar admits only an Identifier: A.4's
+// `Param ::= ParamModifiers? Identifier ":" Type`, A.7's
+// `LambdaParam ::= FuncParamMods? Identifier (":" Type)?` and A.3's
+// `PositionalField ::= Identifier ":" Type`.
 //
 // The word is reported at ITS OWN token — the construct the author wrote —
-// and it is remembered for the declaration being parsed: the name the
-// declaration introduced is a real binding, so a later use of the same word
-// in expression position reads it (see `isReservedWordParamName`) instead of
-// cascading "expected expression" at every use in the body (issue #9955).
-//
-// Only the words the parameter-MODIFIER branch can swallow are recorded here
-// (the caller checks that): a keyword that begins an expression form of its
-// own (`owned` is A.7's MarkedTransfer marker) keeps that reading.
-void Parser::reportReservedWordParamName(std::string_view word) {
+// and `slot` names that construct ("a parameter", "a lambda parameter", "a
+// positional field"), so the diagnostic says what the word was used as
+// instead of leaving the author to guess which slot was meant (issues #9955,
+// #9971).
+void Parser::reportReservedWordName(std::string_view word,
+                                    std::string_view slot) {
     std::string msg = "`";
     msg += word;
-    msg += "` is a reserved word and cannot be a parameter name "
-           "(\xc2\xa7""1.4, Appendix B.1); rename it";
+    msg += "` is a reserved word and cannot be ";
+    msg += slot;
+    msg += " name (\xc2\xa7""1.4, Appendix B.1); rename it";
     diagnostics_.report(Severity::Error, current_.location, std::move(msg));
-    reservedWordParamNames_.push_back(word);
 }
 
-// The companion test for `reportReservedWordParamName`.
-bool Parser::isReservedWordParamName(std::string_view word) const {
-    for (std::string_view name : reservedWordParamNames_) {
+// The same report for a name that BINDS in the scope being parsed: the word
+// is remembered for the declaration being parsed, so a later use of the same
+// word in expression position reads the name the declaration introduced (see
+// `isReservedWordName`) instead of cascading "expected expression" at every
+// use in the body (issue #9955).
+//
+// Only the words the slot's own MODIFIER branch can swallow are recorded (the
+// caller checks that): a keyword that begins an expression form of its own
+// (`owned` is A.7's MarkedTransfer marker) keeps that reading.
+void Parser::reportReservedWordBindingName(std::string_view word,
+                                           std::string_view slot) {
+    reportReservedWordName(word, slot);
+    reservedWordNames_.push_back(word);
+}
+
+// The companion test for `reportReservedWordBindingName`.
+bool Parser::isReservedWordName(std::string_view word) const {
+    for (std::string_view name : reservedWordNames_) {
         if (name == word) return true;
     }
     return false;
+}
+
+// A.4 `ArgModifiers ∈ { ref | out var? | out using var | scoped }`: the
+// marker word is followed by its PAYLOAD — the argument's expression (an
+// Identifier) or the marker's own `var` / `using` forms. A reserved word in
+// that position is the MARKER (`out <ident>`), not the name the declaration
+// introduced, so the legal call-site spelling keeps its reading (issue
+// #9971).
+//
+// `owned` is NOT a call-site marker: A.4's ArgModifiers have no `owned`
+// alternative (the call-site transfer marker is `move` inside the argument
+// EXPRESSION, §22.3 / §28.8.1), and `owned <ident>` is A.7's MarkedTransfer
+// expression form — so `owned` keeps the name reading and the marked
+// transfer keeps its own.
+bool Parser::argumentModifierPayloadFollows() {
+    if (current_.text != "ref" && current_.text != "out") return false;
+    const Token& next = peekAt(1);
+    if (next.kind == TokenKind::Identifier) return true;
+    // `out var x` and `out using var x` are the marker's own forms.
+    return current_.text == "out" && next.kind == TokenKind::Keyword &&
+           (next.text == "var" || next.text == "using");
 }
 
 // §1.6 / v0.170 (#1374): uniform end-label for keyword-labelled constructs.

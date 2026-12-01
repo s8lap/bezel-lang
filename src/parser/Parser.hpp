@@ -77,19 +77,33 @@ private:
     // sanctioned forms, which is what `remedy` carries.
     void reportDiscardNotDeclarable(std::string_view what,
                                     std::string_view remedy = {});
-    // §1.4 / Appendix B.1 (v0.361): a reserved word used as a PARAMETER
-    // NAME. The word is reported at its own token (the construct the author
-    // wrote), and it is remembered for the declaration being parsed, so a
-    // later use of the same word in expression position reads the name the
-    // declaration introduced instead of cascading "expected expression" at
-    // every use in the body (issue #9955).
-    void reportReservedWordParamName(std::string_view word);
-    // The companion test for `reportReservedWordParamName`: is `word` a
-    // reserved word the current declaration already reported as a parameter
-    // name? Only the words the parameter-MODIFIER branch can swallow are ever
-    // recorded, so a keyword that begins an expression form of its own is
-    // never in the set.
-    bool isReservedWordParamName(std::string_view word) const;
+    // §1.4 / Appendix B.1 (v0.361): a reserved word used as a NAME. The word
+    // is reported at its own token (the construct the author wrote) and the
+    // slot's own noun ("a parameter", "a lambda parameter", "a positional
+    // field") names the slot, so the diagnostic says what the word was used
+    // as (issues #9955, #9971).
+    void reportReservedWordName(std::string_view word, std::string_view slot);
+    // The same report for a name that BINDS in the scope being parsed: the
+    // word is remembered for the declaration being parsed, so a later use of
+    // the same word in expression position reads the name the declaration
+    // introduced instead of cascading "expected expression" at every use in
+    // the body (issue #9955).
+    void reportReservedWordBindingName(std::string_view word,
+                                       std::string_view slot);
+    // The companion test for `reportReservedWordBindingName`: is `word` a
+    // reserved word the current declaration already reported as a name? Only
+    // the words a slot's own MODIFIER branch can swallow are ever recorded,
+    // so a keyword that begins an expression form of its own is never in the
+    // set.
+    bool isReservedWordName(std::string_view word) const;
+    // A.4 `ArgModifiers ∈ { ref | out var? | out using var | scoped }`: true
+    // iff the token AFTER the current one can only be the PAYLOAD of a
+    // call-site argument modifier — the argument's expression (an
+    // Identifier) or the marker's own `var` / `using` forms. A reserved word
+    // in that position is the MARKER (`out <ident>`), not the name the
+    // declaration introduced, so the legal call-site spelling stays legal
+    // (issue #9971).
+    bool argumentModifierPayloadFollows();
     // A.6 `DiscardStmt ::= "_" ":=" Expression ";"` (§17.13). current_ is the
     // `_` token; §17.13 states the form "is recognized lexically by the
     // leading `_` token", which since v0.244 is the ONLY way to reach it —
@@ -483,14 +497,14 @@ private:
     // Set only while parsing an extern block's parameter list.
     bool parsingExternParamList_ = false;
     // §1.4 / Appendix B.1 (v0.361): the reserved words the declaration being
-    // parsed reported as a PARAMETER NAME. A use of one of them in expression
-    // position reads the name that declaration introduced, so one
-    // reserved-word declaration yields ONE diagnostic instead of a cascade of
-    // "expected expression" at every use in the body (issue #9955). Only the
-    // words the parameter-MODIFIER branch can swallow are recorded (see
-    // `reportReservedWordParamName`), and the set is emptied when the next
-    // declaration starts.
-    std::vector<std::string_view> reservedWordParamNames_;
+    // parsed reported as a NAME (a parameter name, a lambda parameter name).
+    // A use of one of them in expression position reads the name that
+    // declaration introduced, so one reserved-word declaration yields ONE
+    // diagnostic instead of a cascade of "expected expression" at every use in
+    // the body (issue #9955). Only the words a slot's own MODIFIER branch can
+    // swallow are recorded (see `reportReservedWordBindingName`), and the set
+    // is emptied when the next declaration starts.
+    std::vector<std::string_view> reservedWordNames_;
     // (The pre-v0.217 `suppressTopLevelLambda_` when-guard carve (#1256) is
     // deleted: a keyword-led lambda (§27.3, v0.217) commits at `lambda`, so
     // a parenthesized guard followed by the arm `=>` can never be mis-read

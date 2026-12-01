@@ -115,11 +115,11 @@ std::unique_ptr<ast::ModuleDecl> Parser::parseModuleDecl() {
 }
 
 std::unique_ptr<ast::TopDecl> Parser::parseTopDecl() {
-    // §1.4 / Appendix B.1 (v0.361): a reserved word reported as a parameter
-    // name is remembered for the declaration that made the mistake, so the
+    // §1.4 / Appendix B.1 (v0.361): a reserved word reported as a name is
+    // remembered for the declaration that made the mistake, so the
     // top-level declaration being parsed starts with an empty set (issue
     // #9955).
-    reservedWordParamNames_.clear();
+    reservedWordNames_.clear();
     // Grammar A.2 TopDecl alternatives. Type aliases have no Visibility prefix
     // per A.2 `TypeAliasDecl ::= "type" Identifier ...`, so we check for them
     // first; the class-like decls below all admit Visibility? Modifier*.
@@ -1260,10 +1260,10 @@ std::unique_ptr<ast::Type> Parser::parseType() {
 }
 
 std::unique_ptr<ast::Member> Parser::parseMember() {
-    // §1.4 / Appendix B.1 (v0.361): a reserved word reported as a parameter
-    // name is remembered for the declaration that made the mistake, so the
+    // §1.4 / Appendix B.1 (v0.361): a reserved word reported as a name is
+    // remembered for the declaration that made the mistake, so the
     // member being parsed starts with an empty set (issue #9955).
-    reservedWordParamNames_.clear();
+    reservedWordNames_.clear();
     // #662c: record the start offset of the member's first token (visibility
     // keyword or modifier or `constructor`/`destructor`) so that the builder
     // can extract source text for cross-module ctor/dtor body export. Stamped
@@ -1943,10 +1943,10 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
 }
 
 std::unique_ptr<ast::Member> Parser::parseInterfaceMember() {
-    // §1.4 / Appendix B.1 (v0.361): a reserved word reported as a parameter
-    // name is remembered for the declaration that made the mistake, so the
+    // §1.4 / Appendix B.1 (v0.361): a reserved word reported as a name is
+    // remembered for the declaration that made the mistake, so the
     // member being parsed starts with an empty set (issue #9955).
-    reservedWordParamNames_.clear();
+    reservedWordNames_.clear();
     // §A.4 InterfaceMember ::= IfaceMethod | IfaceProperty | IfaceIndexer |
     // IfaceEvent. No visibility (interface members are implicitly public per
     // §10.1), signatures only. The pre-keyword prefix is `readonly?` (for
@@ -3024,7 +3024,7 @@ std::vector<ast::Param> Parser::parseParamList() {
             // above stood between it and this slot — and accept it, so the
             // parameter list still parses and the body's uses of the name
             // resolve to it instead of cascading (issue #9955).
-            reportReservedWordParamName(current_.text);
+            reportReservedWordBindingName(current_.text, "a parameter");
             p.name = current_.text;
             advance();
         } else if (current_.kind != TokenKind::Identifier) {
@@ -3125,14 +3125,25 @@ std::vector<ast::CallArgument> Parser::parseArgList(bool isIndexPosition) {
     auto parseOne = [&]() -> ast::CallArgument {
         ast::CallArgument a;
         // §1.4 / Appendix B.1 (v0.361): a reserved word this declaration
-        // reported as a PARAMETER NAME reads as that name, not as an
-        // argument modifier (issue #9955). The modifier branch would
-        // otherwise swallow the word and the argument's expression would be
-        // missing — "expected expression" at the closer, a cascade behind the
-        // one diagnostic the declaration already carries.
+        // reported as a NAME reads as that name, not as an argument modifier
+        // (issue #9955). The modifier branch would otherwise swallow the word
+        // and the argument's expression would be missing — "expected
+        // expression" at the closer, a cascade behind the one diagnostic the
+        // declaration already carries.
+        //
+        // The call-site MARKER reading wins where A.4's ArgModifiers admit
+        // it: A.4's ArgModifiers are `ref | out var? | out using var |
+        // scoped`, so `out <ident>` is the MARKER followed by the argument's
+        // expression, and `out var x` / `out using var x` are the marker's own
+        // forms. A word followed by an Identifier (or by the marker's `var` /
+        // `using`) is therefore the MARKER, not the name — the legal
+        // call-site spelling `G(out a)` inside a declaration whose parameter
+        // is named `out` stays legal and draws no cascade (issue #9971; the
+        // #9955 review's finding).
         const bool reservedWordIsName =
             current_.kind == TokenKind::Keyword &&
-            isReservedWordParamName(current_.text);
+            isReservedWordName(current_.text) &&
+            !argumentModifierPayloadFollows();
         if (!reservedWordIsName && consumeKeyword("ref")) {
             a.modifier = "ref";
         } else if (!reservedWordIsName && consumeKeyword("out")) {
@@ -3335,8 +3346,22 @@ std::vector<ast::Param> Parser::parsePositionalFieldList() {
             // a compile error — `_` is a reserved token, not an Identifier.
             reportDiscardNotDeclarable("positional field");
         } else if (current_.kind != TokenKind::Identifier) {
-            diagnostics_.report(Severity::Error, current_.location,
-                                "expected positional field name");
+            // §1.4 / Appendix B.1 (v0.361): a reserved word in the NAME slot.
+            // A.3's `PositionalField ::= Identifier ":" Type` admits only an
+            // Identifier, so the word the author wrote is a reserved word used
+            // as a field name: report it AT the word, naming the construct,
+            // and consume it — so the ':' and the type that follow still
+            // parse and the field list does not cascade into "expected ':'",
+            // "expected type name" and "expected ')' to close positional /
+            // primary-ctor list" (issue #9971).
+            if (current_.kind == TokenKind::Keyword) {
+                reportReservedWordName(current_.text, "a positional field");
+                p.name = current_.text;
+                advance();
+            } else {
+                diagnostics_.report(Severity::Error, current_.location,
+                                    "expected positional field name");
+            }
         } else {
             p.name = current_.text;
             advance();

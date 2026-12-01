@@ -696,20 +696,20 @@ std::unique_ptr<ast::Expr> Parser::parsePrimaryExpressionImpl() {
     }
 
     // §1.4 / Appendix B.1 (v0.361): a reserved word this declaration already
-    // reported as a PARAMETER NAME reads as an identifier reference to that
-    // name, so ONE reserved-word declaration yields ONE diagnostic instead of
-    // a cascade of "expected expression" at every use of the name in the body
-    // (issue #9955). The name is a real binding — the declaration introduced
-    // it — so the read resolves like any other.
+    // reported as a NAME reads as an identifier reference to that name, so ONE
+    // reserved-word declaration yields ONE diagnostic instead of a cascade of
+    // "expected expression" at every use of the name in the body (issue
+    // #9955). The name is a real binding — the declaration introduced it — so
+    // the read resolves like any other.
     //
-    // Only the words the parameter-MODIFIER branch can swallow are ever
-    // recorded (`ref`, `out`, `owned` — see `reportReservedWordParamName`),
+    // Only the words a name slot's own MODIFIER branch can swallow are ever
+    // recorded (`ref`, `out`, `owned` — see `reportReservedWordBindingName`),
     // and of those only `owned` begins an expression form of its own: A.7's
     // MarkedTransfer (`owned Identifier`, §28.8.1), whose reading commits at
     // the first token. A marked transfer keeps its meaning; only a bare
     // `owned` reads the name.
     if (current_.kind == TokenKind::Keyword &&
-        isReservedWordParamName(current_.text) &&
+        isReservedWordName(current_.text) &&
         !(current_.text == "owned" &&
           peekAt(1).kind == TokenKind::Identifier)) {
         auto e = std::make_unique<ast::IdentifierExpr>();
@@ -1207,17 +1207,45 @@ ast::Param Parser::parseLambdaParam() {
     std::string_view mod;
     bool hasMod = false;
     SourceLocation modLoc = current_.location;
-    if (consumeKeyword("ref")) {
+    // §1.4 / Appendix B.1 (v0.361): `ref`, `out` and `owned` are ALSO
+    // FuncParamMods (A.7), so the modifier branches below would swallow the
+    // word before the name slot is read: the name slot was then left empty,
+    // the diagnostic pointed at the ':' behind the word ("expected lambda
+    // parameter name"), and every use of the name in the body cascaded behind
+    // it (issue #9971).
+    //
+    // The word is the NAME exactly when it is NOT followed by a token that
+    // can be the name (an Identifier, or the bare ignore `_`): a modifier is
+    // always followed by the name (A.7's `FuncParamMods? Identifier`), so
+    // `out x` keeps the modifier reading and `out` — with or without A.7's
+    // optional `":" Type` annotation — is the name. The `out owned`
+    // COMBINATION is a modifier too (A.7's FuncParamMods lists
+    // `"out" "owned"?`), so `out` followed by `owned` keeps the modifier
+    // reading as well.
+    const bool wordIsModifier =
+        current_.kind == TokenKind::Keyword &&
+        (current_.text == "ref" || current_.text == "out" ||
+         current_.text == "owned") &&
+        (peekAt(1).kind == TokenKind::Identifier ||
+         peekAt(1).kind == TokenKind::Discard ||
+         (current_.text == "out" && peekAt(1).kind == TokenKind::Keyword &&
+          peekAt(1).text == "owned"));
+    // The word is the NAME — so no modifier branch may read it — exactly when
+    // it is a keyword that is not a modifier here. (A keyword that is not one
+    // of A.7's FuncParamMods can only be a reserved word used as the name.)
+    const bool nameIsReservedWord =
+        current_.kind == TokenKind::Keyword && !wordIsModifier;
+    if (!nameIsReservedWord && consumeKeyword("ref")) {
         mod = "ref";
         hasMod = true;
-    } else if (consumeKeyword("out")) {
+    } else if (!nameIsReservedWord && consumeKeyword("out")) {
         hasMod = true;
         if (consumeKeyword("owned")) {
             mod = "out owned";
         } else {
             mod = "out";
         }
-    } else if (consumeKeyword("owned")) {
+    } else if (!nameIsReservedWord && consumeKeyword("owned")) {
         mod = "owned";
         hasMod = true;
     } else if (current_.kind == TokenKind::Identifier &&
@@ -1298,8 +1326,21 @@ ast::Param Parser::parseLambdaParam() {
         return p;
     }
     if (current_.kind != TokenKind::Identifier) {
-        diagnostics_.report(Severity::Error, current_.location,
-                            "expected lambda parameter name");
+        // §1.4 / Appendix B.1 (v0.361): a reserved word in the NAME slot.
+        // A.7's `LambdaParam ::= FuncParamMods? Identifier (":" Type)?` admits
+        // only an Identifier in the name slot, so the word the author wrote is
+        // a reserved word used as a lambda parameter name: report it AT the
+        // word, naming the construct, and accept it as the name — so the
+        // optional `":" Type` still parses and the body's uses of the name
+        // resolve to it instead of cascading (issue #9971).
+        if (current_.kind == TokenKind::Keyword) {
+            reportReservedWordBindingName(current_.text, "a lambda parameter");
+            p.name = current_.text;
+            advance();
+        } else {
+            diagnostics_.report(Severity::Error, current_.location,
+                                "expected lambda parameter name");
+        }
     } else {
         p.name = current_.text;
         advance();
