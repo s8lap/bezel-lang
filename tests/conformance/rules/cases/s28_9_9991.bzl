@@ -21,8 +21,8 @@ end H;
 public class Program
   static method Fill(s: LinkedList<Fn>, k: int): int
     var h := new H(k);
-    s.AddLast(h.cb);
-    s.RemoveFirst();
+    _ := s.AddLast(h.cb);
+    _ := s.RemoveFirst();
     return h.cb();
   end Fill;
   public static method Main()
