@@ -3298,6 +3298,14 @@ private:
         // (whose own release rule is the refcount, §28.9). The `objectReclaim`
         // arm's guard (reclaim iff word 0 is the `Object` vtable) is the
         // narrow `Object`-INSTANCE case; this flag is the general one.
+        //
+        // fix #10068 (§28.7 / §8.6, v0.361): also set on an owned-class LOCAL
+        // entry (`cls` non-null) whose DECLARED type is `Object` / an
+        // interface (`ownedClassLocalSlotIsObjectTyped`): the initializer was a
+        // class instance, but a later `o := 5` / `o := "s"` leaves a box or a
+        // string in the slot. For such an entry the arm also skips the value
+        // a box / string release arm of the same scope owns
+        // (`objectSlotHeldByRuntimeRelease`).
         bool objectSlotDispose = false;
         // #383 / §31.1: the in-flight exception object caught by a catch arm.
         // Freed (via the object's vtable — destructor + base chain + free) on a
@@ -17098,7 +17106,13 @@ private:
     // here: the CALLER decides — the `owned`-slot arms null it (the #396
     // slot-null precedent) while the `objectReclaim` arm must NOT (its
     // scope's own box / string releases read the slot afterwards).
-    void emitObjectSlotDisposal(llvm::Value* obj);
+    //
+    // `cdFreeEligible` is forwarded to the CLASS arm's `emitDisposeAndReclaim`
+    // (#4602: a fresh, never-reassigned local's own release may free its block
+    // in checked mode) — the owned-class LOCAL entries of #10068 pass the
+    // value the plain class arm passed for the same slot, so routing them here
+    // changes nothing for a class instance.
+    void emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible = false);
 
     // fix #10035 fix-forward / #10068 (§28.7 / §8.6 / §28.9, v0.361): does a
     // RUNTIME-MANAGED release arm own the value `slot` holds RIGHT NOW? An
@@ -17115,15 +17129,18 @@ private:
     // these arms owns: at a reassignment the box / string arm has ALREADY
     // released it (it runs first and leaves the bit at its OLD value until
     // after the store), so even reading the value's word 0 would be a
-    // use-after-free.
+    // use-after-free; at scope end the arm releases it after the class entry
+    // (registration order: `lowerLocalDecl` pushes the bit's entry before the
+    // owned-class entry, and `emitDisposals` walks a scope LIFO).
     llvm::Value* objectSlotHeldByRuntimeRelease(
         llvm::AllocaInst* slot, const std::vector<Disposal>* scope);
 
     // fix #10035 fix-forward / #10068 (§28.7 / §8.6, v0.361): is this owned
     // plain local's DECLARED type `Object` / `Object?` / an interface — a slot
     // whose current value may be a §8.6 box, a `string` or a function value
-    // although its initializer was a class instance? Its §28.7
-    // drop-on-overwrite then discriminates at run time
+    // although its initializer was a class instance? Its owned-class disposal
+    // (the §28.7 drop-on-overwrite AND, #10068, the scope end and the unwind)
+    // then discriminates at run time
     // (`emitObjectSlotDisposal`) instead of running the class protocol on
     // whatever the slot holds.
     bool ownedClassLocalSlotIsObjectTyped(const ast::LocalDecl* ld);

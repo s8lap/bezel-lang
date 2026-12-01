@@ -26373,7 +26373,13 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
 
     const sema::TypeSymbol* cls = classOfLocal(ld);
     if (cls && disposerFns_.find(cls) != disposerFns_.end()) {
-        disposeStack_.back().push_back({it->second, cls});
+        Disposal d{it->second, cls};
+        // fix #10068 (§28.7 / §8.6 / §28.9, v0.361): a class-initialized local
+        // DECLARED `Object` / an interface may hold a §8.6 box or a `string`
+        // by scope end (`o := 5`); its discharge discriminates at run time
+        // and leaves a value the box / string arm owns to that arm.
+        d.objectSlotDispose = ownedClassLocalSlotIsObjectTyped(ld);
+        disposeStack_.back().push_back(d);
         return;
     }
     // #405 / §28.10 / §31.1: a `using var` whose type is a BUILTIN exception
@@ -27662,6 +27668,9 @@ void Emitter::registerUnwindOwnedLocal(const ast::LocalDecl* ld) {
     if (it == locals_.end()) return;
     Disposal d{it->second, nullptr};
     d.unwindOnly = true;
+    // fix #10068 (§28.7 / §8.6, v0.361): the unwind twin of
+    // registerUsingDisposal's `Object`/interface-typed class local.
+    d.objectSlotDispose = ownedClassLocalSlotIsObjectTyped(ld);
     disposeStack_.back().push_back(d);
 }
 

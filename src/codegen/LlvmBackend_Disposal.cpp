@@ -4263,7 +4263,7 @@ void Emitter::emitReclaimBlock(llvm::Value* obj, bool cdMayFree) {
 // unconditionally: over a `string` it would read the DATA POINTER as a
 // vtable and call through it (a wild jump), and over a box it would reclaim
 // a block the box's own refcounted rule owns.
-void Emitter::emitObjectSlotDisposal(llvm::Value* obj) {
+void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible) {
     if (!obj) return;
     auto* contBB = llvm::BasicBlock::Create(llvm_, "objslot.cont",
                                             currentFn_);
@@ -4339,7 +4339,7 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj) {
             builder_.SetInsertPoint(objBB);
             // A CLASS INSTANCE: its own idempotent Dispose (§28.4) and the
             // reclaim — the shape every class-typed owned slot uses.
-            emitDisposeAndReclaim(obj);
+            emitDisposeAndReclaim(obj, cdFreeEligible);
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(rootBB);
             // The `Object` ROOT class: a trivial-dispose class (§28.9 — no
@@ -4377,7 +4377,7 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj) {
                 builder_.CreateBr(contBB);
             }
         } else {
-            emitDisposeAndReclaim(obj);
+            emitDisposeAndReclaim(obj, cdFreeEligible);
             builder_.CreateBr(contBB);
         }
     }
@@ -13402,6 +13402,15 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             llvm::Value* obj = builder_.CreateLoad(ptrTy(), addr);
             llvm::Value* isNull = builder_.CreateICmpEQ(
                 obj, llvm::ConstantPointerNull::get(ptrTy()));
+            // fix #10068 (§28.7 / §8.6, v0.361): an `Object`/interface-typed
+            // owned LOCAL (registerUnwindOwnedLocal sets `objectSlotDispose`
+            // for it) skips a value its scope's box / string release arm owns
+            // — the unwind twin of the normal-exit `objectSlotDispose` arm.
+            if (it->objectSlotDispose) {
+                if (llvm::Value* held =
+                        objectSlotHeldByRuntimeRelease(it->slot, &scope))
+                    isNull = builder_.CreateOr(isNull, held, "unwind.skip");
+            }
             auto* dispBB = llvm::BasicBlock::Create(llvm_, "unwind.dispose",
                                                     currentFn_);
             auto* contBB = llvm::BasicBlock::Create(llvm_, "unwind.cont",
@@ -15225,18 +15234,36 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // §28.1: "carries no obligation, the discharge points disposing
             // nothing for it"). See emitObjectSlotDisposal for the full
             // discrimination and its order.
+            //
+            // fix #10068 (§28.7 / §8.6 / §28.9, v0.361): the same arm now also
+            // discharges an owned-class LOCAL whose declared type is `Object`
+            // / an interface (`it->cls` set — see the flag's declaration). A
+            // value the scope's box / string release arm owns (its state bit
+            // is set) is skipped without being read — that arm releases it
+            // after this entry — so the box `o := 5` left in the slot is
+            // released exactly once, by its own rule, instead of being
+            // reclaimed here as a class instance AND released there.
             llvm::Type* ety = nullptr;
             llvm::Value* addr = boxedStorage(it->slot, ety);
             llvm::Value* obj = builder_.CreateLoad(ptrTy(), addr);
             llvm::Value* isNull = builder_.CreateICmpEQ(
                 obj, llvm::ConstantPointerNull::get(ptrTy()));
+            if (it->cls) {
+                if (llvm::Value* held =
+                        objectSlotHeldByRuntimeRelease(it->slot, &scope))
+                    isNull = builder_.CreateOr(isNull, held, "objslot.skip");
+            }
             auto* dispBB = llvm::BasicBlock::Create(llvm_, "objslot.dispose",
                                                     currentFn_);
             auto* contBB = llvm::BasicBlock::Create(llvm_, "objslot.cont2",
                                                     currentFn_);
             builder_.CreateCondBr(isNull, contBB, dispBB);
             builder_.SetInsertPoint(dispBB);
-            emitObjectSlotDisposal(obj);
+            // #4602: the owned-class local keeps the checked-mode free its
+            // plain class arm had (`cdFreeEligibleSlots_`); a parameter entry
+            // (`cls` null) is unchanged.
+            emitObjectSlotDisposal(
+                obj, it->cls && cdFreeEligibleSlots_.count(it->slot) != 0);
             // The #396 slot-null precedent: the slot is nulled AFTER the
             // discharge so a second pass over the same scope skips it — the
             // discharge is exactly once per slot.

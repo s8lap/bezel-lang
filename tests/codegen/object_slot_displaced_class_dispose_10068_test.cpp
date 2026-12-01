@@ -98,15 +98,15 @@ void expectClean(const JitResult& r, int exitCode, const std::string& out) {
     assertNoLeak(r);
 }
 
-JitResult run(const std::string& body) {
+JitResult run(const std::string& body, const std::string& members = "") {
     return runAotChecked(std::string(
         "module P10068;\nimport System;\n"
         "public class Foo\n"
         "  public V: int;\n"
         "  public constructor(v: int) V := v; end constructor;\n"
         "end Foo;\n"
-        "public class Program\n"
-        "  public static method Main(): int\n") + body +
+        "public class Program\n") + members +
+        "  public static method Main(): int\n" + body +
         "    return 0;\n  end Main;\nend Program;\n");
 }
 
@@ -139,4 +139,45 @@ BEZEL_TEST(object_slot_displaced_class_dispose_10068, class_initialized_object_l
     end for;
     Console.WriteLine(n);
 )BZL"), 0, "0\n");
+}
+
+// 3. THE SCOPE END (#10068's second half): the `string` literal stored over
+// the class instance is still in the slot when the iteration's scope ends.
+// The owned-class scope-end discharge ran the class protocol on it — the
+// literal (a global) read as a vtable and handed to `free`:
+// global-buffer-overflow on r30-c1 (and after the reassignment-site fix).
+BEZEL_TEST(object_slot_displaced_class_dispose_10068, class_initialized_object_local_holding_string_at_scope_end_is_not_class_disposed) {
+    expectClean(run(R"BZL(
+    var n := 0;
+    for var k in 0..<200 do
+      var o2: Object? := new Foo(k);
+      o2 := "s";
+    end for;
+    Console.WriteLine(n);
+)BZL"), 0, "0\n");
+}
+
+// 4. THE UNWIND: the same slot left by an exception (k > 100 throws). The
+// unwind-only discharge of the owned local (`registerUnwindOwnedLocal`) ran
+// the class protocol on the `string` literal: global-buffer-overflow on
+// r30-c1. 101 normal iterations add 10*k, 99 catches add 1.
+BEZEL_TEST(object_slot_displaced_class_dispose_10068, class_initialized_object_local_holding_string_on_unwind_is_not_class_disposed) {
+    expectClean(run(R"BZL(
+    var n := 0;
+    for var k in 0..<200 do
+      try
+        var o: Object? := new Foo(k);
+        o := "s";
+        n := n + Boom(k * 10);
+      catch
+        InvalidOperationException => do n := n + 1; end
+      end try;
+    end for;
+    Console.WriteLine(n);
+)BZL", R"BZL(
+  public static method Boom(k: int): int
+    if k > 1000 then throw new InvalidOperationException("x"); end if;
+    return k;
+  end Boom;
+)BZL"), 0, "50599\n");
 }
