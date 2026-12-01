@@ -1215,21 +1215,31 @@ ast::Param Parser::parseLambdaParam() {
     // it (issue #9971).
     //
     // The word is the NAME exactly when it is NOT followed by a token that
-    // can be the name (an Identifier, or the bare ignore `_`): a modifier is
-    // always followed by the name (A.7's `FuncParamMods? Identifier`), so
-    // `out x` keeps the modifier reading and `out` — with or without A.7's
-    // optional `":" Type` annotation — is the name. The `out owned`
-    // COMBINATION is a modifier too (A.7's FuncParamMods lists
-    // `"out" "owned"?`), so `out` followed by `owned` keeps the modifier
-    // reading as well.
+    // can be the name (an Identifier, the bare ignore `_`, or a keyword used
+    // as the name): a modifier is always followed by the name (A.7's
+    // `FuncParamMods? Identifier`), so `out x` keeps the modifier reading
+    // and `out` — with or without A.7's optional `":" Type` annotation — is
+    // the name.
+    //
+    // §22.3 (v0.361): "The combination `out owned` is the only modifier
+    // compound; the others are mutually exclusive." A KEYWORD behind a
+    // modifier word can therefore be nothing but the name slot's content: the
+    // `out owned` compound's second half (A.7's FuncParamMods lists
+    // `"out" "owned"?` — handled by the `out` branch below) or a reserved
+    // word used as the NAME (§1.4 / Appendix B.1) — A.7's name slot admits
+    // an Identifier only, and a modifier is always followed by the name it
+    // modifies. So a modifier word behind a keyword keeps the MODIFIER
+    // reading, and the reserved word is the NAME: `lambda(ref owned: int)` is
+    // the modifier `ref` with the reserved word `owned` as the name, and the
+    // diagnostic belongs AT that second word — ONE diagnostic, as the
+    // method-parameter path (A.4) gives for the same shape (issue #10078).
     const bool wordIsModifier =
         current_.kind == TokenKind::Keyword &&
         (current_.text == "ref" || current_.text == "out" ||
          current_.text == "owned") &&
         (peekAt(1).kind == TokenKind::Identifier ||
          peekAt(1).kind == TokenKind::Discard ||
-         (current_.text == "out" && peekAt(1).kind == TokenKind::Keyword &&
-          peekAt(1).text == "owned"));
+         peekAt(1).kind == TokenKind::Keyword);
     // The word is the NAME — so no modifier branch may read it — exactly when
     // it is a keyword that is not a modifier here. (A keyword that is not one
     // of A.7's FuncParamMods can only be a reserved word used as the name.)
