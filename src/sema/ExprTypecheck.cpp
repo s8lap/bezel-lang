@@ -10226,6 +10226,95 @@ void ExprTC::checkAssignable(
             "`.Key` or `.Value` instead");
         return;
     }
+    // fix #9986 (§5.1, stdlib §4.9, v0.361): the `DrainedEntry<K, V>` CLASS
+    // as the SOURCE of a conversion to a CONCRETE PRIMITIVE.
+    //
+    // stdlib §4.9 (v0.361) declares the drain entry a CLASS:
+    //   `public class DrainedEntry<K, V>: IDisposable where V: class`
+    // and §5.1's implicit-conversion table is CLOSED — it lists the numeric
+    // widening/narrowing rows, the nullable rows, and the reference
+    // conversions (identity, class to base class up to `Object`, any type to
+    // `Object`, a type to an interface it implements, interface to extended
+    // interface, a type parameter to its bound, and the variance-induced
+    // ones) — and NO class→primitive row. So `var n: int := entry` over a
+    // drained entry has no row to satisfy and must be REFUSED.
+    //
+    // MEASURED on the base (r30-c1 @ 58d09440f), before this arm: the
+    // program's `var n: int := entry;` COMPILED CLEAN — exit 0, no
+    // diagnostic beyond the §28.3 must-use warning on the owned `d` — and
+    // the `int` slot took the entry class's ADDRESS. The WRITTEN spelling
+    // (`var e: DrainedEntry<string, R> := default(…); var n: int := e;`)
+    // behaved the same: compiled clean, no diagnostic.
+    //
+    // WHY THE ENTRY NEEDS AN ARM OF ITS OWN. `DrainedEntry<K, V>` has no
+    // user TypeSymbol under EITHER carrier of the name (`declaration ==
+    // nullptr`), and every arm of the class→primitive family is keyed on
+    // something this type does not have:
+    //   * #1178's mixed class/primitive gate keys on
+    //     `from->declaration != nullptr` (a user-declared class), so a
+    //     declaration-less type misses it;
+    //   * #4733's and #4760's built-in-class arms key on
+    //     `common::isHeapPointerReferenceBuiltin`, and `DrainedEntry` is NOT
+    //     in that table (it is a synthetic `{K, V}` carrier, not one of the
+    //     heap-pointer builtins);
+    //   * #4767's value-builtin arm keys on
+    //     `common::isReservedBuiltinTypeName`, and `DrainedEntry` is
+    //     deliberately ABSENT from `common::kNonHeapReservedBuiltins` — that
+    //     table is the #2974 gate's EXEMPTION list ("a reserved built-in
+    //     whose representation is not a heap pointer"), and adding the entry
+    //     would exempt this CLASS from that gate entirely (see
+    //     src/common/BuiltinRegistry.cpp's own note on why `DictionaryEntry`
+    //     / `DrainedEntry` stay out of it).
+    // So the conversion fell through every arm to the catch-all accept.
+    //
+    // `headName()` is the ONE spelling that recognises BOTH carriers: the
+    // synthetic `importedName="DrainedEntry"` tag (the `Drain()` element
+    // type) and the WRITTEN annotation's astNode head — the same pair the
+    // §9.4 `DictionaryEntry` guard reads, so the two carriers cannot drift
+    // apart again. `namedRefSimpleName` is read as well: it reads the LAST
+    // component of a QUALIFIED spelling where `headName()` reads the FIRST,
+    // so a qualified `…Collections.Generic.DrainedEntry<K, V>` would be
+    // recognised too (MEASURED: that spelling does not resolve at all today
+    // — "unresolved type name `System`" — so this is a guard for the NAME,
+    // not a claim that the spelling compiles).
+    //
+    // A TYPE PARAMETER that shadows the name is excluded, by the resolver's
+    // OWN record (`isResolvedTypeParam()`, fix #6530 / #8213), so the
+    // predicate can never mistake a parameter for the built-in. MEASURED on
+    // this tree: the built-in name WINS the resolution even against a user
+    // type parameter of the same name (`class Box<DrainedEntry>` reports
+    // "generic-argument count does not match built-in type `DrainedEntry`"),
+    // so the guard never fires today — it is here so the rule stays correct
+    // if that shadowing ever becomes expressible. The record is
+    // per-SPELLING, so it does NOT weaken the rule for the built-in: the
+    // written `DrainedEntry<K, V>` resolves to the built-in (the resolver
+    // stamps `NotParam`), and the synthetic carrier is minted by the
+    // compiler itself.
+    //
+    // WHAT STAYS ADMITTED. `Object` is excluded (boxing is handled far
+    // above, and §8.6's boxing is the one conversion this class has);
+    // `IDisposable` and every other Named target are unaffected (§5.1's
+    // "a type to an interface it implements"); the entry-to-entry identity
+    // is unaffected; and the `.Key` / `.Value` reads are unaffected — they
+    // read the K / V members, not the entry.
+    {
+        std::string_view fromHead = from->headName();
+        bool fromDrainedEntry =
+            from->kind == TypeRef::Kind::Named && !from->declaration &&
+            !from->isResolvedTypeParam() &&
+            (fromHead == "DrainedEntry" ||
+             namedRefSimpleName(from) == "DrainedEntry");
+        bool toConcretePrimitive = to->kind == TypeRef::Kind::Primitive &&
+                                   to->primitive != PrimitiveType::Object;
+        if (fromDrainedEntry && toConcretePrimitive) {
+            reportNotConvertible(
+                "the source is the class `DrainedEntry<K, V>` (stdlib §4.9), "
+                "and §5.1's implicit-conversion table is closed and lists no "
+                "conversion from a class reference to a primitive type — read "
+                "the entry's `.Key` or `.Value` instead");
+            return;
+        }
+    }
     // fix #8098 (§5.1, stdlib §5 / §4.1 / §4.12, v0.355): the SAME lazy
     // `IEnumerable<U>` sentinel into a NON-primitive target. #7625's arm above
     // covers the PRIMITIVE target; the sentinel has no head name, so every
