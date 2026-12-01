@@ -28074,6 +28074,21 @@ void ExprTC::runMethodBody(
                 ctx_.exprType(*exprBody), currentReturnType_,
                 exprBody->span.begin, "returned value",
                 exprBody);  // §27.6 #756 property-ref
+            // fix #10085 (§5.1, §3.6 rule 2, v0.361): an expression body is
+            // spec-equivalent to `{ return E; }` (§22.2), and the `return`
+            // statement checks each element of a collection literal against
+            // the declared target (#4310). The `=> [..]` spelling never did,
+            // so `(t: T): owned Array<U> => [t]` was accepted.
+            if (const auto* bodyCl =
+                    dynamic_cast<const ast::CollectionLiteralExpr*>(exprBody)) {
+                const bool isEmpty =
+                    !bodyCl->isDict && bodyCl->elements.empty();
+                if (!isEmpty &&
+                    isCollectionLiteralAdmissibleTarget(currentReturnType_,
+                                                        bodyCl->isDict))
+                    checkCollectionLiteralElementAssignability(
+                        *bodyCl, currentReturnType_);
+            }
         }
         // §22.4 (v0.183, #1585): the expression body is the returned value; it
         // must satisfy any out-nullability postcondition. (Realistically an

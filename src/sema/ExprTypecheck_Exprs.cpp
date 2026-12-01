@@ -18219,6 +18219,15 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // a nested lambda doesn't inherit it.
         TypeRef* lamTargetRet = pendingLambdaTargetReturn_;
         pendingLambdaTargetReturn_ = nullptr;
+        // fix #10085: is the threaded slot the ENCLOSING member's declared
+        // function-typed return's slot (a `return lambda…` / `=> lambda…`
+        // position), as opposed to a call's formal? Read before the lambda
+        // arm rebinds `currentReturnType_`.
+        const bool lamTargetIsEnclosingReturnSlot =
+            lamTargetRet && returnCtx_ == ReturnCtx::ValueMethod &&
+            currentReturnType_ &&
+            currentReturnType_->kind == TypeRef::Kind::Function &&
+            currentReturnType_->funcReturn == lamTargetRet;
         // fix #1820 (§28.3 / §28.8): the OUTER function type's `owned`
         // marker, threaded alongside the inner slot because the slot itself
         // does not carry the marker. Consumed once so a nested lambda doesn't
@@ -19008,9 +19017,22 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // discarded-result expression body. An overload-set target
         // (`lamTargetAmbiguous`) is the candidate resolution picks, not
         // this one, and an async lambda's slot is its task-family wrapper.
+        //
+        // fix #10085 (§5.1, §3.6 rule 2, §14.2, v0.361): a bare TYPE-PARAMETER
+        // slot of the ENCLOSING scope is judged too when the target is the
+        // declared return type of the enclosing method (`(t: T): () -> U =>
+        // lambda() => t`), so the #8808 type-parameter arm in `checkAssignable`
+        // sees `T` at `U`. A call's formal slot is NOT such a position: it may
+        // be the callee's own unsubstituted parameter (an inference slot).
+        const bool lamTargetIsScopeTypeParamReturn =
+            lamTargetIsEnclosingReturnSlot && lamTargetRet &&
+            lamTargetRet->kind == TypeRef::Kind::Named &&
+            !lamTargetRet->declaration && lamTargetRet->genericArgs.empty() &&
+            currentScopeGenericParamNames().count(lamTargetRet->headName()) > 0;
         if (!hasAscription && !lam->isAsync && lamTargetRet &&
             !lamTargetAmbiguous &&
             (lamTargetRet->kind == TypeRef::Kind::Primitive ||
+             lamTargetIsScopeTypeParamReturn ||
              (lamTargetRet->kind == TypeRef::Kind::Named &&
               lamTargetRet->declaration))) {
             forEachLambdaReturnValue(*lam, [&](const ast::Expr* retVal) {
