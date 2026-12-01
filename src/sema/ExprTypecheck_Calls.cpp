@@ -34992,8 +34992,27 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
         // emitted MALFORMED IR — "Invalid operand types for ICmp
         // instruction" — so refusing the entry there is a fix, not a
         // regression.)
+        //
+        // fix #10083 (spec §17.5 / §5.1, stdlib §4.20, v0.361): the
+        // `Counter<K>` VIEW is the third receiver whose head name reads
+        // `Dictionary` — `Counter<K>` is resolved onto the `Dictionary<K,
+        // int>` it is lowered onto (`TypeRef::counterView`,
+        // TypeResolution_Names.cpp), so `colName` is `Dictionary` here — but
+        // stdlib §4.20 declares `Contains(key: K): bool` / `Remove(key: K):
+        // bool` and NO entry form, and its `IEnumerable<DictionaryEntry<K,
+        // int>>` conformance (stdlib §4.1) declares no `Contains` at all, so
+        // the §5 LINQ `Contains(value: T)` is unreachable at a `Counter`
+        // receiver by NAME (stdlib §1's block-by-name rule). §17.5's
+        // structural lookup therefore selects `Counter<K>.Contains(key: K)`,
+        // whose parameter is the KEY: the entry is NOT admissible there, and
+        // §5.1's ordinary record-to-primitive refusal is the right answer.
+        // (MEASURED on the base: `c.Contains(e)` compiled and answered `True`
+        // — the Dictionary entry form's "present AND the value matches"
+        // probe, read over the Counter's counts — and `c.Remove(e)` compiled
+        // and then threw `InvalidOperationException` at run time.)
         const bool entryShapedPos =
-            colName == "Dictionary" && i == 0 && ce.args.size() == 1 &&
+            colName == "Dictionary" && !recvTy->counterView && i == 0 &&
+            ce.args.size() == 1 &&
             (m == "Add" || m == "Contains" || m == "Remove") &&
             argTy->kind == TypeRef::Kind::Named && !argTy->declaration &&
             argTy->headName() == "DictionaryEntry";

@@ -12668,8 +12668,25 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
                     // A mismatched entry is not this overload at all, so it
                     // stays refused here rather than reaching a lowering that
                     // would read the entry struct as a key.
+                    //
+                    // fix #10083 (spec §17.5 / §5.1, stdlib §4.20, v0.361):
+                    // the `Counter<K>` VIEW. `Counter<K>` is resolved onto
+                    // the `Dictionary<K, int>` it is lowered onto
+                    // (`TypeRef::counterView`, TypeResolution_Names.cpp), so
+                    // `inHead` reads `Dictionary` here — but stdlib §4.20
+                    // declares `Contains(key: K): bool` and NOTHING else that
+                    // takes an argument, and its `IEnumerable<DictionaryEntry<
+                    // K, int>>` conformance (stdlib §4.1) declares no
+                    // `Contains` at all, so the §5 LINQ `Contains(value: T)`
+                    // is unreachable at a `Counter` receiver by NAME (stdlib
+                    // §1's block-by-name rule). §17.5's structural lookup
+                    // therefore selects `Counter<K>.Contains(key: K)`, whose
+                    // parameter is the KEY, and the entry is not admissible
+                    // there: `e in c` is refused with §5.1's ordinary
+                    // record-to-primitive diagnostic, exactly as `c.Contains(e)`
+                    // is refused at the CALL spelling.
                     bool inEntrySource = false;
-                    if (inHead == "Dictionary" && inLt &&
+                    if (inHead == "Dictionary" && !inRt->counterView && inLt &&
                         inLt->kind == TypeRef::Kind::Named &&
                         !inLt->declaration &&
                         inLt->headName() == "DictionaryEntry" &&
