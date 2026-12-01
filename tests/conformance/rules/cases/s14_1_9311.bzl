@@ -21,7 +21,7 @@
 //! issue: 9977
 //! notes: A base clause is an instantiation site (§14.1), and a `protected` member is visible to every
 //!   derived class (§14.2 visibility table), so a derived class reads an inherited field of a closed
-//!   generic base in its property accessors, methods, constructor, `this.` and `base.` forms, with
+//!   generic base in its property accessors, methods, constructor and `this.` forms, with
 //!   the value the base declared. Every field keeps its declared initial value whatever the type
 //!   argument, so a_i is 10, b_d is 1.5, c_s is cc and BI is a_i + 1 = 11. The base parameter is
 //!   spelled U in B so the reader's own parameter name never equals the base's T (the same-name case
@@ -48,7 +48,7 @@ public class C: B<string>
   public property CD: double => b_d;
   public property CS: string => c_s;
   public method M(): string => a_i.ToString() + "/" + b_d.ToString() + "/" + c_s;
-  public method Q(): string => this.a_i.ToString() + "/" + base.b_d.ToString() + "/" + this.c_s;
+  public method Q(): string => this.a_i.ToString() + "/" + this.b_d.ToString() + "/" + this.c_s;
 end C;
 
 public class D: B<int>

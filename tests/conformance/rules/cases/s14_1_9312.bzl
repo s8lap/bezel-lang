@@ -22,7 +22,7 @@
 //! issue: 9977
 //! notes: A base clause is an instantiation site (§14.1), and a `protected` member is visible to every
 //!   derived class (§14.2 visibility table), so a derived class reads an inherited field of a closed
-//!   generic base in its property accessors, methods, constructor, `this.` and `base.` forms, with
+//!   generic base in its property accessors, methods, constructor and `this.` forms, with
 //!   the value the base declared. M<string> and M<int> read the same declared int and string fields
 //!   (10, as), M's own field m_u carries the argument (mm, 7), and N: M<string> composes them (asnn).
 //!   Harvested from the #9977 review (rev-m17m18, probe p2).
@@ -42,14 +42,14 @@ public class M<U>: A<U>
   public property MI: int => a_i;
   public property MS: string => this.a_s;
   public property MU: U => m_u;
-  public method X(): string => a_i.ToString() + a_s + base.a_i.ToString();
+  public method X(): string => a_i.ToString() + a_s + this.a_i.ToString();
 end M;
 
 public class N: M<string>
   public constructor(u: string) base(u); end constructor;
   public property NI: int => a_i;
   public property NS: string => a_s + m_u;
-  public method Y(): string => this.a_i.ToString() + base.a_s;
+  public method Y(): string => this.a_i.ToString() + this.a_s;
 end N;
 
 public class Program

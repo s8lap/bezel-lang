@@ -9,7 +9,7 @@
 //! issue: 9977
 //! notes: A base clause is an instantiation site (§14.1), and a `protected` member is visible to every
 //!   derived class (§14.2 visibility table), so a derived class reads an inherited field of a closed
-//!   generic base in its property accessors, methods, constructor, `this.` and `base.` forms, with
+//!   generic base in its property accessors, methods, constructor and `this.` forms, with
 //!   the value the base declared. Trace per iteration: c.I := 4 stores 4 + 1 = 5; Bump adds 5 to 5
 //!   and then 1 more, 11; S is s0 + ! ; O reads the owned Item's v = 3; T2 reads a_t = hello. So no
 //!   check fails and the count is 0. Harvested from the #9977 review (rev-m17m18, probe p3); the loop

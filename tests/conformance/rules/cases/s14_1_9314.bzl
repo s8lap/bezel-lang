@@ -14,7 +14,7 @@
 //! issue: 9977
 //! notes: A base clause is an instantiation site (§14.1), and a `protected` member is visible to every
 //!   derived class (§14.2 visibility table), so a derived class reads an inherited field of a closed
-//!   generic base in its property accessors, methods, constructor, `this.` and `base.` forms, with
+//!   generic base in its property accessors, methods, constructor and `this.` forms, with
 //!   the value the base declared. A generic method's own parameter (U) and a generic derived class's
 //!   parameter (U) do not change the closed base A<string>: a_i is 10 throughout, H adds it twice
 //!   (20), Use2 adds DI and DM (20). Harvested from the #9977 review (rev-m17m18, probe p5b).

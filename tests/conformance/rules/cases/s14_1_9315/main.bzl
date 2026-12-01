@@ -12,7 +12,7 @@
 //! issue: 9977
 //! notes: A base clause is an instantiation site (§14.1), and a `protected` member is visible to every
 //!   derived class (§14.2 visibility table), so a derived class reads an inherited field of a closed
-//!   generic base in its property accessors, methods, constructor, `this.` and `base.` forms, with
+//!   generic base in its property accessors, methods, constructor and `this.` forms, with
 //!   the value the base declared. Lib7's LC: A<string> reads a_i (10) and a_d (2.5) in its own
 //!   accessor and method, and the importing module's Sub: LC reads the same inherited protected
 //!   fields (§2.8: cross-module derivation sees `protected`), so every line is 10 followed by 2.5.

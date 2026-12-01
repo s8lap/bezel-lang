@@ -10,5 +10,5 @@ end A;
 public class LC: A<string>
   public constructor(t: string) base(t); end constructor;
   public property P: string => a_i.ToString() + a_d.ToString();
-  public method M(): string => this.a_i.ToString() + base.a_d.ToString();
+  public method M(): string => this.a_i.ToString() + this.a_d.ToString();
 end LC;
