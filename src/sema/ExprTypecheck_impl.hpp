@@ -2055,6 +2055,11 @@ private:
         const void* owner;   // the ast::MethodDecl whose body holds the `as`
         std::string param;   // the type parameter used as the `as` target
         SourceLocation loc;  // the `x as T` site (named in the diagnostic)
+        // fix #9979 (§17.4, §3.6 rule 2, v0.361): a DERIVED use (propagated
+        // through a chain of generic instantiations,
+        // `propagateTypeParamChains`) names the chain here — empty for a use
+        // in the owner's own body.
+        std::string via = {};
     };
     std::vector<AsTargetTypeParamUse> asTargetTypeParamUses_;
     // Record that `owner`'s body uses `param` as an `as` target.
@@ -2119,6 +2124,11 @@ private:
         std::string param;   // the type parameter used as the `as` OPERAND
         std::string targetName;  // the concrete reference target's spelling
         SourceLocation loc;  // the `v as ReferenceTarget` site
+        // fix #9979 (§12.7, §3.6 rule 2, v0.361): a DERIVED use (propagated
+        // through a chain of generic instantiations,
+        // `propagateTypeParamChains`) names the chain here — empty for a use
+        // in the owner's own body.
+        std::string via = {};
     };
     std::vector<AsOperandTypeParamUse> asOperandTypeParamUses_;
     void recordAsOperandTypeParamUse(const void* owner, std::string_view param,
@@ -2178,7 +2188,15 @@ private:
     // the callee's parameter to that owner's parameter (a DERIVED use), so a
     // `with` reached through a chain of generics is judged at the chain's
     // concrete instantiations (§3.6 rule 2).  Fixpoint; run by the join.
-    void propagateWithSourceTypeParamChains();
+    //
+    // fix #9979 (§12.7 / §17.4, §3.6 rule 2, v0.361): the SAME walk now
+    // forwards the two `as` obligations beside the `with` source's — the
+    // `as` TARGET's (§17.4's "Degenerate value-type targets") and the `as`
+    // OPERAND's (§12.7's "Value-typed operands") — so all three §3.6-rule-2
+    // joins that key an obligation on (owner, param) read their requirement
+    // through a chain of generics.  ONE walk, ONE mechanism: the derived
+    // uses are judged by the joins themselves, not by a second path.
+    void propagateTypeParamChains();
     // fix-forward 2 #9481: the built-in-record `with` checks, shared by the
     // concrete `with` arm (ExprTypecheck_Exprs.cpp) and the join above.
     TypeRef* withBuiltinRecordComponentType(const BuiltinRecordComponent& c,

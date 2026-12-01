@@ -412,6 +412,13 @@ void ExprTC::run(const ast::SourceFile& src) {
             ctx_.noteUnconstrainedDefaultParam(u.owner, u.param);
     // fix #2911 + fix #2962 (§17.4 / §3.6 rule 2, v0.241): the same join for
     // `x as T`, over the same instantiation records.
+    //
+    // fix #9979 (§12.7 / §17.4, §3.6 rule 2, v0.361): the §3.6-rule-2 chain
+    // walk runs FIRST, so the two `as` joins below judge a requirement that
+    // reached them through a CHAIN of generic declarations (F<T> -> G<T>) at
+    // the OUTER instantiation, and the `with` join at the end judges its own
+    // through the same walk.  ONE walk for all three obligations.
+    propagateTypeParamChains();
     checkDeferredAsTargetInstantiations();
     // fix #5176 (§19.3 v0.310 #5156, §12.7, §3.6 rule 2): the same join for
     // a typed binding pattern `var x: R` over a bare generic-parameter
@@ -1153,11 +1160,17 @@ void ExprTC::checkDeferredAsTargetInstantiations() {
         return;
     for (const auto& site : genericInstantiationSites_) {
         SourceLocation useLoc{};
+        std::string via;
         bool bodyCastsToParam = false;
         for (const auto& u : asTargetTypeParamUses_) {
             if (u.owner != site.owner || u.param != site.param) continue;
             bodyCastsToParam = true;
             useLoc = u.loc;
+            // fix #9979 (§17.4, §3.6 rule 2, v0.361): a DERIVED use (the
+            // obligation reached this owner through a chain of generic
+            // declarations) names the chain, so the diagnostic says which
+            // instantiation carried it down.
+            via = u.via;
             break;
         }
         if (!bodyCastsToParam) continue;
@@ -1174,7 +1187,7 @@ void ExprTC::checkDeferredAsTargetInstantiations() {
             Severity::Error, site.loc,
             "type parameter `" + site.param +
             "` is used as an `as` target in the generic body (line " +
-            std::to_string(useLoc.line) +
+            std::to_string(useLoc.line) + via +
             "), so this instantiation is rejected at the instantiation site "
             "(§3.6 rule 2): " + degenerate);
     }
@@ -1285,12 +1298,18 @@ void ExprTC::checkDeferredAsOperandInstantiations() {
     for (const auto& site : genericInstantiationSites_) {
         SourceLocation useLoc{};
         std::string targetName;
+        std::string via;
         bool bodyCastsOperand = false;
         for (const auto& u : asOperandTypeParamUses_) {
             if (u.owner != site.owner || u.param != site.param) continue;
             bodyCastsOperand = true;
             useLoc = u.loc;
             targetName = u.targetName;
+            // fix #9979 (§12.7, §3.6 rule 2, v0.361): a DERIVED use (the
+            // obligation reached this owner through a chain of generic
+            // declarations) names the chain, so the diagnostic says which
+            // instantiation carried it down.
+            via = u.via;
             break;
         }
         if (!bodyCastsOperand) continue;
@@ -1306,7 +1325,7 @@ void ExprTC::checkDeferredAsOperandInstantiations() {
             "type parameter `" + site.param +
             "` is used as an `as` OPERAND against the reference target `" +
             targetName + "` in the generic body (line " +
-            std::to_string(useLoc.line) +
+            std::to_string(useLoc.line) + via +
             "), so this instantiation — which binds `" + site.param +
             "` to the value type `" + site.argName +
             "` — is rejected at the instantiation site (§3.6 rule 2): an "
@@ -1498,7 +1517,42 @@ void ExprTC::checkIntrinsicSpanWithReplacement(const TypeRef* spanTy,
 // (owner, param, `with`) triple out of a finite set, so mutual recursion
 // terminates.  The method's own parameter list shadows the enclosing type's
 // (the #2713 guard the recorder in ExprTypecheck_Exprs.cpp uses).
-void ExprTC::propagateWithSourceTypeParamChains() {
+// fix #9979 (§12.7 / §17.4, §3.6 rule 2, v0.361): the SAME walk now carries
+// the two `as` obligations beside the `with` source's.
+//
+//     public static method G<T>(v: T): int  var s := v as IShape; ... end G;
+//     public static method F<T>(v: T): int  return G<T>(v);        end F;
+//     ... F<int>(7) ...        // the `as` OPERAND's obligation
+//
+//     public method TryG<T>(o: Object): int  var r := o as T; ... end TryG;
+//     public method TryF<T>(o: Object): int  return TryG<T>(o);   end TryF;
+//     ... p.TryF<()>(new C()) ...   // the `as` TARGET's obligation
+//
+// Each is the SAME shape §3.6 rule 2 names — a requirement carried by the
+// INNER declaration's body, decided "at the instantiations the declaration's
+// own instantiations form by substitution … through any chain of such
+// declarations" — and each was SILENTLY ACCEPTED through a chain: the `as`
+// OPERAND's cast degraded to a zero-initialised value (the program printed
+// `-1`), the `as` TARGET's result degraded to a null.  The `as` joins
+// (#2911 / #5146) pair a recorded obligation with `genericInstantiationSites_`
+// by `(owner, param)`, and the obligation's owner is the INNER declaration
+// (G) while the OUTER instantiation site's owner is the OUTER declaration (F),
+// so no pair matched — and the inner site `G<T>(x)` is skipped by the #3044
+// guard ("a substitution that is itself an unresolved bare type parameter
+// cannot be judged here — its own instantiation sites will be"), so NO
+// instantiation was ever judged.
+//
+// THE MECHANISM IS ONE WALK, NOT A PARALLEL PATH: this function forwards
+// every obligation the callee's parameter carries to the ENCLOSING owner's
+// parameter (as a DERIVED use, naming the chain in `via`), and the joins
+// themselves — `checkDeferredWithSourceInstantiations`,
+// `checkDeferredAsTargetInstantiations` (§17.4) and
+// `checkDeferredAsOperandInstantiations` (§12.7) — judge the derived uses
+// exactly as they judge a direct one.  The `default(T)` join keeps its own
+// walk (`propagateDefaultTypeParamChains`, #5962): its obligation is a
+// different one (a §17.11 requirement of the OWNER's parameter, published
+// across a module boundary), and it already re-keys through a chain.
+void ExprTC::propagateTypeParamChains() {
     bool changed = true;
     while (changed) {
         changed = false;
@@ -1526,6 +1580,12 @@ void ExprTC::propagateWithSourceTypeParamChains() {
                         break;
                     }
             if (!key) continue;
+            // The chain's own wording: the site that carried the callee's
+            // parameter down to the enclosing owner.  Appended to the
+            // DERIVED use's `via`, so a chain of chains names every link.
+            const std::string via =
+                ", reached through the generic instantiation at line " +
+                std::to_string(site.loc.line);
             // Index-based: the push_back below may reallocate the vector.
             for (std::size_t i = 0; i < withSourceTypeParamUses_.size(); ++i) {
                 const WithSourceTypeParamUse u = withSourceTypeParamUses_[i];
@@ -1539,9 +1599,49 @@ void ExprTC::propagateWithSourceTypeParamChains() {
                     }
                 if (have) continue;
                 withSourceTypeParamUses_.push_back(
-                    {key, std::string(keyParam), u.loc, u.expr,
-                     ", reached through the generic instantiation at line " +
-                         std::to_string(site.loc.line) + u.via});
+                    {key, std::string(keyParam), u.loc, u.expr, via + u.via});
+                changed = true;
+            }
+            // fix #9979 (§17.4, §3.6 rule 2, v0.361): the `as` TARGET's
+            // obligation — `x as T` in the callee's body, where the
+            // callee's `T` is what this site passes down.  The derived use
+            // makes the ENCLOSING owner's instantiations judge it: at an
+            // inline-array or unit substitution §17.4's "Degenerate
+            // value-type targets" rejects the instantiation at its site.
+            for (std::size_t i = 0; i < asTargetTypeParamUses_.size(); ++i) {
+                const AsTargetTypeParamUse u = asTargetTypeParamUses_[i];
+                if (u.owner != site.owner || u.param != site.param) continue;
+                bool have = false;
+                for (const auto& v : asTargetTypeParamUses_)
+                    if (v.owner == key && v.param == keyParam) {
+                        have = true;
+                        break;
+                    }
+                if (have) continue;
+                asTargetTypeParamUses_.push_back(
+                    {key, std::string(keyParam), u.loc, via + u.via});
+                changed = true;
+            }
+            // fix #9979 (§12.7, §3.6 rule 2, v0.361): the `as` OPERAND's
+            // obligation — `v as ReferenceTarget` over the callee's own
+            // parameter.  At a VALUE substitution §12.7's "Value-typed
+            // operands" rejects the instantiation at its site (the operand
+            // could not discriminate at runtime, and answering it would
+            // need an implicit boxing conversion, which a type-test operand
+            // never performs).
+            for (std::size_t i = 0; i < asOperandTypeParamUses_.size(); ++i) {
+                const AsOperandTypeParamUse u = asOperandTypeParamUses_[i];
+                if (u.owner != site.owner || u.param != site.param) continue;
+                bool have = false;
+                for (const auto& v : asOperandTypeParamUses_)
+                    if (v.owner == key && v.param == keyParam) {
+                        have = true;
+                        break;
+                    }
+                if (have) continue;
+                asOperandTypeParamUses_.push_back(
+                    {key, std::string(keyParam), u.targetName, u.loc,
+                     via + u.via});
                 changed = true;
             }
         }
@@ -1551,7 +1651,6 @@ void ExprTC::propagateWithSourceTypeParamChains() {
 void ExprTC::checkDeferredWithSourceInstantiations() {
     if (withSourceTypeParamUses_.empty() || genericInstantiationSites_.empty())
         return;
-    propagateWithSourceTypeParamChains();
     // The source's REAL kind, in the words the §9.5 gate uses for it — the
     // diagnostic must never state a kind the source does not have (the
     // #9446 / #9447 precedent).
