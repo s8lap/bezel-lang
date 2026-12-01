@@ -35050,12 +35050,54 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         "annotate it `DictionaryEntry<K, V>` or read its "
                         "`.Key` / `.Value`");
                 } else if (lsym->declType &&
-                           !typeRefEqual(lsym->declType, forAnnot))
-                    checkAssignable(
-                        lsym->declType, forAnnot, fs->span.begin,
-                        "element of the `for` source (\xC2\xA7""21.4: an "
-                        "annotation must match or be implicitly convertible "
-                        "from the source's element type)");
+                           !typeRefEqual(lsym->declType, forAnnot)) {
+                    // fix #10018 (§5.1, §21.4, §7.1, v0.361): a NULLABLE
+                    // element does not convert to a NON-NULLABLE annotation,
+                    // and the built-in `Object` is the ONE target whose
+                    // assignability arm never reaches that judgement.
+                    //
+                    // §5.1 *Reference conversions* (v0.361): "A nullable `T?`
+                    // is none of these kinds: by the lifting rule above it
+                    // converts at most to `Object?`, never to `Object` (§7.1),
+                    // so an un-narrowed `Animal?` is rejected at an `Object`
+                    // parameter as it is at an `Animal` one" — and §7.1: "The
+                    // compiler enforces the distinction at every assignment,
+                    // parameter pass, and return".
+                    //
+                    // checkAssignable carries that judgement for every OTHER
+                    // target: its §7 nullability arm reports "the element of
+                    // the `for` source (...) is nullable but the target type
+                    // is non-nullable (§7)" for a `Dog`, a `string` and an
+                    // `IComparable<int>` annotation over a nullable element.
+                    // Its `Object` arm ("`Object` (the root) accepts anything
+                    // — never flag") RETURNS BEFORE that judgement, so an
+                    // `Object` annotation over a nullable element was
+                    // admitted — and the `null` element then reached a
+                    // variable typed non-nullable `Object` (issue #10018).
+                    // The annotation is the built-in `Object` here, so the
+                    // judgement is stated at the §21.4 site, where the
+                    // source IS the element. A NULLABLE `Object?` annotation
+                    // is admitted (the §5.1 lifting rule converts `S?` to
+                    // `T?` whenever `S` converts to `T`), so only the
+                    // non-nullable annotation is judged here.
+                    if (forAnnot->kind == TypeRef::Kind::Primitive &&
+                        forAnnot->primitive == PrimitiveType::Object &&
+                        !forAnnot->nullable && lsym->declType->nullable) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, fs->span.begin,
+                            "the element of the `for` source (\xC2\xA7""21.4: "
+                            "an annotation must match or be implicitly "
+                            "convertible from the source's element type) is "
+                            "nullable but the target type is non-nullable "
+                            "(\xC2\xA7""7)");
+                    } else {
+                        checkAssignable(
+                            lsym->declType, forAnnot, fs->span.begin,
+                            "element of the `for` source (\xC2\xA7""21.4: an "
+                            "annotation must match or be implicitly convertible "
+                            "from the source's element type)");
+                    }
+                }
                 lsym->declType = forAnnot;
             }
             forScope.names[fs->varName] = lsym;
