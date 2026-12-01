@@ -1,6 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "common/AwaitScan.hpp"  // #7867: forEachSyncSubExpr — the returned-frame provenance walk (§28.3)
 #include "sema/EnumerableElem.hpp"  // fix #9934: sema::userEnumerableElemType — the source element's signedness for an annotated for variable
+#include "sema/ForElem.hpp"  // fix #10017: sema::forInElementType — the ONE `for` element-type recognizer, shared with the sema loop-variable typing
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 
@@ -9969,6 +9970,14 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
     // escape question (may the box outlive the iteration?) is answered.
     bool forVarBoxed = false;
     llvm::AllocaInst* forVarBoxSlot = nullptr;
+    // fix #10017: the i1 "the slot currently holds the box THIS iteration
+    // minted" state bit (the #2960 local discipline): a REBIND of the
+    // variable releases the displaced box through it and clears it.
+    llvm::AllocaInst* forVarBoxState = nullptr;
+    // fix #10017: the AST escape verdict for the box, and whether the body
+    // REBINDS the variable (asked once, where the box is minted).
+    bool forVarBoxEscapesV = true;
+    bool forVarRebinds = false;
     if (fs.varType) {
         auto lit = locals_.find(&fs);
         const sema::TypeRef* annot = ctx_.resolvedType(*fs.varType);
@@ -9977,23 +9986,18 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
         if (src && want && src->getAllocatedType() != want) {
             // Signedness of the SOURCE element drives sext/zext and
             // sitofp/uitofp (LLVM integer types carry none).
-            const sema::TypeRef* srcElem = nullptr;
-            if (auto* range =
-                    dynamic_cast<const ast::RangeExpr*>(fs.iterable.get())) {
-                srcElem = range->lo ? ctx_.exprType(*range->lo)
-                                    : (range->hi ? ctx_.exprType(*range->hi)
-                                                 : nullptr);
-            } else if (fs.iterable) {
-                if (const sema::TypeRef* tt = ctx_.exprType(*fs.iterable)) {
-                    if (tt->kind == sema::TypeRef::Kind::InlineArray)
-                        srcElem = tt->arrayElement;
-                    else if (const sema::TypeRef* ue =
-                                 sema::userEnumerableElemType(tt))
-                        srcElem = ue;
-                    else if (!tt->genericArgs.empty())
-                        srcElem = tt->genericArgs[0];
-                }
-            }
+            // fix #10017 (§21.4, v0.361): the SOURCE element type is sema's
+            // own answer (`sema::forInElementType`, the recognizer the loop
+            // variable's inferred type is read from), not a re-derivation
+            // from the iterable's first generic argument: that was `null`
+            // for a `string` (element `char`), the KEY for a
+            // `Dictionary` / `SortedDictionary` (element `DictionaryEntry`),
+            // and the unsubstituted type parameter `T` of an `Array<T>` read
+            // inside a specialised generic body. The type-parameter case is
+            // resolved through the ACTIVE substitution, as every other
+            // expression type read in a generic body is.
+            const sema::TypeRef* srcElem = substituteTypeRefLocal(
+                sema::forInElementType(ctx_, &fs), genericSubstSemaTy_);
             bool uns = srcElem && typeRefIsUnsigned(srcElem);
             llvm::Value* v =
                 builder_.CreateLoad(src->getAllocatedType(), src, "for.src");
@@ -10057,6 +10061,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                 // below, once the escape question is answered.
                 v = boxValue(v, srcElem);
                 forVarBoxed = true;
+                forVarBoxEscapesV = forVarBoxEscapes(&fs, &forVarRebinds);
             } else {
                 v = coerceNumericToType(v, want, uns);
             }
@@ -10065,8 +10070,24 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                 llvm::AllocaInst* conv = entryAlloca(want);
                 builder_.CreateStore(v, conv);
                 locals_[&fs] = conv;
-                if (forVarBoxed)
+                if (forVarBoxed) {
                     forVarBoxSlot = conv;
+                    // fix #10017: the box was just minted for THIS iteration,
+                    // so the slot holds it (state := true).
+                    // The bit is needed only when the body REBINDS the
+                    // variable, and only outside a state machine (the bit is
+                    // a sidecar alloca: the iterator's abandoned-iteration
+                    // cleanup re-emits the Disposal in ANOTHER function, which
+                    // cannot name it); a rebind inside an async / iterator
+                    // body leaves the box to the runtime (a leak, the safe
+                    // direction).
+                    if (forVarRebinds && !smStateStruct_) {
+                        forVarBoxState =
+                            entryAlloca(llvm::Type::getInt1Ty(llvm_));
+                        builder_.CreateStore(builder_.getTrue(),
+                                             forVarBoxState);
+                    }
+                }
                 // In an async / iterator body the converted variable is live
                 // across a suspension like the source slot: give it the same
                 // spill-area home (no-op unless the body suspends).
@@ -10279,7 +10300,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
 
     bool terminated = false;
     if (forVarBoxSlot && !forVarFreshCell && !forVarRefcountCell &&
-        !forVarBoxEscapes(&fs) && !smStateStruct_) {
+        !forVarBoxEscapesV && !(forVarRebinds && smStateStruct_)) {
         // fix #9987 (§8.6 / §28.9, v0.361): the §8.6 BOX the annotated loop
         // variable holds is a fresh +1 PER ITERATION (the variable is re-bound
         // on every iteration, §21.4), so it is released at the end of THAT
@@ -10297,18 +10318,32 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
         // flags are excluded again so the cell's own lifetime machinery
         // (below) keeps its say.
         //
-        // A state-machine body (an async / iterator method) is excluded: its
-        // disposal scopes are discharged by the frame teardown, not per
-        // iteration, so a per-iteration release would fire at the wrong point
-        // (before the resumed iteration's last use). The box then leaks —
-        // the safe direction.
+        // fix #10017: a state-machine body (an async / iterator method) is
+        // NOT excluded. The release is the iteration's own end (the emit
+        // below, after the body's last statement), so a `yield` / `await`
+        // inside the iteration resumes INTO the same iteration and reaches
+        // that release afterwards; the box slot is registered for the
+        // suspend spill area above, so it survives the suspension. (A body
+        // that REBINDS the variable inside a state machine is the one shape
+        // still left to the runtime: see `forVarRebinds` above.)
         disposeStack_.emplace_back();
         Disposal d{forVarBoxSlot, nullptr};
         d.boxRelease = true;
-        // The loop body re-enters this scope on every iteration, so the
-        // release must not run twice on one box: null the slot after it, and
-        // `bz_box_release` is null-safe for the iterations that re-bind it.
-        d.nullSlotAfterRelease = true;
+        if (forVarBoxState) {
+            // The state bit says whether the slot STILL holds the box this
+            // iteration minted: a REBIND of the variable (`x := ...`)
+            // releases the displaced box through it and clears it (the
+            // assignment lowering looks the Disposal up by slot, as for an
+            // Object local, #2960), so the release below fires exactly once
+            // per box and never on a rebound class / string.
+            d.boxReleaseState = forVarBoxState;
+        } else {
+            // The loop body re-enters this scope on every iteration, so the
+            // release must not run twice on one box: null the slot after it,
+            // and `bz_box_release` is null-safe for the iterations that
+            // re-bind it.
+            d.nullSlotAfterRelease = true;
+        }
         disposeStack_.back().push_back(d);
         terminated = lowerScopedBlock(fs.body);
         if (!terminated) emitDisposals(disposeStack_.back());

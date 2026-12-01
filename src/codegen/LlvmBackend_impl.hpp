@@ -26221,7 +26221,9 @@ private:
     // annotated `for` loop variable holds outlive the iteration that minted
     // it? TRUE (the safe direction — a leak, never a use-after-free) when the
     // loop variable's value can reach a longer-lived place. See the .cpp.
-    bool forVarBoxEscapes(const ast::ForStmt* fs);
+    // fix #10017: `*rebinds`, when given, is set when the body REBINDS the loop
+    // variable (a plain `:=` whose source the walker classified).
+    bool forVarBoxEscapes(const ast::ForStmt* fs, bool* rebinds = nullptr);
 
     // fix #2900 / §28.9 / §28.3 (v0.240): the set of `var` Object/interface
     // LocalDecl nodes whose initializer is a bare string-typed IDENTIFIER (e.g.

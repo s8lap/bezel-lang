@@ -64003,22 +64003,29 @@ void Emitter::collectBoxReleaseEligible(
 //
 // The two answers that differ from the LOCAL case, and both are the safe
 // direction (a leak, never a use-after-free):
-//   * `assignmentSourceKind` is left EMPTY, so an assignment TO the loop
-//     variable — a REBIND of the slot, whose value at the end of the
-//     iteration is then not the box this iteration minted — is "unknown
-//     provenance", which the walker answers as an escape;
+//   * (fix #10017) an assignment TO the loop variable — a REBIND of the slot,
+//     whose value at the end of the iteration is then not the box this
+//     iteration minted — is classified by the SAME source classifier as an
+//     Object local's reassignment (`boxLocalAssignmentSourceKind`: a fresh box,
+//     or definitely-not-a-box; an Object/interface-typed source of unknown
+//     provenance stays an escape), because the lowering keeps the slot's
+//     box-state bit (#2960) and releases the DISPLACED box at the rebind;
 //   * `boxAliasBorrowTargets` is left EMPTY, so binding the loop variable
 //     into another local is an escape (the #6309 alias relaxation needs the
 //     whole-function verdict map this per-`for` question does not build).
 //
 // The verdict is a property of the AST, so it is computed ONCE per `for`
 // statement — not once per iteration.
-bool Emitter::forVarBoxEscapes(const ast::ForStmt* fs) {
+bool Emitter::forVarBoxEscapes(const ast::ForStmt* fs, bool* rebinds) {
     if (!fs) return true;
-    BoxEscapeWalker w{ctx_, static_cast<const void*>(fs),
-                      /*assignmentSourceKind=*/{},
-                      /*isKnownBoxReceiver=*/{}};
+    BoxEscapeWalker w{
+        ctx_, static_cast<const void*>(fs),
+        [this](const ast::Expr* value) {
+            return boxLocalAssignmentSourceKind(value);
+        },
+        /*isKnownBoxReceiver=*/{}};
     w.stmt(fs);
+    if (rebinds) *rebinds = w.sawManagedAssignment;
     return w.escaped;
 }
 
