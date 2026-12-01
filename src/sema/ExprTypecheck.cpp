@@ -34801,12 +34801,36 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                 // §21.4 (v0.360): "An optional type annotation must match or
                 // be implicitly convertible from the source's element type."
                 // Conservative: an unresolved element type is not judged.
-                if (lsym->declType && !typeRefEqual(lsym->declType, forAnnot))
+                // fix #9933 (§5.1, §21.4, v0.361): a Dictionary / SortedDictionary
+                // source yields the synthetic entry RECORD `DictionaryEntry<K,V>`
+                // (above), and §5.1's closed table has no conversion from a
+                // record to a primitive (`string` included; `Object` is the
+                // boxing path). checkAssignable cannot own this rule: the
+                // stdlib entry-shaped calls (`d.Add(e)`, `d.Contains(e)`,
+                // #8169) are typed against the key parameter and rely on its
+                // acceptance of the entry, so the rule is stated here, where
+                // the source IS the entry.
+                if (lsym->declType && !lsym->declType->declaration &&
+                    lsym->declType->kind == TypeRef::Kind::Named &&
+                    lsym->declType->importedName == "DictionaryEntry" &&
+                    forAnnot->kind == TypeRef::Kind::Primitive &&
+                    forAnnot->primitive != PrimitiveType::Object) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, fs->span.begin,
+                        "the element of the `for` source (\xC2\xA7""21.4: an "
+                        "annotation must match or be implicitly convertible "
+                        "from the source's element type) is the record "
+                        "`DictionaryEntry`, and \xC2\xA7""5.1 has no implicit "
+                        "conversion from a record to a primitive type; "
+                        "annotate it `DictionaryEntry<K, V>` or read its "
+                        "`.Key` / `.Value`");
+                } else if (lsym->declType &&
+                           !typeRefEqual(lsym->declType, forAnnot))
                     checkAssignable(
                         lsym->declType, forAnnot, fs->span.begin,
-                        "the `for` loop variable annotation (\xC2\xA7""21.4: "
-                        "must match or be implicitly convertible from the "
-                        "source's element type)");
+                        "element of the `for` source (\xC2\xA7""21.4: an "
+                        "annotation must match or be implicitly convertible "
+                        "from the source's element type)");
                 lsym->declType = forAnnot;
             }
             forScope.names[fs->varName] = lsym;
