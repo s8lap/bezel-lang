@@ -15507,6 +15507,51 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 }
             }
         }
+        // fix #10061 (§22.5 / §14.5, v0.361): the §22.5 BINDING of this call's
+        // arguments to the callee's formals — `argFormal2[i]` is the formal
+        // argument `i` binds. §22.5: "Named arguments may appear in any order
+        // after positional arguments. Each supplied argument binds exactly one
+        // parameter and each parameter is bound by at most one supplied
+        // argument" — a NAMED argument binds the formal it NAMES, whatever its
+        // written position. §14.5, *Inputs and phases*: "Inference runs after
+        // arity filtering and named-argument binding (§22.5) fix the argument-
+        // to-parameter correspondence". So the formal a LAMBDA argument is
+        // typed against (`formalFnParamType2`) and the formals the §14.5
+        // phase-2 machinery below (`deferredLam2`, `inferredFnParamType2`)
+        // unifies the other arguments with are the BOUND ones — not the
+        // formal at the argument's written index. Before the fix,
+        // `MapIn(f := lambda(v) => v + 1, x := 3)` over `MapIn<T, R>(x: T,
+        // f: (T) -> R)` typed the lambda against `x: T` (not a function type,
+        // so it got no target) and the call was rejected ("cannot infer the
+        // type argument `R`") while the in-order spelling compiled.
+        //
+        // The binder is sema's own `bindArgsToParams` (the body `typeCall`'s
+        // §14.5 phase 1 and §5.1 check run, #9328). A call that does not bind
+        // (§22.5 reports it at `typeCall`) keeps the written index, which is
+        // exactly the pre-fix pairing; so does a callee with no formal list
+        // read here (an extern, a chain-call constructor).
+        std::vector<std::size_t> argFormal2;
+        bool argBindingOk2 = false;
+        if (calleeMd2 || calleeMs2) {
+            BindResult b2 = bindArgsToParams(
+                calleeMd2 ? sema::FormalsView::of(calleeMd2->params)
+                          : sema::FormalsView::of(*calleeMs2),
+                ce->args, ce->span.begin, std::string{}, /*emit=*/false);
+            if (b2.ok) {
+                argBindingOk2 = true;
+                argFormal2.resize(ce->args.size());
+                for (std::size_t i = 0; i < ce->args.size(); ++i)
+                    argFormal2[i] = i;
+                for (std::size_t p = 0; p < b2.paramToArg.size(); ++p)
+                    if (b2.paramToArg[p] >= 0)
+                        argFormal2[static_cast<std::size_t>(
+                            b2.paramToArg[p])] = p;
+            }
+        }
+        auto formalIndexOf2 = [&](std::size_t argIdx) -> std::size_t {
+            return argBindingOk2 && argIdx < argFormal2.size()
+                       ? argFormal2[argIdx] : argIdx;
+        };
         // fix #2657 (§22.4 "Inline `out` declarations" / §2.5, v0.236): an
         // IMPORTED method has NO `ast::MethodDecl` — `Loader::convertMember`
         // (ModuleLoader.cpp:940 —
@@ -15737,9 +15782,11 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         //     instead, and a NULLABLE listed bare `T` keeps the #5117
         //     fix-forward's bail there;
         //   * a callee with no AST decl (imported) or an extension method
-        //     (the receiver is not a positional `ce->args` entry), a named
-        //     argument written away from its own formal's position (codegen
-        //     pairs arguments with formals by position), or an overloaded
+        //     (the receiver is not a positional `ce->args` entry), a call
+        //     whose named arguments do not bind (§22.5 rejects it at
+        //     `typeCall`; #10061 lifted the former "written at its own
+        //     formal's position" condition once codegen's lambda pre-pass
+        //     read the §22.5 binding, #10059), or an overloaded
         //     name (the formal is one candidate's, not resolution's pick —
         //     #6161's hazard) unless exactly one candidate survives the
         //     §22.5 binding (`calleeArityUnique2` above);
@@ -15763,15 +15810,15 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 return false;
             if (!calleeArityUnique2 && !isSoleNamedCandidate(calleeMs2))
                 return false;
-            // A named argument is fine only where it already sits at its
-            // own formal's position (textual index == formal index).
-            for (std::size_t i = 0; i < ce->args.size(); ++i) {
-                const auto& ea = ce->args[i];
-                if (ea.name.empty()) continue;
-                if (i >= calleeMd2->params.size() ||
-                    calleeMd2->params[i].name != ea.name)
-                    return false;
-            }
+            // fix #10061 (§22.5 / §14.5, v0.361): a named argument is fine
+            // wherever it is written, provided the call BINDS — every formal
+            // read below is the bound one (`formalIndexOf2`), and codegen's
+            // monomorphization and lambda pre-pass read the same binding
+            // (#9328, #10059). The pre-fix condition (a named argument only
+            // at its own formal's position) existed because codegen paired by
+            // position.
+            for (const auto& ea : ce->args)
+                if (!ea.name.empty() && !argBindingOk2) return false;
             return true;
         }();
         auto isOutDeclModifier2 = [](std::string_view m) {
@@ -15790,17 +15837,19 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             for (const auto& ea : ce->args)
                 if (isOutDeclModifier2(ea.modifier) || !ea.value)
                     mayDefer = false;
-            for (std::size_t i = 0; mayDefer && i < ce->args.size() &&
-                                    i < calleeMd2->params.size(); ++i) {
+            // fix #10061: argument `i`'s formal is the one it BINDS.
+            for (std::size_t i = 0; mayDefer && i < ce->args.size(); ++i) {
+                const std::size_t fi = formalIndexOf2(i);
+                if (fi >= calleeMd2->params.size()) continue;
                 auto* lam = dynamic_cast<const ast::LambdaExpr*>(
                     ce->args[i].value.get());
-                if (!lam || !calleeMd2->params[i].type) continue;
+                if (!lam || !calleeMd2->params[fi].type) continue;
                 bool unannotated = false;
                 for (const auto& lp : lam->params)
                     if (!lp.type) unannotated = true;
                 if (!unannotated) continue;
                 const TypeRef* ft =
-                    ctx_.resolvedType(*calleeMd2->params[i].type);
+                    ctx_.resolvedType(*calleeMd2->params[fi].type);
                 if (!ft || ft->kind != TypeRef::Kind::Function) continue;
                 for (const auto& fp : ft->funcParams)
                     if (mentionsOwnGeneric(fp.type)) deferredLam2[i] = 1;
@@ -15892,7 +15941,11 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         auto inferredFnParamType2 =
             [&](std::size_t pos, TypeRef* pt) -> TypeRef* {
             if (!phase2Eligible2) return nullptr;
-            if (pos >= ce->args.size() || pos >= calleeMd2->params.size())
+            // fix #10061: `pos` is the lambda's ARGUMENT index (written
+            // order, which is phase 2's order); each argument's FORMAL is the
+            // one it binds (`formalIndexOf2`).
+            if (pos >= ce->args.size() ||
+                formalIndexOf2(pos) >= calleeMd2->params.size())
                 return nullptr;
             // Arguments after `pos` have been visited only when this lambda
             // was deferred to phase 2; reading a later argument's type
@@ -15901,13 +15954,14 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             std::unordered_map<std::string_view, TypeRef*> inferred;
             std::unordered_set<std::string_view> codegenBound;
             bool narrowedNullableArg = false;
-            for (std::size_t i = 0; i < ce->args.size() &&
-                                    i < calleeMd2->params.size(); ++i) {
+            for (std::size_t i = 0; i < ce->args.size(); ++i) {
                 if (i == pos) continue;
                 if (i > pos && !phase1Done) break;
+                const std::size_t fi = formalIndexOf2(i);
+                if (fi >= calleeMd2->params.size()) continue;
                 const auto& ea = ce->args[i];
                 if (isOutDeclModifier2(ea.modifier)) continue;
-                if (!ea.value || !calleeMd2->params[i].type) continue;
+                if (!ea.value || !calleeMd2->params[fi].type) continue;
                 // Phase 2 is in argument order: a lambda literal after this
                 // one has produced no binding yet.
                 if (i > pos &&
@@ -15919,7 +15973,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 if (at->kind == TypeRef::Kind::Primitive &&
                     at->primitive == PrimitiveType::Object && at->nullable)
                     continue;
-                unifyArgSubst(calleeMd2->params[i].type.get(), at,
+                unifyArgSubst(calleeMd2->params[fi].type.get(), at,
                               calleeOwnGenericNames, inferred);
                 // A §7.4-narrowed nullable read is of its NON-nullable type
                 // at the call (§22.6 *The argument's static type*), but
@@ -15931,7 +15985,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // Codegen skips a `null` literal argument outright (#885).
                 if (!dynamic_cast<const ast::NullLiteralExpr*>(ea.value.get()))
                     codegenBinds2(
-                        ctx_.resolvedType(*calleeMd2->params[i].type), at,
+                        ctx_.resolvedType(*calleeMd2->params[fi].type), at,
                         codegenBound);
             }
             if (inferred.empty()) return nullptr;
@@ -15996,10 +16050,12 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             }
             return substPt;
         };
+        // fix #10061: `pos` is the lambda's ARGUMENT index; the formal it is
+        // typed against is the one that argument BINDS (§22.5).
         auto formalFnParamType2 =
             [&](std::size_t pos) -> TypeRef* {
             if (!calleeMd2 && !calleeMs2) return nullptr;
-            TypeRef* pt = formalOutParamType2(pos);
+            TypeRef* pt = formalOutParamType2(formalIndexOf2(pos));
             if (!calleeOwnGenericNames.empty() && pt &&
                 pt->kind == TypeRef::Kind::Function) {
                 if (TypeRef* inferredPt = inferredFnParamType2(pos, pt))
