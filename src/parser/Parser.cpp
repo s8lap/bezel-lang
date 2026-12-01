@@ -576,6 +576,65 @@ bool Parser::isReservedWordName(std::string_view word) const {
     return false;
 }
 
+// §22.3 / A.4 / A.7 (v0.361, #9993): the MODIFIER vocabulary of a parameter
+// declaration — `ref`, `out` (with A.7's `"out" "owned"?` compound) and
+// `owned`.
+//
+// The current token is one of those words AND a NAME can follow it — the name
+// it would modify (an Identifier) or the bare ignore `_`. A modifier is
+// always followed by the name it modifies, so the word is the NAME exactly
+// when no name follows it: `out: int` (the word followed by the ':' of its
+// own field) names a field, `out x` modifies one. This is the same test the
+// lambda-parameter path uses (Parser_Exprs.cpp), so the two slots read a
+// modifier the same way.
+bool Parser::parameterModifierFollowsName() {
+    if (current_.kind != TokenKind::Keyword) return false;
+    if (current_.text != "ref" && current_.text != "out" &&
+        current_.text != "owned") {
+        return false;
+    }
+    const Token& next = peekAt(1);
+    if (next.kind == TokenKind::Identifier || next.kind == TokenKind::Discard) {
+        return true;
+    }
+    // §22.3: "The combination `out owned` is the only modifier compound" —
+    // A.7's FuncParamMods spell it `"out" "owned"?`, so the `owned` after
+    // `out` is the second half of the compound, not a name.
+    return current_.text == "out" && next.kind == TokenKind::Keyword &&
+           next.text == "owned";
+}
+
+// §22.3 / Appendix A.3 (v0.361, #9993): a parameter MODIFIER written in a
+// slot that admits none.
+//
+// A.3's `PositionalField ::= Identifier ":" Type` carries no modifier at all:
+// §28.1's list of the positions `owned` may appear in does not include a
+// record's positional field (§9.7 — a record carries no disposal obligation),
+// and `ref` / `out` are §22.3's parameter modifiers, which a field is not.
+// So the word the author wrote in that slot is the modifier they tried to
+// write, not the name they meant: the diagnostic says so, AT the modifier,
+// and the word is consumed so the name that follows still parses and the
+// field list does not cascade into "expected ':' after positional field name"
+// and "expected ')' to close positional / primary-ctor list" (issue #9993).
+//
+// `out owned` is §22.3's only modifier compound, so its two words are
+// reported as one modifier.
+void Parser::reportPositionalFieldModifier() {
+    std::string modifier(current_.text);
+    const SourceLocation loc = current_.location;
+    advance();
+    if (modifier == "out" && current_.kind == TokenKind::Keyword &&
+        current_.text == "owned") {
+        modifier += " owned";
+        advance();
+    }
+    std::string msg = "`";
+    msg += modifier;
+    msg += "` is a parameter modifier and a positional field takes no "
+           "modifier (\xc2\xa7""22.3, Appendix A.3); drop it";
+    diagnostics_.report(Severity::Error, loc, std::move(msg));
+}
+
 // A.4 `ArgModifiers ∈ { ref | out var? | out using var | scoped }`: the
 // marker word is followed by its PAYLOAD — the argument's expression (an
 // Identifier) or the marker's own `var` / `using` forms. A reserved word in

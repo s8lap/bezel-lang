@@ -3468,6 +3468,18 @@ std::vector<ast::Param> Parser::parsePositionalFieldList() {
         // fix #2482: stamp the field's own location at its first token (the
         // name) so a member diagnostic points at the field, not the record.
         p.loc = current_.location;
+        // §22.3 / Appendix A.3 (v0.361, #9993): a parameter MODIFIER written
+        // in a POSITIONAL-FIELD slot. A.3's `PositionalField ::= Identifier
+        // ":" Type` admits no modifier — §28.1's list of the positions `owned`
+        // may appear in does not include a record's positional field (§9.7) —
+        // so the word is the modifier the author wrote, not the name they
+        // meant. It is reported AT the modifier and consumed, so the name
+        // that follows still parses and the field list does not cascade into
+        // "expected ':' after positional field name" and "expected ')' to
+        // close positional / primary-ctor list" (issue #9993).
+        if (parameterModifierFollowsName()) {
+            reportPositionalFieldModifier();
+        }
         if (atDiscard()) {
             // §1.3 / §17.13 (v0.244, #3049): every declaration named `_` is
             // a compile error — `_` is a reserved token, not an Identifier.

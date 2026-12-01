@@ -117,6 +117,22 @@ private:
     // declaration introduced, so the legal call-site spelling stays legal
     // (issue #9971).
     bool argumentModifierPayloadFollows();
+    // §22.3 / A.4 / A.7: the MODIFIER vocabulary of a parameter declaration —
+    // `ref`, `out` (with A.7's `"out" "owned"?` compound) and `owned`. True
+    // iff the current token is one of those words AND a NAME can follow it —
+    // the name it would modify (an Identifier) or the bare ignore `_`. A
+    // modifier is always followed by the name it modifies, so the word is the
+    // NAME exactly when no name follows it: `out: int` (the word followed by
+    // the ':' of its own field) names a field, `out x` modifies one.
+    bool parameterModifierFollowsName();
+    // §22.3 / Appendix A.3 (v0.361, #9993): a parameter MODIFIER written in a
+    // slot that admits none. A.3's `PositionalField ::= Identifier ":" Type`
+    // carries no modifier — §28.1's list of the positions `owned` may appear
+    // in does not include a record's positional field (§9.7), and `ref` /
+    // `out` are §22.3's parameter modifiers, which a field is not. The word
+    // is reported AT the modifier and CONSUMED, so the name that follows
+    // still parses and the slot does not cascade into follow-on errors.
+    void reportPositionalFieldModifier();
     // A.6 `DiscardStmt ::= "_" ":=" Expression ";"` (§17.13). current_ is the
     // `_` token; §17.13 states the form "is recognized lexically by the
     // leading `_` token", which since v0.244 is the ONLY way to reach it —
