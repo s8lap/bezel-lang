@@ -1256,21 +1256,37 @@ llvm::Function* Emitter::specializedClassCompareToFn(
     // substitution the BODY is built under moves to the base's names.
     if (!ms->parent || !ty->declaration) return nullptr;
     const bool inheritedCompareTo = (ms->parent != ty->declaration);
-    // The thunk loads two `ptr`s and calls `i32 (ptr, ptr)`. Require the
-    // TEMPLATE to already have that signature before specializing: it is the
-    // signature `CompareTo(other: Self): int` produces for every instantiation
-    // (a class-typed parameter lowers to `ptr` in the template exactly as in
-    // the specialization), while a `CompareTo(other: T): int` — legal, but not
-    // the §14.2 `T: IComparable<T>` shape `Sort()` is admitted under — lowers
-    // its parameter to the i32 placeholder here and to the concrete width
-    // there. Checking the PARAMETER shapes on the template rather than on the
-    // built specialization declines them without emitting a body at all.
+    // The thunk loads two `ptr`s and calls `i32 (ptr, ptr)`. The TEMPLATE's
+    // own shape decides whether the specialization can carry that call.
+    //
+    // fix #10020 (spec §14.1 *Instantiation and its site* / §14.2 *Interface
+    // conformance* rule 1, stdlib §4.4 / §2.8, v0.361): a `CompareTo(other:
+    // T)` declared by a GENERIC base and INHERITED by the element lowers its
+    // parameter to the i32 PLACEHOLDER in the erased template, while the
+    // SPECIALIZATION at the element's own instantiation takes the BOUND type
+    // — a class, hence a `ptr`. So the placeholder shape is ADMITTED here,
+    // and the SPECIALIZATION's own shape — re-derived under the ancestor
+    // substitution, and checked after the body is built — is what decides.
+    // That is the same discipline #8272's collection path uses: the
+    // ordering call must reach `B2<Item2>.CompareTo(other: Item2)`, never
+    // the erased `B2<T>.CompareTo(other: T)`.
+    //
+    // The `other: Self` shape (a class-typed parameter) lowers to a `ptr` in
+    // the template exactly as in the specialization, so it is unaffected.
     llvm::FunctionType* tft = templateFn ? templateFn->getFunctionType()
                                          : nullptr;
     if (!tft || tft->getNumParams() != 2 || tft->isVarArg() ||
         !tft->getReturnType()->isIntegerTy(32) ||
-        !tft->getParamType(0)->isPointerTy() ||
-        !tft->getParamType(1)->isPointerTy())
+        !tft->getParamType(0)->isPointerTy())
+        return nullptr;
+    const bool templateTakesPointer = tft->getParamType(1)->isPointerTy();
+    // The placeholder shape is only meaningful for an INHERITED member of a
+    // GENERIC base: that is the shape whose compiled body IS the erased
+    // template, and whose specialization the ancestor substitution composes.
+    // A member the element declares ITSELF, and a member of a non-generic
+    // base, are declined here exactly as before.
+    if (!templateTakesPointer &&
+        (!inheritedCompareTo || sema::genericParamCount(ms->parent) == 0))
         return nullptr;
     if (isStaticMethod(ms)) return nullptr;  // `this` is the thunk's first arg
 
@@ -1306,6 +1322,37 @@ llvm::Function* Emitter::specializedClassCompareToFn(
             newSema[gpNames[gi]] = instArgs[gi];
         }
     }
+    if (!templateTakesPointer) {
+        // fix #10020: the DECLARED parameter must be the ANCESTOR's own type
+        // parameter — `CompareTo(other: T)` in `class B2<T>` — so that the
+        // ancestor substitution binds it and the specialization's parameter
+        // is the BOUND type. A parameter of any other declared type
+        // (`other: int`) does not move under the substitution, so the
+        // specialization would be built with a `ptr` parameter its body does
+        // not read as one; declining HERE (before the body is emitted) leaves
+        // the pre-#10020 behaviour untouched rather than emitting a body
+        // whose shape does not match its call.
+        //
+        // The check reads the DECLARATION's spelling (`ci.params`), not a
+        // second resolution of it: the parameter's type must be spelled as
+        // one of the ancestor's OWN type parameters, and the substitution's
+        // LLVM half must lower that parameter to a POINTER — the thunk calls
+        // the comparator with the ELEMENT POINTER.
+        std::string_view declaredParamTypeParam;
+        if (ci.params && ci.params->size() == 1) {
+            const ast::Type* pt = (*ci.params)[0].type.get();
+            if (pt && pt->kind == ast::TypeKind::Named && !pt->nullable &&
+                pt->name && pt->name->parts.size() == 1)
+                declaredParamTypeParam = pt->name->parts[0];
+        }
+        bool isAncestorTypeParam = false;
+        for (std::string_view n : sema::genericParamNames(ms->parent))
+            if (n == declaredParamTypeParam) { isAncestorTypeParam = true; break; }
+        if (!isAncestorTypeParam) return nullptr;
+        auto lit = newSubst.find(declaredParamTypeParam);
+        if (lit == newSubst.end() || !lit->second->isPointerTy())
+            return nullptr;
+    }
     genericSubst_ = std::move(newSubst);
     genericSubstSemaTy_ = std::move(newSema);
     // buildSpecializedMethodFn caches on (ms, subst, identity keys, paramTys),
@@ -1321,12 +1368,18 @@ llvm::Function* Emitter::specializedClassCompareToFn(
     // The RETURN type is the one shape the template pre-check cannot settle: it
     // is re-derived from the declared return type UNDER the substitution, so a
     // `CompareTo(): T` bound to `long` is `i32` on the template and `i64` here.
-    // Unlike the parameter checks above this one necessarily runs AFTER the body
-    // is built, so declining leaves an unused internal function in the module
-    // (harmless — nothing references it — but it is not the "no dead body" the
-    // parameter pre-check gives).
+    // The PARAMETER shapes are settled the same way for the fix #10020
+    // placeholder shape — the specialization's own parameters are what the
+    // thunk's call must match — so unlike the `other: Self` shape (whose
+    // parameter does not move under the substitution, and is therefore settled
+    // by the template pre-check above) this check necessarily runs AFTER the
+    // body is built, and declining leaves an unused internal function in the
+    // module (harmless — nothing references it — but it is not the "no dead
+    // body" the parameter pre-check gives).
     llvm::FunctionType* sft = specFn->getFunctionType();
-    if (sft->getNumParams() != 2 || !sft->getReturnType()->isIntegerTy(32))
+    if (sft->getNumParams() != 2 || !sft->getReturnType()->isIntegerTy(32) ||
+        !sft->getParamType(0)->isPointerTy() ||
+        !sft->getParamType(1)->isPointerTy())
         return nullptr;
     return specFn;
 }

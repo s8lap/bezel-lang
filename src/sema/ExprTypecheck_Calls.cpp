@@ -20111,6 +20111,80 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                                         "IComparable")) {
                                 isComparableElem = true;
                             }
+                            // fix #10020 (spec §14.2 *Interface conformance*
+                            // rule 1 / §14.1 *Instantiation and its site*,
+                            // stdlib §4.4 / §2.8, v0.361): the CLASS family
+                            // is ALSO decided by
+                            // `classOrIfaceComparableAtInstance` — THE ONE
+                            // predicate the §5.1 `Min()`/`Max()` gate reads
+                            // for a class — so the two gates cannot disagree
+                            // about the same element type.
+                            //
+                            // THE DEFECT THIS CLOSES. The chain above reads
+                            // the element's OWN `baseTypeRefs` — its DIRECT
+                            // base list — and the `#3139` fallback reads the
+                            // DIRECT list by NAME. So a class that reaches
+                            // `IComparable<T>` through a GENERIC BASE
+                            // (`class B2<T>: IComparable<T>`, `class Item2:
+                            // B2<Item2>`) was REFUSED with "Item2 does not
+                            // implement IComparable<Item2>", while §14.2 rule 1
+                            // admits an INHERITED implementation ("inherits
+                            // from a class which conforms to I") and the §5.1
+                            // `Min()`/`Max()` gate — which reads the base
+                            // CLOSURE (`inheritsBuiltinInterface`) and then
+                            // §12.9's own instantiation walk
+                            // (`collectAncestorInstantiationsOf`) — admitted
+                            // the very same element. MEASURED on r30-c1:
+                            // `Array<Item2>.Sort()` and `Array<Item2>.Sorted()`
+                            // were refused while `Array<Item2>.Min()` was
+                            // admitted.
+                            //
+                            // The shared predicate answers BOTH questions the
+                            // hand-rolled chain answered separately: the NAME
+                            // question (does the closure reach `IComparable`
+                            // at all?) and the INSTANTIATION question (at the
+                            // element's OWN type arguments, does it reach
+                            // `IComparable<elem>`?). The #2772 item-2 strict
+                            // check — `class X: IComparable<int>` is NOT
+                            // comparable by X's own identity — is the second
+                            // question, asked by §12.9's own walk, so the
+                            // assignment check, the §5.1 gate and this one
+                            // cannot disagree. A class that reaches
+                            // `IComparable` only at OTHER type arguments
+                            // (`class Item3: B2<int>`) stays refused, exactly
+                            // as it is today.
+                            //
+                            // ⚠ A NULLABLE element is REFUSED here: §14.2's
+                            // constraint table reads `where T: IFoo` as
+                            // "NON-NULLABLE types conforming to `IFoo`", so
+                            // `T = Box?` does not satisfy `where T:
+                            // IComparable<T>`. The shared predicate LEAVES the
+                            // nullable case undecided ("not decided here"), so
+                            // the refusal is stated HERE — the same ground the
+                            // corpus case `s14_2_1901` (`Array<Guid?>.Sort()`)
+                            // pins, and the same ground the chain above
+                            // refuses `Array<Box?>.Sort()` on.
+                            //
+                            // ⚠ This arm is ADDITIVE: it can only turn a
+                            // refusal into an admission, and every shape the
+                            // chain above admits is admitted here too (a
+                            // direct `IComparable<elem>` is a closure hit at
+                            // the element's own instantiation). The RECORD
+                            // and ENUM families keep their own arms below —
+                            // the shared predicate is kind-restricted to
+                            // Class and Interface, so it cannot answer for
+                            // them — and the INTERFACE family keeps
+                            // `sema::selfComparableIface`, the predicate
+                            // codegen's interface comparator reads too, so
+                            // the two cannot drift apart.
+                            if (!isComparableElem && elemTy472 &&
+                                elemTy472->kind == TypeRef::Kind::Named &&
+                                elemTy472->declaration &&
+                                elemTy472->declaration->kind ==
+                                    ast::TypeDeclKind::Class)
+                                isComparableElem =
+                                    !elemTy472->nullable &&
+                                    classOrIfaceComparableAtInstance(elemTy472);
                             // fix #2768 (stdlib §4.4 / §2.8, spec §14.2,
                             // v0.240): (c) an INTERFACE element that names
                             // `IComparable<E>` with E the interface ITSELF.
