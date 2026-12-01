@@ -27836,6 +27836,32 @@ void ExprTC::runMethodBody(
             // expression must be `bool` (§4.1 — no truthiness). Conservative
             // like checkConditionIsBool: skip when the type is unresolved so
             // this pass never false-positives on incomplete typing.
+            //
+            // fix #10037 (§22.16 / §4.1, v0.361): the gate read only the
+            // PRIMITIVE kinds, so a clause expression whose resolved type is
+            // a CLASS, a RECORD, an ENUM, a CHOICE, a function value or an
+            // inline array was ADMITTED and reached codegen, which branched
+            // on the value — `br ptr %req.fail` (a class), `br i32 %req.fail`
+            // (an enum) — IR the LLVM verifier rejects ("Branch condition is
+            // not 'i1' type!"), so the compile ABORTED with a codegen error
+            // (or, on a class, crashed the back end outright) instead of
+            // reporting a diagnostic.
+            //
+            // §22.16 "Clause typing: bool, pure, borrow-only" says "The
+            // expression must be of type `bool` (§4.1 — no truthiness)", and
+            // §4.1 says "No implicit conversion to or from any other type" —
+            // so a class, a record, an enum, a choice, a function value and
+            // an inline array are exactly as not-a-`bool` as an `int` is, and
+            // no conversion would make any of them one.
+            //
+            // This is the §22.16 twin of #10026's §21.2 condition gate
+            // (`ExprTC::checkConditionIsBool`): the SAME widening of the kind
+            // set, in the SAME order, and the SAME rejection the primitive
+            // arm below already reports — the same message on the same span,
+            // so NO new diagnostic is introduced and no diagnostic text
+            // changes. `Kind::Error` is the one kind left alone: the clause's
+            // type did not resolve, so the resolution diagnostic is the
+            // report, and a second one here would only cascade.
             TypeRef* t = ctx_.exprType(*c.expr);
             if (!t) continue;
             if (t->kind == TypeRef::Kind::Primitive &&
@@ -27847,8 +27873,15 @@ void ExprTC::runMethodBody(
                                 "be used in a clause (§22.16, §7.11)"));
                 continue;
             }
-            if (t->kind != TypeRef::Kind::Primitive) continue;
-            if (t->primitive == PrimitiveType::Bool) continue;
+            if (t->kind == TypeRef::Kind::Primitive) {
+                if (t->primitive == PrimitiveType::Bool) continue;
+                ctx_.diagnostics().report(
+                    Severity::Error, c.expr->span.begin,
+                    std::string("a contract clause's expression must be `bool` "
+                                "(§22.16)"));
+                continue;
+            }
+            if (t->kind == TypeRef::Kind::Error) continue;
             ctx_.diagnostics().report(
                 Severity::Error, c.expr->span.begin,
                 std::string("a contract clause's expression must be `bool` "
