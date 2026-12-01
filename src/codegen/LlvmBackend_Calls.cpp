@@ -20115,26 +20115,6 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     }
 
     if (cls == "Math") {
-        // fix #9974 (spec §14.2 *Interface conformance* rule 2, §22.6, §11.2,
-        // v0.361; stdlib §2.2 / §2.8): the CLASS operand's `CompareTo` — the
-        // overload whose parameter IS the operand type, not the first member
-        // of the name (`findMethodByName`). Overloads are legal (§22.6), so a
-        // `CompareTo(other: int)` declared before `CompareTo(other: C)` was
-        // selected in its place: the `int` overload's ABI is
-        // `int CompareTo(ptr, i32)`, so the comparison passed the operand
-        // POINTER where the callee wanted an `i32` and the IR verifier
-        // ABORTED the compiler. The lookup itself lives in
-        // LlvmBackend_CompareToOverload.hpp — ONE spelling, shared with the
-        // comparator thunk (LlvmBackend_Calls3.cpp) and the collection arms.
-        auto classCompareTo =
-            [&](const sema::TypeSymbol* d) -> sema::MethodSymbol* {
-            return classCompareToOverload(
-                ctx_, d,
-                [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
-                [&](const sema::TypeSymbol* dd) {
-                    return findMethodByName(dd, "CompareTo");
-                });
-        };
         // #1141 / stdlib §1: Math.Min/Max/Clamp are declared ONLY as the generic
         // `Min<T>(a, b): T where T: IComparable<T>` (no numeric overload). For a
         // non-numeric value-type argument (a record/enum that implements
@@ -20188,8 +20168,69 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                  // (override/virtual) it dispatches through the vtable; otherwise the
                  // concrete class's compiled body is called directly.
                  t->declaration->kind == ast::TypeDeclKind::Class)) {
-                if (sema::MethodSymbol* cm = classCompareTo(t->declaration))
-                    if (cm->params.size() == 1) return cm;
+                // fix #9991 (spec §14.2 *Interface conformance* rule 2 and
+                // §22.6, v0.361; stdlib §2.2 / §2.8): the comparison member is
+                // the operand's OWN `IComparable<T>.CompareTo(other: T)` — the
+                // overload whose parameter IS the declaring type — and that
+                // decision belongs to the ONE lookup `selfCompareToOverload`
+                // (fix #9444; moved into `LlvmBackend_CompareTo.hpp` by fix
+                // #9976 precisely so that a second copy could not survive).
+                //
+                // `findMethodByName` returns the FIRST member of a NAME and
+                // overloads are legal (§22.6), so with `CompareTo(other: int)`
+                // declared BEFORE `CompareTo(other: R)` this lambda's own copy
+                // read the `int` overload and the `Math.Min`/`Max`/`Clamp` arm
+                // then called it with a RECORD operand — malformed IR, and an
+                // ABORTED compiler on a program the documents admit. §14.2
+                // rule 2 says the matching member of `IComparable<R>` is the
+                // one whose parameter IS `R`, so the lookup is now the same one
+                // the comparator thunks (fix #9444) and the SELECTOR
+                // `Min`/`Max` arm (fix #9976) ask: ONE spelling of the
+                // decision, so the paths cannot disagree.
+                if (sema::MethodSymbol* cm = selfCompareToOverload(
+                        ctx_, t->declaration,
+                        [&](sema::MethodSymbol* m) {
+                            return methodFns_.count(m) != 0;
+                        }))
+                    return cm;
+                // fix #9991: a CLASS's witness may be declared at a type the
+                // class CONVERTS TO rather than at the class's own type — at
+                // an INTERFACE type the class implements (§14.2 rule 1: "the
+                // class declares the matching members"), or at a BASE CLASS's
+                // type (rule 1: "inherited (a base class declares them)"). The
+                // class's receiver is a POINTER (CG19), so the operand is
+                // passed as that base/interface — a reference conversion
+                // (§5.1), never a re-typed value. This is the shape
+                // `math_minmax_iface_arg_2782`'s
+                // `control_class_argument_unchanged` row pins (`class Node:
+                // IFoo` with `CompareTo(other: IFoo)`), so it keeps working;
+                // the lookup is the sibling of `selfCompareToOverload` in the
+                // same header, so the two spellings of the decision live in
+                // ONE place.
+                if (t->declaration->kind == ast::TypeDeclKind::Class) {
+                    std::vector<const sema::TypeSymbol*> chain;
+                    std::vector<const sema::TypeSymbol*> byRef;
+                    for (const sema::TypeSymbol* c = t->declaration; c;
+                         c = baseClassOf(c)) {
+                        chain.push_back(c);
+                        for (const sema::TypeSymbol* b : c->baseTypes) {
+                            if (!b) continue;
+                            if (b->kind == ast::TypeDeclKind::Class ||
+                                b->kind == ast::TypeDeclKind::Interface)
+                                byRef.push_back(b);
+                        }
+                    }
+                    if (sema::MethodSymbol* cm = convertibleCompareToOverload(
+                            ctx_, chain, byRef,
+                            [&](sema::MethodSymbol* m) {
+                                return methodFns_.count(m) != 0;
+                            }))
+                        return cm;
+                }
+                // Otherwise: the §14.2 rule-3 INTERFACE substitution
+                // (`selfComparableIfaceCompareTo`) below, and failing that the
+                // #2786 guard refuses the call — the outcome a type with no
+                // dispatchable `CompareTo` already had.
             }
             // fix #2782 (stdlib §2.2, spec §14.2, v0.240): an INTERFACE
             // argument was omitted from the kind test above, so this returned
