@@ -10151,168 +10151,109 @@ void ExprTC::checkAssignable(
             "sequence, which converts to no primitive type");
         return;
     }
-    // fix #9975 (§5.1, stdlib §4.8, v0.361): the `DictionaryEntry<K, V>` RECORD
-    // as the SOURCE of a conversion to a PRIMITIVE.
+    // fix #10024 (§5.1, stdlib §3.2 / §4.8 / §4.9 / §7.4, v0.361; subsumes
+    // #9975's `DictionaryEntry` arm and #9986's `DrainedEntry` arm): a
+    // declaration-less BUILT-IN stdlib type as the SOURCE of a conversion to a
+    // CONCRETE PRIMITIVE.
     //
-    // stdlib §4.8 declares the entry type a RECORD:
-    //   `public record DictionaryEntry<K, V>(Key: K, Value: V);`
-    // and §5.1's implicit-conversion table is CLOSED — it lists numeric
-    // widening/narrowing rows, the nullable rows, the reference conversions
-    // and the boxing row, and NO record→primitive row. So
-    // `var n: int := e` over an entry has no row to satisfy and must be
-    // REFUSED.
+    // §5.1's implicit-conversion table is CLOSED. Its reference rows are
+    // identity, class to base class up to `Object`, any type to `Object`, a
+    // type to an interface it implements, interface to extended interface, a
+    // type parameter to its bound and the variance-induced ones, plus the
+    // nullable rows; its only primitive rows are primitive-to-primitive. No
+    // row has a class, interface or record source and a primitive target, so a
+    // stdlib reference/record type converts to a primitive nowhere (`Object`
+    // is the one primitive-spelled target the boxing row admits, excluded
+    // here exactly as in every sibling arm).
     //
-    // MEASURED on the base (r30-c1 @ 7dfe30c70), before this arm:
-    //   * `var n: int := e` COMPILED and the `int` slot held the entry's
-    //     ADDRESS — the program printed 924713024 (the issue's own run
-    //     printed 870417968; the same defect, a different address);
-    //   * at a `string` / `char` / `bool` target the same read emitted
-    //     MALFORMED IR ("Call parameter type does not match function
-    //     signature!", "Trunc only operates on integer") and the LLVM
-    //     verifier ABORTED the compile;
-    //   * `e in d` (the §17.5 key-membership form) emitted malformed IR too
-    //     ("Invalid operand types for ICmp instruction"), and
-    //   * `Take(e)` at a user `method Take(s: string)` emitted malformed IR
-    //     ("Call parameter type does not match function signature!").
-    // So the conversion was not a silent wrong value only: it reached the
-    // back end as a mis-typed slot.
+    // WHY A SINGLE RULE. A declaration-less `Named` built-in reaches
+    // `checkAssignable` with `declaration == nullptr`, so #1178's mixed
+    // class/primitive gate (keyed on a declaration) misses it; the three
+    // name-table arms further down (#4733/#4760 `isHeapPointerReferenceBuiltin`
+    // / `isBuiltinExceptionName`, #4767 `isReservedBuiltinTypeName`) each cover
+    // ONE registry table, and every built-in type in NONE of those tables fell
+    // through to the catch-all accept. MEASURED on r30-c1 + #9975 + #9986
+    // (issue #10024's 88-name sweep, `var n: int := x;`): `Encoding`,
+    // `TextReader`, `TextWriter`, `Type`, `OwningSlotMap<int>` compiled clean
+    // (the slot held the object's ADDRESS) and `Stream` reached the IR
+    // verifier. #9975 and #9986 had each closed the same hole for ONE name,
+    // with a name-keyed arm; the predicate is "is this a built-in stdlib type
+    // (`isBuiltinTypeName`, the resolver's own authority) that the later
+    // arms' tables do not already own?", not a list of names.
     //
-    // WHY THE ENTRY NEEDS AN ARM OF ITS OWN. `DictionaryEntry<K, V>` has no
-    // user TypeSymbol under EITHER carrier of the name (`declaration ==
-    // nullptr`), and every record arm of this function keys on
-    // `from->declaration` — the mixed class/primitive gate, the Named-Named
-    // gate, the value-builtin gate — so the entry fell through all of them
-    // to the catch-all accept. `headName()` is the ONE spelling that
-    // recognises BOTH carriers: the synthetic `importedName="DictionaryEntry"`
-    // tag (the `for`-handler element type) and the WRITTEN annotation's
-    // astNode head (§29.2's wrap face, `var e: IEnumerable<DictionaryEntry<
-    // string, V>> := d;`) — the same pair the §9.4 `DictionaryEntry` guard
-    // reads (the `.Key`/`.Value` read-only arm in the assignment handler),
-    // so the two carriers cannot drift apart again.
-    //
-    // `Object` stays admitted: §8.6's boxing is the one conversion a record
-    // has, and the §4.8 entry is a value record, so `var o: Object := e` is
-    // legal (MEASURED: it compiles on the base and must keep compiling).
-    //
-    // THE ONE EXEMPTION, and why it is not in this function. The
-    // entry-shaped members of `Dictionary<K, V>` — `Add(entry)`,
-    // `Contains(entry)`, `Remove(entry)`, the
-    // `ICollection<DictionaryEntry<K, V>>` forms of stdlib §4.8 (and stdlib
-    // §1's elision rule) — take an ENTRY, so the entry is admitted THERE.
-    // This compiler types those positions against the KEY parameter
-    // (`checkBuiltinCollectionCallArgs` reads `recvTy->genericArgs[0]`), so
-    // the entry arrives here with a PRIMITIVE target and would be refused
-    // here. The exemption is therefore stated at the ONE call site that
-    // knows the position is entry-shaped (`allowDictionaryEntrySource`), not
-    // here — a position that merely HOLDS an entry (a local, a field, a
-    // `string` parameter) gets no exemption. `OwningDictionary` (§4.9) and
-    // `SortedDictionary` (§4.17) declare NO entry form — `IDisposable` only /
-    // read-only — so their keyed `Contains(key: K)` / `Remove(key: K)`
-    // positions refuse the entry, as they must.
-    //
-    // The same flag is set when the call has ALREADY been refused by another
-    // gate, so that a refused call keeps ONE diagnostic (the one-diagnostic-
-    // per-call discipline): `sd.Add(entry)` / `od.Add(entry)` are refused by
-    // the §22.6 arity table (§4.17 declares no arity-1 `Add`; §4.9 declares
-    // no entry form), and the entry is not diagnosed a second time.
-    if (!allowDictionaryEntrySource &&
-        from->kind == TypeRef::Kind::Named && !from->declaration &&
-        from->headName() == "DictionaryEntry" &&
-        to->kind == TypeRef::Kind::Primitive &&
-        to->primitive != PrimitiveType::Object) {
-        reportNotConvertible(
-            "the source is the record `DictionaryEntry<K, V>` (stdlib §4.8), "
-            "and §5.1's implicit-conversion table is closed and lists no "
-            "conversion from a record to a primitive type — read the entry's "
-            "`.Key` or `.Value` instead");
-        return;
-    }
-    // fix #9986 (§5.1, stdlib §4.9, v0.361): the `DrainedEntry<K, V>` CLASS
-    // as the SOURCE of a conversion to a CONCRETE PRIMITIVE.
-    //
-    // stdlib §4.9 (v0.361) declares the drain entry a CLASS:
-    //   `public class DrainedEntry<K, V>: IDisposable where V: class`
-    // and §5.1's implicit-conversion table is CLOSED — it lists the numeric
-    // widening/narrowing rows, the nullable rows, and the reference
-    // conversions (identity, class to base class up to `Object`, any type to
-    // `Object`, a type to an interface it implements, interface to extended
-    // interface, a type parameter to its bound, and the variance-induced
-    // ones) — and NO class→primitive row. So `var n: int := entry` over a
-    // drained entry has no row to satisfy and must be REFUSED.
-    //
-    // MEASURED on the base (r30-c1 @ 58d09440f), before this arm: the
-    // program's `var n: int := entry;` COMPILED CLEAN — exit 0, no
-    // diagnostic beyond the §28.3 must-use warning on the owned `d` — and
-    // the `int` slot took the entry class's ADDRESS. The WRITTEN spelling
-    // (`var e: DrainedEntry<string, R> := default(…); var n: int := e;`)
-    // behaved the same: compiled clean, no diagnostic.
-    //
-    // WHY THE ENTRY NEEDS AN ARM OF ITS OWN. `DrainedEntry<K, V>` has no
-    // user TypeSymbol under EITHER carrier of the name (`declaration ==
-    // nullptr`), and every arm of the class→primitive family is keyed on
-    // something this type does not have:
-    //   * #1178's mixed class/primitive gate keys on
-    //     `from->declaration != nullptr` (a user-declared class), so a
-    //     declaration-less type misses it;
-    //   * #4733's and #4760's built-in-class arms key on
-    //     `common::isHeapPointerReferenceBuiltin`, and `DrainedEntry` is NOT
-    //     in that table (it is a synthetic `{K, V}` carrier, not one of the
-    //     heap-pointer builtins);
-    //   * #4767's value-builtin arm keys on
-    //     `common::isReservedBuiltinTypeName`, and `DrainedEntry` is
-    //     deliberately ABSENT from `common::kNonHeapReservedBuiltins` — that
-    //     table is the #2974 gate's EXEMPTION list ("a reserved built-in
-    //     whose representation is not a heap pointer"), and adding the entry
-    //     would exempt this CLASS from that gate entirely (see
-    //     src/common/BuiltinRegistry.cpp's own note on why `DictionaryEntry`
-    //     / `DrainedEntry` stay out of it).
-    // So the conversion fell through every arm to the catch-all accept.
-    //
-    // `headName()` is the ONE spelling that recognises BOTH carriers: the
-    // synthetic `importedName="DrainedEntry"` tag (the `Drain()` element
-    // type) and the WRITTEN annotation's astNode head — the same pair the
-    // §9.4 `DictionaryEntry` guard reads, so the two carriers cannot drift
-    // apart again. `namedRefSimpleName` is read as well: it reads the LAST
-    // component of a QUALIFIED spelling where `headName()` reads the FIRST,
-    // so a qualified `…Collections.Generic.DrainedEntry<K, V>` would be
-    // recognised too (MEASURED: that spelling does not resolve at all today
-    // — "unresolved type name `System`" — so this is a guard for the NAME,
-    // not a claim that the spelling compiles).
-    //
-    // A TYPE PARAMETER that shadows the name is excluded, by the resolver's
-    // OWN record (`isResolvedTypeParam()`, fix #6530 / #8213), so the
-    // predicate can never mistake a parameter for the built-in. MEASURED on
-    // this tree: the built-in name WINS the resolution even against a user
-    // type parameter of the same name (`class Box<DrainedEntry>` reports
-    // "generic-argument count does not match built-in type `DrainedEntry`"),
-    // so the guard never fires today — it is here so the rule stays correct
-    // if that shadowing ever becomes expressible. The record is
-    // per-SPELLING, so it does NOT weaken the rule for the built-in: the
-    // written `DrainedEntry<K, V>` resolves to the built-in (the resolver
-    // stamps `NotParam`), and the synthetic carrier is minted by the
-    // compiler itself.
-    //
-    // WHAT STAYS ADMITTED. `Object` is excluded (boxing is handled far
-    // above, and §8.6's boxing is the one conversion this class has);
-    // `IDisposable` and every other Named target are unaffected (§5.1's
-    // "a type to an interface it implements"); the entry-to-entry identity
-    // is unaffected; and the `.Key` / `.Value` reads are unaffected — they
-    // read the K / V members, not the entry.
+    // Scope, mirroring the sibling arms:
+    //   * `from` is a declaration-less Named whose head (`headName()`, which
+    //     reads BOTH carriers of the name: the synthetic `importedName` tag and
+    //     the WRITTEN annotation's astNode head, and resolves a type alias; or
+    //     the last component of a QUALIFIED spelling, `namedRefSimpleName`)
+    //     names a built-in type;
+    //   * not a TYPE PARAMETER that shadows the built-in name, by the
+    //     resolver's own record (`isResolvedTypeParam()`, #6530 / #8213) or
+    //     `freeTypeParamNames`. A type variable among the generic ARGS does
+    //     NOT weaken the rule — it is per-SPELLING (`DrainedEntry<K, V>` in a
+    //     generic method is refused too);
+    //   * the three table-owned families are skipped HERE only so their own
+    //     arms below keep their pinned wording (and the §5.1 / §7 ordering
+    //     for a nullable source); they are refused there, not accepted.
+    //   * `to` is a CONCRETE primitive, `Object` excluded.
+    // WHAT STAYS ADMITTED: identity, `Object`, every interface / class /
+    // record Named target (§5.1's reference rows), the nullable lift of the
+    // type itself, `.Key` / `.Value` / member reads (they read a member, not
+    // the value), and the entry-shaped `Dictionary` members (their call site
+    // passes `allowDictionaryEntrySource`, see its declaration).
     {
-        std::string_view fromHead = from->headName();
-        bool fromDrainedEntry =
-            from->kind == TypeRef::Kind::Named && !from->declaration &&
-            !from->isResolvedTypeParam() &&
-            (fromHead == "DrainedEntry" ||
-             namedRefSimpleName(from) == "DrainedEntry");
-        bool toConcretePrimitive = to->kind == TypeRef::Kind::Primitive &&
-                                   to->primitive != PrimitiveType::Object;
-        if (fromDrainedEntry && toConcretePrimitive) {
-            reportNotConvertible(
-                "the source is the class `DrainedEntry<K, V>` (stdlib §4.9), "
-                "and §5.1's implicit-conversion table is closed and lists no "
-                "conversion from a class reference to a primitive type — read "
-                "the entry's `.Key` or `.Value` instead");
+        std::string_view builtinHead;
+        if (from->kind == TypeRef::Kind::Named && !from->declaration &&
+            !from->isResolvedTypeParam()) {
+            std::string_view h = from->headName();
+            std::string_view s = namedRefSimpleName(from);
+            if (!h.empty() && isBuiltinTypeName(h)) builtinHead = h;
+            else if (!s.empty() && isBuiltinTypeName(s)) builtinHead = s;
+        }
+        const bool tableOwned =
+            !builtinHead.empty() &&
+            (common::isHeapPointerReferenceBuiltin(builtinHead) ||
+             common::isReservedBuiltinTypeName(builtinHead) ||
+             common::isBuiltinExceptionName(builtinHead));
+        const bool shadowedByFreeParam =
+            freeTypeParamNames && !builtinHead.empty() &&
+            freeTypeParamNames->count(builtinHead);
+        const bool toConcretePrimitive =
+            to->kind == TypeRef::Kind::Primitive &&
+            to->primitive != PrimitiveType::Object;
+        // Set by the one call site that knows the position takes an ENTRY
+        // (or that the call has already been refused, so it keeps ONE
+        // diagnostic), never by this function.
+        const bool entryShapedPosition = allowDictionaryEntrySource;
+        if (!builtinHead.empty() && !tableOwned && !shadowedByFreeParam &&
+            toConcretePrimitive && !entryShapedPosition) {
+            // The wording for the two stdlib ENTRY types (stdlib §4.8 record,
+            // §4.9 class) is kept verbatim from #9975 / #9986; every other
+            // built-in gets the general form. The RULE above does not depend
+            // on this table — it only chooses the sentence.
+            std::string reason;
+            if (builtinHead == "DictionaryEntry")
+                reason =
+                    "the source is the record `DictionaryEntry<K, V>` "
+                    "(stdlib §4.8), and §5.1's implicit-conversion table is "
+                    "closed and lists no conversion from a record to a "
+                    "primitive type — read the entry's `.Key` or `.Value` "
+                    "instead";
+            else if (builtinHead == "DrainedEntry")
+                reason =
+                    "the source is the class `DrainedEntry<K, V>` (stdlib "
+                    "§4.9), and §5.1's implicit-conversion table is closed "
+                    "and lists no conversion from a class reference to a "
+                    "primitive type — read the entry's `.Key` or `.Value` "
+                    "instead";
+            else
+                reason =
+                    std::string("the source is the built-in type `") +
+                    std::string(builtinHead) + "`, and §5.1's "
+                    "implicit-conversion table is closed and lists no "
+                    "conversion from a class, interface or record type to a "
+                    "primitive type — read a member of the value instead";
+            reportNotConvertible(reason);
             return;
         }
     }

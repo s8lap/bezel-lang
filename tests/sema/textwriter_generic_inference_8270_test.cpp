@@ -369,24 +369,26 @@ BEZEL_TEST(sema_textwriter_generic_inference_8270,
 // gives, and which the issue's own expectation ("the explicit spellings
 // `Id<TextWriter>(Console.Error)` ... compile") requires.
 //
-// The controls below pin WHY: the built-in `TextWriter` is not a §5.1
-// conversion-checked source on EITHER side — a `TextWriter` local assigned to
-// an `int` local is admitted on the base too — while a USER CLASS at the same
-// target IS rejected. So the target-type disagreement is undecided for the
-// built-in `TextWriter` on both sides; closing that §5.1 hole is a separate
-// defect in `src/sema/ExprTypecheck.cpp`'s `checkAssignable`, outside this
-// lane's declared hot file, and closing it would change the EXPLICIT
-// spelling's base verdict too.
+// fix #10024 (§5.1, v0.361) flipped the controls below. They used to pin the
+// §5.1 HOLE this comment described: the built-in `TextWriter` was not a
+// conversion-checked source on EITHER side (a `TextWriter` local assigned to
+// an `int` local was admitted), so the target-type disagreement was undecided.
+// `checkAssignable` now refuses a declaration-less stdlib type at a primitive
+// target (§5.1's table is closed and has no class-to-primitive row), so the
+// built-in `TextWriter` draws the same verdict as a USER CLASS at the same
+// target, and the explicit spelling and the inferred call both have it.
 BEZEL_TEST(sema_textwriter_generic_inference_8270,
            a_disagreeing_target_type_has_the_explicit_spelling_verdict_5_1) {
-    // The control: the built-in `TextWriter` at an `int` target is admitted
-    // (the §5.1 hole), so the disagreement is undecided.
+    // The control: the built-in `TextWriter` at an `int` target is REFUSED
+    // (§5.1, #10024) exactly as a user class is.
     {
         auto r = runAot(
             "module M; class P public static method Main() "
             "var t: TextWriter := Console.Error; var w: int := t; "
             "Console.WriteLine(\"end\"); end Main; end P;");
-        BEZEL_EXPECT_TRUE(r.ran);
+        BEZEL_EXPECT_FALSE(r.ran);
+        BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+            r, "the source is the built-in type `TextWriter`"));
     }
     // The control: a USER CLASS at the same target IS rejected (§5.1).
     {
@@ -411,6 +413,13 @@ BEZEL_TEST(sema_textwriter_generic_inference_8270,
             "Id<TextWriter>(Console.Error); "
             "Console.WriteLine(\"end\"); end Main; end P;");
         BEZEL_EXPECT_EQ(inferred.ran, explicitSpelling.ran);
+        // Both spellings now carry the §5.1 verdict (#10024), not the §14.5
+        // "cannot infer" symptom the pre-#8270 base gave the inferred one.
+        BEZEL_EXPECT_FALSE(inferred.ran);
+        BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+            inferred, "the source is the built-in type `TextWriter`"));
+        BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+            explicitSpelling, "the source is the built-in type `TextWriter`"));
     }
 }
 
