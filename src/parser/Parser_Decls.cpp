@@ -34,6 +34,35 @@ bool nameSlotIsReservedWord(const Token& tok, bool bodyClosesWithEnd) {
     if (bodyClosesWithEnd && tok.text == "end") return false;
     return true;
 }
+
+// §A.4 `Member` (v0.361, #10041): the member-kind keywords — the tokens
+// that open a member's body. Each is a RESERVED word (§1.4 / Appendix B.1),
+// so none of them can occur inside a field's type or initializer.
+bool isMemberKindKeyword(std::string_view text) {
+    return text == "method" || text == "constructor" ||
+           text == "destructor" || text == "property" ||
+           text == "event" || text == "const" ||
+           text == "class" || text == "interface" ||
+           text == "record" || text == "enum" || text == "choice";
+}
+
+// §A.3 `Modifier` (v0.361, #10041): the member modifiers. `owned` and
+// `async` ALSO occur inside a field's type (`owned Foo`, `Array<owned Foo>`)
+// and inside its initializer (`async lambda …`, `x as owned Foo`), so a
+// modifier only opens a member when it modifies a member kind.
+bool isMemberModifierKeyword(std::string_view text) {
+    return text == "static" || text == "owned" || text == "readonly" ||
+           text == "async" || text == "abstract" || text == "virtual" ||
+           text == "sealed" || text == "override" || text == "closed";
+}
+
+// §1.6 (v0.361, #10041): the optional label that may repeat the keyword
+// that introduced a construct — `end do;`, `end case;`, `end try;`. It opens
+// nothing: it names the construct that was just closed.
+bool isBlockEndLabel(std::string_view text) {
+    return text == "do" || text == "case" || text == "if" ||
+           text == "while" || text == "for" || text == "try";
+}
 } // namespace
 
 std::unique_ptr<ast::SourceFile> Parser::parseCompilationUnit() {
@@ -2125,20 +2154,36 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
 // §1.4 / Appendix A.4 (v0.361, #10041): does the token at `current_` open a
 // member (A.4 `Member`)?
 //
-// A member opens with its Visibility (`public` / `private` / `internal` /
-// `protected`), with a member-kind keyword (`method` / `constructor` /
-// `destructor` / `property` / `event` / `const` / a nested type's keyword)
-// or with a member modifier (`static` / `owned` / `readonly` / `async` /
-// `abstract` / `virtual` / `sealed` / `override` / `closed`). The two
-// contextual member keywords — `invariant` (A.4 InvariantDecl) and
-// `polymorphic` (A.4 PolymorphicMember) — are lexed as Identifiers.
+// ONLY a token that CANNOT occur inside a field's type or initializer opens a
+// member — that is the whole point of the predicate. The recovery that calls
+// it scans the FAILED member's tail, and a token that can occur inside a
+// type (`owned Foo`, `Array<owned Foo>`) or inside an initializer
+// (`async lambda …`, `x as owned Foo`, `new P { x: 1 }`, a lambda's
+// `x: int` parameter) belongs to the failed declaration, NOT to the member
+// that follows it.
 //
-// A field's name slot is `Identifier ":" Type` (A.4 FieldDecl), so an
-// Identifier followed by ':' opens a member too — but NOT the token right
-// after the failed member's own name slot (`rightAfterName`): that token
-// fills the field's TYPE slot, so it belongs to the broken declaration and
-// not to the member that follows it.
-bool Parser::atMemberStart(bool rightAfterName) {
+// So a member opens with:
+//
+//   - its Visibility (`public` / `private` / `internal` / `protected`) — a
+//     reserved word, so it cannot be part of a type or an expression;
+//   - a member-kind keyword (`method` / `constructor` / `destructor` /
+//     `property` / `event` / `const` / a nested type's keyword) — reserved
+//     words too;
+//   - a member modifier (`static` / `owned` / `readonly` / `async` /
+//     `abstract` / `virtual` / `sealed` / `override` / `closed`) — but only
+//     when it MODIFIES a member kind (`static method`, `async method`,
+//     `static readonly`): `owned` and `async` also occur inside a type and
+//     inside an initializer, so a bare modifier is not a member start;
+//   - the contextual member keywords with their opening '(' (`invariant (`,
+//     `polymorphic (` — Appendix B.2).
+//
+// An Identifier followed by ':' does NOT open a member: that shape is what a
+// lambda's parameter (`x: int`), a named argument (`x: 1`), an object
+// initializer's field (`x: 1`) and a `case` pattern's binding (`var x: int`)
+// all look like, so the earlier reading of it stopped the recovery in the
+// middle of the failed declaration and let the cascade back in (#10041's
+// fix-forward).
+bool Parser::atMemberStart() {
     if (current_.kind == TokenKind::Keyword) {
         // The Visibility slot (A.4: every member kind but the three
         // no-visibility exceptions of §13.3 carries one).
@@ -2147,53 +2192,79 @@ bool Parser::atMemberStart(bool rightAfterName) {
             return true;
         }
         // The member-kind keywords.
-        if (isKeyword("method") || isKeyword("constructor") ||
-            isKeyword("destructor") || isKeyword("property") ||
-            isKeyword("event") || isKeyword("const") ||
-            isKeyword("class") || isKeyword("interface") ||
-            isKeyword("record") || isKeyword("enum") ||
-            isKeyword("choice")) {
-            return true;
-        }
-        // The member modifiers.
-        if (isKeyword("static") || isKeyword("owned") ||
-            isKeyword("readonly") || isKeyword("async") ||
-            isKeyword("abstract") || isKeyword("virtual") ||
-            isKeyword("sealed") || isKeyword("override") ||
-            isKeyword("closed")) {
-            return true;
+        if (isMemberKindKeyword(current_.text)) return true;
+        // A member modifier — but only when it modifies a member kind.
+        if (isMemberModifierKeyword(current_.text)) {
+            const Token& next = peekNext();
+            return isMemberKindKeyword(next.text) ||
+                   isMemberModifierKeyword(next.text);
         }
         return false;
     }
     if (current_.kind != TokenKind::Identifier) return false;
-    // The contextual member keywords (App. B.2).
-    if (current_.text == "invariant") return true;
-    if (current_.text == "polymorphic" && peekAt(1).text == "(") return true;
-    // A field's name slot — but not the TYPE slot of the member that failed.
-    if (rightAfterName) return false;
-    return peekNext().kind == TokenKind::Punctuator && peekNext().text == ":";
+    // The contextual member keywords (App. B.2) — with their opening '('.
+    if (peekAt(1).text != "(") return false;
+    return current_.text == "invariant" || current_.text == "polymorphic";
 }
 
 // §1.4 / Appendix A.4 (v0.361, #10041): skip the rest of a member whose
-// parse failed, stopping at the NEXT member's start (`atMemberStart`) or at
-// the body's `end` — whichever comes first. The member's own ';' stops the
-// skip as well (the member loop's own recovery steps over it).
+// parse failed, stopping at the NEXT member's start (`atMemberStart`), at
+// the body's `end`, or at the member's own ';' — whichever comes first.
 //
-// The '(' / '[' nesting is tracked so that a name slot inside a bracketed
-// list (`public out(x: int);`) is not mistaken for the next member's start.
+// The scan tracks the bracket nesting ('(' / '[' / '{') and the nested
+// `end`-terminated constructs ('do' / 'case' / 'try'), so that a ';' or an
+// 'end' INSIDE the failed declaration is not mistaken for the end of the
+// declaration or of the body that holds it: the ';' of a `do` block's
+// statement, the 'end' of a `case` expression, the 'end' of a nested `do`
+// block in a lambda body.
+//
+// The member's own ';' ends the scan and the member loop's own recovery
+// steps over it (as it did before #10041); a member start or the body's
+// 'end' ends the scan and the member loop KEEPS that boundary, so the next
+// member's own diagnostic is still reported.
 void Parser::skipToNextMemberStart() {
-    int depth = 0;
-    bool rightAfterName = true;
-    while (current_.kind != TokenKind::EndOfFile &&
-           !isPunctuator(";") && !isKeyword("end")) {
-        if (depth == 0 && atMemberStart(rightAfterName)) return;
-        if (isPunctuator("(") || isPunctuator("[")) {
-            ++depth;
-        } else if (isPunctuator(")") || isPunctuator("]")) {
-            if (depth > 0) --depth;
+    // Bracket groups inside the failed declaration: a call's argument list,
+    // an index, an object initializer.
+    int brackets = 0;
+    // Nested `end`-terminated constructs inside the failed declaration: a
+    // `do` block (A.6 DoEndBlock — in a lambda body the only one that can
+    // occur in a field's initializer), a `case` statement and a `try`
+    // statement.
+    int blocks = 0;
+    while (current_.kind != TokenKind::EndOfFile) {
+        if (brackets == 0 && blocks == 0) {
+            // The failed member's own ';' — the end of its declaration.
+            if (isPunctuator(";")) return;
+            // The 'end' of the body that holds the member.
+            if (isKeyword("end")) return;
+            // The next member's start.
+            if (atMemberStart()) return;
+        }
+        if (isPunctuator("(") || isPunctuator("[") || isPunctuator("{")) {
+            ++brackets;
+        } else if (isPunctuator(")") || isPunctuator("]") ||
+                   isPunctuator("}")) {
+            if (brackets > 0) --brackets;
+        } else if (brackets == 0 &&
+                   (isKeyword("do") || isKeyword("case") ||
+                    isKeyword("try"))) {
+            ++blocks;
+        } else if (isKeyword("if") && blocks > 0) {
+            // §A.6 IfStmt — a statement, so it ends with an 'end' of its
+            // own. It can only occur in a statement context (inside a 'do'
+            // block); in the initializer's own expression position the
+            // §20 if-EXPRESSION is parenthesized and carries no 'end'.
+            ++blocks;
+        } else if (isKeyword("end") && blocks > 0) {
+            --blocks;
+            advance();
+            // §1.6: the closing 'end' may repeat the keyword that introduced
+            // the construct (`end do;`, `end case;`, `end try;`) — that
+            // label opens nothing.
+            if (isBlockEndLabel(current_.text)) advance();
+            continue;
         }
         advance();
-        rightAfterName = false;
     }
 }
 

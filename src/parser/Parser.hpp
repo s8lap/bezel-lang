@@ -262,20 +262,27 @@ private:
     // Slice 6/10/19/...: a single class member.
     std::unique_ptr<ast::Member> parseMember();
     // §1.4 / Appendix A.4 (v0.361, #10041): does the token at `current_`
-    // open a MEMBER (A.4 `Member`)? True for a Visibility keyword, a
-    // member-kind keyword and a member modifier, and for the contextual
-    // member keywords (`invariant`, `polymorphic`). An Identifier followed by
-    // ':' opens a field's name slot and counts as a member start too — but
-    // NOT when it is the token right after the failed member's own name slot
-    // (`rightAfterName`): that token fills the field's TYPE slot, so it
-    // belongs to the broken declaration rather than to the next member.
-    bool atMemberStart(bool rightAfterName);
+    // open a MEMBER (A.4 `Member`)? ONLY a token that cannot occur inside a
+    // field's type or initializer answers yes: a Visibility keyword, a
+    // member-kind keyword, a member modifier that MODIFIES a member kind
+    // (`static method`, `async method`, `static readonly`), and the
+    // contextual member keywords with their '(' (`invariant (`, `polymorphic
+    // (`). An Identifier followed by ':' does NOT: that shape occurs inside a
+    // field's type or initializer all the time (a lambda's parameter
+    // `x: int`, a named argument `x: 1`, an object initializer's `x: 1`),
+    // and treating it as a member start stopped the recovery in the middle
+    // of the failed declaration (#10041's fix-forward).
+    bool atMemberStart();
     // §1.4 / Appendix A.4 (v0.361, #10041): skip the rest of a member whose
     // parse failed, stopping at the NEXT member's start (see
-    // `atMemberStart`) or at the body's `end` — whichever comes first. The
-    // member's own ';' stops the skip too. The skip-to-';' recovery of
-    // #10025 ran on into the member that follows a member without a ';' of
-    // its own, and that member's own diagnostic was swallowed with it.
+    // `atMemberStart`), at the body's `end`, or at the member's own ';'
+    // — whichever comes first. The scan tracks the bracket nesting ('(' /
+    // '[' / '{') and the nested `end`-terminated constructs ('do' / 'case' /
+    // 'try'), so a ';' or an 'end' that belongs to the failed declaration is
+    // not mistaken for the end of the declaration or of the body. The
+    // skip-to-';' recovery of #10025 ran on into the member that follows a
+    // member without a ';' of its own, and that member's own diagnostic was
+    // swallowed with it.
     void skipToNextMemberStart();
     // Slice 34: a single interface member (A.4 InterfaceMember). Smaller and
     // different grammar than class Member — no visibility, signature only.
