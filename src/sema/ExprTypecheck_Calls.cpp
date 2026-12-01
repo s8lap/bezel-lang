@@ -5035,6 +5035,89 @@ bool containsMethodTypeParam(
     return containsMethodTypeParam(t->arrayElement, gpNames);
 }
 
+// fix #9942 (§31.4, §7.5 rule 2, v0.361): the built-in exception CLOSED-SURFACE
+// refusal, in ONE place, shared by the `.` spelling (resolveMemberAccess) and
+// the `?.` spelling (resolveNullCondMember).
+//
+// §7.5 rule 2 (v0.359): "`x?.M` resolves `M` as `x.M` does." The two
+// spellings of ONE member must agree about whether the member EXISTS, and
+// must refuse it with the SAME sentence when it does not.
+//
+// The receiver is a DECLARATION-LESS built-in exception type (§31.4's
+// "public class Exception … end Exception;" — no user TypeSymbol, so the
+// ordinary member walk finds no member at all) or the §31.4 `ExceptionInfo`
+// record. Its surface is CLOSED: the members §31.4 (and stdlib §2.15 / §6.8)
+// declare for it, and nothing else.
+//
+// `builtinExceptionSurfaceMemberOf` (SymbolCollection.cpp) is the ONE
+// statement of which built-in DECLARES which §31.4 member, and the
+// DECLARED-test below is asked of it — so the two spellings cannot disagree
+// about a member's existence, and the sentence the refusal quotes names the
+// surface the resolver admits.
+
+// The surface the refusal quotes for the built-in receiver `rn`.
+//
+// stdlib §2.17 (cross-reference) names the built-in exception types whose
+// documented surface goes beyond Exception's: SerializationException.
+// {Offset,Line,Column} (stdlib §2.15) and DomainFaultedException.
+// FaultStackTrace (stdlib §6.8). Both are implemented and typed by the
+// §31.4 block in resolveMemberAccess, so neither reaches this refusal —
+// fix #8399 for the DFE member, fix #2337 (stdlib §2.15 Errors, v0.360) for
+// the three SerializationException ones (which that site used to refuse as
+// "declared but not yet implemented"). The surface list names them for a
+// misspelled member.
+std::string builtinExceptionSurfaceText(std::string_view rn) {
+    if (rn == "ExceptionInfo") return "TypeName, Message, StackTrace";
+    if (rn == "ArgumentException" || rn == "ArgumentNullException" ||
+        rn == "ArgumentOutOfRangeException")
+        return "Message, StackTrace, CauseChain, SupersededChain, ParamName";
+    if (rn == "DomainFaultedException")
+        return "Message, StackTrace, CauseChain, SupersededChain, "
+               "FaultStackTrace";
+    if (rn == "SerializationException")
+        return "Message, StackTrace, CauseChain, SupersededChain, Offset, "
+               "Line, Column";
+    return "Message, StackTrace, CauseChain, SupersededChain";
+}
+
+// The refusal sentence — the SAME text for the `.` and the `?.` spelling.
+std::string builtinExceptionSurfaceRejectMessage(std::string_view rn,
+                                                 std::string_view mbr) {
+    return std::string("no member `") + std::string(mbr) + "` on `" +
+           std::string(rn) + "`; documented surface: " +
+           builtinExceptionSurfaceText(rn) +
+           " and the universal `ToString`/`Equals`/`GetHashCode`/`GetType` "
+           "(\xC2\xA7""8.1) (language spec \xC2\xA7""31.4, v0.235; stdlib "
+           "\xC2\xA7""2.17)";
+}
+
+// Does the DECLARATION-LESS built-in exception receiver `rn` DECLARE the
+// member `mbr`?
+//
+// The `.` spelling's answer is its §31.4 typing block in
+// resolveMemberAccess (the "#600 phase c" block): `Message` for a built-in
+// exception, `StackTrace` / `CauseChain` / `SupersededChain` for ANY built-in
+// exception receiver, `TypeName` / `Message` / `StackTrace` for
+// `ExceptionInfo`, `ParamName` for the ArgumentException family,
+// `FaultStackTrace` for `DomainFaultedException`, and `Offset` / `Line` /
+// `Column` for `SerializationException`.
+//
+// The member set is asked of the ONE statement of the §31.4 surface
+// (`builtinExceptionSurfaceMemberOf`), so the `?.` spelling cannot accept a
+// member the `.` spelling refuses. The three members the `.` spelling types
+// on ANY built-in exception receiver by NAME (StackTrace / CauseChain /
+// SupersededChain) are kept, so the two spellings agree there too.
+bool builtinExceptionReceiverDeclares(std::string_view rn,
+                                      std::string_view mbr) {
+    if (rn == "ExceptionInfo")
+        return mbr == "TypeName" || mbr == "Message" || mbr == "StackTrace";
+    if (rn.size() < 9 || rn.substr(rn.size() - 9) != "Exception") return false;
+    if (builtinExceptionSurfaceMemberOf(rn, mbr) != BuiltinExcMember::None)
+        return true;
+    return mbr == "StackTrace" || mbr == "CauseChain" ||
+           mbr == "SupersededChain";
+}
+
 }  // namespace
 
 // fix #8260 (§17.5, stdlib §4 *Equality search*, §14.2): the `in` operator's
@@ -48883,49 +48966,16 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                             auto loc = ma.span.begin;
                             if (loc.line == 0 && ma.target)
                                 loc = ma.target->span.begin;
-                            // stdlib §2.17 (cross-reference) names the built-in
-                            // exception types whose documented surface goes beyond
-                            // Exception's: SerializationException.{Offset,Line,
-                            // Column} (stdlib §2.15) and DomainFaultedException.
-                            // FaultStackTrace (stdlib §6.8). Both are implemented
-                            // now and typed by the §31.4 block above, so neither
-                            // reaches this reject — fix #8399 for the DFE member,
-                            // fix #2337 (stdlib §2.15 Errors, v0.360) for the
-                            // three SerializationException ones (which this site
-                            // used to refuse as "declared but not yet
-                            // implemented"). The surface list below names them
-                            // for a misspelled member.
-                            std::string surface =
-                                isBuiltinExcInfo
-                                    ? "TypeName, Message, StackTrace"
-                                    : (rn == "ArgumentException" ||
-                                               rn == "ArgumentNullException" ||
-                                               rn == "ArgumentOutOfRangeException"
-                                           ? "Message, StackTrace, CauseChain, "
-                                             "SupersededChain, ParamName"
-                                           : (rn == "DomainFaultedException"
-                                                  ? "Message, StackTrace, "
-                                                    "CauseChain, "
-                                                    "SupersededChain, "
-                                                    "FaultStackTrace"
-                                                  : (rn == "SerializationException"
-                                                         ? "Message, StackTrace, "
-                                                           "CauseChain, "
-                                                           "SupersededChain, "
-                                                           "Offset, Line, Column"
-                                                         : "Message, StackTrace, "
-                                                           "CauseChain, "
-                                                           "SupersededChain")));
+                            // fix #9942 (§31.4, §7.5 rule 2, v0.361): the
+                            // sentence is BUILT by the shared helper
+                            // (`builtinExceptionSurfaceRejectMessage`), so
+                            // the `?.` spelling of the same access — which
+                            // now refuses it too, from the same helper —
+                            // cannot quote a different surface or a
+                            // different wording than this one.
                             ctx_.diagnostics().report(
                                 Severity::Error, loc,
-                                std::string("no member `") +
-                                    std::string(mbr) + "` on `" +
-                                    std::string(rn) +
-                                    "`; documented surface: " + surface +
-                                    " and the universal `ToString`/`Equals`/"
-                                    "`GetHashCode`/`GetType` (\xC2\xA7""8.1) "
-                                    "(language spec \xC2\xA7""31.4, v0.235; "
-                                    "stdlib \xC2\xA7""2.17)");
+                                builtinExceptionSurfaceRejectMessage(rn, mbr));
                             return;
                         }
                     }
@@ -53677,6 +53727,81 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                 if (!reason.empty()) {
                     ctx_.diagnostics().report(Severity::Error, nmLoc, reason);
                     return;
+                }
+            }
+            // fix #9942 (§31.4, §7.5 rule 2, v0.361): the `?.` twin of the `.`
+            // spelling's built-in exception CLOSED-SURFACE refusal (the
+            // resolveMemberAccess block at ~line 48818, #2423).
+            //
+            // THE DEFECT (issue #9942). §31.4 declares every built-in
+            // exception type as an ordinary `public class`/`public record`
+            // with a CLOSED member surface ("public class Exception …
+            // Message … StackTrace … CauseChain … SupersededChain … end
+            // Exception;"), and the `.` spelling refuses a member outside it
+            // ("no member `Offset` on `Exception`; documented surface: …").
+            // The `?.` spelling had NO such refusal: `e?.Offset` on an
+            // `Exception` receiver and `e?.Bogus` on an `ArgumentException`
+            // receiver were ACCEPTED with no diagnostic at all, the `?.` node
+            // was left UNTYPED, and codegen lowered the access to nothing
+            // behind the #3079 warning ("the argument of this
+            // `Console.WriteLine` failed to lower to a value") — a silent
+            // accept with a wrong value, while the two spellings of ONE
+            // member disagreed about whether the member EXISTS.
+            //
+            // §7.5 rule 2 (v0.359): "`x?.M` resolves `M` as `x.M` does."
+            // The two spellings of one member cannot disagree, so this gate
+            // asks the SAME question the `.` spelling asks and reports the
+            // SAME sentence:
+            //   * the receiver is a DECLARATION-LESS built-in exception type
+            //     (§31.4) or the §31.4 `ExceptionInfo` record — the same
+            //     receiver test the `.` spelling uses;
+            //   * the member is DECLARED by that surface — asked of the ONE
+            //     statement of it (`builtinExceptionReceiverDeclares`, which
+            //     reads `builtinExceptionSurfaceMemberOf`);
+            //   * the §8.1 universal members (`ToString` / `Equals` /
+            //     `GetHashCode` / `GetType` / `ReferenceEquals` / `Dispose`)
+            //     and `TypeInitializationException.InnerException` are
+            //     exempt — exactly as they are on the `.` spelling;
+            //   * the access was left UNTYPED — the `.` spelling's own
+            //     condition (`!ctx_.exprType(ma)`), so a member this
+            //     resolver TYPED is never refused here.
+            //
+            // The message is the `.` spelling's sentence, built by the same
+            // shared helper (`builtinExceptionSurfaceRejectMessage`), so the
+            // two spellings quote the same surface and the same wording.
+            {
+                const TypeRef* rtt = recvTyForDiag;
+                if (rtt && rtt->kind == TypeRef::Kind::Named &&
+                    !rtt->declaration) {
+                    const std::string_view rn = rtt->headName();
+                    const bool isBuiltinExcType =
+                        rn.size() >= 9 &&
+                        rn.substr(rn.size() - 9) == "Exception";
+                    const bool isBuiltinExcInfo = rn == "ExceptionInfo";
+                    if ((isBuiltinExcType || isBuiltinExcInfo) &&
+                        !ctx_.exprType(nm)) {
+                        const bool isUniversalObjectMember =
+                            mbr == "ToString" || mbr == "Equals" ||
+                            mbr == "GetHashCode" || mbr == "GetType" ||
+                            mbr == "ReferenceEquals" || mbr == "Dispose";
+                        // #1107/#1266: `TypeInitializationException.
+                        // InnerException` is genuinely IMPLEMENTED (codegen
+                        // reads it structurally), so it is not an "unknown
+                        // member" — the `.` spelling exempts it for the same
+                        // reason, and the exemption is copied here so the two
+                        // spellings agree.
+                        const bool isWorkingInnerException =
+                            mbr == "InnerException" &&
+                            rn == "TypeInitializationException";
+                        if (!isUniversalObjectMember &&
+                            !isWorkingInnerException &&
+                            !builtinExceptionReceiverDeclares(rn, mbr)) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, nmLoc,
+                                builtinExceptionSurfaceRejectMessage(rn, mbr));
+                            return;
+                        }
+                    }
                 }
             }
             // Known-complete user type gate (mirrors the resolveMemberAccess
