@@ -2087,6 +2087,15 @@ llvm::Type* Emitter::storageType(const sema::Symbol* m) {
 // two bindings of `T` at once. That is a pre-existing limitation of the
 // substitution representation, not of this composition — filed separately rather
 // than papered over here.
+//
+// fix #10010 (§14.1 / §12.1, v0.361): this is the ALLOCATION face, and it is
+// NOT where the reader-side symptom of a reused spelling was decided — the
+// inherited slot's LAYOUT is resolved per declaring class by
+// `instanceStorageTypes` (#2897, Phase 1/Phase 2), and the READER face now
+// takes the base's own parameter binding from the ancestor's map
+// (`computeAncestorGenericSubst`, keyed by the BASE's own parameter names)
+// rather than from this flat map. So the limitation above is confined to the
+// flat map itself.
 bool Emitter::ancestorGenericSubstAdditions(
         const sema::TypeSymbol* t,
         std::unordered_map<std::string_view, llvm::Type*>& addSubst,
@@ -11283,13 +11292,55 @@ llvm::Value* Emitter::implicitFieldAddr(const ast::Expr& e, llvm::Type*& elemTy)
             // `class Box<U>: Base<U>` with `property P: int => _i` is built
             // under `U -> int` and the ancestor's map is `T -> int`; replacing
             // would drop `U` and leave the rest of the accessor body on the
-            // ERASED `U`. A name the ambient map already binds is left alone
-            // (the flat name-keyed map cannot hold two bindings of one
-            // spelling — the limitation `ancestorGenericSubstAdditions`
-            // records).
+            // ERASED `U`. So the merge keeps every name the ancestor's map
+            // does NOT name; the names it DOES name are decided by the merge
+            // rule itself (fix #10010, below) — the flat name-keyed map cannot
+            // hold two bindings of one spelling, so a name the two maps share
+            // has ONE owner, and for the base's own parameter that owner is
+            // the ancestor's map (the limitation `ancestorGenericSubstAdditions`
+            // records is about the ALLOCATION face, which has no such owner to
+            // defer to).
             if (ci == 1 && owner.type != hostCls) {
+                // fix #10010 (§14.1 "Generic declarations" / §12.1, v0.361): the
+                // ANCESTOR's binding WINS over an ambient binding of the same
+                // SPELLING. The merge keeps every name the ancestor's map does
+                // NOT name; a name it DOES name is the CLOSED base's OWN
+                // parameter binding, and that is the binding the layout read
+                // below is built at.
+                //
+                // `computeAncestorGenericSubst` binds the ancestor's OWN
+                // parameters (`ms->parent`'s) and nothing else, so every name in
+                // `ancSubst` is one of `ms->parent`'s declared type parameters.
+                // The ambient map is FLAT and name-keyed, so a name it already
+                // binds may belong to a DIFFERENT type parameter — the READER's
+                // own `T` (a method's `<T>`, or the enclosing class's own `T`),
+                // which the ancestor's map does not name and the flat map
+                // cannot tell apart from the base's own `T`. Leaving the
+                // ambient's binding in place built the base's layout at the
+                // READER's argument instead of the base's own: `class C:
+                // A<string>` read `A`'s inherited field at `A<int>`'s offsets
+                // (the field sits at a DIFFERENT byte offset in the object), so
+                // the read returned the neighbouring field's bytes — a wrong
+                // ANSWER, not a crash.
+                //
+                // MEASURED on the base (r30-c1), the issue's repro
+                // (`class A<T>` with `a_t: T` and `a_i: int`, `class C:
+                // A<string>`, and a reader whose OWN type parameter is also
+                // spelled `T`): the object was allocated at the closed layout
+                // (`%"class.C$spec0" = type { ptr, i8, ptr, i32 }`) while the
+                // reader GEP'd `%"class.A$spec1" = type { ptr, i8, i32, i32 }`
+                // — `A<int>` — and read `a_i` at that struct's index 3, which
+                // is `a_t`'s pointer slot: the program printed `3921600` where
+                // `10` was expected. Renaming the reader's type parameter
+                // (`T` -> `U`) made the program correct, which is the
+                // signature of a NAME-SCOPE collision rather than a layout-width
+                // bug.
+                //
+                // The MERGE's purpose is untouched: the owner's own parameters,
+                // which the ancestor's map does not name (`class Box<U>:
+                // Base<U>` — the accessor body is lowered under `U -> int`
+                // while the ancestor's map is `T -> int`), are still kept.
                 for (const auto& [nm, ty] : ancSubst) {
-                    if (genericSubst_.count(nm)) continue;
                     genericSubst_[nm] = ty;
                     auto sit = ancSema.find(nm);
                     if (sit != ancSema.end())
@@ -12188,10 +12239,11 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
         // instantiation's layout, and the enclosing class's base clause names
         // it — measured broken on the base, `base._i` GEP'd `%class.AbsG`.)
         //
-        // MERGE, most-derived wins (the ambient map may already carry the
-        // enclosing class's own parameter bindings, which the ancestor's map
-        // does not name) — the same discipline as `implicitFieldAddr`'s twin
-        // above.
+        // MERGE (the ambient map may already carry the enclosing class's own
+        // parameter bindings, which the ancestor's map does not name) — the
+        // same discipline as `implicitFieldAddr`'s twin above, including its
+        // fix #10010 rule: a name the TWO maps share is the closed base's own
+        // parameter, and the ancestor's map owns it.
         const auto* thisId =
             dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
         if (thisId && (thisId->name == "this" || thisId->name == "base")) {
@@ -12228,8 +12280,20 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
                                                  ancSema))
                     continue;
                 if (ci == 0 && owner.type != hostCls) {
+                    // fix #10010 (§14.1 / §12.1, v0.361): the same rule as
+                    // `implicitFieldAddr`'s twin above — the ANCESTOR's binding
+                    // WINS over an ambient binding of the same SPELLING, because
+                    // `computeAncestorGenericSubst` binds the ancestor's OWN
+                    // parameters (`ms->parent`'s) and those describe the CLOSED
+                    // instantiation the field's storage was laid out at. The
+                    // ambient's binding of the same spelling may belong to a
+                    // DIFFERENT type parameter (the READER's own `T`), which the
+                    // flat name-keyed map cannot tell apart — and using it built
+                    // the base's layout at the READER's argument, so the field
+                    // was read at the wrong byte offset (issue #10010). The
+                    // owner's own parameters, which the ancestor's map does not
+                    // name, are still kept — the merge's purpose is unchanged.
                     for (const auto& [nm, ty] : ancSubst) {
-                        if (genericSubst_.count(nm)) continue;
                         genericSubst_[nm] = ty;
                         auto sit = ancSema.find(nm);
                         if (sit != ancSema.end())
