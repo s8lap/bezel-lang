@@ -3334,6 +3334,26 @@ private:
     // reaching codegen (where the IR verifier aborted the compile) before.
     void checkConditionIsBool(const ast::Expr& cond, std::string_view ctx);
 
+    // §22.16 (v0.361, #10037 / #10057): the ONE §22.16 CLAUSE gate. A
+    // clause's expression must be of type `bool` (§4.1 — no truthiness), and
+    // the `invariant(E);` member's predicate is a clause too (§22.16 "Class
+    // invariants" — "checked under this section's clause rules"), so both
+    // sites share this gate and the same diagnostic, reported at the
+    // expression's own span.
+    //
+    // The kind set is every RESOLVED kind, not only the primitive ones (a
+    // class, a record, an enum, a choice, a unit-returning call, a function
+    // value, an inline array, a type parameter is the same §22.16 rejection
+    // as an `int`); `Kind::Error` is the one kind left alone — the type did
+    // not resolve, so the resolution diagnostic is the report and a second
+    // one here would only cascade.
+    //
+    // `subject` names the thing whose type is checked and is the subject of
+    // the diagnostic: "a contract clause's expression" at a `requires`/
+    // `ensures` clause, "an invariant member's predicate" at an `invariant`
+    // member.
+    void checkClauseExprIsBool(const ast::Expr& e, std::string_view subject);
+
     // §21.5 (v0.201, #2051): reject a loop label that duplicates the label of an
     // enclosing loop in the same callable ("labels do not shadow"). No-op for an
     // unlabeled loop (empty `label`). Call before pushing onto loopLabelStack_.

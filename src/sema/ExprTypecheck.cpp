@@ -13126,6 +13126,63 @@ void ExprTC::checkConditionIsBool(const ast::Expr& cond, std::string_view ctx) {
         " condition must be `bool` (§21.2)");
 }
 
+// §22.16 (v0.361, #10037 / #10057): a CONTRACT CLAUSE's expression must be
+// of type `bool` — and the `invariant(E);` member's predicate is a §22.16
+// clause too (§22.16 "Class invariants": "An invariant member (`invariant(E);`)
+// declares a predicate over the instance's state, CHECKED UNDER THIS SECTION'S
+// CLAUSE RULES in the context of the declaring class").
+//
+// This is the ONE gate both sites use: a `requires`/`ensures` clause's
+// expression and an invariant member's predicate.
+//
+// §22.16 "Clause typing: `bool`, pure, borrow-only": "The expression must be
+// of type `bool` (§4.1 — no truthiness)", and §4.1 (v0.361), "`bool`": "No
+// implicit conversion to or from any other type" — so a class, a record, an
+// enum, a choice, a unit, a function value and an inline array are exactly
+// as not-a-`bool` as an `int` is, and no conversion would make any of them
+// one.
+//
+// fix #10037 (§22.16 / §4.1, v0.361): the gate used to read only the
+// PRIMITIVE kinds, so a clause expression whose resolved type is a CLASS, a
+// RECORD, an ENUM, a CHOICE, a unit-returning call, a function value or an
+// inline array was ADMITTED and reached codegen, which branched on the value
+// — `br ptr %req.fail` (a class), `br i32 %req.fail` (an enum) — IR the LLVM
+// verifier rejects ("Branch condition is not 'i1' type!"), so the compile
+// ABORTED with a codegen error (or, on a class, crashed the back end
+// outright) instead of reporting a diagnostic.
+//
+// `Kind::Error` is the one kind left alone: the clause's type did not
+// resolve, so the resolution diagnostic is the report, and a second one here
+// would only cascade.
+//
+// `subject` names the thing whose type is checked; it is the subject of the
+// diagnostic, so the two sites read as one rule ("a contract clause's
+// expression must be `bool`", "an invariant member's predicate must be
+// `bool`"). The gate reports at the expression's own span.
+void ExprTC::checkClauseExprIsBool(const ast::Expr& e, std::string_view subject) {
+    TypeRef* t = ctx_.exprType(e);
+    if (!t) return;
+    if (t->kind == TypeRef::Kind::Primitive &&
+        t->primitive == PrimitiveType::Bool && t->nullable) {
+        ctx_.diagnostics().report(
+            Severity::Error, e.span.begin,
+            std::string(subject) + " must be `bool`, not `bool?` — a nullable "
+            "bool cannot be used in a clause (§22.16, §7.11)");
+        return;
+    }
+    if (t->kind == TypeRef::Kind::Primitive) {
+        if (t->primitive == PrimitiveType::Bool) return;
+        ctx_.diagnostics().report(
+            Severity::Error, e.span.begin,
+            std::string(subject) + " must be `bool` (§22.16)");
+        return;
+    }
+    if (t->kind == TypeRef::Kind::Error) return;
+    ctx_.diagnostics().report(
+        Severity::Error, e.span.begin,
+        std::string(subject) + " must be `bool` (§22.16)");
+}
+
 // §20: type the `if` expression with the COMMON type of its branches.
 // The common type is the one branch's type that the other widens (§5.1)
 // or subtypes (§12) into; a bottom-typed (`throw`/diverging) branch — its
@@ -28085,55 +28142,14 @@ void ExprTC::runMethodBody(
             // like checkConditionIsBool: skip when the type is unresolved so
             // this pass never false-positives on incomplete typing.
             //
-            // fix #10037 (§22.16 / §4.1, v0.361): the gate read only the
-            // PRIMITIVE kinds, so a clause expression whose resolved type is
-            // a CLASS, a RECORD, an ENUM, a CHOICE, a function value or an
-            // inline array was ADMITTED and reached codegen, which branched
-            // on the value — `br ptr %req.fail` (a class), `br i32 %req.fail`
-            // (an enum) — IR the LLVM verifier rejects ("Branch condition is
-            // not 'i1' type!"), so the compile ABORTED with a codegen error
-            // (or, on a class, crashed the back end outright) instead of
-            // reporting a diagnostic.
-            //
-            // §22.16 "Clause typing: bool, pure, borrow-only" says "The
-            // expression must be of type `bool` (§4.1 — no truthiness)", and
-            // §4.1 says "No implicit conversion to or from any other type" —
-            // so a class, a record, an enum, a choice, a function value and
-            // an inline array are exactly as not-a-`bool` as an `int` is, and
-            // no conversion would make any of them one.
-            //
-            // This is the §22.16 twin of #10026's §21.2 condition gate
-            // (`ExprTC::checkConditionIsBool`): the SAME widening of the kind
-            // set, in the SAME order, and the SAME rejection the primitive
-            // arm below already reports — the same message on the same span,
-            // so NO new diagnostic is introduced and no diagnostic text
-            // changes. `Kind::Error` is the one kind left alone: the clause's
-            // type did not resolve, so the resolution diagnostic is the
-            // report, and a second one here would only cascade.
-            TypeRef* t = ctx_.exprType(*c.expr);
-            if (!t) continue;
-            if (t->kind == TypeRef::Kind::Primitive &&
-                t->primitive == PrimitiveType::Bool && t->nullable) {
-                ctx_.diagnostics().report(
-                    Severity::Error, c.expr->span.begin,
-                    std::string("a contract clause's expression must be "
-                                "`bool`, not `bool?` — a nullable bool cannot "
-                                "be used in a clause (§22.16, §7.11)"));
-                continue;
-            }
-            if (t->kind == TypeRef::Kind::Primitive) {
-                if (t->primitive == PrimitiveType::Bool) continue;
-                ctx_.diagnostics().report(
-                    Severity::Error, c.expr->span.begin,
-                    std::string("a contract clause's expression must be `bool` "
-                                "(§22.16)"));
-                continue;
-            }
-            if (t->kind == TypeRef::Kind::Error) continue;
-            ctx_.diagnostics().report(
-                Severity::Error, c.expr->span.begin,
-                std::string("a contract clause's expression must be `bool` "
-                            "(§22.16)"));
+            // This is the ONE §22.16 clause gate
+            // (`ExprTC::checkClauseExprIsBool`), shared with the
+            // `invariant(E);` member's predicate — the sibling §22.16 clause
+            // site (#10057). The gate's own comment carries the rule and the
+            // kind set it covers (#10037 widened it from the PRIMITIVE kinds
+            // to every resolved kind; `Kind::Error` is the one kind left
+            // alone).
+            checkClauseExprIsBool(*c.expr, "a contract clause's expression");
         }
     }
     currentScope_ = save;
@@ -29781,13 +29797,29 @@ void ExprTC::visitMember(const ast::Member& m) {
         // clause. We use the property-getter shape (no `this` is bound for
         // ctor-style purposes — invariants are evaluated on a fully-
         // constructed instance, so `this` and its fields are readable) but
-        // with `returnCtx_` forced to ValueMethod and the return type set
-        // to `bool` so the predicate must type-check to a bool. A
-        // clause-mode predicate (which is what §22.16 wants) is admitted by
-        // the visitExpr / runMethodBody plumbing — `throw` / `await` are
-        // rejected by the PureBodyWalker (PureChecker.cpp
-        // `checkInvariantExpr`); `old`/`result` are rejected by the same
-        // walker under its clauseMode_ flag.
+        // with `returnCtx_` forced to ValueMethod. A clause-mode predicate
+        // (which is what §22.16 wants) is admitted by the visitExpr /
+        // runMethodBody plumbing — `throw` / `await` are rejected by the
+        // PureBodyWalker (PureChecker.cpp `checkInvariantExpr`); `old`/`result`
+        // are rejected by the same walker under its clauseMode_ flag.
+        //
+        // fix #10057 (§22.16 / §4.1, v0.361): the predicate's TYPE was never
+        // checked here. The arm visited the expression and compared its type
+        // with NOTHING, so a non-bool predicate — an `int`, a `string`, a
+        // class, a nullable class, a record, a type parameter, a
+        // unit-returning call — PASSED sema and reached the back end, which
+        // branched on the value (`br i32 %inv.fail` for an `int`, `br ptr
+        // %inv.fail` for a class): IR the LLVM verifier rejects ("Branch
+        // condition is not 'i1' type!"), so the compile ABORTED with a
+        // codegen error (or, on a class, crashed the back end outright)
+        // instead of reporting a diagnostic.
+        //
+        // §22.16 "Class invariants" makes the invariant member a §22.16
+        // CLAUSE ("checked under this section's clause rules"), so its
+        // predicate must be `bool` (§4.1 — no truthiness) — the SAME gate a
+        // `requires`/`ensures` clause expression goes through
+        // (`ExprTC::checkClauseExprIsBool`), reported at the predicate's own
+        // span.
         if (inv->expr) {
             ReturnCtx saveRet = returnCtx_;
             TypeRef* saveRetTy = currentReturnType_;
@@ -29799,6 +29831,9 @@ void ExprTC::visitMember(const ast::Member& m) {
             runMethodBody({}, nullptr, inv->expr.get(), nullptr);
             returnCtx_ = saveRet;
             currentReturnType_ = saveRetTy;
+            // The predicate's type is known only after the visit above, so
+            // the §22.16 clause gate runs here.
+            checkClauseExprIsBool(*inv->expr, "an invariant member's predicate");
         }
     }
 }
