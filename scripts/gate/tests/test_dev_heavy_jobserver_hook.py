@@ -163,6 +163,33 @@ class DevHeavyJobserverHookTest(unittest.TestCase):
         self.assertNotEqual(makeflags, "<unset>")
 
 
+class DevHeavyCageClassTest(unittest.TestCase):
+    """#9940: the six per-area test targets (bezel_tests_<area>) must get the
+    12G gate-build cage like `bezel_tests`, not the 8G producer cage; bezelc and
+    unrelated targets keep the producer cage."""
+
+    def _mem(self, *argv):
+        env = dict(os.environ, BEZEL_DEV_HEAVY_DRY_RUN="1", BEZEL_ALLOW_TMPFS_CCACHE="1",
+                   BEZEL_JOBSERVER="off")
+        for k in ("MAKEFLAGS", "CMAKE_BUILD_PARALLEL_LEVEL"):
+            env.pop(k, None)
+        r = subprocess.run([str(DEV_HEAVY_SH), "build", *argv], capture_output=True,
+                           text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        line = next(l for l in r.stdout.splitlines() if l.startswith("DRY_RUN kind="))
+        return line.split("mem=")[1].split()[0]
+
+    def test_bezel_tests_and_every_area_target_get_the_big_cage(self):
+        for t in ("bezel_tests", "bezel_tests_codegen", "bezel_tests_ownership",
+                  "bezel_tests_sema", "bezel_tests_frontend", "bezel_tests_module",
+                  "bezel_tests_support"):
+            self.assertEqual(self._mem("cmake", "--build", "build", "--target", t), "12G", t)
+
+    def test_bezelc_keeps_the_producer_cage(self):
+        self.assertEqual(self._mem("cmake", "--build", "build", "--target", "bezelc"), "8G")
+        self.assertEqual(self._mem("cmake", "--build", "build", "--target", "bezel_testsuite_x"), "8G")
+
+
 class GateShJobserverOptOutTest(unittest.TestCase):
     """gate.sh must opt out of the shared jobserver (BEZEL_JOBSERVER=off)
     before its first `"$DH" build` invocation — a gate runs with zero other

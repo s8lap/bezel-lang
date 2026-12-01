@@ -101,7 +101,10 @@ case "$kind" in
     # with ~0G slack — gate-needs-zero-builders means producers must STOP while
     # the gate runs. Producer cage (8G) fits bezelc compile peaks (~3-4G) with
     # headroom for ccache + page cache.
-    if printf '%s\n' "$@" | grep -qE '\bbezel_tests\b'; then
+    # #9940: also the six per-area targets (bezel_tests_codegen etc.): `_` is a
+    # word character, so a bare \bbezel_tests\b missed them and a cold per-area
+    # build OOMed in the 8G cage.
+    if printf '%s\n' "$@" | grep -qE '\bbezel_tests(_[a-z]+)?\b'; then
       cw=10000; iw=800; mem=12G
     else
       cw=100;   iw=80;  mem=8G
