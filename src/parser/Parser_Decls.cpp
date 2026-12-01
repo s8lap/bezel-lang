@@ -1971,7 +1971,14 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
     if (hadEqualityClause) {
         field->equality = parseEqualityClause();
     }
-    if (current_.kind == TokenKind::Keyword) {
+    // The arm fires only when the keyword is plausibly the intended NAME: A.4's
+    // `Identifier ":" Type` puts a ':' right behind it. A keyword NOT followed
+    // by ':' is a closing `end`, a member modifier / visibility / member-kind
+    // keyword of the NEXT member, or some other stray token, and keeps the
+    // generic "expected field name or member kind keyword" diagnostic
+    // (issue #10011).
+    if (current_.kind == TokenKind::Keyword &&
+        peekNext().kind == TokenKind::Punctuator && peekNext().text == ":") {
         // §1.4 / Appendix B.1 (v0.361): a reserved word in the FIELD NAME
         // slot. A.4's `FieldDecl ::= Visibility … Identifier ":" Type …`
         // admits only an Identifier in the name slot, so the word the author
