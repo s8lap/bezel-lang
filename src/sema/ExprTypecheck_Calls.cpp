@@ -5028,8 +5028,17 @@ std::string methodSignatureString(std::string_view name,
 // The formal types are read AST-first and symbol-second, exactly as
 // `resolveMethodOverload`'s ranking reads them, so a local candidate and an
 // imported one are compared on the same terms.
-static bool sameOverloadIdentity(const MethodSymbol& a, const MethodSymbol& b,
-                                 SemaContext& ctx) {
+//
+// fix #10064 (§14.2, §22.6, v0.361): the identity is judged over the
+// SUBSTITUTED signatures. `substAtBound`, when given, rewrites a formal (or a
+// result) type of a member at the bound that member CAME FROM, so `IA<T>`'s
+// `Get(v: T)` at `IA<int>` and `IB<U>`'s `Get(v: U)` at `IB<string>` compare as
+// `Get(int)` against `Get(string)` — two overloads — while two interfaces that
+// both spell the parameter `T` are not one member at two different arguments.
+static bool sameOverloadIdentity(
+    const MethodSymbol& a, const MethodSymbol& b, SemaContext& ctx,
+    const std::function<const TypeRef*(const MethodSymbol&, const TypeRef*)>*
+        substAtBound = nullptr) {
     const std::size_t na = sema::formalParamCount(a);
     if (na != sema::formalParamCount(b)) return false;
     if (a.genericParams.size() != b.genericParams.size()) return false;
@@ -5044,6 +5053,11 @@ static bool sameOverloadIdentity(const MethodSymbol& a, const MethodSymbol& b,
         const TypeRef* bt = bd ? ctx.resolvedType(*bd)
                                 : sema::formalParamResolvedType(b, i);
         if (!at || !bt) return false;
+        if (substAtBound) {
+            at = (*substAtBound)(a, at);
+            bt = (*substAtBound)(b, bt);
+            if (!at || !bt) return false;
+        }
         if (!typeRefEqual(at, bt)) return false;
     }
     return true;
@@ -6454,16 +6468,29 @@ void ExprTC::collectConstraintBoundOverloads(
             for (MethodSymbol* c : group) found.push_back(c);
             return false;  // EVERY bound contributes — §14.2
         });
+    // fix #10064 (§14.2, §22.6, v0.361): each member is read at the bound it
+    // CAME FROM — its declaring interface's type parameters replaced by that
+    // bound's own arguments (`formalTypeAtReceiver`, the one substitution the
+    // ranking applies to the same member) — so the identity and the result
+    // comparison below see `IB<string>.Get` as `Get(string): string`, not as
+    // `IB<U>.Get`'s own `Get(U): U`.
+    const std::function<const TypeRef*(const MethodSymbol&, const TypeRef*)>
+        substAtBound = [&](const MethodSymbol& m,
+                           const TypeRef* t) -> const TypeRef* {
+        return formalTypeAtReceiver(t, const_cast<MethodSymbol*>(&m), recv);
+    };
     for (MethodSymbol* ms : found) {
         if (std::find(out.begin(), out.end(), ms) != out.end()) continue;
         bool merged = false;
         for (MethodSymbol* ex : out) {
-            if (!sameOverloadIdentity(*ex, *ms, ctx_)) continue;
+            if (!sameOverloadIdentity(*ex, *ms, ctx_, &substAtBound)) continue;
             // Same overload: one member of the surface — unless the two
             // disagree on the RESULT, which the call cannot settle (§22.6's
             // ambiguity rule).
-            const TypeRef* er = sema::methodReturnResolvedType(*ex, ctx_);
-            const TypeRef* mr = sema::methodReturnResolvedType(*ms, ctx_);
+            const TypeRef* er =
+                substAtBound(*ex, sema::methodReturnResolvedType(*ex, ctx_));
+            const TypeRef* mr =
+                substAtBound(*ms, sema::methodReturnResolvedType(*ms, ctx_));
             const bool sameResult =
                 (!er && !mr) || (er && mr && typeRefEqual(er, mr));
             if (sameResult) { merged = true; break; }
