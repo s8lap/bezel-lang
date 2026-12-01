@@ -17690,9 +17690,30 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     if (info) *info = EnumCandidateInfo{};
     std::vector<const sema::TypeSymbol*> out;
     if (!getEnumSym || !srcTs || !elemTy) return out;
-    if (!srcTs->genericParams.empty()) return out;
-    if (getEnumSym->parent && !getEnumSym->parent->genericParams.empty())
-        return out;
+    // fix #9897 (spec §12.1, stdlib §5, §29.11, v0.361): a GENERIC source
+    // class — or a source whose `GetEnumerator` is inherited from a GENERIC
+    // ancestor — was excluded from the set (#9858), so the enumerator class
+    // a subclass's OVERRIDE returns was never in the set and the BASE's
+    // enumerator was driven over the override's object (MEASURED: 6 where 30
+    // is expected). The exclusion is needed while the enumerator's own
+    // bindings are ERASED: the source's specialization is unknown, so an arm
+    // cannot be built at the instantiation the enumerator was minted at. A
+    // DISPATCHED `GetEnumerator` (virtual / override / abstract) runs a
+    // CONCRETE override's body, whose returned object is an ordinary
+    // instance of an ordinary class, so the set is the same "every
+    // qualifying class in scope" a non-generic source gets. An IMPORTED
+    // source keeps the exclusion (no body to read, no override to name).
+    bool genericSource = !srcTs->genericParams.empty() ||
+                         (getEnumSym->parent &&
+                          !getEnumSym->parent->genericParams.empty());
+    if (genericSource) {
+        bool dispatched = false;
+        if (md)
+            for (auto mod : md->modifiers)
+                if (mod == "virtual" || mod == "override" || mod == "abstract")
+                    dispatched = true;
+        if (!dispatched) return out;
+    }
     if (md && md->bodyKind == ast::MethodBodyKind::Block &&
         containsYield(md->stmts))
         return out;
@@ -17784,6 +17805,20 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
             if (!t->genericParams.empty()) return true;
         return false;
     };
+    // fix #9897 (spec §12.1, stdlib §5, §29.11, v0.361): a GENERIC enumerator
+    // class carries a PER-INSTANTIATION descriptor, so the checked set's
+    // run-time descriptor test cannot match an object of one unless the arm's
+    // bindings are known -- and a GENERIC source's own body names the class
+    // with its own (erased) type parameter, so they are not. The checked set
+    // would TRAP that object, where the single-class resolution the generic
+    // source always had drives it (through the erased template). A generic
+    // source whose module holds such a candidate keeps that resolution.
+    if (genericSource) {
+        for (const sema::TypeSymbol* c : classes)
+            if (qualifies(c) &&
+                (!c->genericParams.empty() || genericChain(c)))
+                return out;
+    }
     // A dispatched `GetEnumerator` may run an override's body, not this one.
     bool open = !md;
     if (md)
