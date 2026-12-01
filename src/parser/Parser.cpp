@@ -475,6 +475,40 @@ void Parser::reportDiscardNotDeclarable(std::string_view what,
     advance();  // consume the `_` so one token does not cascade
 }
 
+// §1.4 / Appendix B.1 (v0.361): a reserved word used as a PARAMETER NAME.
+//
+// §1.4: "Reserved words may not be used as identifiers, except for the
+// contextual keywords listed in Appendix B which have meaning only in specific
+// syntactic positions." Appendix B.1 lists the unconditionally reserved words,
+// and A.4's `Param ::= ParamModifiers? Identifier ":" Type` admits only an
+// Identifier in the name slot.
+//
+// The word is reported at ITS OWN token — the construct the author wrote —
+// and it is remembered for the declaration being parsed: the name the
+// declaration introduced is a real binding, so a later use of the same word
+// in expression position reads it (see `isReservedWordParamName`) instead of
+// cascading "expected expression" at every use in the body (issue #9955).
+//
+// Only the words the parameter-MODIFIER branch can swallow are recorded here
+// (the caller checks that): a keyword that begins an expression form of its
+// own (`owned` is A.7's MarkedTransfer marker) keeps that reading.
+void Parser::reportReservedWordParamName(std::string_view word) {
+    std::string msg = "`";
+    msg += word;
+    msg += "` is a reserved word and cannot be a parameter name "
+           "(\xc2\xa7""1.4, Appendix B.1); rename it";
+    diagnostics_.report(Severity::Error, current_.location, std::move(msg));
+    reservedWordParamNames_.push_back(word);
+}
+
+// The companion test for `reportReservedWordParamName`.
+bool Parser::isReservedWordParamName(std::string_view word) const {
+    for (std::string_view name : reservedWordParamNames_) {
+        if (name == word) return true;
+    }
+    return false;
+}
+
 // §1.6 / v0.170 (#1374): uniform end-label for keyword-labelled constructs.
 // The keyword after `end` is optional; when present it must match the
 // construct's introducing keyword. If a different keyword from the known

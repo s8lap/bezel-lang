@@ -695,6 +695,29 @@ std::unique_ptr<ast::Expr> Parser::parsePrimaryExpressionImpl() {
         return parseWhenExpr(/*parenAtom=*/false);
     }
 
+    // §1.4 / Appendix B.1 (v0.361): a reserved word this declaration already
+    // reported as a PARAMETER NAME reads as an identifier reference to that
+    // name, so ONE reserved-word declaration yields ONE diagnostic instead of
+    // a cascade of "expected expression" at every use of the name in the body
+    // (issue #9955). The name is a real binding — the declaration introduced
+    // it — so the read resolves like any other.
+    //
+    // Only the words the parameter-MODIFIER branch can swallow are ever
+    // recorded (`ref`, `out`, `owned` — see `reportReservedWordParamName`),
+    // and of those only `owned` begins an expression form of its own: A.7's
+    // MarkedTransfer (`owned Identifier`, §28.8.1), whose reading commits at
+    // the first token. A marked transfer keeps its meaning; only a bare
+    // `owned` reads the name.
+    if (current_.kind == TokenKind::Keyword &&
+        isReservedWordParamName(current_.text) &&
+        !(current_.text == "owned" &&
+          peekAt(1).kind == TokenKind::Identifier)) {
+        auto e = std::make_unique<ast::IdentifierExpr>();
+        e->name = current_.text;
+        advance();
+        return std::unique_ptr<ast::Expr>(e.release());
+    }
+
     // §A.7 MarkedTransfer (v0.209, #2080): `"owned" Identifier` — the K3.4
     // transfer marker as a PrimaryAtom. `owned` is reserved and begins no
     // other expression, so the reading commits at its first token; the

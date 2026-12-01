@@ -115,6 +115,11 @@ std::unique_ptr<ast::ModuleDecl> Parser::parseModuleDecl() {
 }
 
 std::unique_ptr<ast::TopDecl> Parser::parseTopDecl() {
+    // §1.4 / Appendix B.1 (v0.361): a reserved word reported as a parameter
+    // name is remembered for the declaration that made the mistake, so the
+    // top-level declaration being parsed starts with an empty set (issue
+    // #9955).
+    reservedWordParamNames_.clear();
     // Grammar A.2 TopDecl alternatives. Type aliases have no Visibility prefix
     // per A.2 `TypeAliasDecl ::= "type" Identifier ...`, so we check for them
     // first; the class-like decls below all admit Visibility? Modifier*.
@@ -1255,6 +1260,10 @@ std::unique_ptr<ast::Type> Parser::parseType() {
 }
 
 std::unique_ptr<ast::Member> Parser::parseMember() {
+    // §1.4 / Appendix B.1 (v0.361): a reserved word reported as a parameter
+    // name is remembered for the declaration that made the mistake, so the
+    // member being parsed starts with an empty set (issue #9955).
+    reservedWordParamNames_.clear();
     // #662c: record the start offset of the member's first token (visibility
     // keyword or modifier or `constructor`/`destructor`) so that the builder
     // can extract source text for cross-module ctor/dtor body export. Stamped
@@ -1934,6 +1943,10 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
 }
 
 std::unique_ptr<ast::Member> Parser::parseInterfaceMember() {
+    // §1.4 / Appendix B.1 (v0.361): a reserved word reported as a parameter
+    // name is remembered for the declaration that made the mistake, so the
+    // member being parsed starts with an empty set (issue #9955).
+    reservedWordParamNames_.clear();
     // §A.4 InterfaceMember ::= IfaceMethod | IfaceProperty | IfaceIndexer |
     // IfaceEvent. No visibility (interface members are implicitly public per
     // §10.1), signatures only. The pre-keyword prefix is `readonly?` (for
@@ -2916,15 +2929,36 @@ std::vector<ast::Param> Parser::parseParamList() {
         // member-shaped Param uses — a class primary-ctor param becomes a
         // positional FieldSymbol — and harmless for ordinary method params.
         p.loc = current_.location;
-        if (consumeKeyword("ref")) {
+        // §1.4 / Appendix B.1 (v0.361): a reserved word in the NAME slot.
+        //
+        // `ref`, `out` and `owned` are ALSO parameter modifiers (A.4
+        // ParamModifiers), so the modifier branches below would swallow the
+        // word and leave the name slot empty: the ':' that A.4's
+        // `Identifier ":" Type` requires was then read as the name, and the
+        // diagnostic pointed at THAT ':' ("expected parameter name") instead
+        // of at the word the author wrote — with the body's uses of the name
+        // cascading behind it (issue #9955).
+        //
+        // The word is the NAME exactly when the next token is that ':' — a
+        // modifier is always followed by the name (A.4:
+        // `ParamModifiers? Identifier ":" Type`), so `out x: T` keeps the
+        // modifier reading and `out: T` is the name. The `:` is what A.4's
+        // name slot requires, so this reading cannot misfire on a well-formed
+        // parameter list.
+        const bool nameIsReservedWord =
+            current_.kind == TokenKind::Keyword &&
+            (current_.text == "ref" || current_.text == "out" ||
+             current_.text == "owned") &&
+            peekAt(1).kind == TokenKind::Punctuator && peekAt(1).text == ":";
+        if (!nameIsReservedWord && consumeKeyword("ref")) {
             p.modifier = "ref";
-        } else if (consumeKeyword("out")) {
+        } else if (!nameIsReservedWord && consumeKeyword("out")) {
             if (consumeKeyword("owned")) {
                 p.modifier = "out owned";
             } else {
                 p.modifier = "out";
             }
-        } else if (consumeKeyword("owned")) {
+        } else if (!nameIsReservedWord && consumeKeyword("owned")) {
             p.modifier = "owned";
         } else if (current_.kind == TokenKind::Identifier &&
                    current_.text == "scoped" &&
@@ -2984,6 +3018,15 @@ std::vector<ast::Param> Parser::parseParamList() {
                 "a LAMBDA parameter differs: `lambda(_) => …` is the true "
                 "ignore (§27.3)");
             p.name = "_";  // recovery: keep parsing this parameter
+        } else if (nameIsReservedWord) {
+            // §1.4 / Appendix B.1 (v0.361): the reserved word is the NAME.
+            // Report it at the word the author wrote — the modifier branches
+            // above stood between it and this slot — and accept it, so the
+            // parameter list still parses and the body's uses of the name
+            // resolve to it instead of cascading (issue #9955).
+            reportReservedWordParamName(current_.text);
+            p.name = current_.text;
+            advance();
         } else if (current_.kind != TokenKind::Identifier) {
             // Recovery: if a keyword was used as a parameter name, accept
             // it (with a diagnostic) and advance. This prevents an infinite
@@ -3081,9 +3124,18 @@ std::vector<ast::CallArgument> Parser::parseArgList(bool isIndexPosition) {
     if (isPunctuator(")")) return args;
     auto parseOne = [&]() -> ast::CallArgument {
         ast::CallArgument a;
-        if (consumeKeyword("ref")) {
+        // §1.4 / Appendix B.1 (v0.361): a reserved word this declaration
+        // reported as a PARAMETER NAME reads as that name, not as an
+        // argument modifier (issue #9955). The modifier branch would
+        // otherwise swallow the word and the argument's expression would be
+        // missing — "expected expression" at the closer, a cascade behind the
+        // one diagnostic the declaration already carries.
+        const bool reservedWordIsName =
+            current_.kind == TokenKind::Keyword &&
+            isReservedWordParamName(current_.text);
+        if (!reservedWordIsName && consumeKeyword("ref")) {
             a.modifier = "ref";
-        } else if (consumeKeyword("out")) {
+        } else if (!reservedWordIsName && consumeKeyword("out")) {
             if (current_.kind == TokenKind::Keyword &&
                 current_.text == "owned") {
                 // RETIRED (fix #3842; §A.4 + §22.4, v0.289 L2). `out owned var x`
@@ -3124,7 +3176,7 @@ std::vector<ast::CallArgument> Parser::parseArgList(bool isIndexPosition) {
             } else {
                 a.modifier = "out";
             }
-        } else if (consumeKeyword("owned")) {
+        } else if (!reservedWordIsName && consumeKeyword("owned")) {
             // per §A.4 / proposal 0090 (v0.246): the bare `owned` ArgModifiers
             // alternative was removed at CALL positions; the call-site transfer
             // marker is the `move` keyword inside the argument expression
