@@ -22465,6 +22465,63 @@ void Emitter::releaseCallClosureArgs(const CallClosureArgRelease& rel) {
 }
 
 
+// fix #9328 (§22.5 / §14.5, v0.361): the §22.5 ARGUMENT-TO-PARAMETER
+// BINDING of a call to a method with a DECLARED formal list — the index of
+// the argument bound to each parameter, or -1 for a parameter no argument
+// binds (a DEFAULTED one).
+//
+// §22.5 (v0.361), verbatim: "Named arguments may appear in any order after
+// positional arguments. Each supplied argument binds exactly one parameter
+// and each parameter is bound by at most one supplied argument" — a NAMED
+// argument binds the parameter it NAMES, whatever its written position.
+//
+// §14.5 (v0.361), *Inputs and phases*: "Inference runs after arity filtering
+// and named-argument binding (§22.5) fix the argument-to-parameter
+// correspondence; omitted optional parameters contribute nothing." So the
+// §14.5 phase-1 unification must run against THIS correspondence.
+//
+// WHY CODEGEN NEEDS ITS OWN READ OF IT. The rule is sema's ONE binder body
+// (`ExprTC::bindArgsToParams`, ExprTypecheck_Calls.cpp) — the same map sema's
+// own overload-resolution phase-1 inference and its §5.1 per-argument check
+// run — but codegen has no AST-level access to it: the inference here is
+// codegen's OWN monomorphization input, taken from the call's arguments and
+// the callee's DECLARED formal list, and it must agree with sema's map or the
+// body is specialized at a T sema never inferred. This helper therefore
+// answers exactly what `bindArgsToParams` answers — the same lookup
+// `buildOrderedArgs` (LlvmBackend_Assign.cpp) already performs when it puts
+// the arguments in parameter order — and no more: the RULE is not restated
+// here, only the lookup it produces.
+//
+// The shapes sema REJECTS never reach codegen (a named argument naming no
+// parameter, a parameter bound twice, a positional argument after a named one)
+// — the callee would not have been typed at all — so the loop below simply
+// leaves such an argument unbound rather than reporting anything.
+static std::vector<int> bindCallArgsToParams(
+        const std::vector<ast::Param>& params,
+        const std::vector<ast::CallArgument>& args) {
+    std::vector<int> paramToArg(params.size(), -1);
+    std::size_t pos = 0;  // the next POSITIONAL parameter slot (§22.5)
+    for (std::size_t ai = 0; ai < args.size(); ++ai) {
+        const ast::CallArgument& a = args[ai];
+        if (a.name.empty()) {
+            // §22.5: a positional argument binds the next positional
+            // parameter, in declaration order.
+            if (pos >= params.size()) break;
+            paramToArg[pos] = static_cast<int>(ai);
+            ++pos;
+            continue;
+        }
+        // §22.5: a named argument binds the parameter it NAMES, whatever its
+        // written position.
+        for (std::size_t j = 0; j < params.size(); ++j)
+            if (params[j].name == a.name) {
+                paramToArg[j] = static_cast<int>(ai);
+                break;
+            }
+    }
+    return paramToArg;
+}
+
 // per §14.1/§14.2 + §26.5/§7.5 (issue #1278): see the header comment in
 // LlvmBackend_impl.hpp. Extracted verbatim from lowerCall's inline block so
 // lowerNullCondCall (`?.`) drives the identical method-generic substitution
@@ -22588,9 +22645,28 @@ void Emitter::applyMethodGenericSubst(
     // return-type inference uses (unifyMethodReturnTypeArg); the helper
     // skips any param already bound (the explicit type args just bound above,
     // genericSubst_ from the receiver, or an earlier parameter).
-    for (std::size_t pi = 0; pi < md->params.size() &&
-         pi < call.args.size(); ++pi) {
-        if (!md->params[pi].type || !call.args[pi].value) continue;
+    //
+    // fix #9328 (§22.5 / §14.5, v0.361): the unification runs against the
+    // §22.5 BINDING — the argument bound to each PARAMETER — and not against
+    // the argument's written position. A named argument binds the parameter
+    // it NAMES, whatever its written position, so `Show(n := 7, x := 2.5)`
+    // binds the formal `x: T` to the argument `2.5` and NOT to the argument
+    // `7`. The pre-fix loop paired `md->params[pi]` with `call.args[pi]`,
+    // which bound `x: T` to `n := 7` (an `int`) and monomorphized the body at
+    // T = int: the issue's own repro printed a double's bits as an int, and
+    // a T-returning method's specialisation got a `double` parameter under an
+    // `i32` return type (malformed IR). The binding below is the one sema's
+    // own phase-1 inference and its §5.1 check run, so the two sides now
+    // infer the SAME T.
+    const std::vector<int> paramToArg = bindCallArgsToParams(md->params,
+                                                             call.args);
+    for (std::size_t pi = 0; pi < md->params.size(); ++pi) {
+        const int ai = paramToArg[pi];
+        // A parameter no argument binds (a DEFAULTED one) contributes
+        // nothing (§14.5, *Inputs and phases*).
+        if (ai < 0) continue;
+        const ast::CallArgument& arg = call.args[static_cast<std::size_t>(ai)];
+        if (!md->params[pi].type || !arg.value) continue;
         // §14.1 / #885 #886: a `null` literal carries no concrete type
         // information — it is typed by sema as Object (the root reference
         // type) or as the declared param type T?, neither of which reveals
@@ -22599,12 +22675,11 @@ void Emitter::applyMethodGenericSubst(
         // causing nullableTypeParamConcrete to fail → null not wrapped →
         // PHI/ICmp type-mismatch crash in the specialized body. Skip null
         // literals during type-param inference. per §14.1/§14.2, #885/#886.
-        if (dynamic_cast<const ast::NullLiteralExpr*>(
-                call.args[pi].value.get()))
+        if (dynamic_cast<const ast::NullLiteralExpr*>(arg.value.get()))
             continue;
         const sema::TypeRef* declPt =
             ctx_.resolvedType(*md->params[pi].type);
-        sema::TypeRef* at = ctx_.exprType(*call.args[pi].value);
+        sema::TypeRef* at = ctx_.exprType(*arg.value);
         if (!declPt || !at) continue;
         // fix #4813: the argument's type is a caller-side type.
         const sema::TypeRef* atCaller = inCallerScope(at);
@@ -22666,11 +22741,17 @@ void Emitter::applyMethodGenericSubst(
     // were. Bind a STILL-unbound parameter from the literal's elements when
     // they all agree on one type; run after every typed argument so a typed
     // argument keeps priority. A dictionary literal is left alone.
-    for (std::size_t pi = 0; pi < md->params.size() &&
-         pi < call.args.size(); ++pi) {
-        if (!md->params[pi].type || !call.args[pi].value) continue;
+    //
+    // fix #9328 (§22.5 / §14.5, v0.361): the same §22.5 BINDING the loop
+    // above uses — a named argument binds the parameter it NAMES, whatever
+    // its written position.
+    for (std::size_t pi = 0; pi < md->params.size(); ++pi) {
+        const int ai = paramToArg[pi];
+        if (ai < 0) continue;
+        const ast::CallArgument& arg = call.args[static_cast<std::size_t>(ai)];
+        if (!md->params[pi].type || !arg.value) continue;
         auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
-            call.args[pi].value.get());
+            arg.value.get());
         if (!cl || cl->isDict || cl->elements.empty()) continue;
         if (ctx_.exprType(*cl)) continue;
         const sema::TypeRef* declPt =

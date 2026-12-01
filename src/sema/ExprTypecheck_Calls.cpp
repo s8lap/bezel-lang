@@ -11073,6 +11073,46 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         // imported method, so this is null across a module boundary and the
         // symbol-side arm (`ms->genericParams`) is read instead.
         auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+        // fix #9328 (§22.5 / §14.5, v0.361): the §22.5 BINDING of this call —
+        // the index of the argument bound to each of the callee's parameters
+        // (-1 for a parameter no argument binds, a DEFAULTED one).
+        //
+        // §22.5 (v0.361): "Named arguments may appear in any order after
+        // positional arguments. Each supplied argument binds exactly one
+        // parameter and each parameter is bound by at most one supplied
+        // argument" — a NAMED argument binds the parameter it NAMES, whatever
+        // its written position. §14.5 (v0.361), *Inputs and phases*: "Inference
+        // runs after arity filtering and named-argument binding (§22.5) fix
+        // the argument-to-parameter correspondence; omitted optional
+        // parameters contribute nothing." So the §14.5 phase-1 unification
+        // below runs against THIS correspondence — not against the argument's
+        // written position, which is what the pre-#9328 loops did (and which
+        // bound `Show(n := 7, x := 2.5)`'s formal `x: T` to the argument
+        // `7`, an `int`, monomorphizing the callee at the wrong T).
+        //
+        // The binder is sema's OWN (`bindArgsToParams`), the same body the
+        // overload-resolution phase-1 inference runs (the
+        // `binds[c].paramToArg` lookup in `resolveOverload`) and the §5.1
+        // per-argument check runs (`checkArgsAgainstParams`) — so the two
+        // sides of the inference cannot disagree.
+        //
+        // A call that does NOT bind at all (an argument naming no parameter,
+        // a parameter bound twice, a positional argument after a named one, a
+        // required parameter left unbound) leaves `callBindingOk` false: §22.5
+        // reports that at the arity check below, and the inference then keeps
+        // the positional pairing it always had, so a REJECTED program's
+        // diagnostics are unchanged.
+        std::vector<int> callBinding;
+        bool callBindingOk = false;
+        if (md) {
+            BindResult cb = bindArgsToParams(
+                sema::FormalsView::of(md->params), ce.args, ce.span.begin,
+                /*calleeDesc=*/std::string(), /*emit=*/false);
+            if (cb.ok) {
+                callBinding = cb.paramToArg;
+                callBindingOk = true;
+            }
+        }
         // §14.5 (v0.184, #1687): "Explicit lists are all-or-nothing." An
         // explicit type-argument list binds the method's declared type
         // parameters in declaration order and must supply EXACTLY as many
@@ -13013,9 +13053,36 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // silently dropping it (first-binding-wins would otherwise
                     // let codegen mix int and bool in a PHINode → SIGABRT).
                     std::unordered_set<std::string_view> inferConflicts;
-                    for (std::size_t pi = 0;
-                         pi < md->params.size() && pi < ce.args.size(); ++pi) {
-                        if (!md->params[pi].type || !ce.args[pi].value) continue;
+                    // fix #9328 (§22.5 / §14.5, v0.361): the unification runs
+                    // against the §22.5 BINDING — the argument bound to each
+                    // PARAMETER — and not against the argument's written
+                    // position. A named argument binds the parameter it
+                    // NAMES, whatever its written position (§22.5), so
+                    // `Show(n := 7, x := 2.5)` binds the formal `x: T` to the
+                    // argument `2.5` and NOT to the argument `7`; the
+                    // pre-#9328 pairing bound T to `int` and the call's
+                    // RETURN type came out substituted at the wrong T (a
+                    // `T`-returning method's specialisation then carried a
+                    // `double` parameter under an `i32` return type —
+                    // malformed IR). The binding is sema's own binder, the
+                    // one `resolveOverload`'s phase-1 inference and
+                    // `checkArgsAgainstParams` already run.
+                    for (std::size_t pi = 0; pi < md->params.size(); ++pi) {
+                        int ai = -1;
+                        if (callBindingOk) {
+                            ai = callBinding[pi];
+                        } else {
+                            // The call does not bind at all (§22.5 reports
+                            // it below): keep the positional pairing.
+                            if (pi >= ce.args.size()) break;
+                            ai = static_cast<int>(pi);
+                        }
+                        // A parameter no argument binds (a DEFAULTED one)
+                        // contributes nothing (§14.5, *Inputs and phases*).
+                        if (ai < 0) continue;
+                        const ast::CallArgument& cArg =
+                            ce.args[static_cast<std::size_t>(ai)];
+                        if (!md->params[pi].type || !cArg.value) continue;
                         // §14.1 / §22.4 / #1164: an inline `out var x`
                         // (and `out using var` / `out owned var`) argument has
                         // no type of its own — its type is INFERRED FROM the
@@ -13032,12 +13099,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // participates in inference, so only the inline
                         // var-declaring forms are skipped.
                         {
-                            std::string_view amod = ce.args[pi].modifier;
+                            std::string_view amod = cArg.modifier;
                             if (amod == "out var" || amod == "out using var" ||
                                 amod == "out owned var")
                                 continue;
                         }
-                        TypeRef* argTy = ctx_.exprType(*ce.args[pi].value);
+                        TypeRef* argTy = ctx_.exprType(*cArg.value);
                         // §14.1 / #885/#886: skip null-literal arguments during
                         // type-parameter inference — a null literal is typed as
                         // nullable Object (the sema sentinel for an uncontexted
@@ -13060,7 +13127,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // does not have. Its ANNOTATED parameter types still
                         // bind (phase 1's last bullet).
                         const bool nullBodyLambda =
-                            lambdaBodyIsBareNull(ce.args[pi].value.get(), argTy);
+                            lambdaBodyIsBareNull(cArg.value.get(), argTy);
                         unifyArgSubst(md->params[pi].type.get(), argTy,
                                       paramNames, argSubst, &inferConflicts,
                                       /*bindFunctionReturnSlot=*/!nullBodyLambda);
@@ -13785,9 +13852,28 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // conflict and skip the check, leaving the call's
                     // accept/reject behavior exactly as it is.
                     std::unordered_set<std::string_view> inferConflicts;
-                    for (std::size_t pi = 0;
-                         pi < md->params.size() && pi < ce.args.size(); ++pi) {
-                        if (!md->params[pi].type || !ce.args[pi].value) continue;
+                    // fix #9328 (§22.5 / §14.5, v0.361): the VOID arm's twin of
+                    // the non-void arm's unification — it runs against the §22.5
+                    // BINDING (the argument bound to each PARAMETER), not
+                    // against the argument's written position. A named argument
+                    // binds the parameter it NAMES, whatever its written
+                    // position.
+                    for (std::size_t pi = 0; pi < md->params.size(); ++pi) {
+                        int ai = -1;
+                        if (callBindingOk) {
+                            ai = callBinding[pi];
+                        } else {
+                            // The call does not bind at all (§22.5 reports it
+                            // below): keep the positional pairing.
+                            if (pi >= ce.args.size()) break;
+                            ai = static_cast<int>(pi);
+                        }
+                        // A parameter no argument binds (a DEFAULTED one)
+                        // contributes nothing (§14.5, *Inputs and phases*).
+                        if (ai < 0) continue;
+                        const ast::CallArgument& cArg =
+                            ce.args[static_cast<std::size_t>(ai)];
+                        if (!md->params[pi].type || !cArg.value) continue;
                         // §14.5 / §22.4 / #1164: an inline `out var x` (and
                         // `out using var` / `out owned var`) argument's type is
                         // inferred FROM the matched `out` parameter, so its
@@ -13795,12 +13881,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // unifying it here would bind `T` to `T`. The
                         // non-void arm's skip, verbatim.
                         {
-                            std::string_view amod = ce.args[pi].modifier;
+                            std::string_view amod = cArg.modifier;
                             if (amod == "out var" || amod == "out using var" ||
                                 amod == "out owned var")
                                 continue;
                         }
-                        TypeRef* argTy = ctx_.exprType(*ce.args[pi].value);
+                        TypeRef* argTy = ctx_.exprType(*cArg.value);
                         // §14.1 / #885/#886: a bare `null` literal is typed as
                         // nullable Object and contributes no binding. Same
                         // skip as the non-void arm and codegen's lowerCall.
