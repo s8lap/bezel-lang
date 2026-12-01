@@ -207,15 +207,45 @@ static void bz_exc_supchain_free(bz_exc_supchain_t* c) {
 
 // The reader behind `e.SupersededChain` (the qualified, the `?.` and the bare
 // identifier spellings all lower to this call). Returns the current chain's
-// array, or null for the empty chain, and marks the array LENT: from here on
-// it is retired, never freed, when the chain changes.
+// array, or the CANONICAL EMPTY ARRAY for the empty chain, and marks the
+// array LENT: from here on it is retired, never freed, when the chain changes.
+//
+// fix #10000 (§7.5 / §31.4, v0.361): the empty chain reads as the empty ARRAY
+// (§31.4 declares `SupersededChain: Array<ExceptionInfo>` — non-nullable —
+// "empty when nothing superseded", and the empty chain "shares the
+// empty-array representation"), not as an absent value: a null here made
+// `e?.SupersededChain` null, and the `?.` chain that follows it read as absent
+// (`e?.SupersededChain?.Count ?? -1` answered -1 where the `.` spelling
+// answers 0). The carrier is untouched — there is still no carrier, and so
+// still nothing to lend, for an exception that superseded nothing.
 extern "C" void* bz_exc_superseded_borrow(void* exc) {
-    if (!exc) return nullptr;
+    if (!exc) return bz_array_empty();
     std::lock_guard<std::mutex> lk(g_bz_exc_supchain_mtx);
     bz_exc_supchain_t* c = bz_exc_supchain_live(exc);
-    if (!c) return nullptr;
+    if (!c) return bz_array_empty();
     c->lent = true;
     return &c->arr;
+}
+
+// fix #10000 (§7.5 / §31.4, v0.361): the reader behind `e.CauseChain` — the
+// counterpart of bz_exc_superseded_borrow for the CAUSE chain.
+//
+// §31.4 declares `CauseChain: Array<ExceptionInfo>` — a NON-NULLABLE property
+// — "empty when no cause", so the empty chain is the EMPTY ARRAY, not an
+// absent value. The snapshot SLOT stays null (§31.4: the empty chain "shares
+// the empty-array representation, so an exception that supersedes nothing
+// allocates nothing"); this reader is where that internal representation
+// becomes a value. §7.5: a non-null receiver "performs the access", so
+// `e?.CauseChain` yields the empty array — and the `?.` chain that follows it
+// reads the chain's length (0), not an absent value.
+//
+// `exc` is an exception object (built-in or a user subclass of one — the
+// subclass layout mirrors the header at the same offsets), or null.
+extern "C" void* bz_exc_causechain_borrow(void* exc) {
+    if (!exc) return bz_array_empty();
+    void* chain = nullptr;
+    memcpy(&chain, (uint8_t*)exc + BZ_EXC_CAUSE_OFFSET, sizeof(void*));
+    return chain ? chain : bz_array_empty();
 }
 
 // fix #3261 (§31.2 / §31.4, v0.357): the SUPERSEDEDCHAIN record-before-drop

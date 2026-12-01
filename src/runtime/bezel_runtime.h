@@ -32,6 +32,25 @@ int64_t bz_array_len(void* arr);
 // stdlib §4.4/§4.5 (#741): the array-backed collection's allocated capacity.
 int64_t bz_array_capacity(void* arr);
 
+// fix #10000 (§7.5 / §31.4, v0.361): the CANONICAL EMPTY ARRAY — the shared
+// "empty-array representation" §31.4 gives the §31.4 exception chain
+// properties: `CauseChain` is "empty when no cause", `SupersededChain` is
+// "empty when nothing superseded", and "it starts empty and shares the
+// empty-array representation, so an exception that supersedes nothing
+// allocates nothing".
+//
+// ONE process-wide, IMMORTAL, zero-element array stands for every empty
+// chain. The chain SLOT in the exception block stays null (§31.4's
+// "allocates nothing"), and the READ of a chain hands out this array
+// instead: §31.4 declares both chain properties as NON-NULLABLE
+// (`Array<ExceptionInfo>`), so the empty chain is the EMPTY ARRAY, not an
+// absent value — and §7.5 says a non-null receiver "performs the access", so
+// `e?.CauseChain` yields that empty array rather than null.
+//
+// The array is never freed (the free paths below skip it) and never mutated:
+// it has no elements, so an element write is out of bounds (§16.6).
+void* bz_array_empty(void);
+
 // stdlib §9.6 (#741): 1 iff every code point of the string is < 128.
 int32_t bz_string_is_ascii(const void* s);
 
@@ -2676,6 +2695,23 @@ void bz_exc_superseded_clear(void* exc);
 // lives as long as the catch arm's binding). `exc` is an exception object
 // (built-in or a user subclass of one), or null.
 void* bz_exc_superseded_borrow(void* exc);
+
+// fix #10000 (§7.5 / §31.4, v0.361): the §31.4 `CauseChain` READER — the
+// counterpart of `bz_exc_superseded_borrow` for the CAUSE chain.
+//
+// Returns a borrow of the exception's cause-chain snapshot, or the CANONICAL
+// EMPTY ARRAY (`bz_array_empty`) when the exception has no cause: §31.4
+// declares `CauseChain: Array<ExceptionInfo>` — a NON-NULLABLE property —
+// "empty when no cause", so the empty chain is the EMPTY ARRAY, not an absent
+// value. The snapshot SLOT itself stays null (§31.4's "allocates nothing");
+// this reader is where that internal representation becomes a value.
+//
+// §7.5: `x?.M` "returns null if `x` is null; otherwise it performs the
+// access" — so a non-null receiver's `e?.CauseChain` is the empty array, and
+// the `?.` chain that follows it reads the chain's length (0), not an absent
+// value. `exc` is an exception object (built-in or a user subclass of one),
+// or null.
+void* bz_exc_causechain_borrow(void* exc);
 
 // fix #3302 (§31.4, v0.357): the exception's QUALIFIED TYPE NAME, read from
 // the type descriptor the object's own vtable carries (vtable[0] = td$<C>).

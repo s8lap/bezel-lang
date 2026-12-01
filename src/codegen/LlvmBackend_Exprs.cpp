@@ -6528,9 +6528,24 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     // the runtime, never as a raw slot load, exactly as the
                     // `.` form is (emitExcSupersededChainBorrow).
                     ncAccessVal = emitExcSupersededChainBorrow(excObj);
+                } else if (nm->member == "CauseChain") {
+                    // fix #10000 (§7.5 / §31.4, v0.361): the chain is read
+                    // through the runtime, so the EMPTY chain is the empty
+                    // ARRAY (§31.4: `CauseChain: Array<ExceptionInfo>` is
+                    // non-nullable, "empty when no cause") and not the raw
+                    // null the slot holds. §7.5: a non-null receiver
+                    // "performs the access", so `e?.CauseChain` is that empty
+                    // array — and the `?.` chain that follows it reads the
+                    // chain's length (0), not an absent value. Before this
+                    // the raw slot load handed out the null and
+                    // `e?.CauseChain?.Count ?? -1` answered -1 where the `.`
+                    // spelling answers 0.
+                    auto* ncCcFn = declareC("bz_exc_causechain_borrow",
+                                            ptrTy(), {ptrTy()});
+                    ncAccessVal = builder_.CreateCall(
+                        ncCcFn, {excObj}, "exc.causechain");
                 } else {
                     int64_t ncOff = nm->member == "Message"    ? kExcMsgOffset
-                                  : nm->member == "CauseChain" ? kExcCauseOffset
                                   : /*ParamName*/              kExcParamOffset;
                     llvm::Value* ncSlot = builder_.CreateGEP(
                         i8Ty, excObj, builder_.getInt64(ncOff));
@@ -11301,9 +11316,17 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (ma->member == "CauseChain" && isInheritedExcSurfaceAccess(ma)) {
                 llvm::Value* excObj = lowerExpr(*ma->target);
                 if (!excObj) return nullptr;
-                llvm::Value* ccSlot = builder_.CreateGEP(
-                    i8Ty, excObj, builder_.getInt64(kExcCauseOffset));
-                return builder_.CreateLoad(ptrTy(), ccSlot, "exc.causechain");
+                // fix #10000 (§7.5 / §31.4, v0.361): read through the runtime,
+                // so the EMPTY chain is the empty ARRAY (§31.4:
+                // `CauseChain: Array<ExceptionInfo>` is non-nullable, "empty
+                // when no cause") and not the raw null the slot holds — the
+                // same value the `?.` spelling yields (§7.5: a non-null
+                // receiver "performs the access"). Before this the raw slot
+                // load handed out the null, so `e?.CauseChain?.Count ?? -1`
+                // answered -1 where `e.CauseChain.Count` answers 0.
+                auto* ccFn = declareC("bz_exc_causechain_borrow",
+                                      ptrTy(), {ptrTy()});
+                return builder_.CreateCall(ccFn, {excObj}, "exc.causechain");
             }
             // fix #3261 (§31.2 / §31.4, v0.357): `SupersededChain:
             // Array<ExceptionInfo>` — the runtime-populated record of every
@@ -12838,12 +12861,16 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     id2->name == "FaultStackTrace")
                     return lowerStringLiteral("\"\"", false);
                 if (id2->name == "CauseChain") {
-                    // §31.4 `CauseChain: Array<ExceptionInfo>` @24 — null reads
-                    // as the empty chain (bz_array_len(null) == 0).
-                    llvm::Value* ccSlot = builder_.CreateGEP(
-                        i8Ty, currentThis_,
-                        builder_.getInt64(kExcCauseOffset), "cc.slot");
-                    return builder_.CreateLoad(ptrTy(), ccSlot, "cc.val");
+                    // §31.4 `CauseChain: Array<ExceptionInfo>` @24 — the EMPTY
+                    // chain is the empty ARRAY (the property is non-nullable,
+                    // "empty when no cause"), read through the runtime exactly
+                    // as the qualified spellings read it (fix #10000, §7.5 /
+                    // §31.4, v0.361): the raw slot load handed out the null,
+                    // and the `?.` spelling's chain then read it as absent.
+                    auto* ccFn = declareC("bz_exc_causechain_borrow",
+                                          ptrTy(), {ptrTy()});
+                    return builder_.CreateCall(ccFn, {currentThis_},
+                                               "exc.causechain");
                 }
                 if (id2->name == "SupersededChain") {
                     // fix #3261 (§31.2 / §31.4, v0.357): `SupersededChain:

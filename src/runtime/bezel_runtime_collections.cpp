@@ -506,6 +506,47 @@ int64_t bz_array_len(void* arrp) {
     return arrp ? ((bz_array_t*)arrp)->count : 0;
 }
 
+// fix #10000 (§7.5 / §31.4, v0.361): the CANONICAL EMPTY ARRAY.
+//
+// §31.4 declares the two exception chain properties as NON-NULLABLE
+// (`CauseChain: Array<ExceptionInfo>` — "empty when no cause";
+// `SupersededChain: Array<ExceptionInfo>` — "empty when nothing superseded")
+// and says the empty chain "shares the empty-array representation, so an
+// exception that supersedes nothing allocates nothing". So the empty chain is
+// a SHARED, zero-element ARRAY, not an absent value — and one process-wide
+// array serves every empty chain (a per-exception empty array would allocate,
+// which §31.4 forbids).
+//
+// The chain SLOT in the exception block stays null (§31.4's "allocates
+// nothing"); the chain READERS (bz_exc_causechain_borrow /
+// bz_exc_superseded_borrow) hand out this array instead, so the property's
+// value is the empty ARRAY the spec declares. §7.5: a non-null receiver
+// "performs the access", so `e?.CauseChain` yields the empty array and the
+// `?.` chain that follows it reads the chain's length, not an absent value.
+//
+// IT IS A STATIC OBJECT, not a heap allocation, so its identity is a
+// link-time constant: the free paths below compare against it without any
+// lazy initialization (and without a race between a first read and a first
+// free). It is never freed and never mutated — it has no elements, so an
+// element write is out of bounds (§16.6), and the mutators of `Array<T>` are
+// not reachable through a `readonly property` of type `Array<ExceptionInfo>`.
+static bz_array_t g_bz_canonical_empty = {
+    .vtable = (void*)bz_array_vtable,  // fix #6776 (§8.2): identity at allocation
+    .kind = BZ_RUNTIME_KIND_ARRAY,      // fix #3026
+};
+
+void* bz_array_empty(void) {
+    return &g_bz_canonical_empty;
+}
+
+// fix #10000 (§7.5 / §31.4, v0.361): the canonical empty array is SHARED and
+// IMMORTAL — freeing it would leave every later empty-chain read dangling,
+// and quarantining it (checked disposal) would make every later read see a
+// disposed array. The free paths skip it; nothing else can reach it.
+static bool bz_array_is_canonical_empty(void* arrp) {
+    return arrp && (void*)arrp == (void*)&g_bz_canonical_empty;
+}
+
 // stdlib §4.4/§4.5: the array-backed collection's allocated capacity (#741).
 int64_t bz_array_capacity(void* arrp) {
     return arrp ? ((bz_array_t*)arrp)->capacity : 0;
@@ -1094,6 +1135,9 @@ extern "C" void bz_array_coown_copy_out(void* arrp, void* copy, int64_t esz) {
 
 void bz_array_free(void* arrp, void (*dispose_elem)(void*)) {
     if (!arrp) return;
+    // fix #10000 (§7.5 / §31.4, v0.361): the canonical empty array is shared
+    // and immortal — see bz_array_empty.
+    if (bz_array_is_canonical_empty(arrp)) return;
     auto* arr = (bz_array_t*)arrp;
     bz_array_release_str_dict_keys(arr);
     if (dispose_elem && arr->data) {
@@ -1123,6 +1167,10 @@ void bz_array_free(void* arrp, void (*dispose_elem)(void*)) {
 //     by emitDisposeAndReclaim for §28.2 compliance.
 void bz_array_mark_disposed(void* arrp, void (*dispose_elem)(void*)) {
     if (!arrp) return;
+    // fix #10000 (§7.5 / §31.4, v0.361): the canonical empty array is shared
+    // and immortal — quarantining it would make every later read of an empty
+    // chain see a disposed array; see bz_array_empty.
+    if (bz_array_is_canonical_empty(arrp)) return;
     auto* arr = (bz_array_t*)arrp;
     if (arr->disposed) return;  // idempotent
     // fix #6550: the checked-disposal twin must discharge the co-owned
