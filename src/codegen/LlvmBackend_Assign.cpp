@@ -17696,6 +17696,17 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     if (md && md->bodyKind == ast::MethodBodyKind::Block &&
         containsYield(md->stmts))
         return out;
+    // fix #9997 (spec §14.1, §14.2, §29.2, v0.361): a `Current` DECLARED ON A
+    // GENERIC ANCESTOR (`AbsG<T>`) is read at the bindings THIS class fixes
+    // for that ancestor (`Mid: AbsG<long>` fixes `T := long`), not at the
+    // erased template's placeholder (`T -> i32`). Read off the template, a
+    // `T`-typed `Current` never matched the element type, so the class was no
+    // candidate and no root of the checked enumerator set, and its objects
+    // reached the #9908 trap (rc 134). The type is read under the SAME
+    // ancestor substitution the specialized accessor is built under
+    // (`accessorAncestorGenericSubst`), so the admission test and the callee
+    // agree. A chain the substitution cannot prove keeps the erased type (the
+    // class stays out, exactly as before).
     auto currentTy = [&](const sema::TypeSymbol* c) -> llvm::Type* {
         if (sema::MethodSymbol* ms = findMethodByName(c, "Current")) {
             auto it = methodFns_.find(ms);
@@ -17703,8 +17714,24 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
         }
         sema::PropertySymbol* ps = classPropertyByName(c, "Current");
         if (!ps) return nullptr;
-        if (const ast::PropertyDecl* pd = propertyDeclOf(ps))
+        if (const ast::PropertyDecl* pd = propertyDeclOf(ps)) {
+            if (ps->parent && !ps->parent->genericParams.empty() &&
+                c->genericParams.empty() && pd->type) {
+                std::unordered_map<std::string_view, llvm::Type*> ll;
+                std::unordered_map<std::string_view, const sema::TypeRef*> sm;
+                if (accessorAncestorGenericSubst(c, ll, sm)) {
+                    auto savedLl = genericSubst_;
+                    auto savedSm = genericSubstSemaTy_;
+                    genericSubst_ = ll;
+                    genericSubstSemaTy_ = sm;
+                    llvm::Type* t = lowerType(pd->type.get());
+                    genericSubst_ = std::move(savedLl);
+                    genericSubstSemaTy_ = std::move(savedSm);
+                    if (t) return t;
+                }
+            }
             return pd->type ? lowerType(pd->type.get()) : nullptr;
+        }
         auto it = importedPropGetterFns_.find(ps);
         return it != importedPropGetterFns_.end() ? it->second->getReturnType()
                                                   : nullptr;
