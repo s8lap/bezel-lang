@@ -261,6 +261,22 @@ private:
     bool currentTokenStartsContractClause();
     // Slice 6/10/19/...: a single class member.
     std::unique_ptr<ast::Member> parseMember();
+    // §1.4 / Appendix A.4 (v0.361, #10041): does the token at `current_`
+    // open a MEMBER (A.4 `Member`)? True for a Visibility keyword, a
+    // member-kind keyword and a member modifier, and for the contextual
+    // member keywords (`invariant`, `polymorphic`). An Identifier followed by
+    // ':' opens a field's name slot and counts as a member start too — but
+    // NOT when it is the token right after the failed member's own name slot
+    // (`rightAfterName`): that token fills the field's TYPE slot, so it
+    // belongs to the broken declaration rather than to the next member.
+    bool atMemberStart(bool rightAfterName);
+    // §1.4 / Appendix A.4 (v0.361, #10041): skip the rest of a member whose
+    // parse failed, stopping at the NEXT member's start (see
+    // `atMemberStart`) or at the body's `end` — whichever comes first. The
+    // member's own ';' stops the skip too. The skip-to-';' recovery of
+    // #10025 ran on into the member that follows a member without a ';' of
+    // its own, and that member's own diagnostic was swallowed with it.
+    void skipToNextMemberStart();
     // Slice 34: a single interface member (A.4 InterfaceMember). Smaller and
     // different grammar than class Member — no visibility, signature only.
     std::unique_ptr<ast::Member> parseInterfaceMember();
@@ -551,6 +567,13 @@ private:
     // swallow are recorded (see `reportReservedWordBindingName`), and the set
     // is emptied when the next declaration starts.
     std::vector<std::string_view> reservedWordNames_;
+    // §1.4 / Appendix A.4 (v0.361, #10041): set when the last member parse
+    // failed AND its recovery already resynchronised the token stream at the
+    // next member's start (or at the body's `end`). The member loop must NOT
+    // step over that boundary — stepping over it swallows the next member's
+    // own diagnostic (issue #10041). Reset at the start of every member
+    // parse, so it always describes the LAST parse.
+    bool memberResynced_ = false;
     // (The pre-v0.217 `suppressTopLevelLambda_` when-guard carve (#1256) is
     // deleted: a keyword-led lambda (§27.3, v0.217) commits at `lambda`, so
     // a parenthesized guard followed by the arm `=>` can never be mis-read

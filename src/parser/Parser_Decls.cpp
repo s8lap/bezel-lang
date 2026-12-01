@@ -474,7 +474,12 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
             auto member = parseMember();
             if (member) {
                 decl->members.push_back(std::move(member));
-            } else if (current_.kind != TokenKind::EndOfFile) {
+            } else if (!memberResynced_ &&
+                       current_.kind != TokenKind::EndOfFile) {
+                // #10041: a recovery that already resynchronised at the next
+                // member's start (or at the body's `end`) keeps that boundary
+                // — stepping over it swallows the next member's own
+                // diagnostic.
                 advance();
             }
         }
@@ -568,7 +573,10 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
                 auto m = parseMember();
                 if (m) {
                     decl->members.push_back(std::move(m));
-                } else if (current_.kind != TokenKind::EndOfFile) {
+                } else if (!memberResynced_ &&
+                           current_.kind != TokenKind::EndOfFile) {
+                    // #10041: a recovery that already resynchronised at the
+                    // next member's start keeps that boundary.
                     advance();
                 }
             }
@@ -664,7 +672,10 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
                 auto m = parseMember();
                 if (m) {
                     decl->members.push_back(std::move(m));
-                } else if (current_.kind != TokenKind::EndOfFile) {
+                } else if (!memberResynced_ &&
+                           current_.kind != TokenKind::EndOfFile) {
+                    // #10041: a recovery that already resynchronised at the
+                    // next member's start keeps that boundary.
                     advance();
                 }
             }
@@ -795,7 +806,10 @@ std::unique_ptr<ast::TopDecl> Parser::parseExtensionDecl(
         auto m = parseMember();
         if (m) {
             ext->members.push_back(std::move(m));
-        } else if (current_.kind != TokenKind::EndOfFile) {
+        } else if (!memberResynced_ &&
+                   current_.kind != TokenKind::EndOfFile) {
+            // #10041: a recovery that already resynchronised at the next
+            // member's start keeps that boundary.
             advance();
         }
     }
@@ -1334,6 +1348,9 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
     // remembered for the declaration that made the mistake, so the
     // member being parsed starts with an empty set (issue #9955).
     reservedWordNames_.clear();
+    // §1.4 / Appendix A.4 (v0.361, #10041): the resync flag describes THIS
+    // parse only — the member loop reads it right after this call.
+    memberResynced_ = false;
     // #662c: record the start offset of the member's first token (visibility
     // keyword or modifier or `constructor`/`destructor`) so that the builder
     // can extract source text for cross-module ctor/dtor body export. Stamped
@@ -2023,11 +2040,21 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
         if (!isPunctuator(":")) {
             // The word was not followed by its field's ':' (issue #10025):
             // the one diagnostic at the word is the whole report, so the
-            // rest of the declaration is skipped to its ';' (stepped over by the member loop) rather than
-            // cascading into "expected ':' after field name" and friends.
-            while (current_.kind != TokenKind::EndOfFile &&
-                   !isPunctuator(";") && !isKeyword("end")) {
-                advance();
+            // rest of the declaration is skipped rather than cascading into
+            // "expected ':' after field name" and friends.
+            //
+            // §1.4 / Appendix A.4 (v0.361, #10041): the skip stops at the
+            // NEXT member's start (or at the body's `end`) — not merely at
+            // the next ';'. A member without a ';' of its own used to run
+            // the skip-to-';' recovery straight on into the member that
+            // follows it, and that member's own diagnostic was swallowed
+            // with it.
+            skipToNextMemberStart();
+            if (!isPunctuator(";")) {
+                // The skip stopped at a member start (or at `end`): the
+                // member loop must not step over that boundary, or the next
+                // member loses its own diagnostic again.
+                memberResynced_ = true;
             }
             // The member loop's nullptr recovery steps over the `;` itself.
             return nullptr;
@@ -2093,6 +2120,81 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
     // Reseat the raw pointer explicitly (Node's deleted move blocks the
     // implicit unique_ptr<Derived> -> unique_ptr<Base> conversion).
     return std::unique_ptr<ast::Member>(field.release());
+}
+
+// §1.4 / Appendix A.4 (v0.361, #10041): does the token at `current_` open a
+// member (A.4 `Member`)?
+//
+// A member opens with its Visibility (`public` / `private` / `internal` /
+// `protected`), with a member-kind keyword (`method` / `constructor` /
+// `destructor` / `property` / `event` / `const` / a nested type's keyword)
+// or with a member modifier (`static` / `owned` / `readonly` / `async` /
+// `abstract` / `virtual` / `sealed` / `override` / `closed`). The two
+// contextual member keywords — `invariant` (A.4 InvariantDecl) and
+// `polymorphic` (A.4 PolymorphicMember) — are lexed as Identifiers.
+//
+// A field's name slot is `Identifier ":" Type` (A.4 FieldDecl), so an
+// Identifier followed by ':' opens a member too — but NOT the token right
+// after the failed member's own name slot (`rightAfterName`): that token
+// fills the field's TYPE slot, so it belongs to the broken declaration and
+// not to the member that follows it.
+bool Parser::atMemberStart(bool rightAfterName) {
+    if (current_.kind == TokenKind::Keyword) {
+        // The Visibility slot (A.4: every member kind but the three
+        // no-visibility exceptions of §13.3 carries one).
+        if (isKeyword("public") || isKeyword("private") ||
+            isKeyword("internal") || isKeyword("protected")) {
+            return true;
+        }
+        // The member-kind keywords.
+        if (isKeyword("method") || isKeyword("constructor") ||
+            isKeyword("destructor") || isKeyword("property") ||
+            isKeyword("event") || isKeyword("const") ||
+            isKeyword("class") || isKeyword("interface") ||
+            isKeyword("record") || isKeyword("enum") ||
+            isKeyword("choice")) {
+            return true;
+        }
+        // The member modifiers.
+        if (isKeyword("static") || isKeyword("owned") ||
+            isKeyword("readonly") || isKeyword("async") ||
+            isKeyword("abstract") || isKeyword("virtual") ||
+            isKeyword("sealed") || isKeyword("override") ||
+            isKeyword("closed")) {
+            return true;
+        }
+        return false;
+    }
+    if (current_.kind != TokenKind::Identifier) return false;
+    // The contextual member keywords (App. B.2).
+    if (current_.text == "invariant") return true;
+    if (current_.text == "polymorphic" && peekAt(1).text == "(") return true;
+    // A field's name slot — but not the TYPE slot of the member that failed.
+    if (rightAfterName) return false;
+    return peekNext().kind == TokenKind::Punctuator && peekNext().text == ":";
+}
+
+// §1.4 / Appendix A.4 (v0.361, #10041): skip the rest of a member whose
+// parse failed, stopping at the NEXT member's start (`atMemberStart`) or at
+// the body's `end` — whichever comes first. The member's own ';' stops the
+// skip as well (the member loop's own recovery steps over it).
+//
+// The '(' / '[' nesting is tracked so that a name slot inside a bracketed
+// list (`public out(x: int);`) is not mistaken for the next member's start.
+void Parser::skipToNextMemberStart() {
+    int depth = 0;
+    bool rightAfterName = true;
+    while (current_.kind != TokenKind::EndOfFile &&
+           !isPunctuator(";") && !isKeyword("end")) {
+        if (depth == 0 && atMemberStart(rightAfterName)) return;
+        if (isPunctuator("(") || isPunctuator("[")) {
+            ++depth;
+        } else if (isPunctuator(")") || isPunctuator("]")) {
+            if (depth > 0) --depth;
+        }
+        advance();
+        rightAfterName = false;
+    }
 }
 
 std::unique_ptr<ast::Member> Parser::parseInterfaceMember() {
