@@ -9991,10 +9991,37 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
             bool uns = srcElem && typeRefIsUnsigned(srcElem);
             llvm::Value* v =
                 builder_.CreateLoad(src->getAllocatedType(), src, "for.src");
-            if (isNullableValueTy(annot))
-                v = coerceReturnToNullableValue(v, annot, uns, false, nullptr);
-            else
+            if (isNullableValueTy(annot)) {
+                // fix #9988 (§5.1 "Nullable conversions", v0.361): "`S?`
+                // implicitly converts to `T?` whenever `S` implicitly
+                // converts to `T` — a present value converts by the
+                // underlying conversion, `null` converts to `null`". The
+                // SOURCE element here is itself nullable (`Array<int?>`), so
+                // the slot holds the tagged `{i8 hasValue; i32}` struct while
+                // the ANNOTATED type is the tagged `{i8 hasValue; double}`.
+                // `coerceReturnToNullableValue` has NO nullable->nullable
+                // arm (it wraps a BARE payload into the tagged struct), so it
+                // returned the source struct unchanged and the body read an
+                // i32 payload where sema says `double?` — malformed IR ("PHI
+                // node operands are not the same type as the result! %25 =
+                // phi i32 [ %nv.val, ... ], [ 1.500000e+00, ... ]").
+                // `liftNullableValueToSlot` is the ONE definition of that
+                // lift (#5017 / #5078) — the same unwrap/convert/rewrap the
+                // local-declaration path's #840 arm inlines — and it converts
+                // the payload with `coerceNumericToType`, so the source's
+                // signedness picks sitofp/uitofp (§5.1's int->float row).
+                // It is a no-op unless BOTH sides are that exact tagged shape
+                // and they differ, so a BARE source payload (the
+                // `Array<int>` over `int?` shape) still reaches
+                // `coerceReturnToNullableValue` below, which wraps it.
+                llvm::Value* lifted = liftNullableValueToSlot(v, want, uns);
+                v = (lifted->getType() == want)
+                        ? lifted
+                        : coerceReturnToNullableValue(v, annot, uns, false,
+                                                      nullptr);
+            } else {
                 v = coerceNumericToType(v, want, uns);
+            }
             // A pair no §5.1 conversion covers is left as before.
             if (v->getType() == want) {
                 llvm::AllocaInst* conv = entryAlloca(want);
