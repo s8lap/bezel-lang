@@ -14702,6 +14702,100 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                                                     incOp != nullptr));
                 return;
             }
+            // fix #9465 (stdlib §3.3 / §4.14 / §4.15, §23.3 / §17.6,
+            // v0.361): the SPAN family's read-only `IsEmpty` — the same
+            // mechanism #9402 fixed for the §9.6 `string` head, on the other
+            // heads the stdlib gives a read-only `IsEmpty` to.
+            //
+            // stdlib §4.14 (v0.361) declares, on `Span<T>` (l.2744) and on
+            // `ReadOnlySpan<T>` (l.2904):
+            //
+            //   public property IsEmpty: bool => Length = 0;
+            //
+            // stdlib §4.15 (v0.361) declares the same on `ArraySpan<T>`
+            // (l.3261) and on `ReadOnlyArraySpan<T>` (l.3331); stdlib §3.3
+            // (v0.361) declares it on `ReadOnlyStringSpan` (l.1526):
+            //
+            //   public pure property IsEmpty: bool => Length = 0;
+            //
+            // An EXPRESSION-BODIED property has no setter, so every one of
+            // them is GET-ONLY and none of them is an assignable location.
+            // §23.2 (v0.361) is the authority — its heading is "Expression-
+            // bodied read-only properties" and it says "On every body-bearing
+            // form — an expression-bodied property or indexer, a get-only
+            // block form, and the expression-bodied properties of choices,
+            // enums, and extensions — read-onlyness is already expressed by
+            // the shape" — and §23.3 (v0.361) is the ordinary read-only-
+            // property rule the diagnostic cites ("A read-only property in
+            // block form omits `set`"). §17.6 (v0.361) adds "Read-only
+            // locations cannot be incremented."
+            //
+            // The DIAGNOSTIC is the compiler's ORDINARY read-only-property
+            // one — the same helper, and so the same text, that the §9.8
+            // `Range<T>` receiver's `IsEmpty` already takes.
+            //
+            // The span family's members are typed as INTRINSICS — the §4.15 /
+            // §4.14 read arm in ExprTypecheck_Calls.cpp gives `s.IsEmpty` the
+            // type `bool` outright — so they carry NO `PropertySymbol`, and
+            // every symbol-keyed rule in this function was skipped. The write
+            // then reached codegen, where a builtin member has no lvalue
+            // address to store into: the store was DROPPED and the program
+            // compiled with exit 0 and only the `internal:` #4045 backstop
+            // warning. MEASURED on the base r30-c1 (`ff53e1e85`), `bezelc -c`:
+            //
+            //     var s := b.AsSpan();         s.IsEmpty := true;  -> exit 0,
+            //         the one #4045 warning (the same for `AsReadOnlySpan`,
+            //         for an `Array<int>`'s `AsSpan` / `AsReadOnlySpan`, and
+            //         for a `string`'s `AsSpan`)
+            //     var s := b.AsSpan();         s.IsEmpty++;        -> exit 0,
+            //         NO diagnostic at all
+            //
+            // §9.8's `Range<T>` is the same defect and the SAME rule, but it
+            // is ALREADY rejected on this base: the stdlib declares
+            // `public pure readonly property IsEmpty: bool;` on it, so the
+            // `common::isBuiltinReadOnlyDeclaredProperty` row #9480 widened
+            // the rule to answers it (MEASURED on this base: `r.IsEmpty := 1`
+            // is refused with "cannot assign to read-only property `IsEmpty`
+            // — it has no setter (§23.3)"). The diagnostic below is that same
+            // ordinary read-only-property one, byte-identical to the one the
+            // `Range<T>` receiver already takes.
+            //
+            // The BIT tier (stdlib §4.14 / §4.15's `BitReader` / `BitWriter` /
+            // `ArrayBitReader` / `ArrayBitWriter`, which declare the same
+            // `public pure property IsEmpty: bool => BitLength = 0;`) is NOT
+            // implemented by this compiler (#3283), so no program can name one
+            // — `s.AsBitReader()` is refused with "no member `AsBitReader` on
+            // `Span<T>`" — and the rule has no reachable shape to answer.
+            //
+            // The USER type's twin is NOT this branch: a user's own `record
+            // Span<T>(…)` shadows the stdlib's (§2.3), so `head` is empty for
+            // it and its own members answer. A user type's own WRITABLE
+            // `IsEmpty` keeps compiling either way — the symbol-keyed rules
+            // answer it (§2.3 / §2.7 rule 1 / #5272).
+            //
+            // WHY THE NAME IS SPELLED HERE AND NOT IN THE DECLARATION TABLE.
+            // `common::isBuiltinReadOnlyDeclaredProperty` — the table #9480
+            // reads — carries the stdlib's SPELLING: a row's `isReadonly` bit
+            // says the stdlib declares the member `readonly`, and the span
+            // family's `IsEmpty` is NOT declared that way (it is an
+            // EXPRESSION-BODIED property, `=> Length = 0`), so a table row
+            // would have to mis-describe the stdlib to answer it. The table
+            // carries no rows for the span family at all — the family is
+            // INTRINSIC (no user TypeDecl, no member table; the compiler
+            // models it with the shared `{ptr source, i32 start, i32 length}`
+            // struct), and its positional components are answered by
+            // `sema::intrinsicSpanComponentSlot` — the span family's OWN
+            // surface in SpanFamily.hpp — and not by the table. So the rule
+            // reads the family the same way its #9392 sibling does: by head
+            // name, over the ONE get-only property the family declares.
+            if (ma->member == "IsEmpty" && !head.empty() &&
+                sema::isSpanFamilyHead(head)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    readOnlyPropertyWriteMessage(ma->member,
+                                                    incOp != nullptr));
+                return;
+            }
         }
     } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&target)) {
         if ((ps = dynamic_cast<PropertySymbol*>(ctx_.exprSymbol(target))))
