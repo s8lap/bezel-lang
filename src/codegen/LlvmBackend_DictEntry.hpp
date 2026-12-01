@@ -87,6 +87,21 @@ inline bool Emitter::emitDictEntryFields(const ast::Expr* entryExpr,
     if (llvm::AllocaInst* slot = localSlot(*entryExpr)) {
         llvm::Type* baseElemTy = nullptr;
         base = boxedStorage(slot, baseElemTy);
+        // fix #10082 (stdlib §4.8, §7.2, v0.361): a NARROWED
+        // `DictionaryEntry<K, V>?` local (`if e <> null then d.Contains(e)`)
+        // keeps its NULLABLE slot -- the tagged `{i8 hasValue; {K, V}}`
+        // struct -- though its use-site type is the bare entry. Read the
+        // payload (field 1), not the slot as `{K, V}`. The test is on the
+        // slot's LLVM storage type (uniqued literal structs), the one thing
+        // that cannot be narrowed away.
+        if (base && baseElemTy && baseElemTy != entryStTy) {
+            sema::TypeRef nullEntry = *entryTy;
+            nullEntry.nullable = true;
+            if (baseElemTy == nullableValueStructTy(&nullEntry))
+                base = builder_.CreateStructGEP(
+                    llvm::cast<llvm::StructType>(baseElemTy), base, 1,
+                    "de.payload");
+        }
     } else if (llvm::Value* v = lowerExpr(*entryExpr)) {
         if (!v->getType()->isStructTy()) return false;
         llvm::AllocaInst* tmp = entryAlloca(entryStTy);
