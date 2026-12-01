@@ -1800,6 +1800,28 @@ ast::CaseArm Parser::parseCaseArm(bool scrutineeLess) {
     return arm;
 }
 
+// #9953: the arm parser for the RETIRED `end`-closed `case`/`when`
+// expression spellings (v0.208 / v0.289). Those spellings are rejected with
+// one targeted diagnostic and then parsed for recovery, so the recovery must
+// consume the construct's WHOLE extent — otherwise every token after it is
+// re-read as the enclosing construct's body and ONE cause becomes a cascade
+// (MEASURED: 47 diagnostics for one nested statement-position `case`).
+//
+// The retired spelling covers the statement-position case as well, and THAT
+// case's arms carry statement bodies — a `do … end` block or a single
+// statement (§19.2, A.7 ArmBody) — which the expression-position arm parser
+// (parseCaseArm) cannot read: it stops at the first statement-bodied arm, the
+// construct's extent is lost, and the recovery's own closer then matches some
+// `end` inside the arm.
+//
+// So the recovery reads the arms with the STATEMENT-position arm parser
+// (parseCaseStmtArm), which admits every arm body A.7 lists. The live
+// `(case … of …)` atom keeps parseCaseArm, whose arms are expression-bodied
+// only (§19.2) — the admission surface is unchanged.
+ast::CaseArm Parser::parseRetiredCaseArm(bool scrutineeLess) {
+    return parseCaseStmtArm(scrutineeLess);
+}
+
 // #744 / §19: the scrutinee-less bare-`case` detection (isScruntineeLessCase)
 // has been deleted — the condition-dispatch form formerly spelled `when`
 // (parseWhenExpr / parseWhenStmt) is retired (v0.289, proposal 0122 L1) and
@@ -1856,12 +1878,19 @@ std::unique_ptr<ast::Expr> Parser::parseCaseExpr(bool parenAtom) {
     auto atCloser = [&]() {
         return parenAtom ? isPunctuator(")") : isKeyword("end");
     };
-    ce->arms.push_back(parseCaseArm(/*bareForm=*/false));
+    // #9953: the LIVE atom's arms are expression-bodied only (§19.2); the
+    // RETIRED spelling's recovery reads the arms with the statement-position
+    // arm parser, so a nested statement-position `case` — the shape this
+    // spelling most often appears in — is consumed whole instead of losing
+    // its extent at its first statement-bodied arm.
+    ce->arms.push_back(parenAtom ? parseCaseArm(/*scrutineeLess=*/false)
+                                  : parseRetiredCaseArm(/*scrutineeLess=*/false));
     while (consumePunctuator(",")) {
         // Trailing `","?` per the grammar — `,` followed immediately by the
         // closer terminates the list.
         if (atCloser()) break;
-        ce->arms.push_back(parseCaseArm(/*bareForm=*/false));
+        ce->arms.push_back(parenAtom ? parseCaseArm(/*scrutineeLess=*/false)
+                                     : parseRetiredCaseArm(/*scrutineeLess=*/false));
     }
     if (parenAtom) {
         if (!consumePunctuator(")")) {
@@ -1906,10 +1935,13 @@ std::unique_ptr<ast::Expr> Parser::parseWhenExpr(bool parenAtom) {
         return parenAtom ? isPunctuator(")") : isKeyword("end");
     };
     // Scrutinee stays null: `when` is always the condition-dispatch form.
-    ce->arms.push_back(parseCaseArm(/*bareForm=*/true));
+    // #9953: both `when` spellings are RETIRED (v0.289), so every arm parse
+    // here is recovery — and the recovery must consume the construct's whole
+    // extent, or one cause becomes a cascade (see parseRetiredCaseArm).
+    ce->arms.push_back(parseRetiredCaseArm(/*scrutineeLess=*/true));
     while (consumePunctuator(",")) {
         if (atCloser()) break;  // trailing `,?`
-        ce->arms.push_back(parseCaseArm(/*bareForm=*/true));
+        ce->arms.push_back(parseRetiredCaseArm(/*scrutineeLess=*/true));
     }
     if (parenAtom) {
         if (!consumePunctuator(")")) {

@@ -259,6 +259,20 @@ private:
     // the result in a ConstantPattern so the arm's pattern field is always
     // non-null. Issue #657 / spec_0026, spec_0020, spec_0100.
     ast::CaseArm parseCaseArm(bool scrutineeLess = false);
+    // #9953: the arm parser for the RETIRED `end`-closed `case`/`when`
+    // expression spellings (v0.208 / v0.289). Those spellings are rejected
+    // with one targeted diagnostic, and the old form is then parsed for
+    // recovery — so the recovery must consume the construct's WHOLE extent,
+    // or every token after it is re-read as the enclosing construct's body and
+    // ONE cause becomes a cascade (MEASURED: 47 diagnostics for one nested
+    // statement-position `case`). The retired spelling covers the
+    // statement-position case as well, and THAT case's arms carry statement
+    // bodies (a `do … end` block or a single statement — §19.2 / A.7 ArmBody),
+    // which the expression-position arm parser cannot read. So the recovery
+    // uses the statement-position arm parser; the live `(case … of …)` atom
+    // keeps the expression-position one, whose arms are expression-bodied
+    // only (§19.2).
+    ast::CaseArm parseRetiredCaseArm(bool scrutineeLess = false);
     // #744 / §19: `case` always takes a scrutinee (the scrutinee-less form is
     // now `when`); no source-line heuristic is consulted.
     // §19.1/§19.7 (v0.208, #2079): the expression form is the parenthesized
