@@ -52206,6 +52206,53 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
             return;
         }
     }
+    // fix #9941 (§14.2 / §31.4 / stdlib §2.15, v0.361): the `?.` twin of the
+    // `.` form's type-parameter CONSTRAINT surface (resolveMemberAccess's
+    // #6757 block, the one that types `e.Column` for a bare `T`).
+    //
+    // §14.2 (v0.360): inside a generic body, `T`'s surface is what its
+    // constraints establish — and a `where T: SerializationException` bound
+    // brings stdlib §2.15's declared fault-location surface with it
+    // (`Offset: long?` / `Line: int?` / `Column: int?`). The `.` spelling
+    // types it; the `?.` spelling had no twin, so `e?.Column` on a
+    // `T: SerializationException` receiver was left UNTYPED.
+    //
+    // THE SYMPTOM (issue #9941). Codegen's `?.` ser-location arm selects on
+    // sema's nullable-primitive type (LlvmBackend_Exprs.cpp), so an UNTYPED
+    // `?.` node never reaches it: the read lowered to NOTHING behind the
+    // #2434 warning ("lowerLocalDecl's initializer expression failed to lower
+    // to a value for this local's slot (degraded to a zero-initialized
+    // value)"), and the program read a zero where the JSON fault's column
+    // was. The `.` spelling of the same access, in the same position, read the
+    // member — the two spellings of ONE access disagreed about the value.
+    //
+    // THE THREE MEMBERS, and only those. The `?.` spelling types exactly the
+    // members the CONCRETE builtin receiver's `?.` spelling types (the #2337
+    // arm above): the three whose DECLARED type is already nullable
+    // (`long?` / `int?`), so the §7.5 lift ("the result type is always
+    // nullable") is a no-op and the type-param receiver answers exactly as
+    // the concrete receiver it stands for does. The `.` spelling types the
+    // same three the same way (the type-parameter constraint block), so the
+    // two spellings cannot disagree about the value.
+    if (!targetType && recvTyForDiag &&
+        recvTyForDiag->kind == TypeRef::Kind::Named &&
+        !recvTyForDiag->declaration && recvTyForDiag->astNode &&
+        recvTyForDiag->astNode->name &&
+        recvTyForDiag->astNode->name->parts.size() == 1 &&
+        !(recvTyForDiag->astNode->aliasQualifiedBuiltin)) {
+        const std::string_view paramName = recvTyForDiag->headName();
+        if (isInScopeTypeParam(paramName)) {
+            if (std::string_view excBase =
+                    typeParamBuiltinExceptionBase(paramName);
+                !excBase.empty()) {
+                if (TypeRef* lt = excSerLocationTypeRef(
+                        builtinExceptionSurfaceMemberOf(excBase, nm.member))) {
+                    ctx_.setExprType(&nm, lt);
+                    return;
+                }
+            }
+        }
+    }
     // fix #8232 (§7.5, stdlib §4.8 / §5, v0.355): `e?.Key` / `e?.Value` on a
     // `DictionaryEntry<K, V>?` receiver -- the type §5's
     // `ElementAtOrNull(index: int): T?` yields on a dictionary, or a written

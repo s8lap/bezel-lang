@@ -6549,7 +6549,21 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // that nullable primitive is what selects this arm, exactly as in the
         // `.` form.
         if (isExcSerLocationMember(nm->member) && ctx_.exprSymbol(e) == nullptr) {
-            const sema::TypeRef* ncRtt = ctx_.exprType(*nm->target);
+            // fix #9941 (§14.2 / §31.4 / stdlib §2.15, v0.361): the receiver is
+            // resolved through the ACTIVE monomorphization binding first,
+            // exactly as the `.` spelling's `isInheritedExcSurfaceAccess` does
+            // (LlvmBackend_impl.hpp) — a bare type parameter's receiver (`e: T`
+            // under `where T: SerializationException`) denotes the CONCRETE
+            // substituted type, and without this the `?.` arm saw the
+            // placeholder `T` (neither a built-in exception, nor a class with a
+            // built-in exception base) and never fired: the read lowered to
+            // NOTHING behind the #2434 warning ("lowerLocalDecl's initializer
+            // expression failed to lower to a value for this local's slot
+            // (degraded to a zero-initialized value)"), and the program read a
+            // zero where the JSON fault's column was. The `.` spelling of the
+            // same access, in the same position, read the member.
+            const sema::TypeRef* ncRtt =
+                resolveTypeParamRef(ctx_.exprType(*nm->target));
             const sema::TypeRef* ncAt = ctx_.exprType(e);
             bool ncExcReceiver =
                 ncRtt && ncRtt->kind == sema::TypeRef::Kind::Named &&
