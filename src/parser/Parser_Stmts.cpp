@@ -52,6 +52,35 @@ std::unique_ptr<ast::Stmt> Parser::parseDiscardStmt(bool semicolonOptional) {
     return std::unique_ptr<ast::Stmt>(d.release());
 }
 
+// #10077 (§19.2, A.7 ArmBody): parse an arm body that is a STATEMENT — a
+// `case` arm's or a catch arm's Statement-form body — with the ARM's anchor
+// in place, and GIVE THE ANCHOR BACK afterwards.
+//
+// §19.2: "A single statement (e.g. `=> _x := y;`, `=> return;`, `=> throw new
+// ArgumentException("nope");`). Valid in *statement-position* `case` only.
+// The statement's terminating `;` ends the arm body, and the arm separator `,`
+// follows." So the arm body's own missing `;` is a mistake AT THE ARM, and
+// the anchor (see reportMissingStmtSemicolon) is what reports it there.
+//
+// The anchor is SAVED and RESTORED around the body statement, because the arm
+// body may CONTAIN another arm: a nested `case`/`catch` arm parse sets the
+// anchor for ITSELF and would otherwise take the OUTER arm's anchor with it.
+// Without the restore, the outer arm body's own missing `;` falls back to the
+// ORDINARY location — the token after the statement, i.e. the construct's
+// `end` — instead of AT THE ARM (MEASURED on the base: the #10077 repro
+// reported 11:5 for a mistake at 6:12, while the same mistake in the
+// UN-NESTED shape is reported at the arm).
+std::unique_ptr<ast::Stmt> Parser::parseArmBodyStatement() {
+    const SourceLocation savedAnchor = armBodyAnchor_;
+    const int savedDepth = armBodyDepth_;
+    armBodyAnchor_ = current_.location;
+    armBodyDepth_ = stmtDepth_ + 1;
+    auto s = parseStatement();
+    armBodyAnchor_ = savedAnchor;
+    armBodyDepth_ = savedDepth;
+    return s;
+}
+
 ast::CaseArm Parser::parseCaseStmtArm(bool scrutineeLess) {
     ast::CaseArm arm;
     if (scrutineeLess) {
@@ -125,10 +154,7 @@ ast::CaseArm Parser::parseCaseStmtArm(bool scrutineeLess) {
         // the construct's `end` (MEASURED: the #9958 repro reported 8:5 for a
         // mistake at 7:12). The anchor makes the statement's own missing-`;`
         // report land on the arm instead; see reportMissingStmtSemicolon.
-        armBodyAnchor_ = current_.location;
-        armBodyDepth_ = stmtDepth_ + 1;
-        auto s = parseStatement();
-        armBodyDepth_ = -1;
+        auto s = parseArmBodyStatement();
         if (s) arm.stmts.push_back(std::move(s));
     } else {
         // Identifier-led body (forms 2/3): parse the leading expression, then —
@@ -759,10 +785,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                     // Statement arm-body form, so the statement's terminating
                     // `;` ends the ARM BODY here too — a missing `;` is a
                     // mistake at the arm, not at the token that follows.
-                    armBodyAnchor_ = current_.location;
-                    armBodyDepth_ = stmtDepth_ + 1;
-                    arm.body = parseStatement();
-                    armBodyDepth_ = -1;
+                    arm.body = parseArmBodyStatement();
                 } else if (atDiscard()) {
                     // §17.13 / A.6 (v0.244): `_ := e;` in a catch-arm body.
                     // The discard is committed on its leading token, so it can

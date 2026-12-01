@@ -439,6 +439,20 @@ private:
     // arms have Expression-form, Statement-form, or `do … end` bodies.
     std::unique_ptr<ast::Stmt> parseCaseStmt();
     ast::CaseArm parseCaseStmtArm(bool scrutineeLess = false);
+    // #10077 (§19.2, A.7 ArmBody): parse an arm body that is a STATEMENT
+    // (a `case` arm's or a catch arm's Statement-form body), with the ARM's
+    // anchor in place — and GIVE THE ANCHOR BACK afterwards.
+    //
+    // The anchor is the arm body's own location: the arm body's own missing
+    // `;` is reported THERE (see reportMissingStmtSemicolon). It is saved and
+    // RESTORED around the body statement, because a NESTED arm parse inside
+    // that statement sets the anchor for ITSELF and would otherwise take the
+    // OUTER arm's anchor with it: the outer arm body's own missing `;` would
+    // then fall back to the ORDINARY location — the token after the
+    // statement, i.e. the construct's `end` — instead of AT THE ARM
+    // (MEASURED on the base: the #10077 repro reported 11:5 for a mistake at
+    // 6:12; the same mistake in the UN-NESTED shape is reported at the arm).
+    std::unique_ptr<ast::Stmt> parseArmBodyStatement();
     // Slice 41: parse `serialized ( "skip" | StringLiteral? "optional"? )`
     // (A.4 SerializedClause). The caller checks `isSerializedClauseStart()`
     // first — `serialized` is contextual so we identify by text.
