@@ -10428,6 +10428,14 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
     }
 }
 
+// fix #10059 (§22.5 / §14.5, v0.361): the §22.5 argument-to-parameter
+// binding of a call (defined with its rationale beside
+// `applyMethodGenericSubst` below). Declared here because `lowerCall`'s lambda
+// pre-pass reads the same correspondence.
+static std::vector<int> bindCallArgsToParams(
+        const std::vector<ast::Param>& params,
+        const std::vector<ast::CallArgument>& args);
+
 llvm::Value* Emitter::lowerCall(const ast::CallExpr& call) {
     const IrFootprint before = irFootprint();
     // fix #5009: scoped call-site location for emitInlineGenericMethod's
@@ -18875,12 +18883,31 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         }
                     }
                     }
+                    // fix #10059 (§22.5 / §14.5, v0.361): both loops below
+                    // pair each formal with the argument §22.5 BINDS to it —
+                    // not with the argument at the formal's written
+                    // position. §22.5: "Each supplied argument binds exactly
+                    // one parameter"; a named argument binds the parameter it
+                    // NAMES, whatever its written position. §14.5, *Inputs
+                    // and phases*: "Inference runs after arity filtering and
+                    // named-argument binding (§22.5) fix the argument-to-
+                    // parameter correspondence". The pre-fix loops read
+                    // `call.args[pi]` for `md->params[pi]`, so `Mix(n := 7,
+                    // x := 2.5, f := lambda(v) => …)` over `Mix<T>(x: T,
+                    // n: int, f: (T) -> string)` bound T from `n := 7` (an
+                    // `int`) and lowered the lambda's `v` as an `i32` while
+                    // the callee — specialized by `applyMethodGenericSubst`,
+                    // which already reads this binding (#9328) — passed it a
+                    // `double`: the lambda printed the double's bits as an
+                    // int. This is the same lookup `applyMethodGenericSubst`
+                    // and `buildOrderedArgs` perform.
+                    const std::vector<int> prePassParamToArg =
+                        bindCallArgsToParams(md->params, call.args);
                     for (const auto& gp : md->genericParams) {
                         if (preSubst.count(gp.name) ||
                             explicitTypeArgNames.count(gp.name))
                             continue;
-                        for (std::size_t pi = 0;
-                             pi < md->params.size() && pi < call.args.size();
+                        for (std::size_t pi = 0; pi < md->params.size();
                              ++pi) {
                             const ast::Type* pt = md->params[pi].type.get();
                             if (!pt || pt->kind != ast::TypeKind::Named ||
@@ -18888,13 +18915,19 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 pt->name->parts.size() != 1 ||
                                 pt->name->parts[0] != gp.name)
                                 continue;
-                            if (!call.args[pi].value) continue;
+                            // A parameter no argument binds (a DEFAULTED
+                            // one) contributes nothing (§14.5).
+                            const int boundAi = prePassParamToArg[pi];
+                            if (boundAi < 0) continue;
+                            const ast::CallArgument& boundArg =
+                                call.args[static_cast<std::size_t>(boundAi)];
+                            if (!boundArg.value) continue;
                             // Skip lambda args — only infer from concrete vals.
                             if (dynamic_cast<const ast::LambdaExpr*>(
-                                    call.args[pi].value.get()))
+                                    boundArg.value.get()))
                                 continue;
                             sema::TypeRef* at =
-                                ctx_.exprType(*call.args[pi].value);
+                                ctx_.exprType(*boundArg.value);
                             // fix #4813 (§14.5 phase 1, §27.4, v0.307): an
                             // enclosing lambda's inferred parameter (`y` in
                             // `Map(v, lambda(y) => Map(y, lambda(z) => …))`)
@@ -18908,7 +18941,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             if (!at) {
                                 if (auto* aid =
                                         dynamic_cast<const ast::IdentifierExpr*>(
-                                            call.args[pi].value.get())) {
+                                            boundArg.value.get())) {
                                     auto hit = lambdaParamTypeHint_.find(
                                         ctx_.exprSymbol(*aid));
                                     if (hit != lambdaParamTypeHint_.end())
@@ -18975,19 +19008,23 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // placeholder while the callee (specialized by the same
                     // rule) read the range's elements at their own width —
                     // the two halves of one call disagreeing on the width.
-                    for (std::size_t pi = 0;
-                         pi < md->params.size() && pi < call.args.size();
-                         ++pi) {
+                    //
+                    // fix #10059: the same §22.5 binding as the loop above.
+                    for (std::size_t pi = 0; pi < md->params.size(); ++pi) {
+                        const int boundAi = prePassParamToArg[pi];
+                        if (boundAi < 0) continue;
+                        const ast::CallArgument& boundArg =
+                            call.args[static_cast<std::size_t>(boundAi)];
                         const ast::Type* pt = md->params[pi].type.get();
-                        if (!pt || !call.args[pi].value) continue;
+                        if (!pt || !boundArg.value) continue;
                         // Only a CONCRETE argument carries the element type.
                         if (dynamic_cast<const ast::LambdaExpr*>(
-                                call.args[pi].value.get()))
+                                boundArg.value.get()))
                             continue;
                         const sema::TypeRef* declPt =
                             ctx_.resolvedType(*pt);
                         sema::TypeRef* at =
-                            ctx_.exprType(*call.args[pi].value);
+                            ctx_.exprType(*boundArg.value);
                         if (!declPt || !at) continue;
                         if (bindRangeElemToEnumerableParam(
                                 declPt, at, md->genericParams,
