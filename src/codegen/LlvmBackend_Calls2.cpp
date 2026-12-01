@@ -15197,7 +15197,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         }
                         llvm::Value* wrapped = wrapUserClassAsIEnumerable(
                             src, recvTy->declaration, resultTy,
-                            /*ownsSrc=*/!srcIsNamedOwner);
+                            /*ownsSrc=*/!srcIsNamedOwner, /*srcTy=*/recvTy);
                         // fix #6326 (§29.11 / §11.2 / §12.1, v0.338):
                         // `wrapUserClassAsIEnumerable` DECLINES by returning `src`
                         // UNCHANGED — every one of its decline paths does

@@ -20700,7 +20700,8 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                     }
                 }
                 v = wrapUserClassAsIEnumerable(v, initTR->declaration, declTR,
-                                                /*ownsSrc=*/!srcIsNamedOwner);
+                                                /*ownsSrc=*/!srcIsNamedOwner,
+                                                /*srcTy=*/initTR);
             }
         }
     }

@@ -12946,7 +12946,7 @@ llvm::Value* Emitter::wrapAsIEnumerableForTarget(
         // own value, strictly worse than the leak this closes.
         llvm::Value* wrapped = wrapUserClassAsIEnumerable(
             v, actualTy->declaration, targetTy,
-            /*ownsSrc=*/!srcIsNamedOwner);
+            /*ownsSrc=*/!srcIsNamedOwner, /*srcTy=*/actualTy);
         if (outWrapMade && wrapped && wrapped != v) *outWrapMade = true;
         return wrapped;
     }
