@@ -149,6 +149,27 @@ const char* kGenericArrowBodyHeap =
     "  end Main; "
     "end M;";
 
+// The legal twin of `kGenericArrowBodyHeap`: `[x, x, x]` has element type `T`.
+// Sums Count and the first slot over 250 iterations; each array is disposed
+// by the caller (`owned`).
+const char* kGenericArrowBodyHeapLegalLoop =
+    "module M6325GenHeapLegal; "
+    "class M "
+    "  public static method Make<T>(x: T): owned Array<T> => [x, x, x]; "
+    "  public static method Main(): int "
+    "    var n := 0; "
+    "    var i := 0; "
+    "    while i < 250 do "
+    "      var a := Make<int>(7); "
+    "      n := n + a.Count; "
+    "      i := i + 1; "
+    "    end; "
+    "    var b := Make<int>(7); "
+    "    Console.WriteLine($\"{n / 250} {b[0]}\"); "
+    "    return 0; "
+    "  end Main; "
+    "end M;";
+
 const char* kGenericArrowBodyInline =
     "module M6325GenInline; "
     "class M "
@@ -314,10 +335,26 @@ BEZEL_TEST(codegen_arrow_body_collection_literal_return_6325,
 // ---------------------------------------------------------------------
 BEZEL_TEST(codegen_arrow_body_collection_literal_return_6325,
            generic_arrow_body_heap_literal_spec_15_4) {
+    // §3.6 rule 2 (v0.361): a generic body type-checks under the weakest
+    // assumption its constraints establish, and §5.1 has no `int` -> `T`
+    // conversion, so `=> [1, 2, 3]` at `Array<T>` is rejected AT THE
+    // DECLARATION. This row once pinned the over-acceptance (#10110, closed).
     JitResult r = runAot(kGenericArrowBodyHeap);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, "does not implicitly convert to the type parameter `T`"));
+}
+
+// The LEGAL generic shape that keeps #6325's codegen coverage: a heap
+// collection literal in a generic arrow body, elements of type `T`. §5.1
+// identity; `owned` names the caller as the disposer (§28.3). Looped so a
+// one-shot leak cannot hide.
+BEZEL_TEST(codegen_arrow_body_collection_literal_return_6325,
+           generic_arrow_body_heap_literal_of_T_runs_no_leak_spec_15_4) {
+    JitResult r = runAotChecked(kGenericArrowBodyHeapLegalLoop);
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_TRUE(r.stdoutText.find("3") != std::string::npos);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("3 7\n"));
 }
 
 BEZEL_TEST(codegen_arrow_body_collection_literal_return_6325,
