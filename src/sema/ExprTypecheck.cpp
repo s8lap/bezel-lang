@@ -19565,7 +19565,7 @@ bool ExprTC::typeParamArgProvablyLacksBound(const TypeRef* arg,
     if (name.empty() || !isInScopeTypeParam(name)) return false;
     bool established = false;
     bool undecided = false;
-    forEachConstraintBound(name, [&](TypeRef* ctr) -> bool {
+    auto consult = [&](TypeRef* ctr) -> bool {
         if (!ctr || !ctr->declaration) return false;
         if (ctr->declaration == bound->declaration ||
             isSubtype(ctr->declaration, bound->declaration)) {
@@ -19576,7 +19576,30 @@ bool ExprTC::typeParamArgProvablyLacksBound(const TypeRef* arg,
             ctx_.builtinInterfaceSym(ctr->declaration->name))
             undecided = true;  // unmodeled builtin relation: keep
         return false;
-    });
+    };
+    forEachConstraintBound(name, consult);
+    // fix-forward #10197 (§14.2 *Constraints on overrides and interface
+    // implementations*, v0.361): "An `override` of a generic method, and a
+    // method implementing a generic interface method ..., inherits the
+    // overridden or implemented declaration's constraints. Omitting the
+    // `where` clauses is the recommended spelling and means exactly the
+    // inherited set". The walk above reads the AST-WRITTEN clauses only, so
+    // for that spelling it yielded nothing and a `T` carrying `INumber<T>` by
+    // inheritance read as unconstrained: the satisfied block was dropped and
+    // the call silently bound another block (or found no member at all). The
+    // INHERITED set is consulted too (it yields nothing when the method
+    // writes its own clause). An inherited bound with no declaration (a
+    // renamed method type parameter of a `where T: U` chain, or a builtin
+    // collection head) is not followed by that walk, so it is UNDECIDED:
+    // keep the candidate.
+    if (!established)
+        forEachInheritedConstraintBound(name, [&](TypeRef* ctr) -> bool {
+            if (ctr && !ctr->declaration) {
+                undecided = true;
+                return false;
+            }
+            return consult(ctr);
+        });
     return !established && !undecided;
 }
 

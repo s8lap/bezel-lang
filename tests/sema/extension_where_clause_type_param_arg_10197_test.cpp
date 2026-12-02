@@ -103,3 +103,88 @@ BEZEL_TEST(extension_where_clause_type_param_arg_10197,
         "    return 0; end Main; end Prog;");
     ran(r, "array-number\nenumerable\n");
 }
+
+// fix-forward #10197 (rev-c69 REJECT): §14.2 *Constraints on overrides and
+// interface implementations* (v0.361): "An `override` of a generic method, and
+// a method implementing a generic interface method ..., inherits the
+// overridden or implemented declaration's constraints. Omitting the `where`
+// clauses is the recommended spelling and means exactly the inherited set".
+// So an override / implementation `T` that omits its clause carries
+// `INumber<T>`, and the `where E: INumber<E>` block IS applicable.
+// MEASURED on the first fix (bcce3aa4a): h1 / h2 printed `enumerable` (a silent
+// switch to the other block), h1b was rejected with `no member `OnlyNum` on
+// `Array``; r30-c1 and this fix: `array-number` / `n`.
+BEZEL_TEST(extension_where_clause_type_param_arg_10197,
+           override_omitting_clause_inherits_bound_spec_14_2) {
+    JitResult r = runAot(
+        blocks() +
+        "public class Base "
+        "  public virtual method F<T>(xs: Array<T>): string "
+        "    where T: INumber<T> return \"base\"; end F; "
+        "end Base; "
+        "public class Der: Base "
+        "  public override method F<T>(xs: Array<T>): string "
+        "    return xs.Which(); end F; "
+        "end Der; "
+        "public class Prog "
+        "  public static method Main(): int "
+        "    var a: Array<int> := [1]; "
+        "    var d: Der := new Der(); "
+        "    Console.WriteLine(d.F(a)); "
+        "    return 0; "
+        "  end Main; "
+        "end Prog;");
+    ran(r, "array-number\n");
+}
+
+BEZEL_TEST(extension_where_clause_type_param_arg_10197,
+           interface_impl_omitting_clause_inherits_bound_spec_14_2) {
+    JitResult r = runAot(
+        blocks() +
+        "public interface IW "
+        "  method F<T>(xs: Array<T>): string where T: INumber<T>; "
+        "end IW; "
+        "public class Impl: IW "
+        "  public method F<T>(xs: Array<T>): string "
+        "    return xs.Which(); end F; "
+        "end Impl; "
+        "public class Prog "
+        "  public static method Main(): int "
+        "    var a: Array<int> := [1]; "
+        "    var d: Impl := new Impl(); "
+        "    Console.WriteLine(d.F(a)); "
+        "    return 0; "
+        "  end Main; "
+        "end Prog;");
+    ran(r, "array-number\n");
+}
+
+// h1b: the same inherited bound admits a member ONLY the `where` block
+// declares (a legal override body; the first fix rejected it).
+BEZEL_TEST(extension_where_clause_type_param_arg_10197,
+           override_omitting_clause_reaches_where_only_member_spec_14_2) {
+    JitResult r = runAot(
+        "module M10197b; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "extension Array<E> where E: INumber<E> "
+        "  public method OnlyNum(): string return \"n\"; end OnlyNum; "
+        "end extension; "
+        "public class Base "
+        "  public virtual method F<T>(xs: Array<T>): string "
+        "    where T: INumber<T> return \"base\"; end F; "
+        "end Base; "
+        "public class Der: Base "
+        "  public override method F<T>(xs: Array<T>): string "
+        "    return xs.OnlyNum(); end F; "
+        "end Der; "
+        "public class Prog "
+        "  public static method Main(): int "
+        "    var a: Array<int> := [1]; "
+        "    var d: Der := new Der(); "
+        "    Console.WriteLine(d.F(a)); "
+        "    return 0; "
+        "  end Main; "
+        "end Prog;");
+    ran(r, "n\n");
+}
