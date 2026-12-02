@@ -3,6 +3,7 @@
 #include "common/BuiltinRegistry.hpp"
 #include "common/OwnershipFacts.hpp"  // §35.7 (#2045): classifyChoiceType
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §17.11 default(E) (#3044)
+#include "sema/DictionaryElem.hpp"  // dictionaryEntryElementType — §4.8's `DictionaryEntry<K, V>` element type (#10196)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
                                    // vocabulary predicate (fix #7333)
 #include "sema/GenericParams.hpp"  // genericParamCount / genericParamNameAt — #3143
@@ -12726,8 +12727,41 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
                         typeRefEqual(inLt->genericArgs[1],
                                      inRt->genericArgs[1]))
                         inEntrySource = true;
+                    // fix #10196 (spec §5.1 / §17.5, stdlib §4.8, v0.361): the
+                    // ENTRY form's parameter is the receiver's OWN ELEMENT TYPE
+                    // `DictionaryEntry<K, V>` — NOT the KEY `K`. The position
+                    // was typed against the KEY, and #9975's
+                    // `allowDictionaryEntrySource` exemption admitted the
+                    // entry only by bypassing §5.1's record→PRIMITIVE row — the
+                    // only row a record source reaches when the KEY is a
+                    // PRIMITIVE. When the KEY is itself a RECORD (a
+                    // `Dictionary<DictionaryEntry<K2, V2>, V>`, whose K is an
+                    // entry type) the record source reaches §5.1's
+                    // record→OTHER-RECORD row instead, and the exemption does
+                    // not cover it: the TRUE entry form was REFUSED. MEASURED
+                    // on the base (r30-c1 @ f7812890a): `e2 in k` over a
+                    // `Dictionary<DictionaryEntry<int, int>, string>` was
+                    // refused with "the left operand of `in` over `Dictionary`
+                    // has a type that is not implicitly convertible to the
+                    // target type (§5.1)".
+                    //
+                    // THE FIX: the operand that IS the element type is checked
+                    // against the ELEMENT TYPE — a §5.1 identity, so it is
+                    // admitted. An operand that is NOT (a KEY, or a MISMATCHED
+                    // entry) is checked against the KEY exactly as before, so
+                    // every #10023 rejection keeps its diagnostic
+                    // byte-identical. §17.5 makes this the SAME call the CALL
+                    // path checks (`d.Contains(e)`), so the two spellings of
+                    // ONE question cannot disagree — the CALL path's twin is
+                    // `ExprTypecheck_Calls.cpp`'s `checkBuiltinCollectionCallArgs`.
+                    TypeRef* inTargetTy = keyT;
+                    if (inEntrySource) {
+                        if (TypeRef* elemTy =
+                                dictionaryEntryElementType(ctx_, inRt))
+                            inTargetTy = elemTy;
+                    }
                     checkAssignable(
-                        inLt, keyT, inLoc,
+                        inLt, inTargetTy, inLoc,
                         std::string("left operand of `in` over `") +
                             std::string(inHead) + "`",
                         be.left.get(),  // §7.4 / §27.6 — narrowing-aware

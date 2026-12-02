@@ -15,6 +15,7 @@
                                         // codegen's comparator choice)
 #include "sema/EnumValues.hpp"  // enumDeclaresValue — §5.4's checked enum cast (#3044)
 #include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
+#include "sema/DictionaryElem.hpp"  // dictionaryEntryElementType — §4.8's `DictionaryEntry<K, V>` element type (#10196)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
                                    // vocabulary predicate (fix #7333)
@@ -35518,6 +35519,47 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
         // KEY comparison, not §4.8's rule ("the key is present AND the
         // stored value equals `entry.Value`"), and it was right only by
         // accident.
+        // fix #10196 (spec §5.1 / §17.5, stdlib §4.8, v0.361): the position's
+        // PARAMETER TYPE is the ENTRY form's own — the receiver's ELEMENT
+        // TYPE `DictionaryEntry<K, V>` — and NOT the KEY `K`.
+        //
+        // stdlib §4.8 declares `Dictionary<K, V>: ICollection<DictionaryEntry<
+        // K, V>>`, so the receiver has TWO surfaces at ONE argument count: the
+        // class's own KEYED members (`Contains(key: K)` / `Remove(key: K)` —
+        // the KEY) and the elided `ICollection<DictionaryEntry<K, V>>` members
+        // (`Add(item)` / `Contains(item)` / `Remove(item)` — the ELEMENT TYPE,
+        // reachable per stdlib §1's elision rule). This helper types every
+        // one-argument position against the KEY (`itemTy` is
+        // `recvTy->genericArgs[0]`), and #9975's `allowDictionaryEntrySource`
+        // exemption admits the entry by BYPASSING §5.1's record→PRIMITIVE row
+        // — the only row a record source can reach when the KEY is a PRIMITIVE.
+        //
+        // When the KEY is itself a RECORD — a `Dictionary<DictionaryEntry<K2,
+        // V2>, V>`, whose K is an entry type — the record source reaches §5.1's
+        // record→OTHER-RECORD row instead (§12.9's invariance: the operand
+        // `DictionaryEntry<K, V>` is NOT `DictionaryEntry<K2, V2>`), and the
+        // exemption does not cover that row: the TRUE entry form was REFUSED.
+        // MEASURED on the base (r30-c1 @ f7812890a): `k.Contains(e2)` /
+        // `e2 in k` / `k.Remove(e2)` / `k.Add(e2)` over a
+        // `Dictionary<DictionaryEntry<int, int>, string>` were all refused with
+        // "the argument to `Dictionary<T>.Contains` has a type that is not
+        // implicitly convertible to the target type (§5.1)".
+        //
+        // THE FIX: type the position against the parameter the position
+        // DECLARES. The entry form takes the ELEMENT TYPE; the keyed form
+        // takes the KEY. An operand that IS the element type is therefore
+        // checked against the element type — a §5.1 identity, so it is
+        // admitted — and an operand that is NOT (a KEY, or a MISMATCHED entry)
+        // is checked against the KEY exactly as before, so every #10045 /
+        // #10023 rejection keeps its diagnostic byte-identical.
+        //
+        // `Add` has NO keyed one-argument form (stdlib §4.8 declares
+        // `Add(key: K, value: V)` — TWO parameters), so at arity 1 its only
+        // candidate is the entry form: a KEY there is admissible at NEITHER
+        // overload and is refused with §5.1's ordinary record-to-record
+        // diagnostic (issue #10196's second half — the one-argument `Add` was
+        // ADMITTED by sema and refused only by codegen). At arity 2 the
+        // position is the keyed `Add(key: K, value: V)` and is unchanged.
         const bool entryTypeMatches =
             argTy->kind == TypeRef::Kind::Named && !argTy->declaration &&
             argTy->headName() == "DictionaryEntry" &&
@@ -35530,8 +35572,15 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
             ce.args.size() == 1 &&
             (m == "Add" || m == "Contains" || m == "Remove") &&
             entryTypeMatches;
+        // The receiver's OWN element type — the parameter of the entry form.
+        TypeRef* elementTy = nullptr;
+        if (i == 0 && ce.args.size() == 1 && colName == "Dictionary" &&
+            !recvTy->counterView)
+            elementTy = dictionaryEntryElementType(ctx_, recvTy);
+        TypeRef* targetTy = paramTy;
+        if (elementTy && (entryShapedPos || m == "Add")) targetTy = elementTy;
         checkAssignable(
-            argTy, paramTy, a.value->span.begin,
+            argTy, targetTy, a.value->span.begin,
             std::string("argument to `") + std::string(diagName) + "<T>." +
             std::string(m) + "`",
             a.value.get(),  // §7.4 / §27.6 (#1191) — narrowing-aware
