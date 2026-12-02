@@ -2346,9 +2346,17 @@ private:
     // extending I, or a class bound naming a class that conforms to I under
     // rule 1, directly or through a `where T: U` chain." `depth` bounds the
     // `where T: U` chain walk (a cyclic chain decides nothing).
+    //
+    // fix #10046 (§14.2 *A type parameter as the type argument* case 1,
+    // v0.361): `indeterminate` is set when the answer is not "no" but
+    // "cannot be told here" — the parameter's declared bound is the
+    // ENCLOSING declaration itself, so the guarantee reads that
+    // declaration's own base chain, which is still being built when the
+    // naming being checked is one of its base clauses.
     bool outerParamGuaranteesTypeBound(const GenericParamSymbol& p,
                                         const TypeRef* required, Scope* scope,
-                                        int depth = 0);
+                                        int depth = 0,
+                                        bool* indeterminate = nullptr);
 
     // §14.2: final join — for every deferred inner obligation, re-check it
     // against each concrete binding the outer type's instantiation sites
