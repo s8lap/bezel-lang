@@ -55,6 +55,53 @@ bool isUserRecord(const TypeRef* rt) {
            rt->declaration->kind == ast::TypeDeclKind::Record;
 }
 
+// fix #10040 (§9.7 / §30.14, v0.361): is `rt` a REFERENCE TYPE — a class or
+// an interface — in the DECLARATION-LESS shape a BUILT-IN takes in a TYPE
+// position?
+//
+// §9.7 (Records and disposal), verbatim: "A field is borrow-carrying when:
+// Its type is a reference type (class or interface, nullable or not,
+// including the `T?` forms)." And: "Reference-typed fields whose declared
+// types are runtime-managed (`string`, `Type`, function types) do not make the
+// record borrow-bearing because runtime-managed values have unbounded lifetime
+// by construction."
+//
+// A USER class or interface carries an `ast::TypeDecl` and is read off it. A
+// BUILT-IN does not: in a TYPE position a builtin is a DECLARATION-LESS Named
+// ref (#1463), so what decides it is the NAME — the same reading
+// `sema/FrozenArrayElement.hpp`'s §4.19 element check already makes of a
+// declaration-less builtin ("Any other built-in that carries no TypeSymbol is
+// a CLASS (`Array<T>`, `Stopwatch`, `Mutex`, …)"), and the same one
+// `common::isBorrowBearingBuiltinClassHead` makes for the §28.3 borrow
+// carriers.
+//
+// The exemptions are exactly the runtime-managed set (`Type`; `string` is a
+// primitive and a function type is a Function ref, so neither reaches here),
+// the stdlib VALUE builtins (stdlib's own value RECORDS — `DateTime`,
+// `Guid`, `Range<T>`, the span views — `sema::isStdlibValueBuiltinType`),
+// and a TYPE PARAMETER (whose substitution decides, §3.6 rule 2).
+//
+// §9.7 reads the DECLARED field type, so the answer is the same for a
+// declaration-less builtin as for a user class: `record R(A: Array<int>)` is
+// borrow-bearing, and §30.14's FIRST condition ("a record is sendable iff it
+// is not borrow-bearing AND every field's type is sendable … The two
+// conditions are independent and neither implies the other") makes it NOT
+// sendable, whatever `Array<int>`'s own sendability is.
+bool isDeclarationlessBuiltinReferenceType(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    // A user-declared type carries its own `TypeDecl` — the caller reads it.
+    if (rt->declaration) return false;
+    // A type PARAMETER: its substitution decides (§3.6 rule 2).
+    if (rt->isResolvedTypeParam()) return false;
+    // A stdlib VALUE record (`DateTime`, `Guid`, `Range<T>`, the span views):
+    // a value type, not a reference type.
+    if (isStdlibValueBuiltinType(rt)) return false;
+    // §28.9: `Type` is runtime-managed — a shared reference, never a borrow.
+    if (rt->headName() == "Type") return false;
+    // Every other declaration-less builtin is a CLASS or an INTERFACE.
+    return true;
+}
+
 // ── §30.14 rule 2 storage enumeration: ONE walk, both sources ─────────────
 //
 // One storage member as this file needs it: the name for a diagnostic, the
@@ -608,6 +655,22 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
                     ft->declaration->kind == ast::TypeDeclKind::Interface)
                     return false;
+                // fix #10040 (§9.7 / §30.14, v0.361): the SAME borrow-carrying
+                // test for a DECLARATION-LESS builtin class or interface — a
+                // field of type `Array<int>` / `FrozenArray<int>` /
+                // `LinkedList<int>` is a borrow of an object the origin domain
+                // owns, exactly as a field of a user class is, so the record is
+                // borrow-bearing and NOT sendable whatever the field type's own
+                // sendability is (§30.14's two conditions are independent). The
+                // runtime-managed set (`string`, `Type`, function types) is
+                // exempt (§9.7). The base answered "sendable" for a builtin
+                // collection field — `Array<int>` is "a borrowing collection of
+                // sendable-value elements" — and admitted a record that
+                // crosses a domain boundary carrying the origin domain's
+                // array: a cross-domain use-after-free (the #10040 ASan
+                // report).
+                if (isDeclarationlessBuiltinReferenceType(ft))
+                    return false;
                 // Object-typed primitive: not sendable.
                 if (ft->kind == TypeRef::Kind::Primitive &&
                     ft->primitive == PrimitiveType::Object)
@@ -878,6 +941,13 @@ std::string recordFailurePath(const TypeRef* rt, SemaContext& ctx, int depth) {
                    typeDisplayName(ft) + "` (§30.14 value-type rule)";
         if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
             ft->declaration->kind == ast::TypeDeclKind::Class)
+            return std::string("has class type `") +
+                   typeDisplayName(ft) +
+                   "` (§9.7 borrow-bearing record)";
+        // fix #10040 (§9.7 / §30.14, v0.361): a DECLARATION-LESS builtin class
+        // or interface is the same shape (mirrors `fieldSendable` above) — the
+        // field is a borrow-carrying one, so the record is borrow-bearing.
+        if (isDeclarationlessBuiltinReferenceType(ft))
             return std::string("has class type `") +
                    typeDisplayName(ft) +
                    "` (§9.7 borrow-bearing record)";
