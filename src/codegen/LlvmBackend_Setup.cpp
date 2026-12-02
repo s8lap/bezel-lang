@@ -73249,7 +73249,41 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
     // (the disposing setter free()s the bogus untagged `99` "box").
     auto encodeVal = [&](llvm::Value* v,
                           const ast::Expr* elemExpr) -> llvm::Value* {
-        v = liftDictValueToNullableStruct(v, valTy, elemExpr);
+        // fix #10128 (§15.4 / §5.1 / §14.1 / §3.6 rule 2, v0.361): the
+        // dictionary's VALUE type inside a MONOMORPHIZED generic body is the
+        // DECLARATION's placeholder (`T?`), so `isNullableValueTy(T?)` was
+        // FALSE and the value was stored RAW — a bare `i32`, inttoptr'd into
+        // the slot the tagged `{i8 hasValue; i32 value}` carrier occupies —
+        // so the read back dereferenced that bogus pointer and SEGV'd
+        // (MEASURED: `SEGV on unknown address 0x000000000009` — the value 9
+        // inttoptr'd; the same shape as #10095's Array<T?> element half).
+        //
+        // §15.4: the value sub-expression of a `key: value` entry is "the
+        // value (type `V`)", and §5.1's nullable conversion lifts `T` to
+        // `T?`. At the INSTANTIATION (`T = int`) `V` IS `int?`, so the value
+        // must be lifted to the carrier there; §14.1 fixes the member's
+        // shape at the instantiation, not at the generic declaration.
+        //
+        // Resolve the placeholder through the ACTIVE binding FIRST — #568's
+        // `nullableTypeParamConcrete`, which KEEPS the `?` (plain
+        // `resolveTypeParamRef` drops it, and the carrier needs it). The
+        // RESOLVED type is also what `nullableValueStructTy` /
+        // `wrapNullableValue` must read: the placeholder names no payload
+        // type of its own, so the carrier it asked for was the i32
+        // placeholder struct rather than the instantiated one.
+        //
+        // Only the CARRIER decision reads the resolved type: `dictIsStringValue`
+        // above keeps the declared placeholder, because that predicate is the
+        // retain/release pairing of the string-value slot and it is decided on
+        // the DECLARED V (see `dictValueTyEff`'s own note for the same
+        // reason on the disposal side).
+        sema::TypeRef concreteValTy;
+        const sema::TypeRef* carrierValTy = valTy;
+        if (valTy && valTy->nullable && !isNullableValueTy(valTy)) {
+            if (nullableTypeParamConcrete(valTy, concreteValTy))
+                carrierValTy = &concreteValTy;
+        }
+        v = liftDictValueToNullableStruct(v, carrierValTy, elemExpr);
         // fix #685: any struct-typed value (record, nullable, or primitive struct
         // e.g. decimal) must be heap-boxed — too wide for the scalar inttoptr slot.
         if (v->getType()->isStructTy()) {
