@@ -595,6 +595,18 @@ private:
     // rest of the file parses cleanly. Returns null (the position admits no
     // expression).
     std::unique_ptr<ast::Expr> rejectLocalTypeDeclInExpressionPosition();
+    // #10164 (§21.10, A.6, v0.361): the `;` that the #10144 recovery
+    // consumed as the RECORD SHORTHAND's own terminator may be the
+    // ENCLOSING STATEMENT's terminator as well — the issue's shape,
+    // `var z := record R(x: int);`, is ONE `;` with TWO claimants.
+    //
+    // `notePendingStmtSemicolon` records that a `;` was consumed as the
+    // declaration's and WHERE the token after it is; `takePendingStmtSemicolon`
+    // is the STATEMENT's side of it: a statement whose own terminator check
+    // lands exactly on that token has already been given its `;`, so it
+    // reports nothing (the recovery's ONE diagnostic stands alone).
+    void notePendingStmtSemicolon(const SourceLocation& after);
+    bool takePendingStmtSemicolon();
     // Slice 7: primary expressions plus postfix `.member` and `(args)`.
     // Slice 8: precedence-climbing binary expressions wrap primary+postfix.
     // Slice 9: unary prefix sits between binary and postfix.
@@ -636,6 +648,14 @@ private:
     SourceLocation armBodyAnchor_;
     int armBodyDepth_ = -1;
     int stmtDepth_ = 0;
+    // #10164 (§21.10, A.6, v0.361): the `;` the #10144 recovery consumed as
+    // the RECORD SHORTHAND's own terminator, and the token AFTER it — the
+    // statement's own terminator check may claim that `;` (see
+    // takePendingStmtSemicolon). The flag is cleared at the start of every
+    // statement, so only the statement the declaration was written in can
+    // claim it.
+    bool pendingStmtSemicolon_ = false;
+    SourceLocation pendingStmtSemicolonAfter_;
     // Slice 50: when true, the postfix `with` suffix (record copy-with /
     // object initializer block) is *not* consumed by parsePostfix. Used to
     // parse the iterable expression of an `await for` so its trailing

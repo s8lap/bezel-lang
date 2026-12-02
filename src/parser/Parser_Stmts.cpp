@@ -43,7 +43,8 @@ std::unique_ptr<ast::Stmt> Parser::parseDiscardStmt(bool semicolonOptional) {
     auto d = std::make_unique<ast::DiscardStmt>();
     d->span.begin = start;
     d->value = parseExpression();
-    if (!consumePunctuator(";") && !semicolonOptional) {
+    if (!consumePunctuator(";") && !semicolonOptional &&
+        !takePendingStmtSemicolon()) {
         // v0.217 (§27.3, #2101): retired lambda spelling.
         if (!checkRetiredExprSpelling() || !consumePunctuator(";"))
             diagnostics_.report(Severity::Error, current_.location,
@@ -284,6 +285,13 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
     // the expression-led shapes (AssignmentStmt vs ExpressionStmt, decided
     // after parsing the leading expression).
 
+    // #10164 (§21.10, A.6, v0.361): the `;` the #10144 recovery consumed as
+    // the RECORD SHORTHAND's terminator may be CLAIMED by a statement's own
+    // terminator check (see takePendingStmtSemicolon) — but only by the
+    // statement the declaration was written in, so the pending `;` does not
+    // outlive this statement.
+    pendingStmtSemicolon_ = false;
+
     // §21.5 / A.6 LoopLabel (v0.201, #2051): a loop label prefixes a loop
     // statement — `scan: for …` / `scan: while …` / `scan: await for …`. Two
     // tokens of lookahead at statement start: `Identifier ":"`. No v0.197
@@ -378,7 +386,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                 "local const requires an initializer ':=' (A.6 LocalConstDecl)");
         }
         lc->value = parseExpression();
-        if (!consumePunctuator(";")) {
+        if (!consumePunctuator(";") && !takePendingStmtSemicolon()) {
             // v0.217 (§27.3, #2101): retired `(params) => body` spelling.
             if (!checkRetiredExprSpelling() || !consumePunctuator(";"))
                 diagnostics_.report(
@@ -504,7 +512,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                       "(A.6 LocalDecl)"
                     : "`using var` requires an initializer (A.6 LocalDecl)");
         }
-        if (!consumePunctuator(";")) {
+        if (!consumePunctuator(";") && !takePendingStmtSemicolon()) {
             // v0.217 (§27.3, #2101): `var f := (x) => …;` — the retired
             // lambda spelling parses its head as a parenthesized expression
             // and trips here on the `=>`; name the migration instead.
@@ -860,7 +868,8 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                             consumeKeyword("owned"))
                             a->valueHasOwnedMarker = true;
                         a->value = parseExpression();
-                        if (!consumePunctuator(";")) {
+                        if (!consumePunctuator(";") &&
+                            !takePendingStmtSemicolon()) {
                             diagnostics_.report(
                                 Severity::Error, current_.location,
                                 "expected ';' after assignment");
@@ -1112,7 +1121,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                 Severity::Error, current_.location,
                 "expected 'return' or 'break' after 'yield'");
         }
-        if (!consumePunctuator(";")) {
+        if (!consumePunctuator(";") && !takePendingStmtSemicolon()) {
             reportMissingStmtSemicolon("expected ';' after yield statement");
         }
         return std::unique_ptr<ast::Stmt>(y.release());
@@ -1141,7 +1150,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
             if (!(inArmBody() && atArmBodyTerminator()))
                 ret->value = parseExpression();
         }
-        if (!consumePunctuator(";")) {
+        if (!consumePunctuator(";") && !takePendingStmtSemicolon()) {
             // v0.217 (§27.3, #2101): retired `(params) => body` spelling.
             if (!checkRetiredExprSpelling() || !consumePunctuator(";"))
                 reportMissingStmtSemicolon("expected ';' after return statement");
@@ -1156,7 +1165,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
         if (!isPunctuator(";")) {
             th->value = parseExpression();
         }
-        if (!consumePunctuator(";")) {
+        if (!consumePunctuator(";") && !takePendingStmtSemicolon()) {
             diagnostics_.report(Severity::Error, current_.location,
                                 "expected ';' after throw statement");
         }
@@ -1270,7 +1279,7 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
         if (a->op == ":=" && !ownedIsNameUse && consumeKeyword("owned"))
             a->valueHasOwnedMarker = true;
         a->value = parseExpression();
-        if (!consumePunctuator(";")) {
+        if (!consumePunctuator(";") && !takePendingStmtSemicolon()) {
             // v0.217 (§27.3, #2101): retired `(params) => body` spelling.
             if (!checkRetiredExprSpelling() || !consumePunctuator(";"))
                 diagnostics_.report(Severity::Error, current_.location,
@@ -1287,10 +1296,51 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
     if (!lhs && !isPunctuator(";")) return nullptr;
     auto es = std::make_unique<ast::ExpressionStmt>();
     es->expr = std::move(lhs);
-    if (!consumePunctuator(";")) {
+    if (!consumePunctuator(";") && !takePendingStmtSemicolon()) {
         reportMissingStmtSemicolon("expected ';' after expression statement");
     }
     return std::unique_ptr<ast::Stmt>(es.release());
+}
+
+// #10164 (§21.10, A.6, v0.361): the `;` that the #10144 recovery consumed as
+// the RECORD SHORTHAND's own terminator may be the ENCLOSING STATEMENT's
+// terminator as well.
+//
+// The issue's shape is ONE `;` with TWO claimants:
+//
+//     var z := record R(x: int);
+//
+// A.3's `RecordDecl ::= … ( ";" | RecordBody )` — the SHORTHAND form has no
+// body, so its `;` ends the declaration; but the STATEMENT that holds the
+// expression also ends with a `;`, and the author wrote only one. The
+// recovery consumed it as the declaration's, so the statement then reported a
+// SECOND "expected ';'" — at the NEXT line, away from the mistake (MEASURED
+// on the base r30-c1: `var z := record R(x: int);` drew 2 diagnostic lines,
+// the second at 6:5 for a mistake at 5:14).
+//
+// THE FIX. The recovery RECORDS that it consumed a `;` (and where the token
+// after it is), and the STATEMENT's own terminator check may CLAIM it: a
+// statement whose terminator check lands exactly on the token after the
+// consumed `;` has already been given its terminator, so it reports nothing
+// and the recovery's ONE diagnostic stands alone.
+//
+// The claim is exact, not a guess: the check compares the token the
+// statement's terminator check landed on with the recorded one, so the `;` is
+// claimed only by the statement that ENDS there — the statement the
+// declaration was written in. (The `;` of a call-argument list's shorthand —
+// `Console.WriteLine(record R(x: int));` — is claimed by no statement: the
+// call's own `;` follows it, and the claim's location check does not match.)
+void Parser::notePendingStmtSemicolon(const SourceLocation& after) {
+    pendingStmtSemicolon_ = true;
+    pendingStmtSemicolonAfter_ = after;
+}
+
+bool Parser::takePendingStmtSemicolon() {
+    if (!pendingStmtSemicolon_) return false;
+    // The pending `;` is spent either way: the parser has moved past the
+    // token it could have belonged to, so no later statement may claim it.
+    pendingStmtSemicolon_ = false;
+    return current_.location.offset == pendingStmtSemicolonAfter_.offset;
 }
 
 // #10144 (§21.10, A.6, v0.361): a LOCAL TYPE DECLARATION in a position that
@@ -1350,8 +1400,25 @@ Parser::rejectLocalTypeDeclInExpressionPosition() {
     // The REAL type parser consumes the declaration's whole extent when it is
     // well-formed. Its own diagnostics are kept: a well-formed declaration
     // reports none, so this construct contributes exactly ONE diagnostic.
-    (void)parseTypeOrInterfaceDecl(ast::Visibility::Private, {});
-    if (diagnostics_.diagnostics().size() == nDiags) return nullptr;
+    std::unique_ptr<ast::TypeDecl> typeDecl =
+        parseTypeOrInterfaceDecl(ast::Visibility::Private, {});
+    if (diagnostics_.diagnostics().size() == nDiags) {
+        // #10164 (§21.10, A.6, v0.361): the declaration is the RECORD
+        // SHORTHAND (A.3's `RecordDecl ::= … ( ";" | RecordBody )`), so the
+        // `;` the real parser just consumed is the SHORTHAND's terminator —
+        // and it may be the ENCLOSING STATEMENT's terminator as well (the
+        // issue's shape: `var z := record R(x: int);` — ONE `;`, TWO
+        // claimants). The shorthand form ends the declaration, so the token
+        // after that `;` is the current one; it is recorded for the
+        // statement's own terminator check (see notePendingStmtSemicolon).
+        //
+        // The FULL spelling (`record R(x: int) end R;`) and the `enum` are
+        // NOT recorded: their `;` closes a BODY, and a body is not the
+        // statement's terminator.
+        if (typeDecl && typeDecl->isRecordShorthand)
+            notePendingStmtSemicolon(current_.location);
+        return nullptr;
+    }
 
     // The declaration is MALFORMED (the issue's shape: `record R(x: int)`,
     // which has neither the record shorthand's `;` nor a body), so the real
@@ -1413,6 +1480,10 @@ Parser::rejectLocalTypeDeclInExpressionPosition() {
         // A.3 RecordDecl's shorthand body — `record Foo(...) ;` (no `end`).
         // The `;` ENDS the declaration, so there is no body to skip.
         advance();
+        // #10164: the same `;` may be the ENCLOSING STATEMENT's terminator
+        // (the issue's shape) — record the token after it, so the statement's
+        // own terminator check can claim it.
+        notePendingStmtSemicolon(current_.location);
         return nullptr;
     }
 
