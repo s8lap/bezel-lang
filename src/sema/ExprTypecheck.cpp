@@ -13804,6 +13804,63 @@ TypeRef* ExprTC::catchArmNcb(
     return builtinAncestorTypeRef("Exception");
 }
 
+// fix #6698 (§7.4 / §7.11 / §12.7 / §22.6, v0.361): the §7.11-narrowed
+// static type of a READ of a §7.4-narrowed carrier.
+//
+// §22.6: "a read of a binding §7.4 has narrowed non-null is of its
+// non-nullable type, as §7.11 reads it"; §12.7: a narrowing "retypes the
+// carrier"; §7.11: the rule reads the operand's STATIC type, so an operand
+// §7.4 has narrowed non-null "is a non-nullable operand". The read's type is
+// therefore the carrier's DECLARED type with the nullability dropped.
+//
+// §7.4's null-narrowing is a FLOW FACT and deliberately does NOT rewrite the
+// carrier's published exprType (the nullable layout — the tagged
+// {hasValue; payload} carrier of `int?` — must stay visible to codegen), so
+// every position that reads a carrier's type through §7.11 applies this rule
+// itself. `operandStaticTypeAt` is the primitive-only form (§6/§7 operators)
+// and `scrutineeTypeAfterNarrowing` the §19.1 scrutinee's use of it; this is
+// the §20 BRANCH's and the §19 ARM's use.
+//
+// `narrowed` is the caller's §7.4 narrowing query (`isNarrowedNonNullRead`).
+//
+// §19.1's scrutinee reads it through `scrutineeTypeAfterNarrowing`; §20's
+// BRANCH and §19's ARM-MEET (the `case` expression's type is "the left-fold of
+// its arm-body types under the §20 common-type rule") read it here.
+static TypeRef* narrowedReadTypeAt(SemaContext& ctx, TypeRef* declared,
+                                    bool narrowed) {
+    if (!declared || !declared->nullable || !narrowed) return declared;
+    TypeRef* nonnull = ctx.makeTypeRef();
+    *nonnull = *declared;
+    nonnull->nullable = false;
+    return nonnull;
+}
+
+// fix #6698 (§7.4 / §22.6, v0.361): publish a §7.4-NARROWED branch/arm read,
+// so codegen extracts the payload of the carrier the read still loads — the
+// #6674 unwrap in `Emitter::lowerExpr`.
+//
+// The branch contributes a NON-NULLABLE value to the join, so the join's type
+// is non-nullable and the branch's value must BE the payload, not the
+// `{hasValue; payload}` carrier of the declared `T?`. The conditions mirror
+// `checkAssignable`'s own publishing site (#6674): the carrier is a VALUE
+// type (a reference type's nullable form is ONE pointer — there is no payload
+// to extract, and codegen's unwrap is a no-op for it) and the join is not a
+// BOXING target (§8.6: the box site reads the carrier at its declared `T?`).
+static void publishNarrowedBranchRead(SemaContext& ctx, const ast::Expr* e,
+                                      TypeRef* joinTy, bool narrowed) {
+    if (!e || !narrowed) return;
+    if (!joinTy || joinTy->nullable) return;
+    if (isBoxingTargetType(joinTy)) return;
+    TypeRef* declared = ctx.exprType(*e);
+    if (!declared || !declared->nullable) return;
+    if (!(declared->kind == TypeRef::Kind::Primitive ||
+          declared->declaration ||
+          (declared->kind == TypeRef::Kind::Named &&
+           isValueBuiltinByName(declared->headName()))))
+        return;
+    ctx.markNarrowedValueRead(e);
+}
+
 void ExprTC::typeConditional(const ast::ConditionalExpr& cnd,
                              const ast::Expr& e) {
     // §20: "**No branch-level target-typing** beyond the bare-`null` rule: a
@@ -13865,6 +13922,22 @@ void ExprTC::typeConditional(const ast::ConditionalExpr& cnd,
     // narrow #7792: a `Console.Out` / `Console.Error` branch is a `TextWriter`.
     TypeRef* tt = typeConsoleStreamOperand(cnd.thenValue.get());
     TypeRef* et = typeConsoleStreamOperand(cnd.elseValue.get());
+    // fix #6698 (§7.4 / §7.11 / §12.7 / §22.6, v0.361): a branch that is a
+    // §7.4-NARROWED READ is of its NON-NULLABLE type — §22.6 ("a read of a
+    // binding §7.4 has narrowed non-null is of its non-nullable type, as
+    // §7.11 reads it"), §12.7 (a narrowing "retypes the carrier") and §7.11
+    // (the rule reads the operand's STATIC type, so an operand §7.4 has
+    // narrowed non-null "is a non-nullable operand"). The branch therefore
+    // contributes THAT type to §20's join: the common type of `string` and
+    // `string` is `string`, and the §20 result is non-nullable.
+    //
+    // §7.4's null-narrowing is a FLOW FACT and deliberately does NOT rewrite
+    // the carrier's published type (the nullable layout must stay visible to
+    // codegen), so the branch's type is read through §7.11 here.
+    const bool thenNarrowed = isNarrowedNonNullRead(cnd.thenValue.get());
+    const bool elseNarrowed = isNarrowedNonNullRead(cnd.elseValue.get());
+    tt = narrowedReadTypeAt(ctx_, tt, thenNarrowed);
+    et = narrowedReadTypeAt(ctx_, et, elseNarrowed);
     // §20 / §7.4 (#1089): a bare `null` branch does not impose a type — it makes
     // the RESULT nullable around the OTHER branch's type. `T if c else null`
     // (and its mirror) is `T?`. A `null` literal carries no type of its own, so
@@ -13907,14 +13980,25 @@ void ExprTC::typeConditional(const ast::ConditionalExpr& cnd,
     // branch's type, with no compatibility constraint. This is the valid
     // `x if c else throw E` idiom (and its mirror).
     if (!tt || !et) {
-        if (tt) ctx_.setExprType(&e, tt);
-        else if (et) ctx_.setExprType(&e, et);
+        if (tt) {
+            ctx_.setExprType(&e, tt);
+            publishNarrowedBranchRead(ctx_, cnd.thenValue.get(), tt,
+                                      thenNarrowed);
+        } else if (et) {
+            ctx_.setExprType(&e, et);
+            publishNarrowedBranchRead(ctx_, cnd.elseValue.get(), et,
+                                      elseNarrowed);
+        }
         return;
     }
     // Both branches typed: take the §20 common type (the one the other
     // widens/subtypes into). commonTypeOf handles Error-kind and Object.
     if (TypeRef* common = commonTypeOf(tt, et)) {
         ctx_.setExprType(&e, common);
+        publishNarrowedBranchRead(ctx_, cnd.thenValue.get(), common,
+                                  thenNarrowed);
+        publishNarrowedBranchRead(ctx_, cnd.elseValue.get(), common,
+                                  elseNarrowed);
         return;
     }
     // No common type: report and adopt the then-branch type so member
@@ -13929,6 +14013,7 @@ void ExprTC::typeConditional(const ast::ConditionalExpr& cnd,
     // reference conversions). The generic §20 wording would leave the reader
     // hunting for what makes two function types convertible at all.
     ctx_.setExprType(&e, tt);
+    publishNarrowedBranchRead(ctx_, cnd.thenValue.get(), tt, thenNarrowed);
     std::string fnMsg = functionJoinMismatchMessage(
         "the two branches of an `if` expression", tt, et);
     if (fnMsg.empty())
@@ -13983,6 +14068,9 @@ void ExprTC::typeCase(const ast::CaseExpr& cse, const ast::Expr& e) {
     bool allNonNullValueArmsString = true;
     TypeRef* nonNullCommon = nullptr;  // common type of the non-`null` arms
     std::vector<TypeRef*> nonNullArmTypes;
+    // fix #6698 (§7.4 / §22.6, v0.361): the arms that are §7.4-NARROWED
+    // READS, published for codegen once the join's type is known.
+    std::vector<const ast::Expr*> narrowedArms;
     for (const auto& arm : cse.arms) {
         // Only expression-bodied arms produce a value (statement / `do…end`
         // arms are statement-position only, §19.2). A bottom-typed arm body
@@ -13995,6 +14083,15 @@ void ExprTC::typeCase(const ast::CaseExpr& cse, const ast::Expr& e) {
         // narrow #7792: a `Console.Out` / `Console.Error` arm is a `TextWriter`.
         TypeRef* at = typeConsoleStreamOperand(arm.exprBody.get());
         if (!at) continue;  // diverging (bottom) arm — no constraint
+        // fix #6698 (§7.4 / §7.11 / §12.7 / §22.6, v0.361): an arm that is a
+        // §7.4-NARROWED READ is of its NON-NULLABLE type — §22.6, as §7.11
+        // reads it — so it contributes THAT type to §19's left fold (§19: the
+        // `case` expression's type is "the left-fold of its arm-body types
+        // under the §20 common-type rule"), the same rule the `if` expression's
+        // branches take (§20).
+        const bool armNarrowed = isNarrowedNonNullRead(arm.exprBody.get());
+        at = narrowedReadTypeAt(ctx_, at, armNarrowed);
+        if (armNarrowed) narrowedArms.push_back(arm.exprBody.get());
         if (!isNullLit) {
             // fix #6086 (§20, §19.1, v0.338): the running common type of the
             // arms that are NOT a bare `null` — the type §20's null-arm rule
@@ -14152,7 +14249,14 @@ void ExprTC::typeCase(const ast::CaseExpr& cse, const ast::Expr& e) {
     // Record the folded common type (when there was a value-producing arm) so
     // member access on the case result (`(case … end).M`) resolves. When every
     // arm diverges, no type is recorded — the case produces no value.
-    if (haveValueArm && common) ctx_.setExprType(&e, common);
+    if (haveValueArm && common) {
+        ctx_.setExprType(&e, common);
+        // fix #6698 (§7.4 / §22.6, v0.361): the join is non-nullable, so a
+        // narrowed arm's value is the payload of the carrier it still loads —
+        // publish the read for codegen's #6674 unwrap.
+        for (const ast::Expr* arm : narrowedArms)
+            publishNarrowedBranchRead(ctx_, arm, common, /*narrowed=*/true);
+    }
 }
 
 // §22.8 / §23.1 (v0.270, #3299/#3316): per-instance narrowing of the
