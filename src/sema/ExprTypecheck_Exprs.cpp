@@ -15888,19 +15888,72 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         //     full member-access list is substituted in `formalFnParamType2`
         //     instead, and a NULLABLE listed bare `T` keeps the #5117
         //     fix-forward's bail there;
-        //   * a callee with no AST decl (imported) or an extension method
-        //     (the receiver is not a positional `ce->args` entry), a call
-        //     whose named arguments do not bind (§22.5 rejects it at
-        //     `typeCall`; #10061 lifted the former "written at its own
-        //     formal's position" condition once codegen's lambda pre-pass
-        //     read the §22.5 binding, #10059), or an overloaded
-        //     name (the formal is one candidate's, not resolution's pick —
-        //     #6161's hazard) unless exactly one candidate survives the
-        //     §22.5 binding (`calleeArityUnique2` above);
-        //   * a binding that is still open (mentions a type parameter in
-        //     scope, the callee's own, or is an Error type);
+        //   * a callee with no AST decl (imported), a call whose named
+        //     arguments do not bind (§22.5 rejects it at `typeCall`; #10061
+        //     lifted the former "written at its own formal's position"
+        //     condition once codegen's lambda pre-pass read the §22.5
+        //     binding, #10059), or an overloaded name (the formal is one
+        //     candidate's, not resolution's pick — #6161's hazard) unless
+        //     exactly one candidate survives the §22.5 binding
+        //     (`calleeArityUnique2` above) or, for an EXTENSION member, the
+        //     §26.5 lookup resolves the name to ONE member for this
+        //     receiver (`extensionCalleeIsSole2` below);
+        //   * a binding that is still open (mentions the callee's own type
+        //     parameter, or is an Error type). fix #10142 (§14.5, v0.361)
+        //     relaxed the "mentions a type parameter IN SCOPE" half: a type
+        //     parameter of the ENCLOSING declaration is rigid, not free, so a
+        //     binding may name it (the two exclusions below);
         //   * a call site at which codegen's monomorphization would leave one
         //     of the callee's type parameters UNBOUND (`codegenBinds2` below).
+        // fix #10142 (§26.5 rule 2 / §26.5.1, v0.361): an EXTENSION member's
+        // CANDIDATE SET is not "every same-named member in the module and the
+        // imports" — it is "the extension members of the called name that
+        // match the call's arity and argument types, FROM BLOCKS WHOSE HEAD
+        // MATCHES R" (§26.5.1), ranked by §26.5.1's specificity order, with
+        // two equally-specific extensions a compile error (§26.5 rule 4).
+        // `isSoleNamedCandidate` counted the former, so a call whose receiver
+        // selected exactly ONE block was refused §14.5 phase 2 whenever
+        // ANOTHER block elsewhere declared a member of the same name: the
+        // issue's shape (a) — an `extension Box<E>` and an `extension
+        // Pair<E>`, each declaring `Two`, and a `Box<int>` receiver, which
+        // §26.5 rule 2 resolves to the `Box` block ALONE. The call was
+        // rejected "cannot infer the type argument `R`" although its single
+        // candidate's inference is the only one the call can reach.
+        //
+        // The §26.5 lookup answers the question: asked for the RECEIVER's
+        // type and the call's arity it returns the member the call resolves
+        // to, and `outAmbiguous` says whether rule 4's tie was reached. The
+        // winner's OWN block must declare exactly ONE member of that name at
+        // that arity — a block declaring two is a genuine overload set the
+        // call's §22.6 resolution decides, and the formal this phase types the
+        // lambda against would then be one candidate's, not resolution's pick
+        // (#6161's hazard, which this whole guard exists for).
+        auto extensionCalleeIsSole2 = [&]() -> bool {
+            if (!calleeMs2 || !calleeMs2->extensionDecl || calleeMs2->parent)
+                return false;
+            const auto* ma2 =
+                dynamic_cast<const ast::MemberAccessExpr*>(ce->callee.get());
+            if (!ma2 || !ma2->target) return false;
+            const TypeRef* recv2 = ctx_.exprType(*ma2->target);
+            if (!recv2) return false;
+            bool ambiguous2 = false;
+            Symbol* found2 = lookupExtensionMember(
+                recv2, calleeMs2->name, nullptr, SourceLocation{},
+                /*reportAmbiguity=*/false,
+                static_cast<std::ptrdiff_t>(ce->args.size()), &ambiguous2);
+            if (ambiguous2 || found2 != calleeMs2) return false;
+            const ast::ExtensionDecl* xd2 = calleeMs2->extensionDecl;
+            if (!xd2) return false;
+            std::size_t sameName2 = 0;
+            for (const auto& mem2 : xd2->members) {
+                const auto* md2 =
+                    dynamic_cast<const ast::MethodDecl*>(mem2.get());
+                if (!md2 || md2->name != calleeMs2->name) continue;
+                if (md2->params.size() != ce->args.size()) continue;
+                ++sameName2;
+            }
+            return sameName2 == 1;
+        };
         const bool phase2Eligible2 = [&]() -> bool {
             if (!calleeMd2 || !calleeMs2 || calleeOwnGenericNames.empty())
                 return false;
@@ -15913,7 +15966,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             if (const auto* list2 = explicitCallTypeArgs(ce->callee.get());
                 list2 && !list2->empty())
                 return false;
-            if (!calleeArityUnique2 && !isSoleNamedCandidate(calleeMs2))
+            if (!calleeArityUnique2 && !extensionCalleeIsSole2() &&
+                !isSoleNamedCandidate(calleeMs2))
                 return false;
             // fix #10061 (§22.5 / §14.5, v0.361): a named argument is fine
             // wherever it is written, provided the call BINDS — every formal
@@ -15981,6 +16035,57 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // Nothing else.
         const std::unordered_set<std::string_view> scopeTpNames2 =
             currentScopeGenericParamNames();
+        // fix #10142 (§14.5 phase 1 / phase 2, v0.361): a type parameter IN
+        // SCOPE — the enclosing declaration's — is a RIGID type at the call:
+        // §14.5 phase 1 binds the callee's parameter to the argument's static
+        // type, and in a generic body that static type is such a parameter, or
+        // a type BUILT OVER one (`Array<T>`). Codegen resolves the argument's
+        // type in the CALLER's scope (`inCallerScope`, LlvmBackend_Calls2.cpp),
+        // so at the specialization the binding is concrete and the callee's
+        // monomorphization binds it.
+        //
+        // §14.5 phase 2: "the bindings established so far are substituted into
+        // its parameter's function type; if every parameter position of the
+        // lambda is then CLOSED, the lambda's parameters take those types".
+        // A position is closed when it holds no FREE type parameter (§22.6's
+        // term), and the enclosing declaration's parameters are RIGID, not free
+        // — the CALLEE's own parameters are what inference binds, and they are
+        // checked separately (`mentionsOwnGeneric`). So a binding may be the
+        // scope parameter ITSELF (`T`) or a type whose every type VARIABLE is
+        // one of the scope parameters (`Array<T>`): `isRigidScopeType` walks
+        // the type and demands that every variable it mentions is one of the
+        // enclosing declaration's. A NULLABLE scope parameter stays on the old
+        // path (the nullable binding has §14.5's own `X?` bullet and #5117's
+        // handling).
+        auto isRigidScopeType = [&](const TypeRef* t) -> bool {
+            if (!t) return false;
+            bool mentionsScope2 = false;
+            std::function<bool(const TypeRef*)> onlyScopeVars2 =
+                [&](const TypeRef* x) -> bool {
+                if (!x) return true;
+                // A type VARIABLE is a bare named type with no declaration: the
+                // shape a type parameter has (`T`). A CONSTRUCTED head
+                // (`Array<T>`) also carries no declaration pointer in this
+                // context (MEASURED: the resolved `Array<T>` inside a generic
+                // body has `declaration == nullptr`), so the head is told apart
+                // by its OWN generic arguments, and the arguments are walked
+                // in turn.
+                if (x->kind == TypeRef::Kind::Named && !x->declaration &&
+                    x->genericArgs.empty() && !x->isAliasQualifiedBuiltin()) {
+                    if (x->nullable) return false;
+                    const std::string_view head = x->headName();
+                    if (head.empty() || !scopeTpNames2.count(head)) return false;
+                    mentionsScope2 = true;
+                }
+                for (const TypeRef* ga : x->genericArgs)
+                    if (!onlyScopeVars2(ga)) return false;
+                if (!onlyScopeVars2(x->arrayElement)) return false;
+                for (const auto& fp : x->funcParams)
+                    if (!onlyScopeVars2(fp.type)) return false;
+                return onlyScopeVars2(x->funcReturn);
+            };
+            return onlyScopeVars2(t) && mentionsScope2;
+        };
         std::function<void(const TypeRef*, const TypeRef*,
                            std::unordered_set<std::string_view>&)>
             codegenBinds2 = [&](const TypeRef* decl, const TypeRef* actual,
@@ -16005,8 +16110,22 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     if (actual->kind == TypeRef::Kind::Primitive &&
                         actual->primitive == PrimitiveType::Object)
                         return;
-                    if (mentionsOwnGeneric(actual) ||
-                        refOutParamTypeMentionsTypeParam(actual, scopeTpNames2))
+                    // fix #10142 (§14.5 phase 1 / §14.1, v0.361): an argument
+                    // whose static type is a type parameter IN SCOPE (the
+                    // enclosing declaration's), or a type BUILT OVER one,
+                    // still binds the callee's parameter. Codegen resolves the
+                    // argument's type in the CALLER's scope (`inCallerScope`,
+                    // LlvmBackend_Calls2.cpp), so at the specialization the type
+                    // is concrete and `unifyMethodReturnTypeArg` binds the
+                    // callee's parameter from it — the mirror's "an open type
+                    // binds nothing" rule (which declined this shape) stood for
+                    // a sema-level view of a type codegen never leaves open. A
+                    // type that mentions a scope parameter WITHOUT being built
+                    // over scope parameters only stays unbound here, exactly as
+                    // before.
+                    if (mentionsOwnGeneric(actual)) return;
+                    if (refOutParamTypeMentionsTypeParam(actual, scopeTpNames2) &&
+                        !isRigidScopeType(actual))
                         return;
                     bound.insert(nm);
                     return;
@@ -16113,8 +16232,44 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             if (inferred.empty()) return nullptr;
             for (const auto& [nm, b] : inferred)
                 if (!b || b->kind == TypeRef::Kind::Error ||
-                    mentionsOwnGeneric(b) ||
-                    refOutParamTypeMentionsTypeParam(b, scopeTpNames2))
+                    mentionsOwnGeneric(b))
+                    return nullptr;
+            // fix #10142 (§14.5 *Inputs and phases* phase 1 / phase 2, v0.361):
+            // a binding may name a type parameter IN SCOPE — the enclosing
+            // declaration's. §14.5 phase 1: "a parameter type that is a bare
+            // type parameter `X` binds `X` to the argument's static type", and
+            // in a generic body the argument's static type IS such a parameter
+            // (`xs.Two(t, lambda(e, u) => e)` over `Two<U, R>(u: U, f: (E, U) ->
+            // R)` inside `Go<T>(xs: Array<T>, t: T)` binds `U := T`). Phase 2
+            // then substitutes it into the lambda's function type: `(T, T)` is
+            // CLOSED — §14.5 phase 2 requires "every parameter position of the
+            // lambda is then closed", and §22.6's term for a parameter still to
+            // be bound is a FREE type parameter; a type parameter of the
+            // enclosing declaration is RIGID, not free (the callee's own
+            // parameters are what inference binds) — so the lambda's
+            // parameters take `T` and its inferred return type binds the
+            // still-free `R`.
+            //
+            // The refusal this replaces read "a binding that is still open
+            // (mentions a type parameter in scope …)" — but the spec's own
+            // words are about the FREE parameters, and the enclosing
+            // declaration's parameters are not among them. The ANNOTATED twin
+            // of this shape (`lambda(e: T, u: T) => e`) was admitted before,
+            // because §14.5 phase 1 makes a lambda's ANNOTATED parameter types
+            // self-determined: the two spellings of the same lambda must reach
+            // the same typing.
+            //
+            // The binding must be built over scope parameters ONLY: a type
+            // parameter of the enclosing declaration is RIGID at this call, so
+            // a binding that IS one (`U := T`) or is BUILT over one
+            // (`U := Array<T>`) is closed, and the substituted parameter
+            // position reads as closed too. A type that mentions a scope
+            // parameter AND something else that is not bound here stays on the
+            // old path, where the substituted parameter position would still
+            // read as open.
+            for (const auto& [nm, b] : inferred)
+                if (refOutParamTypeMentionsTypeParam(b, scopeTpNames2) &&
+                    !isRigidScopeType(b))
                     return nullptr;
             // Typing the lambda turns a call rejected today (`lambda(p) =>
             // p.Name + "!"` against an untyped `p`) into an accepted one, so
