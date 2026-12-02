@@ -21859,6 +21859,12 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // value carries (`var g := h.Get();`).
     // LOCALDECL-DEBT: #9061 the mint-pin arm reads a LocalDecl only; a `const` local over a minting call is not handled here (§21.1)
     armDynFnvalMintPin(dynamic_cast<const ast::LocalDecl*>(declNode), init, v);
+    // #9543 lane D (§28.9 / §30.5, v0.361): the scope-end release of the
+    // reference a sharing `await` read took for this local.
+    armSharedObjectAwaitPin(declNode, init);
+    // #9543 lane D: and the reference a local bound from a counted field
+    // keeps for the `return` that hands it to the `Task<Object>` result.
+    armAsyncObjectReturnPin(declNode, declType, init, v);
     // #1003 / stdlib §5 / §28: if this `var` borrowing-`Array<T>` local was bound
     // to a fresh materializer (ToArray/Sorted/Reversed) and the escape walk proved
     // it never escapes its scope, register a scope-end bz_array_free of its single
@@ -52036,6 +52042,7 @@ bool bareReturnUnderBranchOf(
 
 void Emitter::collectClosureReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    collectSharedObjectAwaitReads(body);  // #9543 lane D
     closureReleaseEligible_.clear();
     closureLocalCandidates_.clear();  // fix #3757 follow-up
     // fix #9333 (§28.11 / §28.9, v0.359): the slot facts the closure
@@ -70553,6 +70560,129 @@ void Emitter::armDynFnvalMintPin(const ast::LocalDecl* ld,
     Disposal d{pin, nullptr};
     d.objectFnvalRelease = true;
     disposeStack_.back().push_back(d);
+}
+
+
+// #9543 lane D (§28.9 / §30.5, v0.361): which `var o := await <task>`
+// declarations of `body` take a SHARING read (`sharedObjectAwaitReadSlot`):
+// the reader keeps a reference of its own to a function-value result and
+// releases it at `o`'s scope end. That release is sound only when no use of
+// `o` can carry the value past `o`'s scope on the reader's reference, so every
+// use must keep nothing: an inspection, or the operand of a callee cast
+// whose call returns a plain value (`(o as F)!(a)` at `F = (int) -> int`: the
+// call runs, and is over, inside the scope). The same fail-closed walk
+// the #9061 mint pin uses (`DynFnvalUseWalk`), rooted at THIS body (a lambda
+// body is walked on its own, so a declaration in an async lambda is decided
+// against that lambda's statements). A use in a nested lambda (a capture), an
+// argument, a store, an alias (`var g := o as F;`), a `return`, a `^`
+// transfer, a `yield` in the body, or a node the walk does not know leaves the
+// declaration out: its read keeps the disowning default, and the value the
+// use hands on lives on the task's reference exactly as before (the bounded
+// leak, never a release under a holder).
+//
+// What the proof does NOT depend on is the task: an alias of it, a `Dispose()`
+// of it, a capture of it by another frame, its storage in a field or a
+// collection are all irrelevant, because the reader never uses the task's
+// reference (§28.2: disposing the borrowed-from task stays permitted).
+void Emitter::collectSharedObjectAwaitReads(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    if (!isFnSlotSinkPaired(FnSlotSink::TaskResult)) return;
+    // The candidates: the plain `var` declarations of this body (outside any
+    // lambda) whose initializer IS the `await`. A body the walk cannot read in
+    // full has none.
+    std::vector<const ast::LocalDecl*> cands;
+    {
+        DynFnvalUseWalk find;
+        find.tracked = [](const ast::Expr*) { return false; };
+        find.castCannotYieldFnval = [](const ast::TypeTestExpr*) { return false; };
+        find.castToFunction = [](const ast::TypeTestExpr*) { return false; };
+        find.onUse = [](const ast::Expr*, DynFnvalUseWalk::Use, const ast::Node*,
+                        bool) {};
+        find.onLocal = [&](const ast::LocalDecl* d, bool inLambda) {
+            if (inLambda || !d || d->isUsing || d->isBindAtomClause) return;
+            auto* un = dynamic_cast<const ast::UnaryExpr*>(d->initializer.get());
+            if (un && un->op == "await") cands.push_back(d);
+        };
+        // The locals this body RETURNS by name (`return o;`, `return (o as
+        // F)!;`): the candidates of the return pin (`armAsyncObjectReturnPin`).
+        // A `return` the walk does not reach pins nothing.
+        find.onReturn = [&](const ast::Expr* value) {
+            const ast::Expr* x = value;
+            for (;;) {
+                if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(x)) {
+                    x = p->operand.get();
+                    continue;
+                }
+                if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(x))
+                    if (tt->op == "as" && tt->operand) {
+                        x = tt->operand.get();
+                        continue;
+                    }
+                break;
+            }
+            auto* id = dynamic_cast<const ast::IdentifierExpr*>(x);
+            auto* ls = id ? dynamic_cast<const sema::LocalSymbol*>(
+                                ctx_.exprSymbol(*id))
+                          : nullptr;
+            // LOCALDECL-ONLY: only a `var` local is ever pinned at its bind; a returned §21.1 `const` local is left as before
+            if (auto* ld = ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl)
+                              : nullptr)
+                asyncObjectReturnedLocals_.insert(ld);
+        };
+        for (const auto& s : body) find.stmt(s.get());
+        if (find.incomplete || find.sawYield) return;
+    }
+    for (const ast::LocalDecl* ld : cands) {
+        bool found = false;
+        bool safe = true;
+        DynFnvalUseWalk w;
+        w.tracked = [&](const ast::Expr* e) {
+            auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+            if (!id) return false;
+            auto* ls = dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+            return ls && ls->decl == ld;
+        };
+        w.castCannotYieldFnval = [](const ast::TypeTestExpr*) { return false; };
+        w.castToFunction = [&](const ast::TypeTestExpr* tt) {
+            if (!tt->testType) return false;
+            const sema::TypeRef* t = ctx_.resolvedType(*tt->testType);
+            return t && t->kind == sema::TypeRef::Kind::Function;
+        };
+        w.onUse = [&](const ast::Expr*, DynFnvalUseWalk::Use u,
+                      const ast::Node* aux, bool inLambda) {
+            using U = DynFnvalUseWalk::Use;
+            if (inLambda) { safe = false; return; }
+            if (u == U::Inspect) return;
+            // A callee cast keeps nothing only when the CALL's result cannot
+            // go on running the function value after it returns. A value
+            // result (a number, `bool`, `char`) or none cannot; a `Task` or an
+            // iterator can (an async or iterator function value's frame reads
+            // its captures while it is pending), and anything else is not
+            // asked: the declaration is left out.
+            if (u == U::CastCallee && aux) {
+                auto* tt = static_cast<const ast::TypeTestExpr*>(aux);
+                const sema::TypeRef* ft =
+                    tt->testType ? ctx_.resolvedType(*tt->testType) : nullptr;
+                const sema::TypeRef* rt =
+                    (ft && ft->kind == sema::TypeRef::Kind::Function)
+                        ? ft->funcReturn : nullptr;
+                if (rt && (rt->kind == sema::TypeRef::Kind::Unit ||
+                           (rt->kind == sema::TypeRef::Kind::Primitive &&
+                            rt->primitive != sema::PrimitiveType::Object &&
+                            rt->primitive != sema::PrimitiveType::String &&
+                            rt->primitive != sema::PrimitiveType::None)))
+                    return;
+            }
+            safe = false;
+        };
+        w.onLocal = [&](const ast::LocalDecl* d, bool inLambda) {
+            if (d == ld) { found = true; if (inLambda) safe = false; }
+        };
+        for (const auto& s : body) w.stmt(s.get());
+        if (found && safe && !w.incomplete && !w.sawYield)
+            sharedObjectAwaitReads_.insert(
+                static_cast<const ast::UnaryExpr*>(ld->initializer.get()));
+    }
 }
 
 

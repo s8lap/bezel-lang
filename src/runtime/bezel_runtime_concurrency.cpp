@@ -1405,6 +1405,18 @@ void bz_task_fnval_result_release(void* obj) {
     if (obj && bz_obj_is_fnval(obj)) bz_closure_release(obj);
 }
 
+// #9543 lane D (§28.9 / §30.5, v0.361): the disposer of a function-value
+// result whose reference the task took FOR ITSELF, on top of the one a counted
+// holder has (`return h.cb as Object;`: until now the result only borrowed the
+// holder's). Releasing it at teardown restores the count the body found, so
+// the value stays alive wherever it was alive before, whatever a reader did
+// with the pointer: no read disowns this one. It is told apart from the
+// disposer above BY ADDRESS (bz_task_disown_fnval_result tests for that one
+// only), so the two must stay two functions.
+void bz_task_fnval_result_release_own(void* obj) {
+    bz_task_fnval_result_release(obj);
+}
+
 // A function value is not retained by the positions that go on holding it (a
 // collection slot, a capture, a field — the "kept without a reference"
 // convention), so a reader that receives the result pointer could keep it
@@ -1469,6 +1481,45 @@ void* bz_task_await_sync(void* tp) {
 
 void* bz_task_await_sync_unobserved(void* tp) {
     return bz_task_await_sync_impl(tp, /*observesResult=*/false);
+}
+
+// #9543 lane D (§28.9 / §30.5, v0.361): the SHARING half of a read whose
+// reader keeps a reference of its OWN. §30.5 Pattern A: "the task owns any
+// class-typed result it produces" and "every awaiter receives a borrow";
+// §28.9 leaves a function value's lifecycle to the runtime. So a reader that
+// releases at its scope end does not borrow the TASK's reference (the task can
+// be disposed, by this frame or by another one, while the reader still runs):
+// it takes one. Called on a settled task, after the non-disowning read:
+//   - the task WILL release a function-value result at its teardown (the very
+//     conditions bz_task_free tests before it runs the disposer): the value
+//     is alive on the task's reference, so it is retained and returned; the
+//     caller owes one bz_closure_release;
+//   - anything else (no disposer, another disposer, a faulted task, a result
+//     the chained source owns, an occupant that is no function value): the
+//     reader holds what a disowning read holds. The read is DISOWNED, as
+//     bz_task_await_sync does it, and null is returned: nothing to release.
+// One lock: the test and the retain cannot interleave with a disowning read
+// or with bz_task_set_result_disposer on another thread.
+void* bz_task_share_fnval_result(void* tp) {
+    if (!tp) return nullptr;
+    auto* task = (bz_task_t*)tp;
+    std::lock_guard<std::mutex> lk(task->mtx);
+    bool chainedSourceOwnsResult =
+        task->chained_source &&
+        static_cast<bz_task_t*>(task->chained_source)->result != nullptr;
+    if (task->done && !task->is_error && task->result &&
+        task->result_size >= (int64_t)sizeof(void*) &&
+        (task->result_disposer == bz_task_fnval_result_release ||
+         task->result_disposer == bz_task_fnval_result_release_own) &&
+        !chainedSourceOwnsResult) {
+        void* obj = *(void**)task->result;
+        if (obj && bz_obj_is_fnval(obj)) {
+            bz_closure_retain(obj);
+            return obj;
+        }
+    }
+    bz_task_disown_fnval_result(task);
+    return nullptr;
 }
 
 const char* bz_task_error(void* tp) {

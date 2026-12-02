@@ -4764,6 +4764,21 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // deferChainedAsyncReturnSource (LlvmBackend_Async.cpp).
                 if (chainedReturn && rs->value)
                     deferChainedAsyncReturnSource(rs->value.get());
+                // #9543 lane D (§28.9 / §30.5, v0.361): a reference the
+                // operand already carries for the `Task<Object>` result (a
+                // +1 producer) is given back at the task's teardown. On this
+                // edge the §30.5 decision runs in lowerTry after the finally;
+                // for a borrowed return it attaches nothing, so the give-back
+                // is attached here. (An owned one attaches the `Object`
+                // reclaim over it, which leaves a function value alone: a
+                // leak, never a release under a holder.) No NEW reference is
+                // taken on this edge (no `takenSlot`): the `finally` may throw
+                // and the result never be delivered.
+                if (!chainedReturn)
+                    emitAsyncObjectResultGiveBack(
+                        v, /*knownFnval=*/false,
+                        emitAsyncObjectResultTake(v, rs->value.get(),
+                                                  /*takenSlot=*/nullptr));
                 // fix #6052 (§28.3 *The return slot*, v0.338): the returned
                 // local moves into the return slot before any cleanup of the
                 // edge runs. Nothing the frame registered disposes it from
@@ -4840,6 +4855,14 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // lambda …; var n: F? := null; return n ?? g;` in an `async`
             // method, heap-use-after-free). Retaining earlier changes no
             // count, only the order.
+            // #9543 lane D: does the result hold a reference of its own to
+            // the function value it returns (minted here, or a +1 the operand
+            // carries) that the task can give back (see below)?
+            AsyncResultRef asyncFnResultRef = AsyncResultRef::None;
+            // Set iff the mint's operand names a PINNED `Object` local
+            // (`armAsyncObjectReturnPin`): the value minted, or null where
+            // the local no longer holds what was pinned.
+            llvm::AllocaInst* asyncFnResultPinnedSlot = nullptr;
             if (v && rs->value && v->getType()->isPointerTy() &&
                 !terminatorOrNull(builder_.GetInsertBlock())) {
                 const sema::TypeRef* bodySemaTy =
@@ -4858,8 +4881,125 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     !isPlusOneClosureProducer(rs->value.get()) &&
                     !isUserMethodClosureReturnCall(rs->value.get()) &&
                     !armedClosureLocalReturnMinted &&  // fix-forward #8479
-                    !returnedClosureLocalOwnsPlusOne(rs->value.get()))
+                    !returnedClosureLocalOwnsPlusOne(rs->value.get())) {
                     emitClosureRetain(v);
+                    // #9543 lane D: this mint is a reference the result has
+                    // always kept. It is given back only where the operand
+                    // is alive BY CONSTRUCTION at this point (a counted
+                    // field's own read); any other operand keeps it, as
+                    // before.
+                    if (isCountedFnFieldRead(rs->value.get())) {
+                        asyncFnResultRef = AsyncResultRef::Existing;
+                    } else if (asyncObjectResultTakesFnval()) {
+                        // ... or a pinned local narrowed back (`var o: Object
+                        // := h.cb; h.Dispose(); return (o as F)!;`): the pin
+                        // keeps what it pinned alive up to here, so the mint
+                        // is a real reference iff the value returned IS the
+                        // pinned one (the local may have been rebound).
+                        const ast::Expr* x = rs->value.get();
+                        for (;;) {
+                            if (auto* p = dynamic_cast<
+                                    const ast::PostfixBangExpr*>(x)) {
+                                x = p->operand.get();
+                                continue;
+                            }
+                            auto* tt =
+                                dynamic_cast<const ast::TypeTestExpr*>(x);
+                            if (tt && tt->op == "as" && tt->operand) {
+                                x = tt->operand.get();
+                                continue;
+                            }
+                            break;
+                        }
+                        auto* id = x ? dynamic_cast<
+                                           const ast::IdentifierExpr*>(x)
+                                     : nullptr;
+                        auto* ls = id ? dynamic_cast<const sema::LocalSymbol*>(
+                                            ctx_.exprSymbol(*id))
+                                      : nullptr;
+                        auto* ld = ls ? dynamic_cast<const ast::LocalDecl*>(
+                                            ls->decl)
+                                      : nullptr;
+                        auto pin = ld ? asyncObjectReturnPins_.find(ld)
+                                      : asyncObjectReturnPins_.end();
+                        if (pin != asyncObjectReturnPins_.end() &&
+                            pin->second &&
+                            pin->second->getFunction() == currentFn_) {
+                            llvm::Value* pinned = builder_.CreateLoad(
+                                ptrTy(), pin->second, "fnvalres.pinned");
+                            llvm::Value* same = builder_.CreateAnd(
+                                builder_.CreateIsNotNull(pinned,
+                                                         "fnvalres.haspin"),
+                                builder_.CreateICmpEQ(v, pinned,
+                                                      "fnvalres.ispinned"));
+                            asyncFnResultPinnedSlot = entryAllocaNullPtr();
+                            if (smStateStruct_)
+                                asyncHandlerSpillSlots_.push_back(
+                                    asyncFnResultPinnedSlot);
+                            builder_.CreateStore(
+                                builder_.CreateSelect(
+                                    same, v,
+                                    llvm::ConstantPointerNull::get(ptrTy())),
+                                asyncFnResultPinnedSlot);
+                            asyncFnResultRef = AsyncResultRef::Existing;
+                        }
+                    }
+                } else if (bodySemaTy &&
+                           bodySemaTy->kind == sema::TypeRef::Kind::Function &&
+                           !bodySemaTy->nullable &&
+                           (isPlusOneClosureProducer(rs->value.get()) ||
+                            isUserMethodClosureReturnCall(rs->value.get()) ||
+                            armedClosureLocalReturnMinted ||
+                            returnedClosureLocalOwnsPlusOne(rs->value.get()))) {
+                    asyncFnResultRef = AsyncResultRef::Existing;
+                }
+            }
+            // #9543 lane D (§28.9 / §30.5, v0.361): an `Object`-typed operand
+            // takes the result's reference HERE, before the disposals, as the
+            // mint above does (`return o;` where `o` reads a field of a holder
+            // this edge disposes).
+            llvm::AllocaInst* asyncObjectResultTookSlot = nullptr;
+            const AsyncResultRef asyncObjectResultRef =
+                chainedReturn
+                    ? AsyncResultRef::None
+                    : emitAsyncObjectResultTake(v, rs->value.get(),
+                                                &asyncObjectResultTookSlot);
+            // #9543 lane D (§28.3 *Exception-path discharge*, v0.361): a
+            // reference THIS edge took for the result (the mint above for an
+            // operand the lane gives back, or the take) belongs to a result
+            // that is not delivered yet. A cleanup below that throws (a
+            // destructor) leaves the edge for good, so its unwind edges drop
+            // that reference on the way out; the normal edge goes on to hand
+            // it to the task. As closureArgUnwindCleanup: installed only
+            // across the disposals, the enclosing unwind captured first.
+            llvm::BasicBlock* const savedResultRefUnwind = unwindTarget_;
+            const bool resultRefMintedHere =
+                asyncObjectResultTakesFnval() &&
+                asyncFnResultRef == AsyncResultRef::Existing &&
+                (asyncFnResultPinnedSlot ||
+                 isCountedFnFieldRead(rs->value.get()));
+            if (resultRefMintedHere ||
+                asyncObjectResultRef == AsyncResultRef::Added) {
+                llvm::BasicBlock* savedInsert = builder_.GetInsertBlock();
+                llvm::BasicBlock* enclosingUnwind = unwindBB();
+                auto* cleanupBB = llvm::BasicBlock::Create(
+                    llvm_, "fnvalres.throw.cleanup", currentFn_);
+                builder_.SetInsertPoint(cleanupBB);
+                // A pinned local: only the value the run-time test found to
+                // be the pinned one (its slot holds that, or null).
+                llvm::AllocaInst* const pinnedTook =
+                    resultRefMintedHere ? asyncFnResultPinnedSlot
+                                        : asyncObjectResultTookSlot;
+                if (pinnedTook)
+                    emitClosureRelease(builder_.CreateLoad(  // null-safe
+                        ptrTy(), pinnedTook, "fnvalres.tookv.unwind"));
+                else if (resultRefMintedHere)
+                    emitClosureRelease(v);  // the mint's own retain
+                else
+                    emitObjectSlotFnvalOp(v, /*retain=*/false);
+                builder_.CreateBr(enclosingUnwind);
+                if (savedInsert) builder_.SetInsertPoint(savedInsert);
+                unwindTarget_ = cleanupBB;
             }
             // fix #6052: `v` already holds the result; see asyncKind1LocalSlot.
             // No enclosing finally: dispose all live scopes, then complete.
@@ -4875,6 +5015,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             } else {
                 emitAllDisposals();
             }
+            unwindTarget_ = savedResultRefUnwind;
             // fix #3129 / §30.5 Pattern A: hoist the §30.5 kind 1 / kind 2 decision
             // out of the *no enclosing finally* branch into a helper called from
             // BOTH the direct branch and lowerTry's mode-5 dispatch, so a Pattern A
@@ -4899,7 +5040,19 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // (bz_task_await_sync). Before bz_task_complete, as above. Only
             // this direct edge: a `return` routed through a `finally` attaches
             // nothing and the function value stays kept.
-            if (borrowedReturn && !chainedReturn && rs->value &&
+            // #9543 lane D: with the `Task<Object>` result paired, the give-
+            // back below covers this handover too (the take reads the
+            // transfer and retains nothing).
+            if (asyncObjectResultTakesFnval()) {
+                if (asyncFnResultRef != AsyncResultRef::None)
+                    emitAsyncObjectResultGiveBack(v, /*knownFnval=*/true,
+                                                  asyncFnResultRef,
+                                                  asyncFnResultPinnedSlot);
+                else
+                    emitAsyncObjectResultGiveBack(
+                        v, /*knownFnval=*/false, asyncObjectResultRef,
+                        asyncObjectResultTookSlot);
+            } else if (borrowedReturn && !chainedReturn && rs->value &&
                 objectReclaimThunk_ &&
                 asyncPatternAResultDisposer_ == objectReclaimThunk_ &&
                 asyncReturnTransfersClosureLocal(rs->value.get())) {

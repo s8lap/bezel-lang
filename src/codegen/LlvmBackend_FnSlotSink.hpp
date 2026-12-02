@@ -154,10 +154,17 @@ constexpr bool isFnSlotSinkPaired(FnSlotSink k) {
     case FnSlotSink::StackElement:
     case FnSlotSink::LinkedListElement:
     case FnSlotSink::ObjectSlot:
-    case FnSlotSink::TaskResult:
     case FnSlotSink::RecordField:
     case FnSlotSink::ChoicePayload:
         return false;
+    // #9543 lane D (§28.9 / §30.5, v0.361): the `Task<Object>` result holds a
+    // reference of its own wherever the async `return` can prove the value
+    // alive (`emitAsyncObjectResultTake`) and gives it back at the task's
+    // teardown (`emitAsyncObjectResultGiveBack`). A reader never lives on that
+    // reference: it takes its own (`sharedObjectAwaitReadSlot`) or disowns the
+    // read. `asyncObjectResultTakesFnval` asks this row.
+    case FnSlotSink::TaskResult:
+        return true;
     }
     return false;
 }

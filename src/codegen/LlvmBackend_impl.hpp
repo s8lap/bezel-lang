@@ -2480,6 +2480,25 @@ private:
     // read. Handles, not raw pointers: a later fixup may erase either
     // instruction (see PendingHolderRead above).
     bool pendingObjectAwaitRead_ = false;
+    // #9543 lane D (§28.9 / §30.5, v0.361): the SHARING read of a
+    // `Task<Object>` result. With the result PAIRED (`FnSlotSink::TaskResult`)
+    // the task holds its own reference to a function-value result until its
+    // teardown, and a reader never lives on that reference: `var o := await
+    // <task>` whose every use keeps nothing (`collectSharedObjectAwaitReads`)
+    // takes a reference of its own at the read and releases it at `o`'s scope
+    // end; every other read keeps the disowning default above. The set holds
+    // the `await` nodes of the proved declarations, the map the hidden slot
+    // of the read being lowered (`sharedObjectAwaitReadSlot`, consumed by
+    // `armSharedObjectAwaitPin` at the declaration).
+    std::unordered_set<const ast::UnaryExpr*> sharedObjectAwaitReads_;
+    std::unordered_map<const ast::UnaryExpr*, llvm::AllocaInst*>
+        sharedObjectAwaitSlots_;
+    llvm::AllocaInst* pendingObjectAwaitShareSlot_ = nullptr;
+    void collectSharedObjectAwaitReads(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body);
+    llvm::AllocaInst* sharedObjectAwaitReadSlot(const ast::UnaryExpr& un);
+    void armSharedObjectAwaitPin(const ast::Node* declNode,
+                                 const ast::Expr* init);
     std::vector<std::pair<llvm::WeakTrackingVH, llvm::WeakTrackingVH>>
         objectAwaitResultReads_;
     void retargetUnobservedObjectAwaitReads();
@@ -17585,12 +17604,15 @@ private:
     // on the reference the slot holds.
     //   * A slot that holds the function value at its FUNCTION type holds the
     //     cell base: `functionElementReleaseThunk` (`bz_closure_release`).
-    //   * An `Object`-typed slot (`FnSlotSink::ObjectSlot`, and the
-    //     `Task<Object>` result `FnSlotSink::TaskResult`) holds the cell's
+    //   * An `Object`-typed slot (`FnSlotSink::ObjectSlot`) holds the cell's
     //     OBJECT VIEW (§3.1: a function value reaches `Object` with no box),
     //     and its occupant may be any `Object`: `bz_obj_fnval_release`
     //     releases a function-value occupant and leaves every other occupant
     //     alone.
+    //   * The `Task<Object>` result (`FnSlotSink::TaskResult`) is such a slot,
+    //     released by the task's own `bz_task_fnval_result_release` (the same
+    //     occupant test), which the runtime's disowning read recognises by
+    //     identity.
     //   * `FnSlotSink::None` has no give-back (null).
     // A thunk is returned whether or not the kind is paired: the caller asks
     // `isFnSlotPaired` first, and no IR is emitted until a thunk is used.
@@ -25927,6 +25949,56 @@ private:
     // collectClosureReleaseEligible walk of the declaring body.
     std::unordered_set<const void*> closureObjectReturnTransfer_;
     bool asyncReturnTransfersClosureLocal(const ast::Expr* valueExpr) const;
+    // #9543 lane D (§28.9 / §30.5, v0.361): is the body being lowered an
+    // `async` body whose result is a `Task<Object>` (`Object` or `Object?`)
+    // and is the `Task<Object>` result sink PAIRED
+    // (`isFnSlotSinkPaired(FnSlotSink::TaskResult)`)? Then the result holds a
+    // reference of its own to a function value it returns wherever that value
+    // is alive by construction at the `return` (`emitAsyncObjectResultTake`),
+    // and the task gives it back at its teardown.
+    bool asyncObjectResultTakesFnval() const;
+    // #9543 lane D: which reference to a returned function value the result
+    // holds. `Existing`: one the result has always kept and never released
+    // (the operand's own +1; the `return` edge's mint) - a reader may have
+    // counted on it for ever, so a read that may keep the value disowns its
+    // release. `Added`: a new one, taken on top of a counted holder's - its
+    // release at teardown restores the count the body found, and no read
+    // disowns it. `None`: the result borrows, as before.
+    enum class AsyncResultRef { None, Existing, Added };
+    // #9543 lane D: is `e` a read `h.f` of a function-typed instance field of
+    // a class, through a named holder? The field's slot is counted, so the
+    // value read is alive at the read.
+    bool isCountedFnFieldRead(const ast::Expr* e) const;
+    // #9543 lane D: the RETURN PIN of `var o: Object := h.f;` in an async
+    // `Task<Object>` body that returns `o` (`asyncObjectReturnedLocals_`,
+    // collected with the sharing reads): a reference taken at the bind, where
+    // the field read proves the value alive, kept in a hidden slot
+    // (`asyncObjectReturnPins_`) and released at the local's scope end. It
+    // is what makes the value alive at `return o;` whatever became of the
+    // holder in between.
+    std::unordered_set<const ast::LocalDecl*> asyncObjectReturnedLocals_;
+    std::unordered_map<const ast::LocalDecl*, llvm::AllocaInst*>
+        asyncObjectReturnPins_;
+    void armAsyncObjectReturnPin(const ast::Node* declNode,
+                                 const ast::Type* declType,
+                                 const ast::Expr* init, llvm::Value* v);
+    // #9543 lane D: the TAKE half at an async `Task<Object>` `return` whose
+    // operand `valueExpr` (lowered to `v`) is `Object`-typed. Runs before the
+    // return edge's disposals. Says which reference the result now holds; for
+    // a pinned local the answer is `Added` and `*takenSlot` holds, at run
+    // time, the value taken or null.
+    AsyncResultRef emitAsyncObjectResultTake(llvm::Value* v,
+                                             const ast::Expr* valueExpr,
+                                             llvm::AllocaInst** takenSlot);
+    // #9543 lane D: the GIVE-BACK half: attach the release of the reference
+    // `how` names to the outer task iff the value is a function value
+    // (`knownFnval`: non-null suffices; otherwise its run-time occupant is
+    // tested; with `takenSlot`, the value is what that slot holds). Every
+    // other occupant leaves the task's disposer exactly as before. Before
+    // `emitAsyncComplete`.
+    void emitAsyncObjectResultGiveBack(llvm::Value* v, bool knownFnval,
+                                       AsyncResultRef how,
+                                       llvm::AllocaInst* takenSlot = nullptr);
     // fix #4434 (§27.5 / §28.9, v0.298): closure-typed locals whose slot is
     // captured by a downstream lambda (the slot lives in `cellVars_` — a heap
     // cell, not a bare ptr). The envdtor's release is the sole owner of the

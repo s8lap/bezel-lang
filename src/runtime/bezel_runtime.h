@@ -1192,6 +1192,19 @@ void* bz_task_await_sync_unobserved(void* task);
 // unless a read disowned it first. Not a function value: left alone.
 void bz_task_fnval_result_release(void* obj);
 
+// #9543 lane D (§28.9 / §30.5, v0.361): the same release, for a reference the
+// task took for itself on top of a counted holder's. No read disowns it.
+void bz_task_fnval_result_release_own(void* obj);
+
+// #9543 lane D (§28.9 / §30.5, v0.361): the reader's OWN reference to a
+// function-value result. Call on a settled task after
+// bz_task_await_sync_unobserved. If the task will release a function-value
+// result at its teardown, the value is retained and returned (the caller owes
+// one bz_closure_release, whenever it likes: before or after the task dies).
+// Otherwise the read is disowned exactly as bz_task_await_sync disowns it,
+// and null is returned.
+void* bz_task_share_fnval_result(void* task);
+
 // Retrieve the error message (valid after bz_task_is_error returns true).
 const char* bz_task_error(void* task);
 

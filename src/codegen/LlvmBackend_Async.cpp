@@ -848,6 +848,334 @@ bool Emitter::asyncObjectResultNotProvablyOwned(const ast::Expr* valueExpr,
 }
 
 
+// #9543 lane D (§28.9 / §30.5, v0.361): the `Task<Object>` result as a
+// PAIRED function-value slot (`FnSlotSink::TaskResult`, census S30). §30.5
+// Pattern A: "the task owns any class-typed result it produces" and every
+// awaiter borrows it; under the uniform protocol a slot that holds a function
+// value holds a reference of its own. So the async `return` leaves the result
+// one wherever the value is alive by construction at that point
+// (`emitAsyncObjectResultTake`) and the task's teardown gives it back
+// (`emitAsyncObjectResultGiveBack`). Any other `return` is untouched: the
+// result borrows, as it always did. Read in the lowering of the body, with
+// its `asyncResumeFn_` current and its result type and disposer set.
+bool Emitter::asyncObjectResultTakesFnval() const {
+    if (!isFnSlotSinkPaired(FnSlotSink::TaskResult)) return false;
+    if (!asyncResumeFn_ || currentFn_ != asyncResumeFn_) return false;
+    if (!objectReclaimThunk_ ||
+        asyncPatternAResultDisposer_ != objectReclaimThunk_)
+        return false;
+    return isPlainObjectRef(resolveTypeParamRef(asyncResultSemaType_));
+}
+
+// #9543 lane D: is `e` a read of a FUNCTION-typed field of a class instance?
+// Such a field holds a counted reference of its own (its store retains, a
+// displacement and the holder's disposal release), so the value it yields is
+// live at the read. Nothing weaker is asked: an `Object`-typed field, a
+// property, a record's field or a local may hold a value nothing keeps (the
+// unpaired sinks of the census).
+bool Emitter::isCountedFnFieldRead(const ast::Expr* e) const {
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
+    // The holder is a NAME (a local, a parameter): a temporary holder is
+    // reclaimed with the expression, before anything here could retain.
+    if (!ma || !ma->target ||
+        !dynamic_cast<const ast::IdentifierExpr*>(ma->target.get()))
+        return false;
+    auto* fs = dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*ma));
+    if (!fs || fs->posParam || isStaticField(fs)) return false;
+    auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+    const sema::TypeRef* dt =
+        (fd && fd->type) ? ctx_.resolvedType(*fd->type) : nullptr;
+    if (!dt || dt->kind != sema::TypeRef::Kind::Function || dt->nullable)
+        return false;
+    const sema::TypeRef* ft = ctx_.exprType(*ma);
+    if (!ft || ft->kind != sema::TypeRef::Kind::Function || ft->nullable)
+        return false;
+    const sema::TypeRef* ht = ctx_.exprType(*ma->target);
+    return ht && !ht->nullable && ht->kind == sema::TypeRef::Kind::Named &&
+           ht->declaration &&
+           ht->declaration->kind == ast::TypeDeclKind::Class;
+}
+
+// #9543 lane D: the RETURN PIN. `var o: Object := h.cb;` in an async
+// `Task<Object>` body that returns `o`: the local takes a reference of its
+// own to the function value at the bind, where the field read proves it live
+// (`isCountedFnFieldRead`), keeps it in a hidden slot (frame-backed: it is held
+// across the body's suspensions) and releases it at the local's scope end, on
+// every exit. The pair is balanced whatever the body does in between, so
+// nothing has to be proved about the holder (`h.Dispose()`, a displaced field,
+// an inner scope ending) for the value to be live at the `return`.
+void Emitter::armAsyncObjectReturnPin(const ast::Node* declNode,
+                                      const ast::Type* declType,
+                                      const ast::Expr* init, llvm::Value* v) {
+    // LOCALDECL-ONLY: a §21.1 `const` local is not admitted; it takes no pin and its `return` takes nothing, as before (never a release under a holder)
+    auto* ld = dynamic_cast<const ast::LocalDecl*>(declNode);
+    if (!ld || !init || !v || !v->getType()->isPointerTy()) return;
+    if (!asyncObjectReturnedLocals_.count(ld)) return;
+    if (ld->isUsing || ld->isBindAtomClause) return;
+    if (!asyncObjectResultTakesFnval() || emittingDisposerBody_ ||
+        disposeStack_.empty())
+        return;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || terminatorOrNull(bb)) return;
+    const sema::TypeRef* ty = declType ? ctx_.resolvedType(*declType)
+                                       : ctx_.exprType(*init);
+    if (!isPlainObjectRef(resolveTypeParamRef(ty))) return;
+    const ast::Expr* x = init;
+    for (;;) {
+        if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(x)) {
+            x = p->operand.get();
+            continue;
+        }
+        if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(x))
+            if (tt->op == "as" && tt->operand) {
+                x = tt->operand.get();
+                continue;
+            }
+        break;
+    }
+    if (!isCountedFnFieldRead(x)) return;
+    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(pin);
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), pin);
+    // The local holds the cell's object view; anything else (null) pins
+    // nothing, and the `return` then takes nothing.
+    auto* doBB = llvm::BasicBlock::Create(llvm_, "fnvalpin.do", currentFn_);
+    auto* contBB = llvm::BasicBlock::Create(llvm_, "fnvalpin.cont", currentFn_);
+    auto* fnvalFn = declareC("bz_obj_is_fnval", i32(), {ptrTy()});
+    llvm::Value* isFnval = builder_.CreateCall(fnvalFn, {v}, "fnvalpin.isfnval");
+    builder_.CreateCondBr(builder_.CreateICmpNE(isFnval, builder_.getInt32(0)),
+                          doBB, contBB);
+    builder_.SetInsertPoint(doBB);
+    emitClosureRetain(v);
+    builder_.CreateStore(v, pin);
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(contBB);
+    asyncObjectReturnPins_[ld] = pin;
+    Disposal d{pin, nullptr};
+    d.objectFnvalRelease = true;
+    disposeStack_.back().push_back(d);
+}
+
+// #9543 lane D: the TAKE half for an operand that is NOT function-typed (an
+// `Object` / `Object?` value; a function-typed operand reaches the result on
+// the `return` edge's own closure mint). The result holds a reference only
+// where the value is LIVE BY CONSTRUCTION at the `return`, and the answer
+// says which reference it is (`AsyncResultRef`):
+//   Existing - one the result has always kept: the operand carries the one
+//     reference there is. A +1 closure producer (`return (lambda() => 1) as
+//     Object;`) and the #8743 handover of a local's reference
+//     (`asyncReturnTransfersClosureLocal`). Nothing is retained.
+//   Added - a NEW reference of the result's own, on top of the one a counted
+//     holder has (until now the result merely borrowed the holder's): a read
+//     of a counted field (`return h.cb as Object;`), or a PINNED local
+//     (`armAsyncObjectReturnPin`) iff the value returned IS the pinned one
+//     (the local may have been rebound since) - a run-time test whose outcome
+//     is left in `*takenSlot` (the value taken, or null) for the give-back.
+//   None - every other operand, left as before: a call or an `await`, a
+//     parameter, an unpinned local, an `Object`-typed field. What such an
+//     operand holds may be a value nothing keeps any more (a holder disposed
+//     since the bind, an unpaired `Object` slot), and no reference can be
+//     taken to that.
+Emitter::AsyncResultRef Emitter::emitAsyncObjectResultTake(
+        llvm::Value* v, const ast::Expr* valueExpr,
+        llvm::AllocaInst** takenSlot) {
+    using R = AsyncResultRef;
+    if (takenSlot) *takenSlot = nullptr;
+    if (!v || !valueExpr || !v->getType()->isPointerTy() ||
+        !asyncObjectResultTakesFnval())
+        return R::None;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || terminatorOrNull(bb)) return R::None;
+    const sema::TypeRef* ty = resolveTypeParamRef(ctx_.exprType(*valueExpr));
+    if (!isPlainObjectRef(ty)) return R::None;
+    const ast::Expr* x = valueExpr;
+    for (;;) {
+        if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(x)) {
+            x = p->operand.get();
+            continue;
+        }
+        if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(x))
+            if (tt->op == "as" && tt->operand) {
+                x = tt->operand.get();
+                continue;
+            }
+        break;
+    }
+    if (!x) return R::None;
+    if (isPlusOneClosureProducer(x)) return R::Existing;
+    if (asyncReturnTransfersClosureLocal(valueExpr)) return R::Existing;
+    // A new reference is taken only on the edge that goes straight on to
+    // complete the task (the caller passes `takenSlot`). A `return` routed
+    // through a `finally` may never deliver its result (the `finally` can
+    // throw), and a reference added there would have no one to give it back.
+    if (!takenSlot) return R::None;
+    if (isCountedFnFieldRead(x)) {
+        emitObjectSlotFnvalOp(v, /*retain=*/true);
+        return R::Added;
+    }
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(x);
+    if (!id) return R::None;
+    auto* ls = dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    // LOCALDECL-ONLY: only a `var` local is ever pinned (armAsyncObjectReturnPin); a §21.1 `const` operand takes nothing, as before
+    auto* ld = ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl) : nullptr;
+    auto it = ld ? asyncObjectReturnPins_.find(ld) : asyncObjectReturnPins_.end();
+    if (it == asyncObjectReturnPins_.end() || !it->second ||
+        it->second->getFunction() != currentFn_)
+        return R::None;
+    llvm::AllocaInst* taken = entryAllocaNullPtr();
+    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(taken);
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), taken);
+    llvm::Value* pinned =
+        builder_.CreateLoad(ptrTy(), it->second, "fnvalres.pinned");
+    llvm::Value* same = builder_.CreateAnd(
+        builder_.CreateIsNotNull(pinned, "fnvalres.haspin"),
+        builder_.CreateICmpEQ(v, pinned, "fnvalres.ispinned"));
+    auto* takeBB = llvm::BasicBlock::Create(llvm_, "fnvalres.take", currentFn_);
+    auto* contBB =
+        llvm::BasicBlock::Create(llvm_, "fnvalres.taken", currentFn_);
+    builder_.CreateCondBr(same, takeBB, contBB);
+    builder_.SetInsertPoint(takeBB);
+    emitClosureRetain(v);
+    builder_.CreateStore(v, taken);
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(contBB);
+    *takenSlot = taken;
+    return R::Added;
+}
+
+// #9543 lane D: the GIVE-BACK half. Attaches the release of the result's
+// reference to the outer task iff the returned value is a function value:
+// always, for a non-null `knownFnval` operand; otherwise iff its run-time
+// occupant is one (null, then `string`, then `bz_obj_is_fnval`, as
+// `emitObjectSlotFnvalOp`). Every other occupant leaves the task's disposer as
+// the §30.5 decision left it. Which release depends on the reference:
+//   Existing - the TaskResult sink's thunk (`fnSlotReleaseThunk`, the #8743
+//     `bz_task_fnval_result_release`). Until now this reference was never
+//     released, so a reader could keep the pointer for ever; a read that may
+//     keep it therefore still DISOWNS the release, as before (the same
+//     bounded leak), and only a read that keeps nothing lets it run.
+//   Added - `bz_task_fnval_result_release_own`, which no read disowns. The
+//     reference is one the task took on top of the holder's, so giving it
+//     back at teardown restores exactly the count the body found, whatever a
+//     reader did with the pointer in between: the value is alive wherever it
+//     was alive before, and through the task's lifetime besides.
+// Emitted before `emitAsyncComplete` (bz_task_complete may let a racing
+// thread free the outer task).
+void Emitter::emitAsyncObjectResultGiveBack(llvm::Value* v, bool knownFnval,
+                                            AsyncResultRef how,
+                                            llvm::AllocaInst* takenSlot) {
+    if (how == AsyncResultRef::None) return;
+    if (!v || !v->getType()->isPointerTy() || !asyncObjectResultTakesFnval())
+        return;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || terminatorOrNull(bb)) return;
+    if (takenSlot) {  // a pinned local: what the take took, or null
+        v = builder_.CreateLoad(ptrTy(), takenSlot, "fnvalres.tookv");
+        knownFnval = true;
+    }
+    auto mk = [&](const char* n) {
+        return llvm::BasicBlock::Create(llvm_, n, currentFn_);
+    };
+    auto* nonNullBB = mk("fnvalres.nonnull");
+    auto* setBB = mk("fnvalres.set");
+    auto* contBB = mk("fnvalres.cont");
+    builder_.CreateCondBr(builder_.CreateIsNotNull(v, "fnvalres.notnull"),
+                          nonNullBB, contBB);
+    builder_.SetInsertPoint(nonNullBB);
+    if (knownFnval) {
+        builder_.CreateBr(setBB);
+    } else {
+        auto* isStrFn =
+            declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+        llvm::Value* isStr = builder_.CreateCall(
+            isStrFn, {v, vtableTablePtr()}, "fnvalres.isstr");
+        auto* vtBB = mk("fnvalres.vt");
+        builder_.CreateCondBr(
+            builder_.CreateICmpNE(isStr, builder_.getInt32(0)), contBB, vtBB);
+        builder_.SetInsertPoint(vtBB);
+        auto* fnvalFn = declareC("bz_obj_is_fnval", i32(), {ptrTy()});
+        llvm::Value* isFnval =
+            builder_.CreateCall(fnvalFn, {v}, "fnvalres.isfnval");
+        builder_.CreateCondBr(
+            builder_.CreateICmpNE(isFnval, builder_.getInt32(0)), setBB,
+            contBB);
+    }
+    builder_.SetInsertPoint(setBB);
+    llvm::Value* otField = builder_.CreateStructGEP(
+        smStateStruct_, smSelf_, asyncOuterTaskField_);
+    llvm::Value* outerTask =
+        builder_.CreateLoad(ptrTy(), otField, "fnvalres.outer");
+    auto* setDisposerFn =
+        declareC("bz_task_set_result_disposer", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy(), ptrTy()});
+    llvm::Value* release =
+        how == AsyncResultRef::Added
+            ? static_cast<llvm::Value*>(
+                  declareC("bz_task_fnval_result_release_own",
+                           llvm::Type::getVoidTy(llvm_), {ptrTy()}))
+            : fnSlotReleaseThunk(FnSlotSink::TaskResult);
+    builder_.CreateCall(setDisposerFn, {outerTask, release});
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(contBB);
+}
+
+
+// #9543 lane D (§28.9 / §30.5, v0.361): the READER's own reference. §30.5
+// Pattern A: "every awaiter receives a borrow" of a result the task owns, and
+// §28.2 keeps an explicit `Dispose()` of the borrowed-from task permitted
+// while that borrow lives; §28.9 makes the function value itself runtime-
+// managed. So a reader never lives on the TASK's reference to a function-value
+// result: the task can be disposed while the reader still holds the value, by
+// this frame (`tk.Dispose()`), by an enclosing one (an async lambda over a
+// captured task local) or by whoever else can reach the task (an alias, a
+// field, a collection). A reader either
+//   * SHARES: `var o := await <task>` whose every use is an inspection or the
+//     operand of a callee cast (`collectSharedObjectAwaitReads`). The read
+//     takes a reference of the reader's own (`bz_task_share_fnval_result`),
+//     keeps it in a hidden slot, and releases it at the local's scope end, on
+//     the normal and the unwind exit alike. The task keeps and releases its
+//     own, so neither order of the two releases matters; or
+//   * DISOWNS, as before (`bz_task_await_sync`): the task's reference is left
+//     to whatever the reader hands the value to (the bounded leak, never a
+//     release under a holder).
+// This is the SHARING read's slot: a hidden entry slot, frame-backed in a
+// state machine (the reference is held across the body's later suspensions).
+// Null until the read stores into it; `bz_task_share_fnval_result` stores null
+// when the task holds no reference to share.
+llvm::AllocaInst* Emitter::sharedObjectAwaitReadSlot(const ast::UnaryExpr& un) {
+    if (!isFnSlotSinkPaired(FnSlotSink::TaskResult)) return nullptr;
+    if (!sharedObjectAwaitReads_.count(&un)) return nullptr;
+    if (!currentFn_ || emittingDisposerBody_) return nullptr;
+    llvm::AllocaInst* slot = entryAllocaNullPtr();
+    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    sharedObjectAwaitSlots_[&un] = slot;
+    return slot;
+}
+
+// #9543 lane D: the scope-end release of the sharing read's reference (see
+// `sharedObjectAwaitReadSlot`), registered where `var <ld> := await <task>`
+// declares the local, so it runs with the local's scope on every exit. A slot
+// the read left null releases nothing.
+void Emitter::armSharedObjectAwaitPin(const ast::Node* declNode,
+                                      const ast::Expr* init) {
+    if (sharedObjectAwaitSlots_.empty() || !declNode || !init) return;
+    const auto* un = dynamic_cast<const ast::UnaryExpr*>(init);
+    if (!un) return;
+    auto it = sharedObjectAwaitSlots_.find(un);
+    if (it == sharedObjectAwaitSlots_.end()) return;
+    llvm::AllocaInst* slot = it->second;
+    sharedObjectAwaitSlots_.erase(it);
+    // A slot of another function (the node lowered again elsewhere), or no
+    // scope to register in: the reference stays unreleased (a bounded leak).
+    if (!slot || disposeStack_.empty() || !currentFn_ ||
+        slot->getFunction() != currentFn_)
+        return;
+    Disposal d{slot, nullptr};
+    d.objectFnvalRelease = true;
+    disposeStack_.back().push_back(d);
+}
+
+
 // fix #3096 / §30.5 "Pattern A result slots are of three kinds", kind 2 —
 // *Chaining from a scope-bound source* (v0.252). Returns the `LocalDecl` of the
 // task local a `return await <operand>` chains FROM, when this async body OWNS
@@ -5642,6 +5970,15 @@ llvm::Value* Emitter::lowerAwait(const ast::UnaryExpr& un) {
     // reference to; record its read (see objectAwaitResultReads_).
     pendingObjectAwaitRead_ =
         !resultBoxedTy && isPlainObjectRef(ctx_.exprType(un));
+    // #9543 lane D: a SHARING read (see sharedObjectAwaitReadSlot). Whether
+    // the task is freed right after the read (an anonymous producer), at the
+    // K8 boundary or at a local's scope end makes no difference: the reader's
+    // reference is its own.
+    pendingObjectAwaitShareSlot_ =
+        (pendingObjectAwaitRead_ && !takeResultAfter && resultTy &&
+         resultTy->isPointerTy())
+            ? sharedObjectAwaitReadSlot(un)
+            : nullptr;
     return emitAwaitSuspend(task, resultTy, freeTaskAfter, takeResultAfter,
                             markSpentAfter, deferTaskFree, freeOnFault,
                             /*onFault=*/{}, deferToScopeOnly, drainChainOnTake,
@@ -5672,6 +6009,10 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     // fix #8743: read and reset before anything else can lower an await.
     const bool recordObjectRead = pendingObjectAwaitRead_;
     pendingObjectAwaitRead_ = false;
+    // #9543 lane D: see sharedObjectAwaitReadSlot.
+    llvm::AllocaInst* const shareSlot =
+        recordObjectRead ? pendingObjectAwaitShareSlot_ : nullptr;
+    pendingObjectAwaitShareSlot_ = nullptr;
     if (!task) return nullptr;
 
     // Store the awaited task into the frame's pending-task slot so the resumed
@@ -5964,7 +6305,13 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     // Read the result. bz_task_await_sync returns a pointer to the result buffer
     // (already-complete → returns immediately). For `await Task` (no value) the
     // result is unit; return a null placeholder.
-    auto* awaitFn = declareC("bz_task_await_sync", ptrTy(), {ptrTy()});
+    // #9543 lane D: a sharing read does not disown here; it takes the
+    // reader's own reference right after the load (below).
+    const bool sharingRead = shareSlot && resultTy && !resultBoxedTy;
+    auto* awaitFn = sharingRead
+                        ? declareC("bz_task_await_sync_unobserved", ptrTy(),
+                                   {ptrTy()})
+                        : declareC("bz_task_await_sync", ptrTy(), {ptrTy()});
     llvm::Value* result = nullptr;
     if (!resultTy) {
         // Drain to ensure completion ordering even with no value.
@@ -5989,10 +6336,22 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
         } else {
             result = builder_.CreateLoad(resultTy, resPtr, "await.result");
             // fix #8743 (§28.9 / §30.5, v0.359): see objectAwaitResultReads_.
-            if (recordObjectRead && resultTy->isPointerTy())
+            if (recordObjectRead && !sharingRead && resultTy->isPointerTy())
                 objectAwaitResultReads_.emplace_back(
                     llvm::WeakTrackingVH(resPtr),
                     llvm::WeakTrackingVH(result));
+            // #9543 lane D (§28.9 / §30.5, v0.361): the reader's own
+            // reference, taken before anything below can free the task
+            // (`freeTaskAfter`). The runtime retains iff the task itself
+            // holds a reference to a function-value result, and disowns the
+            // read otherwise (bz_task_share_fnval_result).
+            if (sharingRead) {
+                auto* shareFn = declareC("bz_task_share_fnval_result", ptrTy(),
+                                         {ptrTy()});
+                llvm::Value* own = builder_.CreateCall(
+                    shareFn, {awaitedTask}, "await.result.own");
+                builder_.CreateStore(own, shareSlot);
+            }
         }
         // The result is loaded BY VALUE into the await site before the task is
         // freed below, so the value (and the task's freed result buffer) do not

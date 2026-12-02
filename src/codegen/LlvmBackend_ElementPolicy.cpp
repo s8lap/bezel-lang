@@ -604,8 +604,17 @@ llvm::Function* Emitter::fnSlotReleaseThunk(FnSlotSink kind) {
     switch (kind) {
     case FnSlotSink::None:
         return nullptr;
+    // #9543 lane D (§28.9 / §30.5, v0.361): a `Task<Object>` result is an
+    // `Object` slot too, but its give-back is the TASK's own disposer
+    // `bz_task_fnval_result_release` (the same occupant test), never
+    // `bz_obj_fnval_release`: the runtime recognises that disposer BY IDENTITY
+    // (`bz_task_disown_fnval_result`), so a read that may keep the value
+    // (`bz_task_await_sync`) can still drop it. Any other thunk would be
+    // released at teardown under such a reader (heap-use-after-free).
+    case FnSlotSink::TaskResult:
+        return declareC("bz_task_fnval_result_release",
+                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
     case FnSlotSink::ObjectSlot:
-    case FnSlotSink::TaskResult:   // a `Task<Object>` result: an `Object` slot
         return declareC("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
                         {ptrTy()});
     case FnSlotSink::DictionaryValue:
