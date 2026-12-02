@@ -26843,6 +26843,70 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             }
                             if (ok) ctx_.setExprType(&ce, guidProbe);
                         }
+                        // The spelling of a type argument in the two
+                        // diagnostics below: `spellTypeRefForDiag` drops a
+                        // Named type's generic arguments, and `C<int>` versus
+                        // `C<string>` is exactly what #10109's refusal is
+                        // about.
+                        std::function<std::string(const TypeRef*)> mathSpellT =
+                            [&](const TypeRef* t) -> std::string {
+                            if (!t || t->kind != TypeRef::Kind::Named ||
+                                !t->declaration || t->genericArgs.empty())
+                                return spellTypeRefForDiag(t);
+                            std::string s(t->declaration->name);
+                            s += '<';
+                            for (std::size_t i = 0; i < t->genericArgs.size();
+                                 ++i) {
+                                if (i) s += ", ";
+                                s += mathSpellT(t->genericArgs[i]);
+                            }
+                            s += '>';
+                            if (t->nullable) s += '?';
+                            return s;
+                        };
+                        // fix #10109 (spec §14.2 *Interface conformance*
+                        // rule 1, §14.1 *Instantiation and its site*, stdlib
+                        // §2.2 / §2.8, v0.361): the INSTANTIATION question for
+                        // a class / record / enum operand. Every
+                        // `IComparable<X>` the operand's closure reaches is
+                        // re-expressed in the operand's OWN type arguments by
+                        // §12.9's `collectAncestorInstantiationsOf` (the walk
+                        // `classOrIfaceComparableAtInstance` reads), and the
+                        // witness serves the call only when the operand IS an
+                        // `X` at that instantiation: `X` is the operand's own
+                        // type, or an ancestor instantiation the operand
+                        // reaches (the #2782 shape, `class Node: IFoo` with
+                        // `IFoo: IComparable<IFoo>`). `C<int>` over `class
+                        // C<U>: IComparable<C<string>>` reaches no `C<string>`
+                        // and is refused. An empty walk (an imported symbol
+                        // with no parallel `baseTypeRefs`) keeps the NAME
+                        // answer, as the collection gate's twin does.
+                        auto mathOperandReachesItsWitness =
+                            [&](const TypeRef* opTy,
+                                TypeSymbol* icmpSym) -> bool {
+                            if (!icmpSym) return true;
+                            std::vector<TypeRef*> impls;
+                            collectAncestorInstantiationsOf(opTy, icmpSym,
+                                                            impls);
+                            if (impls.empty()) return true;
+                            for (TypeRef* impl : impls) {
+                                if (!impl || impl->genericArgs.size() != 1)
+                                    continue;
+                                const TypeRef* ga = impl->genericArgs[0];
+                                if (!ga) continue;
+                                if (typeRefEqual(ga, opTy)) return true;
+                                if (ga->kind != TypeRef::Kind::Named ||
+                                    !ga->declaration)
+                                    continue;
+                                std::vector<TypeRef*> ups;
+                                collectAncestorInstantiationsOf(
+                                    opTy, ga->declaration, ups);
+                                for (TypeRef* up : ups)
+                                    if (up && typeRefEqual(up, ga))
+                                        return true;
+                            }
+                            return false;
+                        };
                         if (auto* argTy = ctx_.exprType(*ce.args[0].value))
                             if (!timeProbe && !guidProbe &&
                                 argTy->kind == TypeRef::Kind::Named &&
@@ -26959,6 +27023,38 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                         "` requires an argument type that "
                                         "implements `IComparable<T>` (§14.2, "
                                         "stdlib §2.2)");
+                                } else if (argTy->declaration->kind !=
+                                               ast::TypeDeclKind::Interface &&
+                                           !mathOperandReachesItsWitness(
+                                               argTy, icomparable)) {
+                                    // fix #10109 (spec §14.2 *Interface
+                                    // conformance* rule 1, §14.1, stdlib
+                                    // §2.2 / §2.8, v0.361): the NAME test
+                                    // above asks only whether the closure
+                                    // reaches `IComparable` at SOME type
+                                    // argument. `class C<U>:
+                                    // IComparable<C<string>>` passes it at
+                                    // `C<int>`, and codegen then calls
+                                    // `CompareTo(other: C<string>)` with a
+                                    // `C<int>` operand — a read of the wrong
+                                    // type (SEGV). IComparable is invariant
+                                    // (stdlib §2.8), so the witness's type
+                                    // argument must be one the operand IS at
+                                    // its own instantiation.
+                                    const std::string tn =
+                                        mathSpellT(argTy);
+                                    ctx_.diagnostics().report(
+                                        Severity::Error, ce.span.begin,
+                                        "type argument `" + tn +
+                                        "` does not satisfy the constraint "
+                                        "`where T: IComparable<T>` — `Math." +
+                                        std::string(ma->member) +
+                                        "` requires `where T: IComparable<T>` "
+                                        "at `T = " + tn + "`, and `" + tn +
+                                        "` reaches `IComparable` only at "
+                                        "other type arguments — `IComparable` "
+                                        "is invariant (§14.2, §14.1, stdlib "
+                                        "§2.2, §2.8)");
                                 } else {
                                     ctx_.setExprType(&ce, argTy);
                                 }
