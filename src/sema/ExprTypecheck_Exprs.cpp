@@ -15904,7 +15904,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         const bool phase2Eligible2 = [&]() -> bool {
             if (!calleeMd2 || !calleeMs2 || calleeOwnGenericNames.empty())
                 return false;
-            if (!methodSubst.empty() || calleeMs2->extensionDecl) return false;
+            if (!methodSubst.empty()) return false;
             // fix #10114 (§14.5, v0.361): an explicit type-argument list on
             // ANY callee spelling forbids inference ("When a full explicit list
             // is supplied, no inference runs"). `methodSubst` now reads all
@@ -16056,6 +16056,23 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // was deferred to phase 2; reading a later argument's type
             // otherwise would read whatever an earlier visit left behind.
             const bool phase1Done = deferredLam2[pos];
+            // fix #10074 (§14.5 *Scope*, §26.5, v0.361): "Extension-block-level
+            // parameters are inferred from the receiver first; the resulting
+            // substitution is in force while the method-level parameters are
+            // inferred". The receiver's binding (`exprExtBinding`, §26.5
+            // rule 2) is substituted into every formal read below.
+            std::unordered_map<std::string_view, TypeRef*> extSubst2;
+            if (calleeMs2 && !calleeMs2->parent && calleeMs2->extensionDecl)
+                if (auto* maC2 = dynamic_cast<const ast::MemberAccessExpr*>(
+                        ce->callee.get()))
+                    if (const auto* bnd2 = ctx_.exprExtBinding(*maC2))
+                        for (const auto& [nm, ty] : *bnd2) extSubst2[nm] = ty;
+            auto formalOf2 = [&](const TypeRef* f) -> const TypeRef* {
+                return extSubst2.empty() || !f
+                           ? f : substituteReturnType(
+                                     const_cast<TypeRef*>(f), extSubst2);
+            };
+            pt = const_cast<TypeRef*>(formalOf2(pt));
             std::unordered_map<std::string_view, TypeRef*> inferred;
             std::unordered_set<std::string_view> codegenBound;
             bool narrowedNullableArg = false;
