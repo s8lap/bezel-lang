@@ -15742,6 +15742,64 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 }
             }
         }
+        // fix #10094 (§14.5, §27.3, v0.361): the call's EXPLICIT type
+        // arguments (§14.5 *Explicit lists are all-or-nothing*) BIND the
+        // callee's own type parameters at this call site, so the formal a
+        // lambda argument is checked against is the SUBSTITUTED one. The
+        // parser puts the list on the callee's MemberAccessExpr
+        // (`obj.M<int>(…)`), on its IdentifierExpr (`M<int>(…)` — A.7's
+        // `Identifier GenericArgs?` slot) or on its NullCondMemberExpr
+        // (`obj?.M<int>(…)`); `methodSubst` above reads only the FIRST of
+        // those, so the explicit list was DROPPED for the identifier
+        // spelling and the callee's own type parameter reached the lambda's
+        // target unsubstituted — an INFERENCE slot §27.3's returned-value
+        // check must not judge (#10085's exemption), even though the call
+        // BOUND it. This map is used for the RETURN slot only (the §27.3
+        // check); `methodSubst` keeps its own narrower reading, so the
+        // PARAMETER threading is unchanged.
+        std::unordered_map<std::string_view, TypeRef*> explicitArgSubst;
+        // §14.5 *Explicit lists are all-or-nothing*: "there are no partial
+        // lists" — a list that does not supply an argument for EVERY one of
+        // the callee's own type parameters is itself an error, so it binds
+        // nothing and the formal keeps its inference slot.
+        bool explicitArgListIsFull = false;
+        {
+            const std::vector<std::unique_ptr<ast::Type>>* callTypeArgs = nullptr;
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(ce->callee.get()))
+                callTypeArgs = &ma->typeArgs;
+            else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(ce->callee.get()))
+                callTypeArgs = &id->typeArgs;
+            else if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(ce->callee.get()))
+                callTypeArgs = &ncm->typeArgs;
+            if (callTypeArgs && !callTypeArgs->empty()) {
+                if (calleeMd2) {
+                    // calleeMd2->genericParams is std::vector<GenericParam>
+                    for (std::size_t i = 0; i < calleeMd2->genericParams.size() && i < callTypeArgs->size(); ++i) {
+                        if (callTypeArgs->at(i).get()) {
+                            TypeRef* tr = ctx_.resolvedType(*(*callTypeArgs)[i]);
+                            if (tr) explicitArgSubst[calleeMd2->genericParams[i].name] = tr;
+                        }
+                    }
+                } else if (calleeMs2) {
+                    // calleeMs2->genericParams is std::vector<Symbol*>
+                    for (std::size_t i = 0; i < calleeMs2->genericParams.size() && i < callTypeArgs->size(); ++i) {
+                        if (auto* gps = dynamic_cast<GenericParamSymbol*>(calleeMs2->genericParams[i])) {
+                            if (callTypeArgs->at(i).get()) {
+                                TypeRef* tr = ctx_.resolvedType(*(*callTypeArgs)[i]);
+                                if (tr) explicitArgSubst[gps->name] = tr;
+                            }
+                        }
+                    }
+                }
+            }
+            explicitArgListIsFull = !explicitArgSubst.empty();
+            for (const std::string_view nm : calleeOwnGenericNames) {
+                auto it = explicitArgSubst.find(nm);
+                if (it == explicitArgSubst.end() || !it->second ||
+                    it->second->kind == TypeRef::Kind::Error)
+                    explicitArgListIsFull = false;
+            }
+        }
         // fix-forward #5117 (gate 1 FAIL, §14.1/§14.2/§14.5, v0.307): a formal
         // parameter position that IS the method's own generic name DIRECTLY
         // (`(T) -> R`, #5066's exact shape) must bail regardless of
@@ -16827,6 +16885,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 std::vector<TypeRef*> savedLamParams = pendingLambdaParamTypes_;
                 TypeRef* savedLamTargetRet = pendingLambdaTargetReturn_;
                 bool savedLamTargetRetOwned = pendingLambdaTargetReturnOwned_;
+                bool savedLamTargetIsWritten = pendingLambdaTargetIsWritten_;
                 bool savedArgCtx = pendingLambdaArgContext_;
                 // fix #6107: the function type an explicit type argument gives
                 // this lambda argument's bare-`T` formal (set below).
@@ -17022,8 +17081,34 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                 // generic-inference path (untouched) still
                                 // resolves `U` from the call's explicit/
                                 // inferred type argument.
-                                if (!mentionsOwnGeneric(pt->funcReturn)) {
-                                    pendingLambdaTargetReturn_ = pt->funcReturn;
+                                // fix #10094 (§14.5, §27.3, v0.361): an
+                                // EXPLICIT type-argument call BOUNDS the
+                                // callee's own type parameter at this call
+                                // site (§14.5 *Explicit lists are
+                                // all-or-nothing*), so the slot the lambda
+                                // is checked against is the SUBSTITUTED one
+                                // — a type WRITTEN here, not the callee's
+                                // INFERENCE slot. `App<string>(lambda() => t)`
+                                // binds `V := string`, and the lambda's
+                                // returned value must satisfy `string` under
+                                // §5.1. An INFERRED call (`App(lambda() => t)`)
+                                // binds `V` FROM the lambda's own return type
+                                // and stays exempt (#10085's exemption), so
+                                // only the explicitly-bound slot is judged.
+                                TypeRef* lamTargetRetCall = pt->funcReturn;
+                                bool lamTargetCallIsBound = false;
+                                if (mentionsOwnGeneric(pt->funcReturn) &&
+                                    explicitArgListIsFull) {
+                                    TypeRef* bound =
+                                        substituteReturnType(pt->funcReturn,
+                                                            explicitArgSubst);
+                                    if (bound && !mentionsOwnGeneric(bound)) {
+                                        lamTargetRetCall = bound;
+                                        lamTargetCallIsBound = true;
+                                    }
+                                }
+                                if (!mentionsOwnGeneric(lamTargetRetCall)) {
+                                    pendingLambdaTargetReturn_ = lamTargetRetCall;
                                     // fix #6161 (§22.6): a formal of an
                                     // OVERLOADED callee is one candidate's,
                                     // not the resolution's pick.
@@ -17037,6 +17122,13 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                     // §28.8 transferring branch.
                                     pendingLambdaTargetReturnOwned_ =
                                         pt->funcReturnOwned;
+                                    // fix #10094: the explicitly-bound slot is
+                                    // a type WRITTEN at this call site, so a
+                                    // bare type parameter in it (the caller's
+                                    // own `T` in `App<T>(…)`) is a real target
+                                    // for §27.3's returned-value check.
+                                    pendingLambdaTargetIsWritten_ =
+                                        lamTargetCallIsBound;
                                 }
                                 if (!classSubst.empty() &&
                                     pendingLambdaTargetReturn_)
@@ -17304,6 +17396,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 pendingLambdaParamTypes_ = savedLamParams;
                 pendingLambdaTargetReturn_ = savedLamTargetRet;
                 pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
+                pendingLambdaTargetIsWritten_ = savedLamTargetIsWritten;
                 pendingLambdaTargetAmbiguous_ = false;
                 pendingLambdaArgContext_ = savedArgCtx;
             }
@@ -17925,6 +18018,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             std::vector<TypeRef*> savedLamParamsNew = pendingLambdaParamTypes_;
             TypeRef* savedLamTargetRetNew = pendingLambdaTargetReturn_;
             bool savedLamTargetRetOwnedNew = pendingLambdaTargetReturnOwned_;
+            bool savedLamTargetIsWrittenNew = pendingLambdaTargetIsWritten_;
             if (a.value &&
                 dynamic_cast<const ast::LambdaExpr*>(a.value.get())) {
                 pendingLambdaArgContext_ = true;
@@ -17974,6 +18068,11 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         // same class-level substitution as the params.
                         pendingLambdaTargetReturn_ = pt->funcReturn;
                         pendingLambdaTargetReturnOwned_ = pt->funcReturnOwned;
+                        // fix #10094: a constructor's formal is the CALLEE's
+                        // own slot — not a type written in the enclosing
+                        // scope — so it is not a §27.3 conversion target for a
+                        // bare type parameter (the inference-slot exemption).
+                        pendingLambdaTargetIsWritten_ = false;
                         // fix #6161 (§22.6): several constructors => the formal
                         // is one candidate's, not the resolution's pick.
                         pendingLambdaTargetAmbiguous_ = ctorOverloaded;
@@ -17994,6 +18093,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             pendingLambdaParamTypes_ = savedLamParamsNew;
             pendingLambdaTargetReturn_ = savedLamTargetRetNew;
             pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwnedNew;
+            pendingLambdaTargetIsWritten_ = savedLamTargetIsWrittenNew;
             pendingLambdaTargetAmbiguous_ = false;
             refOutArgTargetNode_ = savedRefOutNew;
             currentLiteralWideningHint_ = savedNewHint;
@@ -18301,6 +18401,17 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             currentReturnType_ &&
             currentReturnType_->kind == TypeRef::Kind::Function &&
             currentReturnType_->funcReturn == lamTargetRet;
+        // fix #10094 (§5.1, §14.2, §3.6 rule 2, §27.3, v0.361): is the
+        // threaded slot a type WRITTEN in the ENCLOSING scope — a typed
+        // local's / const local's / field's declared type, an assignment
+        // target's type, or a formal BOUND by the call's explicit type
+        // argument — rather than a callee's own unsubstituted type parameter
+        // (an INFERENCE slot, §14.5 phase 1)? Read before the lambda arm
+        // rebinds `currentReturnType_`, and consumed once so a nested lambda
+        // doesn't inherit it.
+        const bool lamTargetIsWrittenScopeSlot =
+            lamTargetIsEnclosingReturnSlot || pendingLambdaTargetIsWritten_;
+        pendingLambdaTargetIsWritten_ = false;
         // fix #1820 (§28.3 / §28.8): the OUTER function type's `owned`
         // marker, threaded alongside the inner slot because the slot itself
         // does not carry the marker. Consumed once so a nested lambda doesn't
@@ -19097,8 +19208,21 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // lambda() => t`), so the #8808 type-parameter arm in `checkAssignable`
         // sees `T` at `U`. A call's formal slot is NOT such a position: it may
         // be the callee's own unsubstituted parameter (an inference slot).
+        //
+        // fix #10094 (§5.1, §3.6 rule 2, §14.2, §27.3, v0.361): the same
+        // judgement applies to every target WRITTEN in the enclosing scope,
+        // not only to the enclosing method's declared return — a typed local's
+        // / const local's / field's declared type (`var f: () -> U :=
+        // lambda() => t;`), an assignment target's type, and a formal BOUND
+        // by the call's explicit type argument (`App<string>(lambda() => t)`).
+        // §5.1's reference conversions are a closed list with no `T` to `U`
+        // row, so a `T`-typed returned value at a `U`-typed written slot is
+        // the same error #10085 rejected at the method's return slot — and at
+        // a typed local it was SILENTLY ACCEPTED. A callee's own
+        // unsubstituted type parameter stays exempt: it is an INFERENCE slot
+        // (§14.5 phase 1), not a conversion target.
         const bool lamTargetIsScopeTypeParamReturn =
-            lamTargetIsEnclosingReturnSlot && lamTargetRet &&
+            lamTargetIsWrittenScopeSlot && lamTargetRet &&
             lamTargetRet->kind == TypeRef::Kind::Named &&
             !lamTargetRet->declaration && lamTargetRet->genericArgs.empty() &&
             currentScopeGenericParamNames().count(lamTargetRet->headName()) > 0;
@@ -19114,6 +19238,60 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                 retVal->span.begin,
                                 "lambda body's returned value", retVal);
             });
+        }
+        // fix #10094 (§27.3, §5.1, §3.6 rule 2, v0.361): a NESTED lambda's
+        // returned value is checked against the INNER function type. The outer
+        // lambda's target is `() -> R` — a function type — and the inner
+        // lambda IS the outer lambda's returned value, so the inner lambda's
+        // own returned value must satisfy `R` (§27.3 types a lambda's body
+        // against the target function type's return; §27.1.1's function-type
+        // conversion then compares the two return slots). The inner lambda
+        // had NO target of its own (the outer lambda's target is consumed by
+        // the outer arm), so nothing judged it: `() -> () -> U` at a `T`-typed
+        // value was SILENTLY ACCEPTED, and `() -> () -> string` at an `int`
+        // reached codegen as malformed IR ("Function return type does not
+        // match operand type of return inst!"). The inner target is judged
+        // only when the OUTER target is WRITTEN in the enclosing scope (a
+        // callee's INFERENCE slot is not a conversion target).
+        //
+        // The descent stops where the target's return slot is not itself a
+        // function type: that slot is the type the NESTED lambda's returned
+        // value must have, and §5.1 judges it (a function-typed slot is a
+        // §27.1.1 function-type conversion, not a §5.1 one, so it is
+        // descended into instead).
+        if (!hasAscription && !lam->isAsync && lamTargetIsWrittenScopeSlot &&
+            lamTargetRet && lamTargetRet->kind == TypeRef::Kind::Function &&
+            lamTargetRet->funcReturn && !lamTargetAmbiguous) {
+            TypeRef* nestedSlot = lamTargetRet;
+            const ast::LambdaExpr* nestedLam =
+                dynamic_cast<const ast::LambdaExpr*>(lam->exprBody.get());
+            while (nestedLam && nestedSlot &&
+                   nestedSlot->kind == TypeRef::Kind::Function &&
+                   nestedSlot->funcReturn) {
+                TypeRef* nestedWant = nestedSlot->funcReturn;
+                if (nestedWant->kind == TypeRef::Kind::Function) {
+                    // The nested lambda's returned value is ITSELF a function
+                    // value: the question is the §27.1.1 function-type
+                    // conversion, so descend one level.
+                    nestedSlot = nestedWant;
+                    nestedLam = dynamic_cast<const ast::LambdaExpr*>(
+                        nestedLam->exprBody.get());
+                    continue;
+                }
+                // The nested lambda's own ascription governs its body (and
+                // already judges it), and an async lambda's return slot is
+                // its task-family wrapper — neither is this target's slot.
+                if (!nestedLam->retType && !nestedLam->isAsync) {
+                    forEachLambdaReturnValue(*nestedLam,
+                        [&](const ast::Expr* retVal) {
+                        if (!retVal || !ctx_.exprType(*retVal)) return;
+                        checkAssignable(ctx_.exprType(*retVal), nestedWant,
+                                        retVal->span.begin,
+                                        "lambda body's returned value", retVal);
+                    });
+                }
+                break;
+            }
         }
         // fix #6643 (§27.3 *Which block-bodied lambdas return a value* /
         // *Return-type inference without a target* / *Admission at a

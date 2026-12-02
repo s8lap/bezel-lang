@@ -1458,6 +1458,19 @@ private:
     // overload resolution's pick), so the slot must not classify the lambda.
     bool pendingLambdaTargetAmbiguous_ = false;
 
+    // fix #10094 (§5.1, §14.2, §3.6 rule 2, §27.3, v0.361): true when the
+    // threaded target return slot is a type WRITTEN in the ENCLOSING scope —
+    // a typed local's / const local's / field's declared type, an assignment
+    // target's type, or a formal BOUND by the call's EXPLICIT type argument
+    // — and NOT a callee's own unsubstituted type parameter (an INFERENCE
+    // slot, §14.5 phase 1: `App(lambda() => t)` binds `V` FROM the lambda's
+    // own return type). A bare type parameter in a WRITTEN slot is a REAL
+    // target, so §27.3's returned-value check must judge the lambda's body
+    // against it (#10085 judged only the enclosing method's declared return
+    // slot); in an inference slot it must not (#8808's exemption). Cleared
+    // alongside pendingLambdaTargetReturn_.
+    bool pendingLambdaTargetIsWritten_ = false;
+
     // fix #9539 (§28.3 *Bare-type-parameter returns* / *Calls mint* clause 7,
     // v0.360): the lambdas whose §28.3 producer-row callee-side rule was
     // ALREADY IN FORCE at the lambda visit (`checkConcreteSlotLambdaBody`

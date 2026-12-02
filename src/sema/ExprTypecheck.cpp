@@ -28866,6 +28866,7 @@ void ExprTC::visitMember(const ast::Member& m) {
             // .bzl's `id` field). Saved/restored around the visit.
             TypeRef* savedLamTargetRet = pendingLambdaTargetReturn_;
             bool savedLamTargetRetOwned = pendingLambdaTargetReturnOwned_;
+            bool savedLamTargetIsWritten = pendingLambdaTargetIsWritten_;
             std::vector<TypeRef*> savedLamParams = pendingLambdaParamTypes_;
             if (fd->type &&
                 dynamic_cast<const ast::LambdaExpr*>(fd->initializer.get())) {
@@ -28873,6 +28874,12 @@ void ExprTC::visitMember(const ast::Member& m) {
                     if (fty->kind == TypeRef::Kind::Function) {
                         pendingLambdaTargetReturn_ = fty->funcReturn;
                         pendingLambdaTargetReturnOwned_ = fty->funcReturnOwned;
+                        // fix #10094 (§5.1, §14.2, §3.6 rule 2, §27.3,
+                        // v0.361): the field's OWN declared type — a type
+                        // WRITTEN in the enclosing scope — so a bare type
+                        // parameter in it is a real target for §27.3's
+                        // returned-value check.
+                        pendingLambdaTargetIsWritten_ = true;
                         if (!fty->funcParams.empty()) {
                             pendingLambdaParamTypes_.clear();
                             for (const auto& fp : fty->funcParams)
@@ -28884,6 +28891,7 @@ void ExprTC::visitMember(const ast::Member& m) {
             visitExpr(*fd->initializer);
             pendingLambdaTargetReturn_ = savedLamTargetRet;
             pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
+            pendingLambdaTargetIsWritten_ = savedLamTargetIsWritten;
             pendingLambdaParamTypes_ = savedLamParams;
             currentLiteralWideningHint_ = savedFieldHint;
             // §17.7 (#987, mirrors the LocalDecl fix #979): a typeless
@@ -30683,6 +30691,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         std::vector<TypeRef*> savedLamParams = pendingLambdaParamTypes_;
         TypeRef* savedLamTargetRet = pendingLambdaTargetReturn_;
         bool savedLamTargetRetOwned = pendingLambdaTargetReturnOwned_;
+        bool savedLamTargetIsWritten = pendingLambdaTargetIsWritten_;
         if (ld->type && ld->initializer) {
             if (dynamic_cast<const ast::LambdaExpr*>(ld->initializer.get())) {
                 if (auto* dt = ctx_.resolvedType(*ld->type)) {
@@ -30705,6 +30714,15 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                     // each `return` (a future slice), never unified by inference.
                     if (dt->kind == TypeRef::Kind::Function)
                         pendingLambdaTargetReturn_ = dt->funcReturn;
+                    // fix #10094 (§5.1, §14.2, §3.6 rule 2, §27.3, v0.361):
+                    // the slot above is the local's OWN declared type — a type
+                    // WRITTEN in the enclosing scope — so a bare type
+                    // parameter in it (`var f: () -> U := lambda() => t;`) is
+                    // a real target, not a callee's inference slot, and
+                    // §27.3's returned-value check must judge the lambda's
+                    // body against it.
+                    if (dt->kind == TypeRef::Kind::Function)
+                        pendingLambdaTargetIsWritten_ = true;
                     // fix #1820 (§28.3 / §28.8): the OUTER function type's
                     // `funcReturnOwned` flag — the `(…) -> owned T` keyword —
                     // travels separately from the inner slot because the slot
@@ -30752,6 +30770,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         pendingLambdaParamTypes_ = savedLamParams;
         pendingLambdaTargetReturn_ = savedLamTargetRet;
         pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
+        pendingLambdaTargetIsWritten_ = savedLamTargetIsWritten;
         currentLiteralWideningHint_ = savedHint;
         // fix #3835 / §17.13 "The anonymous owning binding `using var _`"
         // (v0.288, axiom A6): the anonymous `using var _ := expr;` (and
@@ -31346,6 +31365,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         std::vector<TypeRef*> savedLamParamsC = pendingLambdaParamTypes_;
         TypeRef* savedLamTargetRetC = pendingLambdaTargetReturn_;
         bool savedLamTargetRetOwnedC = pendingLambdaTargetReturnOwned_;
+        bool savedLamTargetIsWrittenC = pendingLambdaTargetIsWritten_;
         if (lc->type && lc->value &&
             dynamic_cast<const ast::LambdaExpr*>(lc->value.get())) {
             if (auto* dt = ctx_.resolvedType(*lc->type)) {
@@ -31356,6 +31376,12 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         dt->funcReturn->genericArgs.front();
                 if (dt->kind == TypeRef::Kind::Function)
                     pendingLambdaTargetReturn_ = dt->funcReturn;
+                // fix #10094 (§5.1, §14.2, §3.6 rule 2, §27.3, v0.361): the
+                // `const` twin of the `var` arm's written slot — the local's
+                // OWN declared type, so a bare type parameter in it is a real
+                // target for §27.3's returned-value check.
+                if (dt->kind == TypeRef::Kind::Function)
+                    pendingLambdaTargetIsWritten_ = true;
                 if (dt->kind == TypeRef::Kind::Function)
                     pendingLambdaTargetReturnOwned_ = dt->funcReturnOwned;
                 if (dt->kind == TypeRef::Kind::Function &&
@@ -31371,6 +31397,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         pendingLambdaParamTypes_ = savedLamParamsC;
         pendingLambdaTargetReturn_ = savedLamTargetRetC;
         pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwnedC;
+        pendingLambdaTargetIsWritten_ = savedLamTargetIsWrittenC;
         // fix #3700 (§21.1 / §6.3 / §28.3, v0.287): a runtime const of a
         // sub-int nullable width (e.g. `const cb: byte? := 3`) used to store
         // the payload as `i32 3` into the `{i8 hasValue; i8 value}` slot —
@@ -33108,6 +33135,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             TypeRef* savedPending = pendingLambdaParamType_;
             TypeRef* savedLamTargetRet = pendingLambdaTargetReturn_;
             bool savedLamTargetRetOwned = pendingLambdaTargetReturnOwned_;
+            bool savedLamTargetIsWritten = pendingLambdaTargetIsWritten_;
             // fix #3756 (§27.4): sibling of fix #829's typed-local
             // positional-parameter thread, missing here since #2107 added
             // only the RETURN slot. Saved/restored alongside the sibling
@@ -33136,6 +33164,12 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         // paths.
                         pendingLambdaTargetReturnOwned_ =
                             tgtTy->funcReturnOwned;
+                        // fix #10094 (§5.1, §14.2, §3.6 rule 2, §27.3,
+                        // v0.361): the assignment TARGET's declared type — a
+                        // type WRITTEN in the enclosing scope — so a bare type
+                        // parameter in it is a real target for §27.3's
+                        // returned-value check.
+                        pendingLambdaTargetIsWritten_ = true;
                         // fix #3756 / #829: thread the positional parameter
                         // types too — see the comment above `savedLamParams`.
                         if (!tgtTy->funcParams.empty()) {
@@ -33260,6 +33294,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             pendingLambdaParamType_ = savedPending;
             pendingLambdaTargetReturn_ = savedLamTargetRet;
             pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
+            pendingLambdaTargetIsWritten_ = savedLamTargetIsWritten;
             pendingLambdaParamTypes_ = savedLamParams;
         }
         // §6.6 (v0.184, #1689): a compound assignment `x op= e` desugars to
