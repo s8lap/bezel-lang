@@ -14124,22 +14124,97 @@ bool typeHasNoDefault(const TypeRef* t, SemaContext& ctx,
 
 namespace {
 
-// Render an argument type's spelling for diagnostics from its AST node.
-// Falls back to "<type>" when the node has no name (function/inline-array
-// args, which constraint checks defer on anyway).
-std::string argSpelling(const ast::Type* argAst) {
-    if (!argAst) return "<type>";
-    std::string out;
-    if (argAst->kind == ast::TypeKind::Named && argAst->name) {
-        for (std::size_t i = 0; i < argAst->name->parts.size(); ++i) {
-            if (i) out += '.';
-            out += std::string(argAst->name->parts[i]);
-        }
-    } else {
-        out = "<type>";
+// fix #10104 (§14.2 *Interface conformance*, v0.361): the SIZE of an inline
+// array, as its §15.1 form spells it. The FOLDED compile-time size
+// (`TypeRef::arraySizeValue`, §15.1's "N must be a compile-time integer
+// expression") is exact; the AST's literal is the fallback for a node with
+// no resolved reference beside it; an unfoldable size spells `N` (the
+// fallback `spellTypeRefWithArgs` uses).
+std::string inlineArraySizeSpelling(const ast::Type* t, const TypeRef* ref) {
+    if (ref && ref->kind == TypeRef::Kind::InlineArray &&
+        ref->arraySizeValue >= 0)
+        return std::to_string(ref->arraySizeValue);
+    if (t->arraySize) {
+        if (const auto* lit =
+                dynamic_cast<const ast::IntLiteralExpr*>(t->arraySize.get()))
+            return std::string(lit->text);
     }
-    if (argAst->nullable) out += '?';
-    return out.empty() ? "<type>" : out;
+    return "N";
+}
+
+// The spelling of a type NODE, for a §14.2 constraint diagnostic.
+//
+// fix #10104 (§14.2 *Interface conformance*, v0.361): a FUNCTION TYPE and an
+// INLINE ARRAY argument are REFUSED now (they used to be deferred, and the
+// diagnostic had nothing to name), so the diagnostic must name them
+// readably: a function type spells as its §27.1 form — `(int) -> int`, the
+// parameter's modifier (`ref` / `out` / `owned` / `scoped`) ahead of its
+// type, `owned` ahead of the return type — and an inline array as its §15.1
+// form — `[2]int`, `[2 owned]int` for the owning form. These are the
+// spellings the compiler's other diagnostics use for these shapes
+// (`spellKeyTypeForDiag` in ExprTypecheck_Calls.cpp; `spellTypeRefWithArgs`'s
+// inline-array arm in sema/TypeSpelling.hpp).
+std::string typeNodeSpelling(const ast::Type* t, const TypeRef* ref) {
+    if (!t) return "<type>";
+    std::string out;
+    switch (t->kind) {
+        case ast::TypeKind::Named:
+            if (t->name) {
+                for (std::size_t i = 0; i < t->name->parts.size(); ++i) {
+                    if (i) out += '.';
+                    out += std::string(t->name->parts[i]);
+                }
+            }
+            break;
+        case ast::TypeKind::Unit:
+            out = "unit";
+            break;
+        case ast::TypeKind::InlineArray:
+            out = "[";
+            out += inlineArraySizeSpelling(t, ref);
+            if (t->arrayOwned) out += " owned";
+            out += "]";
+            out += typeNodeSpelling(
+                t->arrayElement.get(),
+                (ref && ref->kind == TypeRef::Kind::InlineArray)
+                    ? ref->arrayElement
+                    : nullptr);
+            break;
+        case ast::TypeKind::Function:
+            out = "(";
+            for (std::size_t i = 0; i < t->funcParams.size(); ++i) {
+                if (i) out += ", ";
+                const ast::FuncParamType& fp = t->funcParams[i];
+                if (!fp.modifier.empty())
+                    out += std::string(fp.modifier) + " ";
+                out += typeNodeSpelling(
+                    fp.type.get(),
+                    (ref && ref->kind == TypeRef::Kind::Function &&
+                     i < ref->funcParams.size())
+                        ? ref->funcParams[i].type
+                        : nullptr);
+            }
+            out += ") -> ";
+            if (t->funcReturnOwned) out += "owned ";
+            out += typeNodeSpelling(
+                t->funcReturn.get(),
+                (ref && ref->kind == TypeRef::Kind::Function) ? ref->funcReturn
+                                                              : nullptr);
+            break;
+    }
+    if (out.empty()) out = "<type>";
+    if (t->nullable) out += '?';
+    return out;
+}
+
+// Render an argument type's spelling for diagnostics from its AST node.
+// Falls back to "<type>" when the node is missing or names nothing. The
+// resolved reference (`argRef`) is the spelling's companion for the shapes
+// whose spelling needs a resolved fact — the inline array's folded size
+// (§15.1) — and is optional everywhere else.
+std::string argSpelling(const ast::Type* argAst,
+                         const TypeRef* argRef = nullptr) {
+    return typeNodeSpelling(argAst, argRef);
 }
 
 }  // namespace
@@ -14208,7 +14283,7 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
                                   const std::unordered_map<std::string_view,
                                                           TypeRef*>* ownerArgs) {
     const std::string param(paramName);
-    const std::string argName = argSpelling(argAst);
+    const std::string argName = argSpelling(argAst, arg);
     auto report = [&](const std::string& reason,
                       const std::string& detail = {}) {
         // §3.6 rule 4 (sharpened v0.201, #2059): a derived-property
@@ -14486,6 +14561,41 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
                 report(boundText());
             return;
         }
+        // fix #10104 (§14.2 *Interface conformance*, v0.361): a FUNCTION TYPE
+        // or an INLINE ARRAY as the type argument of a USER type bound
+        // conforms to nothing, and the naming is refused.
+        //
+        // §14.2 *Interface conformance* enumerates the ways a type conforms
+        // to an interface: rules 1-4 and 7 read the CANDIDATE's own
+        // declaration's inheritance clause (its interface list, or its
+        // extension chain), rule 5 reads a PRIMITIVE's standard-library
+        // declaration, and rule 6 reads a TYPE PARAMETER's own constraints. A
+        // function type and an inline array have NO user declaration at all —
+        // the compiler knows their shapes intrinsically — so they list no user
+        // interface in any inheritance clause and extend none; neither is a
+        // primitive nor a type parameter: a function type conforms to no user
+        // interface, and neither does an inline array.
+        //
+        // The deferral this replaces was #10069's sibling: it deferred every
+        // argument whose TypeRef kind is not Named, which skipped the whole
+        // check for the two shapes that are neither Named nor user-declared
+        // (a built-in generic was the third, and #10069 refused it). A
+        // BUILT-IN BOUND keeps the deferral: the compiler's own conformance
+        // tables decide that question (`Array<int>` conforms to
+        // `IEnumerable<int>`, and a stdlib value builtin conforms to
+        // `IComparable<Self>` by its stdlib declaration). The UNIT type and an
+        // ERROR type keep it too — the unit type is a value type rather than
+        // a conformance source, and an error type is an upstream failure
+        // already reported.
+        if (arg->kind == TypeRef::Kind::Function ||
+            arg->kind == TypeRef::Kind::InlineArray) {
+            if (isUserDeclaredBoundSym(bound->declaration))
+                report(boundText());
+            return;
+        }
+        if (arg->kind != TypeRef::Kind::Named) {
+            return;  // a unit type / an error type: defer (unchanged)
+        }
         // fix #10069 (§14.2 *Interface conformance*, v0.361): a BUILT-IN type
         // argument — a declaration-less Named ref (`Array<int>`,
         // `Dictionary<int, int>`) — against a USER-declared bound conforms to
@@ -14516,9 +14626,6 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // and 2 decide that question at the naming site, by the parameter's own
         // constraints (`isOpenParamLeaf` is the marker test — a declaration-less
         // ref whose leaf name is not a built-in type name).
-        if (arg->kind != TypeRef::Kind::Named) {
-            return;  // a function type / inline array: defer (unchanged)
-        }
         if (!arg->declaration) {
             if (!isOpenParamLeaf(arg) &&
                 isUserDeclaredBoundSym(bound->declaration)) {
@@ -14867,7 +14974,7 @@ void Resolver::checkGenericConstraints(const ast::Type& t, TypeSymbol* tsym,
                         ctx_.diagnostics().report(
                             Severity::Error, t.span.begin,
                             std::string("type argument `") +
-                            argSpelling(argAst) +
+                            argSpelling(argAst, arg) +
                             "` does not satisfy the constraint `where " +
                             std::string(gp->name) + ": " +
                             std::string(boundParam) + "` (§14.2)");
@@ -14892,7 +14999,7 @@ void Resolver::checkGenericConstraints(const ast::Type& t, TypeSymbol* tsym,
                                 DeferredTypeBoundFailure{
                                     t.span.begin, std::string(gp->name),
                                     std::string(uSubst->declaration->name),
-                                    argSpelling(argAst), arg, uSubst});
+                                    argSpelling(argAst, arg), arg, uSubst});
                     } else if (typeBoundSubstitutionRejects(arg, uSubst)) {
                         // §14.2 (v0.338, #5906): a non-user substitution for
                         // `U` admits only the identical type (or, at Object,
@@ -14900,7 +15007,7 @@ void Resolver::checkGenericConstraints(const ast::Type& t, TypeSymbol* tsym,
                         ctx_.diagnostics().report(
                             Severity::Error, t.span.begin,
                             std::string("type argument `") +
-                            argSpelling(argAst) +
+                            argSpelling(argAst, arg) +
                             "` does not satisfy the constraint `where " +
                             std::string(gp->name) + ": " +
                             typeBoundSubstSpelling(uSubst) + "` (§14.2)");
@@ -15005,7 +15112,7 @@ void Resolver::checkGenericConstraintsAtUseSite(
                         ctx_.diagnostics().report(
                             Severity::Error, useSite,
                             std::string("type argument `") +
-                            argSpelling(argAst) +
+                            argSpelling(argAst, arg) +
                             "` does not satisfy the constraint `where " +
                             std::string(gp->name) + ": " +
                             std::string(boundParam) + "` (§14.2)");
