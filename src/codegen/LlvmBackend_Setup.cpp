@@ -35637,6 +35637,27 @@ void Emitter::armClosureLocalRefcount(const void* declNode,
 // consumers (retainAssignedStringParams' step 2c, and walkCallArgs' `ref` arm).
 
 
+// fix #9912 (§14.1 / §28.3 / §28.9, v0.361): a GENERIC method whose declared
+// result is a runtime-managed `string` / `string?`. The result OWNS +1 (§22.2
+// *The return slot* / §28.9): the callee mints it — the block body's
+// `return` arm and the expression body's #9874 arm agree — and the caller
+// releases it as a +1 producer (`isUserMethodStringReturnCall`). A result
+// that owns its own reference can neither alias the argument without one nor
+// keep the argument alive, so the argument is a CALL-BOUNDED BORROW exactly as
+// it is at the non-generic twin of the same signature (§14.1: a generic method
+// is an ordinary method per instantiation). Read from the resolved signature,
+// local methods only (an imported body is never reconstructed, so the answer is
+// false there, fail-closed).
+static bool genericMethodReturnsRuntimeManagedString(
+        const sema::SemaContext& ctx, const sema::MethodSymbol* ms) {
+    if (!ms || ms->genericParams.empty() || ctx.isImported(ms)) return false;
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md || !md->returnType || md->returnOwned) return false;
+    const sema::TypeRef* rt = ctx.resolvedType(*md->returnType);
+    return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+           rt->primitive == sema::PrimitiveType::String;
+}
+
 // fix #5275 (§22.3 / §28.9, v0.313): the #1430 `ms` admission test, extracted
 // so walkCallArgs below and refFormalWriteVerdict (which asks the same question
 // of the same callee) cannot drift apart — a second copy of this filter is
@@ -35665,11 +35686,19 @@ static const sema::MethodSymbol* plainBorrowAnalysisCallee(
     // fix #9912 (§14.1 / §28.9 / §27.5, v0.361): the walker also admits a
     // generic method with a scalar-primitive result; it then restricts the
     // admission to formals declared as a concrete `string` (walkCallArgs).
+    //
+    // fix #9912 (cont.): the same relaxation, one result family further: a
+    // generic method whose declared result is a runtime-managed `string` /
+    // `string?`. The result owns +1 (§22.2 / §28.9), so it can neither alias
+    // the argument without a reference of its own nor keep the argument alive
+    // past the call — the argument is a CALL-BOUNDED BORROW there exactly as
+    // it is at the non-generic twin of the same signature (§14.1).
     if (ms && (ms->isOperator || ms->extensionDecl ||
                (!ms->genericParams.empty() &&
                 !(admitBareTypeParamReturn &&
                   (methodReturnsBareTypeParam(ctx, ms) ||
-                   genericMethodReturnsScalarPrimitive(ctx, ms)))) ||
+                   genericMethodReturnsScalarPrimitive(ctx, ms) ||
+                   genericMethodReturnsRuntimeManagedString(ctx, ms)))) ||
                (ms->decl == nullptr && !ctx.isImported(ms))))
         return nullptr;
     return ms;
