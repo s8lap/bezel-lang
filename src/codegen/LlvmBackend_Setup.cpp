@@ -27663,7 +27663,21 @@ void Emitter::registerUnwindOwnedLocal(const ast::LocalDecl* ld) {
         !cls && ld->initializer &&
         common::owningTaskResultReadClassifiesOwned(ld->initializer.get(),
                                                     ctx_);
-    if (!cls && !ownsTransferredResult) return;
+    // fix #10087 (§28.3 *Adoption*, v0.361): an `Object`/interface local
+    // whose initializer was not a class instance but which ADOPTS an owned
+    // instance from a later store (`var o: Object? := 3; o := new Foo(k);`)
+    // owes the adopted instance's disposal on the unwind path too. Admitted
+    // only when every value the slot can hold is either that owned instance
+    // or one the run-time discriminator leaves alone (see
+    // adoptedObjectUnwindOk_), so the discharge never frees a loan. The
+    // `objectSlotDispose` arm below then disposes through that discriminator.
+    const bool adoptedOwned =
+        !cls && !ownsTransferredResult &&
+        ownedClassLocalSlotIsObjectTyped(ld) &&
+        adoptedObjectUnwindOk_.count(static_cast<const void*>(ld)) &&
+        !adoptedObjectUnwindBad_.count(static_cast<const void*>(ld)) &&
+        adoptedObjectSafeStoreSource(ld->initializer.get());
+    if (!cls && !ownsTransferredResult && !adoptedOwned) return;
     auto it = locals_.find(ld);
     if (it == locals_.end()) return;
     Disposal d{it->second, nullptr};
@@ -29969,6 +29983,12 @@ struct UnwindIneligibleWalker {
     // #5218 null-store in lowerStmt is gated on). Supplied by the Emitter
     // (the three predicates are Emitter members); unset => never eligible.
     std::function<bool(const ast::Expr&)> ownedFieldStoreNulls;
+    // fix #10087 (§28.3 *Adoption*, v0.361): optional observers for the
+    // adopted-`Object`-local unwind facts (collectUnwindIneligible): every
+    // bare-identifier store, and every identifier passed as an `out`-family
+    // argument (a write the store observer never sees).
+    std::function<void(const ast::AssignmentStmt&)> onLocalStore;
+    std::function<void(const ast::Expr*)> onOutArg;
 
     // Record the symbol behind an identifier as consumed/ineligible.
     void markIdent(const ast::Expr* e) {
@@ -30038,6 +30058,7 @@ struct UnwindIneligibleWalker {
 
             bool consuming;
             if (isOutArg(a.modifier)) {
+                if (onOutArg) onOutArg(a.value.get());  // fix #10087
                 consuming = false;  // output, not consumed
             } else if (a.modifier == "owned") {
                 consuming = true;   // explicit caller-side transfer
@@ -30318,6 +30339,7 @@ struct UnwindIneligibleWalker {
                 // orders it, so an out-family modifier is never consuming
                 // regardless of the separate `owned`-transfer untaint below.
                 if (isOutArg(a.modifier)) {
+                    if (onOutArg) onOutArg(a.value.get());  // fix #10087
                     expr(a.value.get(), /*consuming=*/false);
                     continue;
                 }
@@ -30533,6 +30555,8 @@ struct UnwindIneligibleWalker {
             // per §28.3
             if (!dynamic_cast<const ast::IdentifierExpr*>(as->target.get()))
                 markIdent(as->target.get());
+            else if (onLocalStore)
+                onLocalStore(*as);  // fix #10087
             // §28.3 / §28.10 (v0.180, #1978): a bare-identifier-target
             // `y := owned x;` assignment marker (#1965) MOVES a named owned
             // source. handleMarkedOwnedAssignment routes ONLY a bare-id tracked-
@@ -30697,11 +30721,60 @@ struct UnwindIneligibleWalker {
 void Emitter::collectUnwindIneligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     unwindIneligible_.clear();
+    adoptedObjectUnwindOk_.clear();
+    adoptedObjectUnwindBad_.clear();
     UnwindIneligibleWalker w{ctx_, unwindIneligible_};
     w.ownedFieldStoreNulls = [this](const ast::Expr& t) {
         return isOwnedFieldStoreTarget(t);
     };
+    // fix #10087 (§28.3 *Adoption*, v0.361): see adoptedObjectUnwindOk_.
+    auto localDeclOf = [this](const ast::Expr* e) -> const void* {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return nullptr;
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        return loc ? static_cast<const void*>(loc->decl) : nullptr;
+    };
+    w.onLocalStore = [this, localDeclOf](const ast::AssignmentStmt& as) {
+        const void* d = localDeclOf(as.target.get());
+        if (!d) return;
+        if (as.op == ":=" && as.rhsOwnedAtStore)
+            adoptedObjectUnwindOk_.insert(d);
+        else if (as.op != ":=" ||
+                 !adoptedObjectSafeStoreSource(as.value.get()))
+            adoptedObjectUnwindBad_.insert(d);
+    };
+    w.onOutArg = [this, localDeclOf](const ast::Expr* e) {
+        if (const void* d = localDeclOf(e)) adoptedObjectUnwindBad_.insert(d);
+    };
     for (auto& s : body) w.stmt(s.get());
+    // A local a lambda captures is reached through its capture cell, by a
+    // body this function's unwind path cannot see (§27.5): never adopted.
+    std::vector<const ast::LambdaExpr*> lambdas;
+    collectAllLambdas(body, lambdas);
+    for (const ast::LambdaExpr* lam : lambdas) {
+        std::unordered_set<const sema::Symbol*> caps;
+        collectCapturedSyms(*lam, caps);
+        for (const sema::Symbol* c : caps)
+            if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(c))
+                if (loc->decl)
+                    adoptedObjectUnwindBad_.insert(
+                        static_cast<const void*>(loc->decl));
+    }
+}
+
+// fix #10087 (§28.3 *Adoption*, §8.6, §28.9, v0.361): a store source that
+// can never leave a BORROWED class instance in an `Object`/interface slot —
+// `null`, a §8.6 box, or a `string` (a runtime-managed value, §28.1). The
+// run-time discriminator (`emitObjectSlotDisposal`) leaves such a value
+// alone, so an unwind discharge of the slot can only ever dispose an owned
+// instance the local adopted.
+bool Emitter::adoptedObjectSafeStoreSource(const ast::Expr* e) {
+    if (!e) return true;
+    if (dynamic_cast<const ast::NullLiteralExpr*>(e)) return true;
+    if (boxLocalAssignmentSourceKind(e) == 1) return true;
+    const sema::TypeRef* t = ctx_.exprType(*e);
+    return t && t->kind == sema::TypeRef::Kind::Primitive &&
+           t->primitive == sema::PrimitiveType::String;
 }
 
 

@@ -28433,6 +28433,8 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // specialization) doesn't clobber the outer's ineligible-set once emission
     // returns to it.
     auto savedUnwindIneligible = unwindIneligible_;
+    auto savedAdoptedObjectUnwindOk = adoptedObjectUnwindOk_;    // fix #10087
+    auto savedAdoptedObjectUnwindBad = adoptedObjectUnwindBad_;  // fix #10087
     llvm::Function* savedUnwindIneligibleFn = unwindIneligibleFn_;
     // fix-forward #6753 (§8.5 / §18.5, v0.340): the `Object`-local narrowing
     // scans THIS specialized body while it is emitted, and the caller's own
@@ -28960,6 +28962,8 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     finallyStack_ = std::move(savedFinally);          // #2281 / §31.2
     finallyBodyStack_ = std::move(savedFinBodies);    // #2281 / §29.7
     unwindIneligible_ = std::move(savedUnwindIneligible);  // fix #1483
+    adoptedObjectUnwindOk_ = std::move(savedAdoptedObjectUnwindOk);    // #10087
+    adoptedObjectUnwindBad_ = std::move(savedAdoptedObjectUnwindBad);  // #10087
     unwindIneligibleFn_ = savedUnwindIneligibleFn;          // fix #1483
     // fix #2807: restore the outer body's string-refcount state (see the save).
     stringReleaseEligible_ = std::move(savedStringReleaseEligible);

@@ -13254,7 +13254,25 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // obligation origin it had, so §28.3's scope-end auto-drop still
             // names the declaration.
             if (stateMatchRejected) return;
+            // fix #10087 (§28.3 *Adoption*, §28.7, v0.361): record the
+            // converged OWNED facts for codegen — the displaced value is a
+            // definite obligation (`lhsOwnedAtStore`), and the stored value
+            // is an owned one the local adopts (`rhsOwnedAtStore`). A
+            // maybe-consumed / disposed-on-some-path / await-spent split is
+            // NOT a definite obligation: disposing it here could free a
+            // value already freed on another path, so it is left unset (a
+            // leak at worst, never a double free). Final emit pass only, and
+            // never for an outer local captured by the lambda body under
+            // analysis (§27.5: its store runs through the capture cell).
+            const bool recordOwnedAtStore =
+                !suppressDiag_ && !lambdaCapturedSyms_.count(sym);
+            if (recordOwnedAtStore && st.state == OwnershipState::Owned &&
+                !st.maybeConsumed && !st.disposedOnSomePath &&
+                !st.awaitSpent && !st.explicitlyDisposed)
+                const_cast<ast::AssignmentStmt&>(as).lhsOwnedAtStore = true;
             st.state = producerState(*as.value);
+            if (recordOwnedAtStore && st.state == OwnershipState::Owned)
+                const_cast<ast::AssignmentStmt&>(as).rhsOwnedAtStore = true;
             st.obligationOrigin = &as;
             // §28.3 (#1626): a reassignment writes a fresh value, so any
             // maybe-consumed marker from a prior Owned⊓{MovedFrom,Disposed}

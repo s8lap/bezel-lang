@@ -23948,6 +23948,20 @@ private:
     // double-free).
     void registerUnwindOwnedLocal(const ast::LocalDecl* ld);
 
+    // fix #10087 (§28.3 *Adoption*, v0.361): the `Object`/interface-typed
+    // locals of the function under emission whose initializer was not a class
+    // instance and which ADOPT an owned instance (some store carries the
+    // ownership pass's `rhsOwnedAtStore`), and every other store into which
+    // hands them a value the slot cannot be holding on loan: `null`, a §8.6
+    // box or a `string` (`adoptedObjectUnwindOk_`, after removing
+    // `adoptedObjectUnwindBad_`). No such local is captured by a lambda or
+    // written through an `out` / `ref` argument. registerUnwindOwnedLocal
+    // registers the unwind discharge of such a local through the run-time
+    // discriminator; the moved-out ones are already in `unwindIneligible_`.
+    std::unordered_set<const void*> adoptedObjectUnwindOk_;
+    std::unordered_set<const void*> adoptedObjectUnwindBad_;
+    bool adoptedObjectSafeStoreSource(const ast::Expr* e);
+
     // §28.3 (line 4910): register an `owned` parameter for exception-unwind
     // disposal (same unwindOnly mechanism / eligibility as plain owned locals).
     // An owned param is owned at method entry (§28.8) and must reach a discharge
@@ -29753,9 +29767,18 @@ private:
     // double-free). Null-guarded (a moved-out slot holds null) and identity-
     // guarded (self-assignment `c := c` must not dispose the value it stores).
     // Call immediately before `CreateStore(newVal, addr)`.
+    //
+    // fix #10087 (§28.3 *Adoption*, §28.7, v0.361): `ownedAtStore` is the
+    // ownership pass's converged `AssignmentStmt::lhsOwnedAtStore` fact. It
+    // admits an `Object`/interface-typed local whose INITIALIZER was not a
+    // class instance (a box, an enum, a record, a string, `null`) but which
+    // ADOPTED an owned instance from an earlier store: the displaced value is
+    // then disposed through the run-time discriminator
+    // (`emitObjectSlotDisposal`), which leaves a box / string alone.
     void disposeDisplacedOwnedClassLocal(const ast::Expr* target,
                                          llvm::Value* addr, llvm::Type* elemTy,
-                                         llvm::Value* newVal);
+                                         llvm::Value* newVal,
+                                         bool ownedAtStore = false);
 
     // fix #5421 (§28.7 / §28.9, v0.315): drop-on-overwrite for collection locals.
     // When a Dictionary/Array/LinkedList local is reassigned, the displaced value

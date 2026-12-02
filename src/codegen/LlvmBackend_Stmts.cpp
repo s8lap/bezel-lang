@@ -2960,7 +2960,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // // per §28.7, §28.3 K1.3, v0.294, #3950
                     if (!as->lhsMovedFromAtStore)
                         disposeDisplacedOwnedClassLocal(as->target.get(), addr,
-                                                        elemTy, rhs);
+                                                        elemTy, rhs,
+                                                        as->lhsOwnedAtStore);
                     // fix #4552 / §35.4 *Drop-on-overwrite is defined and
                     // automatic* + §35.9 (v0.306): the owning-CHOICE sibling of
                     // the class drop above. "Whole-value reassignment of an

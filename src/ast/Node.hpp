@@ -389,6 +389,19 @@ struct AssignmentStmt : Stmt {
     // Set only on the final emit pass, so it records the CONVERGED fact.
     // Only meaningful when `op == ":="` and the LHS is a bare local identifier.
     bool lhsMovedFromAtStore = false;
+    // fix #10087 (§28.3 *Adoption*, §28.7, v0.361): the OWNED half of the
+    // same converged fact. `lhsOwnedAtStore` — the LHS local was definitely
+    // OWNED at this store (not maybe-consumed, not disposed on some path), so
+    // the value it displaces is an obligation §28.7 discharges here.
+    // `rhsOwnedAtStore` — the store hands the local an OWNED value (§28.3
+    // *Adoption*: the local adopts the producer's owned state). They let
+    // codegen follow the ownership pass's ADOPTION decision for an
+    // `Object`/interface local whose initializer was not a class instance
+    // (`var o: Object? := 3; o := new Foo();`) instead of classifying the
+    // local by its initializer form, which calls it unowned and leaks the
+    // adopted instance. Set only on the final emit pass, like the flag above.
+    bool lhsOwnedAtStore = false;
+    bool rhsOwnedAtStore = false;
 };
 
 // A.6: `ThrowStmt ::= "throw" Expression? ";"`.

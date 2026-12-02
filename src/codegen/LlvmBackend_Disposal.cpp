@@ -9397,7 +9397,8 @@ void Emitter::emitBaseDisposeChain(const sema::TypeSymbol* ts) {
 void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
                                               llvm::Value* addr,
                                               llvm::Type* elemTy,
-                                              llvm::Value* newVal) {
+                                              llvm::Value* newVal,
+                                              bool ownedAtStore) {
     // §28.7 (#913/#1054): reassigning an owned class LOCAL must dispose the
     // displaced value before overwriting (the class analog of the string/
     // closure/box/owned-collection field-store helpers). Sound owned-detection:
@@ -9588,8 +9589,20 @@ void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
             ownsBangFreshProducer = true;
         }
     }
+    // fix #10087 (§28.3 *Adoption*, §28.7, v0.361): an `Object`/interface
+    // local whose initializer was a box, an enum, a record, a string or
+    // `null` ADOPTS the owned state of `o := new Foo(k);`, and §28.7 then
+    // disposes the displaced instance at the next store. The gates above
+    // classify by the INITIALIZER form and call such a local unowned, so the
+    // adopted instance leaked at `o := null;` / `o := 5;`. The ownership
+    // pass's converged state at THIS store (`ownedAtStore`) is the authority
+    // on adoption; the slot is `Object`/interface-typed, so the disposal
+    // below runs through the run-time discriminator and leaves a box /
+    // string / function value the slot may hold instead to its own rule.
+    const bool adoptedOwned =
+        ownedAtStore && ownedClassLocalSlotIsObjectTyped(ld);
     if (!unwindOwnedLocalClass(ld) && !ownsTransferredResult &&
-        !ownsBangFreshProducer)
+        !ownsBangFreshProducer && !adoptedOwned)
         return;  // not an owned plain class local
     llvm::Value* old = builder_.CreateLoad(elemTy, addr, "reassign.old");
     if (!old->getType()->isPointerTy()) return;
