@@ -19,6 +19,34 @@
 #define BZ_SER_INLINE 0x01
 #define BZ_SER_REF    0x02
 
+// fix #9944 / stdlib §2.15 (v0.361): the BINARY format's VALUE TAGS.
+//
+// Every value on the binary wire is a 1-byte KIND tag followed by that kind's
+// payload.  The tag is what makes a NULL distinguishable from a value whose
+// FIRST payload byte is 0x00: the old encoding wrote a null as a bare 0x00
+// byte and the reader decided "null vs value" by peeking one byte, so any
+// payload beginning with 0x00 was misread as null (`long? = 6000000000L` —
+// LE64 `00 BC 0A 16 …` — read back as null; `bool? = false` — one 0x00 byte —
+// read back as null).  A tag is prefix-free, so the decision is exact in every
+// context: a field value, an array element, or a top-level value.
+//
+// The tags are internal to the binary format (stdlib §2.15: "The binary
+// format's tag encoding is internal to it"), so they are free to change: the
+// format "is not a stable interchange format across Bezel versions".
+//
+// 0x01 / 0x02 stay reserved for the §9.8 tier-3 graph markers above (they
+// precede a class-typed value, not a value of their own).
+#define BZ_BIN_NULL    0x00
+#define BZ_BIN_INT     0x03
+#define BZ_BIN_UINT    0x04
+#define BZ_BIN_FLOAT   0x05
+#define BZ_BIN_BOOL    0x06
+#define BZ_BIN_STRING  0x07
+#define BZ_BIN_CHAR    0x08
+#define BZ_BIN_DECIMAL 0x09
+#define BZ_BIN_OBJECT  0x0A
+#define BZ_BIN_ARRAY   0x0B
+
 // JSON serializer state (used when kind == 1).
 // The output is accumulated in buf/used/cap (same as binary, but UTF-8 JSON text).
 // Nesting depth is tracked for comma logic; `needs_comma[d]` = true when the
@@ -459,6 +487,7 @@ void bz_binser_write_int(void* serp, int64_t v) {
         bz_jser_mark_comma(s);
         return;
     }
+    bz_binser_write_byte_impl(s, BZ_BIN_INT);
     bz_binser_write_le64_impl(s, (uint64_t)v);
 }
 
@@ -472,6 +501,7 @@ void bz_binser_write_uint(void* serp, uint64_t v) {
         bz_jser_mark_comma(s);
         return;
     }
+    bz_binser_write_byte_impl(s, BZ_BIN_UINT);
     bz_binser_write_le64_impl(s, v);
 }
 
@@ -494,6 +524,7 @@ void bz_binser_write_float(void* serp, double v) {
     }
     uint64_t bits;
     memcpy(&bits, &v, 8);
+    bz_binser_write_byte_impl(s, BZ_BIN_FLOAT);
     bz_binser_write_le64_impl(s, bits);
 }
 
@@ -578,11 +609,13 @@ void bz_binser_write_decimal(void* serp, void* val) {
     }
     if (!val) {
         uint32_t zero = 0;
+        bz_binser_write_byte_impl(s, BZ_BIN_DECIMAL);
         for (int i = 0; i < 4; ++i) bz_binser_write_le32_impl(s, zero);
         return;
     }
     uint32_t fields[4];
     memcpy(fields, val, sizeof(fields));
+    bz_binser_write_byte_impl(s, BZ_BIN_DECIMAL);
     for (int i = 0; i < 4; ++i)
         bz_binser_write_le32_impl(s, fields[i]);
 }
@@ -595,6 +628,7 @@ void bz_binser_write_bool(void* serp, int8_t v) {
         bz_jser_mark_comma(s);
         return;
     }
+    bz_binser_write_byte_impl(s, BZ_BIN_BOOL);
     bz_binser_write_byte_impl(s, v ? 1 : 0);
 }
 
@@ -606,6 +640,7 @@ void bz_binser_write_string(void* serp, void* strp) {
         bz_jser_mark_comma(s);
         return;
     }
+    bz_binser_write_byte_impl(s, BZ_BIN_STRING);
     if (!strp) {
         bz_binser_write_le32_impl(s, 0);
         return;
@@ -652,6 +687,7 @@ void bz_binser_write_char(void* serp, int32_t codepoint) {
     else if (cp < 0x800)    { buf[n++] = (char)(0xC0|(cp>>6));  buf[n++] = (char)(0x80|(cp&0x3F)); }
     else if (cp < 0x10000)  { buf[n++] = (char)(0xE0|(cp>>12)); buf[n++] = (char)(0x80|((cp>>6)&0x3F));  buf[n++] = (char)(0x80|(cp&0x3F)); }
     else                    { buf[n++] = (char)(0xF0|(cp>>18)); buf[n++] = (char)(0x80|((cp>>12)&0x3F)); buf[n++] = (char)(0x80|((cp>>6)&0x3F)); buf[n++] = (char)(0x80|(cp&0x3F)); }
+    bz_binser_write_byte_impl(s, BZ_BIN_CHAR);
     bz_binser_write_utf8_bytes(s, buf, n);
 }
 
@@ -663,7 +699,7 @@ void bz_binser_write_null(void* serp) {
         bz_jser_mark_comma(s);
         return;
     }
-    bz_binser_write_byte_impl(s, 0);
+    bz_binser_write_byte_impl(s, BZ_BIN_NULL);
 }
 
 void bz_binser_begin_object(void* serp, int32_t field_count) {
@@ -694,6 +730,7 @@ void bz_binser_begin_object(void* serp, int32_t field_count) {
         }
         return;
     }
+    bz_binser_write_byte_impl(s, BZ_BIN_OBJECT);
     bz_binser_write_le32_impl(s, (uint32_t)field_count);
     // fix #9568: the object's fields are a new length-prefix level.
     bz_binser_field_levels_ensure(s, s->bin_field_depth + 1);
@@ -771,6 +808,7 @@ void bz_binser_begin_array(void* serp, int32_t element_count) {
         if (nd < BZ_JSER_MAX_DEPTH) s->json.needs_comma[nd] = false;
         return;
     }
+    bz_binser_write_byte_impl(s, BZ_BIN_ARRAY);
     bz_binser_write_le32_impl(s, (uint32_t)element_count);
 }
 
@@ -1029,6 +1067,27 @@ static void bz_ser_throw_at_binary(const char* msg, int64_t offset);
 // the discriminator readers.
 static int bz_binder_read_field_value_len(bz_binder_t* d, int64_t field_off);
 
+// fix #9944 / stdlib §2.15 (v0.361): read the 1-byte VALUE KIND tag that
+// precedes every binary value (see the BZ_BIN_* defines at the top of this
+// file).  `want` is the tag the reader is positioned to accept; a mismatch is
+// a malformed document (the stream does not hold the value the schema asks
+// for) and raises.  `trunc_msg` is the truncation message for this value
+// kind — it is the message the value's FIRST read raised before the tag
+// existed, so a truncated document still names the value it was reading.
+static int bz_binder_expect_tag(bz_binder_t* d, uint8_t want, const char* trunc_msg) {
+    int64_t off = d->pos;
+    uint8_t tag = 0;
+    if (!bz_binder_read_byte_impl(d, &tag)) {
+        bz_ser_throw_at_binary(trunc_msg, off);
+        return 0;
+    }
+    if (tag != want) {
+        bz_ser_throw_at_binary("Unexpected binary value kind (§2.15)", off);
+        return 0;
+    }
+    return 1;
+}
+
 // Read a LE32-prefixed UTF-8 byte string and return a heap-allocated
 // bz_string_struct* with adaptive-width code-point storage.
 // Raises SerializationException (bz_ser_throw_at_binary) on truncated data —
@@ -1055,7 +1114,12 @@ static int bz_binder_read_field_value_len(bz_binder_t* d, int64_t field_off);
 // fits all code points (1/2/4, per §4.6 adaptive-width storage), allocate the data
 // buffer at that width, and set len to the decoded code-point count.  This mirrors
 // exactly what lowerStringLiteralConst() does at compile time.
-static void* bz_binder_read_bz_string(bz_binder_t* d) {
+//
+// fix #9944 / stdlib §2.15 (v0.361): the RAW read — a LE32 length prefix and
+// the UTF-8 bytes — with no value tag.  The tagged entry points are
+// bz_binder_read_bz_string (a STRING value) and bz_binder_read_char (a CHAR
+// value), which read the kind tag first.
+static void* bz_binder_read_bz_string_raw(bz_binder_t* d) {
     // fix #2403 / §2.15: capture the start-of-value offset once, mirroring the
     // scalar readers and the object-header read above — both failure sites
     // below (truncated length prefix, truncated payload) report the same
@@ -1130,6 +1194,16 @@ static void* bz_binder_read_bz_string(bz_binder_t* d) {
     strObj[16] = width;                              // width
     bz_string_init_rc(strObj);  // #422: rc := 1 (producer's reference)
     return strObj;
+}
+
+// fix #9944 / stdlib §2.15 (v0.361): a STRING value — the kind tag, then the
+// raw read.  The tag's truncation message is the string LENGTH's, which is
+// what the pre-tag reader raised when the value's first bytes were missing.
+static void* bz_binder_read_bz_string(bz_binder_t* d) {
+    if (!bz_binder_expect_tag(d, BZ_BIN_STRING,
+                              "Truncated binary input reading string length (§2.15)"))
+        return nullptr;
+    return bz_binder_read_bz_string_raw(d);
 }
 
 // Forward declarations needed by JSON helpers.
@@ -2214,6 +2288,12 @@ int64_t bz_binder_read_int(void* derp) {
     if (d->kind >= 1) return bz_jder_parse_int(d);
     // fix #688 / stdlib §2.15: binary truncation → byte offset in message.
     int64_t off = d->pos;
+    // fix #9944 / stdlib §2.15 (v0.361): the value's kind tag precedes the
+    // payload; without it a nullable value's payload could be mistaken for a
+    // null marker (see the BZ_BIN_* defines).
+    if (!bz_binder_expect_tag(d, BZ_BIN_INT,
+                              "Truncated binary input reading int (§2.15)"))
+        return 0;
     uint64_t v = 0;
     if (!bz_binder_read_le64_impl(d, &v)) {
         bz_ser_throw_at_binary("Truncated binary input reading int (§2.15)", off);
@@ -2225,6 +2305,9 @@ uint64_t bz_binder_read_uint(void* derp) {
     auto* d = static_cast<bz_binder_t*>(derp);
     if (d->kind >= 1) return bz_jder_parse_uint(d);
     int64_t off = d->pos;
+    if (!bz_binder_expect_tag(d, BZ_BIN_UINT,
+                              "Truncated binary input reading uint (§2.15)"))
+        return 0;
     uint64_t v = 0;
     if (!bz_binder_read_le64_impl(d, &v)) {
         bz_ser_throw_at_binary("Truncated binary input reading uint (§2.15)", off);
@@ -2236,6 +2319,9 @@ double bz_binder_read_float(void* derp) {
     auto* d = static_cast<bz_binder_t*>(derp);
     if (d->kind >= 1) return bz_jder_parse_float(d);
     int64_t off = d->pos;
+    if (!bz_binder_expect_tag(d, BZ_BIN_FLOAT,
+                              "Truncated binary input reading float (§2.15)"))
+        return 0.0;
     uint64_t bits = 0;
     if (!bz_binder_read_le64_impl(d, &bits)) {
         bz_ser_throw_at_binary("Truncated binary input reading float (§2.15)", off);
@@ -2263,6 +2349,9 @@ void* bz_binder_read_decimal(void* derp) {
     // the "off = start of this value" convention used there and in
     // bz_binder_read_bz_string above.
     int64_t off = d->pos;
+    if (!bz_binder_expect_tag(d, BZ_BIN_DECIMAL,
+                              "Truncated binary input reading decimal (§2.15)"))
+        return dec_buf;
     for (int i = 0; i < 4; ++i) {
         uint32_t v = 0;
         if (!bz_binder_read_le32_impl(d, &v)) {
@@ -2294,6 +2383,9 @@ int8_t bz_binder_read_bool(void* derp) {
     // bz_binder_read_int/_uint/_float (and the JSON branch above, which
     // already throws on its own malformed-input shape).
     int64_t off = d->pos;
+    if (!bz_binder_expect_tag(d, BZ_BIN_BOOL,
+                              "Truncated binary input reading bool (§2.15)"))
+        return 0;
     uint8_t b = 0;
     if (!bz_binder_read_byte_impl(d, &b)) {
         bz_ser_throw_at_binary("Truncated binary input reading bool (§2.15)", off);
@@ -2327,8 +2419,14 @@ int32_t bz_binder_read_char(void* derp) {
         free(cps);
         return (int32_t)cp;
     }
+    // fix #9944 / stdlib §2.15 (v0.361): a CHAR value carries its own kind
+    // tag (the writer writes the character's UTF-8 bytes under the CHAR tag,
+    // not under the STRING tag), then the raw LE32-length-prefixed bytes.
+    if (!bz_binder_expect_tag(d, BZ_BIN_CHAR,
+                              "Truncated binary input reading string length (§2.15)"))
+        return 0;
     auto* str = static_cast<bz_string_struct*>(
-        bz_binder_read_bz_string(d));
+        bz_binder_read_bz_string_raw(d));
     if (!str || str->len == 0) {
         if (str) { free(str->data); free(str); }
         return 0;
@@ -2358,8 +2456,15 @@ int8_t bz_binder_try_read_null(void* derp) {
         }
         return 0;
     }
+    // fix #9944 / stdlib §2.15 (v0.361): the binary null is the NULL value
+    // TAG, so the decision is exact: the old encoding wrote the null as a
+    // bare 0x00 byte and decided "null vs value" by peeking one byte, so any
+    // value whose first payload byte was 0x00 was read back as null
+    // (`long? = 6000000000L`, `double? = 3.5`, `bool? = false`, `byte? = 0`).
+    // The tag is not consumed when it is not the null tag: the value's own
+    // reader consumes it.
     if (d->pos >= d->len) return 0;
-    if (d->data[d->pos] == 0) { d->pos++; return 1; }
+    if (d->data[d->pos] == BZ_BIN_NULL) { d->pos++; return 1; }
     return 0;
 }
 
@@ -2503,6 +2608,11 @@ int32_t bz_binder_begin_object(void* derp) {
     }
     // fix #688 / §2.15: binary truncation → report byte offset.
     int64_t off = d->pos;
+    // fix #9944 / stdlib §2.15 (v0.361): the object's kind tag precedes the
+    // field count.
+    if (!bz_binder_expect_tag(d, BZ_BIN_OBJECT,
+                              "Truncated binary input at object header (§2.15)"))
+        return -1;
     uint32_t cnt = 0;
     if (!bz_binder_read_le32_impl(d, &cnt)) {
         bz_ser_throw_at_binary("Truncated binary input at object header (§2.15)", off);
@@ -2752,6 +2862,15 @@ int32_t bz_binder_begin_array(void* derp) {
         return -1;  // count unknown
     }
     uint32_t cnt = 0;
+    // fix #9944 / stdlib §2.15 (v0.361): the array's kind tag precedes the
+    // element count.  A truncated header returns -1 without raising, as the
+    // count read below always has (the count is the array's first read).
+    uint8_t tag = 0;
+    if (!bz_binder_read_byte_impl(d, &tag)) return -1;
+    if (tag != BZ_BIN_ARRAY) {
+        bz_ser_throw_at_binary("Unexpected binary value kind (§2.15)", d->pos - 1);
+        return -1;
+    }
     if (!bz_binder_read_le32_impl(d, &cnt)) return -1;
     ++d->bin_depth;  // #2349: the array is open
     return (int32_t)cnt;
@@ -3137,6 +3256,11 @@ void* bz_binder_read_poly_discriminator(void* derp) {
 
     // Binary path.
     uint32_t field_count = 0;
+    // fix #9944 / stdlib §2.15 (v0.361): the object's kind tag precedes the
+    // field count.
+    if (!bz_binder_expect_tag(d, BZ_BIN_OBJECT,
+                              "Polymorphic deserialize: truncated binary object header (§9.8)"))
+        return nullptr;
     if (!bz_binder_read_le32_impl(d, &field_count)) {
         bz_ser_throw_read(d, "Polymorphic deserialize: truncated binary object header (§9.8)", nullptr);
         return nullptr;
@@ -3324,6 +3448,11 @@ void* bz_binder_read_case_discriminator(void* derp) {
 
     // Binary path.
     uint32_t field_count = 0;
+    // fix #9944 / stdlib §2.15 (v0.361): the object's kind tag precedes the
+    // field count.
+    if (!bz_binder_expect_tag(d, BZ_BIN_OBJECT,
+                              "Choice deserialize: truncated binary object header (§9.8)"))
+        return nullptr;
     if (!bz_binder_read_le32_impl(d, &field_count)) {
         bz_ser_throw_read(d, "Choice deserialize: truncated binary object header (§9.8)",
                      nullptr);

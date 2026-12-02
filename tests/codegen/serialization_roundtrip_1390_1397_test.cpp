@@ -116,7 +116,13 @@ int runUnderAsan1390(const std::string& source) {
 // ── #1397: BinarySerializer write → ToBytes → BinaryDeserializer read ─────────
 
 // Repro A (verbatim from #1397): WriteInt then ToBytes must yield a non-empty
-// buffer — a `long` is 8 bytes on the compact binary wire (§2.15).  Was 0.
+// buffer — the compact binary wire writes a `long` as an 8-byte payload (§2.15).
+// Was 0.
+//
+// fix #9944: the binary wire tags every value with its kind (§2.15 — the tag
+// encoding is internal to the format), so the buffer is now 1 tag byte + the
+// 8-byte payload = 9 bytes.  The tag is what lets the reader tell a null from
+// a value whose first payload byte happens to be 0x00 (§9.8).
 BEZEL_TEST(serialization_roundtrip_1397, binser_writeint_tobytes_length) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kImport +
@@ -125,7 +131,7 @@ BEZEL_TEST(serialization_roundtrip_1397, binser_writeint_tobytes_length) {
         "  ser.WriteInt(1234); "
         "  using var buf := ser.ToBytes(); "
         "  return buf.Length; "
-        "end Main; end C;"), 8);
+        "end Main; end C;"), 9);
 }
 
 // int round-trip: WriteInt(42) → ToBytes → BinaryDeserializer.ReadInt() = 42.

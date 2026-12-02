@@ -20,9 +20,15 @@
 // Spec refs: §9.8, stdlib §2.14, §2.15.
 // Wire-format choice (§2.15 unspecified for nullable): null marker = single 0x00
 // byte (bz_binser_write_null / bz_binder_try_read_null), consistent across all
-// nullable types (reference and value). Non-null value follows immediately after.
-// This matches the pre-existing string? null marker path in the reference
-// (nullable) branch for pointer types.
+// nullable types (reference and value). This matches the pre-existing string?
+// null marker path in the reference (nullable) branch for pointer types.
+//
+// fix #9944 (§2.15, §9.8): a NON-null value now carries its own 1-byte kind
+// tag before its payload (the tag encoding is internal to the binary format),
+// so the null marker cannot be confused with a value whose FIRST payload byte
+// is 0x00 — `long? = 6000000000L`, `double? = 3.5`, `bool? = false` and
+// `byte? = byte(0)` all used to read back as null.  The null marker itself is
+// still the single 0x00 byte (it is the NULL value's kind tag).
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration, P1)
 #include "support/codegen_support.hpp"

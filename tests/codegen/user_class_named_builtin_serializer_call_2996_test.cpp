@@ -207,6 +207,12 @@ BEZEL_TEST(user_class_named_builtin_serializer_call_2996,
     // read it back with BinaryDeserializer, assert equality. The bound
     // `using var` keeps the runtime handles alive long enough for the test
     // process to be readable by LSan on the next pass.
+    //
+    // fix #9944 (§2.15, v0.361): the binary wire tags every value with its
+    // kind, so `WriteInt(42)` is 1 tag byte + the 8-byte payload = 9 bytes
+    // (the tag is what lets the reader tell a null from a value whose first
+    // payload byte is 0x00).  The wire length moves 8 -> 9; the row's
+    // meaning (the built-in serializer still round-trips) is unchanged.
     auto r = runAotChecked(
         "module M; "
         "import System.Serialization; "
@@ -214,7 +220,7 @@ BEZEL_TEST(user_class_named_builtin_serializer_call_2996,
         "  using var s := new BinarySerializer(); "
         "  s.WriteInt(42); "
         "  using var bytes := s.ToBytes(); "
-        "  if bytes.Length <> 8 then return 1; end; "
+        "  if bytes.Length <> 9 then return 1; end; "
         "  using var d := new BinaryDeserializer(bytes.AsReadOnlySpan()); "
         "  if d.ReadInt() <> 42 then return 2; end; "
         "  return 7; "

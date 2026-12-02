@@ -828,11 +828,19 @@ BEZEL_TEST(xmod_record_serialization_3140,
 // row flips from "rejected, not miswritten" to a value-and-width assertion —
 // which is what T13's own comment prescribed ("if a later change opens the
 // imported path without fixing the carriage, T12 goes red while this stays
-// green"). Both are green now, and the width is asserted on BOTH sides: 58
-// bytes here, 58 in T13 (50 before #9568 added the 4-byte length prefix to each
-// of the two field values), against the 22 the imported path measured before
-// the carriage. Equal values with unequal bytes is exactly what a round-trip on
-// its own cannot see, which is why the count is still checked explicitly.
+// green"). Both are green now, and the width is asserted on BOTH sides: 66
+// bytes here, 66 in T13 (50 before #9568 added the 4-byte length prefix to each
+// of the two field values; 58 before #9944 tagged every value with its kind),
+// against the 22 the imported path measured before the carriage. Equal values
+// with unequal bytes is exactly what a round-trip on its own cannot see, which
+// is why the count is still checked explicitly.
+//
+// fix #9944 (§2.15, v0.361): the binary wire tags every value with its kind
+// (the tag encoding is internal to the format).  The width grows by 8 — the
+// object tag (+1), the two field-name tags (+2), the inline array's tag (+1),
+// its three element tags (+3) and the `N` value's tag (+1) — so 58 -> 66 on
+// BOTH sides (the imported path and the local twin stay EQUAL, which is what
+// this pair of rows is about).
 // // per §9.8 (inline-array component) / §15.1 / §2.8.3 rule 4
 BEZEL_TEST(xmod_record_serialization_3140,
            imported_inline_array_component_round_trips_at_the_local_width) {
@@ -845,7 +853,7 @@ BEZEL_TEST(xmod_record_serialization_3140,
         "  using var s := new BinarySerializer(); "
         "  v.Serialize(s); "
         "  using var b := s.ToBytes(); "
-        "  if b.Length <> 58 then return 1; end if; "   // T13's local width
+        "  if b.Length <> 66 then return 1; end if; "   // T13's local width
         "  using var d := new BinaryDeserializer(b.AsReadOnlySpan()); "
         "  var v2 := InlineArrF2.Deserialize(d); "
         "  if v2.N <> 5 then return 2; end if; "
@@ -858,12 +866,16 @@ BEZEL_TEST(xmod_record_serialization_3140,
 }
 
 // T13 — ★ THE OVER-REJECTION CONTROL, and the WIRE-WIDTH pin. The same
-// declaration LOCALLY must still round-trip AND still occupy 58 bytes (count 4,
+// declaration LOCALLY must still round-trip AND still occupy 66 bytes (count 4,
 // then per field: name, 4-byte value-length prefix (#9568), value). Equal
 // values with unequal bytes is precisely what a round-trip cannot see, so the
 // width is asserted directly: if a later change opens the imported path without
 // fixing the carriage (#3183), T12 goes red while this stays green, and the two
-// together say which side moved. // per §9.8 / §15.1
+// together say which side moved.
+//
+// fix #9944 (§2.15, v0.361): the width pin moves 58 -> 66 with the value-kind
+// tag on the binary wire (see T12's comment for the byte-by-byte count).
+// // per §9.8 / §15.1
 BEZEL_TEST(xmod_record_serialization_3140,
            control_local_inline_array_round_trips_at_its_declared_width) {
     BEZEL_EXPECT_EQ(compileAndRunF2(
@@ -876,7 +888,7 @@ BEZEL_TEST(xmod_record_serialization_3140,
         "  using var s := new BinarySerializer(); "
         "  v.Serialize(s); "
         "  using var b := s.ToBytes(); "
-        "  if b.Length <> 58 then return 1; end if; "   // the measured width
+        "  if b.Length <> 66 then return 1; end if; "   // the measured width
         "  using var d := new BinaryDeserializer(b.AsReadOnlySpan()); "
         "  var v2 := InlineArrF2.Deserialize(d); "
         "  if v2.N <> 5 then return 2; end if; "
