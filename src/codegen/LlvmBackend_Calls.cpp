@@ -13836,6 +13836,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // resolution.
         const sema::TypeRef* dictEntryArgTy = nullptr;
         bool dictEntryForm = false;
+        // fix #10045 (spec §17.5 / §5.1, stdlib §4.8, v0.361): is the
+        // argument an ENTRY at all, and do its type arguments match the
+        // receiver's OWN K and V? §4.8's entry form's parameter is
+        // `DictionaryEntry<K, V>` — the receiver's own element type — so an
+        // entry whose type arguments do not BOTH match is a DIFFERENT type,
+        // and §5.1's closed table admits it at neither overload (no
+        // record→primitive row, no record→other-record row).
+        bool dictEntryShaped = false;
         if (call.args.size() == 1 && call.args[0].value &&
             (m == "Add" || m == "Contains" || m == "Remove") &&
             recvTy && recvTy->headName() == "Dictionary" &&
@@ -13844,12 +13852,33 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             dictEntryArgTy->kind == sema::TypeRef::Kind::Named &&
             !dictEntryArgTy->declaration &&
             dictEntryArgTy->headName() == "DictionaryEntry" &&
-            dictEntryArgTy->genericArgs.size() >= 2 &&
-            typeRefIdentityKey(dictEntryArgTy->genericArgs[0]) ==
-                typeRefIdentityKey(recvTy->genericArgs[0]) &&
-            typeRefIdentityKey(dictEntryArgTy->genericArgs[1]) ==
-                typeRefIdentityKey(recvTy->genericArgs[1]))
-            dictEntryForm = true;
+            dictEntryArgTy->genericArgs.size() >= 2) {
+            dictEntryShaped = true;
+            if (typeRefIdentityKey(dictEntryArgTy->genericArgs[0]) ==
+                    typeRefIdentityKey(recvTy->genericArgs[0]) &&
+                typeRefIdentityKey(dictEntryArgTy->genericArgs[1]) ==
+                    typeRefIdentityKey(recvTy->genericArgs[1]))
+                dictEntryForm = true;
+        }
+        // fix #10045 (spec §17.5 / §5.1, stdlib §4.8, v0.361): the entry's
+        // type arguments do NOT match the receiver's, so this is NOT the
+        // entry-shaped overload, and it must NOT fall through to the KEYED
+        // arms below: those spill the whole `{K, V}` entry STRUCT into the
+        // key slot and the runtime hashes the slot's first `key_size` bytes
+        // — the entry's own `Key` field — so the answer would be the KEY
+        // comparison, not §4.8's rule ("the key is present AND the stored
+        // value equals `entry.Value`"). Refuse loudly instead. Sema already
+        // refuses this shape (§5.1's record-to-primitive row), so reaching
+        // here means sema and codegen disagree about the entry's identity —
+        // a loud refusal is the safe answer. (The OPERATOR path's twin
+        // guard is `LlvmBackend_Exprs.cpp`'s `in` arm — fix #10023, whose
+        // comment states the same rule for the same reason.)
+        if (dictEntryShaped && !dictEntryForm) {
+            ctx_.diagnostics().report(
+                Severity::Error, call.span.begin,
+                "not yet implemented: codegen for this `Dictionary` call form");
+            return nullptr;
+        }
         // Reading the entry's `Key` and `Value` fields, and §4.8's entry-form
         // PROBE, both live in `codegen/LlvmBackend_DictEntry.hpp` (fix #10023):
         // the ONE place the CALL path (`d.Contains(e)` / `d.Remove(e)`) and

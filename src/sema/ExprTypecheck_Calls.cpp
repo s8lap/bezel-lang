@@ -35010,12 +35010,48 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
         // — the Dictionary entry form's "present AND the value matches"
         // probe, read over the Counter's counts — and `c.Remove(e)` compiled
         // and then threw `InvalidOperationException` at run time.)
+        //
+        // fix #10045 (spec §17.5 / §5.1, stdlib §4.8, v0.361): the entry's
+        // type arguments must MATCH the receiver's OWN K and V. stdlib §4.8
+        // declares `Dictionary<K, V>: ICollection<DictionaryEntry<K, V>>`,
+        // so the entry form's parameter is `DictionaryEntry<K, V>` — THE
+        // RECEIVER'S OWN element type — and the class's own member beside it
+        // is `Contains(key: K)`. A `DictionaryEntry<K', V'>` whose type
+        // arguments do not match is compatible with NEITHER: §5.1's
+        // implicit-conversion table is closed and lists no record→primitive
+        // row (so it is not the keyed form) and no record→other-record row
+        // (so it is not the entry form either). Such an operand is therefore
+        // NOT the entry form at all: it is checked as a KEY, and §5.1
+        // refuses it with the ordinary record-to-primitive diagnostic.
+        //
+        // This is the CALL-path twin of the OPERATOR path's rule (#10023,
+        // `src/sema/ExprTypecheck_Exprs.cpp`'s `inEntrySource`), which
+        // already requires the same identity — so the two spellings of ONE
+        // question ("is this entry in this dictionary?") cannot disagree.
+        // It is also the rule the CODEGEN path already used
+        // (`LlvmBackend_Calls.cpp`'s `dictEntryForm`: the entry's K and V
+        // must both match the receiver's, or the call is NOT the entry form).
+        //
+        // MEASURED on the base: `Dictionary<int, int>.Contains(
+        // DictionaryEntry<int, string>)` compiled with NO diagnostic and
+        // answered `True` — the KEYED arm, which spills the whole `{K, V}`
+        // entry struct into the key slot and hashes the slot's first
+        // `key_size` bytes (the entry's own `Key` field). The answer was the
+        // KEY comparison, not §4.8's rule ("the key is present AND the
+        // stored value equals `entry.Value`"), and it was right only by
+        // accident.
+        const bool entryTypeMatches =
+            argTy->kind == TypeRef::Kind::Named && !argTy->declaration &&
+            argTy->headName() == "DictionaryEntry" &&
+            argTy->genericArgs.size() >= 2 &&
+            recvTy->genericArgs.size() >= 2 &&
+            typeRefEqual(argTy->genericArgs[0], recvTy->genericArgs[0]) &&
+            typeRefEqual(argTy->genericArgs[1], recvTy->genericArgs[1]);
         const bool entryShapedPos =
             colName == "Dictionary" && !recvTy->counterView && i == 0 &&
             ce.args.size() == 1 &&
             (m == "Add" || m == "Contains" || m == "Remove") &&
-            argTy->kind == TypeRef::Kind::Named && !argTy->declaration &&
-            argTy->headName() == "DictionaryEntry";
+            entryTypeMatches;
         checkAssignable(
             argTy, paramTy, a.value->span.begin,
             std::string("argument to `") + std::string(diagName) + "<T>." +
