@@ -3233,6 +3233,52 @@ private:
     bool typeParamIsSubtypeOfTypeParam(std::string_view from,
                                         std::string_view to) const;
 
+    // fix #10072 (§26.4 *Type-parameter binding*, §5.1, §3.6 rule 2, v0.361):
+    // the IDENTITY of a type-parameter spelling in this scope, and the
+    // BLOCK-VOCABULARY spelling of it.
+    //
+    // §26.4 *Type-parameter binding*: "In the extended type's argument
+    // positions, each bare single-segment non-nullable identifier introduces
+    // a fresh block-level type parameter — *always*, shadowing any
+    // same-named type in scope". So inside a generic EXTENSION block the
+    // SAME type is spelled TWO ways: the block's fresh name
+    // (`extension Pair<P, Q>`) and the EXTENDED TYPE's own name
+    // (`class Pair<K, V>`) — and the compiler keeps the extended type's
+    // name where the block's own signatures use the block's name
+    // (`this.a` over `class Pair<K, V>` reads as `K`, and `K` is NOT a
+    // type name in scope inside the block: `x: K` there is "unresolved type
+    // name `K`"). The two vocabularies denote ONE type at the SAME
+    // argument position and DIFFERENT types at different positions, so a
+    // name-keyed comparison cannot decide "the same type" across them.
+    //
+    // The answer is therefore keyed by ARGUMENT POSITION:
+    //   "p<i>"  — the type at argument position `i` of the extended type
+    //              (the block's fresh parameter there, or the extended
+    //              type's own parameter — §26.4 binds one type per
+    //              position);
+    //   "x<i>"  — the extended type's own parameter at position `i` where
+    //              the head binds a CONCRETE type, so the parameter's type
+    //              is that composite and not a bare parameter at all;
+    //   "m<n>"  — the enclosing METHOD's own type parameter `n` (a third
+    //              vocabulary, with no relation to the other two);
+    //   "n<n>"  — a block parameter bound at a NESTED argument position
+    //              (§26.4: the binding applies "at any nesting depth"),
+    //              which has no position on the extended type;
+    //   ""      — the spelling is not a type parameter of this scope, or it
+    //              is a spelling the two vocabularies share at DIFFERENT
+    //              positions (the block's scope resolves it to the block's
+    //              parameter while the compiler's member-access spelling
+    //              carries the extended type's) — such a pair is left
+    //              alone rather than decided on a name that does not
+    //              decide the question.
+    // Outside an extension block the scope has ONE vocabulary, and the
+    // token is the name itself.
+    struct TypeParamIdentity {
+        std::string token;      // "" = not decidable here
+        std::string blockName;  // the block-vocabulary spelling ("" if none)
+    };
+    TypeParamIdentity typeParamIdentity(std::string_view name) const;
+
     // fix #6295 item 1 (§14.2, §27.6, stdlib §2.2, v0.355): does the type
     // parameter `paramName` satisfy the SELF-RECURRENT bound `where T:
     // IComparable<T>`?

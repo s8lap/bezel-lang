@@ -7429,6 +7429,147 @@ bool ExprTC::typeParamIsSubtypeOfTypeParam(std::string_view from,
     return false;
 }
 
+// fix #10072 (§26.4 *Type-parameter binding*, §5.1, §3.6 rule 2, v0.361): see
+// the declaration in ExprTypecheck_impl.hpp. The IDENTITY of a type-parameter
+// spelling in this scope.
+//
+// WHY A POSITION AND NOT A NAME. §26.4 *Type-parameter binding* binds the
+// block's fresh parameter at each of the EXTENDED TYPE's argument positions,
+// so the block's parameter at position `i` and the extended type's own
+// parameter at position `i` are ONE type, and parameters at DIFFERENT
+// positions are different types. Inside the block the compiler keeps BOTH
+// names — the block's (`extension Pair<P, Q>`) in the block's own
+// signatures, the extended type's (`class Pair<K, V>`) in the member-access
+// substitution (`this.a` reads as `K`) — so a name-keyed comparison cannot
+// decide "the same type" across the two vocabularies. This maps a spelling
+// onto its ARGUMENT POSITION instead.
+//
+// THE THREE SOURCES OF A POSITION.
+//   * the head's fresh parameters: the top-level argument positions of the
+//     extension's target type whose argument is a bare single-segment
+//     non-nullable identifier (§26.4; a concrete instantiation binds
+//     nothing, and a nested identifier binds a parameter of its own —
+//     §26.4: "The binding rule applies at any nesting depth" — which has no
+//     position on the extended type);
+//   * the extended type's own parameters: `currentType_->genericParams`, in
+//     declaration order, which is the argument-position order;
+//   * the enclosing method's own parameters: a THIRD vocabulary, with no
+//     relation to the other two.
+//
+// THE SPELLING THE TWO VOCABULARIES SHARE. §26.4's binding is "always,
+// shadowing any same-named type in scope", so a name the head binds AND the
+// extended type uses resolves to the BLOCK's parameter inside the block,
+// while the compiler's member-access spelling carries the EXTENDED type's.
+// When the two are at the SAME position they denote one type and the
+// spelling is unambiguous; when they are at DIFFERENT positions the spelling
+// alone cannot decide the question, and the pair is LEFT ALONE (the empty
+// token) rather than decided on a name that does not decide it.
+ExprTC::TypeParamIdentity ExprTC::typeParamIdentity(std::string_view name)
+    const {
+    TypeParamIdentity id;
+    if (name.empty()) return id;
+    const std::unordered_set<std::string_view> scopeNames =
+        currentScopeGenericParamNames();
+    const ast::ExtensionDecl* extDecl = nullptr;
+    if (currentExtension_ && currentExtension_->decl)
+        extDecl = dynamic_cast<const ast::ExtensionDecl*>(
+            currentExtension_->decl);
+    // NOT an extension block: the scope has ONE vocabulary, so the name is
+    // the identity (§5.1's identity row).
+    if (!extDecl || !currentType_) {
+        if (!scopeNames.count(name)) return id;
+        id.token = std::string("s") + std::string(name);
+        id.blockName = std::string(name);
+        return id;
+    }
+    // The head's fresh parameters, by argument position (§26.4).
+    std::unordered_map<std::string_view, int> blockPos;
+    std::vector<std::string_view> headArgBlockName;
+    if (extDecl->targetType) {
+        const auto& args = extDecl->targetType->genericArgs;
+        headArgBlockName.assign(args.size(), std::string_view());
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            const ast::Type* ga = args[i].get();
+            if (!ga) continue;
+            if (ga->kind != ast::TypeKind::Named || !ga->name) continue;
+            if (ga->name->parts.size() != 1) continue;
+            if (!ga->genericArgs.empty()) continue;  // a concrete head
+            if (ga->nullable) continue;               // `T?` binds nothing
+            const std::string_view n = ga->name->parts[0];
+            headArgBlockName[i] = n;
+            blockPos.emplace(n, static_cast<int>(i));
+        }
+    }
+    // The EXTENDED TYPE's own parameters, by argument position.
+    std::unordered_map<std::string_view, int> extPos;
+    {
+        int j = 0;
+        for (const Symbol* gp : currentType_->genericParams) {
+            if (gp) extPos.emplace(gp->name, j);
+            ++j;
+        }
+    }
+    // The enclosing METHOD's own parameters (§14.1 *Type-parameter names*).
+    const bool isMethodParam = [&] {
+        if (!currentMethodDecl_) return false;
+        for (const auto& gp : currentMethodDecl_->genericParams)
+            if (gp.name == name) return true;
+        return false;
+    }();
+    const auto bIt = blockPos.find(name);
+    const auto eIt = extPos.find(name);
+    if (bIt != blockPos.end() && eIt != extPos.end() &&
+        bIt->second != eIt->second) {
+        // The spelling is in BOTH vocabularies at DIFFERENT argument
+        // positions: §26.4's shadowing resolves it to the block's
+        // parameter, the member-access substitution carries the extended
+        // type's. Undecidable from the spelling — leave the pair alone.
+        return id;
+    }
+    if (bIt != blockPos.end()) {
+        // The BLOCK's own parameter: the type at its argument position.
+        id.token = "p" + std::to_string(bIt->second);
+        id.blockName = std::string(name);
+        return id;
+    }
+    if (eIt != extPos.end()) {
+        // The EXTENDED TYPE's own parameter — the spelling the member-access
+        // substitution keeps. If the enclosing METHOD declares a parameter of
+        // the same name, the block's scope resolves the spelling to the
+        // method's while the member-access spelling carries the extended
+        // type's: undecidable, leave the pair alone.
+        if (isMethodParam) return id;
+        const int j = eIt->second;
+        if (j >= 0 && j < static_cast<int>(headArgBlockName.size()) &&
+            !headArgBlockName[j].empty()) {
+            // The head binds a fresh parameter at this position: one type.
+            id.token = "p" + std::to_string(j);
+            id.blockName = std::string(headArgBlockName[j]);
+        } else {
+            // The head binds a CONCRETE type at this position, so the
+            // extended type's parameter is that composite — not a bare type
+            // parameter, and no block-vocabulary spelling of its own.
+            id.token = "x" + std::to_string(j);
+        }
+        return id;
+    }
+    if (isMethodParam) {
+        id.token = "m" + std::string(name);
+        id.blockName = std::string(name);
+        return id;
+    }
+    // A block parameter bound at a NESTED argument position (§26.4: the
+    // binding applies "at any nesting depth"): its own type, with no
+    // position on the extended type.
+    if (extDecl->targetType &&
+        isExtensionTargetTypeParam(*extDecl->targetType, name)) {
+        id.token = "n" + std::string(name);
+        id.blockName = std::string(name);
+        return id;
+    }
+    return id;
+}
+
 // fix #9585 (§14.2 *A type parameter as the type argument* case 1, v0.361):
 // the DECLARED constraint kinds of the type parameter `name` in scope.
 //
@@ -12973,8 +13114,10 @@ void ExprTC::checkAssignable(
             // Not a type-parameter pair — leave every other arm's answer
             // standing.
         } else {
-            std::unordered_set<std::string_view> scopeNames =
-                currentScopeGenericParamNames();
+            // fix #10072 (§26.4 *Type-parameter binding*, §5.1, §3.6 rule 2,
+            // v0.361): the IDENTITY of each spelling, keyed by ARGUMENT
+            // POSITION inside an extension block.
+            //
             // ⚠ INSIDE AN EXTENSION BLOCK (§26.4) the type-parameter
             // vocabulary is TWO-WAY: the EXTENDED TYPE's own parameters and
             // the BLOCK's fresh parameters denote the SAME type at the
@@ -12985,48 +13128,68 @@ void ExprTC::checkAssignable(
             // the block's own signatures use the BLOCK's name (`this._v`
             // reads as `U` where `Peek(): W` writes `W`). A name-keyed
             // comparison therefore cannot decide "the same type" across the
-            // two vocabularies, so the EXTENDED type's parameter names are
-            // excluded from the scope set here: a pair that mixes them is
-            // LEFT ALONE (this arm does not fire) rather than rejected on a
-            // name that does not decide the question.
+            // two vocabularies.
             //
-            // MEASURED: without this exclusion the well-typed
-            // `extension Box<W> { public method Peek(): W => this._v; }` (whose
-            // `this._v` is Box's `U` at Box's `U` argument position — the very
-            // position `W` is bound to) was REJECTED, breaking
+            // fix #8808 handled that by EXCLUDING the extended type's
+            // parameter names from the scope set, which left the pair that
+            // MIXES the two vocabularies undecided — the hole #10072 is:
+            // `extension Pair<P, Q>` over `class Pair<K, V>` accepted
+            // `this.a` (Pair's `K`, argument position 0) at a `Q` (the
+            // block's parameter at position 1) slot, where §5.1 lists no
+            // conversion between two type parameters. `typeParamIdentity`
+            // (the declaration in ExprTypecheck_impl.hpp) maps each spelling
+            // onto its ARGUMENT POSITION instead, so the same-position pair
+            // is admitted and the different-position pair is refused — with
+            // this arm's own wording, ONE diagnostic.
+            //
+            // MEASURED: a blanket exclusion of the extended type's names (the
+            // #8808 shape) REJECTED the well-typed `extension Box<W> {
+            // public method Peek(): W => this._v; }` (whose `this._v` is
+            // Box's `U` at Box's `U` argument position — the very position
+            // `W` is bound to), breaking
             // `generic_extension_773.self_call_free_var_signature_member-
             // resolves_and_runs_4238` and `.self_call_to_computed_property_4292`.
-            if (currentExtension_ && currentExtension_->decl && currentType_)
-                for (const Symbol* gp : currentType_->genericParams)
-                    if (gp) scopeNames.erase(gp->name);
+            // The position mapping admits that same-position pair and refuses
+            // only the different-position one.
+            const TypeParamIdentity fromId = typeParamIdentity(fromTpHead);
+            const TypeParamIdentity toId = typeParamIdentity(toTpHead);
             // `toIsCalleeFreeParam`: a callee's own unsubstituted method type
             // parameter is an INFERENCE slot (`Id(5)` infers `T = int`), not a
             // conversion target — the same exemption narrow #4915 gave
             // #4810's arm, read the same way (the caller's `freeTypeParamNames`).
             const bool toIsCalleeFreeParam =
                 freeTypeParamNames && freeTypeParamNames->count(toTpHead) > 0;
-            if (scopeNames.count(fromTpHead) && scopeNames.count(toTpHead) &&
+            // An empty token is a spelling this scope does not decide: not a
+            // type parameter at all, or one the two extension vocabularies
+            // share at different argument positions (the pair is then left
+            // alone, not decided on a name that does not decide it). An empty
+            // `blockName` is a type that is not a bare type parameter (the
+            // head binds a CONCRETE type at that argument position).
+            if (!fromId.token.empty() && !toId.token.empty() &&
+                !fromId.blockName.empty() && !toId.blockName.empty() &&
                 !toIsCalleeFreeParam) {
-                if (fromTpHead == toTpHead) return;  // identity (§5.1)
+                // identity (§5.1's identity row — the same type at itself)
+                if (fromId.token == toId.token) return;
                 // §14.2 *Type-parameter bounds*: `where T: U` (and the chains
                 // through it) makes a `T`-typed value a `U`-typed value.
-                if (typeParamIsSubtypeOfTypeParam(fromTpHead, toTpHead))
+                if (typeParamIsSubtypeOfTypeParam(fromId.blockName,
+                                                  toId.blockName))
                     return;
                 reportNotConvertible(
                     std::string("the type parameter `") +
-                    std::string(fromTpHead) +
+                    std::string(fromId.blockName) +
                     "` is not implicitly convertible to the type parameter `" +
-                    std::string(toTpHead) +
+                    std::string(toId.blockName) +
                     "` — §5.1 lists no conversion between two type parameters "
                     "of the same declaration (its identity row covers a type "
                     "parameter only at itself), and §3.6 rule 2 checks the body "
                     "under the weakest assumption its constraints establish: "
-                    "without a `where " + std::string(fromTpHead) + ": " +
-                    std::string(toTpHead) +
+                    "without a `where " + std::string(fromId.blockName) + ": " +
+                    std::string(toId.blockName) +
                     "` bound the two are unrelated types; convert explicitly "
                     "(§5.2), or constrain `" +
-                    std::string(fromTpHead) + "` to `" +
-                    std::string(toTpHead) +
+                    std::string(fromId.blockName) + "` to `" +
+                    std::string(toId.blockName) +
                     "` (or to an interface both conform to) if that relation "
                     "is what you mean");
                 return;
