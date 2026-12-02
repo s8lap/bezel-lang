@@ -30192,8 +30192,45 @@ llvm::Value* Emitter::emitInlineGenericMethod(
     // emitGenericSpecialization passed a BLOCK-bodied CallableInfo.
     const bool asyncExprBody = ci.bodyKind == ast::MethodBodyKind::Expression &&
                                 ci.exprBody && isAsyncMethod(ms);
+    // fix #10095 (§15.4 *Collection literals* / §22.2 *Method bodies*, v0.361):
+    // an arrow body whose whole expression is a COLLECTION LITERAL cannot take
+    // the INLINE route below.
+    //
+    // §15.4: a collection literal "names no target type of its own" — the
+    // target comes from the CONTEXT (the declared return type) — and it is
+    // "not a general expression value", so `lowerExpr` returns NULL for a
+    // `CollectionLiteralExpr`. The inline route lowers the body with
+    // `lowerExpr`, so the literal never lowered, `bodyEmitted` stayed false,
+    // and the CALL SITE fell through to the compiled ERASED TEMPLATE
+    // (`bz$M.Program$B`), whose parameter and return types are the i32
+    // placeholders — an IR-verify failure ("Call parameter type does not
+    // match function signature!") at `Program.B<string>("s")`, and a
+    // wrong-value call wherever the placeholder happened to match.
+    //
+    // §22.2: "`=> expression` replaces the block", i.e. an expression body IS
+    // `{ return E; }`. So the arrow body must take the SAME route the block
+    // body's `return E;` takes — the MONOMORPHISATION route below
+    // (`emitGenericSpecialization` -> `buildSpecializedMethodFn`), whose
+    // arrow face already lowers a collection literal against the DECLARED
+    // return type (`lowerReturnCollectionLiteral`, #6325) and whose block
+    // face reaches the same helper through the ReturnStmt arm
+    // (LlvmBackend_Stmts.cpp). The block body already takes that route (its
+    // `return` emits a `ret`, which cannot be inlined into the caller), so
+    // this is the arrow body's half of ONE rule, not a second materialisation
+    // path: after the fix the two spellings differ only in the AST.
+    //
+    // The alternative — lowering the literal in the INLINE route — would
+    // also fix the IR shape, but it would NOT be §22.2's equivalence: the
+    // inline route binds the parameters into the CALLER's frame without the
+    // function-body prolog (`bindParameters` + the owned-parameter auto-drop
+    // of §28.3), so an `owned T` parameter (`F<T, U>(t: owned T): owned
+    // Array<U> where T: U => [t];`) would leak there while its block twin
+    // discharges it.
+    const bool arrowBodyIsCollectionLiteral =
+        ci.bodyKind == ast::MethodBodyKind::Expression && ci.exprBody &&
+        dynamic_cast<const ast::CollectionLiteralExpr*>(ci.exprBody) != nullptr;
     if (ci.bodyKind == ast::MethodBodyKind::Expression && ci.exprBody &&
-        !asyncExprBody) {
+        !asyncExprBody && !arrowBodyIsCollectionLiteral) {
         // fix #3497: #2963's discriminator, taken around the body's lowering.
         // A value came back ⇒ the body lowered. No value but real work emitted
         // ⇒ the body lowered and its result is unit — the shape that ran twice.
@@ -30313,18 +30350,99 @@ llvm::Value* Emitter::emitInlineGenericMethod(
         // then a no-op); in a method-reference thunk, where the body is the
         // thunk's whole expression, they are discharged here, after the mint.
         flushHeldK8RecvTemps();
-    } else if (ci.bodyKind == ast::MethodBodyKind::Block || asyncExprBody) {
+    } else if (ci.bodyKind == ast::MethodBodyKind::Block || asyncExprBody ||
+               arrowBodyIsCollectionLiteral) {
         // Block body: compile a specialized function and call it.
         // Inlining block bodies is problematic because `return` generates
         // `ret` in the outer function. Instead, monomorphize: compile a
         // concrete version of the function with the active substitution.
+        //
+        // fix #10095 (§15.4 / §22.2, v0.361): an arrow body that is a
+        // COLLECTION LITERAL joins the block body HERE, for the reason in
+        // `arrowBodyIsCollectionLiteral`'s own comment: the literal cannot be
+        // lowered by `lowerExpr` (it names no target type of its own), so
+        // the inline route above declined it and the call site fell through
+        // to the erased template. This arm is the SAME monomorphisation
+        // route, and the block face's machinery is the one the block twin
+        // uses.
+        //
+        // §22.2: "`=> expression` replaces the block", i.e. an expression
+        // body IS `{ return E; }` — so the arrow body is handed to the block
+        // face AS that block: the synthesised `return <exprBody>` reaches the
+        // ReturnStmt arm, whose collection-literal arm lowers the literal
+        // against the declared return type (`lowerReturnCollectionLiteral`)
+        // exactly as the block twin's `return [..];` does.
+        //
+        // It must be the BLOCK face, not the specialisation's arrow face:
+        // the arrow face opens no scope, so the `owned` parameter's §28.3
+        // auto-drop (`F<T, U>(t: owned T): owned Array<U> where T: U =>
+        // [t];` — the `owned T` is discharged at the callee's scope end) had
+        // nowhere to be discharged and the element leaked on every call
+        // (MEASURED: 3200 byte(s) in 200 allocation(s) under ASan — one
+        // `Dog` per call). The block face's scope discharges it, as the
+        // block twin's does.
+        //
+        // The synthesis mirrors the ASYNC arrow body's own (#9017): the
+        // ReturnStmt BORROWS the AST-owned exprBody for the duration of the
+        // emission, and the ownership is given back afterwards so the AST
+        // node's destructor does not free it.
         //
         // fix #9017 (§30.1, v0.361): an EXPRESSION-bodied ASYNC method joins
         // the block body HERE — `ci` is passed UNCHANGED (bodyKind ==
         // Expression, exprBody set), so buildSpecializedMethodFn's
         // expression-body arm synthesizes the `return <exprBody>` and routes it
         // through the async state machine, minting a Task like the block twin.
-        result = emitGenericSpecialization(ms, args, ci, argExprs);
+        if (arrowBodyIsCollectionLiteral) {
+            // §28.3 (the `owned` PARAMETER's affine auto-drop), applied to
+            // the arrow body.
+            //
+            // §22.2: `=> E` IS `{ return E; }` — so the obligations the
+            // BLOCK form's body carries are the arrow body's obligations too.
+            // One of them is the §28.3 auto-drop of an `owned` PARAMETER the
+            // body never discharges: `F<T, U>(t: owned T): owned Array<U>
+            // where T: U => [t];` neither moves nor returns nor disposes
+            // `t` (the literal READS its element), so the parameter is
+            // undischarged and the method owes its disposal at its end —
+            // exactly what the block twin's `return [t];` does (MEASURED on
+            // the block twin: the parameter is disposed in the specialisation
+            // body's scope-exit path).
+            //
+            // The OWNERSHIP pass cannot deliver that verdict for an arrow
+            // body: it analyses a BLOCK body in full (`MethodOwnership::run`
+            // — which sets the auto-drop verdict) and an EXPRESSION body
+            // only with the narrow return-position checks
+            // (`runExprBodyOwningReturnCheck`), so an arrow body's `owned`
+            // parameter never gets the verdict and the specialisation's
+            // scope registers it for the UNWIND edge only — an arrow body
+            // has no unwind edge, so the parameter was never disposed and
+            // LEAKED on every call (MEASURED: 3200 byte(s) in 200
+            // allocation(s) under ASan — one `Dog` per call).
+            //
+            // The verdict applied here is the BLOCK form's, and it is safe
+            // for the same reason the block form's is: the scope-exit
+            // disposal is NULL-GUARDED on the parameter's slot, so a body
+            // that DID discharge the parameter (a `move` or a `Dispose()`
+            // inside the literal) leaves the slot empty and the disposal
+            // stands down.
+            for (sema::Symbol* sym : ms->params) {
+                auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
+                if (ps && ps->modifier == "owned") ps->autoDropAtScopeEnd = true;
+            }
+            std::vector<std::unique_ptr<ast::Stmt>> synthBody;
+            auto ret = std::make_unique<ast::ReturnStmt>();
+            ret->span = ci.exprBody->span;
+            ret->value.reset(const_cast<ast::Expr*>(ci.exprBody));
+            synthBody.push_back(std::move(ret));
+            CallableInfo aci = ci;
+            aci.bodyKind = ast::MethodBodyKind::Block;
+            aci.stmts = &synthBody;
+            aci.exprBody = nullptr;
+            result = emitGenericSpecialization(ms, args, aci, argExprs);
+            if (auto* rs = dynamic_cast<ast::ReturnStmt*>(synthBody[0].get()))
+                (void)rs->value.release();
+        } else {
+            result = emitGenericSpecialization(ms, args, ci, argExprs);
+        }
         // fix #3497: exact for this arm without the footprint — emitGeneric
         // Specialization returns the `CallInst` (void-typed for a unit method,
         // hence non-null) on every path that emits a call, and nullptr only

@@ -71974,11 +71974,34 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         // fix #455 parity: a nullable VALUE element (int?/bool?/enum?/record?)
         // may lower to its inner value; lift it to the tagged {hasValue, T}
         // struct the runtime stores (matching esz).
-        if (elemRef && isNullableValueTy(elemRef)) {
-            llvm::StructType* expected = nullableValueStructTy(elemRef);
+        //
+        // fix #10095 (§5.1 / §14.1 / §3.6 rule 2, v0.361): the element type
+        // of a MONOMORPHISED body's collection is the DECLARATION's
+        // placeholder (`T?`), so `isNullableValueTy(T?)` was FALSE and the
+        // element was stored RAW — a bare `i32` — into the slot the nullable
+        // carrier occupies ({i8 hasValue; i32 value}, 8 bytes), so the
+        // element read back as garbage (`Array<int?>` at `T = int` read 0 for
+        // the value 5). §14.1: monomorphization keeps the DECLARATION's
+        // spelling; §3.6 rule 2: the element category is fixed at the
+        // INSTANTIATION. Resolve the placeholder through the ACTIVE binding
+        // FIRST — #568's `nullableTypeParamConcrete`, which KEEPS the `?`
+        // (plain `resolveTypeParamRef` drops it, and the carrier needs it).
+        // The RESOLVED type is also what `nullableValueStructTy` /
+        // `wrapNullableValue` must read: the placeholder names no payload
+        // type of its own, so the carrier it asked for was the i32 placeholder
+        // struct rather than the instantiated one.
+        const sema::TypeRef* elemForCarrier = elemRef;
+        sema::TypeRef concreteCarrier;
+        if (elemRef && elemRef->nullable && !isNullableValueTy(elemRef)) {
+            if (nullableTypeParamConcrete(elemRef, concreteCarrier))
+                elemForCarrier = &concreteCarrier;
+        }
+        if (elemForCarrier && isNullableValueTy(elemForCarrier)) {
+            llvm::StructType* expected = nullableValueStructTy(elemForCarrier);
             if (expected && ev->getType() != expected) {
-                ev = ev->getType()->isPointerTy() ? nullableValueNull(elemRef)
-                                                  : wrapNullableValue(elemRef, ev);
+                ev = ev->getType()->isPointerTy()
+                         ? nullableValueNull(elemForCarrier)
+                         : wrapNullableValue(elemForCarrier, ev);
             }
         } else if (ev->getType() != elemLlvmTy) {
             // §5.1: widen/narrow a numeric element to the declared element type
