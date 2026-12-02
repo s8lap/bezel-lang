@@ -8012,6 +8012,11 @@ std::vector<MethodSymbol*> ExprTC::methodRefOverloadCandidates(
     if (!ms) return out;
     if (ms->parent) {
         collectHierarchyOverloads(ms->parent, ms->name, out);
+        // fix #10052 (§27.6, §14.2, §22.6, v0.361): "the reference considers
+        // the same candidate set as the call" — a receiver that is a bare type
+        // parameter has the UNION of every bound's same-name members on its
+        // surface, not the first bound's alone.
+        collectConstraintBoundOverloads(refExpr, ms->name, out);
         // fix #8295 (§27.6 *References to generic methods* / §14.5's list
         // rule, v0.355): the list rule is a filter on the candidate SET, and
         // this is the set the selection ranks over.

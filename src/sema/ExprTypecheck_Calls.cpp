@@ -6466,6 +6466,27 @@ void ExprTC::collectConstraintBoundOverloads(
                 collectHierarchyOverloads(ms->parent, memberName, group);
             if (group.empty()) group.push_back(ms);
             for (MethodSymbol* c : group) found.push_back(c);
+            // fix #10063 (§14.2, §11.4, §22.6, v0.361): a bound's surface
+            // includes the members of every interface it EXTENDS
+            // (`collectHierarchyOverloads` follows class bases only), so each
+            // interface ancestor of the bound contributes its same-name
+            // members too.
+            std::vector<TypeSymbol*> ifaces;
+            std::unordered_set<TypeSymbol*> seenIf{ctr->declaration};
+            ifaces.push_back(ctr->declaration);
+            for (std::size_t k = 0; k < ifaces.size(); ++k) {
+                TypeSymbol* cur = ifaces[k];
+                if (!cur) continue;
+                for (TypeSymbol* b : cur->baseTypes) {
+                    if (!b || b->kind != ast::TypeDeclKind::Interface ||
+                        !seenIf.insert(b).second)
+                        continue;
+                    ifaces.push_back(b);
+                    std::vector<MethodSymbol*> g2;
+                    collectHierarchyOverloads(b, memberName, g2);
+                    for (MethodSymbol* c : g2) found.push_back(c);
+                }
+            }
             return false;  // EVERY bound contributes — §14.2
         });
     // fix #10064 (§14.2, §22.6, v0.361): each member is read at the bound it
