@@ -35,6 +35,16 @@ bool nameSlotIsReservedWord(const Token& tok, bool bodyClosesWithEnd) {
     return true;
 }
 
+// §A.4 `Member` / §13.3 (v0.361, #10101): the Visibility keywords — the
+// tokens that open a member's access surface. Each is a RESERVED word
+// (§1.4 / Appendix B.1), so none of them can occur inside a field's type
+// or initializer — the ONE exception is a local type declaration (§21.10),
+// whose own members carry a Visibility.
+bool isVisibilityKeyword(std::string_view text) {
+    return text == "public" || text == "private" ||
+           text == "internal" || text == "protected";
+}
+
 // §A.4 `Member` (v0.361, #10041): the member-kind keywords — the tokens
 // that open a member's body. Each is a RESERVED word (§1.4 / Appendix B.1),
 // so none of them can occur inside a field's type or initializer.
@@ -2187,10 +2197,7 @@ bool Parser::atMemberStart() {
     if (current_.kind == TokenKind::Keyword) {
         // The Visibility slot (A.4: every member kind but the three
         // no-visibility exceptions of §13.3 carries one).
-        if (isKeyword("public") || isKeyword("private") ||
-            isKeyword("internal") || isKeyword("protected")) {
-            return true;
-        }
+        if (isVisibilityKeyword(current_.text)) return true;
         // The member-kind keywords.
         if (isMemberKindKeyword(current_.text)) return true;
         // A member modifier — but only when it modifies a member kind.
@@ -2222,6 +2229,23 @@ bool Parser::atMemberStart() {
 // steps over it (as it did before #10041); a member start or the body's
 // 'end' ends the scan and the member loop KEEPS that boundary, so the next
 // member's own diagnostic is still reported.
+//
+// §A.4 `Member` / §13.3 (v0.361, #10101): a Visibility keyword is a
+// RESERVED word and opens a member, and NO member can be declared inside a
+// field's type or initializer — so a Visibility keyword found at ANY depth
+// is the NEXT member's start, and the depth counters are reset there (so
+// the member-start test below runs on it). Without that, a failed member
+// whose tail left a bracket group ('(' / '[' / '{') or a `do` block
+// unclosed never brought the counters back to 0, and the scan ran on to
+// EOF — eating every later member, the body's `end` and the declarations
+// that follow it.
+//
+// The ONE exception is a local type declaration (§21.10): the local type's
+// OWN members carry a Visibility (A.4 `Member`), so a Visibility keyword
+// inside one belongs to the local type and not to the next member. The
+// counter below opens at the local type's keyword and closes at the next
+// 'end' — the same 'end' the block counter above closes there, so a tail
+// that holds a local type declaration keeps the behaviour it had.
 void Parser::skipToNextMemberStart() {
     // Bracket groups inside the failed declaration: a call's argument list,
     // an index, an object initializer.
@@ -2231,7 +2255,20 @@ void Parser::skipToNextMemberStart() {
     // occur in a field's initializer), a `case` statement and a `try`
     // statement.
     int blocks = 0;
+    // Local type declarations inside those blocks (A.6 `LocalTypeDecl ::=
+    // RecordDecl | EnumDecl` — §21.10): the local type's own members carry
+    // a Visibility, so the Visibility test must not fire inside one.
+    int localTypes = 0;
     while (current_.kind != TokenKind::EndOfFile) {
+        if ((brackets != 0 || blocks != 0) && localTypes == 0 &&
+            current_.kind == TokenKind::Keyword &&
+            isVisibilityKeyword(current_.text)) {
+            // The next member's start, inside an unclosed bracket group or
+            // block (§A.4 `Member`, v0.361, #10101): the tail's own depth
+            // is the failed declaration's, so it is dropped here.
+            brackets = 0;
+            blocks = 0;
+        }
         if (brackets == 0 && blocks == 0) {
             // The failed member's own ';' — the end of its declaration.
             if (isPunctuator(";")) return;
@@ -2255,8 +2292,16 @@ void Parser::skipToNextMemberStart() {
             // block); in the initializer's own expression position the
             // §20 if-EXPRESSION is parenthesized and carries no 'end'.
             ++blocks;
+        } else if (blocks > 0 &&
+                   (isKeyword("record") || isKeyword("enum"))) {
+            // §21.10 / A.6 `LocalTypeDecl` — a local type declaration is a
+            // STATEMENT, so it can occur inside the failed declaration's
+            // block. Its own members carry a Visibility, so the Visibility
+            // test above must not fire inside it.
+            ++localTypes;
         } else if (isKeyword("end") && blocks > 0) {
             --blocks;
+            if (localTypes > 0) --localTypes;
             advance();
             // §1.6: the closing 'end' may repeat the keyword that introduced
             // the construct (`end do;`, `end case;`, `end try;`) — that
