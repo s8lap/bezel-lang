@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10151: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
 #include "codegen/LlvmBackend_Console.hpp"  // fix #9213: the ONE built-in `Console.ReadLine()` classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_CallBoundedDecl.hpp"  // fix #9150 / #9151: the ONE §28.14 call-bounded declaration proof (no-body + imported callee)
 #include "codegen/LlvmBackend_TextReader.hpp"  // fix #9199: the ONE built-in `TextReader.ReadToEnd()` classifier (lowering + consumer-side classification)
@@ -20015,7 +20016,18 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 call.callee.get()))
             recvExpr = ma->target.get();
         if (recvExpr) {
-            sema::TypeRef* recvTy = ctx_.exprType(*recvExpr);
+            // fix #10151 (§26.4, v0.361): `this` in a generic extension body has
+            // no exprType; its static type is the block's HEAD (`Pair<V, K>`), so
+            // the receiver class's parameters bind POSITIONALLY to the head's
+            // arguments in the arm below, not by NAME from the block's binding.
+            const sema::TypeRef* recvTy = ctx_.exprType(*recvExpr);
+            if (!recvTy)
+                recvTy = extensionHeadThisType(
+                    recvExpr, thisReceiverOwner().direct,
+                    !thisReceiverFrames_.empty() &&
+                        thisReceiverFrames_.back().fn == currentFn_,
+                    currentSpecMethodSymbol_, !genericSubstSemaTy_.empty(),
+                    ctx_);
             if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
                 recvTy->declaration == ms->parent &&
                 !recvTy->genericArgs.empty()) {

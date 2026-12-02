@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10151: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 
 namespace bezel::codegen {
@@ -12079,7 +12080,19 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
     // read `b.V!` GEP'd an i32 value and `br i32 %nv.val` failed IR verification
     // (i32 is not i1). Mirror RecordSubstGuard/#766/#768: install both maps.
     auto savedSemaTy = genericSubstSemaTy_;
-    if (sema::TypeRef* targetTy = ctx_.exprType(*ma.target)) {
+    // fix #10151 (§26.4, v0.361): `this` in a generic extension body has no
+    // exprType; its static type is the block's HEAD, so the receiver class's
+    // parameters bind POSITIONALLY to the head's arguments below, not by
+    // NAME from the block's binding (`extension Pair<V, K>` binds the block's
+    // `V` to the receiver's FIRST argument, which is Pair's `K`).
+    const sema::TypeRef* targetTy = ctx_.exprType(*ma.target);
+    if (!targetTy)
+        targetTy = extensionHeadThisType(
+            ma.target.get(), thisReceiverOwner().direct,
+            !thisReceiverFrames_.empty() &&
+                thisReceiverFrames_.back().fn == currentFn_,
+            currentSpecMethodSymbol_, !genericSubstSemaTy_.empty(), ctx_);
+    if (targetTy) {
         if (targetTy->kind == sema::TypeRef::Kind::Named &&
             targetTy->declaration == ms->parent &&
             !targetTy->genericArgs.empty()) {
