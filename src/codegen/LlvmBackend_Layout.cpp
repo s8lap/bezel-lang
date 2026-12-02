@@ -6106,6 +6106,26 @@ llvm::Value* Emitter::boxValue(llvm::Value* value, const sema::TypeRef* srcTy) {
 }
 
 
+// fix #10179 (§5.1 / §14.2 rule 6 / §11.8, v0.361): is `t` a USER interface —
+// a DECLARED interface that is not one of the compiler's synthesized built-in
+// interfaces?
+//
+// The distinction is #10103's: §14.2's constraint table admits a primitive only
+// for a bound the standard library declares it against, so a USER interface has
+// NO primitive conformance and a generic template over such a bound has no
+// reachable substitution (the placeholder it lowers to is never observed). The
+// synthesized built-in interfaces (IComparable<T>, IEquatable<T>, …) DO have a
+// primitive conformance, so their templates are LIVE at `int` — a placeholder
+// there would be an observable wrong answer, and those templates keep their
+// own placeholder dispatch (#6907 / #6933) instead.
+static bool isUserInterfaceTargetTy(const sema::TypeRef* t) {
+    if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
+    const sema::TypeSymbol* ts = t->declaration;
+    if (!ts || ts->kind != ast::TypeDeclKind::Interface) return false;
+    return !ts->isSynthesizedBuiltinInterface;
+}
+
+
 // §8.6: box `v` (the lowered value of `init`) when the declared location
 // `declTy` is Object/interface and the source expression is a value type.
 // A no-op for reference sources and non-Object/interface targets — the #399
@@ -6233,6 +6253,66 @@ llvm::Value* Emitter::boxForTarget(llvm::Value* v, const sema::TypeRef* declTy,
         } else if (const sema::TypeRef* c = resolveTypeParamRef(srcTy);
                    c && c != srcTy) {
             srcTy = c;
+        }
+    }
+    // fix #10179 (§5.1 / §14.2 rule 6 / §11.8, v0.361): the SOURCE is still a
+    // BARE TYPE PARAMETER after the #1279 resolution above — there is NO active
+    // substitution for it, so this is the ERASED (unspecialised) TEMPLATE, whose
+    // type parameters are erased to the `int` (i32) placeholder (§11.8 leaves
+    // the realisation strategy open; the erased template is an implementation
+    // choice).
+    //
+    // §14.2 admits a RECORD for an interface bound, and a record arrives BY
+    // VALUE where a class arrives as a pointer, so there is no uniform erased
+    // representation: the #6870 reference erasure covers the `class`-bound and
+    // the class-type-bound shapes, and the INTERFACE-bound shape is the part
+    // #6870 leaves OPEN. ⇒ So inside the template a `T`-typed value is an i32,
+    // and §5.1's "a type parameter converts to an interface its constraints
+    // guarantee conformance to" (§14.2 rule 6) has NOTHING TO CONVERT: the
+    // placeholder cannot become an interface reference.
+    //
+    // ⇒ MEASURED, the placeholder reached the callee as an i32 where the
+    // interface reference (a `ptr`) was expected — at a CALL-ARGUMENT position
+    // "Call parameter type does not match function signature!" and at a RETURN
+    // position "Function return type does not match operand type of return
+    // inst!" — malformed IR, and the compile ABORTED on a legal program (§5.1
+    // admits the conversion).
+    //
+    // THE FIX.  The template lowers the conversion to the PLACEHOLDER of the
+    // TARGET's representation — the null of the interface reference — the same
+    // placeholder #10103's erased-template bound-member call lowers to, and the
+    // same one the enclosing return already degrades to.
+    //
+    // ⇒⇒ WHY THE PLACEHOLDER IS UNOBSERVABLE (#10103's argument).  The erased
+    // template is reachable only by a substitution that FITS the i32
+    // placeholder (the #1943 / #428 width gate) — a primitive-width type. A
+    // USER interface admits no primitive, so a template whose TARGET is a user
+    // interface has NO reachable substitution: the SPECIALISED body — the one
+    // that runs — converts the concrete value (a class pointer directly, a
+    // record through a §8.6 box).
+    //
+    // ⇒ The TARGET is the discriminator, not the source's constraint: §5.1's
+    // conversion is admitted only where the source's constraints guarantee the
+    // conformance, so the target's being a user interface already implies that
+    // guarantee, and reading the constraint set here would only re-derive it
+    // (and would have to re-derive the INHERITED one an override that omits
+    // its `where` clause carries).
+    //
+    // ⇒ The VALUE's shape is the second half of the predicate: the source's
+    // erased representation is the PLACEHOLDER — the i32 for a non-nullable
+    // type parameter, the `{i8, i32}` tagged form for a nullable one — and a
+    // CONCRETE source (a class pointer, a record by value) is never the
+    // placeholder, so it is left to the §8.6 boxing path above.
+    if (isUserInterfaceTargetTy(declTy) &&
+        srcTy->kind == sema::TypeRef::Kind::Named && !srcTy->declaration) {
+        llvm::Type* want = lowerTypeRef(declTy);
+        if (want && want->isPointerTy() && want != v->getType()) {
+            llvm::Type* payload = slotPayloadTy(v->getType());
+            const bool placeholder =
+                v->getType()->isIntegerTy() ||
+                (payload != v->getType() && payload->isIntegerTy());
+            if (placeholder)
+                return llvm::Constant::getNullValue(want);
         }
     }
     // Only box a value-typed source. A reference source (class/interface/
