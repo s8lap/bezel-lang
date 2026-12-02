@@ -20116,6 +20116,29 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     if (id->name == "this" || id->name == "base") {
                         const sema::TypeSymbol* enclosingCls =
                             indexReceiverDecl(recvExpr);
+                        // fix #10075 (§14.1 / §14.2 / §23.4, v0.361):
+                        // `indexReceiverDecl` recovers the enclosing class by
+                        // the reverse-lookup of `currentFn_` in `methodFns_`,
+                        // so it answers NOTHING inside an ACCESSOR body (an
+                        // accessor function is not in `methodFns_`). The
+                        // per-MEMBER substitution this branch installs —
+                        // `computeAncestorGenericSubst(enclosingCls,
+                        // ms->parent, …)`, which binds the DECLARING class's
+                        // own type parameters — was therefore never computed
+                        // there, and the AMBIENT substitution decided the
+                        // callee's type instead. That ambient map is one flat
+                        // name-keyed map over EVERY ancestor level ("nearest
+                        // ancestor wins"), so a middle class's `T` shadowed
+                        // the root's `T`. `thisReceiverOwner()` is the ONE
+                        // recovery of "whose body is `this` in" and answers
+                        // the accessor case (its step 4: the indexer accessor
+                        // memos; its step 0: the frame the block-bodied getter
+                        // pushes).
+                        if (!enclosingCls) {
+                            const ThisReceiverOwner owner =
+                                thisReceiverOwner();
+                            if (owner.type) enclosingCls = owner.type;
+                        }
                         if (enclosingCls && enclosingCls != ms->parent) {
                             sema::TypeRef synth;
                             synth.kind = sema::TypeRef::Kind::Named;
@@ -20163,6 +20186,36 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         }
                 if (!enclosingCls && currentSpecMethodSymbol_)
                     enclosingCls = currentSpecMethodSymbol_->parent;
+            }
+            // fix #10075 (§14.1 / §14.2 / §23.4, v0.361): the recovery above
+            // answers for an ordinary method body, a lambda body and a
+            // specialized method body — but NOT for an ACCESSOR body (an
+            // indexer or property accessor function is in none of those
+            // collections). The per-MEMBER substitution this branch installs
+            // (`computeAncestorGenericSubst(enclosingCls, ms->parent, …)`,
+            // which binds the DECLARING class's OWN type parameters — the
+            // class that declares the CALLED member, not the class that
+            // declares the accessor) was therefore never computed inside an
+            // accessor body, and the AMBIENT substitution decided the
+            // callee's type instead.
+            //
+            // That ambient map is one flat name-keyed map over EVERY
+            // ancestor level ("nearest ancestor wins"), so a middle class's
+            // `T` shadowed the root's `T`: `Mid<T>: B<Pair<T>>` with
+            // `E: Mid<long>` overriding the indexer with `get => Get();` made
+            // the call `B<long>::Get` (returning i64) where the accessor's
+            // declared type is `Pair<long>` (a pointer) — the module verifier
+            // aborted with "Function return type does not match operand type
+            // of return inst! ret i64".
+            //
+            // `thisReceiverOwner()` is the ONE recovery of "whose body is
+            // `this` in" and answers the accessor case (its step 4: the indexer
+            // accessor memos; its step 0: the frame the block-bodied getter
+            // pushes). It is consulted ONLY when the recoveries above found
+            // nothing, so every case they already answered is unchanged.
+            if (!enclosingCls) {
+                const ThisReceiverOwner owner = thisReceiverOwner();
+                if (owner.type) enclosingCls = owner.type;
             }
             if (enclosingCls && enclosingCls != ms->parent) {
                 sema::TypeRef synth;
