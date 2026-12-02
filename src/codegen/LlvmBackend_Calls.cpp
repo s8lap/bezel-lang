@@ -14073,7 +14073,24 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             dictEntryArgTy->headName() == "DictionaryEntry" &&
             dictEntryArgTy->genericArgs.size() >= 2) {
             dictEntryShaped = true;
-            if (typeRefIdentityKey(dictEntryArgTy->genericArgs[0]) ==
+            // fix-forward #10045 (stdlib §4.20 / §4.8, spec §17.5, v0.361):
+            // an entry that IS the receiver's own KEY type is the KEYED
+            // form's argument, not a mismatched entry. `Counter<K>.Contains(
+            // key: K)` / `Remove(key: K)` at `K = DictionaryEntry<string,
+            // int>` (a Counter is a `Dictionary`-headed `counterView`), and
+            // a `Dictionary<DictionaryEntry<…>, V>`'s own `Contains(key: K)`,
+            // take the entry EXACTLY (§5.1 identity), so the keyed arms below
+            // are the right lowering and the mismatch refusal must not fire.
+            // (The entry form can never also apply here: `K` cannot be
+            // `DictionaryEntry<K, V>` — the recursion noted above.) A
+            // Counter declares NO entry form (stdlib §4.20 — sema refuses
+            // any other entry operand, #10083), so an entry that is not its
+            // K stays shaped-but-not-the-form and is refused loudly below.
+            if (typeRefIdentityKey(dictEntryArgTy) ==
+                typeRefIdentityKey(recvTy->genericArgs[0]))
+                dictEntryShaped = false;
+            else if (!recvTy->counterView &&
+                typeRefIdentityKey(dictEntryArgTy->genericArgs[0]) ==
                     typeRefIdentityKey(recvTy->genericArgs[0]) &&
                 typeRefIdentityKey(dictEntryArgTy->genericArgs[1]) ==
                     typeRefIdentityKey(recvTy->genericArgs[1]))

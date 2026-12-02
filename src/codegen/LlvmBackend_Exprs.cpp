@@ -15149,12 +15149,26 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 const sema::TypeRef* inLt = ctx_.exprType(*bin.left);
                 // Is the left operand an ENTRY of a `Dictionary` at all? (The
                 // entry's own type arguments are checked separately below.)
+                //
+                // fix-forward #10045 (stdlib §4.20 / §4.8, spec §17.5,
+                // v0.361): an entry that IS the receiver's own KEY type is
+                // the KEYED form's operand, not a mismatched entry —
+                // `e in counter` for a `Counter<DictionaryEntry<…>>` (a
+                // `Dictionary`-headed `counterView`) and `e in d` for a
+                // `Dictionary<DictionaryEntry<…>, V>` are `Contains(key: K)`
+                // at an exact (§5.1 identity) argument, so the keyed arm
+                // below is the right lowering. A Counter declares NO entry
+                // form (stdlib §4.20), so any other entry on a Counter is
+                // never the entry form.
                 const bool inLeftIsEntry =
                     inLt && inLt->kind == sema::TypeRef::Kind::Named &&
                     !inLt->declaration && inLt->headName() == "DictionaryEntry" &&
                     inLt->genericArgs.size() >= 2 &&
-                    rTy->genericArgs.size() >= 2;
+                    rTy->genericArgs.size() >= 2 &&
+                    typeRefIdentityKey(inLt) !=
+                        typeRefIdentityKey(rTy->genericArgs[0]);
                 if (rTy->headName() == "Dictionary" && inLeftIsEntry &&
+                    !rTy->counterView &&
                     typeRefIdentityKey(inLt->genericArgs[0]) ==
                         typeRefIdentityKey(rTy->genericArgs[0]) &&
                     typeRefIdentityKey(inLt->genericArgs[1]) ==
