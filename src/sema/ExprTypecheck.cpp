@@ -12959,6 +12959,42 @@ void ExprTC::checkAssignable(
                 "` (§17.4)");
             return;
         }
+        // fix #10146 (§5.1 *Reference conversions*, §14.2, v0.361): a value
+        // of a BUILT-IN INTERFACE type (`IList<int>`, `IEnumerable<int>`,
+        // `IDisposable`, …) converted to a USER interface. §5.1's list is
+        // closed, and of its rows only "interface to extended interface"
+        // starts from an interface: a built-in interface's extension list is
+        // its stdlib declaration, which names no user interface, so the user
+        // interface is never one it extends (a user interface EXTENDING the
+        // built-in one is the reverse direction, a downcast). The arms above
+        // are keyed on a built-in CLASS head (`isBuiltinClassHead` excludes
+        // every interface head), so this source reached the catch-all accept
+        // and a user-interface call dispatched on an object implementing
+        // none of its members (#10131's crash shape). The type arguments do
+        // not matter — no instantiation of a built-in interface extends a
+        // user interface — so only the HEAD must be the built-in (not an
+        // in-scope type parameter that happens to share the spelling).
+        // The interface-to-CLASS target is refused by its own arm earlier.
+        {
+            const std::string_view fromHead = from->headName();
+            if (from->kind == TypeRef::Kind::Named && !from->declaration &&
+                common::isBuiltinInterfaceHead(fromHead) &&
+                !isInScopeTypeParamRef(from) &&
+                !(freeTypeParamNames && freeTypeParamNames->count(fromHead)) &&
+                to->kind == TypeRef::Kind::Named && to->declaration &&
+                to->declaration->kind == ast::TypeDeclKind::Interface &&
+                !hasNamedAncestor(from, to->declaration->name)) {
+                const std::string toN(to->declaration->name);
+                reportNotConvertible(
+                    std::string("the built-in interface `") +
+                    std::string(fromHead) + "` does not extend the interface `" +
+                    toN + "` — §5.1 converts an interface only to an interface "
+                    "it extends, and a built-in interface extends no user "
+                    "interface; test the runtime type with `if e is " + toN +
+                    " then … end;` (§12.7) or `e as " + toN + "` (§17.4)");
+                return;
+            }
+        }
         // …and NOT to a CONCRETE primitive either. Same root cause, same
         // fall-through, worse failure mode: a class reference reinterpreted
         // as a primitive value is silent wrong code rather than a rejection
