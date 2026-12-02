@@ -7785,8 +7785,8 @@ private:
 
     // §28.3 / stdlib §5 (#1917): a lazy LINQ `Select(selector)` whose inline
     // lambda selector MINTS a fresh cleanup-bearing value per element — a
-    // freshly-`new`'d owned class (`(x) => new Box(x)`) or a fresh string
-    // (`(w) => w + "!"`, an interpolation) — launders that value out through the
+    // freshly-`new`'d owned class (`(x) => new Box(x)`) or an `owned`-returning
+    // call — launders that value out through the
     // projected sequence's receiver-sourced-borrow classification (stdlib §5
     // "Ownership at class-typed substitutions"): the pipeline takes no disposal
     // obligation on the projected elements (they are treated as borrows drawn
@@ -7803,8 +7803,7 @@ private:
     // §28.3 / stdlib §5 (#1915): a LINQ selector `Min<U>(selector)` /
     // `Max<U>(selector)` whose inline lambda selector MINTS a fresh
     // cleanup-bearing value per element — a freshly-`new`'d owned class
-    // (`(o) => new Box(o)`) or a fresh string (`(s) => s + "!"`, an
-    // interpolation). Stdlib §5 ("Ownership at class-typed substitutions",
+    // (`(o) => new Box(o)`) or an `owned`-returning call. Stdlib §5 ("Ownership at class-typed substitutions",
     // v0.194) classifies the selector `Min<U>/Max<U>`'s result `U` as a
     // RECEIVER-SOURCED BORROW (the #1876 carve, re-enabled with the #1901 result
     // type fix), so the pointer-U aggregation path takes NO disposal obligation on
@@ -7900,9 +7899,11 @@ private:
     const ast::Expr* callbackMethodMintingReturn(const ast::MethodDecl& decl);
     // True when `retExpr` — a lazy `Select` selector's return value — mints a
     // fresh owned/heap value with no borrow source: an owned-class producer
-    // (producerState == Owned), a fresh string (a `+` concatenation, an
-    // interpolation, or (#1931) a call to a stdlib string-minting method on a
-    // string receiver), or a conditional either of whose arms mints. A borrowed
+    // (producerState == Owned), or a conditional either of whose arms mints.
+    // A fresh STRING is no longer a mint (fix #7170 / #7215: §28.3 *Calls
+    // mint* clause 7, *Bare-type-parameter returns* callee-side clause 1, K1.6,
+    // stdlib §5, v0.361 — no ownership attaches at a runtime-managed
+    // substitution; the runtime pools the results instead). A borrowed
     // projection (the element itself, a field / index read, a value-typed
     // projection) is NOT a mint and is admitted. // per §28.3 / stdlib §5
     // (#1917, #1931)

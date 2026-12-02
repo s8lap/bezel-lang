@@ -1,3 +1,11 @@
+// UPDATE (fix #7170 / #7215, §28.3 *Calls mint* clause 7, *Bare-type-parameter
+// returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a minting
+// callback whose result is a runtime-managed `string` is now ADMITTED and the
+// runtime reclaims each produced string; the rows below that pinned the old
+// string REJECT now pin a leak-free 200-pass run under ASan/LSan. A CLASS
+// mint (`new`, an `owned`-returning call) is still rejected. The history
+// below describes the pre-v0.361 gate.
+//
 // Ownership/§28.3 + stdlib §5 (#7201) — a lazy LINQ `Zip<U,R>(other, combine)`
 // whose COMBINER MINTS a fresh cleanup-bearing value per pair launders that
 // value out through the zipped sequence and leaks every minted combination.
@@ -76,10 +84,12 @@
 #include <string_view>
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — the AOT oracle
+#include "support/looped_main.hpp"  // loopedMain — 200-pass wrapper (#7170)
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
+using bezel::test::loopedMain;
 
 namespace {
 
@@ -122,10 +132,15 @@ constexpr std::string_view kBox =
 
 // stdlib §5 / §28.3 (#7201): the issue's canonical repro — the inline-lambda
 // combiner `lambda(a, b) => a + b` mints a fresh string per pair; the two
-// pairs leaked 72 B in 4 allocations. REJECTED at the combiner.
+// pairs leaked 72 B in 4 allocations. formerly REJECTED (now ADMITTED, #7170) at the combiner.
 // Before the fix: compiled clean, leaked.
 BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
-           zip_lambda_string_concat_rejected_spec_28_3) {
+           zip_lambda_string_concat_admitted_leakfree_spec_28_3_7215) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Generic; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -137,15 +152,19 @@ BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
         "  end for; "
         "  return total; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(compileErrored(src));
-    BEZEL_EXPECT_TRUE(saysMintingZip(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 6);
 }
 
 // stdlib §5 / §28.3 (#7201): the METHOD-REFERENCE spelling of the same
 // combiner — `Cat(a, b) => a + b` — leaks the same 72 B (the produced strings
-// are allocated in the callee). REJECTED at the callee's return path.
+// are allocated in the callee). formerly REJECTED (now ADMITTED, #7170) at the callee's return path.
 BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
-           zip_method_reference_string_concat_rejected_spec_28_3) {
+           zip_method_reference_string_concat_admitted_leakfree_spec_28_3_7215) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Generic; import System.Collections.Linq; "
         "class C "
@@ -159,14 +178,18 @@ BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
         "  end for; "
         "  return total; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(compileErrored(src));
-    BEZEL_EXPECT_TRUE(saysMintingZip(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 6);
 }
 
 // stdlib §5 / §28.3 (#7201): the QUALIFIED method-reference spelling
-// (`C.Cat`) is the same laundering class. REJECTED.
+// (`C.Cat`) is the same laundering class. formerly REJECTED (now ADMITTED, #7170).
 BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
-           zip_qualified_method_reference_rejected_spec_28_3) {
+           zip_qualified_method_reference_admitted_leakfree_spec_28_3_7215) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Generic; import System.Collections.Linq; "
         "class C "
@@ -180,7 +203,7 @@ BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
         "  end for; "
         "  return total; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingZip(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 6);
 }
 
 // §28.3 (#7201): a class-producing combiner `lambda(a, b) => new Box(a + b)`
@@ -206,9 +229,14 @@ BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
 
 // §28.3 (#7201): an interpolating combiner `lambda(a, b) => $"[{a}{b}]"` mints
 // a fresh string per pair just as `+` does (the interpolation branch of the
-// shared mint predicate). REJECTED.
+// shared mint predicate). formerly REJECTED (now ADMITTED, #7170).
 BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
-           zip_string_interpolation_rejected_spec_28_3) {
+           zip_string_interpolation_admitted_leakfree_spec_28_3_7215) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Generic; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -220,15 +248,19 @@ BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
         "  end for; "
         "  return total; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(compileErrored(src));
-    BEZEL_EXPECT_TRUE(saysMintingZip(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 10);
 }
 
 // §28.3 (#7201): the launder is POSITION-INDEPENDENT — a minting `Zip` bound
 // to a local (not enumerated in a for-loop) leaks its combinations just the
 // same, so the reject fires in a binding position too.
 BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
-           zip_binding_position_rejected_spec_28_3) {
+           zip_binding_position_admitted_leakfree_spec_28_3_7215) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Generic; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -241,7 +273,7 @@ BEZEL_TEST(lazy_zip_minting_combiner_launder_7201,
         "  end for; "
         "  return total; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingZip(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 6);
 }
 
 // ===========================================================================

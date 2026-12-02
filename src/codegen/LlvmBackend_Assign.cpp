@@ -14078,6 +14078,18 @@ llvm::Value* Emitter::drainLazyPipelineToOwnedIEnumerable(
                              ptrTy(), {ptrTy(), i64()});
     llvm::Value* arr = builder_.CreateCall(
         toArrFn, {lazyVal, builder_.getInt64(esz)}, "lazy.mat");
+    // fix #7170 / #7215 (stdlib §5, spec §28.9, v0.361): the owning wrapper
+    // releases every `string` element at its Dispose (bz$strElemRelease), so
+    // the snapshot holds its own reference on each, as the `ToArray`
+    // intercept's does. A drained element is a borrow of its source (or of the
+    // strings a SELECT/ZIP node pools, which the drain gives back), so without
+    // this the wrapper's release was one too many: `var z: IEnumerable<string>
+    // := ws.Where(...)` over heap strings aborted with "refcount over-release".
+    if (iEnumTy && !iEnumTy->genericArgs.empty() &&
+        isStringTypeRefNonNull(resolveTypeParamRef(iEnumTy->genericArgs[0])))
+        builder_.CreateCall(declareC("bz_array_retain_strings",
+                                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                            {arr});
     llvm::Value* en = wrapOwnedArrayAsIEnumerable(arr, iEnumTy);
     if (ordered && en)
         if (llvm::GlobalVariable* ordVt = orderedSnapshotVtable(iEnumTy))

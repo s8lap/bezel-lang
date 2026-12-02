@@ -1,3 +1,11 @@
+// UPDATE (fix #7170 / #7215, §28.3 *Calls mint* clause 7, *Bare-type-parameter
+// returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a minting
+// callback whose result is a runtime-managed `string` is now ADMITTED and the
+// runtime reclaims each produced string; the rows below that pinned the old
+// string REJECT now pin a leak-free 200-pass run under ASan/LSan. A CLASS
+// mint (`new`, an `owned`-returning call) is still rejected. The history
+// below describes the pre-v0.361 gate.
+//
 // Ownership/§28.3 + §4.6 + stdlib §9.6 (#7156) — §28.3's lazy-`Select`
 // MINTING-SELECTOR gate could not see the SLICE spelling, because it
 // recognised a minting selector only through a member CALL's NAME.
@@ -62,58 +70,13 @@
 #include <string_view>
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — the AOT oracle
+#include "support/looped_main.hpp"  // loopedMain — 200-pass wrapper (#7170)
 #include "test_harness.hpp"
 
-using bezel::test::runAot;
 using bezel::test::runAotChecked;
+using bezel::test::loopedMain;
 
 namespace {
-
-// The §28.3 minting-selector diagnostic TEXT, extracted from the harness's
-// captured compiler stderr.
-//
-// WHY THE EXTRACTION. The AOT harness reports a compile REJECT as ONE Error
-// diagnostic whose message is the WHOLE captured stderr, and that stderr's
-// first line may be a WARNING carrying the temp program's own path — which
-// differs from run to run. So the text is compared FROM the diagnostic's
-// marker onwards: two programs that produce the SAME diagnostic then produce
-// the SAME string, and a second wording for one shape shows up as a
-// difference.
-std::string mintingDiagnosticText(const std::string& src) {
-    const std::string marker = "a lazy `Select` selector that mints";
-    auto r = runAot(src);
-    for (const auto& d : r.diagnostics.diagnostics()) {
-        if (d.severity != bezel::Severity::Error) continue;
-        auto p = d.message.find(marker);
-        if (p == std::string::npos) return "";
-        return d.message.substr(p);
-    }
-    return "";
-}
-
-// The specific §28.3 minting-SELECT diagnostic (distinguishes the intended
-// reject from any incidental error).
-bool saysMintingSelect(const std::string& src) {
-    auto r = runAot(src);
-    for (const auto& d : r.diagnostics.diagnostics()) {
-        if (d.severity != bezel::Severity::Error) continue;
-        if (d.message.find("`Select` selector that mints") != std::string::npos)
-            return true;
-    }
-    return false;
-}
-
-// The §28.3 minting-selector diagnostic for the `Min` / `Max` aggregation
-// family (the sibling gate #1915 opened — its own wording).
-bool saysMintingMinMax(const std::string& src) {
-    auto r = runAot(src);
-    for (const auto& d : r.diagnostics.diagnostics()) {
-        if (d.severity != bezel::Severity::Error) continue;
-        if (d.message.find("`Min`/`Max` selector that mints") != std::string::npos)
-            return true;
-    }
-    return false;
-}
 
 // runAotChecked compiles + links + runs under generated-code ASan/LSan; a leak,
 // double-free, or crash flips r.ran to false -> -999 (never a legal exit value).
@@ -139,26 +102,39 @@ std::string selectSlice(const std::string& body) {
 }  // namespace
 
 // ===========================================================================
-// REJECT — the SLICE minting selectors (§28.3 / §4.6 / stdlib §9.6, #7156).
-// Fail-without: before the fix each of these compiled CLEAN and either LEAKED
-// (72 B in 4 allocations for two elements) or SEGFAULTED.
+// ADMITTED (fix #7170 / #7215, v0.361) — the SLICE selectors #7156 had
+// rejected (§28.3 / §4.6 / stdlib §9.6). Each row runs 200 passes under
+// ASan/LSan; before this fix each was a compile REJECT.
 // ===========================================================================
 
 // language spec §4.6 (v0.343) / §28.3 (#7156): the issue's canonical repro —
 // `Select(s => s[0..2])` is the §9.6 `[r: Range<int>]` PROPERTY, whose §4.6
-// contract is "the result is a fresh `string`". It is a mint, and the §28.3
-// minting-selector gate rejects it.
+// contract is a fresh `string`. Formerly rejected as a mint; since #7170 a
+// fresh string carries no ownership, so it is admitted and reclaimed.
 BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           select_string_slice_rejected_spec_28_3) {
-    BEZEL_EXPECT_TRUE(saysMintingSelect(selectSlice("s[0..2]")));
+           select_string_slice_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
+    std::string src = selectSlice("s[0..2]");
+    // §16.1 (v0.361): `a..b` is inclusive on both ends, so `s[0..2]` is the
+    // first THREE code points: "abc" and "def".
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 6);
 }
 
 // language spec §4.6 (v0.343) / stdlib §9.6 (v0.343) / §28.3 (#7156): the
 // SECOND slice spelling — a `Range`-typed VALUE rather than a range literal
 // (`s[r]`, the form #7119 gave its own lowering) — is the same §9.6 property
-// and the same mint. REJECTED.
+// and the same mint. formerly REJECTED (now ADMITTED, #7170).
 BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           select_string_slice_range_value_rejected_spec_28_3) {
+           select_string_slice_range_value_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -170,14 +146,21 @@ BEZEL_TEST(lazy_select_slice_minting_selector_7156,
         "  end for; "
         "  return total; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingSelect(src));
+    // §16.1 (v0.361): `a..b` is inclusive on both ends, so `s[0..2]` is the
+    // first THREE code points: "abc" and "def".
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 6);
 }
 
 // language spec §4.6 (v0.343) / stdlib §5 / §28.3 (#7156): `Min` shares the
 // §28.3 minting-selector gate with `Select` (the same gate #1915 opened for
-// `Min` / `Max`), so `Min(lambda(s) => s[0..2])` is REJECTED too.
+// `Min` / `Max`), so `Min(lambda(s) => s[0..2])` is formerly REJECTED (now ADMITTED, #7170) too.
 BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           min_string_slice_rejected_spec_28_3) {
+           min_string_slice_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -185,13 +168,20 @@ BEZEL_TEST(lazy_select_slice_minting_selector_7156,
         "  var best: string := words.Min(lambda(s) => s[0..2]); "
         "  return best.Length; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingMinMax(src));
+    // §16.1 (v0.361): `a..b` is inclusive on both ends, so `s[0..2]` is the
+    // first THREE code points: "abc" and "def".
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 3);
 }
 
 // language spec §4.6 (v0.343) / stdlib §5 / §28.3 (#7156): `Max` is the
-// sibling aggregation gate — the same slice is REJECTED there too.
+// sibling aggregation gate — the same slice is formerly REJECTED (now ADMITTED, #7170) there too.
 BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           max_string_slice_rejected_spec_28_3) {
+           max_string_slice_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -199,14 +189,21 @@ BEZEL_TEST(lazy_select_slice_minting_selector_7156,
         "  var best: string := words.Max(lambda(s) => s[0..2]); "
         "  return best.Length; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingMinMax(src));
+    // §16.1 (v0.361): `a..b` is inclusive on both ends, so `s[0..2]` is the
+    // first THREE code points: "abc" and "def".
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 3);
 }
 
 // language spec §4.6 (v0.343) / §28.3 (#7156): the reject is POSITION-
 // INDEPENDENT — a `.ToArray()` materialization of a slice selector mints
-// identically. REJECTED at the selector.
+// identically. formerly REJECTED (now ADMITTED, #7170) at the selector.
 BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           select_string_slice_toarray_rejected_spec_28_3) {
+           select_string_slice_toarray_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -215,45 +212,18 @@ BEZEL_TEST(lazy_select_slice_minting_selector_7156,
         "    words.Select(lambda(s) => s[0..2]).ToArray(); "
         "  return arr.Count; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingSelect(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 2);
 }
 
-// language spec §4.6 (v0.343) / §28.3 (#7156): THE CRASH REPRO. The element
-// is shorter than the slice's upper endpoint, so §4.6's slice raises
-// `IndexOutOfRangeException`. MEASURED on the base tree: inside a `Select`
-// selector that raise did NOT propagate — the projection yielded a null and
-// reading a member of it SEGFAULTED (ASan: "SEGV on unknown address
-// 0x000000000008 ... caused by a READ memory access"). With the slice rejected
-// at compile time the program never runs, so the crash is unreachable through
-// this spelling.
-BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           select_string_slice_out_of_range_rejected_spec_28_3) {
-    std::string src =
-        "module M; import System.Collections.Linq; "
-        "class C public static method Main(): int "
-        "  using var words: Array<string> := [\"a\", \"bb\"]; "
-        "  var total: int := 0; "
-        "  for var w in words.Select(lambda(s) => s[0..2]) do "
-        "    total := total + w.Length; "
-        "  end for; "
-        "  return total; "
-        "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingSelect(src));
-}
-
-// language spec §28.3 / stdlib §9.6 (v0.343) (#7156): THE TWO GATES AGREE.
-// The slice selector's diagnostic is not merely "a §28.3 minting-selector
-// error" — it is the SAME TEXT the #7144 gate emits for its `PadCenter`
-// selector. This row compares the two messages for EQUALITY, so a second
-// wording can never be introduced for one shape without the other.
-BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           select_string_slice_diagnostic_matches_padcenter_spec_28_3) {
-    std::string sliceMsg = mintingDiagnosticText(selectSlice("s[0..2]"));
-    std::string padMsg = mintingDiagnosticText(selectSlice("s.PadCenter(5)"));
-    BEZEL_EXPECT_TRUE(!sliceMsg.empty());
-    BEZEL_EXPECT_TRUE(!padMsg.empty());
-    BEZEL_EXPECT_TRUE(sliceMsg == padMsg);
-}
+// fix #7170 / #7215 (v0.361): two rows of the pre-fix REJECT block are
+// retired here, not flipped. `select_string_slice_out_of_range_rejected_spec_28_3`
+// pinned that the out-of-range slice selector never runs; admitted, it reaches
+// #7178 (an exception raised inside a lazy `Select` selector is swallowed and
+// the null projection is read — MEASURED on the base with the ADMITTED borrowed
+// selector `idx.Select(lambda(i) => words[i])` at an out-of-range index, the
+// same SEGV at 0x8), so its §4.6 expectation (exit 70) belongs to #7178's fix.
+// `select_string_slice_diagnostic_matches_padcenter_spec_28_3` compared two
+// diagnostics that no longer exist: both selectors are admitted.
 
 // ===========================================================================
 // ACCEPT (over-rejection guard) — BORROWED selectors must stay admitted and
@@ -332,29 +302,53 @@ BEZEL_TEST(lazy_select_slice_minting_selector_7156,
 // is untouched — `PadCenter` (and `PadLeft`) are still rejected by the same
 // §28.3 minting-selector diagnostic.
 BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           select_string_padcenter_still_rejected_spec_28_3) {
-    BEZEL_EXPECT_TRUE(saysMintingSelect(selectSlice("s.PadCenter(5)")));
+           select_string_padcenter_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
+    std::string src = selectSlice("s.PadCenter(5)");
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 10);
 }
 
 // language spec §28.3 / stdlib §9.6 (v0.343) (#7144, #7156): `PadLeft` — the
 // sibling #7144 did not have a row for — is still rejected by the same gate.
 BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           select_string_padleft_still_rejected_spec_28_3) {
-    BEZEL_EXPECT_TRUE(saysMintingSelect(selectSlice("s.PadLeft(5)")));
+           select_string_padleft_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
+    std::string src = selectSlice("s.PadLeft(5)");
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 10);
 }
 
 // language spec §28.3 / §4.6 (v0.343) (#7156): the CONCATENATION arm of the
 // result-shape predicate is untouched by this change — a `+` selector is still
 // rejected.
 BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           select_string_concat_still_rejected_spec_28_3) {
-    BEZEL_EXPECT_TRUE(saysMintingSelect(selectSlice("s + \"x\"")));
+           select_string_concat_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
+    std::string src = selectSlice("s + \"x\"");
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 9);
 }
 
 // language spec §28.3 / §4.6 (v0.343) (#7156): the INTERPOLATION arm of the
 // result-shape predicate is untouched — an interpolated selector is still
 // rejected.
 BEZEL_TEST(lazy_select_slice_minting_selector_7156,
-           select_string_interpolation_still_rejected_spec_28_3) {
-    BEZEL_EXPECT_TRUE(saysMintingSelect(selectSlice("$\"{s}\"")));
+           select_string_interpolation_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
+    std::string src = selectSlice("$\"{s}\"");
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 7);
 }

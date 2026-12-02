@@ -19,10 +19,12 @@
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration, P1)
 #include "support/codegen_support.hpp"
+#include "support/looped_main.hpp"  // loopedMain — 200-pass wrapper (#7215)
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
+using bezel::test::loopedMain;
 
 namespace {
 int run(const std::string& src) {
@@ -248,13 +250,15 @@ BEZEL_TEST(linq_complete, zip_string_receiver_int_result_no_overflow_spec_5) {
 // disposal obligation on it and every minted combination leaks — 72 B in 4
 // allocations for this shape), and #7201 closes it by rejecting the launder at
 // the combiner, exactly as the `Select` (#1917) and `Min`/`Max` (#1915) gates
-// reject their minting selectors. The row now asserts the §28.3 REJECT.
+// reject their minting selectors. The row asserted the §28.3 REJECT until
+// fix #7215 (v0.361) ruled the fresh string ownership-free: it now asserts
+// the admitted, leak-free run.
 //
 // The MALFORMED-IR guard this row carried is preserved by its sibling below —
 // a BORROWING string-result combiner (`(p, q) => p`), which reaches codegen
 // with R = string and so exercises the same combine-trampoline return type,
 // and is admitted because it mints nothing.
-BEZEL_TEST(linq_complete, zip_string_result_combiner_rejected_spec_28_3) {
+BEZEL_TEST(linq_complete, zip_string_result_combiner_admitted_leakfree_spec_28_3_7215) {
     std::string src =
         "module M; import System.Collections.Generic; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -264,15 +268,11 @@ BEZEL_TEST(linq_complete, zip_string_result_combiner_rejected_spec_28_3) {
         "  for var v in a.Zip(b, lambda(p, q) => p + q) do n := n + v.Length; end; "
         "  return n; "
         "end Main; end C;";
-    auto r = runAot(src);
-    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    bool sawLaunder = false;
-    for (const auto& d : r.diagnostics.diagnostics()) {
-        if (d.severity != bezel::Severity::Error) continue;
-        if (d.message.find("`Zip` combiner that mints") != std::string::npos)
-            sawLaunder = true;
-    }
-    BEZEL_EXPECT_TRUE(sawLaunder);
+    // fix #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter returns*
+    // callee-side clause 1, K1.6, stdlib §5, v0.361): the fresh string
+    // carries no ownership — ADMITTED, and the runtime reclaims every
+    // combination; 200 passes under ASan/LSan. "aa" + "x" = 3.
+    BEZEL_EXPECT_EQ(runChecked(loopedMain(src)), 3);
 }
 
 // MALFORMED-IR regression (stdlib §5 Zip<U,R> / spec §29.4, v0.196), BORROWING

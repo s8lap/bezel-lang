@@ -1401,6 +1401,23 @@ void bz_array_retain_strings(void* arrp) {
     }
 }
 
+// fix #7170 / #7215 (§28.3 K8.1, §28.9, v0.361): the no-scope fallback of an
+// element-out LINQ terminal (`First`, `Last`, `ElementAt`, ...) whose snapshot
+// cannot live to the K8 boundary (a destructor body, or no enclosing scope).
+// The terminal frees the snapshot before its consumer has taken the element,
+// and in a CO-OWNED snapshot (a drained SELECT/ZIP string pool,
+// bz_lazy_coown_pooled_strings) the snapshot's reference is the element's
+// last one. Each co-owned element therefore keeps one stranded reference,
+// which leaks: the safe direction that a disposer body's other temporaries
+// already take. An array that is not co-owned (the elements are borrows of a
+// live source) is left alone, so a borrowing pipeline is unaffected.
+extern "C" void bz_array_strand_coowned_strings(void* arrp) {
+    if (!arrp) return;
+    auto* arr = (bz_array_t*)arrp;
+    if (arr->disposed || arr->str_key_esz != (int64_t)sizeof(void*)) return;
+    bz_array_retain_strings(arrp);
+}
+
 // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed twin of
 // `bz_array_retain_strings` — a function type is the same §28.11
 // *runtime-managed reference* row as `string` (a shared-reference slot), so a
@@ -3778,6 +3795,27 @@ struct bz_lazy_t {
     int32_t  want_ranks;
     int64_t* out_ranks;
     int64_t  out_nranks;
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a
+    // SELECT/ZIP whose callback produces a runtime-managed `string`. Every
+    // value the callback writes into `cur` is a +1 reference (a lambda body
+    // normalizes its string return to +1), and stdlib §5 attaches no
+    // ownership to it at a runtime-managed substitution — so reclaiming it is
+    // the runtime's job (§28.9). `own_results` is set by bz_lazy_own_results;
+    // each produced string is recorded in `results` and released ONCE when
+    // the node is disposed, however much of the sequence was consumed. The
+    // values must outlive every element copy a downstream node or a drain
+    // holds, and those all die with the pipeline (a drained snapshot takes
+    // its own references first: bz_lazy_coown_pooled_strings).
+    // `str_results` is the "the elements this node YIELDS are pooled
+    // strings" fact a drain reads: set on the pooled node, inherited by the
+    // element-preserving operators above it.
+    int32_t  own_results;
+    int32_t  str_results;
+    std::vector<void*>* results;
+    // fix #7215 / narrow #6626: a GROUPBY node whose key is `string`
+    // (bz_lazy_groupby_str_keys): its groupings own their keys.
+    int32_t  str_keys;
 };
 
 // Advance the upstream enumerator and return a pointer to its current element,
@@ -3895,6 +3933,14 @@ static void    bz_lazy_release_parts(bz_lazy_t* e) {
     // double-dispose. A borrowed (variable-form) closure has own_closure == 0 and
     // is left untouched. Dispose runs exactly once per enumerator (cascaded from
     // the for-loop / ToArray drain), so this is a single release, no double-free.
+    // fix #7170 / #7215 (§28.9, v0.361): the strings this node's callback
+    // produced, released once each, after every sub-enumerator above (whose
+    // element copies may point at them) is gone.
+    if (e->results) {
+        for (void* v : *e->results) bz_string_release(v);
+        delete e->results;
+        e->results = nullptr;
+    }
     if (e->own_closure && e->closure) bz_closure_release(e->closure);
     // THENBY secondary closure release (same ownership convention).
     if (e->own_closure2 && e->closure2) bz_closure_release(e->closure2);
@@ -4029,6 +4075,90 @@ extern "C" void* bz_lazy_from_owned_str_dict_array(void* arr, int64_t esz) {
 extern "C" void* bz_lazy_own_closure(void* lazy) {
     if (lazy) ((bz_lazy_t*)lazy)->own_closure = 1;
     return lazy;
+}
+
+// fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+// returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): mark a
+// freshly-built SELECT/ZIP whose callback produces a `string` as the owner of
+// every string it produces. Codegen calls this right after bz_lazy_select /
+// bz_lazy_zip when the projected element type is `string`: the callback's
+// string result is a +1 reference (the closure-call convention), and at a
+// runtime-managed substitution stdlib §5 attaches no ownership to it, so the
+// node reclaims it at its dispose (bz_lazy_release_parts). Returns the
+// enumerator for inline threading. Null-safe.
+extern "C" void* bz_lazy_own_results(void* lazy) {
+    auto* e = (bz_lazy_t*)lazy;
+    if (e && (e->kind == BZ_LAZY_SELECT || e->kind == BZ_LAZY_ZIP) &&
+        e->esz >= (int64_t)sizeof(void*)) {
+        e->own_results = 1;
+        e->str_results = 1;
+    }
+    return lazy;
+}
+
+// fix #7170 / #7215: record the string the callback just wrote into `cur`.
+static void bz_lazy_record_result(bz_lazy_t* e) {
+    void* v = *(void**)e->cur;
+    if (!v) return;  // a null `string?` result holds no reference
+    if (!e->results) e->results = new std::vector<void*>();
+    e->results->push_back(v);
+}
+
+// fix #7170 / #7215: does `e` YIELD strings some node of its chain owns
+// (`results`)? True for the owning SELECT/ZIP, and for the operators that
+// pass their upstream's elements through unchanged. A drain that copies such
+// elements into a snapshot that outlives the pipeline must take its own
+// references first (bz_lazy_coown_pooled_strings).
+static bool bz_lazy_yields_pooled_strings(const bz_lazy_t* e) {
+    for (; e; e = e->up) {
+        if (e->str_results) return true;
+        switch (e->kind) {
+        case BZ_LAZY_WHERE: case BZ_LAZY_TAKE: case BZ_LAZY_SKIP:
+        case BZ_LAZY_DISTINCT: case BZ_LAZY_ORDERBY: case BZ_LAZY_THENBY:
+        case BZ_LAZY_REVERSE: case BZ_LAZY_TAKEWHILE: case BZ_LAZY_SKIPWHILE:
+        case BZ_LAZY_UNION: case BZ_LAZY_INTERSECT: case BZ_LAZY_EXCEPT:
+            break;
+        case BZ_LAZY_CONCAT:
+            if (bz_lazy_yields_pooled_strings(e->down)) return true;
+            break;
+        default:
+            return false;  // a projection / source: its own elements
+        }
+    }
+    return false;
+}
+
+// fix #7170 / #7215: move every string `child`'s chain owns onto `parent`
+// (SELECTMANY: the inner sequence is disposed when it is exhausted, but the
+// elements it yielded may still be held by a downstream copy). `parent` then
+// releases them at its own dispose.
+static void bz_lazy_adopt_results(bz_lazy_t* parent, bz_lazy_t* child) {
+    for (bz_lazy_t* c = child; c; c = c->up) {
+        if (c->results && !c->results->empty()) {
+            if (!parent->results) parent->results = new std::vector<void*>();
+            parent->results->insert(parent->results->end(),
+                                    c->results->begin(), c->results->end());
+            c->results->clear();
+        }
+        if (c->down) bz_lazy_adopt_results(parent, c->down);
+        if (c->inner && c->kind == BZ_LAZY_SELECTMANY)
+            bz_lazy_adopt_results(parent, c->inner);
+    }
+}
+
+// fix #7170 / #7215 (§28.9, v0.361): a drain of `e` into the snapshot `arr`
+// that outlives the pipeline. When `e` yields strings its chain owns, the
+// dispose that follows the drain releases them, so the snapshot takes its own
+// reference on every element FIRST — the same co-ownership stamp a snapshot of
+// `DictionaryEntry<string, V>` takes on its Keys (bz_array_own_str_dict_keys,
+// #6550), released by bz_array_free / bz_array_mark_disposed and kept in step
+// by every slot mutation. Whatever reference the consumer takes on top (the
+// `ToArray` intercept's bz_array_retain_strings) is its own and is given back
+// by its own release, so the two never cancel.
+static void bz_lazy_coown_pooled_strings(void* arr, const bz_lazy_t* e,
+                                         int64_t esz) {
+    if (esz == (int64_t)sizeof(void*) && bz_lazy_yields_pooled_strings(e))
+        bz_array_own_str_dict_keys(arr, esz);
 }
 
 // stdlib §5 Ordering: ThenBy secondary-closure ownership. Mirrors
@@ -4194,6 +4324,11 @@ struct bz_grouping_t {
     // source.
     void**   pins;
     int32_t  npins;
+    // fix #7215 / narrow #6626 (stdlib §5, spec §28.9, v0.361): the key is a
+    // runtime-managed `string` this grouping holds one reference on — the +1
+    // its key selector produced (the closure-call convention). Released by
+    // bz_grouping_free.
+    int32_t  own_key_str;
 };
 
 static bz_grouping_t* bz_grouping_alloc(int64_t val_esz, int64_t key_esz,
@@ -4227,6 +4362,11 @@ extern "C" void bz_grouping_free(void* grp) {
     if (!grp) return;
     auto* g = (bz_grouping_t*)grp;
     bz_array_free(g->elements, nullptr);
+    if (g->own_key_str && g->key_data) {  // fix #7215 / narrow #6626
+        void* ks = nullptr;
+        memcpy(&ks, g->key_data, sizeof(void*));
+        if (ks) bz_string_release(ks);
+    }
     free(g->key_data);
     for (int32_t i = 0; i < g->npins; ++i)  // fix #9376
         bz_dict_keys_view_release(g->pins[i]);
@@ -4272,6 +4412,10 @@ static void bz_lazy_dispose_keeping_views(bz_lazy_t* parent, bz_lazy_t* child) {
         bz_dict_keys_view_retain(v);
         parent->held_views->push_back(v);
     }
+    // fix #7170 / #7215: the inner sequence's produced strings live on in
+    // `parent`, like its views.
+    if (bz_lazy_yields_pooled_strings(child)) parent->str_results = 1;
+    bz_lazy_adopt_results(parent, child);
     bz_lazy_dispose(child);
 }
 
@@ -4279,10 +4423,10 @@ static void bz_lazy_dispose_keeping_views(bz_lazy_t* parent, bz_lazy_t* child) {
 // Array<bz_grouping_t*>.  Caller owns the returned array and each grouping
 // inside it; call bz_groupby_free_groups to release all groupings, then
 // bz_array_free for the outer array.
-extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
+static void* bz_groupby_to_array_impl(void* lazy, int64_t val_esz,
                                       int64_t key_esz,
                                       void* closure, void* key_fn_ptr,
-                                      void* key_eq_ptr) {
+                                      void* key_eq_ptr, bool str_keys) {
     typedef void (*key_fn_t)(void*, const void*, void*);
     // #6532 / stdlib §5 GroupBy: keys are compared by the key type's value
     // equality (the same trampoline Distinct uses), not by raw bytes — a string
@@ -4303,6 +4447,9 @@ extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
                        : memcmp(g->key_data, key, (size_t)key_esz) == 0) return g;
         }
         auto* g = bz_grouping_alloc(val_esz, key_esz, key);
+        // fix #7215 / narrow #6626: the first key of each group is kept, so the
+        // grouping takes over the +1 its selector produced.
+        g->own_key_str = str_keys ? 1 : 0;
         bz_array_add(groups, &g, sizeof(void*));
         return g;
     };
@@ -4312,8 +4459,28 @@ extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
     while (((mn_t)vt[2])(e)) {
         const void* elem = ((cur_t)vt[3])(e);
         key_fn(closure, elem, key_buf);
+        int64_t ngroups = ((bz_array_t*)groups)->count;
         bz_grouping_t* g = find_or_create(key_buf);
+        // fix #7215 / narrow #6626 (stdlib §5, spec §28.9, v0.361): a string
+        // key equal to an existing group's is not stored, so the +1 the key
+        // selector produced for it is given back here.
+        if (str_keys && ((bz_array_t*)groups)->count == ngroups) {
+            void* ks = nullptr;
+            memcpy(&ks, key_buf, sizeof(void*));
+            if (ks) bz_string_release(ks);
+        }
         bz_array_add(g->elements, elem, val_esz);
+    }
+    // fix #7170 / #7215 (§28.9, v0.361): the groupings' elements are copies of
+    // strings the pipeline's SELECT/ZIP owns, and the dispose below releases
+    // them, so each grouping's element array takes its own references first
+    // (the co-ownership stamp bz_array_free gives back).
+    if (val_esz == (int64_t)sizeof(void*) && bz_lazy_yields_pooled_strings(e)) {
+        auto* garr = (bz_array_t*)groups;
+        for (int64_t i = 0; i < garr->count; ++i) {
+            auto* g = *(bz_grouping_t**)((char*)garr->data + i * sizeof(void*));
+            bz_array_own_str_dict_keys(g->elements, val_esz);
+        }
     }
     // fix #9376: every grouping pins the Keys views its elements were copied
     // out of. Collected AFTER the drain (fix-forward #9376), so a view read by
@@ -4337,6 +4504,24 @@ extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
     bz_lazy_dispose(e);
     free(key_buf);
     return groups;
+}
+
+extern "C" void* bz_groupby_to_array(void* lazy, int64_t val_esz,
+                                      int64_t key_esz,
+                                      void* closure, void* key_fn_ptr,
+                                      void* key_eq_ptr) {
+    return bz_groupby_to_array_impl(lazy, val_esz, key_esz, closure,
+                                    key_fn_ptr, key_eq_ptr, false);
+}
+
+// fix #7215 / narrow #6626 (stdlib §5, spec §28.9, v0.361): the `string`-key
+// form. Codegen calls this when TKey is a non-nullable `string`.
+extern "C" void* bz_groupby_to_array_str_keys(void* lazy, int64_t val_esz,
+                                               int64_t key_esz,
+                                               void* closure, void* key_fn_ptr,
+                                               void* key_eq_ptr) {
+    return bz_groupby_to_array_impl(lazy, val_esz, key_esz, closure,
+                                    key_fn_ptr, key_eq_ptr, true);
 }
 
 // Release all groupings inside a groups array (produced by bz_groupby_to_array).
@@ -4832,8 +5017,9 @@ static void bz_lazy_groupby_materialize(bz_lazy_t* e) {
     e->materialized = 1;
     bz_lazy_t* src = e->up;
     e->up = nullptr;  // bz_groupby_to_array drains AND disposes the source
-    e->arr = src ? bz_groupby_to_array(src, e->up_esz, e->down_esz, e->closure,
-                                       (void*)e->sel, (void*)e->eqfn)
+    e->arr = src ? bz_groupby_to_array_impl(src, e->up_esz, e->down_esz,
+                                            e->closure, (void*)e->sel,
+                                            (void*)e->eqfn, e->str_keys != 0)
                  : bz_array_alloc(sizeof(void*), 4);
     e->own_arr = 1;
     e->arr_is_groupings = e->skipped ? 0 : 1;
@@ -4841,6 +5027,14 @@ static void bz_lazy_groupby_materialize(bz_lazy_t* e) {
 }
 
 // The groupings may outlive the drain: never free them with the node.
+// fix #7215 / narrow #6626: mark a deferred GROUPBY node's key as `string`
+// (see bz_groupby_to_array_str_keys). Returns the node for inline threading.
+extern "C" void* bz_lazy_groupby_str_keys(void* p) {
+    auto* e = (bz_lazy_t*)p;
+    if (e && e->kind == BZ_LAZY_GROUPBY) e->str_keys = 1;
+    return p;
+}
+
 extern "C" void bz_lazy_groupby_borrow(void* p) {
     auto* e = (bz_lazy_t*)p;
     if (!e || e->kind != BZ_LAZY_GROUPBY) return;
@@ -4981,6 +5175,7 @@ static int32_t bz_lazy_movenext(bz_lazy_t* e) {
         const void* p = bz_lazy_up_next(e->up);
         if (!p) return 0;
         e->sel(e->closure, p, e->cur);  // selector writes esz output bytes
+        if (e->own_results) bz_lazy_record_result(e);  // fix #7170
         return 1;
     }
     case BZ_LAZY_TAKE: {
@@ -5107,6 +5302,7 @@ static int32_t bz_lazy_movenext(bz_lazy_t* e) {
         const void* b = bz_lazy_up_next(e->down);
         if (!b) return 0;
         e->comb(e->closure, a, b, e->cur);  // writes esz output bytes
+        if (e->own_results) bz_lazy_record_result(e);  // fix #7215
         return 1;
     }
     case BZ_LAZY_UNION: {
@@ -5321,6 +5517,7 @@ static void* bz_lazy_drain_to_array(bz_lazy_t* e, int64_t esz,
     // Take the snapshot's reference BEFORE the dispose below releases the
     // pipeline's; see the ordering note above.
     if (coown_str_dict_keys) bz_array_own_str_dict_keys(arr, esz);
+    else bz_lazy_coown_pooled_strings(arr, e, esz);  // fix #7170 / #7215
     bz_lazy_dispose(e);
     return arr;
 }
@@ -5356,6 +5553,7 @@ extern "C" void* bz_lazy_to_array_ordered(void* lazy, int64_t esz) {
         e->out_ranks = nullptr;
         e->out_nranks = 0;
     }
+    bz_lazy_coown_pooled_strings(arr, e, esz);  // fix #7170 / #7215
     bz_lazy_dispose(e);
     return arr;
 }
@@ -5408,8 +5606,23 @@ extern "C" void* bz_lazy_to_set(void* lazy, int64_t esz, void* hashfn, void* eqf
     void** vt = (void**)e->vtable;
     typedef int32_t (*mn_t)(void*);
     typedef void*   (*cur_t)(void*);
-    while (((mn_t)vt[2])(e))
-        bz_dict_set_gen(set, ((cur_t)vt[3])(e), (void*)1);
+    // fix #7170 / #7215 (§28.9, v0.361): a set of strings the pipeline's
+    // SELECT/ZIP owns. The set releases every key it holds at its dispose
+    // (bz_set_string_keys_release) and the pipeline dispose below releases
+    // the pooled references, so each key the set keeps takes its own.
+    const bool pooled = esz == (int64_t)sizeof(void*) &&
+                        bz_lazy_yields_pooled_strings(e);
+    auto* sd = (bz_dict_t*)set;
+    while (((mn_t)vt[2])(e)) {
+        void* item = ((cur_t)vt[3])(e);
+        int64_t before = sd->count;
+        bz_dict_set_gen(set, item, (void*)1);
+        if (pooled && sd->count != before) {
+            void* ks = nullptr;
+            memcpy(&ks, item, sizeof(void*));
+            if (ks) bz_string_retain(ks);
+        }
+    }
     bz_lazy_dispose(e);
     return set;
 }

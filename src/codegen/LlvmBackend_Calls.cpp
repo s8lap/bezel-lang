@@ -4418,6 +4418,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     // The materialized-array temp to free before the terminal returns its
     // result (null unless we materialized a lazy receiver above).
     llvm::Value* lazyTempArr = nullptr;
+    // fix #7170 / #7215: set when lazyTempArr's free was moved to the K8
+    // boundary (the string-element snapshot below) — freeLazyTemp emits nothing.
+    bool lazyTempAtK8 = false;
     // #1924: set when lazyTempArr is the CONCRETE fresh groups array
     // (Array<IGrouping>) from a bare-GroupBy scalar terminal — freeLazyTemp then
     // also frees every grouping (bz_groupby_free_groups) before the outer array.
@@ -4590,6 +4593,61 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                    "linq.term.mat");
         if (dictEntryStrKey) emitStringDeathTrackingCtor();
         lazyTempArr = recv;
+        // fix #7170 / #7215 (§28.3 K8.1, stdlib §5, §28.9, v0.361): a terminal
+        // that hands one `string` ELEMENT out of the snapshot (`First`,
+        // `Last`, `ElementAt`, `Min`, `Aggregate`, …) returns it as a borrow
+        // that its consumer retains AFTER the terminal — but the terminal
+        // frees the snapshot first, and a `Select` whose selector produced
+        // that string has already been disposed by the drain, so the
+        // snapshot's own reference (bz_lazy_coown_pooled_strings) is the
+        // last one. The snapshot therefore lives to the end of the full
+        // expression, after every use of the element, as a `Array<string>`
+        // temporary holding a reference per slot.
+        if (!dictEntryStrKey && !isStringRecvTerm && elemRef &&
+            isStringTypeRefNonNull(resolveTypeParamRef(elemRef))) {
+            const sema::TypeRef* callTy = ctx_.exprType(call);
+            if (callTy && callTy->kind == sema::TypeRef::Kind::Primitive &&
+                callTy->primitive == sema::PrimitiveType::String &&
+                !disposeStack_.empty() && !emittingDisposerBody_ &&
+                currentFn_) {
+                llvm::AllocaInst* slot = entryAllocaNullPtr();
+                if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+                // The `Array<string>` slot pair: a reference per element,
+                // given back by the collection free's string-element
+                // disposer (buildCollectionTempDisposal).
+                auto* rf = declareC("bz_array_retain_strings",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                builder_.CreateCall(rf, {recv});
+                builder_.CreateStore(recv, slot);
+                // The registerFreshOwnedVtablelessBuiltinReceiverTempK8
+                // collection shape: skipped on the normal edge (the K8 flush
+                // frees it, found by its slot), fired on the exception edge.
+                Disposal coll = buildCollectionTempDisposal(
+                    slot, elementArrayTypeRef(elemRef));
+                coll.unwindOnly = false;
+                coll.dynamicDispose = false;
+                coll.releaseOnUnwindOnly = true;
+                disposeStack_.back().push_back(coll);
+                k8RecvTemps_.push_back(
+                    K8RecvTemp{slot, currentFn_, std::string("Array")});
+                lazyTempAtK8 = true;
+            } else if (callTy &&
+                       callTy->kind == sema::TypeRef::Kind::Primitive &&
+                       callTy->primitive == sema::PrimitiveType::String) {
+                // No K8 boundary to defer to: a destructor body
+                // (emittingDisposerBody_) or no enclosing scope. The
+                // snapshot is freed below, BEFORE the consumer takes the
+                // element, so a co-owned element is given a stranded
+                // reference instead of dangling (the safe direction, as the
+                // other disposer-body temporaries take). This was a
+                // heap-use-after-free in `destructor var d :=
+                // _ws.Select(lambda(s) => s + "D").Last();`.
+                builder_.CreateCall(
+                    declareC("bz_array_strand_coowned_strings",
+                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                    {recv});
+            }
+        }
         isArr = true;  // route through the concrete-array terminal lowerings
         // #1252 / §29.11: a TERMINAL op (Count/Sum/First/…) on a BOUND lazy var
         // drains and DISPOSES the lazy (bz_lazy_to_array), so the bound slot now
@@ -4676,7 +4734,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     // else it leaks (the safe direction). `keep` may be a runtime-null Value (an
     // *OrNull empty result) — then _except frees ALL (correct, nothing returned).
     auto freeLazyTemp = [&](llvm::Value* keep = nullptr) {
-        if (!lazyTempArr) return;
+        if (!lazyTempArr || lazyTempAtK8) return;
         if (lazyTempIsGroupings) {
             if (keepGroupByGrouping) {
                 // #1930 element terminal: free the SIBLING groups, keeping `keep`.
@@ -8288,6 +8346,19 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     llvm::Value* mmResult =
                         builder_.CreateLoad(ptrTy(), accSlot, "mm.r");
+                    // fix #7170 / #7215 (§28.3 *Bare-type-parameter returns*
+                    // callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361):
+                    // the WINNER's reference is this call's too. At a
+                    // runtime-managed `U` stdlib §5 attaches no ownership to
+                    // the result, so whoever keeps it takes its own reference
+                    // (a bound local, a store, a return all retain), and the
+                    // selector's +1 is given back at the end of the full
+                    // expression (K8.1), after every such use — a fresh
+                    // winner (`s + "!"`, now admitted) is reclaimed instead of
+                    // kept. Where no scope can take the deferred release the
+                    // #9558 rc test below still decides.
+                    if (uIsStr && deferExtStringReceiverReleaseToK8(mmResult))
+                        return mmResult;
                     if (uIsStr) {   // #9558: see the block above
                         llvm::Value* rcv = builder_.CreateLoad(
                             i64(),

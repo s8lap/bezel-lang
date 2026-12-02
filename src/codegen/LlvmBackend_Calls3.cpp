@@ -2815,6 +2815,11 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
     llvm::Value* keyEq = buildLinqTrampoline(3, keyElemTy, nullptr,
                                              hashKeyRecordOfRef(keyElemRef),
                                              keyElemRef);
+    // fix #7215 / narrow #6626 (stdlib §5, spec §28.9, v0.361): a `string`
+    // key is a runtime-managed value the key selector produces at +1; the
+    // runtime's groupings own the kept key and give back each duplicate.
+    const bool groupKeyIsStr =
+        keyElemRef && isStringTypeRefNonNull(resolveTypeParamRef(keyElemRef));
     if (deferred) {
         // F5 #4694 (stdlib §5: "lazy until first enumeration"; §5 *Callback
         // retention*): the node keeps the source and the key closure until its
@@ -2833,6 +2838,10 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
              closure, keyTramp, keyEq, builder_.getInt32(relCl ? 1 : 0),
              builder_.getInt32(owned ? 1 : 0)},
             "linq.groupby.stored");
+        if (groupKeyIsStr) {  // fix #7215 / narrow #6626
+            auto* skFn = declareC("bz_lazy_groupby_str_keys", ptrTy(), {ptrTy()});
+            node = builder_.CreateCall(skFn, {node});
+        }
         // The node's STRUCT is freed by its scope-end owner, whatever consumer
         // spent it (bz_lazy_dispose); a never-enumerated binding's owner also
         // releases the source and the closure (§29.11: the frame's disposal
@@ -2850,7 +2859,8 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
         }
         return node;
     }
-    auto* gbFn = declareC("bz_groupby_to_array", ptrTy(),
+    auto* gbFn = declareC(groupKeyIsStr ? "bz_groupby_to_array_str_keys"
+                                        : "bz_groupby_to_array", ptrTy(),
         {ptrTy(), i64(), i64(), ptrTy(), ptrTy(), ptrTy()});
     llvm::Value* groups = builder_.CreateCall(gbFn,
         {srcLazy, builder_.getInt64(val_esz), builder_.getInt64(key_esz),
@@ -5980,6 +5990,28 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         return builder_.CreateCall(fn, {e}, "linq.owncl");
     };
 
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a
+    // `Select` / `Zip` whose callback RESULT is a `string`. The callback's
+    // string result is a +1 reference (the closure-call convention: a lambda
+    // body normalizes its string return to +1), and at a runtime-managed
+    // substitution stdlib §5 attaches no ownership to the produced element —
+    // so the lazy node owns it and releases it once at its dispose
+    // (bz_lazy_own_results), however much of the sequence is consumed.
+    auto ownResultsIfString = [&](llvm::Value* e,
+                                  const sema::TypeRef* retTy) -> llvm::Value* {
+        if (!e || !retTy) return e;
+        const sema::TypeRef* r = resolveTypeParamRef(retTy);
+        // A `string?` result stays un-owned (the pre-fix leak): the
+        // element-out terminals' K8 snapshot (`lazyTempAtK8` in
+        // tryLowerCollectionInstanceCall) covers the non-nullable element only.
+        if (!r || r->nullable || r->kind != sema::TypeRef::Kind::Primitive ||
+            r->primitive != sema::PrimitiveType::String)
+            return e;
+        auto* fn = declareC("bz_lazy_own_results", ptrTy(), {ptrTy()});
+        return builder_.CreateCall(fn, {e}, "linq.ownres");
+    };
+
     // Lower a LINQ lambda argument with the expected (T)->ret function type so
     // unannotated lambda params get the right LLVM type.
     auto lowerLinqLambda = [&](const ast::Expr* argExpr,
@@ -6047,6 +6079,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
                                {ptrTy(), i64(), ptrTy(), ptrTy()});
         llvm::Value* e = builder_.CreateCall(selFn,
             {src, builder_.getInt64(outEsz), closure, tramp}, "linq.select");
+        e = ownResultsIfString(e, retSemaType);  // fix #7170
         return ownClosureIf(e, argIsFreshClosureCell(0));  // #422: release on dispose
     }
     if (m == "Take" && call.args.size() == 1 && call.args[0].value) {
@@ -6640,6 +6673,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
                                {ptrTy(), ptrTy(), i64(), ptrTy(), ptrTy()});
         llvm::Value* e = builder_.CreateCall(zipFn,
             {src, down, builder_.getInt64(outEsz), closure, tramp}, "linq.zip");
+        e = ownResultsIfString(e, retSemaType);  // fix #7215
         return ownClosureIf(e, argIsFreshClosureCell(1));  // #422: combine is args[1]
     }
     // stdlib §5 Set-like lazy: Union/Intersect/Except(other: IEnumerable<T>).

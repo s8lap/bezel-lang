@@ -1,3 +1,11 @@
+// UPDATE (fix #7170 / #7215, §28.3 *Calls mint* clause 7, *Bare-type-parameter
+// returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a minting
+// callback whose result is a runtime-managed `string` is now ADMITTED and the
+// runtime reclaims each produced string; the rows below that pinned the old
+// string REJECT now pin a leak-free 200-pass run under ASan/LSan. A CLASS
+// mint (`new`, an `owned`-returning call) is still rejected. The history
+// below describes the pre-v0.361 gate.
+//
 // Ownership/§28.3 + stdlib §9.6 (#7144) — §28.3's lazy-`Select` MINTING-SELECTOR
 // gate did not know `string.PadCenter`, so `Select(x => x.PadCenter(5))` was
 // ACCEPTED and LEAKED.
@@ -65,36 +73,13 @@
 #include <string_view>
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — the AOT oracle
+#include "support/looped_main.hpp"  // loopedMain — 200-pass wrapper (#7170)
 #include "test_harness.hpp"
 
-using bezel::test::runAot;
 using bezel::test::runAotChecked;
+using bezel::test::loopedMain;
 
 namespace {
-
-// The specific §28.3 minting-Select diagnostic (distinguishes the intended
-// reject from any incidental error).
-bool saysMintingSelect(const std::string& src) {
-    auto r = runAot(src);
-    for (const auto& d : r.diagnostics.diagnostics()) {
-        if (d.severity != bezel::Severity::Error) continue;
-        if (d.message.find("`Select` selector that mints") != std::string::npos)
-            return true;
-    }
-    return false;
-}
-
-// The §28.3 minting-selector diagnostic for the `Min` / `Max` aggregation
-// family (the sibling gate #1915 opened — its own wording).
-bool saysMintingMinMax(const std::string& src) {
-    auto r = runAot(src);
-    for (const auto& d : r.diagnostics.diagnostics()) {
-        if (d.severity != bezel::Severity::Error) continue;
-        if (d.message.find("`Min`/`Max` selector that mints") != std::string::npos)
-            return true;
-    }
-    return false;
-}
 
 // runAotChecked compiles + links + runs under generated-code ASan/LSan; a leak,
 // double-free, or crash flips r.ran to false -> -999 (never a legal exit value).
@@ -113,9 +98,14 @@ int run(const std::string& src) {
 // stdlib §9.6 (v0.343) / §28.3 (#7144): the issue's canonical repro —
 // `Select(x => x.PadCenter(5))` mints a fresh string per element (MEASURED
 // under LSan before the fix: 114 B in 6 allocations for three elements).
-// REJECTED at the selector, exactly like its `PadLeft` sibling.
+// formerly REJECTED (now ADMITTED, #7170) at the selector, exactly like its `PadLeft` sibling.
 BEZEL_TEST(lazy_select_padcenter_minting_selector_7144,
-           select_string_padcenter_rejected_spec_28_3) {
+           select_string_padcenter_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -126,14 +116,19 @@ BEZEL_TEST(lazy_select_padcenter_minting_selector_7144,
         "  end for; "
         "  return total; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingSelect(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 15);
 }
 
 // stdlib §9.6 (v0.343) / §28.3 (#7144): `Min` shares the §28.3
 // minting-selector gate with `Select` (the same gate #1915 opened for
-// `Min` / `Max`), so `Min(lambda(x) => x.PadCenter(5))` is REJECTED too.
+// `Min` / `Max`), so `Min(lambda(x) => x.PadCenter(5))` is formerly REJECTED (now ADMITTED, #7170) too.
 BEZEL_TEST(lazy_select_padcenter_minting_selector_7144,
-           min_string_padcenter_rejected_spec_28_3) {
+           min_string_padcenter_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -141,31 +136,41 @@ BEZEL_TEST(lazy_select_padcenter_minting_selector_7144,
         "  var best: string := words.Min(lambda(s) => s.PadCenter(5)); "
         "  return best.Length; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingMinMax(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 5);
 }
 
 // stdlib §9.6 (v0.343) / §28.3 (#7144): the reject is POSITION-INDEPENDENT —
 // a `.ToArray()` materialization of a `PadCenter` selector mints identically.
-// REJECTED at the selector (the deferred-activation walk visits every CallExpr
+// formerly REJECTED (now ADMITTED, #7170) at the selector (the deferred-activation walk visits every CallExpr
 // in every escaping / consuming position).
 BEZEL_TEST(lazy_select_padcenter_minting_selector_7144,
-           select_string_padcenter_toarray_rejected_spec_28_3) {
+           select_string_padcenter_toarray_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
         "  using var words: Array<string> := [\"a\", \"bb\"]; "
         "  using var arr: Array<string> := "
         "    words.Select(lambda(s) => s.PadCenter(5)).ToArray(); "
-        "  return arr.Length; "
+        "  return arr.Count; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingSelect(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 2);
 }
 
 // stdlib §9.6 (v0.343) / §28.3 (#7144): the 2-argument `PadCenter` spelling
 // (`PadCenter(totalWidth, paddingChar)`) is the same member and the same mint
-// — REJECTED.
+// — formerly REJECTED (now ADMITTED, #7170).
 BEZEL_TEST(lazy_select_padcenter_minting_selector_7144,
-           select_string_padcenter_with_char_rejected_spec_28_3) {
+           select_string_padcenter_with_char_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -176,7 +181,7 @@ BEZEL_TEST(lazy_select_padcenter_minting_selector_7144,
         "  end for; "
         "  return total; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingSelect(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 10);
 }
 
 // ===========================================================================

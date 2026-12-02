@@ -1,3 +1,11 @@
+// UPDATE (fix #7170 / #7215, §28.3 *Calls mint* clause 7, *Bare-type-parameter
+// returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a minting
+// callback whose result is a runtime-managed `string` is now ADMITTED and the
+// runtime reclaims each produced string; the rows below that pinned the old
+// string REJECT now pin a leak-free 200-pass run under ASan/LSan. A CLASS
+// mint (`new`, an `owned`-returning call) is still rejected. The history
+// below describes the pre-v0.361 gate.
+//
 // Ownership/§28.3 + stdlib §5 (#9374) — the §5 selector aggregation
 // `Min<U>(selector)` / `Max<U>(selector)` whose SELECTOR REACHES the
 // aggregation through a GENERIC METHOD'S PARAMETER, so a fresh-string selector
@@ -45,12 +53,29 @@
 #include <string_view>
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — the AOT oracle
+#include "support/looped_main.hpp"  // loopedMain — 200-pass wrapper (#7170)
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
+using bezel::test::loopedMain;
 
 namespace {
+
+// fix #7170 / #7215: the program looped 200 times (loopedMain) under the
+// ASan/LSan net (runAotChecked) — its stdout when it ran clean and exited 0,
+// else a marker that never equals a real output.
+std::string loopedCheckedStdout(const std::string& src) {
+    auto r = runAotChecked(loopedMain(src));
+    if (!r.ran || r.exitCode != 0) return "<did not run clean>";
+    return r.stdoutText;
+}
+
+std::string times200(const std::string& line) {
+    std::string out;
+    for (int i = 0; i < 200; ++i) out += line;
+    return out;
+}
 
 // The specific §28.3/§5 minting-Min/Max-selector launder diagnostic
 // (distinguishes the intended reject from any incidental error). The needle
@@ -102,7 +127,12 @@ constexpr std::string_view kGenericMin =
 // the fix: compiled clean, leaked (70 B / 4 allocations for two elements under
 // LSan).
 BEZEL_TEST(minmax_minting_selector_type_param_9374,
-           max_generic_selector_minting_string_rejected_spec_28_3) {
+           max_generic_selector_minting_string_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; " + std::string(kBox) +
         "public class Program " + std::string(kGenericMax) +
@@ -114,13 +144,18 @@ BEZEL_TEST(minmax_minting_selector_type_param_9374,
         "    return 0; "
         "  end Main; "
         "end Program;";
-    BEZEL_EXPECT_TRUE(saysMintingMinMax(src));
+    BEZEL_EXPECT_EQ(loopedCheckedStdout(src), times200("s9\n"));
 }
 
 // stdlib §5 / §28.3 (#9374): the `Min` variant — the same laundering class
-// through the `Min` aggregation. REJECTED.
+// through the `Min` aggregation. formerly REJECTED (now ADMITTED, #7170).
 BEZEL_TEST(minmax_minting_selector_type_param_9374,
-           min_generic_selector_minting_string_rejected_spec_28_3) {
+           min_generic_selector_minting_string_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; " + std::string(kBox) +
         "public class Program " + std::string(kGenericMin) +
@@ -132,7 +167,7 @@ BEZEL_TEST(minmax_minting_selector_type_param_9374,
         "    return 0; "
         "  end Main; "
         "end Program;";
-    BEZEL_EXPECT_TRUE(saysMintingMinMax(src));
+    BEZEL_EXPECT_EQ(loopedCheckedStdout(src), times200("s3\n"));
 }
 
 // stdlib §5 / §28.3 (#9374): the OTHER mint the predicate names — a selector
@@ -158,9 +193,14 @@ BEZEL_TEST(minmax_minting_selector_type_param_9374,
 // stdlib §5 / §28.3 (#9374): the generic helper instantiated TWICE — one
 // instantiation projects a VALUE (admitted) and the other MINTS a fresh string
 // (refused). The verdict is per instantiation: the minting one is rejected,
-// and the admitting one is not the reason for the diagnostic. REJECTED.
+// and the admitting one is not the reason for the diagnostic. formerly REJECTED (now ADMITTED, #7170).
 BEZEL_TEST(minmax_minting_selector_type_param_9374,
-           generic_instantiated_twice_minting_one_rejected_spec_28_3) {
+           generic_instantiated_twice_both_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; " + std::string(kBox) +
         "public class Program " + std::string(kGenericMax) +
@@ -173,7 +213,7 @@ BEZEL_TEST(minmax_minting_selector_type_param_9374,
         "    return 0; "
         "  end Main; "
         "end Program;";
-    BEZEL_EXPECT_TRUE(saysMintingMinMax(src));
+    BEZEL_EXPECT_EQ(loopedCheckedStdout(src), times200("9\ns9\n"));
 }
 
 // ===========================================================================

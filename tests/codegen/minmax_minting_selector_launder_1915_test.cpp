@@ -1,3 +1,11 @@
+// UPDATE (fix #7170 / #7215, §28.3 *Calls mint* clause 7, *Bare-type-parameter
+// returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a minting
+// callback whose result is a runtime-managed `string` is now ADMITTED and the
+// runtime reclaims each produced string; the rows below that pinned the old
+// string REJECT now pin a leak-free 200-pass run under ASan/LSan. A CLASS
+// mint (`new`, an `owned`-returning call) is still rejected. The history
+// below describes the pre-v0.361 gate.
+//
 // Ownership/§28.3 + stdlib §5 (#1915) — a LINQ selector `Min<U>(selector)` /
 // `Max<U>(selector)` whose inline lambda selector MINTS a fresh cleanup-bearing
 // value per element launders that value out through the aggregation result and
@@ -59,10 +67,12 @@
 #include <string_view>
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — the AOT oracle
+#include "support/looped_main.hpp"  // loopedMain — 200-pass wrapper (#7170)
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
+using bezel::test::loopedMain;
 
 namespace {
 
@@ -139,9 +149,14 @@ BEZEL_TEST(minmax_minting_selector_launder_1915,
 }
 
 // stdlib §5 / §28.3 (#1915): the issue's second canonical shape — `Max(s => s +
-// "!")` mints a fresh string per element (~108 B / 6 allocs). REJECTED.
+// "!")` mints a fresh string per element (~108 B / 6 allocs). formerly REJECTED (now ADMITTED, #7170).
 BEZEL_TEST(minmax_minting_selector_launder_1915,
-           max_string_concat_rejected_spec_28_3) {
+           max_string_concat_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -149,14 +164,19 @@ BEZEL_TEST(minmax_minting_selector_launder_1915,
         "  var w: string := words.Max(lambda(s) => s + \"!\"); "
         "  return w.Length; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(saysMintingMinMax(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 4);
 }
 
 // §28.3 (#1915): an interpolated-string selector `$"[{s}]"` mints a fresh string
-// per element just as `+` does. REJECTED (exercises the interpolation branch of
+// per element just as `+` does. formerly REJECTED (now ADMITTED, #7170) (exercises the interpolation branch of
 // the shared lazySelectSelectorReturnMints predicate).
 BEZEL_TEST(minmax_minting_selector_launder_1915,
-           max_string_interpolation_rejected_spec_28_3) {
+           max_string_interpolation_admitted_leakfree_spec_28_3_7170) {
+    // fix #7170 / #7215 (§28.3 *Calls mint* clause 7, *Bare-type-parameter
+    // returns* callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): a fresh
+    // string carries no ownership, so the shape is ADMITTED and the runtime
+    // reclaims every minted element — measured over 200 passes under
+    // ASan/LSan (runAotChecked), so one leaked element per pass is fatal.
     std::string src =
         "module M; import System.Collections.Linq; "
         "class C public static method Main(): int "
@@ -164,8 +184,7 @@ BEZEL_TEST(minmax_minting_selector_launder_1915,
         "  var w: string := words.Max(lambda(s) => $\"[{s}]\"); "
         "  return w.Length; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(compileErrored(src));
-    BEZEL_EXPECT_TRUE(saysMintingMinMax(src));
+    BEZEL_EXPECT_EQ(run(loopedMain(src)), 4);
 }
 
 // §28.3 (#1915): the launder is POSITION-INDEPENDENT — a minting `Max` in a
