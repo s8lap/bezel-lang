@@ -14513,37 +14513,49 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
             report(boundText());
             return;
         }
-        // fix #10139 (§14.2 *Interface conformance*, v0.361): the UNIT type as
-        // the type argument of a TYPE BOUND conforms to nothing, and the
-        // naming is refused.
+        // fix #10104 / #10139 / #10140 (§14.2 *Interface conformance*,
+        // v0.361): a FUNCTION TYPE, an INLINE ARRAY or the UNIT type as the
+        // type argument of a TYPE BOUND conforms to nothing, and the naming is
+        // refused.
         //
         // §14.2 *Interface conformance* enumerates the ways a type conforms to
         // an interface: rules 1-4 and 7 read the CANDIDATE's own declaration's
         // inheritance clause (its interface list, or its extension chain), rule
         // 5 reads a PRIMITIVE's standard-library declaration, and rule 6 reads
-        // a TYPE PARAMETER's own constraints. The unit type has NO user
-        // declaration at all — the compiler knows its shape intrinsically (§4.7:
-        // the type with exactly one value) — so it lists no interface in any
-        // inheritance clause and extends none; it is neither a primitive (rule
-        // 5) nor a type parameter (rule 6): it conforms to no interface, user
-        // or built-in.
+        // a TYPE PARAMETER's own constraints. A function type, an inline array
+        // and the unit type have NO user declaration at all — the compiler
+        // knows their shapes intrinsically (§27.1, §15.1, §4.7) — so they list
+        // no interface in any inheritance clause and extend none; none of them
+        // is a primitive (rule 5) nor a type parameter (rule 6): each conforms
+        // to no interface, user-declared or built-in.
         //
-        // The deferral this replaces is #10104's sibling: the arm deferred
-        // every argument whose TypeRef kind is not Named, and the unit type is
-        // the third such kind (the other two — a function type and an inline
-        // array — are #10104's shapes). The refusal is NOT the `value` bound's
-        // business: §14.2's bounds table ADMITS the unit type at `value`
-        // ("records, enums, choices, primitives, inline arrays (all forms),
-        // the unit type"), and that constraint is a different arm
-        // (item.kind == "value"), which this one does not touch.
+        // The deferrals this replaces were #10069's and #10104's siblings: the
+        // arm deferred every argument whose TypeRef kind is not Named, which
+        // skipped the whole check for the shapes that are neither Named nor
+        // user-declared (a built-in generic was one, and #10069 refused it).
+        // #10104 refused a function type and an inline array at a USER bound
+        // only, and #10139 refused the unit type; a BUILT-IN / STDLIB bound
+        // kept the deferral — but the compiler's own conformance tables never
+        // see these shapes, for a function type and an inline array are in NO
+        // table, so that deferral was a silent admission.
+        //
+        // THE MIRROR, unchanged. A BUILT-IN ARGUMENT keeps its admission
+        // (`Array<int>` conforms to `IEnumerable<int>` by its stdlib
+        // declaration), a PRIMITIVE argument keeps the §11.8 tables, the
+        // `value` bound keeps admitting inline arrays and the unit type, and
+        // the `class` bound keeps admitting function types: §14.2's bounds
+        // table decides those, not this arm.
         //
         // A bound that names a TYPE PARAMETER (`where T: U`) is left to §14.2
         // *Type-parameter bounds*, which decides that question by the
         // SUBSTITUTION rather than by conformance: a substitution IDENTICAL
-        // to U's own satisfies the bound, and the unit type may be U's own
-        // substitution.
-        if (arg->kind == TypeRef::Kind::Unit &&
-            bound->kind == TypeRef::Kind::Named && !isBoundParamMarker(bound)) {
+        // to U's own satisfies the bound, and any of these three shapes may be
+        // U's own substitution.
+        if ((arg->kind == TypeRef::Kind::Function ||
+             arg->kind == TypeRef::Kind::InlineArray ||
+             arg->kind == TypeRef::Kind::Unit) &&
+            bound->kind == TypeRef::Kind::Named &&
+            !isBoundParamMarker(bound)) {
             report(boundText());
             return;
         }
@@ -14595,36 +14607,11 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
                 report(boundText());
             return;
         }
-        // fix #10104 (§14.2 *Interface conformance*, v0.361): a FUNCTION TYPE
-        // or an INLINE ARRAY as the type argument of a USER type bound
-        // conforms to nothing, and the naming is refused.
-        //
-        // §14.2 *Interface conformance* enumerates the ways a type conforms
-        // to an interface: rules 1-4 and 7 read the CANDIDATE's own
-        // declaration's inheritance clause (its interface list, or its
-        // extension chain), rule 5 reads a PRIMITIVE's standard-library
-        // declaration, and rule 6 reads a TYPE PARAMETER's own constraints. A
-        // function type and an inline array have NO user declaration at all —
-        // the compiler knows their shapes intrinsically — so they list no user
-        // interface in any inheritance clause and extend none; neither is a
-        // primitive nor a type parameter: a function type conforms to no user
-        // interface, and neither does an inline array.
-        //
-        // The deferral this replaces was #10069's sibling: it deferred every
-        // argument whose TypeRef kind is not Named, which skipped the whole
-        // check for the two shapes that are neither Named nor user-declared
-        // (a built-in generic was the third, and #10069 refused it). A
-        // BUILT-IN BOUND keeps the deferral: the compiler's own conformance
-        // tables decide that question (`Array<int>` conforms to
-        // `IEnumerable<int>`, and a stdlib value builtin conforms to
-        // `IComparable<Self>` by its stdlib declaration). An ERROR type keeps
-        // it too — an error type is an upstream failure already reported.
-        if (arg->kind == TypeRef::Kind::Function ||
-            arg->kind == TypeRef::Kind::InlineArray) {
-            if (isUserDeclaredBoundSym(bound->declaration))
-                report(boundText());
-            return;
-        }
+        // fix #10104 / #10139 / #10140 moved the FUNCTION TYPE / INLINE ARRAY /
+        // UNIT type refusal ABOVE the built-in-BOUND deferral above (it is the
+        // one arm for all three shapes now), so what follows here is the
+        // NAMED-argument case only. An ERROR type keeps its deferral — an
+        // error type is an upstream failure already reported.
         if (arg->kind != TypeRef::Kind::Named) {
             return;  // an error type: defer (unchanged)
         }
