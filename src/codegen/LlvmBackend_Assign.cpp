@@ -23771,7 +23771,31 @@ bool Emitter::isCalleeParamNonEscaping(
         for (size_t i = 0; i < params.size(); ++i) {
             if (!params[i].type) continue;
             const sema::TypeRef* pt = ctx_.resolvedType(*params[i].type);
-            if (!pt || !isObjectOrInterfaceTarget(pt)) continue;
+            if (!pt) continue;
+            // fix #10130 (§14.1 / §28.3 / §28.9, v0.361): a formal declared
+            // at one of the CALLEE's own type parameters is walked too. The
+            // summary this produces is the "does the callee let the formal
+            // outlive the call" answer for that formal, and it is
+            // INSTANTIATION-INDEPENDENT: the walk reads the body's own
+            // shapes (a store, an onward pass, a return, a capture), and
+            // none of them depends on what the call binds the parameter to.
+            //
+            // WHY IT IS NEEDED. A formal declared at `T` is, at `T = string`,
+            // an ordinary `string` parameter (§14.1) — but in the callee's
+            // OWN body its static type is `T`, not `string`, so a store of
+            // it into an `Object`/interface slot is RAW: the source's static
+            // type is not a `string`, so `objectStringSourceIsString` is
+            // false and the store takes no reference of its own. The caller
+            // may therefore release its string at scope end ONLY when the
+            // callee provably keeps nothing — which is exactly the question
+            // this walk answers.
+            //
+            // A formal declared at a type parameter of the ENCLOSING CLASS
+            // (not of the method) is walked as well: the walk's verdict is
+            // the same question about the same body, and the class's own
+            // binding does not change it.
+            const bool typeParamFormal = pt->isResolvedTypeParam();
+            if (!typeParamFormal && !isObjectOrInterfaceTarget(pt)) continue;
             ParamEscapeWalker w{ctx_, params[i].type.get(), captures};
             w.typeParamSubst = instantiated ? typeParamSubst : nullptr;
             w.argNonEscaping = argNonEscaping;

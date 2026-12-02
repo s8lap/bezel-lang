@@ -35766,6 +35766,65 @@ static bool genericMethodReturnsRuntimeManagedString(
            rt->primitive == sema::PrimitiveType::String;
 }
 
+// fix #10130 (§14.1 / §14.5 / §28.3 / §28.9, v0.361): the type THIS CALL
+// binds one of the CALLEE's own type parameters to — the types the
+// SPECIALIZED body sees for the formals declared at them (§14.1: "an
+// instantiation of a generic declaration is the constructed type or
+// constructed member obtained by substituting type arguments for its type
+// parameters").
+//
+// The EXPLICIT type argument when the call writes one (§14.1: "a call to a
+// generic member at explicit or inferred type arguments"), else the INFERRED
+// binding (§14.5, type-argument inference): the FIRST formal declared
+// exactly at the type parameter
+// binds it from that formal's argument — the rule the call's own substitution
+// pre-pass runs (`applyMethodGenericSubst` unifies each formal's DECLARED
+// type against its argument's type, and an already-bound parameter is not
+// re-bound). A parameter the call does not bind stays null — the fail-closed
+// direction: an unbound parameter is never a `string`.
+//
+// THE ARGUMENT↔FORMAL CORRESPONDENCE READ HERE IS THE POSITIONAL ONE, and
+// that is all this needs: the only consumer is the walker's own admission,
+// whose arms read a POSITIONAL argument (`a.name.empty()` in walkCallArgs), so
+// a NAMED argument never reaches the admission and §22.5's named-argument
+// correspondence (#9328) is not involved. (A named argument would also make
+// the positional pairing read the WRONG argument's type, which can only make
+// this answer "not a string" — the conservative direction.)
+static const sema::TypeRef* calleeTypeParamBindingAtCall(
+        const sema::SemaContext& ctx, const sema::MethodSymbol* ms,
+        const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
+        std::size_t k) {
+    if (!ms || k >= ms->genericParams.size()) return nullptr;
+    const sema::Symbol* gp = ms->genericParams[k];
+    if (!gp) return nullptr;
+    // The EXPLICIT type arguments (§14.1): on the callee expression — a
+    // member call carries them on the MemberAccessExpr, a bare name on the
+    // IdentifierExpr, a null-conditional call on the NullCondMemberExpr.
+    const std::vector<std::unique_ptr<ast::Type>>* tas = nullptr;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+        tas = &ma->typeArgs;
+    else if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+        tas = &ncm->typeArgs;
+    else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(callee))
+        tas = &id->typeArgs;
+    if (tas && k < tas->size() && (*tas)[k]) {
+        const sema::TypeRef* t = ctx.resolvedType(*(*tas)[k]);
+        if (t) return t;
+    }
+    // The INFERRED binding.
+    const ast::MethodDecl* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md) return nullptr;
+    for (std::size_t pi = 0; pi < md->params.size() && pi < args.size(); ++pi) {
+        const ast::Type* pt = md->params[pi].type.get();
+        if (!pt || pt->kind != ast::TypeKind::Named || !pt->name ||
+            pt->name->parts.size() != 1 || pt->name->parts[0] != gp->name)
+            continue;
+        if (!args[pi].value) break;
+        return ctx.exprType(*args[pi].value);
+    }
+    return nullptr;
+}
+
 // fix #5275 (§22.3 / §28.9, v0.313): the #1430 `ms` admission test, extracted
 // so walkCallArgs below and refFormalWriteVerdict (which asks the same question
 // of the same callee) cannot drift apart — a second copy of this filter is
@@ -39280,6 +39339,32 @@ struct StringEscapeWalker {
         // `string` formal only; a `T` formal's store discipline is not
         // asserted. A non-generic callee, and the bare-`T`-result admission
         // of #5300, are unchanged.
+        //
+        // fix #10130 (§14.1 / §28.3 / §28.9, v0.361): a formal declared at
+        // one of the CALLEE's own type parameters, bound to `string` at THIS
+        // call, is a CALL-BOUNDED BORROW candidate: the SPECIALIZED body sees
+        // an ordinary `string` parameter there (§14.1), so the argument's
+        // accounting must match the non-generic twin's. This predicate only
+        // ANSWERS the question; the arm below decides, and it arms the
+        // caller's release only when the callee provably keeps nothing.
+        auto genericTFormalBoundToString = [&](std::size_t fi) {
+            if (!ms || ms->genericParams.empty()) return false;
+            const sema::TypeRef* ft = sema::formalParamResolvedType(*ms, fi);
+            if (!ft)
+                if (const ast::Type* dt = sema::formalParamDeclType(*ms, fi))
+                    ft = ctx.resolvedType(*dt);
+            if (!ft || !ft->isResolvedTypeParam()) return false;
+            for (std::size_t k = 0; k < ms->genericParams.size(); ++k) {
+                const sema::Symbol* gp = ms->genericParams[k];
+                if (!gp || gp->name != ft->headName()) continue;
+                const sema::TypeRef* bound =
+                    calleeTypeParamBindingAtCall(ctx, ms, callee, args, k);
+                return bound &&
+                       bound->kind == sema::TypeRef::Kind::Primitive &&
+                       bound->primitive == sema::PrimitiveType::String;
+            }
+            return false;
+        };
         auto genericFormalAdmitted = [&](std::size_t fi) {
             if (!ms || ms->genericParams.empty() ||
                 methodReturnsBareTypeParam(ctx, ms))
@@ -39350,6 +39435,10 @@ struct StringEscapeWalker {
                 auto* ps =
                     dynamic_cast<sema::ParameterSymbol*>(ms->params[i]);
                 const bool genericFormalOk = genericFormalAdmitted(i);
+                // fix #10130 (§14.1 / §28.3 / §28.9, v0.361): the formal is
+                // declared at one of the CALLEE's own type parameters and
+                // THIS call binds that parameter to `string`.
+                const bool tFormalString = genericTFormalBoundToString(i);
                 if (ps && ps->modifier.empty() && genericFormalOk) {
                     if (stringReleaseMode &&
                         formalIsObjectOrInterface(ms, i))
@@ -39361,6 +39450,44 @@ struct StringEscapeWalker {
                     else if (isTargetIdent(a.value.get()) ||
                              isTargetThroughAsString(a.value.get()))
                         safeArg = true;
+                } else if (ps && ps->modifier.empty() && tFormalString &&
+                           !methodReturnsBareTypeParam(ctx, ms) &&
+                           stringReleaseMode && objectFormalNonEscaping &&
+                           (*objectFormalNonEscaping)(ms, i)) {
+                    // fix #10130 (§14.1 / §28.3 / §28.9, v0.361): a formal
+                    // declared at the CALLEE's own type parameter, bound to
+                    // `string` at this call, is an ordinary `string` parameter
+                    // in the SPECIALIZED body (§14.1) — so the argument is a
+                    // CALL-BOUNDED BORROW exactly as at the non-generic twin,
+                    // and the caller's own reference is released at its scope
+                    // end (§28.3: a plain parameter is a potential source, so
+                    // the caller's reference survives the call).
+                    //
+                    // THE GATE: the callee must provably keep NOTHING of the
+                    // formal. In the callee's own body the formal's static
+                    // type is `T`, not `string`, so a store of it into an
+                    // `Object`/interface slot is RAW (the source is not a
+                    // `string`, so the store takes no reference of its own) —
+                    // releasing the caller's string then frees it under the
+                    // slot (measured heap-use-after-free: the refuted
+                    // befc2f30f, part 2 of #9912). The #2952 summary
+                    // (`objectFormalNonEscaping`, which now walks a
+                    // type-parameter formal as well) is that gate: it proves
+                    // the callee stores the formal nowhere, so the argument
+                    // cannot outlive the call.
+                    //
+                    // THIS ARM ONLY ARMS. It can turn the conservative ESCAPE
+                    // (a leak) into the call-bounded borrow; it never turns a
+                    // borrow into an escape and never disarms another arm's
+                    // answer, so no shape that is clean on the base can become
+                    // a use-after-free here. Everything the summary does not
+                    // prove keeps the ESCAPE it had — a leak, never a UAF.
+                    //
+                    // The bare-`T`-RESULT admission of #5300 is NOT narrowed
+                    // here: that callee's result IS the type parameter, so the
+                    // argument is the result's source and #5300's own
+                    // reasoning applies unchanged.
+                    safeArg = true;
                 }
             }
             // fix #5853 (§8.6 "Boxing of borrow-bearing records", §28.3,
