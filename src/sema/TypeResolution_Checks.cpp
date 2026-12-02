@@ -14580,6 +14580,47 @@ bool openTypeEqual(const TypeRef* a, const TypeRef* b) {
     return true;
 }
 
+// fix #10126 (§14.2 *A type parameter as the type argument* case 1, v0.361):
+// is this declaration's OWN base list still being built?
+//
+// §11.2 records a declaration's base list on its symbol AS EACH CLAUSE IS
+// RESOLVED, so a declaration whose header has not been resolved yet carries
+// an empty list — and a walk over it finds nothing. That is true of two
+// shapes:
+//
+//   * the ENCLOSING declaration itself, while its own base clause is being
+//     resolved (the clause being resolved is not in the list yet);
+//   * a declaration DECLARED LATER IN THE MODULE, whose header this pass
+//     has not reached yet. Module-level forward references are legal (only
+//     LOCAL types forbid them), so a bound may name such a declaration.
+//
+// In both shapes the walk cannot finish, so its answer is "cannot be told
+// here", not "no": `indeterminate` says so, and the caller leaves the
+// question to the deferred path instead of refusing a program the spec
+// admits.
+//
+// The AST base list is the only source of a local declaration's base list —
+// the symbol carries the RESOLVED bases, and the AST carries the DECLARED
+// ones. Comparing the two counts says whether the resolution has caught up.
+// An IMPORTED declaration has no AST at all, and its base list is fully
+// reconstructed when the artifact is loaded (ModuleLoader), so the null
+// branch answers "resolved" there — the right answer, not a silent one.
+bool baseListUnresolved(const TypeSymbol* decl) {
+    if (!decl) return false;
+    // An ENUM's first base entry is its §10.3 UNDERLYING TYPE, not a base —
+    // so an enum's "base list" is not the thing this asks about, and the two
+    // counts would not be comparable.
+    if (decl->kind == ast::TypeDeclKind::Enum) return false;
+    // SEAM-ACCESSOR: the AST base list is the only source of a local
+    // declaration's base list; an imported declaration has no AST and its
+    // base list is fully reconstructed at load, so the null branch is the
+    // CORRECT answer there.
+    const auto* td = dynamic_cast<const ast::TypeDecl*>(decl->decl);
+    if (!td) return false;
+    return decl->baseTypeRefs.size() + decl->nonSymbolBaseRefs.size() <
+           td->baseTypes.size();
+}
+
 // True when `arg` or the base chain it reaches contains an instantiation of
 // `uSubst`'s declaration structurally identical to `uSubst` (identity, or a
 // class derived from `uSubst` over the same type-parameter arguments). Only
@@ -14589,8 +14630,17 @@ bool openTypeEqual(const TypeRef* a, const TypeRef* b) {
 // both parameters are substituted". Admitting it at declaration would accept
 // e.g. `H<string>` with `Rel<Box<A>, Box<int>>` (Box<string> is no subtype of
 // Box<int>); the caller keeps the pre-existing rejection for that case.
+//
+// fix #10126 (§14.2 *A type parameter as the type argument* case 1, v0.361):
+// `indeterminate` is set when the walk meets a declaration whose OWN base
+// list is still being built (`baseListUnresolved`) — the enclosing
+// declaration whose base clause is being resolved, or one declared later in
+// the module. The walk cannot finish there, so its answer is "cannot be told
+// here", not "no". A walk that FINDS the required bound first still answers
+// "yes" — the flag is not a veto.
 bool openBoundAdmits(SemaContext& ctx, const TypeRef* arg,
-                     const TypeRef* uSubst) {
+                     const TypeRef* uSubst,
+                     bool* indeterminate = nullptr) {
     std::vector<const TypeRef*> frontier{arg};
     std::unordered_set<const TypeSymbol*> expanded;
     for (std::size_t i = 0; i < frontier.size(); ++i) {
@@ -14598,6 +14648,10 @@ bool openBoundAdmits(SemaContext& ctx, const TypeRef* arg,
         if (!t || t->kind != TypeRef::Kind::Named || !t->declaration) continue;
         if (t->declaration == uSubst->declaration && openTypeEqual(t, uSubst))
             return true;
+        // fix #10126 (§14.2, v0.361): the walk reaches a declaration whose
+        // base list is incomplete — its answer is unknown, not negative.
+        if (indeterminate && baseListUnresolved(t->declaration))
+            *indeterminate = true;
         if (!expanded.insert(t->declaration).second) continue;
         const TypeSymbol* decl = t->declaration;
         if (decl->genericParams.size() != t->genericArgs.size()) continue;
@@ -15008,49 +15062,6 @@ TypeParamGuarantee paramGuarantees(const GenericParamSymbol& p,
 }
 } // namespace
 
-// fix #10046 (§14.2 *A type parameter as the type argument* case 1, v0.361):
-// is the type `t` one of the ENCLOSING declaration's OWN base clauses?
-//
-// Then the enclosing declaration's base chain is still being built — §11.2's
-// base list is recorded as each clause is resolved, and the clause we are
-// resolving is not in it yet — so a guarantee question that reads that chain
-// has no answer here. (The enclosing declaration is `currentOuterType_`: it
-// is set before its base list is resolved — TypeResolution_Names.cpp.)
-static bool isEnclosingBaseClause(const ast::Type& t,
-                                   const TypeSymbol* owner) {
-    if (!owner) return false;
-    const auto* td = dynamic_cast<const ast::TypeDecl*>(owner->decl);
-    if (!td) return false;
-    for (const auto& bt : td->baseTypes)
-        if (bt.get() == &t) return true;
-    return false;
-}
-
-// fix #10046 (§14.2 *A type parameter as the type argument* case 1, v0.361):
-// does the declaration `owner` declare a TYPE constraint on its own parameter
-// `paramName`?
-//
-// The test reads the DECLARATION's own AST (`genericConstraints`), not the
-// parameter symbol's constraint list: the symbol's list is filled when the
-// declaration's parameters are collected, which can be AFTER the header is
-// resolved — and the question is asked while the header IS being resolved.
-// The AST spelling is also side-effect free: RESOLVING the bound here would
-// resolve the declaration's own constraint clause early, and that resolution
-// RECORDS an instantiation of the declaration (§14.1), which the deferred
-// path would then discharge against.
-static bool enclosingParamHasTypeConstraint(const TypeSymbol* owner,
-                                            std::string_view paramName) {
-    if (!owner) return false;
-    const auto* td = dynamic_cast<const ast::TypeDecl*>(owner->decl);
-    if (!td) return false;
-    for (const auto& gc : td->genericConstraints) {
-        if (gc.typeParam != paramName) continue;
-        for (const auto& item : gc.items)
-            if (item.kind == "type") return true;
-    }
-    return false;
-}
-
 // fix #9209 (spec §14.2 *A type parameter as the type argument* case 1 and
 // *Interface conformance* rule 6, v0.361): does the type parameter `p`'s OWN
 // declared constraint set GUARANTEE the type bound `required`?
@@ -15126,7 +15137,16 @@ bool Resolver::outerParamGuaranteesTypeBound(const GenericParamSymbol& p,
             }
             continue;
         }
-        if (openBoundAdmits(ctx_, declared, required)) return true;
+        // fix #10126 (§14.2 *A type parameter as the type argument* case 1,
+        // v0.361): the walk below reads the DECLARED bound's own base chain.
+        // When that chain reaches a declaration whose base list is not
+        // resolved yet — the ENCLOSING declaration whose own base clause is
+        // being resolved, or one DECLARED LATER IN THE MODULE, whose header
+        // this pass has not reached yet (`baseListUnresolved`) — the walk
+        // cannot finish, so its answer is "cannot be told here" rather than
+        // "no".
+        if (openBoundAdmits(ctx_, declared, required, indeterminate))
+            return true;
     }
     return false;
 }
@@ -15223,17 +15243,41 @@ bool Resolver::decideOpenParamTypeBound(const ast::Type& t, TypeSymbol* tsym,
     // type bound whatever the method's parameter binds to.
     const bool methodLevelArg = !argParam && methodBindsTypeParam(argName);
     if (!argParam && !methodLevelArg) return false;
-    // fix #10046 (§14.2 *A type parameter as the type argument* case 1,
-    // v0.361): the argument parameter's OWN declared constraint may make the
-    // guarantee question depend on the ENCLOSING declaration's own base
-    // chain — and when the naming being checked is one of that
-    // declaration's base clauses, the chain is still being built, so the
-    // question has no answer here. Leave that shape to the deferred path
-    // (the behaviour before #10046) rather than refuse a program the spec
-    // admits.
-    if (argParam && isEnclosingBaseClause(t, currentOuterType_) &&
-        enclosingParamHasTypeConstraint(currentOuterType_, argParam->name))
-        return false;
+    // fix #10126 (§14.2 *A type parameter as the type argument* case 1,
+    // v0.361): the naming being checked may be one of the ENCLOSING
+    // declaration's OWN base clauses — and then that declaration's base list
+    // is still being built (§11.2 records each clause as it is resolved, so
+    // the clause being resolved is not in it yet). A guarantee question that
+    // needs that list has NO ANSWER here: `outerParamGuaranteesTypeBound`
+    // reports it as INDETERMINATE, and the question is left to the deferred
+    // path.
+    //
+    // That is the WHOLE of the under-construction hazard, and it is why the
+    // #10046 valve that stood here was dropped. That valve deferred EVERY
+    // naming of this shape whose argument parameter carried a type
+    // constraint, so the naming was never examined at all:
+    //
+    //     class Base<T> where T: IFoo end Base;
+    //     class Box<W> : Base<W> where W: IBar end Box;
+    //
+    // states the bound `W: IFoo` at the naming `Base<W>`, and `W`'s own
+    // `IBar` does not guarantee it (§14.2 rule 6) — but the valve sent the
+    // question to the deferred path, which discharges it against `Box`'s
+    // INSTANTIATION sites, and `Box` need never be instantiated. The naming
+    // was therefore ADMITTED with no diagnostic at all (#10126).
+    //
+    // The parameter's OWN declared constraints ARE readable here — they are
+    // carried on the parameter SYMBOL (`GenericParamSymbol::constraints`,
+    // filled from the declaring node's `where` clauses when the declaration's
+    // parameters are collected), and they are what decides the question.
+    //
+    // The "no answer here" is NOT limited to the enclosing declaration: a
+    // bound may name a type DECLARED LATER IN THE MODULE (module-level
+    // forward references are legal — only LOCAL types forbid them), and that
+    // type's own base list is not resolved yet when this header resolves. The
+    // walk answers INDETERMINATE there too (`baseListUnresolved`), so the
+    // question is left to the deferred path instead of refusing a program the
+    // spec admits.
 
     // The scope the bound resolves in: the naming site's scope (the enclosing
     // type's own parameters, and the module through the scope chain) plus the

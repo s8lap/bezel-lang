@@ -2353,6 +2353,15 @@ private:
     // ENCLOSING declaration itself, so the guarantee reads that
     // declaration's own base chain, which is still being built when the
     // naming being checked is one of its base clauses.
+    //
+    // fix #10126 (§14.2, v0.361): the same "cannot be told here" answer is
+    // given for the INDIRECT route — the guarantee walk meets a bound
+    // declaration whose own base list is NOT RESOLVED YET: the enclosing
+    // declaration whose base clause is being resolved (§11.2 records each
+    // base clause as it is resolved), or a declaration DECLARED LATER IN THE
+    // MODULE, whose header this pass has not reached yet (module-level
+    // forward references are legal). The walk cannot finish there, so it
+    // does not answer "no".
     bool outerParamGuaranteesTypeBound(const GenericParamSymbol& p,
                                         const TypeRef* required, Scope* scope,
                                         int depth = 0,
