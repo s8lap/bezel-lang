@@ -12966,6 +12966,53 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     // so that field types are computed with the concrete type arguments.
     auto savedSubst = genericSubst_;  // save outer subst (nested generics)
     auto savedSemaTy = genericSubstSemaTy_;
+    // fix #10135 (§15.4 / §14.1, v0.361): the CONSTRUCTED CLASS's own
+    // type-argument bindings, kept for the constructor-ARGUMENT lowering.
+    //
+    // §14.1: "An instantiation of a generic declaration is the constructed
+    // type or constructed member obtained by substituting type arguments for
+    // its type parameters" — so at `new Box<Array<int>>(...)` the
+    // constructor's formal `t: T` HAS the type `Array<int>`, and §15.4
+    // ("A collection literal has no standalone type. It is well-typed only in
+    // a context that provides the target type: a type annotation, or the
+    // parameter type of a method call") makes that substituted parameter type
+    // the collection literal's TARGET TYPE.
+    //
+    // `buildOrderedArgs` reads the formal's DECLARED type (the bare type
+    // parameter `T`) and substitutes the CALLEE METHOD's own type-parameter
+    // bindings into it (#4813's `calleeFormalSemaSubst_`). A CONSTRUCTOR's
+    // owning class's bindings were never supplied, so the literal was
+    // materialized against the bare `T` — no §15.4 target, the materializer
+    // returned null, and the WHOLE CONSTRUCTION was declined: the
+    // constructor body never ran and the stored collection stayed the
+    // default. MEASURED on r30-c1 @ de4dd02d9: `new Box<Array<int>>([500, 7])`
+    // printed `lit-count=0` and the constructor's own body did not run at all.
+    //
+    // This map holds ONLY the constructed class's own type parameters — never
+    // the enclosing scope's — so a same-named parameter of an enclosing
+    // generic scope cannot be taken for the constructed class's (the
+    // name-keyed substitution would then read the wrong binding). It is
+    // filled only when the class is a generic instantiation with CONCRETE
+    // type arguments (the `!allUnbound` arm below), so an unbound template
+    // body keeps the pre-existing behaviour rather than guessing.
+    std::unordered_map<std::string_view, const sema::TypeRef*>
+        ctorClassSemaSubst;
+    // fix #10135: install the constructed class's bindings as the CALLEE's
+    // formal bindings while the constructor's arguments are lowered, so
+    // `buildOrderedArgs`' collection-literal arm sees the formal's type at
+    // this instantiation. The same mechanism the method-call path uses
+    // (#4813), the same field, so the two paths cannot drift.
+    auto withCtorFormalSubst =
+        [&](const std::vector<ast::Param>& ctorParams, auto&& body) {
+            const std::vector<ast::Param>* savedParams =
+                calleeFormalSubstParams_;
+            auto savedSema = std::move(calleeFormalSemaSubst_);
+            calleeFormalSubstParams_ = &ctorParams;
+            calleeFormalSemaSubst_ = ctorClassSemaSubst;
+            body();
+            calleeFormalSubstParams_ = savedParams;
+            calleeFormalSemaSubst_ = std::move(savedSema);
+        };
     //
     // fix #3143 (§14.1 / §2.5, v0.254): ONE branch, reading the parameter names
     // from whichever source carries them. This used to be two — a local
@@ -13037,6 +13084,10 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // §14.1 (#766): resolve a bare-param arg through the outer subst.
                     newSema[pname] = resolveTypeParamRef(rt->genericArgs[gi]);
                 }
+                // fix #10135 (§15.4 / §14.1): the constructed class's own
+                // bindings, for the constructor-argument lowering (see the
+                // declaration above).
+                ctorClassSemaSubst = newSema;
                 genericSubst_ = std::move(newSubst);
                 genericSubstSemaTy_ = std::move(newSema);
             }
@@ -13537,10 +13588,17 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         ctorArgBoxIdx = beginArgBoxCall();
                     const ast::Member* savedCtorCallee = currentCallee_;
                     currentCallee_ = earlyCd;
-                    bool ok = buildOrderedArgs(earlyCd->params, ne.args, eArgs,
+                    // fix #10135 (§15.4 / §14.1): the constructed class's own
+                    // type-argument bindings, so a collection literal at a
+                    // generic constructor's parameter is materialized at the
+                    // parameter's type AT THIS INSTANTIATION.
+                    bool ok = false;
+                    withCtorFormalSubst(earlyCd->params, [&] {
+                        ok = buildOrderedArgs(earlyCd->params, ne.args, eArgs,
                                               &eArgExprs,
                                               /*nullTransferredOwned=*/true,
                                               &accessorRefArgs);
+                    });
                     currentCallee_ = savedCtorCallee;
                     // fix #4945 (§14.1 / §7.10, v0.307): restore bare-`T`
                     // nullable carriers under the constructed type's subst.
@@ -13680,10 +13738,14 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             // back occurs". Mirrors lowerCall's method-call path; helpers unchanged.
             std::vector<AccessorRefArg> accessorRefArgs;
             const std::size_t bareTBase = bareTParamNarrowUnwraps_.size();
-            bool builtArgs = buildOrderedArgs(cd->params, ne.args, args,
+            // fix #10135 (§15.4 / §14.1): see the pre-pass above.
+            bool builtArgs = false;
+            withCtorFormalSubst(cd->params, [&] {
+                builtArgs = buildOrderedArgs(cd->params, ne.args, args,
                                               &ctorArgExprs,
                                               /*nullTransferredOwned=*/true,
                                               &accessorRefArgs);
+            });
             // fix #4945 (§14.1 / §7.10, v0.307): see restoreCtorBareTParamCarriers.
             restoreCtorBareTParamCarriers(cd->params, bareTBase, args,
                                           ctorArgSemaTy);
@@ -14723,10 +14785,13 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 ctorArgBoxIdx = beginArgBoxCall();
             const ast::Member* savedCtorCallee = currentCallee_;
             currentCallee_ = cd;
-            builtArgs = buildOrderedArgs(cd->params, ne.args, args,
+            // fix #10135 (§15.4 / §14.1): see the pre-pass above.
+            withCtorFormalSubst(cd->params, [&] {
+                builtArgs = buildOrderedArgs(cd->params, ne.args, args,
                                               &ctorArgExprs,
                                               /*nullTransferredOwned=*/true,
                                               &accessorRefArgs);
+            });
             currentCallee_ = savedCtorCallee;
             // fix #4945 (§14.1 / §7.10, v0.307): see restoreCtorBareTParamCarriers.
             restoreCtorBareTParamCarriers(cd->params, bareTBase, args,
