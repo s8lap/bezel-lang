@@ -243,6 +243,10 @@ s4_6_6235	pass
 s4_6_6236	pass	
 s4_6_6237	pass	
 s4_6_6238	pass	
+s4_6_9990	pass	
+s4_6_9991	pass	
+s4_6_9992	pass	
+s4_6_9993	pass	
 s4_7_0001	pass	
 s4_8_0001	pass	
 s5_1_0001	pass	
@@ -578,6 +582,7 @@ s7_4_9922	pass
 s7_4_9923	pass	
 s7_4_9924	pass	
 s7_4_9925	pass	
+s7_4_9990	pass	
 s7_5_0001	pass	
 s7_5_0002	pass	
 s7_5_0003	pass	
@@ -752,6 +757,8 @@ s7_11_0014	pass
 s7_11_0015	pass	
 s7_11_0016	pass	
 s7_11_6223	pass	
+s7_11_9990	pass	
+s7_11_9991	pass	
 s8_1_0001	pass	
 s8_1_0002	pass	
 s8_1_0003	fail	#4630
@@ -1605,6 +1612,14 @@ s14_5_9942	pass
 s14_5_9943	pass	
 s14_5_9944	pass	
 s14_5_9945	pass	
+s14_5_9990	pass	
+s14_5_9991	pass	
+s14_5_9992	pass	
+s14_5_9993	pass	
+s14_5_9994	pass	
+s14_5_9995	pass	
+s14_5_9996	pass	
+s14_5_9997	pass	
 s14_6_0001	pass	
 s14_6_0002	pass	
 s15_1_0001	pass	
@@ -2116,6 +2131,8 @@ s20_9983	pass
 s20_9984	pass	
 s20_9985	pass	
 s20_9986	pass	
+s20_9990	pass	
+s20_9991	pass	
 s21_1_0001	pass	
 s21_1_0002	pass	
 s21_1_0003	pass	
@@ -3345,6 +3362,10 @@ s28_3_9822	pass
 s28_3_9823	pass	
 s28_3_9824	pass	
 s28_3_9825	pass	
+s28_3_9992	pass	
+s28_3_9993	pass	
+s28_3_9994	pass	
+s28_3_9995	pass	
 s28_3_1_7550	pass	
 s28_3_1_7551	pass	
 s28_3_1_7552	pass	
