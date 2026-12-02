@@ -12445,9 +12445,16 @@ void ExprTC::checkAssignable(
             to->kind == TypeRef::Kind::Named && !to->declaration &&
             to->genericArgs.empty() && !toIsTypeVar &&
             isBuiltinClassHead(toName);
+        // fix #10131 (§5.1, §14.2, v0.361): a USER INTERFACE target is the
+        // same pair. A built-in conforms to no user interface (§14.2 rules
+        // 1-4 read the candidate's own stdlib declaration), so type-to-an-
+        // interface-it-conforms-to cannot apply and the conversion is refused
+        // exactly as for a user class.
         bool toUserClass = to->kind == TypeRef::Kind::Named &&
                            to->declaration &&
-                           to->declaration->kind == ast::TypeDeclKind::Class;
+                           (to->declaration->kind == ast::TypeDeclKind::Class ||
+                            to->declaration->kind ==
+                                ast::TypeDeclKind::Interface);
         // fix #6023 (§5.1 "Reference conversions", §31.4, v0.338): built-in
         // exception → built-in exception. Neither side carries a TypeSymbol,
         // so the declaration-keyed Named↔Named check above (the one that
