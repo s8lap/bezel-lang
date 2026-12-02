@@ -23174,7 +23174,42 @@ bool Emitter::computeAncestorGenericSubst(
                     // for (`Derived<Guid>: Base<Guid>` in Derived's template
                     // body) is already caught at the end check by the
                     // resolver's `isResolvedTypeParam()` term below.
-                    if (it != curArgs.end()) arg = it->second;
+                    //
+                    // fix #10051 (§7.1 / §7.10 / §14.1, v0.361): the level's
+                    // binding is substituted THROUGH the parameter reference,
+                    // so a NULLABLE one (`U?`) KEEPS its nullability.
+                    // `U?` is a BARE parameter reference that carries
+                    // `nullable = true` (sema sets it in
+                    // `Resolver::resolveType`), so it takes THIS arm — and
+                    // the raw replacement (`arg = it->second`) dropped the
+                    // `?`: `Mid<U>: AbsG<U?>` instantiated `AbsG<long>`
+                    // instead of `AbsG<long?>` (§14.1: the base clause is an
+                    // INSTANTIATION of the ancestor, and the ancestor's
+                    // argument is the wrapper with the level's parameter
+                    // substituted through it), so the ancestor's `T` was the
+                    // bare `long` (i64) instead of the §7.1/§7.10 tagged
+                    // `{i8 hasValue; i64 value}` carrier `long?`.
+                    //
+                    // MEASURED on the base arm (r30-c1 @ 1ed27d46c): the
+                    // ancestor was instantiated at the NON-nullable `long`
+                    // (`%"class.Leaf$spec0" = type { ptr, i8, i64, i32 }`),
+                    // the class's closed binding did not match the element
+                    // type, the class was neither an arm nor a root of the
+                    // checked enumerator set, the loop drove the ERASED
+                    // template (`call i32 @"bz$Conf.AbsG$Current"`), and
+                    // `x ?? 0L` reached `nullablePrimHasValue` with a
+                    // non-aggregate — `CreateExtractValue` returned null and
+                    // `setName` dereferenced it: bezelc SIGSEGVed (exit 139)
+                    // with NO diagnostic (#10051).
+                    //
+                    // `substituteTypeRefLocal` is the one helper that
+                    // preserves the nullability ("Preserve `T?` nullability
+                    // of the placeholder occurrence") — the same one the
+                    // wrapped-argument arm below uses. A parameter this level
+                    // never pinned stays the BARE ref and flows on, exactly as
+                    // before (the #6530 fix-forward above).
+                    if (it != curArgs.end())
+                        arg = substituteTypeRefLocal(arg, curArgs);
                 } else {
                     // fix #10042 (§14.1 / §14.2, v0.361): a base-clause
                     // argument that WRAPS this level's parameter is COMPOSED,
