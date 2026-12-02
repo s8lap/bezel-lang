@@ -128,6 +128,24 @@ private:
     // A RUN of modifier words (`ref out body`, issue #10015) is the modifier
     // too: the words in SEQUENCE, with a NAME following the last of them.
     bool parameterModifierFollowsName();
+    // §22.3 / A.4 / A.7 (v0.361, #10086): the MODIFIER RUN of a parameter
+    // declaration — the number of §22.3 modifier WORDS at the current token.
+    // The words are `ref` / `out` / `owned` in sequence, plus the contextual
+    // `scoped` (Appendix B.2) when a NAME follows it.
+    std::size_t parameterModifierRunLength();
+    // §22.3 (v0.361, #10086): an ILL-ORDERED modifier RUN — two or more
+    // modifier words that are not the `out owned` compound, with a NAME
+    // behind the last of them. A.4's `ParamModifiers ::= "ref" | "out"
+    // "owned"? | "owned" | "scoped"` (and A.5's FuncParamMods, the set A.7's
+    // `LambdaParam` uses) admit ONE modifier: §22.3 — "The combination `out
+    // owned` is the only modifier compound; the others are mutually
+    // exclusive." So the pair is the mistake, and the name behind it is the
+    // name (the name slot holds ONE word, so the pair cannot be its content).
+    bool parameterModifierRunIsIllOrdered();
+    // Reports an ill-ordered modifier run as ONE diagnostic AT its FIRST word,
+    // naming the words the author wrote, and CONSUMES the whole run, so the
+    // NAME behind it still parses and the parameter list does not cascade.
+    void reportIllOrderedModifierRun(const char* slot);
     // §22.3 / Appendix A.3 (v0.361, #9993): a parameter MODIFIER written in a
     // slot that admits none. A.3's `PositionalField ::= Identifier ":" Type`
     // carries no modifier — §28.1's list of the positions `owned` may appear

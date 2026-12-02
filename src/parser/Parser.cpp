@@ -687,6 +687,97 @@ bool Parser::parameterModifierFollowsName() {
     return after.kind == TokenKind::Identifier || after.kind == TokenKind::Discard;
 }
 
+// §22.3 / A.4 / A.7 (v0.361, #10086): the MODIFIER RUN of a parameter
+// declaration.
+//
+// A.4's `ParamModifiers ::= "ref" | "out" "owned"? | "owned" | "scoped"` (and
+// A.5's FuncParamMods, the set A.7's `LambdaParam ::= FuncParamMods?
+// Identifier (":" Type)?` uses) admit ONE modifier: §22.3 — "The combination
+// `out owned` is the only modifier compound; the others are mutually
+// exclusive."
+//
+// The words are `ref` / `out` / `owned` in sequence, plus the contextual
+// `scoped` (Appendix B.2) when a NAME follows it — `scoped` is lexed as an
+// Identifier, so it is the modifier exactly when a name follows it (issue
+// #10014).
+std::size_t Parser::parameterModifierRunLength() {
+    std::size_t words = 0;
+    while (true) {
+        const Token& t = peekAt(words);
+        if (t.kind == TokenKind::Keyword) {
+            // §22.3's parameter modifiers.
+            if (t.text != "ref" && t.text != "out" && t.text != "owned") break;
+            ++words;
+            continue;
+        }
+        if (t.kind == TokenKind::Identifier && t.text == "scoped") {
+            // `scoped` is CONTEXTUAL (Appendix B.2): it is the modifier
+            // exactly when a NAME follows it; a parameter NAMED `scoped` is
+            // followed by its own ':' (issue #10014).
+            const Token& n = peekAt(words + 1);
+            if (n.kind != TokenKind::Identifier && n.kind != TokenKind::Discard) {
+                break;
+            }
+            ++words;
+            continue;
+        }
+        break;
+    }
+    return words;
+}
+
+// §22.3 (v0.361, #10086): an ILL-ORDERED modifier RUN.
+//
+// A parameter slot admits ONE modifier (§22.3), and the only compound of two
+// is `out owned`. So a RUN of two or more modifier words is a mistake — the
+// author wrote a modifier PAIR the section does not admit.
+//
+// The pair is the mistake only when a NAME follows it: the name slot holds
+// ONE word (A.4's `Identifier ":" Type`, A.7's `Identifier (":" Type)?`), so
+// with a name behind the pair the pair cannot be the name slot's content —
+// the second word is not the NAME, and the name is the word behind the pair.
+// Without a name behind it, the second word may be the reserved word used as
+// the NAME (`ref owned: int`, issues #9955 / #9971 / #10078) or the compound's
+// second half (`out owned: int`, issue #9994) — those readings are kept.
+//
+// `out owned` is the compound, so it is never ill-ordered.
+bool Parser::parameterModifierRunIsIllOrdered() {
+    const std::size_t words = parameterModifierRunLength();
+    if (words < 2) return false;
+    // §22.3: "The combination `out owned` is the only modifier compound; the
+    // others are mutually exclusive."
+    if (words == 2 && peekAt(0).text == "out" && peekAt(1).text == "owned") {
+        return false;
+    }
+    // A NAME behind the run — the name the author wrote after the pair.
+    const Token& after = peekAt(words);
+    return after.kind == TokenKind::Identifier || after.kind == TokenKind::Discard;
+}
+
+// §22.3 (v0.361, #10086): report an ill-ordered modifier run.
+//
+// ONE diagnostic, AT the run's FIRST word, naming the words the author wrote
+// — the pair is the mistake, and the name behind it is the name. The run is
+// CONSUMED as a whole, so the name behind it still parses and the parameter
+// list does not cascade into the follow-on diagnostics (issue #10086).
+void Parser::reportIllOrderedModifierRun(const char* slot) {
+    const std::size_t words = parameterModifierRunLength();
+    std::string modifier;
+    const SourceLocation loc = current_.location;
+    for (std::size_t i = 0; i < words; ++i) {
+        if (!modifier.empty()) modifier += ' ';
+        modifier += current_.text;
+        advance();
+    }
+    std::string msg = "`";
+    msg += modifier;
+    msg += "` is not a valid ";
+    msg += slot;
+    msg += " modifier \xe2\x80\x94 `out owned` is the only modifier compound "
+           "(\xc2\xa7""22.3); keep one modifier";
+    diagnostics_.report(Severity::Error, loc, std::move(msg));
+}
+
 // §22.3 / Appendix A.3 (v0.361, #9993): a parameter MODIFIER written in a
 // slot that admits none.
 //

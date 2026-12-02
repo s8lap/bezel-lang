@@ -3400,7 +3400,22 @@ std::vector<ast::Param> Parser::parseParamList() {
         // `owned` as the name and the ':' as A.4's name slot — while the
         // compound reading leaves the name slot empty (issue #9994).
         bool ownedIsTheName = false;
-        if (!nameIsReservedWord && consumeKeyword("ref")) {
+        // §22.3 (v0.361, #10086): an ILL-ORDERED modifier PAIR followed by a
+        // NAME — `ref owned x: int`. The modifier branch below reads ONE
+        // modifier word, so the SECOND word fell into the name slot: it is a
+        // reserved word, so it was reported as the NAME the author never
+        // wrote, and the name behind it was left over for the closer to trip
+        // over (four diagnostics in a method parameter list).
+        //
+        // A parameter slot admits ONE modifier — §22.3: "The combination `out
+        // owned` is the only modifier compound; the others are mutually
+        // exclusive" — so the pair is the mistake, and the name behind it is
+        // the name (the name slot holds ONE word, so the pair cannot be its
+        // content). ONE diagnostic AT the pair's first word, and the pair is
+        // consumed whole so the name behind it still parses.
+        if (parameterModifierRunIsIllOrdered()) {
+            reportIllOrderedModifierRun("parameter");
+        } else if (!nameIsReservedWord && consumeKeyword("ref")) {
             p.modifier = "ref";
         } else if (!nameIsReservedWord && consumeKeyword("out")) {
             if (current_.kind == TokenKind::Keyword &&

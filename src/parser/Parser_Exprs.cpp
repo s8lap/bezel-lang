@@ -1245,7 +1245,22 @@ ast::Param Parser::parseLambdaParam() {
     // of A.7's FuncParamMods can only be a reserved word used as the name.)
     const bool nameIsReservedWord =
         current_.kind == TokenKind::Keyword && !wordIsModifier;
-    if (!nameIsReservedWord && consumeKeyword("ref")) {
+    // §22.3 (v0.361, #10086): an ILL-ORDERED modifier PAIR followed by a
+    // NAME — `lambda(ref owned x: int)`. The modifier branch below reads ONE
+    // modifier word, so the SECOND word fell into the name slot: it is a
+    // reserved word, so it was reported as the NAME the author never wrote,
+    // and the name behind it was left over for the closer to trip over (eight
+    // diagnostics in a lambda parameter list).
+    //
+    // A parameter slot admits ONE modifier — §22.3: "The combination `out
+    // owned` is the only modifier compound; the others are mutually
+    // exclusive" — so the pair is the mistake, and the name behind it is the
+    // name (the name slot holds ONE word, so the pair cannot be its content).
+    // ONE diagnostic AT the pair's first word, and the pair is consumed whole
+    // so the name behind it still parses.
+    if (parameterModifierRunIsIllOrdered()) {
+        reportIllOrderedModifierRun("lambda parameter");
+    } else if (!nameIsReservedWord && consumeKeyword("ref")) {
         mod = "ref";
         hasMod = true;
     } else if (!nameIsReservedWord && consumeKeyword("out")) {
