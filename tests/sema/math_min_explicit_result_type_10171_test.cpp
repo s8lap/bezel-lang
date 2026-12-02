@@ -103,3 +103,94 @@ BEZEL_TEST(sema_math_min_explicit_result_type_10171, max_base_class_result_membe
                "end Program;\n"),
         "no member `Tag` on type `Animal`"));
 }
+
+// ---------------------------------------------------------------------------
+// fix-forward (rev-c64 F1 / F4). spec §14.5 (v0.361): with an explicit list
+// each argument converts to the written T "at the argument conversion site
+// as usual"; §5.1 gives a class no implicit conversion to an unrelated class.
+// And §14.2 / §14.5 judge the bound `where T: IComparable<T>` AT T.
+
+namespace {
+std::string animalOtherProg(const std::string& line) {
+    return "module P;\n"
+           "public class Other: IComparable<Other>\n"
+           "  public Z: int;\n"
+           "  public constructor(k: int) this.Z := k; end constructor;\n"
+           "  public method CompareTo(other: Other): int => this.Z - other.Z;\n"
+           "end Other;\n"
+           "public class Animal: IComparable<Animal>\n"
+           "  public K: int;\n"
+           "  public constructor(k: int) this.K := k; end constructor;\n"
+           "  public method CompareTo(other: Animal): int => this.K - other.K;\n"
+           "end Animal;\n"
+           "public class Program\n"
+           "  public static method Main(): int\n"
+           "    using var d := new Animal(3);\n"
+           "    using var e := new Animal(1);\n"
+           "    using var o := new Other(2);\n" +
+           line +
+           "    return 0;\n"
+           "  end Main;\n"
+           "end Program;\n";
+}
+const char* kNoConvOther =
+    "argument of type `Animal` is not implicitly convertible to the type "
+    "argument `Other` of `Math.";
+const char* kNoConvAnimal =
+    "argument of type `Other` is not implicitly convertible to the type "
+    "argument `Animal` of `Math.";
+}  // namespace
+
+// rev-c64 q7: `Math.Min<Other>(d, e).Z` over two `Animal`s. a9049a9be typed
+// the call `Other` and read `Animal.K` as `Other.Z` (printed 1).
+BEZEL_TEST(sema_math_min_explicit_result_type_10171, min_unrelated_class_t_operand_not_convertible_rejected_spec_14_5) {
+    BEZEL_EXPECT_TRUE(rejectedWith(
+        runAot(animalOtherProg(
+            "    Console.WriteLine(Math.Min<Other>(d, e).Z.ToString());\n")),
+        kNoConvOther));
+}
+
+// rev-c64 q12: the same gap with the result unused; admitted on c57's tip too
+// (the pre-existing half: nothing compared the operands with T).
+BEZEL_TEST(sema_math_min_explicit_result_type_10171, min_unrelated_class_t_result_unused_rejected_spec_14_5) {
+    BEZEL_EXPECT_TRUE(rejectedWith(
+        runAot(animalOtherProg("    var m := Math.Min<Other>(d, e);\n"
+                               "    Console.WriteLine(\"x\");\n")),
+        kNoConvOther));
+}
+
+// Only the THIRD `Clamp` operand fails to convert (a check that reads the
+// first operand alone, as the arm's bound tests do, admits it).
+BEZEL_TEST(sema_math_min_explicit_result_type_10171, clamp_third_operand_not_convertible_rejected_spec_14_5) {
+    BEZEL_EXPECT_TRUE(rejectedWith(
+        runAot(animalOtherProg(
+            "    Console.WriteLine(Math.Clamp<Animal>(d, e, o).K.ToString());\n")),
+        kNoConvAnimal));
+}
+
+// rev-c64 q8 (F4): `Math.Min<Animal>(d, e)` over two `Dog`s, where only `Dog`
+// implements `IComparable<Dog>` and `Animal` reaches no `IComparable`. T =
+// Animal fails the bound (§14.2, §14.5); the operand's own conformance does
+// not satisfy it. Admitted on c57's tip and on a9049a9be.
+BEZEL_TEST(sema_math_min_explicit_result_type_10171, min_base_class_t_without_icomparable_rejected_spec_14_2) {
+    BEZEL_EXPECT_TRUE(rejectedWith(
+        runAot("module P;\n"
+               "public class Animal\n"
+               "  public K: int;\n"
+               "  public constructor(k: int) this.K := k; end constructor;\n"
+               "end Animal;\n"
+               "public class Dog: Animal, IComparable<Dog>\n"
+               "  public constructor(k: int) base(k); end constructor;\n"
+               "  public method CompareTo(other: Dog): int => this.K - other.K;\n"
+               "end Dog;\n"
+               "public class Program\n"
+               "  public static method Main(): int\n"
+               "    using var d := new Dog(3);\n"
+               "    using var e := new Dog(1);\n"
+               "    Console.WriteLine(Math.Min<Animal>(d, e).K.ToString());\n"
+               "    return 0;\n"
+               "  end Main;\n"
+               "end Program;\n"),
+        "type argument `Animal` does not satisfy the constraint `where T: "
+        "IComparable<T>`"));
+}

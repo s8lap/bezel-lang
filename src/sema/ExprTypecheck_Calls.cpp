@@ -27065,6 +27065,76 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 // (tryLowerBuiltinClassCall's comparableCompareTo).
                                 TypeSymbol* icomparable =
                                     ctx_.builtinInterfaceSym("IComparable");
+                                // fix #10171 (spec §14.5, §5.1, stdlib
+                                // §2.2, v0.361): with an explicit list
+                                // every argument reaches the written `T` at
+                                // its ARGUMENT CONVERSION SITE (§14.5: "the
+                                // parameter type is `byte` and the literal
+                                // constant-narrows at the argument
+                                // conversion site as usual"), so an operand
+                                // with no §5.1 implicit conversion to `T` —
+                                // a `Node` at `T = IBar` that `Node` does
+                                // not implement, an `Animal` at an
+                                // unrelated class `Other` — is refused
+                                // before the call is typed `T` below. A bare
+                                // `null` contributes no binding (§14.5 phase
+                                // 1) and is left to §14.2's nullability
+                                // question, as in the agreement scan above.
+                                const TypeRef* mathExplicitT = nullptr;
+                                if (ma->typeArgs.size() == 1 &&
+                                    ma->typeArgs[0])
+                                    mathExplicitT =
+                                        ctx_.resolvedType(*ma->typeArgs[0]);
+                                if (mathExplicitT &&
+                                    mathExplicitT->kind !=
+                                        TypeRef::Kind::Error) {
+                                    for (const auto& arg : ce.args) {
+                                        if (!arg.value ||
+                                            dynamic_cast<
+                                                const ast::NullLiteralExpr*>(
+                                                arg.value.get()))
+                                            continue;
+                                        TypeRef* at = mathArgType(*arg.value);
+                                        if (!at ||
+                                            at->kind == TypeRef::Kind::Error)
+                                            continue;
+                                        if (typeRefEqual(at, mathExplicitT) ||
+                                            conversionAdmittedQuietly(
+                                                at,
+                                                const_cast<TypeRef*>(
+                                                    mathExplicitT),
+                                                arg.value->span.begin))
+                                            continue;
+                                        ctx_.diagnostics().report(
+                                            Severity::Error,
+                                            arg.value->span.begin,
+                                            "argument of type `" +
+                                                mathSpellT(at) +
+                                                "` is not implicitly "
+                                                "convertible to the type "
+                                                "argument `" +
+                                                mathSpellT(mathExplicitT) +
+                                                "` of `Math." +
+                                                std::string(ma->member) +
+                                                "` — each argument converts "
+                                                "to the explicit `T` at its "
+                                                "argument conversion site "
+                                                "(§14.5, §5.1, stdlib §2.2)");
+                                        return;
+                                    }
+                                }
+                                // fix #10171 (spec §14.2, §14.5 *Constraints*,
+                                // stdlib §2.2, v0.361): the bound `where T:
+                                // IComparable<T>` is judged AT `T`, the
+                                // written type argument when there is one
+                                // (#10071 already reads `mathWitnessT` for
+                                // the instantiation question below). The
+                                // NAME tests used to read the operand, so
+                                // `Math.Min<Animal>(dog, dog)` with only
+                                // `Dog: IComparable<Dog>` was admitted at a
+                                // `T = Animal` that does not satisfy the
+                                // bound.
+                                const TypeRef* boundT = mathWitnessT(argTy);
                                 if (argTy->nullable) {
                                     ctx_.diagnostics().report(
                                         Severity::Error, ce.span.begin,
@@ -27075,9 +27145,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                         "types do not implement interface "
                                         "constraints (§14.2)");
                                 } else if (
-                                    argTy->declaration->kind ==
+                                    boundT->declaration->kind ==
                                         ast::TypeDeclKind::Interface &&
-                                    !selfComparableIfaceArg(ctx_, argTy,
+                                    !selfComparableIfaceArg(ctx_, boundT,
                                                             icomparable)) {
                                     // fix #2782: for an INTERFACE argument the
                                     // loose `isSubtype(decl, IComparable)`
@@ -27097,29 +27167,29 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     ctx_.diagnostics().report(
                                         Severity::Error, ce.span.begin,
                                         "type argument `" +
-                                        std::string(argTy->declaration->name) +
+                                        std::string(boundT->declaration->name) +
                                         "` does not satisfy the constraint `where "
                                         "T: IComparable<T>` — `Math." +
                                         std::string(ma->member) +
                                         "` requires an interface that names "
                                         "`IComparable<" +
-                                        std::string(argTy->declaration->name) +
+                                        std::string(boundT->declaration->name) +
                                         ">` (itself) in its extension chain "
                                         "(§14.2, §12.9, stdlib §2.2)");
                                 } else if (icomparable &&
-                                           !isSubtype(argTy->declaration,
+                                           !isSubtype(boundT->declaration,
                                                       icomparable)) {
                                     ctx_.diagnostics().report(
                                         Severity::Error, ce.span.begin,
                                         "type argument `" +
-                                        std::string(argTy->declaration->name) +
+                                        std::string(boundT->declaration->name) +
                                         "` does not satisfy the constraint `where "
                                         "T: IComparable<T>` — `Math." +
                                         std::string(ma->member) +
                                         "` requires an argument type that "
                                         "implements `IComparable<T>` (§14.2, "
                                         "stdlib §2.2)");
-                                } else if (argTy->declaration->kind !=
+                                } else if (boundT->declaration->kind !=
                                                ast::TypeDeclKind::Interface &&
                                            !mathOperandReachesItsWitness(
                                                argTy, icomparable)) {
@@ -27165,9 +27235,37 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     // T, else the operand); the operands
                                     // themselves keep their static type, so
                                     // codegen's witness lookup is unchanged.
+                                    // Every operand converts to it (checked
+                                    // above).
+                                    //
+                                    // EXCEPT a RECORD or ENUM operand at an
+                                    // INTERFACE `T`: that operand reaches `T`
+                                    // by BOXING (§5.1, §8.6), a change of
+                                    // representation the Math lowering does
+                                    // not perform — it yields the unboxed
+                                    // operand. Typing the call `T` there
+                                    // would suppress the boxing conversion at
+                                    // the result's use and leave an unboxed
+                                    // value typed as an interface (the
+                                    // `Console.WriteLine` silently failed to
+                                    // lower). The call keeps the operand's
+                                    // type for that shape, so the use boxes
+                                    // it as before; typing it `T` waits on
+                                    // codegen boxing the operands (filed
+                                    // separately from #10171).
+                                    const bool valueKindAtIface =
+                                        boundT != argTy &&
+                                        boundT->declaration->kind ==
+                                            ast::TypeDeclKind::Interface &&
+                                        (argTy->declaration->kind ==
+                                             ast::TypeDeclKind::Record ||
+                                         argTy->declaration->kind ==
+                                             ast::TypeDeclKind::Enum);
                                     ctx_.setExprType(
                                         &ce, const_cast<TypeRef*>(
-                                                 mathWitnessT(argTy)));
+                                                 valueKindAtIface
+                                                     ? argTy
+                                                     : boundT));
                                 }
                             }
                     }
