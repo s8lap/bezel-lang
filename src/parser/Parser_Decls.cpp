@@ -73,6 +73,39 @@ bool isBlockEndLabel(std::string_view text) {
     return text == "do" || text == "case" || text == "if" ||
            text == "while" || text == "for" || text == "try";
 }
+
+// §A.4 `NestedTypeDecl` (v0.361, #10111): the type-declaration keywords —
+// the tokens that open a type body, and so carry an `end` of their own.
+bool isTypeDeclKeyword(std::string_view text) {
+    return text == "class" || text == "interface" || text == "record" ||
+           text == "enum" || text == "choice";
+}
+
+// §21.10 / A.6 `LocalTypeDecl` (v0.361, #10111): the LOCAL type
+// declaration's keywords — `record` / `enum` only, and a STATEMENT, so they
+// open a type scope inside a block. A local `choice` / `class` / `interface`
+// is rejected (A.6, §21.10).
+bool isLocalTypeDeclKeyword(std::string_view text) {
+    return text == "record" || text == "enum";
+}
+
+// §A.6 (v0.361, #10111): the `end`-terminated constructs that the
+// reserved-word recovery's scan can meet inside a failed member's tail.
+//
+// Every one of them ends with an `end` of its OWN, and an `end` closes the
+// INNERMOST open construct — so the scan keeps them on a STACK, not on one
+// counter.
+enum class TailScope {
+    // A block: a `do` block (A.6 DoEndBlock), a `case` statement, a `try`
+    // statement or an `if` statement (A.6 IfStmt).
+    Block,
+    // A type scope: a local type declaration (A.6 `LocalTypeDecl ::=
+    // RecordDecl | EnumDecl`, §21.10) or a nested type member inside one
+    // (A.4 `NestedTypeDecl`). Its body carries MEMBERS of its own, so a
+    // Visibility keyword inside it belongs to the type and not to the next
+    // member of the failed declaration's body.
+    Type,
+};
 } // namespace
 
 std::unique_ptr<ast::SourceFile> Parser::parseCompilationUnit() {
@@ -2243,33 +2276,42 @@ bool Parser::atMemberStart() {
 // The ONE exception is a local type declaration (§21.10): the local type's
 // OWN members carry a Visibility (A.4 `Member`), so a Visibility keyword
 // inside one belongs to the local type and not to the next member. The
-// counter below opens at the local type's keyword and closes at the next
-// 'end' — the same 'end' the block counter above closes there, so a tail
-// that holds a local type declaration keeps the behaviour it had.
+// scan therefore keeps the type scopes on a stack of their own, and does not
+// fire the Visibility test inside one.
+//
+// §21.10 / A.6 `LocalTypeDecl` (v0.361, #10111): the local type is a
+// STATEMENT with a body of its OWN, and its body ends with an `end` of its
+// own (`end R;`) — as does a nested type member inside it (A.4
+// `NestedTypeDecl`). So the `end`-terminated constructs are kept on a STACK
+// and each `end` closes the INNERMOST open one. With a single counter the
+// local type's `end` closed the `do` block that held it, so the `do` block's
+// own `end` was left at depth 0 — where the scan read it as the body's
+// `end`, ate the class body's `end` and ran the cascade on to the end of
+// the file.
 void Parser::skipToNextMemberStart() {
     // Bracket groups inside the failed declaration: a call's argument list,
     // an index, an object initializer.
     int brackets = 0;
-    // Nested `end`-terminated constructs inside the failed declaration: a
-    // `do` block (A.6 DoEndBlock — in a lambda body the only one that can
-    // occur in a field's initializer), a `case` statement and a `try`
-    // statement.
-    int blocks = 0;
-    // Local type declarations inside those blocks (A.6 `LocalTypeDecl ::=
-    // RecordDecl | EnumDecl` — §21.10): the local type's own members carry
-    // a Visibility, so the Visibility test must not fire inside one.
+    // The `end`-terminated constructs inside the failed declaration, innermost
+    // LAST: a `do` block (A.6 DoEndBlock — in a lambda body the only one that
+    // can occur in a field's initializer), a `case` statement, a `try`
+    // statement, an `if` statement (A.6 IfStmt) and a type scope (a local
+    // type declaration, §21.10, or a nested type member inside one, A.4).
+    std::vector<TailScope> scopes;
+    // The number of open TYPE scopes: while one is open, a Visibility keyword
+    // belongs to the type's own member and not to the next member.
     int localTypes = 0;
     while (current_.kind != TokenKind::EndOfFile) {
-        if ((brackets != 0 || blocks != 0) && localTypes == 0 &&
+        if ((brackets != 0 || !scopes.empty()) && localTypes == 0 &&
             current_.kind == TokenKind::Keyword &&
             isVisibilityKeyword(current_.text)) {
             // The next member's start, inside an unclosed bracket group or
             // block (§A.4 `Member`, v0.361, #10101): the tail's own depth
             // is the failed declaration's, so it is dropped here.
             brackets = 0;
-            blocks = 0;
+            scopes.clear();
         }
-        if (brackets == 0 && blocks == 0) {
+        if (brackets == 0 && scopes.empty()) {
             // The failed member's own ';' — the end of its declaration.
             if (isPunctuator(";")) return;
             // The 'end' of the body that holds the member.
@@ -2285,23 +2327,32 @@ void Parser::skipToNextMemberStart() {
         } else if (brackets == 0 &&
                    (isKeyword("do") || isKeyword("case") ||
                     isKeyword("try"))) {
-            ++blocks;
-        } else if (isKeyword("if") && blocks > 0) {
+            scopes.push_back(TailScope::Block);
+        } else if (isKeyword("if") && !scopes.empty()) {
             // §A.6 IfStmt — a statement, so it ends with an 'end' of its
             // own. It can only occur in a statement context (inside a 'do'
             // block); in the initializer's own expression position the
             // §20 if-EXPRESSION is parenthesized and carries no 'end'.
-            ++blocks;
-        } else if (blocks > 0 &&
-                   (isKeyword("record") || isKeyword("enum"))) {
+            scopes.push_back(TailScope::Block);
+        } else if (!scopes.empty() && current_.kind == TokenKind::Keyword &&
+                   isTypeDeclKeyword(current_.text) &&
+                   (isLocalTypeDeclKeyword(current_.text) ||
+                    scopes.back() == TailScope::Type)) {
             // §21.10 / A.6 `LocalTypeDecl` — a local type declaration is a
             // STATEMENT, so it can occur inside the failed declaration's
             // block. Its own members carry a Visibility, so the Visibility
-            // test above must not fire inside it.
+            // test above must not fire inside it, and its body ends with an
+            // 'end' of its own. A nested type member inside one (A.4
+            // `NestedTypeDecl`) opens a type scope of its own, and carries
+            // an 'end' of its own too.
+            scopes.push_back(TailScope::Type);
             ++localTypes;
-        } else if (isKeyword("end") && blocks > 0) {
-            --blocks;
-            if (localTypes > 0) --localTypes;
+        } else if (isKeyword("end") && !scopes.empty()) {
+            // The 'end' closes the INNERMOST open construct (§A.6, v0.361,
+            // #10111): the local type's 'end' closes the local type and NOT
+            // the block that holds it.
+            if (scopes.back() == TailScope::Type) --localTypes;
+            scopes.pop_back();
             advance();
             // §1.6: the closing 'end' may repeat the keyword that introduced
             // the construct (`end do;`, `end case;`, `end try;`) — that
