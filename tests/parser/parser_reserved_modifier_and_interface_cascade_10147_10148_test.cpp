@@ -101,3 +101,41 @@ BEZEL_TEST(parser_reserved_modifier_name_10147,
                           std::string::npos);
     }
 }
+
+// §11.8 / A.4, v0.361 (#10148) — a malformed INTERFACE member is ONE report.
+BEZEL_TEST(parser_interface_member_cascade_10148,
+           a_malformed_interface_member_is_reported_once_spec_11_8) {
+    static constexpr std::string_view kBodies[] = {"  q int;", "  x: int;"};
+    for (std::string_view body : kBodies) {
+        const std::string program =
+            std::string("module M;\npublic interface I\n") + std::string(body) +
+            "\nend I;\n";
+        auto r = runAot(program);
+        BEZEL_EXPECT_FALSE(r.ran);
+        BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+        if (r.diagnostics.diagnostics().empty()) return;
+        const std::vector<Diagnostic> diags =
+            parseDiagnostics(r.diagnostics.diagnostics().front().message);
+        BEZEL_EXPECT_EQ(diags.size(), std::size_t{1});
+        if (diags.empty()) return;
+        BEZEL_EXPECT_EQ(diags[0].position, std::string("3:3"));
+        BEZEL_EXPECT_TRUE(diags[0].message.find("in interface body") !=
+                          std::string::npos);
+    }
+}
+
+// §11.8 / A.4, v0.361 (#10148) — the member behind a malformed interface
+// member keeps its own report: the recovery keeps the member boundary.
+BEZEL_TEST(parser_interface_member_cascade_10148,
+           the_member_after_a_malformed_interface_member_keeps_its_own_report_spec_11_8) {
+    auto r = runAot("module M;\npublic interface I\n  q int;\n  z int;\nend I;\n");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    if (r.diagnostics.diagnostics().empty()) return;
+    const std::vector<Diagnostic> diags =
+        parseDiagnostics(r.diagnostics.diagnostics().front().message);
+    BEZEL_EXPECT_EQ(diags.size(), std::size_t{2});
+    if (diags.size() != 2) return;
+    BEZEL_EXPECT_EQ(diags[0].position, std::string("3:3"));
+    BEZEL_EXPECT_EQ(diags[1].position, std::string("4:3"));
+}

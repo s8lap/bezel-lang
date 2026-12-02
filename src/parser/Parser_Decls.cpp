@@ -522,11 +522,29 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
     if (decl->kind == ast::TypeDeclKind::Interface) {
         while (!isKeyword("end") &&
                current_.kind != TokenKind::EndOfFile) {
+            const SourceLocation before = current_.location;
             auto m = parseInterfaceMember();
             if (m) {
                 decl->members.push_back(std::move(m));
             } else if (current_.kind != TokenKind::EndOfFile) {
-                advance();
+                // §11.8 / A.4 (v0.361, #10148): ONE diagnostic per failed
+                // interface member — the rest of the failed member is
+                // skipped, not re-parsed token by token (the old recovery
+                // drew the same diagnostic once per token). The skip stops
+                // at the failed member's own ';' (stepped over), at the next
+                // member's start or at the body's `end` (both KEPT, so the
+                // next member keeps its own report).
+                if (!memberResynced_) {
+                    skipToNextMemberStart();
+                    if (isPunctuator(";")) advance();
+                }
+                // Progress guard: a failed member that consumed nothing and
+                // sits at a boundary must still make progress.
+                if (current_.location.offset == before.offset &&
+                    current_.kind != TokenKind::EndOfFile &&
+                    !isKeyword("end")) {
+                    advance();
+                }
             }
         }
     } else if (decl->kind == ast::TypeDeclKind::Class ||
@@ -2398,6 +2416,7 @@ std::unique_ptr<ast::Member> Parser::parseInterfaceMember() {
     // remembered for the declaration that made the mistake, so the
     // member being parsed starts with an empty set (issue #9955).
     reservedWordNames_.clear();
+    memberResynced_ = false;
     // §A.4 InterfaceMember ::= IfaceMethod | IfaceProperty | IfaceIndexer |
     // IfaceEvent. No visibility (interface members are implicitly public per
     // §10.1), signatures only. The pre-keyword prefix is `readonly?` (for
