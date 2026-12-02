@@ -25854,10 +25854,21 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         std::size_t pi = i - 1;  // param index
                         if (pi < entryParamTypes.size() && entryParamTypes[pi]) {
                             const TypeRef* paramTy = entryParamTypes[pi];
-                            bool paramIsClass = paramTy->kind == TypeRef::Kind::Named &&
-                                               paramTy->declaration &&
-                                               paramTy->declaration->kind ==
-                                                   ast::TypeDeclKind::Class;
+                            // fix #10137 (stdlib §6.8, v0.361): "a plain
+                            // `arg: A` row and a plain `R` result row admit
+                            // no class type other than `string` and `Type`"
+                            // and "A `Shared<T>` handle is a class and takes
+                            // the `owned` row too". A BUILT-IN class carries
+                            // no `TypeSymbol` in a type position, so the
+                            // `declaration` read alone let `Mutex`,
+                            // `Shared<Mutex>`, `Array<int>`, ... cross on the
+                            // plain row as a borrow; the name decides there.
+                            bool paramIsClass =
+                                (paramTy->kind == TypeRef::Kind::Named &&
+                                 paramTy->declaration &&
+                                 paramTy->declaration->kind ==
+                                     ast::TypeDeclKind::Class) ||
+                                sema::isDeclarationlessBuiltinClassType(paramTy);
                             if (paramIsClass) {
                                 // Check if the entry function type param has "owned".
                                 bool paramOwned = false;
@@ -25888,6 +25899,37 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 "rules (not borrow-bearing, class types must be "
                                 "transfer-closed/sealed owned) "
                                 "(\xC2\xA7""30.14, #600)");
+                        }
+                        // fix #10137 (stdlib §6.8, v0.361): the plain `R`
+                        // result row admits no class type other than
+                        // `string` and `Type`; a class result crosses only on
+                        // an `owned R` row (Pattern B). A USER class plain
+                        // static return is refused at its declaration
+                        // (§28.3's static-return rule); a BUILT-IN class
+                        // carries no `TypeSymbol` and reached the plain row
+                        // unseen (`Run(n: int): Mutex`), so it is refused
+                        // here, at the call site, as §6.8 states. A LAMBDA
+                        // entry is left to §28.3's lambda-return inference
+                        // (#4027): `lambda() => new Msg()` is classified
+                        // owned there and admitted, so its built-in twin
+                        // `lambda() => new Mutex()` must not be refused here
+                        // on the declared-marker reading a method reference
+                        // has.
+                        const bool entryIsLambda =
+                            dynamic_cast<const ast::LambdaExpr*>(entryExpr) !=
+                            nullptr;
+                        if (!entryIsLambda &&
+                            sema::isDeclarationlessBuiltinClassType(
+                                entryReturnTy) &&
+                            !(entryFnTy && entryFnTy->funcReturnOwned)) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, ce.span.begin,
+                                "Domain.Spawn entry result is a class type but "
+                                "the entry does not return it as `owned`: a "
+                                "plain `R` result row admits no class type "
+                                "other than `string` and `Type` — declare the "
+                                "entry's result `owned` (stdlib \xC2\xA7""6.8, "
+                                "\xC2\xA7""30.14)");
                         }
                         // fix-forward #8400 (stdlib §6.8 / §14.2, v0.357):
                         // every result-bearing Spawn row binds R under

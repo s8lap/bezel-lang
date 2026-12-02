@@ -108,4 +108,11 @@ bool isAggregateChannelElement(const TypeRef* rt);
 // "the component-path machinery is shared by both check sites".
 std::string sendableFailureComponentPath(const TypeRef* rt, SemaContext& ctx);
 
+// fix #10137 (stdlib §6.8, v0.361): a BUILT-IN class or interface in the
+// declaration-less shape of a TYPE position (no user `TypeSymbol`): `Mutex`,
+// `Array<T>`, `Shared<T>`, `StringBuilder`, ... — not `string`, not `Type`,
+// not a stdlib value record, not a type parameter. `Domain.Spawn`'s plain
+// argument and result rows refuse it (only an `owned` row admits a class).
+bool isDeclarationlessBuiltinClassType(const TypeRef* rt);
+
 }  // namespace bezel::sema

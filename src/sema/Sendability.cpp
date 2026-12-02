@@ -1297,4 +1297,20 @@ bool isAggregateChannelElement(const TypeRef* rt) {
     return k == ast::TypeDeclKind::Record || k == ast::TypeDeclKind::Choice;
 }
 
+// fix #10137 (stdlib §6.8, spec §30.14, v0.361): is `rt` a BUILT-IN class
+// (or interface) in the DECLARATION-LESS shape a builtin takes in a TYPE
+// position — the shape `Domain.Spawn`'s plain-row check sees for an entry's
+// declared parameter or result type?
+//
+// stdlib §6.8: "a plain `arg: A` row and a plain `R` result row admit no class
+// type other than `string` and `Type`." A user class is read off its
+// `TypeSymbol`; a builtin carries none in a type position (#1463), so the
+// call-site check could not see `Mutex`, `Array<T>`, `Shared<T>`, ... as a
+// class and let it cross the boundary as a borrow. This is exactly
+// `isDeclarationlessBuiltinReferenceType`'s reading (#10040): `string` is a
+// primitive, `Type` and the stdlib value records are exempt there.
+bool isDeclarationlessBuiltinClassType(const TypeRef* rt) {
+    return isDeclarationlessBuiltinReferenceType(rt);
+}
+
 }  // namespace bezel::sema
