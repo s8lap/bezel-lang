@@ -23,8 +23,6 @@ public class Program
   end G;
 
   public static method Main(): int
-    var a: Array<int> := [1, 2, 3];
-    Console.WriteLine(Program.G(a));
     return 0;
   end Main;
 end Program;
