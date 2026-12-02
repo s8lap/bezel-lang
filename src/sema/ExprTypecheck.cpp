@@ -9711,6 +9711,155 @@ void ExprTC::checkAssignable(
         from = narrowIntConstantToTarget(fromExpr, from, to);
         g_methodRefFormationSuppressed = savedSuppression;
     }
+    // fix #10145 (§26.4 *Type-parameter binding*, §5.1, v0.361): inside a
+    // generic extension block, a type parameter NESTED in a type argument (or
+    // an inline-array element, or a function type's parameter / return slot)
+    // is identified by its BINDER and argument position, exactly as #10106
+    // identifies the top-level pair (`typeParamIdentity`). §26.4 binds the
+    // head's identifiers positionally to the extended type's arguments —
+    // "The binding rule applies at any nesting depth" — while the member-
+    // access substitution keeps the EXTENDED type's spelling, so under
+    // `extension Pair<V, K>` over `class Pair<K, V>` the member `Arr():
+    // Array<V>` yields `Array<Pair.V>`, which is the block's `Array<K>`. The
+    // name-keyed comparisons below read the two `V`s as one type and the
+    // `V`/`K` pair as two: `F(): owned Array<K> => this.Arr()` was rejected
+    // and `Array<V>` admitted.
+    //
+    // Walk `from` and `to` in parallel over the shapes whose slots correspond
+    // one-to-one (the same generic head with the same arity, an inline array,
+    // a function type of the same arity). At a NESTED pair of bare type
+    // parameters whose identities are both decided:
+    //   * the same identity under two spellings -> `from`'s leaf is replaced
+    //     by `to`'s, and the conversion is re-checked on the rewritten type,
+    //     so every other rule of this function (nullability, variance,
+    //     ownership shape) still judges it;
+    //   * different identities under ONE spelling -> refused here: §5.1 has
+    //     no conversion between two type parameters, and a generic
+    //     instantiation converts only at identical arguments (the §12.9
+    //     variance escape is honoured: a `where` chain relating the two keeps
+    //     the pair for the arms below).
+    // The top-level pair (depth 0) stays with the #10072 / #10106 arm at the
+    // end of this function. Outside an extension block nothing is decided
+    // here: a spelling there is its own identity, and the name-keyed arms are
+    // exact.
+    if (currentExtension_ && currentExtension_->decl && currentType_ &&
+        dynamic_cast<const ast::ExtensionDecl*>(currentExtension_->decl)) {
+        auto bareTp = [](const TypeRef* t) -> std::string_view {
+            if (!t || t->kind != TypeRef::Kind::Named || t->declaration ||
+                !t->genericArgs.empty() || t->isAliasQualifiedBuiltin())
+                return {};
+            return t->headName();
+        };
+        std::string mismatch;
+        std::function<TypeRef*(TypeRef*, TypeRef*, int)> remap =
+            [&](TypeRef* f, TypeRef* t, int depth) -> TypeRef* {
+            if (!f || !t || depth > 32 || !mismatch.empty()) return f;
+            if (f->kind != t->kind) return f;
+            if (depth > 0) {
+                const std::string_view fn = bareTp(f);
+                const std::string_view tn = bareTp(t);
+                if (!fn.empty() && !tn.empty()) {
+                    if (freeTypeParamNames && freeTypeParamNames->count(tn))
+                        return f;  // an inference slot, not a target
+                    const TypeParamIdentity fid = typeParamIdentity(fn, f);
+                    const TypeParamIdentity tid = typeParamIdentity(tn, t);
+                    if (fid.token.empty() || tid.token.empty() ||
+                        fid.blockName.empty() || tid.blockName.empty())
+                        return f;  // not decided by the binder: leave it
+                    if (fid.token == tid.token) {
+                        if (fn == tn || f->nullable != t->nullable) return f;
+                        return t;  // one type, two spellings
+                    }
+                    if (fn == tn &&
+                        !typeParamIsSubtypeOfTypeParam(fid.blockName,
+                                                       tid.blockName)) {
+                        mismatch =
+                            "inside this extension block the two `" +
+                            std::string(fn) + "`s are different type "
+                            "parameters: the source's `" + std::string(fn) +
+                            "` is the block's `" + fid.blockName +
+                            "` and the target's is the block's `" +
+                            tid.blockName + "` (\xC2\xA7""26.4 binds the "
+                            "head's parameters to the extended type's by "
+                            "argument position, at any nesting depth); "
+                            "\xC2\xA7""5.1 lists no conversion between two "
+                            "type parameters, and a generic type converts "
+                            "only at identical type arguments";
+                    }
+                    return f;
+                }
+            }
+            bool changed = false;
+            if (f->kind == TypeRef::Kind::Named) {
+                if (f->genericArgs.empty() ||
+                    f->genericArgs.size() != t->genericArgs.size())
+                    return f;
+                // The same head, or two BUILT-IN single-argument heads (the
+                // element of `Array<T>` IS the element of the `IEnumerable<T>`
+                // / `IList<T>` it converts to, stdlib §4.4 / §29): the slots
+                // correspond one-to-one. A user generic type's conversion to
+                // another head goes through its base clause, whose argument
+                // mapping this walk does not model, so it is left alone.
+                const bool sameHead = f->declaration == t->declaration &&
+                                      f->headName() == t->headName() &&
+                                      f->counterView == t->counterView;
+                const bool builtinElementPair =
+                    !f->declaration && !t->declaration &&
+                    f->genericArgs.size() == 1 && !f->counterView &&
+                    !t->counterView;
+                if (!sameHead && !builtinElementPair) return f;
+                std::vector<TypeRef*> args = f->genericArgs;
+                for (std::size_t i = 0; i < args.size(); ++i) {
+                    TypeRef* r = remap(args[i], t->genericArgs[i], depth + 1);
+                    if (r != args[i]) { args[i] = r; changed = true; }
+                }
+                if (!changed) return f;
+                TypeRef* copy = ctx_.makeTypeRef(*f);
+                copy->genericArgs = std::move(args);
+                return copy;
+            }
+            if (f->kind == TypeRef::Kind::InlineArray) {
+                TypeRef* r = remap(f->arrayElement, t->arrayElement, depth + 1);
+                if (r == f->arrayElement) return f;
+                TypeRef* copy = ctx_.makeTypeRef(*f);
+                copy->arrayElement = r;
+                return copy;
+            }
+            if (f->kind == TypeRef::Kind::Function) {
+                if (f->funcParams.size() != t->funcParams.size()) return f;
+                auto params = f->funcParams;
+                for (std::size_t i = 0; i < params.size(); ++i) {
+                    TypeRef* r =
+                        remap(params[i].type, t->funcParams[i].type, depth + 1);
+                    if (r != params[i].type) { params[i].type = r; changed = true; }
+                }
+                TypeRef* ret = remap(f->funcReturn, t->funcReturn, depth + 1);
+                if (ret != f->funcReturn) changed = true;
+                if (!changed) return f;
+                TypeRef* copy = ctx_.makeTypeRef(*f);
+                copy->funcParams = std::move(params);
+                copy->funcReturn = ret;
+                return copy;
+            }
+            return f;
+        };
+        TypeRef* remapped = remap(from, to, 0);
+        if (!mismatch.empty()) {
+            ctx_.diagnostics().report(
+                Severity::Error, loc,
+                std::string("the ") + what + " has a type that is not "
+                "implicitly convertible to the target type (\xC2\xA7""5.1): " +
+                mismatch);
+            return;
+        }
+        if (remapped != from) {
+            checkAssignable(remapped, to, loc, what, fromExpr,
+                            freeTypeParamNames,
+                            allowMethodRefOverloadSelection,
+                            allowDictionaryEntrySource);
+            return;
+        }
+    }
     // narrow #7792 (stdlib §1 *Extensibility*, §7.4, v0.355): a user class
     // derived from the built-in `TextWriter` converted to `TextWriter`. The
     // stdlib opens `TextWriter` to user subclasses, but this compiler
