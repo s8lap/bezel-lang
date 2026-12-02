@@ -1293,4 +1293,152 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
     return std::unique_ptr<ast::Stmt>(es.release());
 }
 
+// #10144 (§21.10, A.6, v0.361): a LOCAL TYPE DECLARATION in a position that
+// admits no STATEMENT.
+//
+// A.6 (v0.361):
+//
+//     Statement     ::= LocalDecl | LocalConstDecl | AssignmentStmt | ExpressionStmt
+//                      | DiscardStmt | IfStmt | WhileStmt | ForStmt | DoEndBlock
+//                      | CaseStmt | ReturnStmt | ThrowStmt | BreakStmt | ContinueStmt
+//                      | TryStmt | YieldStmt | IncrementStmt | LocalTypeDecl
+//     LocalTypeDecl ::= RecordDecl | EnumDecl
+//
+// §21.10 (v0.361) admits the local type declaration "wherever a `Statement`
+// is", so a position that admits no statement admits no local type
+// declaration either.
+//
+// THE DEFECT. `record` and `enum` are RESERVED words (§1.4, Appendix B.1) and
+// begin no expression, so the expression path could not read them: it
+// reported the generic "expected expression" and left the token UNCONSUMED.
+// The statement loop then re-read the same token and took A.6's LocalTypeDecl
+// branch (the branch above, in `parseStatementImpl`), where the type's OWN
+// body was read as the enclosing construct's members — ONE mistake, 8 to 15
+// diagnostic lines, all of them but the first landing away from the mistake
+// (MEASURED on add42bf2a: 10 lines for `Console.WriteLine(record R(x: int));`).
+//
+// THE FIX. The declaration is rejected ONCE, AT its first word, and is then
+// SKIPPED — the enclosing construct's own tokens are read as themselves, and
+// the rest of the file parses cleanly.
+//
+// The skip is the declaration's whole extent. The REAL type parser reads it
+// exactly — its body and its own `end` (A.3 `RecordBody ::= Member* "end"
+// Identifier? ";"`) — when the declaration is well-formed. A MALFORMED one —
+// the issue's shape, `record R(x: int)`, which has neither the record
+// shorthand's `;` nor a body — would make that parser run on into the
+// enclosing construct, so the token stream is rewound and the declaration's
+// HEADER is skipped instead.
+std::unique_ptr<ast::Expr>
+Parser::rejectLocalTypeDeclInExpressionPosition() {
+    // §21.10 / A.6 — the ONE diagnostic, AT the declaration's first word.
+    // The wording follows §21.10's own diagnostics for the local type
+    // declaration ("a local type may not have a visibility modifier", "a
+    // local type may not have type parameters").
+    diagnostics_.report(
+        Severity::Error, current_.location,
+        "a local type may not be declared here — `record` and `enum` begin a "
+        "statement, and this position admits no statement (§21.10, A.6)");
+
+    // The token state, so the real type parser can be tried and undone: the
+    // lexer's position in the source, the current token, and the buffered
+    // lookahead.
+    const std::size_t savedPosition = lexer_.savePosition();
+    const Token savedCurrent = current_;
+    const std::deque<Token> savedPeeked = peeked_;
+    const std::size_t nDiags = diagnostics_.diagnostics().size();
+
+    // The REAL type parser consumes the declaration's whole extent when it is
+    // well-formed. Its own diagnostics are kept: a well-formed declaration
+    // reports none, so this construct contributes exactly ONE diagnostic.
+    (void)parseTypeOrInterfaceDecl(ast::Visibility::Private, {});
+    if (diagnostics_.diagnostics().size() == nDiags) return nullptr;
+
+    // The declaration is MALFORMED (the issue's shape: `record R(x: int)`,
+    // which has neither the record shorthand's `;` nor a body), so the real
+    // parser ran past the declaration into the enclosing construct: its
+    // diagnostics are dropped and the token stream is rewound.
+    diagnostics_.rollbackTo(nDiags);
+    lexer_.restorePosition(savedPosition);
+    current_ = savedCurrent;
+    peeked_ = savedPeeked;
+
+    // A helper that runs a real sub-parser and drops what it reported: the
+    // HEADER is read for its extent only.
+    const auto silently = [&](auto&& fn) {
+        const std::size_t n = diagnostics_.diagnostics().size();
+        fn();
+        diagnostics_.rollbackTo(n);
+    };
+
+    // The declaration's HEADER: the kind keyword, the name, the generic
+    // parameters, the positional fields, the inheritance clause and (for an
+    // enum) the constant list.
+    const bool isEnum = isKeyword("enum");
+    advance();  // past `record` / `enum`
+    // A.3: the type's NAME. A reserved word in the name slot is a separate
+    // diagnostic; the word is consumed either way.
+    if (current_.kind == TokenKind::Identifier ||
+        current_.kind == TokenKind::Keyword) {
+        advance();
+    }
+    // A.3 GenericParams — the real parser reads them, so the `>` / `>>` / `>=`
+    // closing tokens are split as they are everywhere else.
+    silently([&] { (void)parseGenericParams(); });
+    // A.3 PositionalFields — `"(" ParamList? ")"` (a record's own form).
+    if (isPunctuator("(")) {
+        advance();  // past '('
+        silently([&] { (void)parsePositionalFieldList(); });
+        (void)consumePunctuator(")");
+    }
+    // A.3 Inheritance — `":" Type ("," Type)*`.
+    if (isPunctuator(":")) {
+        advance();  // past ':'
+        for (std::size_t guard = 0; guard < 64; ++guard) {
+            const SourceLocation before = current_.location;
+            silently([&] { (void)parseType(); });
+            if (current_.location.offset == before.offset) break;  // no progress
+            if (!consumePunctuator(",")) break;
+        }
+    }
+    // A.3 EnumConstants — `EnumConstant ("," EnumConstant)*`, then the `;`.
+    if (isEnum) {
+        while (current_.kind == TokenKind::Identifier ||
+               current_.kind == TokenKind::Keyword) {
+            advance();
+            if (!consumePunctuator(",")) break;
+        }
+        // The constants' own `;` — an enum's body follows it.
+        (void)consumePunctuator(";");
+    } else if (isPunctuator(";")) {
+        // A.3 RecordDecl's shorthand body — `record Foo(...) ;` (no `end`).
+        // The `;` ENDS the declaration, so there is no body to skip.
+        advance();
+        return nullptr;
+    }
+
+    // The declaration's BODY — `Member* "end" Identifier? ";"` (A.3's
+    // RecordBody, and an enum's own body).
+    if (isKeyword("end")) {
+        // An EMPTY body.
+        advance();  // past 'end'
+        if (current_.kind == TokenKind::Identifier) advance();  // the label
+        (void)consumePunctuator(";");
+        return nullptr;
+    }
+    if (atMemberStart()) {
+        // The body has MEMBERS and it is malformed (the well-formed case was
+        // read by the real parser above): the real parser reads it again, so
+        // the body is not read as the enclosing construct's members.
+        lexer_.restorePosition(savedPosition);
+        current_ = savedCurrent;
+        peeked_ = savedPeeked;
+        (void)parseTypeOrInterfaceDecl(ast::Visibility::Private, {});
+        return nullptr;
+    }
+    // Neither a terminator nor a body: the declaration is UNTERMINATED (the
+    // issue's shape). Its header has been consumed, so the enclosing
+    // construct's own tokens are read as themselves.
+    return nullptr;
+}
+
 } // namespace bezel

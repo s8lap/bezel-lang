@@ -588,6 +588,13 @@ private:
     // ExpressionStmt.
     std::unique_ptr<ast::Stmt> parseStatement();
     std::unique_ptr<ast::Stmt> parseStatementImpl();
+    // #10144 (§21.10, A.6, v0.361): a LOCAL TYPE DECLARATION in an
+    // EXPRESSION position. current_ is the `record` / `enum` keyword. The
+    // declaration is rejected ONCE, AT that keyword, and then SKIPPED whole,
+    // so the enclosing construct's own tokens are read as themselves and the
+    // rest of the file parses cleanly. Returns null (the position admits no
+    // expression).
+    std::unique_ptr<ast::Expr> rejectLocalTypeDeclInExpressionPosition();
     // Slice 7: primary expressions plus postfix `.member` and `(args)`.
     // Slice 8: precedence-climbing binary expressions wrap primary+postfix.
     // Slice 9: unary prefix sits between binary and postfix.

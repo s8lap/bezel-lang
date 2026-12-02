@@ -49,6 +49,16 @@ public:
     // exhausted.
     Token next();
 
+    // #10144: the parser's speculative parse (a local type declaration read
+    // in an EXPRESSION position, where the declaration is rejected and
+    // skipped) needs to rewind the token stream to where it started. The
+    // lexer's byte position in the source is the WHOLE of its mutable state
+    // — `locationAt` re-walks the source for every token's line/column, so
+    // there is no cached line/column to invalidate — so saving the position
+    // and restoring it rewinds the token stream EXACTLY.
+    std::size_t savePosition() const { return position_; }
+    void restorePosition(std::size_t pos) { position_ = pos; }
+
 private:
     Token scanCharLiteral();
     Token scanStringLiteral();

@@ -969,6 +969,28 @@ std::unique_ptr<ast::Expr> Parser::parsePrimaryExpressionImpl() {
         return nullptr;
     }
 
+    // #10144 (§21.10, A.6, v0.361): a LOCAL TYPE DECLARATION is a STATEMENT
+    // (A.6: `Statement ::= … | LocalTypeDecl`, `LocalTypeDecl ::= RecordDecl |
+    // EnumDecl`), and §21.10 admits it "wherever a `Statement` is" — so a
+    // position that admits no statement admits no local type declaration
+    // either.
+    //
+    // `record` and `enum` are RESERVED words (§1.4, Appendix B.1) and begin
+    // no expression, so this path could not read them: it reported the
+    // generic "expected expression" and left the token UNCONSUMED, and the
+    // statement loop then re-read the same token as a local type declaration
+    // and read the type's OWN body as the enclosing construct's members — ONE
+    // mistake, 8 to 15 diagnostic lines, all of them but the first landing
+    // away from the mistake (MEASURED on add42bf2a: 10 lines for
+    // `Console.WriteLine(record R(x: int));`).
+    //
+    // The declaration is rejected ONCE, at its first word, and skipped whole.
+    // The rejection lives in Parser_Stmts.cpp, next to the statement-position
+    // branch of A.6's LocalTypeDecl that this position does NOT reach.
+    if (isKeyword("record") || isKeyword("enum")) {
+        return rejectLocalTypeDeclInExpressionPosition();
+    }
+
     diagnostics_.report(Severity::Error, current_.location,
                         "expected expression");
     return nullptr;
