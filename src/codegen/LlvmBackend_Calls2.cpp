@@ -11482,6 +11482,46 @@ void Emitter::dischargeFunctionValueOwnedWraps(
                 scope.end());
 }
 
+namespace {
+
+// fix #10136 (§11.1 / §11.2 / §7.5, v0.361): the receiver's WRITTEN
+// instantiation arguments — the arguments the receiver's type was WRITTEN
+// with, POSITIONALLY aligned with the declaring type's type parameters
+// (§11.2 *Generic members*: "The interface's substitution maps each of the
+// interface's type parameters to the implementing type's argument").
+//
+// SHARED by the TWO SPELLINGS of ONE access (§7.5: "`x?.M` returns null if
+// `x` is null; otherwise it performs the access" — the access is the one
+// §26.5 resolves for `x.Foo(args)`): lowerCallDispatch's receiver-binding arm
+// (the `.` spelling) and lowerNullCondCall (the `?.` spelling) both read the
+// receiver's instantiation through it, so the two cannot drift. The `?.`
+// spelling used to read NOTHING, and the itable dispatch then fell back to
+// the SHARED interface descriptor — the implementing class's FIRST
+// instantiation's witness (§11.1: "§11.2's matching rule is applied once per
+// obligation, each under its own instantiation's substitution") — so a
+// receiver typed `IA<string>` ran `IA<int>`'s witness (issue #10136: the call
+// printed 42 where §11.1 / §11.2 require 7; the `.` spelling of the SAME call
+// printed 7).
+//
+// EMPTY when the receiver is not typed at the METHOD's own declaring type (a
+// class receiver, a receiver typed at a DERIVED interface, a non-generic
+// interface): the itable dispatch then reads the receiver's written arguments
+// itself.
+std::vector<const sema::TypeRef*> ifaceReceiverInstArgs(
+        const sema::TypeRef* recvTy, const sema::MethodSymbol* ms) {
+    if (!recvTy || !ms || !ms->parent) return {};
+    if (recvTy->kind != sema::TypeRef::Kind::Named) return {};
+    if (recvTy->declaration != ms->parent) return {};
+    if (recvTy->genericArgs.empty()) return {};
+    const std::vector<std::string_view> gpNames =
+        sema::genericParamNames(ms->parent);
+    if (gpNames.size() != recvTy->genericArgs.size() || gpNames.empty())
+        return {};
+    return {recvTy->genericArgs.begin(), recvTy->genericArgs.end()};
+}
+
+}  // namespace
+
 llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     if (!call.callee) return nullptr;
     // fix #7600 (§22.5, v0.350): the written-order pre-pass runs BEFORE every
@@ -20026,10 +20066,25 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // exactly as before; only the transitive path is repaired.
                     std::unordered_map<std::string_view, llvm::Type*> newSubst;
                     std::unordered_map<std::string_view, const sema::TypeRef*> newSema;
+                    // fix #10136 (§11.1 / §11.2 / §7.5, v0.361): the
+                    // receiver's WRITTEN instantiation arguments, POSITIONALLY
+                    // aligned with the parent's type parameters — the SHARED
+                    // reading the `?.` spelling uses too, so the two cannot
+                    // drift (§7.5: one access, two spellings). The #6631
+                    // rationale for resolving them HERE, in the CALLER's scope,
+                    // is unchanged: the caller's substitution is gone by then
+                    // and the active one is keyed by the INTERFACE's parameter
+                    // names, so re-substituting the receiver's written
+                    // arguments there captures them.
+                    const std::vector<const sema::TypeRef*> recvArgs =
+                        ifaceReceiverInstArgs(recvTy, ms);
                     for (std::size_t gi = 0;
                          gi < gpNames.size(); ++gi) {
-                        const sema::TypeRef* argSema = substituteTypeRefLocal(
-                            recvTy->genericArgs[gi], genericSubstSemaTy_);
+                        const sema::TypeRef* argSema =
+                            substituteTypeRefLocal(
+                                gi < recvArgs.size() ? recvArgs[gi]
+                                                     : recvTy->genericArgs[gi],
+                                genericSubstSemaTy_);
                         std::string_view pname = gpNames[gi];
                         newSubst[pname] = lowerTypeRef(argSema);
                         newSema[pname] = argSema;
@@ -32893,6 +32948,34 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                 scope.end());
         }
     }
+    // fix #10136 (§11.1 / §11.2 / §7.5, v0.361): the receiver's
+    // STATIC TYPE, and the receiver's INSTANTIATION arguments resolved in the
+    // CALLER's scope — the hand-off the `.` spelling makes (lowerCallDispatch:
+    // `pendingIfaceRecvTy_` / `pendingIfaceInstArgs_`, fixes #5115 / #6631)
+    // and the `?.` spelling did NOT.
+    //
+    // §7.5: "`x?.M` returns null if `x` is null; otherwise it performs the
+    // access" — the access is the one §26.5 resolves for `x.Foo(args)`, so the
+    // two spellings are ONE access and must not disagree. Without the hand-off
+    // the `?.` spelling dispatched through the SHARED interface descriptor
+    // (bz_itable_lookup), i.e. the class's FIRST instantiation of the interface
+    // (§11.1: "§11.2's matching rule is applied once per obligation, each under
+    // its own instantiation's substitution"), so a receiver typed `IA<string>`
+    // ran `IA<int>`'s witness — MEASURED (issue #10136): `b?.Get("abcd")`
+    // printed 42 where §11.1 / §11.2 require 7, while the `.` spelling of the
+    // SAME call printed 7.
+    //
+    // Resolved HERE, before the callee's environment is installed below, so
+    // the CALLER's substitution is the one that resolves the receiver's
+    // written arguments (the #6631 discipline the `.` spelling follows).
+    const sema::TypeRef* ncRecvTy =
+        nm.target ? ctx_.exprType(*nm.target) : nullptr;
+    if (!ncRecvTy && nm.target)
+        ncRecvTy = thisReceiverTypeRef(nm.target.get());
+    std::vector<const sema::TypeRef*> ncInstArgs;
+    for (const sema::TypeRef* ga : ifaceReceiverInstArgs(ncRecvTy, ms))
+        ncInstArgs.push_back(
+            substituteTypeRefLocal(ga, genericSubstSemaTy_));
     // per §14.1/§14.2 + §7.5 (issue #1278): install the method-level generic
     // substitution BEFORE calling emitMethodCall, exactly as lowerCall does
     // for the `.` form — otherwise a generic method reached only via `?.`
@@ -32952,6 +33035,28 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         markMoveOnlyChoiceArgsMovedFrom(call, /*atCallSite=*/true, ms,
                                         /*baseQualified=*/false,
                                         /*admitPlainMoveOnly=*/true);
+    // fix #10136 (§11.1 / §11.2 / §7.5, v0.361): hand the receiver's
+    // type (and its instantiation) to the itable dispatch — the SAME hand-off
+    // lowerCallDispatch makes for the `.` spelling (fixes #5115 / #6631), so
+    // the `?.` spelling selects the instantiation's itab
+    // (bz_itable_lookup_inst) and NOT the SHARED interface descriptor
+    // (bz_itable_lookup — the class's FIRST instantiation of the interface,
+    // §11.1 / §11.2).
+    //
+    // Only an INTERFACE receiver carries the type: `pendingIfaceRecvTy_` is
+    // the interface dispatch's input (it selects that instantiation's itab),
+    // and a class receiver dispatches through the class vtable, where the
+    // receiver's type is not consulted.
+    //
+    // Set HERE, immediately before the call, so the values cannot leak to a
+    // nested call — they are consumed at emitMethodCall's entry, exactly like
+    // `pendingIfaceRecvTy_` on the `.` spelling.
+    if (ncRecvTy && ncRecvTy->kind == sema::TypeRef::Kind::Named &&
+        ncRecvTy->declaration &&
+        ncRecvTy->declaration->kind == ast::TypeDeclKind::Interface) {
+        pendingIfaceRecvTy_ = ncRecvTy;
+        pendingIfaceInstArgs_ = std::move(ncInstArgs);
+    }
     llvm::Value* r = emitMethodCall(ms, args, /*baseQualified=*/false, &argExprs,
                                     call.span.begin, /*thisReceiver=*/false,
                                     argBoxCallIdx);
