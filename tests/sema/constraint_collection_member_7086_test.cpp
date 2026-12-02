@@ -184,12 +184,47 @@ BEZEL_TEST(constraint_collection_member_7086,
 // ROW 7 — the INHERITED case: stdlib §4.1's `IList<T>` is the base of a
 // USER interface, so the member is INHERITED by it. §14.2 reaches it
 // through the declaration-less base refs.
+//
+// FIX-FORWARD (fix #10125, v0.361). This row USED to assert that the CALL
+// is admitted and really mutates the array ("4\n"). It is not any more, and
+// the reason is a CONFORMANCE rule the call site now reads: `Array<int>` —
+// a BUILT-IN collection — conforms to NO user interface. §14.2 *Interface
+// conformance* (rules 1-7) reads the CANDIDATE's own declaration: the
+// built-in's standard-library declaration (stdlib §4.4) lists `IList<T>`,
+// NOT the user interface `MyI`, and no rule makes a candidate conform to
+// an interface it does not list (`MyI` EXTENDS `IList<int>`, which is the
+// other direction). So `Array<int>` does not satisfy `where T: MyI`, and
+// the call `G(a)` — which binds T = Array<int> — is refused.
+//
+// THE SAME VERDICT IS ALREADY THE NAMING SITE'S: `Box<Array<int>>` over
+// `where T: MyI` has been refused since #10069 (the naming-site twin of
+// this fix), and §14.1 requires the constraint check to fire "at every such
+// site". Before #10125 the call site DEFERRED a declaration-less argument,
+// so the two sites disagreed — and this row pinned the call site's answer.
+//
+// WHAT THE ROW STILL PINS. The refusal is the CONFORMANCE refusal: it
+// names the BOUND (`where T: MyI`), not a missing member. The member
+// surface this row is about is still established — `x.Add(7)` and `x.Count`
+// still resolve through the user interface's declaration-less base refs
+// (stdlib §4.1) — and the program carries exactly ONE diagnostic. A body
+// whose member did NOT resolve would carry a second one ("no member `Add`
+// on bare type parameter `T`").
 BEZEL_TEST(constraint_collection_member_7086,
-           inherited_ilist_member_is_admitted_spec_4_1) {
-    expectStdout(
+           inherited_ilist_member_at_a_user_interface_bound_is_refused_spec_4_1) {
+    JitResult r = runAot(
         genericOver("MyI", "x.Add(7); return x.Count;",
-                    "public interface MyI: IList<int> end MyI; "),
-        "4\n");
+                    "public interface MyI: IList<int> end MyI; "));
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "type argument `Array` does not satisfy the constraint "
+           "`where T: MyI` (\xC2\xA7" "14.2)"));
+    // EXACTLY ONE diagnostic: the conformance refusal. A second one would
+    // be the "no member" refusal — i.e. the member surface would no longer
+    // be established, and this row's subject would be gone.
+    BEZEL_EXPECT_EQ(
+        bezel::test::diagnosticMessageCount(r, "does not satisfy the constraint"),
+        1);
 }
 
 // ROW 8 — stdlib §4.1: `IList<T>` declares `IsReadOnly` (inherited from

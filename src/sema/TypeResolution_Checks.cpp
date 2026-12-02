@@ -13,6 +13,8 @@
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 #include "sema/TypeSpelling.hpp"  // fix #9052: spellTypeRefWithArgs (§14.2 bound spelling)
+#include "sema/TypeBoundConformance.hpp"  // fix #10125: the §14.2 bound-adherence
+                                         // predicates shared with the call site
 #include "sema/TypeResolution.hpp"
 
 #include <algorithm>
@@ -12797,6 +12799,32 @@ static bool isBoundParamMarker(const TypeRef* t) {
     return isOpenParamLeaf(t);
 }
 
+// fix #10069 / #10125 (§14.2 *Interface conformance*, v0.361): is this type
+// argument a CONCRETE BUILT-IN GENERIC — a declaration-less Named ref the
+// compiler knows INTRINSICALLY (`Array<int>`, `Dictionary<int, int>`) — as
+// opposed to an OPEN type-parameter marker (`T`)?
+//
+// The full rationale lives at the declaration
+// (sema/TypeBoundConformance.hpp). The shape
+// of the answer is the CONVERSE of the marker test the naming site reads
+// (`isOpenParamLeaf`), with ONE refinement:
+//
+//   * a spelling the resolver bound to a TYPE PARAMETER of the scope it was
+//     resolved in is an OPEN MARKER even when it spells a built-in's name
+//     (§27.8 v0.355's `class Box<Guid>` case) — `TypeRef::typeParam`
+//     records that, and it is the only record that separates the two shapes;
+//   * every other declaration-less Named ref is judged by the NAME test —
+//     a built-in type name is concrete, any other declaration-less name is a
+//     marker.
+//
+// The name test is the one the naming site reads, so a ref the resolver did
+// not stamp is judged the same way at both sites.
+bool isConcreteBuiltinGenericRef(const TypeRef* t) {
+    if (!t || t->kind != TypeRef::Kind::Named || t->declaration) return false;
+    if (t->typeParam == TypeRef::TypeParamBinding::Param) return false;
+    return !isOpenParamLeaf(t);
+}
+
 // fix #8590 (spec §14.2 *Interface conformance* rule 2, v0.357): do the bound's
 // instantiation argument and the CANDIDATE's own instantiation of the same
 // interface name the SAME type?
@@ -14134,7 +14162,11 @@ std::string argSpelling(const ast::Type* argAst) {
 // of the same name). A built-in CLASS symbol carries no declaration at all
 // (`builtinClassSym`: `decl == nullptr`, empty `moduleName`), so
 // `isUserDeclaredTypeSym` already answers false for it.
-static bool isUserDeclaredBoundSym(const TypeSymbol* ts) {
+// fix #10125 (§14.2 *Interface conformance*, v0.361): declared in
+// sema/TypeBoundConformance.hpp rather than file-static, so the CALL site —
+// `ExprTC::typeCall`'s method-generic constraint check, the call-site twin of
+// this naming site — reads the SAME answer and the two cannot drift.
+bool isUserDeclaredBoundSym(const TypeSymbol* ts) {
     return ts && isUserDeclaredTypeSym(ts) &&
            !ts->isSynthesizedBuiltinInterface;
 }

@@ -22,6 +22,8 @@
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation (shared with Resolver)
 #include "sema/SpanFamily.hpp"    // isSpanFamilyTypeRef — §3.3 / §4.14 / §4.15 span views (fix #8211)
 #include "sema/TypeResolution.hpp"  // typeRefEqual, overrideParamTypeMatches
+#include "sema/TypeBoundConformance.hpp"  // fix #10125: the §14.2 bound-adherence
+                                          // predicates shared with the naming site
 #include "sema/SubstArgs.hpp"       // sema::substituteGenericArgs — generic class IComparable check
 #include "sema/TypeSpelling.hpp"    // fix #9052: spellTypeRefWithArgs (§14.2 bound spelling)
 #include "sema/GenericParams.hpp"   // sema::hasVariantGenericParam — §12.9 variance read from BOTH
@@ -12526,6 +12528,80 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             }
                             if (!bound || !bound->declaration) continue;
                             if (!argDecl) {
+                                // fix #10125 (§14.2 *Interface conformance*,
+                                // v0.361): a BUILT-IN GENERIC type argument —
+                                // a declaration-less Named ref the compiler
+                                // knows intrinsically (`Array<int>`,
+                                // `Dictionary<int, int>`) — against a
+                                // USER-DECLARED bound conforms to nothing,
+                                // and the CALL is refused.
+                                //
+                                // This is the CALL-SITE twin of #10069's
+                                // naming-site refusal (the type-bound arm of
+                                // `Resolver::checkOneConstraint`, in
+                                // TypeResolution_Checks.cpp). §14.2
+                                // enumerates the ways a type conforms to an
+                                // interface: rules 1-4 and 7 read the
+                                // CANDIDATE's own declaration's inheritance
+                                // clause (its interface list, or its extension
+                                // chain), rule 5 reads a PRIMITIVE's
+                                // standard-library declaration, and rule 6
+                                // reads a TYPE PARAMETER's own constraints. A
+                                // built-in type has no user declaration at
+                                // all, so it lists no user interface in any
+                                // inheritance clause, extends none, and is
+                                // neither a primitive nor a type parameter: it
+                                // conforms to no user interface and to no user
+                                // class.
+                                //
+                                // §14.1: "Wherever a rule of this
+                                // specification fires at the instantiation
+                                // site ... this section's constraint checks
+                                // (§14.2) ... it fires at every such site" —
+                                // and a method's type parameters are bound at
+                                // the CALL, so the constraint is checked here
+                                // as well as at the naming.
+                                //
+                                // BEFORE THE FIX this arm DEFERRED every
+                                // declaration-less argument that is not a
+                                // primitive (`if (argRef->kind !=
+                                // TypeRef::Kind::Primitive) continue;`), so a
+                                // built-in generic argument was admitted
+                                // silently while a PRIMITIVE argument at the
+                                // same position was refused.
+                                //
+                                // A BUILT-IN BOUND keeps the deferral: the
+                                // compiler's own conformance tables decide
+                                // that question (`Array<int>` conforms to
+                                // `IEnumerable<int>`, and a stdlib value
+                                // builtin conforms to `IComparable<Self>` by
+                                // its stdlib declaration). `isUserDeclared-
+                                // BoundSym` is the discriminator: it excludes
+                                // the SYNTHESIZED built-in interfaces
+                                // (`SemaContext::builtinInterfaceSym` mints
+                                // them with a synthesized `ast::TypeDecl` and
+                                // a "System" module name), so `IComparable<T>`
+                                // — the bound a stdlib value builtin conforms
+                                // to BY ITS STDLIB DECLARATION (§14.2 rule 5)
+                                // — is not read as a user bound.
+                                //
+                                // An OPEN type-parameter marker is
+                                // declaration-less too, and is NOT refused
+                                // here: §14.2 *A type parameter as the type
+                                // argument* cases 1 and 2 decide that question
+                                // by the parameter's own constraints
+                                // (`isConcreteBuiltinGenericRef` is the test
+                                // that tells the two shapes apart).
+                                if (isConcreteBuiltinGenericRef(argRef) &&
+                                    isUserDeclaredBoundSym(
+                                         bound->declaration)) {
+                                    report(boundSubstituted
+                                               ? spellTypeRefWithArgs(
+                                                     boundSubst)
+                                               : std::string(
+                                                     bound->declaration->name));
+                                    continue;
+                                }
                                 // stdlib §2.19 / §11.8 (v0.176, #807):
                                 // a PRIMITIVE type argument against a
                                 // static-abstraction bound is decided
