@@ -124,6 +124,9 @@ private:
     // modifier is always followed by the name it modifies, so the word is the
     // NAME exactly when no name follows it: `out: int` (the word followed by
     // the ':' of its own field) names a field, `out x` modifies one.
+    //
+    // A RUN of modifier words (`ref out body`, issue #10015) is the modifier
+    // too: the words in SEQUENCE, with a NAME following the last of them.
     bool parameterModifierFollowsName();
     // §22.3 / Appendix A.3 (v0.361, #9993): a parameter MODIFIER written in a
     // slot that admits none. A.3's `PositionalField ::= Identifier ":" Type`

@@ -3827,7 +3827,8 @@ std::vector<ast::Param> Parser::parseCasePayloadList() {
         // Identifier ":" Type …` admits `owned` and NO other modifier; `ref` /
         // `out [owned]` / `scoped` are §22.3's parameter modifiers, which a
         // payload field is not. ONE diagnostic AT the modifier, consumed so
-        // the name behind it still parses (the #9993 shape).
+        // the name behind it still parses (the #9993 shape). A RUN of them
+        // (`ref out body`) is one mistake, so it is ONE diagnostic too.
         if (!isKeyword("owned") && parameterModifierFollowsName()) {
             reportPositionalFieldModifier("a choice payload field");
         }

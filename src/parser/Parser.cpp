@@ -607,28 +607,48 @@ bool Parser::isReservedWordName(std::string_view word) const {
 // own field) names a field, `out x` modifies one. This is the same test the
 // lambda-parameter path uses (Parser_Exprs.cpp), so the two slots read a
 // modifier the same way.
+//
+// The MODIFIER RUN (issue #10015): the words in SEQUENCE — `ref out body` is a
+// run of two modifiers, not a name. A run is the modifier exactly when a NAME
+// follows its LAST word; §22.3's `out owned` compound is the modifier even
+// when no name follows it (the two words are what the author wrote). A run is
+// ONE mistake (the slot admits no modifier at all), so it is reported once and
+// consumed as a whole.
 bool Parser::parameterModifierFollowsName() {
-    // A.3 ParamModifiers' `"scoped"` is CONTEXTUAL (Appendix B.2): it is lexed
-    // as an Identifier, so it is the modifier exactly when a name follows it;
-    // a field NAMED `scoped` is followed by its own ':' (issue #10014).
-    if (current_.kind == TokenKind::Identifier && current_.text == "scoped") {
-        const Token& n = peekAt(1);
-        return n.kind == TokenKind::Identifier || n.kind == TokenKind::Discard;
+    // The run's words, and its last two (the `out owned` compound).
+    std::size_t words = 0;
+    bool prevWasOut = false;
+    bool lastWasOwned = false;
+    bool lastWasOut = false;
+    while (true) {
+        const Token& t = peekAt(words);
+        bool isModifier = false;
+        if (t.kind == TokenKind::Identifier) {
+            // A.3 ParamModifiers' `"scoped"` is CONTEXTUAL (Appendix B.2): it is
+            // lexed as an Identifier, so it is the modifier exactly when a name
+            // follows it; a field NAMED `scoped` is followed by its own ':'
+            // (issue #10014).
+            if (t.text == "scoped") {
+                const Token& n = peekAt(words + 1);
+                isModifier = n.kind == TokenKind::Identifier ||
+                             n.kind == TokenKind::Discard;
+            }
+        } else if (t.kind == TokenKind::Keyword) {
+            isModifier = t.text == "ref" || t.text == "out" ||
+                         t.text == "owned";
+        }
+        if (!isModifier) break;
+        prevWasOut = lastWasOut;
+        lastWasOwned = (t.text == "owned");
+        lastWasOut = (t.text == "out");
+        ++words;
     }
-    if (current_.kind != TokenKind::Keyword) return false;
-    if (current_.text != "ref" && current_.text != "out" &&
-        current_.text != "owned") {
-        return false;
-    }
-    const Token& next = peekAt(1);
-    if (next.kind == TokenKind::Identifier || next.kind == TokenKind::Discard) {
-        return true;
-    }
-    // §22.3: "The combination `out owned` is the only modifier compound" —
-    // A.7's FuncParamMods spell it `"out" "owned"?`, so the `owned` after
-    // `out` is the second half of the compound, not a name.
-    return current_.text == "out" && next.kind == TokenKind::Keyword &&
-           next.text == "owned";
+    if (words == 0) return false;
+    // §22.3: "The combination `out owned` is the only modifier compound" — the
+    // compound is the modifier even when no name follows it.
+    if (words >= 2 && lastWasOwned && prevWasOut) return true;
+    const Token& after = peekAt(words);
+    return after.kind == TokenKind::Identifier || after.kind == TokenKind::Discard;
 }
 
 // §22.3 / Appendix A.3 (v0.361, #9993): a parameter MODIFIER written in a
@@ -645,15 +665,32 @@ bool Parser::parameterModifierFollowsName() {
 // and "expected ')' to close positional / primary-ctor list" (issue #9993).
 //
 // `out owned` is §22.3's only modifier compound, so its two words are
-// reported as one modifier.
+// reported as one modifier. A RUN of modifier words (issue #10015) is the
+// same mistake written twice — the slot admits no modifier, so the run is ONE
+// mistake: its words are reported as one modifier (the author deletes all of
+// them) and consumed as one, so the NAME behind them still parses.
 void Parser::reportPositionalFieldModifier(const char* slot) {
-    std::string modifier(current_.text);
+    std::string modifier;
     const SourceLocation loc = current_.location;
-    advance();
-    if (modifier == "out" && current_.kind == TokenKind::Keyword &&
-        current_.text == "owned") {
-        modifier += " owned";
+    while (true) {
+        // The current word is a modifier word (the caller checked).
+        if (!modifier.empty()) modifier += ' ';
+        modifier += current_.text;
         advance();
+        // The next word of the run, if any.
+        if (current_.kind == TokenKind::Identifier) {
+            // `scoped` is CONTEXTUAL (Appendix B.2): the modifier exactly when
+            // a NAME follows it (issue #10014).
+            if (current_.text != "scoped") break;
+            const Token& n = peekAt(1);
+            if (n.kind != TokenKind::Identifier && n.kind != TokenKind::Discard) break;
+            continue;
+        }
+        if (current_.kind != TokenKind::Keyword) break;
+        if (current_.text != "ref" && current_.text != "out" &&
+            current_.text != "owned") {
+            break;
+        }
     }
     std::string msg = "`";
     msg += modifier;
