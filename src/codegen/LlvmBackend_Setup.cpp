@@ -52616,6 +52616,23 @@ void Emitter::collectClosureReleaseEligible(
         if (!dynamic_cast<const ast::CaseExpr*>(e)) return false;
         return isBorrowedClosureRead(e);
     };
+    // fix #10118 (§28.9, §6.6, v0.361): the locals some `:=` or compound
+    // `??=` assigns from a BORROWED read (`isBorrowedClosureRead`: a local,
+    // a parameter, a field, an auto-property's storage, a built-in
+    // collection element, or an `if` / `case` join over those). The same
+    // scan as the `Array`-read and producer sets above, run here because its
+    // predicate is defined only now; the scan's producer slot is reused for
+    // this predicate.
+    std::unordered_set<const void*> borrowReadAssignedLocals;
+    {
+        std::unordered_set<const void*> unusedAssigned;
+        ClosureLocalAssignScan as{ctx_, unusedAssigned};
+        as.fromProducer = &borrowReadAssignedLocals;
+        as.isProducer = [&](const ast::Expr* e) {
+            return isBorrowedClosureRead(e);
+        };
+        for (auto& s : body) as.stmt(s.get());
+    }
     // fix-forward #9529 (§28.3.4 / §28.9, v0.360): is `e` an operand of a `??`
     // join whose value is a BORROW — a borrowed closure read, or a `??` join
     // whose own operands are borrowed reads?
@@ -52861,8 +52878,25 @@ void Emitter::collectClosureReleaseEligible(
                                 static_cast<const void*>(s)) ||
                             producerAssignedLocals.count(
                                 static_cast<const void*>(s)) ||
+                            borrowReadAssignedLocals.count(
+                                static_cast<const void*>(s)) ||
                             outFilledLocals.count(
                                 static_cast<const void*>(s)))) {
+                    // fix #10118 (§28.9, §6.6, v0.361): a local some `:=` or
+                    // `??=` assigns from a BORROWED read (`g := hb.cb;`, or
+                    // `g := a;` from an alias of an inner scope) is admitted
+                    // too, for the reason the initialised spelling's arm
+                    // above gives (fix-forward #9365: every borrowed read,
+                    // not only the `Array` element read). §28.9: a function
+                    // value's "lifetime is managed by the runtime without
+                    // user involvement", so it stays callable while this
+                    // local names it, and the slot must take its own
+                    // reference rather than name the source's. Without it
+                    // the store was plain: the slot named the SOURCE's
+                    // reference, and overwriting the field (or the
+                    // alias's scope-end release) freed the closure the
+                    // local still named — a heap-use-after-free (issue
+                    // #10118).
                     // fix #9693 (§22.3 / §28.9, v0.360): a local a plain
                     // `out` argument fills (`NBorrow(out g, b);` over a
                     // nullable function-typed formal) is admitted too: the
