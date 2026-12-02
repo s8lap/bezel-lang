@@ -301,6 +301,35 @@ static std::string_view exprsNamedTypeSimpleName(const TypeRef* ref) {
     return {};
 }
 
+// fix #10114 (§14.5 / Appendix A.7, v0.361): the explicit type-argument list
+// of a CALL.
+//
+// The list is a property of the CALL, not of one callee spelling: §14.5
+// *Explicit lists are all-or-nothing* "binds the declared type parameters in
+// declaration order", and Appendix A.7 gives all three callee spellings the
+// SAME `GenericArgs?` slot — `PrimaryAtom ::= … | Identifier GenericArgs?`
+// ("the optional GenericArgs supplies explicit method type arguments at a
+// call site"), `PrimarySuffix ::= "." Identifier GenericArgs? | "?."
+// Identifier GenericArgs?`.
+//
+// One reader for all three, so no spelling can drop the list. Before this
+// helper the member-access spelling was read in one place and the identifier
+// and null-conditional spellings in others, and the member-access-only reader
+// is what left `M<int>(...)` and `obj?.M<int>(...)` with an UNSUBSTITUTED
+// formal (the #5117 `methodSubst` map).
+//
+// Returns null for a callee that carries no list slot at all.
+static const std::vector<std::unique_ptr<ast::Type>>*
+explicitCallTypeArgs(const ast::Expr* callee) {
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+        return &ma->typeArgs;
+    if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+        return &ncm->typeArgs;
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(callee))
+        return &id->typeArgs;
+    return nullptr;
+}
+
 // fix #5175 (§12.7/§17.4, v0.310/#5157): is `r` a concrete value type for the
 // "value type other than its own" rule — a primitive (not string/Object), the
 // unit type, an inline array, or a record/enum/choice declaration? The
@@ -15425,16 +15454,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         if (auto* cms2 = dynamic_cast<sema::MethodSymbol*>(calleeSym2);
             cms2 && !cms2->extensionDecl && cms2->parent &&
             !isSoleNamedCandidate(cms2)) {
-            const std::vector<std::unique_ptr<ast::Type>>* listArgs2 = nullptr;
-            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
-                    ce->callee.get()))
-                listArgs2 = &ma->typeArgs;
-            else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
-                         ce->callee.get()))
-                listArgs2 = &id->typeArgs;
-            else if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
-                         ce->callee.get()))
-                listArgs2 = &ncm->typeArgs;
+            const std::vector<std::unique_ptr<ast::Type>>* listArgs2 =
+                explicitCallTypeArgs(ce->callee.get());
             sema::MethodSymbol* survivor2 = nullptr;
             int survivors2 = 0;
             std::vector<const TypeSymbol*> work2{cms2->parent}, seen2;
@@ -15715,11 +15736,22 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // generic args (Array<U>). Without this, `Array<U>` recurses to U inside
         // Array's genericArgs, finds the method's own generic name, and bails —
         // even though the call's explicit type argument (<int>) already resolved U.
+        //
+        // fix #10114 (§14.5 / Appendix A.7, v0.361): the list is read for ALL
+        // THREE callee spellings, not the member access alone. The bare
+        // identifier (`Apply<int>(…)`) and the null-conditional member
+        // (`b?.Apply<int>(…)`) carry the same `GenericArgs?` slot
+        // (Appendix A.7) and §14.5 makes the list a property of the CALL, so
+        // both bind the callee's type parameters exactly as
+        // `Program.Apply<int>(…)` does. With the member-access-only read, the
+        // formal kept the unsubstituted `Array<U>` here, the
+        // `mentionsOwnGeneric` walk below bailed, and the lambda's parameter
+        // stayed untyped — so `y.Count` read 0 instead of 3, with no
+        // diagnostic.
         std::unordered_map<std::string_view, TypeRef*> methodSubst;
         {
-            std::vector<std::unique_ptr<ast::Type>>* callTypeArgs = nullptr;
-            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(ce->callee.get()))
-                callTypeArgs = const_cast<std::vector<std::unique_ptr<ast::Type>>*>(&ma->typeArgs);
+            const std::vector<std::unique_ptr<ast::Type>>* callTypeArgs =
+                explicitCallTypeArgs(ce->callee.get());
             if (callTypeArgs && !callTypeArgs->empty()) {
                 if (calleeMd2) {
                     // calleeMd2->genericParams is std::vector<GenericParam>
@@ -15873,15 +15905,13 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             if (!calleeMd2 || !calleeMs2 || calleeOwnGenericNames.empty())
                 return false;
             if (!methodSubst.empty() || calleeMs2->extensionDecl) return false;
-            // `methodSubst` reads a member-access callee only; an explicit
-            // list on the other two spellings is an explicit list too.
-            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
-                    ce->callee.get());
-                id && !id->typeArgs.empty())
-                return false;
-            if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
-                    ce->callee.get());
-                ncm && !ncm->typeArgs.empty())
+            // fix #10114 (§14.5, v0.361): an explicit type-argument list on
+            // ANY callee spelling forbids inference ("When a full explicit list
+            // is supplied, no inference runs"). `methodSubst` now reads all
+            // three spellings, and a list that resolved to no substitution is
+            // still an explicit list.
+            if (const auto* list2 = explicitCallTypeArgs(ce->callee.get());
+                list2 && !list2->empty())
                 return false;
             if (!calleeArityUnique2 && !isSoleNamedCandidate(calleeMs2))
                 return false;
