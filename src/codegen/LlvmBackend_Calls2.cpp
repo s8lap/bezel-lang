@@ -18811,7 +18811,32 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     hasLiteralArg = true;
                     break;
                 }
-            if (hasLiteralArg && !md->genericParams.empty()) {
+            // fix #10153 (§15.4 / §14.1, v0.361): the pre-pass ran only for a
+            // METHOD with its OWN type parameters (`!md->genericParams.empty()`),
+            // so a method of a GENERIC CLASS whose formal names the CLASS's own
+            // type parameter (`class Box<T> … method Set(v: T)`) got NO
+            // substitution at all: the RECEIVER's instantiation
+            // (`Box<Array<int>>` → `T = Array<int>`, §14.1) was never
+            // substituted into the formal's declared type, and
+            // `buildOrderedArgs` materialized the literal against the bare `T`
+            // — a collection with the WRONG element count, and NO diagnostic
+            // (§15.4: the literal HAS a target type here — "the parameter type
+            // of a method call" — and at this call the parameter's type is
+            // `Array<int>`).
+            //
+            // The pre-pass therefore also installs the RECEIVER's own (the
+            // owner class's) type-argument bindings. The two name sets stay
+            // DISJOINT (CLAUDE.md §6 — one map, one name): the method's own
+            // names skip the owner's (`calleeOwnerTypeParamNames`, the
+            // #4813/#4862 shadowing rule), and the owner's names skip the
+            // method's own — so a method that SHADOWS its class's type
+            // parameter keeps the pre-#4813 behaviour for that name (the shape
+            // #4862 tracks).
+            const std::vector<std::string_view> ownerParamNames =
+                ms->parent ? sema::genericParamNames(ms->parent)
+                           : std::vector<std::string_view>{};
+            if (hasLiteralArg &&
+                (!md->genericParams.empty() || !ownerParamNames.empty())) {
                 auto scratchSubst = genericSubst_;
                 auto scratchSema = genericSubstSemaTy_;
                 applyMethodGenericSubst(call, ms);
@@ -18821,6 +18846,93 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     auto it = genericSubstSemaTy_.find(gp.name);
                     if (it != genericSubstSemaTy_.end() && it->second)
                         calleeFormalSemaSubst_[gp.name] = it->second;
+                }
+                // fix #10153: the RECEIVER's own type-argument bindings.
+                //
+                // The receiver's STATIC type is the authority (§14.1: "An
+                // instantiation of a generic declaration is the constructed
+                // type or constructed member obtained by substituting type
+                // arguments for its type parameters"): at `b.Set([3, 4, 5])`
+                // with `b: Box<Array<int>>`, the receiver's type carries
+                // `T = Array<int>`, so the formal `v: T` HAS the type
+                // `Array<int>` at this call.
+                //
+                // A binding is installed ONLY when it is CONCRETE: an
+                // argument that is still an unbound type parameter (the call
+                // inside the class's own generic body) has no §15.4 target at
+                // this site — the literal must be materialized at the
+                // SPECIALIZATION's type, which this call site does not know —
+                // so that shape keeps its pre-existing behaviour rather than
+                // guessing (the same discipline #10135's class-constructor
+                // fix records).
+                const ast::Expr* recvTarget = nullptr;
+                if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                        call.callee.get()))
+                    recvTarget = ma->target.get();
+                else if (auto* nc = dynamic_cast<const ast::NullCondMemberExpr*>(
+                                       call.callee.get()))
+                    recvTarget = nc->target.get();
+                if (recvTarget && !ownerParamNames.empty() &&
+                    ms->parent) {
+                    const sema::TypeRef* recvTy = ctx_.exprType(*recvTarget);
+                    if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
+                        recvTy->declaration) {
+                        if (recvTy->declaration == ms->parent) {
+                            // The receiver's own class: its type arguments
+                            // ARE the owner's bindings.
+                            if (recvTy->genericArgs.size() ==
+                                ownerParamNames.size()) {
+                                for (std::size_t gi = 0;
+                                     gi < ownerParamNames.size(); ++gi) {
+                                    const sema::TypeRef* arg =
+                                        recvTy->genericArgs[gi];
+                                    if (!arg || isUnboundTemplateArg(arg))
+                                        continue;
+                                    // the method's own name shadows the
+                                    // owner's: one map, one name (above).
+                                    bool shadowed = false;
+                                    for (const auto& gp : md->genericParams)
+                                        if (gp.name == ownerParamNames[gi]) {
+                                            shadowed = true;
+                                            break;
+                                        }
+                                    if (shadowed) continue;
+                                    calleeFormalSemaSubst_[ownerParamNames[gi]] =
+                                        resolveTypeParamRef(arg);
+                                }
+                            }
+                        } else {
+                            // A DERIVED receiver: the owner's bindings come
+                            // from the base chain (`computeAncestorGenericSubst`
+                            // — the same authority the inherited-member paths
+                            // use). It REFUSES a binding it cannot prove
+                            // concrete, so nothing unbound is installed.
+                            std::unordered_map<std::string_view, llvm::Type*>
+                                ancSubst;
+                            std::unordered_map<std::string_view,
+                                               const sema::TypeRef*>
+                                ancSema;
+                            if (computeAncestorGenericSubst(
+                                    recvTy, ms->parent, ancSubst, ancSema)) {
+                                for (std::size_t gi = 0;
+                                     gi < ownerParamNames.size(); ++gi) {
+                                    auto it =
+                                        ancSema.find(ownerParamNames[gi]);
+                                    if (it == ancSema.end() || !it->second)
+                                        continue;
+                                    bool shadowed = false;
+                                    for (const auto& gp : md->genericParams)
+                                        if (gp.name == ownerParamNames[gi]) {
+                                            shadowed = true;
+                                            break;
+                                        }
+                                    if (shadowed) continue;
+                                    calleeFormalSemaSubst_[ownerParamNames[gi]] =
+                                        it->second;
+                                }
+                            }
+                        }
+                    }
                 }
                 genericSubst_ = std::move(scratchSubst);
                 genericSubstSemaTy_ = std::move(scratchSema);
