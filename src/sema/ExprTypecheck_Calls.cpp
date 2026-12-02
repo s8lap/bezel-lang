@@ -27152,7 +27152,22 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                         "is invariant (§14.2, §14.1, stdlib "
                                         "§2.2, §2.8)");
                                 } else {
-                                    ctx_.setExprType(&ce, argTy);
+                                    // fix #10171 (stdlib §2.2, spec §14.5,
+                                    // v0.361): `Min<T>(a: T, b: T): T` — the
+                                    // call's type is T. An explicit list
+                                    // BINDS T (§14.5), so
+                                    // `Math.Min<IFoo>(c0, c1)` is an `IFoo`
+                                    // even when both operands are `Node`; the
+                                    // operand type was used, and a member
+                                    // only `Node` declares was admitted on
+                                    // the result. `mathWitnessT` is the T the
+                                    // bound was judged at above (the written
+                                    // T, else the operand); the operands
+                                    // themselves keep their static type, so
+                                    // codegen's witness lookup is unchanged.
+                                    ctx_.setExprType(
+                                        &ce, const_cast<TypeRef*>(
+                                                 mathWitnessT(argTy)));
                                 }
                             }
                     }
