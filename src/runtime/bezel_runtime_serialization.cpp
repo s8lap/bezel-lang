@@ -884,6 +884,15 @@ void bz_binser_write_ref_tag(void* serp, int32_t tag_id) {
 // We track the nesting stack for the object/array depth counter.
 #define BZ_JDER_MAX_DEPTH 64
 
+// fix #9959 / stdlib §2.14, §2.15 (v0.361): the kinds of the OPEN JSON
+// containers — 1 = object, 2 = array — innermost last.  `HasMoreElements()` is
+// the end-of-container probe for the INNERMOST open container, so the probe
+// must know whether it is inside an object or inside an array.  The binder's
+// `in_object` flag cannot answer that (it is still true inside an array
+// nested in an object), hence this stack.
+#define BZ_JDER_CTR_OBJECT 1
+#define BZ_JDER_CTR_ARRAY  2
+
 struct bz_binder_t {
     // fix #8533 (§28.5, v0.357): the runtime type tag — word 0 is
     // bz_binder_vtable (see bz_binser_t).
@@ -968,6 +977,22 @@ struct bz_binder_t {
     int8_t   bin_value_pending;
     int64_t  bin_value_end;
     int64_t  bin_field_off;
+
+    // fix #9959 / stdlib §2.14, §2.15 (v0.361): the OPEN JSON containers'
+    // kinds (BZ_JDER_CTR_OBJECT / BZ_JDER_CTR_ARRAY), innermost last, and
+    // their number.  `HasMoreElements()` answers for the innermost open
+    // container, so it needs the kind; `json_depth` alone does not say
+    // whether the innermost one is an object or an array.
+    //
+    // Only the AGENT-opened containers are recorded: the skip path's nested
+    // containers are opened and closed inside `bz_jder_skip_value_impl`, so
+    // they are never the innermost OPEN one when the probe runs.
+    //
+    // BZ_JDER_MAX_DEPTH entries cover every depth the default MaxDepth (64)
+    // admits; deeper than that (MaxDepth = 0, "unlimited") the kind is
+    // unknown and the probe answers from the shape alone.
+    int32_t  json_ctr_depth;
+    int8_t   json_ctr_kind[BZ_JDER_MAX_DEPTH];
 };
 
 static int bz_binder_read_byte_impl(bz_binder_t* d, uint8_t* out) {
@@ -1123,7 +1148,8 @@ extern "C" void bz_decimal_parse_cstr(const char* s, bz_decimal_t* out,
 //   SkipValue → skip one JSON value (any type, including nested {}/[])
 //   EndObject → skip '}'
 //   BeginArray → skip '[', return -1
-//   HasMoreElements → peek: return 1 unless next non-ws char is ']'
+//   HasMoreElements → the end-of-container probe for the innermost open
+//     container: peek ']' for an array, '}' for an object (#9959)
 //   EndArray → skip ']'
 //   ReadInt/ReadUInt → parse JSON number as integer
 //   ReadFloat → parse JSON number as double
@@ -1135,6 +1161,34 @@ extern "C" void bz_decimal_parse_cstr(const char* s, bz_decimal_t* out,
 //
 // All read functions throw SerializationException on malformed input.
 // ---------------------------------------------------------------------------
+
+// fix #9959 / stdlib §2.14, §2.15 (v0.361): the open containers' kinds.
+// `HasMoreElements()` is the end-of-container probe for the INNERMOST open
+// container (object OR array), so the probe asks these helpers which kind the
+// innermost open container is.  An object is pushed by BeginObject and popped
+// by EndObject; an array by BeginArray / EndArray.  The skip path's nested
+// containers are opened and closed inside bz_jder_skip_value_impl, so they
+// never outlive the skip and are not recorded here.
+static void bz_jder_ctr_push(bz_binder_t* d, int8_t kind) {
+    if (d->json_ctr_depth < BZ_JDER_MAX_DEPTH) {
+        d->json_ctr_kind[d->json_ctr_depth] = kind;
+    }
+    ++d->json_ctr_depth;
+}
+
+static void bz_jder_ctr_pop(bz_binder_t* d) {
+    if (d->json_ctr_depth > 0) --d->json_ctr_depth;
+}
+
+// The innermost open container's kind: BZ_JDER_CTR_OBJECT / BZ_JDER_CTR_ARRAY,
+// 0 when no container is open, and -1 when the nesting is deeper than the
+// kind stack holds (MaxDepth = 0, "unlimited") — the caller then answers from
+// the shape alone.
+static int bz_jder_ctr_innermost(const bz_binder_t* d) {
+    if (d->json_ctr_depth <= 0) return 0;
+    if (d->json_ctr_depth > BZ_JDER_MAX_DEPTH) return -1;
+    return d->json_ctr_kind[d->json_ctr_depth - 1];
+}
 
 // Skip whitespace; track newlines for line/column position (#688).
 static void bz_jder_skip_ws(bz_binder_t* d) {
@@ -2405,6 +2459,7 @@ int32_t bz_binder_begin_object(void* derp) {
             d->json_obj_preread = 0;  // already cleared (we return n directly)
             // fix #8129: the object is open; fix #9508: MaxDepth guard.
             if (!bz_jder_enter_container(d)) return -1;
+            bz_jder_ctr_push(d, BZ_JDER_CTR_OBJECT);  // fix #9959
         } else {
             ++d->bin_depth;           // #2349: the object is open
         }
@@ -2425,6 +2480,7 @@ int32_t bz_binder_begin_object(void* derp) {
             d->in_object = true;
             // fix #8129: the object is open; fix #9508: MaxDepth guard.
             if (!bz_jder_enter_container(d)) return -1;
+            bz_jder_ctr_push(d, BZ_JDER_CTR_OBJECT);  // fix #9959
             int32_t cnt = bz_jder_count_object_fields(d);
             return cnt;
         }
@@ -2441,6 +2497,7 @@ int32_t bz_binder_begin_object(void* derp) {
         if (!bz_jder_enter_container(d)) return -1;
         ++d->pos;  // skip '{'
         d->in_object = true;            // fix #8129: the object is open
+        bz_jder_ctr_push(d, BZ_JDER_CTR_OBJECT);  // fix #9959
         int32_t cnt = bz_jder_count_object_fields(d);
         return cnt;
     }
@@ -2512,9 +2569,28 @@ void* bz_binder_read_field_name(void* derp) {
             ++d->pos;
             bz_jder_skip_ws(d);
         }
-        // Check for end-of-object (should not happen if we pre-counted correctly).
-        if (d->pos >= d->len || d->data[d->pos] == '}') {
-            return nullptr;  // null → truncated-input path in synthesized deserializer
+        // fix #9959 / stdlib §2.14, §2.15 (v0.361): the closing '}' is the
+        // OBJECT'S END, not a truncated name.  §2.14 declares
+        // `method ReadFieldName(): string;` — a non-nullable string — so a
+        // read past the last member raises a SerializationException that
+        // names the construct ("the object ended; check HasMoreElements()
+        // before ReadFieldName()") instead of handing the caller a null it
+        // cannot represent (a null string is a SEGV in the caller's hands).
+        // The synthesized path is unaffected: its loop is COUNTED (the JSON
+        // field count is pre-scanned by bz_jder_count_object_fields), so it
+        // never asks for a name the object does not have.
+        if (d->pos < d->len && d->data[d->pos] == '}') {
+            bz_ser_throw_at_json(
+                "The JSON object ended; check HasMoreElements() before ReadFieldName() (§2.15)",
+                d);
+            return nullptr;
+        }
+        // Truncated input: the name cannot be read either (the input ended
+        // before the object did).  §2.15: "Malformed input ... raises
+        // SerializationException".
+        if (d->pos >= d->len) {
+            bz_ser_throw_at_json("Unexpected end of JSON input (§2.15)", d);
+            return nullptr;
         }
         // fix #8129 / stdlib §2.15: a member name may only appear where RFC
         // 8259's object grammar allows one — right after '{' (the first
@@ -2623,6 +2699,7 @@ void bz_binder_end_object(void* derp) {
                 bz_ser_throw_at_json("Trailing comma in JSON object (§2.15)", d);
                 d->in_object = false;
                 if (d->json_depth > 0) --d->json_depth;
+                bz_jder_ctr_pop(d);  // fix #9959
                 return;
             }
             ++d->pos;  // skip trailing comma
@@ -2632,6 +2709,7 @@ void bz_binder_end_object(void* derp) {
             ++d->pos;
             d->in_object = false;
             if (d->json_depth > 0) --d->json_depth;
+            bz_jder_ctr_pop(d);  // fix #9959
             bz_binder_root_closed(d, d->json_depth);  // #2349
             return;
         }
@@ -2650,6 +2728,7 @@ void bz_binder_end_object(void* derp) {
         }
         d->in_object = false;
         if (d->json_depth > 0) --d->json_depth;
+        bz_jder_ctr_pop(d);  // fix #9959
         return;
     }
     d->in_object = false;
@@ -2669,6 +2748,7 @@ int32_t bz_binder_begin_array(void* derp) {
         if (!bz_jder_expect_char(d, '[')) return -1;
         // fix #8129: the array is open; fix #9508: MaxDepth guard.
         if (!bz_jder_enter_container(d)) return -1;
+        bz_jder_ctr_push(d, BZ_JDER_CTR_ARRAY);  // fix #9959
         return -1;  // count unknown
     }
     uint32_t cnt = 0;
@@ -2680,9 +2760,50 @@ int32_t bz_binder_begin_array(void* derp) {
 int8_t bz_binder_has_more_elements(void* derp) {
     auto* d = static_cast<bz_binder_t*>(derp);
     if (d->kind >= 1) {
-        // §2.15: HasMoreElements — peek for ']'.
+        // fix #9959 / stdlib §2.14, §2.15 (v0.361): `HasMoreElements()` is the
+        // end-of-container probe for the INNERMOST open container — an object
+        // OR an array — in every format.  In JSON it answers at the closing
+        // '}' of an object exactly as it answers at the closing ']' of an
+        // array: inside an object it is true while a member's NAME follows and
+        // false at the object's end.
+        //
+        // It used to peek for ']' only, so inside an object it answered true
+        // unconditionally — even for "{}" — and a hand-written object reader
+        // (stdlib §2.14's IDeserializer surface: "while d.HasMoreElements()
+        // do var name := d.ReadFieldName() ... end") could not be written at
+        // all: the loop never ended and the name read at the closing '}'
+        // handed the caller a null.
         bz_jder_skip_ws(d);
-        if (d->pos >= d->len || d->data[d->pos] == ']') return 0;
+        if (d->pos >= d->len) return 0;
+        const uint8_t c = d->data[d->pos];
+        const int kind = bz_jder_ctr_innermost(d);
+        if (kind == BZ_JDER_CTR_OBJECT) {
+            // The object has ended: its closing '}'.
+            if (c == '}') return 0;
+            // A ',' directly before the '}' is the object's TRAILING comma:
+            // the object has no more members.  The comma itself belongs to the
+            // object — EndObject consumes it under JsonOptions.
+            // AllowTrailingCommas and reports it otherwise — so it is NOT
+            // consumed here; only looked past.
+            if (c == ',') {
+                const int64_t saved = d->pos;
+                ++d->pos;
+                bz_jder_skip_ws(d);
+                const uint8_t closer = (d->pos < d->len) ? d->data[d->pos] : 0;
+                d->pos = saved;
+                if (closer == '}') return 0;
+            }
+            return 1;
+        }
+        if (kind == BZ_JDER_CTR_ARRAY || kind == 0) {
+            // The array has ended: its closing ']'.  (The array's probe is
+            // the one this file has always had; nothing here changes it.)
+            if (c == ']') return 0;
+            return 1;
+        }
+        // The nesting is deeper than the kind stack holds (MaxDepth = 0,
+        // "unlimited"): answer from the shape alone.
+        if (c == ']' || c == '}') return 0;
         return 1;
     }
     // Count-prefixed format: caller drives the loop; this is a placeholder.
@@ -2710,6 +2831,7 @@ void bz_binder_end_array(void* derp) {
         }
         if (d->pos < d->len && d->data[d->pos] == ']') ++d->pos;
         if (d->json_depth > 0) --d->json_depth;   // fix #8129: the array is closed
+        bz_jder_ctr_pop(d);  // fix #9959
         bz_binder_root_closed(d, d->json_depth);  // #2349
         return;
     }
