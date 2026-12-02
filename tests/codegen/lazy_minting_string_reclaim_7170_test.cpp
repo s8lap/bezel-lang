@@ -211,6 +211,17 @@ BEZEL_TEST(lazy_minting_string_reclaim_7170,
 // a disposer body's other temporaries already take, so the oracle is ASan
 // with LSan off (runAotCheckedLenient): 200 passes, with each element printed
 // so that a read through a freed string is caught.
+//
+// fix #10141 (§28.3 K8.1, §28.9, stdlib §5, v0.361): the disposer body IS a
+// scope, so the K8 deferral is available there too, and the STRAND — which
+// kept every minted element alive by giving each one a reference that was
+// never released, one leaked reference per element of the snapshot — is gone.
+// The rows below therefore run under the LEAK-ARMED oracle (runAotChecked):
+// a leak now fails the row instead of passing it silently.
+//
+// (The rows' EXPECTATIONS are unchanged: the same 200 lines, the same
+// programs. Only the oracle changed — from "ASan, leaks tolerated" to "ASan
+// AND LeakSanitizer".)
 namespace {
 
 std::string destructorProg(const std::string& dtorBody) {
@@ -234,9 +245,40 @@ std::string destructorProg(const std::string& dtorBody) {
            "end P;";
 }
 
+// fix #10141 (§28.9, v0.361): the THREE-element twin of the program above
+// (the issue's own p26_destructor_mint_first_3.bzl repro). The snapshot holds
+// three minted elements and the terminal hands ONE of them out, so this pins
+// that the whole POOL is released — a fix that kept only the returned element
+// alive would still leak the other two.
+std::string destructorProg3(const std::string& dtorBody) {
+    return "module M; import System.Collections.Linq; "
+           "public class Holder "
+           "  private _ws: Array<string>; "
+           "  public constructor(ws: Array<string>) _ws := ws; end constructor; "
+           "  destructor " + dtorBody + " end destructor; "
+           "end Holder; "
+           "public class P "
+           "  public static method Once(k: int): int "
+           "    using var ws: Array<string> := [\"a\" + k.ToString(), \"bb\" + k.ToString(), "
+           "\"ccc\" + k.ToString()]; "
+           "    using var h := new Holder(ws); "
+           "    return 1; "
+           "  end Once; "
+           "  public static method Main(): int "
+           "    var r: int := 0; "
+           "    for var k in 1 .. 200 do r := Once(k); end for; "
+           "    return r; "
+           "  end Main; "
+           "end P;";
+}
+
 // Stdout of a run that finished with exit 1 and no ASan error, else a marker.
-std::string lenientStdout(const std::string& src) {
-    auto r = bezel::test::runAotCheckedLenient(src);
+// fix #10141 (§28.9, v0.361): the oracle is now the LEAK-ARMED one
+// (runAotChecked), so a leaked reference fails the row: the run does not
+// finish with the program's own exit code and the harness reports no ASan
+// error, and the row reads "<did not run clean>".
+std::string checkedStdout(const std::string& src) {
+    auto r = bezel::test::runAotChecked(src);
     if (!r.ran || r.exitCode != 1) return "<did not run clean>";
     return r.stdoutText;
 }
@@ -253,7 +295,7 @@ std::string expectedLines(F line) {
 BEZEL_TEST(lazy_minting_string_reclaim_7170,
            destructor_select_last_minting_no_uaf_spec_28_9) {
     BEZEL_EXPECT_EQ(
-        lenientStdout(destructorProg(
+        checkedStdout(destructorProg(
             "var d := _ws.Select(lambda(s) => s + \"D\").Last(); "
             "Console.WriteLine(d);")),
         expectedLines([](const std::string& k) { return "bb" + k + "D"; }));
@@ -262,10 +304,30 @@ BEZEL_TEST(lazy_minting_string_reclaim_7170,
 BEZEL_TEST(lazy_minting_string_reclaim_7170,
            destructor_zip_first_and_elementat_argument_no_uaf_spec_28_9) {
     BEZEL_EXPECT_EQ(
-        lenientStdout(destructorProg(
+        checkedStdout(destructorProg(
             "var z := _ws.Zip(_ws, lambda(a, b) => a + b).First(); "
             "Console.WriteLine(z + \"|\" + _ws.Select(lambda(s) => s + \"W\").ElementAt(1));")),
         expectedLines([](const std::string& k) {
             return "a" + k + "a" + k + "|bb" + k + "W";
         }));
+}
+
+// fix #10141 (§28.3 K8.1, §28.9, stdlib §5, v0.361): the issue's own
+// THREE-element repro (p26_destructor_mint_first_3.bzl). The snapshot holds
+// three minted elements and the terminal hands ONE of them out, so this row
+// pins that the whole POOL is released — the fix must not merely keep the
+// returned element alive (which would leave the other two leaked).
+//
+// MEASURED on the base (r30-c1 @ 4bfebc142, `bezelc --sanitize=address`,
+// `ASAN_OPTIONS=detect_leaks=1`, 200 passes): 23076 B / 1200 allocations —
+// three leaked references per pass, one per element of the snapshot.
+//
+// The element is PRINTED, so a read through a freed string is caught too.
+BEZEL_TEST(lazy_minting_string_reclaim_7170,
+           destructor_select_first_three_elements_pool_released_spec_28_9_10141) {
+    BEZEL_EXPECT_EQ(
+        checkedStdout(destructorProg3(
+            "var d := _ws.Select(lambda(s) => s + \"D\").First(); "
+            "Console.WriteLine(d);")),
+        expectedLines([](const std::string& k) { return "a" + k + "D"; }));
 }

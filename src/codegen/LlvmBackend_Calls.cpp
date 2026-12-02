@@ -4755,10 +4755,23 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         if (!dictEntryStrKey && !isStringRecvTerm && elemRef &&
             isStringTypeRef(resolveTypeParamRef(elemRef))) {
             const sema::TypeRef* callTy = ctx_.exprType(call);
+            // fix #10141 (§28.3 K8.1, §28.9, stdlib §5, v0.361): a
+            // DESTRUCTOR BODY is a scope like any other, so the deferral is
+            // available there too. The #7170 fix excluded it (the fix-forward
+            // a90dc973e then STRANDED the whole pool — bz_array_strand_
+            // coowned_strings — which kept every minted element alive and
+            // leaked one reference per element, n per terminal call). The
+            // exclusion was not needed: the disposer body's statements are
+            // lowered through the same faces, so the K8 boundary hold
+            // (K8BoundaryHold, fix #9851 / #9864) and the K8 flush
+            // (flushK8RecvTemps) fire exactly as they do in a method body —
+            // AFTER the consumer's own retain, so the element is still alive
+            // when the consumer takes it, and the snapshot's two references
+            // per element (the drain's co-own and the retain_strings one)
+            // are given back together at the boundary.
             if (callTy && callTy->kind == sema::TypeRef::Kind::Primitive &&
                 callTy->primitive == sema::PrimitiveType::String &&
-                !disposeStack_.empty() && !emittingDisposerBody_ &&
-                currentFn_) {
+                !disposeStack_.empty() && currentFn_) {
                 llvm::AllocaInst* slot = entryAllocaNullPtr();
                 if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
                 // The `Array<string>` slot pair: a reference per element,
@@ -4783,14 +4796,19 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             } else if (callTy &&
                        callTy->kind == sema::TypeRef::Kind::Primitive &&
                        callTy->primitive == sema::PrimitiveType::String) {
-                // No K8 boundary to defer to: a destructor body
-                // (emittingDisposerBody_) or no enclosing scope. The
+                // No scope to defer to (no enclosing scope at all): the
                 // snapshot is freed below, BEFORE the consumer takes the
                 // element, so a co-owned element is given a stranded
                 // reference instead of dangling (the safe direction, as the
                 // other disposer-body temporaries take). This was a
                 // heap-use-after-free in `destructor var d :=
                 // _ws.Select(lambda(s) => s + "D").Last();`.
+                //
+                // fix #10141 (§28.9, v0.361): the DESTRUCTOR BODY no longer
+                // lands here (it is a scope, and the deferral above now
+                // applies to it), so the strand — which kept ALREADY MINTED
+                // elements alive by giving each one a reference that is never
+                // released — is reachable only where there is no scope at all.
                 builder_.CreateCall(
                     declareC("bz_array_strand_coowned_strings",
                              llvm::Type::getVoidTy(llvm_), {ptrTy()}),
