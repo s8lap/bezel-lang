@@ -13130,9 +13130,25 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 // for a static method (no receiver target).
                 if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                         ce.callee.get())) {
-                    if (ma->target && ms->parent)
+                    if (ma->target && ms->parent) {
                         rt = substituteMemberType(rt, ma->target.get(),
                                                   ms->parent);
+                        // fix #10097 (§14.2, v0.361): a BARE type-parameter
+                        // receiver (`e: E`, `where E: IB<int>`) has no
+                        // generic args for `substituteMemberType` to read,
+                        // so the result kept the interface's own `U`.
+                        // §14.2: "Inside the generic body, T's surface
+                        // includes IFoo's members" — at the bound's own
+                        // arguments, along the bound's extends chain. Apply
+                        // the SAME map the formals get
+                        // (`constraintReceiverSubst`, as
+                        // `formalTypeAtReceiver` does) to the result.
+                        auto bcs = constraintReceiverSubst(ma->target.get(),
+                                                           ms->parent);
+                        for (Symbol* gp : ms->genericParams)
+                            if (gp) bcs.erase(gp->name);
+                        if (!bcs.empty()) rt = substituteReturnType(rt, bcs);
+                    }
                     // §26.5 (#714): generic extension method — substitute the
                     // return type using the free-var binding inferred at the
                     // member-access site (e.g. T→int for `xs.FirstOr(0)` where
@@ -13164,9 +13180,18 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // early-out, so non-generic receivers are unaffected —
                     // same fail-safe as the parameter-side fix at the bottom
                     // of `checkCallArity` (~L13595).
-                    if (ncm->target && ms->parent)
+                    if (ncm->target && ms->parent) {
                         rt = substituteNullCondMemberType(
                             rt, ncm->target.get(), ncm->member, ms->parent);
+                        // fix #10097 (§7.5 rule 2, §14.2, v0.361): the `?.`
+                        // spelling's result gets the bound's arguments at a
+                        // bare type-parameter receiver, as the `.` arm.
+                        auto bcs = constraintReceiverSubst(ncm->target.get(),
+                                                           ms->parent);
+                        for (Symbol* gp : ms->genericParams)
+                            if (gp) bcs.erase(gp->name);
+                        if (!bcs.empty()) rt = substituteReturnType(rt, bcs);
+                    }
                 } else if (dynamic_cast<const ast::IdentifierExpr*>(
                                ce.callee.get()) &&
                            ms->parent && !ms->parent->genericParams.empty()) {
@@ -14544,10 +14569,19 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                               ast::NullCondMemberExpr*>(
                                                   ce.callee.get()))
                         recvTarget = iNcm->target.get();
-                    if (recvTarget)
+                    if (recvTarget) {
                         callTy = substituteMemberType(callTy, recvTarget,
                                                      ms->parent);
-                    else if (dynamic_cast<const ast::IdentifierExpr*>(
+                        // fix #10097 (§14.2, v0.361): the bound's arguments
+                        // at a bare type-parameter receiver, as the local
+                        // arm.
+                        auto bcs =
+                            constraintReceiverSubst(recvTarget, ms->parent);
+                        for (Symbol* gp : ms->genericParams)
+                            if (gp) bcs.erase(gp->name);
+                        if (!bcs.empty())
+                            callTy = substituteReturnType(callTy, bcs);
+                    } else if (dynamic_cast<const ast::IdentifierExpr*>(
                                  ce.callee.get()))
                         // fix #6996 (§14.1, v0.340): bare callee = implicit
                         // `this` (null target), as the local arm.
