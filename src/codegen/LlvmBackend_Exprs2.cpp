@@ -1368,6 +1368,16 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     } assignRhsSlot{expectedFunctionType_, expectedFunctionType_};
     if (assignRhsLambda_ == &lam && assignRhsLambdaFnTy_)
         expectedFunctionType_ = assignRhsLambdaFnTy_;
+    // fix #10129 (§27.3 *Admission at a target-typed non-call position*, §5.1,
+    // §8.6, v0.361): is THIS literal at a target-typed position, so that its
+    // body converts to the target's return slot? The direct positions name
+    // the literal (`targetSlotLambda_` — a typed local's or field's
+    // initializer, a `return` against a declared function-typed return, an
+    // arrow body, and — fix #10129 — the NESTED literal at the enclosing
+    // lambda's return slot). Read HERE, before the #731 descent below
+    // replaces the expected type for the BODY, so the answer is about THIS
+    // literal's own slot.
+    const bool lambdaAtTargetSlot = targetSlotLambda_ == &lam;
     const std::vector<sema::Symbol*>* paramSyms = ctx_.lambdaParams(&lam);
     // fix #4813 (§14.1 / §14.5, v0.307): snapshot the hint map BEFORE this
     // lambda's own parameter hints are set below, so the restore on exit drops
@@ -1869,8 +1879,18 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // (`boxForTarget`, below and in the ReturnStmt arm). A reference-typed body
     // keeps its own pointer representation (a class converts by reference
     // conversion, no representation change), so it is left alone.
+    //
+    // fix #10129 (§27.3 *Admission at a target-typed non-call position*, §5.1,
+    // §8.6, v0.361): the arm reads `lambdaAtTargetSlot` — the literal is at a
+    // target-typed position — instead of "the literal the direct positions
+    // name". A NESTED literal is at a target-typed position too: it is the
+    // ENCLOSING lambda's body, so it stands at the enclosing lambda's return
+    // slot, and §27.3 types its body against that slot like any other. The
+    // direct positions' marker never named it, so a nested literal kept the
+    // BODY's representation while every caller of the `() -> IShow` value read
+    // the slot's (`ptr`) — SEGV on the first call through it.
     if (!lam.retType && retSemaTy && expectedRetSema && retSemaTy != expectedRetSema &&
-        targetSlotLambda_ == &lam && isObjectOrInterfaceTarget(expectedRetSema) &&
+        lambdaAtTargetSlot && isObjectOrInterfaceTarget(expectedRetSema) &&
         !retTy->isPointerTy() && !retTy->isVoidTy()) {
         retSemaTy = expectedRetSema;
         retTy = lowerTypeRef(retSemaTy);
@@ -2097,10 +2117,28 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // block body infers from its own `return e;` expressions — never from a
     // target that belongs to another lambda.
     const sema::TypeRef* savedExpectedFT = expectedFunctionType_;
+    // fix #10129 (§27.3 *Admission at a target-typed non-call position*, §5.1,
+    // §8.6, v0.361): the descent hands the ENCLOSING lambda's return slot down
+    // to the literal that stands at it — the ENCLOSING lambda's own body, when
+    // that body IS a lambda literal. The nested literal is at that
+    // target-typed position, so its body converts to the slot (§27.3: "the
+    // body is typed, and its inferred return type must equal the target's
+    // return slot or implicitly convert to it (§5.1)"), and a record body at
+    // an interface slot is boxed (§8.6). Mark the literal, so `lowerLambda`
+    // takes the SLOT's representation for it and boxes its body; the direct
+    // positions' marker never named a nested literal, so the closure kept the
+    // BODY's representation while every caller read the slot's — SEGV on the
+    // first call through it (#10129).
+    const ast::LambdaExpr* savedTargetSlotLambda = targetSlotLambda_;
     if (expectedFunctionType_ && expectedFunctionType_->funcReturn &&
-        expectedFunctionType_->funcReturn->kind == sema::TypeRef::Kind::Function)
+        expectedFunctionType_->funcReturn->kind == sema::TypeRef::Kind::Function) {
         expectedFunctionType_ = expectedFunctionType_->funcReturn;
-    else
+        if (lam.exprBody) {
+            if (const auto* innerLam =
+                    dynamic_cast<const ast::LambdaExpr*>(lam.exprBody.get()))
+                targetSlotLambda_ = innerLam;
+        }
+    } else
         expectedFunctionType_ = nullptr;
     llvm::Function* savedFn = currentFn_;
     llvm::Value* savedThis = currentThis_;
@@ -5634,7 +5672,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         retRcSemaTy = minted;
     // fix #9622: the lambda literal at a target-typed slot whose return slot is
     // `Object` / an interface boxes a value-typed body (§8.6).
-    const bool boxBodyToSlot = targetSlotLambda_ == &lam && retSemaTy &&
+    // fix #10129 (§27.3, §5.1, §8.6, v0.361): the position is `lambdaAtTargetSlot`
+    // — a NESTED literal stands at the ENCLOSING lambda's return slot, so it is
+    // at a target-typed position too, and its body converts to that slot.
+    const bool boxBodyToSlot = lambdaAtTargetSlot && retSemaTy &&
                                isObjectOrInterfaceTarget(retSemaTy);
     const bool savedLambdaBoxToSlot = currentLambdaBoxToSlot_;
     currentLambdaBoxToSlot_ = boxBodyToSlot;
@@ -7132,6 +7173,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
 
     // --- Restore emitter state ---
     expectedFunctionType_ = savedExpectedFT;  // #731
+    targetSlotLambda_ = savedTargetSlotLambda;  // fix #10129
     // fix #2817: restore the enclosing body's string-refcount state (see the
     // save above). Covers BOTH branches — the sync pin just above and the resume
     // pin emitAsyncLambda performs.

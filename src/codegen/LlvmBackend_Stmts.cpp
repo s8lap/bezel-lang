@@ -3924,12 +3924,30 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         if (rs->value) {
             if (const auto* retLam = dynamic_cast<const ast::LambdaExpr*>(
                     rs->value.get())) {
-                if (const ast::Type* rn = returnReprTypeNode())
+                if (const ast::Type* rn = returnReprTypeNode()) {
                     if (const sema::TypeRef* rt = ctx_.resolvedType(*rn);
                         rt && rt->kind == sema::TypeRef::Kind::Function) {
                         expectedFunctionType_ = rt;
                         targetSlotLambda_ = retLam;
                     }
+                } else if (expectedFunctionType_ &&
+                           expectedFunctionType_->kind ==
+                               sema::TypeRef::Kind::Function) {
+                    // fix #10129 (§27.3 *Admission at a target-typed
+                    // non-call position*, §5.1, §8.6, v0.361): inside a LAMBDA
+                    // body the declared return type node is absent (#2515), so
+                    // the arm above cannot fire; but the lambda's OWN return
+                    // slot — the expected function type `lowerLambda`'s
+                    // descent hands down — is the slot this `return
+                    // <literal>;` hands its value to, so the literal is at a
+                    // target-typed position and its body converts to the slot
+                    // (§27.3, §5.1) — a record body at an interface slot is
+                    // boxed (§8.6). The direct positions' marker never named
+                    // it, so the closure kept the BODY's representation while
+                    // every caller read the slot's — SEGV on the first call
+                    // through it.
+                    targetSlotLambda_ = retLam;
+                }
             }
         }
         // The return value is evaluated first, then in-scope `using
