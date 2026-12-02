@@ -22,6 +22,7 @@
 
 #include "ast/Node.hpp"
 #include "common/OwnershipFacts.hpp"  // §35.12 (#2045): classifyChoiceType
+#include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element check — #9238
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
@@ -100,6 +101,28 @@ bool isDeclarationlessBuiltinReferenceType(const TypeRef* rt) {
     if (rt->headName() == "Type") return false;
     // Every other declaration-less builtin is a CLASS or an INTERFACE.
     return true;
+}
+
+// fix #10115 (stdlib §4.19 / spec §30.14, v0.361): does the TypeRef name the
+// BUILT-IN `FrozenArray<T>` — and not a USER-declared `class FrozenArray<T>`
+// (§2.2: a user declaration wins the bare name)?
+//
+// The built-in reaches a program in TWO shapes (#1463): the DECLARATION-LESS
+// Named ref (a TYPE position — an annotation, a field, a parameter, a type
+// argument) and the synthetic `builtinClassSym("FrozenArray")` (the RESULT of
+// `FrozenArray<T>.From(…)`, which carries no astNode). One predicate covers
+// both, so the two spellings of one type cannot give different sendability
+// answers.
+bool isBuiltinFrozenArray(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    // A type PARAMETER that happens to be named `FrozenArray` is not the
+    // built-in (§2.2: a declaration wins the bare name).
+    if (rt->isResolvedTypeParam()) return false;
+    if (rt->declaration) {
+        if (isUserDeclaredTypeSym(rt->declaration)) return false;  // a user type
+        return rt->declaration->name == "FrozenArray";
+    }
+    return rt->headName() == "FrozenArray";
 }
 
 // ── §30.14 rule 2 storage enumeration: ONE walk, both sources ─────────────
@@ -328,6 +351,50 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
 
     // Named types:
     if (rt->kind == TypeRef::Kind::Named) {
+        // stdlib §4.19 (v0.361): `FrozenArray<T>` is sendable.
+        //
+        // stdlib §4.19, verbatim: "`FrozenArray<T>` is sendable, and it is a
+        // member of the §28.13 `Shared`-payload synchronized set — the set's
+        // first member admitted by **deep immutability** rather than
+        // synchronization machinery (the ruling below) — so
+        // `Shared<FrozenArray<T>>` is sendable: clone one handle per worker
+        // domain, move the clones, and N domains read one buffer with zero
+        // bytes copied."
+        //
+        // spec §30.14, verbatim: "**Compiler-known standard-library types**
+        // take their sendability from the sendability statement in their own
+        // stdlib section, the single normative carrier of each such type's
+        // classification (stdlib §1 *Sendability statements*); this section
+        // states the forms, not the memberships."
+        //
+        // The ELEMENT type decides it: §4.19 restricts the element type "to
+        // **sendable value types and `string`**" — a compiler-intrinsic
+        // restriction, checked at instantiation per §3.6 rule 2 (#9238) — and
+        // the element's admissibility under that very check IS §4.19's
+        // element condition. An element the check refuses cannot appear in a
+        // `FrozenArray<T>` at all (the instantiation is refused), and an
+        // element it admits makes the whole buffer sendable.
+        //
+        // An element whose OWN sendability is still UNDECIDED — a bare type
+        // parameter, a generic record (§30.14's record branch reads a generic
+        // record's fields unsubstituted, #9982), a stdlib value record
+        // (#10002) — leaves the buffer's verdict undecided too: the #9238
+        // verdict answers "Undecided" for those, and this arm gives no answer
+        // where the element check gives none. The open owner questions keep
+        // their answers.
+        //
+        // This arm sits BEFORE the stdlib-override block below because the
+        // built-in reaches a program in TWO shapes (#1463): the
+        // DECLARATION-LESS Named ref (a type position) and the synthetic
+        // `builtinClassSym` (the result of `FrozenArray<T>.From(…)`). One
+        // predicate, both shapes — the two spellings of one type cannot
+        // disagree.
+        if (isBuiltinFrozenArray(rt)) {
+            if (rt->genericArgs.empty() || !rt->genericArgs[0]) return false;
+            return frozenArrayElementVerdict(rt->genericArgs[0], ctx) ==
+                   FrozenArrayElement::Eligible;
+        }
+
         // --- Stdlib-specific overrides (§30.14 stdlib table) ---
         std::string_view bname = builtinTypeName(rt);
         if (!bname.empty()) {
@@ -372,6 +439,16 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 if (rt->genericArgs.empty() || !rt->genericArgs[0])
                     return false;
                 const TypeRef* T = rt->genericArgs[0];
+                // stdlib §4.19 (v0.361): "`FrozenArray<T>` is sendable, and it
+                // is a member of the §28.13 `Shared`-payload synchronized set
+                // — the set's first member admitted by deep immutability
+                // rather than synchronization machinery — so
+                // `Shared<FrozenArray<T>>` is sendable". §28.13 asks for the
+                // payload to be sendable too, so the payload's own §4.19
+                // answer (the `FrozenArray` arm above) is read here — and the
+                // payload's element condition with it.
+                if (isBuiltinFrozenArray(T))
+                    return isSendableType(T, ctx, inProgress);
                 // T must be in the compiler-known internally-synchronized set.
                 std::string_view tname = builtinTypeName(T);
                 if (tname == "Mutex")           return true;
@@ -782,6 +859,20 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                         if (!isOwned) return false;
                         return isSendableType(ft, ctx, inProgress);
                     }
+                    // fix #10115 (stdlib §4.19 / §30.14 rule 3, v0.361): a
+                    // NON-`owned` `FrozenArray<T>`-typed field is a
+                    // back-reference — a borrow of an object the origin
+                    // domain owns — so the class is not transfer-closed
+                    // ("no non-`owned` class-typed fields other than
+                    // `Type`-typed ones"). A BUILT-IN class carries no
+                    // `TypeSymbol` in a type position, so the class test
+                    // above — which reads the `TypeSymbol` — cannot see it:
+                    // the NAME decides. (The general form of this test is
+                    // #10040's fix.) An `owned` `FrozenArray<T>` field is an
+                    // ownership TRANSFER of a sendable class type and is
+                    // admitted by rule 2 — the arm above answers for it.
+                    if (!isOwned && isBuiltinFrozenArray(ft))
+                        return false;
                     return isSendableType(ft, ctx, inProgress);
                 };
 
