@@ -42,6 +42,7 @@ s1_6_0005	pass
 s1_6_0006	pass	
 s1_6_0007	pass	
 s1_6_0008	pass	
+s1_6_9900	pass	
 s2_1_0001	pass	
 s2_2_0001	pass	
 s2_2_0002	fail	divergence
@@ -1025,6 +1026,7 @@ s9_8_0008	pass
 s9_8_9103	pass	
 s9_8_9104	pass	
 s9_8_9105	pass	
+s9_8_9106	pass	
 s9_9_0001	pass	
 s9_9_0002	pass	
 s9_9_0003	pass	
@@ -1581,6 +1583,13 @@ s14_2_9966	pass
 s14_2_9967	pass	
 s14_2_9968	pass	
 s14_2_9969	pass	
+s14_2_9970	pass	
+s14_2_9971	pass	
+s14_2_9972	pass	
+s14_2_9973	pass	
+s14_2_9974	pass	
+s14_2_9975	pass	
+s14_2_9976	pass	
 s14_2_9980	pass	
 s14_2_9981	pass	
 s14_2_9982	pass	
@@ -4851,6 +4860,8 @@ l2_15_0003	pass
 l2_15_0004	pass	
 l2_15_0005	pass	
 l2_15_0039	pass	
+l2_15_9902	pass	
+l2_15_9903	pass	
 l2_15_9980	pass	
 l2_15_9981	pass	
 l2_15_9982	pass	
