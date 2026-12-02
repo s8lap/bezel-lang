@@ -26864,6 +26864,87 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             if (t->nullable) s += '?';
                             return s;
                         };
+                        // fix #10070 (spec §14.5 *Agreement*, stdlib §2.2,
+                        // v0.361): the CLASS / RECORD / ENUM / INTERFACE
+                        // family's agreement scan — the twin of the
+                        // primitive (#6909), time-value and `Guid` (#7935)
+                        // scans above. §14.5: "All bindings a type parameter
+                        // receives … must be the same type … The compiler
+                        // computes no common supertype and no widened join —
+                        // `Pick(dog, animal)` is an error", and a constant
+                        // contributes its own static type. The arm below
+                        // reads `ce.args[0]` only, so `Math.Min(x, 3)` over
+                        // a class `x` reached codegen as `CompareTo(ptr,
+                        // i32)` (an IR-verifier abort) and the mirror
+                        // `Math.Min(3, x)` took the numeric path for the head
+                        // and silently emitted nothing. With no explicit list
+                        // every operand is scanned whenever ONE of them is of
+                        // this family; a bare `null` contributes no binding
+                        // (§14.5 phase 1) and nullability is §14.2's question
+                        // (the arm below), so operands are compared on their
+                        // non-nullable form.
+                        if (!timeProbe && !guidProbe && ma->typeArgs.empty()) {
+                            auto userFamily = [](const TypeRef* t) {
+                                if (!t || t->kind != TypeRef::Kind::Named ||
+                                    !t->declaration)
+                                    return false;
+                                const auto k = t->declaration->kind;
+                                return k == ast::TypeDeclKind::Class ||
+                                       k == ast::TypeDeclKind::Record ||
+                                       k == ast::TypeDeclKind::Enum ||
+                                       k == ast::TypeDeclKind::Interface;
+                            };
+                            bool anyUser = false;
+                            std::vector<std::pair<const ast::Expr*,
+                                                  const TypeRef*>> ops;
+                            for (const auto& arg : ce.args) {
+                                if (!arg.value ||
+                                    dynamic_cast<const ast::NullLiteralExpr*>(
+                                        arg.value.get()))
+                                    continue;
+                                const TypeRef* at = mathArgType(*arg.value);
+                                if (!at || at->kind == TypeRef::Kind::Error) {
+                                    ops.clear();
+                                    break;
+                                }
+                                if (userFamily(at)) anyUser = true;
+                                ops.emplace_back(arg.value.get(), at);
+                            }
+                            if (anyUser && ops.size() > 1) {
+                                auto nonNull = [&](const TypeRef* t) {
+                                    if (!t->nullable) return t;
+                                    TypeRef* c = ctx_.makeTypeRef();
+                                    *c = *t;
+                                    c->nullable = false;
+                                    return static_cast<const TypeRef*>(c);
+                                };
+                                const TypeRef* bound = nonNull(ops[0].second);
+                                for (std::size_t i = 1; i < ops.size(); ++i) {
+                                    const TypeRef* at = nonNull(ops[i].second);
+                                    if (typeRefEqual(at, bound)) continue;
+                                    const std::string mname(ma->member);
+                                    const std::string bn =
+                                        mathSpellT(bound);
+                                    ctx_.diagnostics().report(
+                                        Severity::Error,
+                                        ops[i].first->span.begin,
+                                        "inconsistent type-argument "
+                                        "inference: type parameter `T` of "
+                                        "`Math." + mname +
+                                            "` cannot be bound to both `" +
+                                            bn + "` and `" +
+                                            mathSpellT(at) +
+                                            "` — all arguments for a type "
+                                            "parameter must agree, and a "
+                                            "constant contributes its own "
+                                            "type (§14.5, stdlib §2.2); write "
+                                            "explicit type arguments (`Math." +
+                                            mname + "<" + bn +
+                                            ">(…)`) or convert an operand");
+                                    return;
+                                }
+                            }
+                        }
                         // fix #10109 (spec §14.2 *Interface conformance*
                         // rule 1, §14.1 *Instantiation and its site*, stdlib
                         // §2.2 / §2.8, v0.361): the INSTANTIATION question for
