@@ -12566,14 +12566,37 @@ bool Emitter::lowerStringFor(const ast::ForStmt& fs) {
     // receiver" (stdlib §5) of the temporary the flush disposes: the
     // `__source` binding takes its own reference (§28.9) and the loop owns it
     // exactly as it owns a +1 producer's string (the slot below).
+    //
+    // fix-forward #10141 (rev-m92: the #10141 fix turned a leak into a
+    // heap-use-after-free here — §28.3 K8.1, §28.9, §28.3.11 *The full
+    // expression boundary*, v0.361): the loop's compensating retain was
+    // skipped in a DESTRUCTOR BODY, on the assumption that a disposer body
+    // has no K8 temp to borrow from. The #10141 fix (the element-out
+    // terminal's K8 snapshot deferral) gave the disposer body one: the
+    // snapshot of a `Select`/`Zip` element-out terminal is now deferred to
+    // the body's K8 boundary, so the flush below FREES the snapshot — and
+    // with it the last reference to the element the loop is about to read —
+    // BEFORE the loop body runs. The loop took no reference of its own, so
+    // the read was a use-after-free (MEASURED on b431dbbaa: ASan
+    // `heap-use-after-free ... in bz$M.Holder$DisposeCore`, freed by
+    // `bz$strElemRelease`; the base only leaked). The retain is therefore
+    // NOT a disposer-body exception: the loop takes the same reference here
+    // as in a method body, and gives it back at the loop's own scope end
+    // (the `ownedIterSlot` disposal below), which the disposer body's scope
+    // walk runs exactly as a method body's does.
     const bool forBorrowsK8Temp =
-        !emittingDisposerBody_ && k8RecvTempCountHere() > k8ForBefore &&
+        k8RecvTempCountHere() > k8ForBefore &&
         !isPlusOneStringProducer(fs.iterable.get());
     if (forBorrowsK8Temp) emitStringRetain(strPtr);
     k8ForHold.reset();  // the K8 boundary: after `__source` holds the string
     llvm::AllocaInst* ownedIterSlot = nullptr;
-    if (!emittingDisposerBody_ &&
-        (forBorrowsK8Temp || isPlusOneStringProducer(fs.iterable.get()))) {
+    // The +1-PRODUCER half stays excluded from a disposer body (that is the
+    // pre-existing #8647 leak there, the safe direction, and it is not this
+    // fix's business); the BORROW half is not — the loop owns the reference
+    // it takes above, so it must also give it back.
+    if (forBorrowsK8Temp ||
+        (!emittingDisposerBody_ &&
+         isPlusOneStringProducer(fs.iterable.get()))) {
         ownedIterSlot = entryAllocaNullPtr();
         builder_.CreateStore(strPtr, ownedIterSlot);
         disposeStack_.push_back({});

@@ -283,6 +283,29 @@ std::string checkedStdout(const std::string& src) {
     return r.stdoutText;
 }
 
+// fix-forward #10141 (rev-m92: the #10141 fix-forward turned this shape's
+// LEAK into a heap-use-after-free — §28.9, §28.3.11 *The full expression
+// boundary*, §28.3 K8.1, v0.361): the program's own output, the exit code,
+// and NO sanitizer report at all.
+//
+// A use-after-free must FAIL this row on its own account, not merely through
+// a missing line of stdout: the ASan report IS the defect, so the row looks
+// for it explicitly (the harness embeds the sanitizer report in the
+// diagnostics). The LEAK arm is `runAotChecked`'s own (LeakSanitizer at exit).
+std::string checkedStdoutNoSanitizerError(const std::string& src) {
+    auto r = bezel::test::runAotChecked(src);
+    std::string text;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        text += d.message;
+        text += '\n';
+    }
+    if (text.find("ERROR: AddressSanitizer") != std::string::npos ||
+        text.find("ERROR: LeakSanitizer") != std::string::npos)
+        return "<sanitizer error>";
+    if (!r.ran || r.exitCode != 1) return "<did not run clean>";
+    return r.stdoutText;
+}
+
 template <class F>
 std::string expectedLines(F line) {
     std::string out;
@@ -329,5 +352,35 @@ BEZEL_TEST(lazy_minting_string_reclaim_7170,
         checkedStdout(destructorProg3(
             "var d := _ws.Select(lambda(s) => s + \"D\").First(); "
             "Console.WriteLine(d);")),
+        expectedLines([](const std::string& k) { return "a" + k + "D"; }));
+}
+
+// fix-forward #10141 (rev-m92; §28.9, §28.3.11 *The full expression
+// boundary*, §28.3 K8.1, v0.361): the for-in over an element-out terminal's
+// ELEMENT inside a DESTRUCTOR body.
+//
+// THE DEFECT the #10141 fix-forward introduced here. The fix gave the
+// disposer body the element-out terminal's K8 snapshot deferral (the snapshot
+// is freed at the body's K8 boundary instead of immediately), but the string
+// for-in lowering (`lowerStringFor`) still skipped its compensating retain in
+// a disposer body — so the K8 flush freed the snapshot, and with it the last
+// reference to the element the loop was about to read.
+//
+// MEASURED on b431dbbaa (`bezelc --sanitize=address`, `ASAN_OPTIONS=
+// detect_leaks=1`, 200 passes): `ERROR: AddressSanitizer: heap-use-after-free`
+// in `bz$M.Holder$DisposeCore`, freed by `bz$strElemRelease` — where the base
+// (r30-c1 @ 4bfebc142) only LEAKED (23076 B / 1200 allocations). The
+// method-body twin of this program is clean on every arm.
+//
+// The row reads the element's code points, so the read of a freed string is
+// caught by the ASan leg itself; the oracle is the LEAK-ARMED one
+// (`runAotChecked`), and the row additionally refuses any sanitizer report.
+BEZEL_TEST(lazy_minting_string_reclaim_7170,
+           destructor_forchar_over_terminal_element_no_uaf_spec_28_9_10141) {
+    BEZEL_EXPECT_EQ(
+        checkedStdoutNoSanitizerError(destructorProg3(
+            "for var c in _ws.Select(lambda(s) => s + \"D\").First() do "
+            "Console.Write(c.ToString()); end for; "
+            "Console.WriteLine(\"\");")),
         expectedLines([](const std::string& k) { return "a" + k + "D"; }));
 }
