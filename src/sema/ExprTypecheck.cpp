@@ -19537,6 +19537,49 @@ static bool extPrimitiveBuiltinBoundViolated(SemaContext& ctx,
            PrimBuiltinIfaceConformance::Rejects;
 }
 
+// fix #10197 (§26.5.1 / §26.4 / §14.2 *A type parameter as the type argument*,
+// v0.361): §26.4 says the head's constraints "are decided there as at an
+// instantiation site (§14.2), by the parameters' constraints": a type parameter
+// `T` satisfies a bound `I` iff the constraints IN SCOPE establish it, directly
+// or through a `where T: U` chain. An unconstrained or differently-bounded `T`
+// does NOT satisfy it, so a block `where E: INumber<E>` is not applicable to an
+// `Array<T>` receiver inside `H<T>`. Before, the ground check was undecided on
+// a type-parameter argument and the filter KEPT the block, which then won by
+// specificity.
+//
+// PROVABLE only: the verdict is "lacks" when every in-scope bound reached
+// (`forEachConstraintBound` follows the `where T: U` chain) is a type that is
+// not a declaration-based subtype of `bound`. A builtin-interface bound that is
+// not `bound` itself is UNDECIDED (the stdlib's interface relations, e.g. what
+// `INumber` implies, are not modeled here), and a bound with no declaration
+// (the builtin collection heads) is never consulted, so both KEEP the
+// candidate (§26.4's sound direction).
+bool ExprTC::typeParamArgProvablyLacksBound(const TypeRef* arg,
+                                            const TypeRef* bound) {
+    if (!arg || !bound || !bound->declaration) return false;
+    if (arg->kind != TypeRef::Kind::Named || arg->declaration ||
+        !arg->genericArgs.empty() || arg->nullable)
+        return false;
+    if (arg->isResolvedNonTypeParam()) return false;
+    const std::string_view name = arg->headName();
+    if (name.empty() || !isInScopeTypeParam(name)) return false;
+    bool established = false;
+    bool undecided = false;
+    forEachConstraintBound(name, [&](TypeRef* ctr) -> bool {
+        if (!ctr || !ctr->declaration) return false;
+        if (ctr->declaration == bound->declaration ||
+            isSubtype(ctr->declaration, bound->declaration)) {
+            established = true;
+            return true;
+        }
+        if (ctr->declaration ==
+            ctx_.builtinInterfaceSym(ctr->declaration->name))
+            undecided = true;  // unmodeled builtin relation: keep
+        return false;
+    });
+    return !established && !undecided;
+}
+
 // §26.4 (v0.277, #3336): per-`where`-clause-item applicability test for an
 // extension block. Mirrors the §14.2 reported-violation conditions of
 // Resolver::checkOneConstraint and ExprTC::leafSolutionViolatesScalarConstraint's
@@ -19628,6 +19671,9 @@ bool ExprTC::extConstraintItemProvablyViolated(
         bool decided = false;
         bool ok = groundSatisfiesTypeBound(arg, bound, decided);
         if (decided) return !ok;
+        // fix #10197 (§26.5.1, v0.361): a TYPE-PARAMETER argument is decided
+        // by the constraints in scope.
+        if (typeParamArgProvablyLacksBound(arg, bound)) return true;
         // fix #10175 (§26.5.1, v0.361): the ONE shape the ground check DEFERS
         // and this filter can decide — a PRIMITIVE argument against a BUILTIN
         // interface bound. See the helper's header for the measurement.

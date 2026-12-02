@@ -2672,6 +2672,11 @@ private:
     // clause is an *applicability* filter, never a ranking signal").
     bool extConstraintItemProvablyViolated(
         const ast::ConstraintItem& item, const TypeRef* arg);
+    // fix #10197 (§26.5.1 / §26.4 / §14.2 *A type parameter as the type
+    // argument*, v0.361): does the constraint set IN SCOPE of the type
+    // parameter `arg` PROVABLY fail to establish the bound `bound`? See the
+    // definition in ExprTypecheck.cpp.
+    bool typeParamArgProvablyLacksBound(const TypeRef* arg, const TypeRef* bound);
     // §26.4 (v0.277, #3336): per-extension-block applicability test. Walks
     // every `where T: c1, c2` clause and drops the block on any provable item
     // violation. `binding` is the block-level type-param → concrete TypeRef
