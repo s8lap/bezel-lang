@@ -1469,6 +1469,23 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
     // The semantically valid combinations per member kind are sema's job.
     std::vector<std::string_view> modifiers;
     for (;;) {
+        // §1.4 / Appendix B.1 / A.4 FieldDecl (v0.361, #10147): a member
+        // modifier is always followed by the name it modifies, so the ':'
+        // that the name slot requires can never follow a modifier. A ':'
+        // directly behind a reserved modifier word (`static`, `owned`,
+        // `readonly`, `async`, `abstract`, `virtual`, `sealed`, `override`,
+        // `closed`) means the name slot begins AT the word: the prefix ends
+        // here and the field-name slot reports the reserved word AT its own
+        // token instead of reading the ':' as the name.
+        if ((isKeyword("static")   || isKeyword("owned")    ||
+             isKeyword("readonly") || isKeyword("async")    ||
+             isKeyword("abstract") || isKeyword("virtual")  ||
+             isKeyword("sealed")   || isKeyword("override") ||
+             isKeyword("closed")) &&
+            peekAt(1).kind == TokenKind::Punctuator &&
+            peekAt(1).text == ":") {
+            break;
+        }
         if (isKeyword("static")   || isKeyword("owned")    ||
             isKeyword("readonly") || isKeyword("async")    ||
             isKeyword("abstract") || isKeyword("virtual")  ||
