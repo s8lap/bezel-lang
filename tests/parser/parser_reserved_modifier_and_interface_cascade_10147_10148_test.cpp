@@ -139,3 +139,61 @@ BEZEL_TEST(parser_interface_member_cascade_10148,
     BEZEL_EXPECT_EQ(diags[0].position, std::string("3:3"));
     BEZEL_EXPECT_EQ(diags[1].position, std::string("4:3"));
 }
+
+// §11.8 / A.4, v0.361 (#10148, fix-forward) — an UNCLOSED '(' / '[' / '{'
+// in a malformed interface member must not swallow the members behind it
+// nor the body's `end`: an interface member-kind keyword and the body's
+// `end` resync at any bracket depth. The sentinel `zz int;` behind a valid
+// `method` keeps its own single report (5:3).
+BEZEL_TEST(parser_interface_member_cascade_10148,
+           an_unclosed_bracket_in_an_interface_member_keeps_later_members_spec_11_8) {
+    static constexpr std::string_view kShapes[] = {
+        "  q foo(;", "  q foo(int", "  q {", "  q foo(do x = 1;", "  q (("};
+    for (std::string_view shape : kShapes) {
+        const std::string program =
+            std::string("module M;\npublic interface I\n") + std::string(shape) +
+            "\n  method A(): int;\n  zz int;\nend I;\n";
+        auto r = runAot(program);
+        BEZEL_EXPECT_FALSE(r.ran);
+        BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+        if (r.diagnostics.diagnostics().empty()) return;
+        const std::vector<Diagnostic> diags =
+            parseDiagnostics(r.diagnostics.diagnostics().front().message);
+        BEZEL_EXPECT_EQ(diags.size(), std::size_t{2});
+        if (diags.size() != 2) return;
+        BEZEL_EXPECT_EQ(diags[0].position, std::string("3:3"));
+        BEZEL_EXPECT_EQ(diags[1].position, std::string("5:3"));
+    }
+}
+
+// The unclosed bracket in the LAST member: the body's `end` stays the
+// body's `end`, so the class behind the interface is parsed as a class.
+BEZEL_TEST(parser_interface_member_cascade_10148,
+           an_unclosed_bracket_in_the_last_interface_member_keeps_the_body_end_spec_11_8) {
+    static constexpr std::string_view kShapes[] = {"  q [", "  q foo(", "  q {"};
+    for (std::string_view shape : kShapes) {
+        const std::string program =
+            std::string("module M;\npublic interface I\n  method A(): int;\n") +
+            std::string(shape) +
+            "\nend I;\npublic class D\n  x: int;\nend D;\n";
+        auto r = runAot(program);
+        BEZEL_EXPECT_FALSE(r.ran);
+        BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+        if (r.diagnostics.diagnostics().empty()) return;
+        const std::vector<Diagnostic> diags =
+            parseDiagnostics(r.diagnostics.diagnostics().front().message);
+        BEZEL_EXPECT_TRUE(diags.size() >= 2);
+        if (diags.size() < 2) return;
+        BEZEL_EXPECT_EQ(diags[0].position, std::string("4:3"));
+        // Every later report is D's OWN member error (line 7, the class
+        // body's per-token recovery, not this fix's scope): none is an
+        // "in interface body" or end-label cascade on D's tokens.
+        for (std::size_t i = 1; i < diags.size(); ++i) {
+            BEZEL_EXPECT_TRUE(diags[i].position.rfind("7:", 0) == 0);
+            BEZEL_EXPECT_TRUE(diags[i].message.find("in interface body") ==
+                              std::string::npos);
+            BEZEL_EXPECT_TRUE(diags[i].message.find("end label") ==
+                              std::string::npos);
+        }
+    }
+}

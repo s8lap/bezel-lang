@@ -535,7 +535,7 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
                 // member's start or at the body's `end` (both KEPT, so the
                 // next member keeps its own report).
                 if (!memberResynced_) {
-                    skipToNextMemberStart();
+                    skipToNextMemberStart(/*interfaceBody=*/true);
                     if (isPunctuator(";")) advance();
                 }
                 // Progress guard: a failed member that consumed nothing and
@@ -2294,6 +2294,23 @@ bool Parser::atMemberStart() {
     return current_.text == "invariant" || current_.text == "polymorphic";
 }
 
+// §A.4 InterfaceMember (v0.361, #10148): the tokens that open the next
+// INTERFACE member or close the interface body, for the resync inside an
+// unclosed bracket group. `static` / `pure` count only before a member kind.
+bool Parser::atInterfaceMemberResync(bool noOpenBlock) {
+    if (isKeyword("end")) return noOpenBlock;
+    if (isKeyword("method") || isKeyword("property") || isKeyword("event"))
+        return true;
+    if (isKeyword("static") ||
+        (current_.kind == TokenKind::Identifier && current_.text == "pure")) {
+        const Token& next = peekNext();
+        return next.kind == TokenKind::Keyword &&
+               (next.text == "method" || next.text == "property" ||
+                next.text == "event");
+    }
+    return false;
+}
+
 // §1.4 / Appendix A.4 (v0.361, #10041): skip the rest of a member whose
 // parse failed, stopping at the NEXT member's start (`atMemberStart`), at
 // the body's `end`, or at the member's own ';' — whichever comes first.
@@ -2335,7 +2352,7 @@ bool Parser::atMemberStart() {
 // own `end` was left at depth 0 — where the scan read it as the body's
 // `end`, ate the class body's `end` and ran the cascade on to the end of
 // the file.
-void Parser::skipToNextMemberStart() {
+void Parser::skipToNextMemberStart(bool interfaceBody) {
     // Bracket groups inside the failed declaration: a call's argument list,
     // an index, an object initializer.
     int brackets = 0;
@@ -2355,6 +2372,19 @@ void Parser::skipToNextMemberStart() {
             // The next member's start, inside an unclosed bracket group or
             // block (§A.4 `Member`, v0.361, #10101): the tail's own depth
             // is the failed declaration's, so it is dropped here.
+            brackets = 0;
+            scopes.clear();
+        }
+        if (interfaceBody && (brackets != 0 || !scopes.empty()) &&
+            atInterfaceMemberResync(scopes.empty())) {
+            // §A.4 InterfaceMember / §11.8 (v0.361, #10148): an interface
+            // member carries no Visibility, so the reset above never fires
+            // for it; an unclosed '(' / '[' / '{' or block in the failed
+            // member would otherwise swallow every later member and the
+            // body's `end`. An interface member-kind keyword is reserved
+            // and opens the next member at ANY depth; so does the body's
+            // `end` when no `end`-terminated construct of the failed member
+            // is open.
             brackets = 0;
             scopes.clear();
         }

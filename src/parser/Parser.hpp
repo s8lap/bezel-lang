@@ -344,7 +344,8 @@ private:
     // skip-to-';' recovery of #10025 ran on into the member that follows a
     // member without a ';' of its own, and that member's own diagnostic was
     // swallowed with it.
-    void skipToNextMemberStart();
+    void skipToNextMemberStart(bool interfaceBody = false);
+    bool atInterfaceMemberResync(bool noOpenBlock);
     // Slice 34: a single interface member (A.4 InterfaceMember). Smaller and
     // different grammar than class Member — no visibility, signature only.
     std::unique_ptr<ast::Member> parseInterfaceMember();
