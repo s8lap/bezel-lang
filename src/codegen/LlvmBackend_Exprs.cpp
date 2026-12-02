@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10169: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
 #include "codegen/LlvmBackend_DictEntry.hpp"  // fix #10023: the ONE §4.8 entry-shaped
                                     // `Dictionary<K, V>` probe — the OPERATOR
                                     // path's `e in d` (§17.5) and the CALL
@@ -1963,6 +1964,89 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // body, where `this` / `base` are deliberately left untyped.
                 const sema::TypeRef* holeTy = ctx_.exprType(*part.expr);
                 if (!holeTy) holeTy = thisReceiverTypeRef(part.expr.get());
+                // fix #10169 (§26.4 *Type-parameter binding* / §18.5, v0.361):
+                // the hole's type for a FIELD read on a `this` / `base`
+                // RECEIVER inside a GENERIC extension body.
+                //
+                // §26.4: the head's bare identifiers bind the BLOCK's
+                // parameters POSITIONALLY to the extended type's arguments
+                // ("the binding rule applies at any nesting depth"). Codegen
+                // keeps ONE name-keyed substitution while it lowers an
+                // extension body — the BLOCK's binding (`extension Pair<V, K>`
+                // over `class Pair<K, V>` binds the block's `V` to the
+                // receiver's FIRST argument) — and adds the receiver CLASS's
+                // own names only where they do not collide. Under a PERMUTED
+                // head they all collide, so the class's parameter names were
+                // read out of the BLOCK's map: the field `b: V` of
+                // `class Pair<K, V>` came out as the block's `V`, and the hole
+                // rendered the STRING pointer with `int`'s formatter (`%d`
+                // over a pointer — MEASURED: `$"{this.b}"` printed
+                // `2463424` instead of `hello`).
+                //
+                // The VALUE was already right: #10151 gave `this` the head's
+                // static type, so `fieldAddr` binds the class's parameters by
+                // POSITION and loads the field at the right offset and width.
+                // Only the TYPE the hole dispatches on was still the name-bound
+                // one, so the type and the value disagreed.
+                //
+                // The re-binding below reads the class's parameters from the
+                // HEAD's arguments — the SAME binding `fieldAddr` installs —
+                // so the hole's type and the field's value agree by
+                // construction. It fires only for the shape that is actually
+                // broken:
+                //   (a) the hole's operand is a member access (a FIELD: the
+                //       member `fieldAddr` resolves, so the value it loaded is
+                //       the positional one) — a PROPERTY read is NOT this
+                //       shape: its value comes from the getter's own
+                //       specialization, and re-binding the type here would
+                //       pair a positional type with a name-bound value;
+                //   (b) SEMA typed no receiver (the `this` / `base` of an
+                //       extension body) — a typed receiver (`q: Pair<V, K>`)
+                //       already binds positionally, so sema's answer is the
+                //       authority there;
+                //   (c) the extension head names the receiver's arguments
+                //       (`extensionHeadThisType`), so the positional binding
+                //       is defined.
+                // Outside that shape the hole keeps sema's type unchanged.
+                if (auto* ma =
+                        dynamic_cast<const ast::MemberAccessExpr*>(
+                            part.expr.get())) {
+                    if (ma->target && holeTy &&
+                        !ctx_.exprType(*ma->target) &&
+                        storageMemberOf(ctx_.exprSymbol(*ma))) {
+                        const sema::TypeRef* head = extensionHeadThisType(
+                            ma->target.get(), thisReceiverOwner().direct,
+                            !thisReceiverFrames_.empty() &&
+                                thisReceiverFrames_.back().fn == currentFn_,
+                            currentSpecMethodSymbol_,
+                            !genericSubstSemaTy_.empty(), ctx_);
+                        if (head && head->kind == sema::TypeRef::Kind::Named &&
+                            head->declaration) {
+                            // §26.4: the receiver class's parameters bind to
+                            // the head's arguments BY POSITION — the same
+                            // pairing `fieldAddr` installs (LlvmBackend_Layout
+                            // .cpp), read here from the head's OWN argument
+                            // list and resolved through the block's binding.
+                            const std::vector<std::string_view> gpNames =
+                                sema::genericParamNames(head->declaration);
+                            if (!gpNames.empty() &&
+                                gpNames.size() == head->genericArgs.size()) {
+                                std::unordered_map<std::string_view,
+                                                  const sema::TypeRef*>
+                                    positional;
+                                for (std::size_t gi = 0; gi < gpNames.size();
+                                     ++gi)
+                                    positional[gpNames[gi]] =
+                                        resolveTypeParamRef(
+                                            head->genericArgs[gi]);
+                                const sema::TypeRef* positionalTy =
+                                    substituteTypeRefLocal(holeTy, positional);
+                                if (positionalTy && positionalTy != holeTy)
+                                    holeTy = positionalTy;
+                            }
+                        }
+                    }
+                }
                 // fix #8171 / #8172 (§18.5 / §28.3.11 / §28.3 K7.1 / §28.9,
                 // v0.355): the hole's OWN unbound owned temporary, registered
                 // HERE — BEFORE the render.
