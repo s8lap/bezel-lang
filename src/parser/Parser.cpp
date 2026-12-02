@@ -492,6 +492,24 @@ bool Parser::atArmBodyTerminator() const {
 // `yield`/`break`/`continue`/`await` (the catch arm's list) and `if`/`while`/
 // `for`/`try` (the `case` arm's list).
 //
+// `record`/`enum` are in the set because a LOCAL TYPE DECLARATION is a
+// STATEMENT (fix #10121). A.6: `Statement ::= … | LocalTypeDecl` and
+// `LocalTypeDecl ::= RecordDecl | EnumDecl`; §21.10 (v0.361) says where the
+// declaration may appear: "`LocalTypeDecl` is admitted wherever a `Statement`
+// is: method, constructor, destructor, and accessor bodies, lambda `do`-bodies,
+// `do … end` blocks, loop bodies, and STATEMENT-POSITION ARM BODIES." A.7's
+// `ArmBody ::= Expression | Statement | "do" Statement* "end"` admits it as the
+// Statement alternative, and §31.2.2 says a catch arm's body "uses the same
+// shape as a `case` arm body". §21.10 adds that "`record` and `enum` are
+// reserved (§1.4, Appendix B.1) and begin no other statement, so the statement
+// reading commits at the first token and no existing program changes meaning" —
+// which is exactly why the two keywords can join this list: nothing that
+// parses today changes meaning, and a legal arm body no longer falls to the
+// EXPRESSION path (where `parseExpression` cannot read the keyword, and the
+// parser then walks the rest of the file — MEASURED on r30-c1: a catch arm
+// whose body is a local `record` declaration drew 7 diagnostic lines, and the
+// `case`-arm twin of the very same shape drew 10).
+//
 // `do` is NOT in the set: it is the block form (ArmBody form 3), and each arm
 // dispatches it BEFORE this test. `throw` is not in the set either: A.7's
 // ThrowExpr makes it an EXPRESSION, so the expression path reads it (and a
@@ -504,7 +522,8 @@ bool Parser::atArmBodyStatementStart() const {
     return text == "return"  || text == "var"     || text == "const"  ||
            text == "using"   || text == "for"     || text == "while"  ||
            text == "if"      || text == "break"   || text == "continue" ||
-           text == "try"     || text == "yield"   || text == "await";
+           text == "try"     || text == "yield"   || text == "await"  ||
+           text == "record"  || text == "enum";
 }
 
 // #9958 (§19.2, A.7 ArmBody): report a statement's missing terminating `;`.
