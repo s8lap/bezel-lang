@@ -150,11 +150,18 @@ BEZEL_TEST(sema_extension_where_clause_filter_3336,
 // W3 (control ACCEPT, §14.2 / §3.6 primitives): `Array<int>` substitutes T =
 // int, where int is a primitive that implements IComparable<int> via the
 // stdlib's compiler-provided conformance (the §11.8 rule that numeric
-// primitives conform to IComparable<T>). The fix's predicate DEFERs the
-// `type` check on a primitive against a builtin bound
-// (groundSatisfiesTypeBound's primitive arm — `decided` stays false → keep),
-// so this control pins that the primitive-conformance shortcut is preserved
-// — the lookup must NOT decide the constraint as violated here, or every
+// primitives conform to IComparable<T>).
+//
+// fix #10175 (§26.5.1, v0.361) changed the MECHANISM this control pins, not
+// its verdict: the predicate no longer DEFERS every primitive against a
+// builtin bound — it now DECIDES that shape from the compiler's own
+// conformance tables (`primitiveConformsToStaticIface` /
+// `primitiveConformsToBuiltinInstanceIface`, the same tables the §14.2
+// instantiation-site check reads), so a primitive that PROVABLY does not
+// conform (`bool` against `IComparable`, `string` against `INumber`) drops
+// the block, and a primitive that DOES conform keeps it. `int` conforms to
+// `IComparable<int>`, so this control still passes — the lookup must NOT
+// decide the constraint as violated here, or every
 // `extension Array<T> where T: IComparable<T>` over a primitive element
 // would be broken.
 // ---------------------------------------------------------------------------

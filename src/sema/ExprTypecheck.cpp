@@ -19465,6 +19465,78 @@ static std::string spellExtWhereClause(
     return out;
 }
 
+// fix #10175 (§26.5.1, v0.361): the §26.5.1 APPLICABILITY FILTER's type-bound
+// item test, for the ONE shape the ground check DEFERS and this filter CAN
+// decide — a PRIMITIVE argument against a BUILTIN interface bound.
+//
+// §26.5.1 (v0.361): "extension members of the called name that match the call's
+// arity and argument types, from blocks whose head matches R (step 2 of §26.5),
+// with block-level `where` clauses SATISFIED by the arguments inferred from the
+// receiver. A `where` clause is an *applicability* filter, never a ranking
+// signal." §14.2 decides a type bound by the ARGUMENT's conformance to the
+// bound's interface — and the compiler DOES model a primitive's conformance to
+// the builtin interfaces (stdlib §2.19's static abstractions, stdlib §9.1–§9.6's
+// instance interfaces), so the filter can decide this shape instead of
+// deferring it.
+//
+// MEASURED on r30-c1 (the base): `extension Array<E> where E: INumber<E>` was
+// admitted as a candidate for an `Array<string>` receiver — the `where` clause
+// is NOT satisfied (`string` is no `INumber`) — so it BEAT the applicable
+// `extension IEnumerable<E>` by specificity and the call answered the wrong
+// block (`array-number` instead of `enumerable`, exit 0, no diagnostic). The
+// gap was `groundSatisfiesTypeBound`'s PRIMITIVE arm: against a builtin
+// interface bound it DEFERS ("it may conform via a shape not modeled here"),
+// and the shape IS modeled.
+//
+// The tables are the SAME ones the §14.2 instantiation-site check reads
+// (`primitiveConformsToStaticIface` / `primitiveConformsToBuiltinInstanceIface`
+// in sema/TypeRef.hpp), so this filter and the type-instantiation check cannot
+// disagree about which primitive satisfies which builtin interface.
+//
+// A head the tables do NOT decide DEFERS (the candidate KEEPS) — the sound
+// direction this filter has always had ("a candidate that MIGHT apply is never
+// dropped", §26.4). The scope is the BUILTIN interfaces only: a user-declared
+// bound is already decided by `groundSatisfiesTypeBound`'s declaration-based
+// walk, and a builtin bound the tables do not know keeps.
+static bool extPrimitiveBuiltinBoundViolated(SemaContext& ctx,
+                                             const TypeRef* arg,
+                                             const TypeRef* bound) {
+    if (!arg || !bound) return false;
+    if (arg->kind != TypeRef::Kind::Primitive) return false;
+    // A nullable argument is already decided by `groundSatisfiesTypeBound`
+    // (§14.2's type bound excludes every nullable type argument).
+    if (arg->nullable) return false;
+    if (bound->kind != TypeRef::Kind::Named || !bound->declaration) return false;
+    const std::string_view head = bound->declaration->name;
+    if (!SemaContext::isSynthesizedBuiltinInterfaceName(head)) return false;
+    // The bound must be the SYNTHESIZED builtin interface, not a user-declared
+    // type that happens to share its name.
+    if (bound->declaration != ctx.builtinInterfaceSym(head)) return false;
+    // stdlib §2.19 / §11.8 (v0.176, #807): the static-abstraction interfaces
+    // — the numeric tower conforms to all three, `char` to ISteppable/IParsable
+    // only, everything else (string, bool, Object) to none.
+    if (head == "INumber" || head == "ISteppable" || head == "IParsable") {
+        if (!primitiveConformsToStaticIface(arg->primitive, head)) return true;
+        // `where T: INumber<T>` (stdlib §2.19): a primitive conforms at its
+        // OWN type alone, so `int` is not an `INumber<long>`. The bound's
+        // argument may still name the block's free type variable (it is not
+        // substituted here), in which case it cannot decide the question and
+        // the candidate KEEPS.
+        if (bound->genericArgs.size() == 1 && bound->genericArgs[0] &&
+            bound->genericArgs[0]->kind == TypeRef::Kind::Primitive &&
+            !bound->genericArgs[0]->nullable)
+            return bound->genericArgs[0]->primitive != arg->primitive;
+        return false;
+    }
+    // stdlib §9.1–§9.6 / §14.2 clause 5 (v0.196): the instance builtin
+    // interfaces — `IComparable<P>` for every primitive except `bool`,
+    // `IEquatable<P>` for every primitive, and none for the comparer/span
+    // heads.
+    return primitiveConformsToBuiltinInstanceIface(arg->primitive, head,
+                                                   bound->genericArgs) ==
+           PrimBuiltinIfaceConformance::Rejects;
+}
+
 // §26.4 (v0.277, #3336): per-`where`-clause-item applicability test for an
 // extension block. Mirrors the §14.2 reported-violation conditions of
 // Resolver::checkOneConstraint and ExprTC::leafSolutionViolatesScalarConstraint's
@@ -19555,7 +19627,11 @@ bool ExprTC::extConstraintItemProvablyViolated(
         if (item.typeArg) bound = ctx_.resolvedType(*item.typeArg);
         bool decided = false;
         bool ok = groundSatisfiesTypeBound(arg, bound, decided);
-        return decided && !ok;
+        if (decided) return !ok;
+        // fix #10175 (§26.5.1, v0.361): the ONE shape the ground check DEFERS
+        // and this filter can decide — a PRIMITIVE argument against a BUILTIN
+        // interface bound. See the helper's header for the measurement.
+        return extPrimitiveBuiltinBoundViolated(ctx_, arg, bound);
     }
     // §14.2 derived-property constraints (`sendable`, `hashable`) and the
     // §14.4 modifier form (`is owned` / `is not owned`, removed at v0.97) all
