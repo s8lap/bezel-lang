@@ -14513,6 +14513,40 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
             report(boundText());
             return;
         }
+        // fix #10139 (§14.2 *Interface conformance*, v0.361): the UNIT type as
+        // the type argument of a TYPE BOUND conforms to nothing, and the
+        // naming is refused.
+        //
+        // §14.2 *Interface conformance* enumerates the ways a type conforms to
+        // an interface: rules 1-4 and 7 read the CANDIDATE's own declaration's
+        // inheritance clause (its interface list, or its extension chain), rule
+        // 5 reads a PRIMITIVE's standard-library declaration, and rule 6 reads
+        // a TYPE PARAMETER's own constraints. The unit type has NO user
+        // declaration at all — the compiler knows its shape intrinsically (§4.7:
+        // the type with exactly one value) — so it lists no interface in any
+        // inheritance clause and extends none; it is neither a primitive (rule
+        // 5) nor a type parameter (rule 6): it conforms to no interface, user
+        // or built-in.
+        //
+        // The deferral this replaces is #10104's sibling: the arm deferred
+        // every argument whose TypeRef kind is not Named, and the unit type is
+        // the third such kind (the other two — a function type and an inline
+        // array — are #10104's shapes). The refusal is NOT the `value` bound's
+        // business: §14.2's bounds table ADMITS the unit type at `value`
+        // ("records, enums, choices, primitives, inline arrays (all forms),
+        // the unit type"), and that constraint is a different arm
+        // (item.kind == "value"), which this one does not touch.
+        //
+        // A bound that names a TYPE PARAMETER (`where T: U`) is left to §14.2
+        // *Type-parameter bounds*, which decides that question by the
+        // SUBSTITUTION rather than by conformance: a substitution IDENTICAL
+        // to U's own satisfies the bound, and the unit type may be U's own
+        // substitution.
+        if (arg->kind == TypeRef::Kind::Unit &&
+            bound->kind == TypeRef::Kind::Named && !isBoundParamMarker(bound)) {
+            report(boundText());
+            return;
+        }
         // We can only verify a type-bound when both sides are user-declared
         // named types (BFS over baseTypes). Built-in bounds/args carry no
         // base-type chain here; defer to avoid false positives.
@@ -14583,10 +14617,8 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // BUILT-IN BOUND keeps the deferral: the compiler's own conformance
         // tables decide that question (`Array<int>` conforms to
         // `IEnumerable<int>`, and a stdlib value builtin conforms to
-        // `IComparable<Self>` by its stdlib declaration). The UNIT type and an
-        // ERROR type keep it too — the unit type is a value type rather than
-        // a conformance source, and an error type is an upstream failure
-        // already reported.
+        // `IComparable<Self>` by its stdlib declaration). An ERROR type keeps
+        // it too — an error type is an upstream failure already reported.
         if (arg->kind == TypeRef::Kind::Function ||
             arg->kind == TypeRef::Kind::InlineArray) {
             if (isUserDeclaredBoundSym(bound->declaration))
@@ -14594,7 +14626,7 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
             return;
         }
         if (arg->kind != TypeRef::Kind::Named) {
-            return;  // a unit type / an error type: defer (unchanged)
+            return;  // an error type: defer (unchanged)
         }
         // fix #10069 (§14.2 *Interface conformance*, v0.361): a BUILT-IN type
         // argument — a declaration-less Named ref (`Array<int>`,
