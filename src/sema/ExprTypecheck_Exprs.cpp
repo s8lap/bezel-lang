@@ -15944,15 +15944,51 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             if (ambiguous2 || found2 != calleeMs2) return false;
             const ast::ExtensionDecl* xd2 = calleeMs2->extensionDecl;
             if (!xd2) return false;
-            std::size_t sameName2 = 0;
+            // fix #10195 (§22.5 / §26.5.1, v0.361): the arity test is §22.5's
+            // ARITY SHADOW, not the raw formal count. §22.5: "Every parameter
+            // that declares no default must be bound" — so a member that
+            // declares a DEFAULTED formal is applicable at a call that omits
+            // it, and the §26.5 lookup's own per-call arity filter says so
+            // (#9519, the same `FormalsView::admitsArity` shadow). The raw
+            // count compared the DECLARED formal count with the call's
+            // argument count, so a member with a defaulted formal was never
+            // counted as the block's contribution: the winning block was
+            // left with no member of that name at this arity, the block was
+            // not "sole", and the lambda's parameters were left UNTYPED
+            // again — the same defect, in a member whose signature is
+            // perfectly legal.
+            //
+            // The count mirrors the §26.5 lookup's own pick (#9519): the
+            // member that takes the call's arguments EXACTLY wins, and only
+            // when there is none does a member that admits the arity by
+            // leaving a DEFAULTED formal unbound take part — §22.6's
+            // defaulted-arity tie-break ("a candidate applicable WITHOUT
+            // filling any default … over a candidate that fills one or
+            // more"). So the members that fill a default are counted only
+            // when no exact-arity member exists, and the block contributes
+            // exactly one member at this arity only when that count is one
+            // — a block declaring two exact-arity members of that name is a
+            // genuine overload set the call's §22.6 resolution decides, and
+            // the formal this phase types the lambda against would then be
+            // one candidate's, not resolution's pick (#6161's hazard).
+            const std::size_t arity2 = ce->args.size();
+            std::size_t exactCount2 = 0;
+            std::size_t defaultCount2 = 0;
             for (const auto& mem2 : xd2->members) {
                 const auto* md2 =
                     dynamic_cast<const ast::MethodDecl*>(mem2.get());
                 if (!md2 || md2->name != calleeMs2->name) continue;
-                if (md2->params.size() != ce->args.size()) continue;
-                ++sameName2;
+                const sema::FormalsView formals2 =
+                    sema::FormalsView::of(md2->params);
+                if (formals2.size() == arity2) {
+                    ++exactCount2;
+                    continue;
+                }
+                if (formals2.admitsArity(arity2)) ++defaultCount2;
             }
-            return sameName2 == 1;
+            const std::size_t contributes2 =
+                exactCount2 ? exactCount2 : defaultCount2;
+            return contributes2 == 1;
         };
         const bool phase2Eligible2 = [&]() -> bool {
             if (!calleeMd2 || !calleeMs2 || calleeOwnGenericNames.empty())
