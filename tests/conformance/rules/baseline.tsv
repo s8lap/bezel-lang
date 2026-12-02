@@ -30,6 +30,7 @@ s1_4_0018	pass
 s1_4_0019	pass	
 s1_4_0020	pass	
 s1_4_0021	pass	
+s1_4_9940	pass	
 s1_5_0001	pass	
 s1_6_0001	pass	
 s1_6_0002	pass	
@@ -185,6 +186,7 @@ s3_6_0050	pass
 s3_6_0051	pass	
 s3_6_0052	pass	
 s3_6_0053	pass	
+s3_6_9940	pass	
 s3_6_9970	pass	
 s3_6_9971	pass	
 s4_1_0001	pass	
@@ -362,6 +364,7 @@ s5_1_9943	pass
 s5_1_9944	pass	
 s5_1_9945	pass	
 s5_1_9946	pass	
+s5_1_9947	pass	
 s5_2_0001	pass	
 s5_2_0002	pass	
 s5_2_0003	pass	
@@ -1532,6 +1535,12 @@ s14_2_9953	pass
 s14_2_9955	pass	
 s14_2_9956	pass	
 s14_2_9957	pass	
+s14_2_9980	pass	
+s14_2_9981	pass	
+s14_2_9982	pass	
+s14_2_9983	pass	
+s14_2_9984	pass	
+s14_2_9985	pass	
 s14_4_0001	pass	
 s14_4_0002	pass	
 s14_4_0003	pass	
@@ -1572,6 +1581,12 @@ s14_5_6407	pass
 s14_5_9303	pass	
 s14_5_9304	pass	
 s14_5_9305	pass	
+s14_5_9940	pass	
+s14_5_9941	pass	
+s14_5_9942	pass	
+s14_5_9943	pass	
+s14_5_9944	pass	
+s14_5_9945	pass	
 s14_6_0001	pass	
 s14_6_0002	pass	
 s15_1_0001	pass	
@@ -2670,6 +2685,12 @@ s26_4_1107	pass
 s26_4_1108	pass	
 s26_4_1109	pass	
 s26_4_1110	pass	
+s26_4_9940	pass	
+s26_4_9941	pass	
+s26_4_9942	pass	
+s26_4_9943	pass	
+s26_4_9944	pass	
+s26_4_9945	pass	
 s26_5_0001	pass	
 s26_5_0002	pass	
 s26_5_0003	pass	
@@ -3901,6 +3922,8 @@ s29_1_0003	pass
 s29_1_0004	pass	
 s29_1_0005	fail	divergence
 s29_1_0006	pass	
+s29_1_9940	pass	
+s29_1_9941	pass	
 s29_2_0001	pass	
 s29_2_0002	pass	
 s29_2_0003	pass	
@@ -4267,6 +4290,11 @@ s31_2_2_0001	pass
 s31_2_2_0002	pass	
 s31_2_2_0003	pass	
 s31_2_2_0004	pass	
+s31_2_2_9940	pass	
+s31_2_2_9941	pass	
+s31_2_2_9942	pass	
+s31_2_2_9943	pass	
+s31_2_2_9944	pass	
 s31_2_3_0001	pass	
 s31_2_3_0002	pass	
 s31_2_3_0021	pass	
@@ -4427,6 +4455,8 @@ s35_1_0010	pass
 s35_1_9930	pass	
 s35_1_9931	pass	
 s35_1_9932	pass	
+s35_1_9940	pass	
+s35_1_9941	pass	
 s35_2_0001	pass	
 s35_2_0002	pass	
 s35_2_0003	pass	
