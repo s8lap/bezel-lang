@@ -793,6 +793,9 @@ extern "C" int32_t bz_identity_hash_table_size(void) {
 //     int64_t kind  (off 32),
 //     int8_t disposed (off 40),
 //     int8_t hashed (off 41),
+//     uint8_t slot_lent (off 42), uint8_t slot_owed (off 43),
+//     uint32_t slot_extra (off 44),   // #9543 lane A: the dictionary value
+//                                     // slot's give-back
 //     void* vtable  (off 48),     // #5978: the object view's header —
 //     void* sig     (off 56) }    //   `bz_fnval_vtable` + formed-type descriptor
 //   = 64 bytes.

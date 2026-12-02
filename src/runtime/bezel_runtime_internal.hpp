@@ -249,6 +249,19 @@ static const int64_t BZ_CLOSURE_OBJVIEW_OFFSET = 48;
 // been given an assigned identity hash, so bz_closure_release reaps the
 // side-table entry only for a cell that has one.
 static const int64_t BZ_CLOSURE_HASHED_OFFSET = 41;
+// #9543 lane A (§28.9, v0.361): the rest of that padding (off 42..47), read and
+// written only by the dictionary value slot's give-back
+// (bezel_runtime_collections.cpp, `dict_fnval_giveback`). calloc zero-fill is
+// the right default for all three.
+//   LENT  (off 42): a table that had lent a value has let go of this cell, so
+//                   a plain copy of it may exist.
+//   OWED  (off 43): a reference this cell kept for good before the slot was
+//                   paired has been dropped.
+//   EXTRA (off 44): how many references paired slots have RETAINED and not
+//                   yet given back (uint32, saturating).
+static const int64_t BZ_CLOSURE_SLOT_LENT_OFFSET = 42;
+static const int64_t BZ_CLOSURE_SLOT_OWED_OFFSET = 43;
+static const int64_t BZ_CLOSURE_SLOT_EXTRA_OFFSET = 44;
 extern "C" void* bz_fnval_vtable[6];
 // fix #6776 (§8.1 / §8.2 / §12.7, v0.340): the runtime-owned vtables of the
 // vtable-less built-ins that reach `Object` representation-preservingly

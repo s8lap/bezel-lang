@@ -5730,7 +5730,17 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // release half reads (`freeUnboundOwnedBorrowingArrayTemp`,
         // LlvmBackend_Setup.cpp), so the decline and the release it declines
         // cannot drift.
-        bool valIsFunction = !hasValueSel &&
+        // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §5): a
+        // `Dictionary<K, F>` with a function value type is a PAIRED value
+        // slot, so each value `bz_lazy_to_dict` stored (a borrow of the
+        // source's element) takes a reference of the slot's own here, and
+        // every release of the dictionary's values gives it back. The source
+        // temporary then keeps its own references and gives them back at its
+        // free, so its element column no longer escapes into the dictionary.
+        const bool dictTakesFnValues =
+            !hasValueSel && isDictFnValueSlotPaired(ctx_.exprType(call));
+        if (dictTakesFnValues) emitDictRetainFnValues(result, keyIsString);
+        bool valIsFunction = !hasValueSel && !dictTakesFnValues &&
             isFunctionElementSlotPaired(ctx_.exprType(*ma->target), elemRef);
         // #2151 / §28.3: reclaim an unbound fresh-materializer receiver array
         // here (the lazy is already consumed/disposed by bz_lazy_to_dict). See

@@ -1541,6 +1541,12 @@ struct bz_dict_t {
     int64_t     keys_view_mod;
     int64_t     keys_view_count;
     int64_t     keys_view_order;
+    // #9543 lane A (spec §28.9, v0.361): set once a stored VALUE has been
+    // handed out of this table to a reader that took no reference of its own
+    // (see `dict_lend_vals` below). Zero (calloc) for a table every reader of
+    // which was a reference-taking one. Consulted only by the function-value
+    // give-back (`dict_val_giveback`); never cleared.
+    int8_t      fn_vals_lent;
 };
 
 // fix #9376: one `Keys` view snapshot (see bz_dict_t::keys_views). `arr` is
@@ -1791,6 +1797,122 @@ static void dict_rehash(bz_dict_t* d) {
     free(slot_map);
 }
 
+// ---------------------------------------------------------------------------
+// #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): the function
+// VALUE slot of a `Dictionary` / `SortedDictionary` holds a reference.
+//
+// §28.9: a function-typed value's "lifetime is managed by the runtime without
+// user involvement", so a function value READ out of a table must stay
+// callable for as long as the reader holds it — whatever the table does next
+// (`Remove`, `Clear`, an overwrite, its own death). The slot's reference is
+// given back by ONE routine (`dict_fnval_giveback`), and that routine — not
+// the list of read spellings the compiler knows — is what keeps a reader
+// safe. Three facts make it so:
+//
+//   1. EVERY value leaves a `bz_dict_t` through one of four entry points
+//      (`bz_dict_try_get_str` / `_gen`, `bz_dict_values_str` / `_gen`;
+//      codegen never reads the struct, and the pop / drain entry points move
+//      the value out with its reference). Those four record the hand-out on
+//      the table (`fn_vals_lent`): the table has LENT a value, and a plain
+//      copy of it may be anywhere.
+//   2. A slot's reference is one of two kinds. A store of a fresh value moves
+//      the producer's reference into the slot: a reference this function
+//      value has always had (before the slot was paired it simply stayed
+//      there for good). A store of any other value retains: an EXTRA
+//      reference, counted on the cell (`bz_dict_fnval_take`).
+//   3. Giving an EXTRA reference back leaves the cell with every reference it
+//      would have had without the pairing, so it is always sound, lent or
+//      not. Giving back one of the other kind is sound only while no plain
+//      copy can exist: it is WITHHELD once the cell has been lent, and the
+//      cell remembers that one was dropped (`owed`), after which a lent cell
+//      keeps even its extra references.
+//
+// So a value that was lent keeps, at worst, a reference it kept before the
+// slot was paired (a leak, never a use-after-free), and a value that was only
+// ever stored from a live source is given back in full whatever was read.
+//
+// A reader that takes a reference of its own before anything else can run
+// calls the `_tracked` twin of the entry point: the same read with no record.
+// Which readers are tracked is a matter of PRECISION only — an untracked read
+// route costs a leak of a fresh value, not memory safety.
+//
+// `bz_dict_fnval_release`, the disposer the compiler installs, is a NO-OP when
+// called directly: the release happens in `dict_val_giveback`, behind the
+// rule above, so a caller that runs the disposer over values it pulled out of
+// a table itself cannot bypass it (it leaks instead).
+// ---------------------------------------------------------------------------
+extern "C" void bz_closure_retain(void* c);
+extern "C" void bz_closure_release(void* c);
+extern "C" void bz_dict_fnval_release(void* v) { (void)v; }
+
+static inline void dict_lend_vals(bz_dict_t* d) {
+    // A table may be read from several threads at once (§30): the store is
+    // idempotent, and the load keeps a read-mostly table's header line clean.
+    if (!__atomic_load_n(&d->fn_vals_lent, __ATOMIC_RELAXED))
+        __atomic_store_n(&d->fn_vals_lent, (int8_t)1, __ATOMIC_RELAXED);
+}
+
+// A paired slot stores a value that is NOT a fresh producer's: the slot takes
+// a reference of its own, and the cell counts it as an EXTRA one (saturating:
+// an uncounted extra reference is merely treated as the other kind).
+extern "C" void bz_dict_fnval_take(void* v) {
+    uint8_t* c = (uint8_t*)bz_closure_base(v);
+    if (!c) return;
+    bz_closure_retain(c);
+    uint32_t* xp = (uint32_t*)(c + BZ_CLOSURE_SLOT_EXTRA_OFFSET);
+    uint32_t x = __atomic_load_n(xp, __ATOMIC_RELAXED);
+    while (x < UINT32_MAX &&
+           !__atomic_compare_exchange_n(xp, &x, x + 1, true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    }
+}
+
+// Give one slot reference of the function value `v` back. `lent`: the slot
+// belongs to a table that has lent a value (null table: a reference that was
+// never in a table, `bz_dict_fnval_drop`).
+static void dict_fnval_giveback(bool lent, void* v) {
+    uint8_t* c = (uint8_t*)bz_closure_base(v);
+    if (!c) return;
+    uint8_t* lp = c + BZ_CLOSURE_SLOT_LENT_OFFSET;
+    uint8_t* op = c + BZ_CLOSURE_SLOT_OWED_OFFSET;
+    uint32_t* xp = (uint32_t*)(c + BZ_CLOSURE_SLOT_EXTRA_OFFSET);
+    if (lent) __atomic_store_n(lp, (uint8_t)1, __ATOMIC_RELEASE);
+    const bool cellLent = __atomic_load_n(lp, __ATOMIC_ACQUIRE) != 0;
+    // A lent cell that has already lost a reference it used to keep: every
+    // reference it still has may be the one a plain copy relies on.
+    if (cellLent && __atomic_load_n(op, __ATOMIC_ACQUIRE)) return;
+    // An extra reference: the cell is left as it would be without the pairing.
+    uint32_t x = __atomic_load_n(xp, __ATOMIC_RELAXED);
+    while (x > 0) {
+        if (__atomic_compare_exchange_n(xp, &x, x - 1, true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            bz_closure_release(c);
+            return;
+        }
+    }
+    // A reference the value has always had. A plain copy may rely on it.
+    if (cellLent) return;
+    __atomic_store_n(op, (uint8_t)1, __ATOMIC_RELEASE);
+    bz_closure_release(c);
+}
+
+// Let the value `v` of table `d` go: the function-value give-back when the
+// disposer is `bz_dict_fnval_release`, every other disposer unchanged.
+static inline void dict_val_giveback(bz_dict_t* d, void (*dispose_val)(void*),
+                                     void* v) {
+    if (!dispose_val || !v) return;
+    if (dispose_val == bz_dict_fnval_release) {
+        dict_fnval_giveback(
+            __atomic_load_n(&d->fn_vals_lent, __ATOMIC_RELAXED) != 0, v);
+        return;
+    }
+    dispose_val(v);
+}
+
+// A fresh producer's reference that a store did NOT put in a slot (`TryAdd`
+// on a key that is present): dropped under the same rule as a slot's.
+extern "C" void bz_dict_fnval_drop(void* v) { dict_fnval_giveback(false, v); }
+
 // fix #2239 / stdlib §4.8 / spec §31.4: OOM-harden the string-key Dictionary
 // ctor. Pre-fix called calloc(1, sizeof(bz_dict_t)) and calloc(8,
 // sizeof(bz_entry_t)) without null-checking; a failed buckets allocation left
@@ -1826,7 +1948,7 @@ void bz_dict_free(void* dp, void (*dispose_val)(void*)) {
         bz_entry_t& e = d->buckets[i];
         if (e.key && !e.deleted) {
             free(e.key);
-            if (dispose_val && e.val) dispose_val(e.val);
+            dict_val_giveback(d, dispose_val, e.val);
         }
     }
     free(d->buckets);
@@ -1849,7 +1971,7 @@ void bz_dict_mark_disposed(void* dp, void (*dispose_val)(void*)) {
         bz_entry_t& e = d->buckets[i];
         if (e.key && !e.deleted) {
             free(e.key);
-            if (dispose_val && e.val) dispose_val(e.val);
+            dict_val_giveback(d, dispose_val, e.val);
         }
     }
     free(d->buckets);
@@ -2048,8 +2170,8 @@ extern "C" void* bz_dict_obj_tostring(void* dp) {
     return bz_make_string(name, (int64_t)(sizeof(name) - 1));
 }
 
-bool bz_dict_try_get_str(void* dp, const char* k, int64_t k_len, int8_t k_w,
-                         void** out) {
+bool bz_dict_try_get_str_tracked(void* dp, const char* k, int64_t k_len,
+                                 int8_t k_w, void** out) {
     auto* d = (bz_dict_t*)dp;
     // fix #6540 (spec §8.4 / §3.6, v0.338): the pre-fix `|| !k` short-circuit
     // read a null KEY as "no such entry", which cannot tell `ContainsKey(null)`
@@ -2063,6 +2185,16 @@ bool bz_dict_try_get_str(void* dp, const char* k, int64_t k_len, int8_t k_w,
     int64_t idx = dict_find(d, k, k_len, k_w, h);
     if (idx < 0) return false;
     if (out) *out = d->buckets[idx].val;
+    return true;
+}
+
+// #9543 lane A: the value read every codegen site calls. It records the
+// hand-out (`dict_lend_vals`); `bz_dict_try_get_str_tracked` is the same read
+// for a reader that takes a reference of its own (see `dict_val_giveback`).
+bool bz_dict_try_get_str(void* dp, const char* k, int64_t k_len, int8_t k_w,
+                         void** out) {
+    if (!bz_dict_try_get_str_tracked(dp, k, k_len, k_w, out)) return false;
+    if (out) dict_lend_vals((bz_dict_t*)dp);
     return true;
 }
 
@@ -2107,7 +2239,7 @@ void bz_dict_set_str_disposing(void* dp, const char* k, int64_t k_len,
     if (idx >= 0) {
         // fix #4606 / §29.12, v0.307: value update of a present key is not
         // structural — no mod_count bump (see bz_dict_set_str above).
-        if (dispose_val && d->buckets[idx].val) dispose_val(d->buckets[idx].val);
+        dict_val_giveback(d, dispose_val, d->buckets[idx].val);
         d->buckets[idx].val = val;
         return;
     }
@@ -2139,7 +2271,7 @@ bool bz_dict_remove_str_disposing(void* dp, const char* k, int64_t k_len,
     int64_t idx = dict_find(d, k, k_len, k_w, h);
     if (idx < 0) return false;
     dict_order_remove(d, idx);  // issue #622: untrack this slot from insertion order
-    if (dispose_val && d->buckets[idx].val) dispose_val(d->buckets[idx].val);
+    dict_val_giveback(d, dispose_val, d->buckets[idx].val);
     free(d->buckets[idx].key);
     d->buckets[idx].key = nullptr;
     d->buckets[idx].val = nullptr;
@@ -2245,13 +2377,20 @@ void* bz_dict_alloc_generic(int64_t key_size,
     return d;
 }
 
-bool bz_dict_try_get_gen(void* dp, const void* key, void** out) {
+bool bz_dict_try_get_gen_tracked(void* dp, const void* key, void** out) {
     auto* d = (bz_dict_t*)dp;
     if (!d || !key || d->key_size <= 0) return false;
     uint32_t h = (uint32_t)d->hash_fn(key);
     int64_t idx = dict_find_gen(d, key, h);
     if (idx < 0) return false;
     if (out) *out = d->buckets[idx].val;
+    return true;
+}
+
+// #9543 lane A: the lending read (see bz_dict_try_get_str).
+bool bz_dict_try_get_gen(void* dp, const void* key, void** out) {
+    if (!bz_dict_try_get_gen_tracked(dp, key, out)) return false;
+    if (out) dict_lend_vals((bz_dict_t*)dp);
     return true;
 }
 
@@ -2295,7 +2434,7 @@ void bz_dict_set_gen_disposing(void* dp, const void* key, void* val,
     if (idx >= 0) {
         // fix #4606 / §29.12, v0.307: value update of a present key is not
         // structural — no mod_count bump (see bz_dict_set_gen above).
-        if (dispose_val && d->buckets[idx].val) dispose_val(d->buckets[idx].val);
+        dict_val_giveback(d, dispose_val, d->buckets[idx].val);
         d->buckets[idx].val = val;
         return;
     }
@@ -2329,7 +2468,7 @@ bool bz_dict_remove_gen_disposing(void* dp, const void* key,
     int64_t idx = dict_find_gen(d, key, h);
     if (idx < 0) return false;
     dict_order_remove(d, idx);  // issue #622: untrack this slot from insertion order
-    if (dispose_val && d->buckets[idx].val) dispose_val(d->buckets[idx].val);
+    dict_val_giveback(d, dispose_val, d->buckets[idx].val);
     free(d->buckets[idx].key);
     d->buckets[idx].key = nullptr;
     d->buckets[idx].val = nullptr;
@@ -2397,7 +2536,7 @@ void bz_dict_clear(void* dp, void (*dispose_val)(void*)) {
         bz_entry_t& e = d->buckets[i];
         if (e.key && !e.deleted) {
             free(e.key);
-            if (dispose_val && e.val) dispose_val(e.val);
+            dict_val_giveback(d, dispose_val, e.val);
         }
     }
     memset(d->buckets, 0, (size_t)d->capacity * sizeof(bz_entry_t));
@@ -2444,6 +2583,10 @@ void bz_dict_keys_gen(void* dp, void*** keys_out, int64_t* n_out) {
 // bz_dict_values_str — string-keyed table (key_size == 0).
 // issue #622 / stdlib §4.8: values are returned in insertion order via order[].
 void bz_dict_values_str(void* dp, void*** vals_out, int64_t* n_out) {
+    if (dp) dict_lend_vals((bz_dict_t*)dp);   // #9543 lane A: a lending read
+    bz_dict_values_str_tracked(dp, vals_out, n_out);
+}
+void bz_dict_values_str_tracked(void* dp, void*** vals_out, int64_t* n_out) {
     auto* d = (bz_dict_t*)dp;
     int64_t n = d ? d->count : 0;
     auto** vals = (void**)malloc((size_t)(n > 0 ? n : 1) * sizeof(void*));
@@ -2466,6 +2609,10 @@ void bz_dict_values_str(void* dp, void*** vals_out, int64_t* n_out) {
 // bz_dict_values_str; the key_size check guards against null/uninitialized dicts.
 // issue #622 / stdlib §4.8: values are returned in insertion order via order[].
 void bz_dict_values_gen(void* dp, void*** vals_out, int64_t* n_out) {
+    if (dp) dict_lend_vals((bz_dict_t*)dp);   // #9543 lane A: a lending read
+    bz_dict_values_gen_tracked(dp, vals_out, n_out);
+}
+void bz_dict_values_gen_tracked(void* dp, void*** vals_out, int64_t* n_out) {
     auto* d = (bz_dict_t*)dp;
     int64_t n = d ? d->count : 0;
     auto** vals = (void**)malloc((size_t)(n > 0 ? n : 1) * sizeof(void*));

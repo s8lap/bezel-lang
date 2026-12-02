@@ -1997,6 +1997,19 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             // reclaims only the SURVIVING box (no double-free).
             if (!elemDisp && isDict)
                 elemDisp = dictValueBoxFreer(it->collTy);
+            // #9543 lane A (§28.9 uniform +1, stdlib §4.8 / §4.17, v0.361): the
+            // DICTIONARY twin of the #9112 function-element arm below. A
+            // borrowing `Dictionary` / `SortedDictionary` whose VALUE is a
+            // function type holds +1 per value (every store TAKES through
+            // `emitDictFnValueTake`), so the holder's disposal of an `owned`
+            // field gives each value back. The kind gate is the dictionary sink's
+            // own row (`fnSlotSinkForDictionaryHead`), so `OwningDictionary`
+            // never reaches it; `collElem` is the resolved V, as at the take.
+            if (!elemDisp && isDict && !collIsOwning && collElem &&
+                    fnSlotSinkForDictionaryHead(slotCollectionHead(it->collTy)) ==
+                        FnSlotSink::DictionaryValue &&
+                    isFnSlotPaired(FnSlotSink::DictionaryValue, collElem))
+                elemDisp = fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
             // fix #9112 (§28.11 / §28.9 / §14.1, v0.359): the FUNCTION-typed
             // twin of the string arm above. §28.11's element-slot policy puts a
             // function type in the SAME *runtime-managed reference* row as

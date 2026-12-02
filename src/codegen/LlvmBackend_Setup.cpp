@@ -21988,6 +21988,21 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         !disposeStack_.empty()) {
         Disposal d{slot, nullptr};
         d.dict = true;
+        // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §5): the one exception
+        // to the null value disposer. A function VALUE of a borrowing
+        // `Dictionary<K, F>` is a paired slot, and `ToDictionary` takes a
+        // reference of the slot's own for each value it stores (the
+        // `ToDictionary` lowering in LlvmBackend_Calls3.cpp), so the free
+        // gives each back.
+        {
+            LocalDeclInitView dv = localDeclInitView(declNode);
+            const sema::TypeRef* dt = nullptr;
+            if (dv.type) dt = ctx_.resolvedType(*dv.type);
+            if (!dt && dv.init) dt = ctx_.exprType(*dv.init);
+            if (isDictFnValueSlotPaired(dt))
+                d.dictValueDisposer =
+                    fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
+        }
         disposeStack_.back().push_back(d);
     }
     // fix #3880 / §29.1 / §28.9 / §28.11: a plain `const`/`var` bound to
@@ -24870,6 +24885,12 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                                 d.dictValueDisposer = stringElementReleaseThunk();
                         }
                     }
+                    // #9543 lane A (§28.9 / §28.11, v0.361): the paired
+                    // function VALUE slot, as in the synchronous `using` arm below.
+                    if (!d.dictValueDisposer && !dictIsOwning &&
+                        isDictFnValueSlotPaired(dt))
+                        d.dictValueDisposer =
+                            fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
                 }
                 // fix #2660 / §15.4: a literal-tree root — ["primes": [...]] etc.
                 // fix #5106 follow-up (§15.4/§28.9/§28.11, v0.313): the
@@ -26270,6 +26291,14 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                         d.dictValueDisposer = stringElementReleaseThunk();
                 }
             }
+            // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): a
+            // borrowing dictionary's function VALUE slot is paired — every
+            // store took a reference of the slot's own — so the scope-end
+            // free gives each back.
+            if (!d.dictValueDisposer && !dictIsOwning &&
+                isDictFnValueSlotPaired(dictTy))
+                d.dictValueDisposer =
+                    fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
         }
         // fix #2660 / §15.4: a `using var groups: Dictionary<string, Array<int>>
         // := ["primes": […]]` literal tree — §15.4's own motivating example, and
@@ -37113,11 +37142,12 @@ static bool isBuiltinArrayComparerArg(const ast::Expr* callee, size_t i,
 // #9543 (§28.9 / §28.11, v0.361): the store spellings and their pairing are no
 // longer spelled here. The (receiver head, member, argument) triple maps to a
 // SINK KIND (`fnSlotSinkForBuiltinStore`, LlvmBackend_FnSlotSink.hpp), and the
-// relief applies iff that kind is PAIRED (`isFnSlotSinkPaired`), the same
-// predicate the store's take and the slot's give-back read. Only the
-// `ArrayElement` rows (`Add` / `Insert` / `Set` on `Array` / `IList`) are
-// paired today, so the answer is the Array row's; a sink that is paired later
-// gets its relief here from its own table row.
+// relief applies iff that kind is PAIRED and relieves its source
+// (`fnSlotSinkStoreRelievesSource`). The relieving rows are `ArrayElement`
+// (`Add` / `Insert` / `Set` on `Array` / `IList`). `DictionaryValue` (`Add` /
+// `TryAdd` on `Dictionary` / `SortedDictionary`, #9543 lane A) is paired but
+// does NOT relieve: its source local keeps its reference, as it did before
+// (LlvmBackend_FnSlotSink.hpp, *The dictionary value slot*).
 static bool isBuiltinArrayFunctionElementStore(const ast::Expr* callee, size_t i,
                                                const sema::SemaContext& ctx) {
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
@@ -37127,7 +37157,7 @@ static bool isBuiltinArrayFunctionElementStore(const ast::Expr* callee, size_t i
         return false;
     const FnSlotSink kind =
         fnSlotSinkForBuiltinStore(rt->headName(), ma->member, i);
-    if (!isFnSlotSinkPaired(kind)) return false;
+    if (!fnSlotSinkStoreRelievesSource(kind)) return false;
     const std::size_t slotArg = fnSlotSinkElementTypeArg(kind);
     if (slotArg >= rt->genericArgs.size() || !rt->genericArgs[slotArg])
         return false;
@@ -37146,14 +37176,15 @@ static bool isBuiltinArrayFunctionElementStore(const ast::Expr* callee, size_t i
 //     (`emitFunctionElementSlotRetain`), the sibling of the `Add` row
 //     `isBuiltinArrayFunctionElementStore` names. The element type is read
 //     as written; an unknown instantiation answers false (fails closed).
-// A local, a `ref`/`out` parameter, a dictionary element, a static field and
+// A local, a `ref`/`out` parameter, a static field and
 // a record field are plain stores and answer false.
 //
 // #9543 (§28.9 / §28.11, v0.361): the indexer row reads the receiver head's
 // SINK KIND (`fnSlotSinkForIndexerStore`, LlvmBackend_FnSlotSink.hpp) and
-// relieves iff that kind is PAIRED (`isFnSlotSinkPaired`), the same predicate
-// the indexer-set's take reads. Only `ArrayElement` (`Array` / `IList`) is
-// paired today, so a dictionary element still answers false.
+// relieves iff that kind is paired and relieves its source
+// (`fnSlotSinkStoreRelievesSource`): `ArrayElement` (`Array` / `IList`). A
+// `DictionaryValue` slot (`Dictionary` / `SortedDictionary`, #9543 lane A) is
+// paired but does not relieve, so a dictionary element still answers false.
 static bool storeTargetTakesReferenceOfItsOwn(const ast::Expr& t,
                                               const sema::SemaContext& ctx) {
     const sema::TypeRef* rt = ctx.exprType(t);
@@ -37164,7 +37195,7 @@ static bool storeTargetTakesReferenceOfItsOwn(const ast::Expr& t,
         if (!at || at->kind != sema::TypeRef::Kind::Named || at->declaration)
             return false;
         const FnSlotSink kind = fnSlotSinkForIndexerStore(at->headName());
-        if (!isFnSlotSinkPaired(kind)) return false;
+        if (!fnSlotSinkStoreRelievesSource(kind)) return false;
         const std::size_t slotArg = fnSlotSinkElementTypeArg(kind);
         if (slotArg >= at->genericArgs.size() || !at->genericArgs[slotArg])
             return false;
@@ -46062,6 +46093,16 @@ bool Emitter::lowerOwnedCollectionFieldStore(const ast::Expr& target,
                        n == "Set";
             }(collTy->headName()))
         elemDisp = stringElementReleaseThunk();
+    // #9543 lane A (§28.9 uniform +1, stdlib §4.8 / §4.17, v0.361): the
+    // displaced `Dictionary` / `SortedDictionary` field whose VALUE is a
+    // function type gives each value's +1 back, as the holder's disposal
+    // (`emitOwnedFieldDisposals`' dictionary arm) does.
+    if (!elemDisp && isDict && !collIsOwning && collTy && collElem &&
+            fnSlotSinkForDictionaryHead(slotCollectionHead(collTy)) ==
+                FnSlotSink::DictionaryValue &&
+            isFnSlotPaired(FnSlotSink::DictionaryValue,
+                           resolveTypeParamRef(collElem)))
+        elemDisp = fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
 
     llvm::Value* disp = elemDisp
         ? llvm::cast<llvm::Value>(elemDisp)
@@ -60489,8 +60530,14 @@ void Emitter::freeUnboundOwnedBorrowingArrayTemp(
     if (isFreshOwnerlessDictMaterializerExpr(recvExpr)) {
         auto* fn = declareC("bz_dict_free", llvm::Type::getVoidTy(llvm_),
                             {ptrTy(), ptrTy()});
-        builder_.CreateCall(
-            fn, {recvVal, llvm::ConstantPointerNull::get(ptrTy())});
+        // #9543 lane A (§28.9 / §28.11, v0.361): a function VALUE column is
+        // a paired slot — `ToDictionary` took a reference of the slot's own
+        // for each value — so the free gives each back (unless the caller
+        // says the column escapes the temporary).
+        llvm::Value* valDisp = llvm::ConstantPointerNull::get(ptrTy());
+        if (!dictValueColumnEscapes && isDictFnValueSlotPaired(recvTy))
+            valDisp = fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
+        builder_.CreateCall(fn, {recvVal, valDisp});
         return;
     }
     if (!isFreshOwnerlessArrayMaterializerExpr(recvExpr) &&
@@ -72909,6 +72956,11 @@ Emitter::Disposal Emitter::buildCollectionTempDisposal(
             d.dictValueDisposer = dictValueBoxFreer(collTy);
         if (!d.dictValueDisposer && !isOwning && isStrElem(vTy, /*owning=*/false))
             d.dictValueDisposer = stringElementReleaseThunk();
+        // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): a
+        // borrowing dictionary's function VALUE slot is paired — every store
+        // took a reference of the slot's own — so the free gives each back.
+        if (!d.dictValueDisposer && !isOwning && isDictFnValueSlotPaired(collTy))
+            d.dictValueDisposer = fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
         return d;
     }
 
@@ -73293,6 +73345,11 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         valTy->primitive == sema::PrimitiveType::String &&
         elementPolicyFor(valTy, /*owning=*/false).cat ==
             ElementPolicy::Category::RuntimeManaged;
+    // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8): a borrowing
+    // dictionary literal whose value type is a function type pairs its value
+    // slot, as `Add` does.
+    const bool dictFnValuePaired =
+        !dictValIsOwning && isDictFnValueSlotPaired(dictTy);
 
     // --- 1. Allocate the backing hash table (same as lowerNew Dictionary). ---
     llvm::Value* dict = nullptr;
@@ -73468,6 +73525,8 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         // retain-before-encode ordering of the `.Add(k,v)` lowering.
         if (dictIsStringValue && !isPlusOneStringProducer(cl->elements[i].get()))
             emitStringRetain(v);
+        // #9543 lane A: each value takes a reference of the slot's own.
+        if (dictFnValuePaired) emitDictFnValueTake(v, cl->elements[i].get());
         llvm::Value* vPtr = encodeVal(v, cl->elements[i].get());
         if (keyTy) {
             auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),

@@ -608,8 +608,15 @@ llvm::Function* Emitter::fnSlotReleaseThunk(FnSlotSink kind) {
     case FnSlotSink::TaskResult:   // a `Task<Object>` result: an `Object` slot
         return declareC("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
                         {ptrTy()});
-    case FnSlotSink::ArrayElement:
     case FnSlotSink::DictionaryValue:
+        // #9543 lane A: the table's give-back is the RUNTIME's
+        // (`bz_dict_fnval_release`, bezel_runtime_collections.cpp), because
+        // only the table knows whether it has lent a value to a reader that
+        // took no reference of its own — see LlvmBackend_FnSlotSink.hpp,
+        // *The dictionary value slot*.
+        return declareC("bz_dict_fnval_release", llvm::Type::getVoidTy(llvm_),
+                        {ptrTy()});
+    case FnSlotSink::ArrayElement:
     case FnSlotSink::QueueElement:
     case FnSlotSink::StackElement:
     case FnSlotSink::LinkedListElement:

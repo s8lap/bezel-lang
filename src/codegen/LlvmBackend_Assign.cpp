@@ -1665,6 +1665,11 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         if (valLlvm->isIntegerTy(64)) return asI64;
         return builder_.CreateTrunc(asI64, valLlvm);
     }
+    // #9543 lane A (§28.9, v0.361): the value is LENT by the table (the
+    // runtime read above records it). A consumer that takes a reference of
+    // its own right here confirms the read (`confirmFnSlotReadTaken`) and
+    // the table keeps giving its function values back.
+    noteFnSlotLentRead(valPtr, llvm::dyn_cast<llvm::CallInst>(found));
     return valPtr;  // pointer value (string / object)
 }
 
@@ -2725,6 +2730,16 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     if (isStrVal && !valIsFreshPlusOneString &&
         (!valueExpr || !isPlusOneStringProducer(valueExpr)))
         emitStringRetain(val);
+    // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): a borrowing
+    // dictionary's function VALUE slot is paired. `d[k] := v` takes a
+    // reference of the slot's own (before the store, so a self-overwrite
+    // `d[k] := d[k]` still holds the value when the old one is given back),
+    // and the disposing setter gives back the reference of the value it
+    // replaces.
+    if (!dictIsOwning2 && isDictFnValueSlotPaired(recvTy)) {
+        if (!valDisp) valDisp = fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
+        emitDictFnValueTake(val, valueExpr);
+    }
     llvm::Value* vPtr = encodeValue(val);
     if (keyTy) {
         // fix #6541 (§5.1, v0.338): `d[7] := v` at `Dictionary<long, V>` is the

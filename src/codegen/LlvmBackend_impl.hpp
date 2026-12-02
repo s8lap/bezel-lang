@@ -17536,6 +17536,39 @@ private:
         return isFunctionElementSlotPaired(slotCollectionHead(collTy), el);
     }
 
+    // #9543 lane A (§28.9 / §28.11, v0.361): retain every value of the
+    // function-valued dictionary `dict` for its slot (a store that filled the
+    // table with plain copies takes each slot's reference afterwards — the
+    // `ToDictionary` lowering). `strKey` picks the string-key table's
+    // snapshot. Each reference is the slot's EXTRA one (`bz_dict_fnval_take`).
+    void emitDictRetainFnValues(llvm::Value* dict, bool strKey);
+
+    // #9543 lane A (§28.9 / §28.11, v0.361): the TAKE of the dictionary value
+    // slot, and the drop of a fresh producer's reference that was not stored
+    // after all. See LlvmBackend_FnSlotSink.hpp, *The dictionary value slot*:
+    // a dictionary store uses THESE, never `emitFnSlotTake` /
+    // `emitClosureRelease`, because the slot's give-back tells the two kinds
+    // of reference apart by a count the runtime take keeps.
+    void emitDictFnValueTake(llvm::Value* v, const ast::Expr* arg);
+    void emitDictFnValueDrop(llvm::Value* v);
+
+    // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): is the VALUE
+    // slot of the built-in borrowing dictionary `dictTy` (`Dictionary` /
+    // `SortedDictionary`, `fnSlotSinkForDictionaryHead`) a PAIRED function
+    // slot? The value's type is the generic argument
+    // `fnSlotSinkElementTypeArg(DictionaryValue)` names, read through
+    // `isFnSlotPaired` (a type parameter resolves through the active
+    // instantiation). Every store into such a dictionary takes a reference of
+    // the slot's own and every release of a value gives it back.
+    bool isDictFnValueSlotPaired(const sema::TypeRef* dictTy) const {
+        if (!dictTy) return false;
+        const FnSlotSink kind =
+            fnSlotSinkForDictionaryHead(slotCollectionHead(dictTy));
+        const std::size_t a = fnSlotSinkElementTypeArg(kind);
+        if (a >= dictTy->genericArgs.size()) return false;
+        return isFnSlotPaired(kind, dictTy->genericArgs[a]);
+    }
+
     // fix #9104 / #9112 (§28.11, §28.9, v0.359): the GIVE-BACK half of the
     // function row — the per-element RELEASE thunk (the `void(void*)` callback
     // the runtime's collection free / disposing setters call per element).
@@ -17588,6 +17621,44 @@ private:
     // `isFnSlotPaired(kind, slotTy)` first: a take into an unpaired slot has
     // no give-back and strands the reference.
     void emitFnSlotTake(llvm::Value* v, const ast::Expr* arg);
+
+    // #9543 lane A (§28.9, v0.361): the READ half of the dictionary value
+    // slot — see LlvmBackend_FnSlotSink.hpp, *The dictionary value slot*.
+    //
+    // A function value read out of a `Dictionary` / `SortedDictionary` is
+    // LENT by default: the runtime read records the hand-out on the table,
+    // and the slot's give-back then keeps any reference a plain copy could
+    // be relying on. A reader that takes a reference of its OWN, before
+    // anything else can run, CONFIRMS the read, which turns it into the
+    // runtime's `_tracked` twin (the same read, no record) — so a fresh value
+    // is still given back with the slot.
+    //
+    //   noteFnSlotLentRead(result, read)   the read lowering, as its LAST
+    //       step: `read` is the lending runtime call (`bz_dict_try_get_str` /
+    //       `_gen`), `result` the function value it produced.
+    //   fnSlotReadIsPending(v)             is `v` the result of the most
+    //       recent lent read, with nothing emitted since that could run user
+    //       code or let a table's value go?
+    //   confirmFnSlotReadTaken(v)          the consumer has JUST emitted its
+    //       own retain of `v` and HOLDS that reference for as long as it — or
+    //       anything it hands `v` to — can use the value. Returns whether the
+    //       read was confirmed; a `false` leaves the read lent (a leak of a
+    //       fresh value at worst), never unsound.
+    //
+    // A consumer that retains only for the duration of an operation while a
+    // plain copy of `v` lives on elsewhere (an unpaired slot, a +0 local)
+    // must NOT confirm: the copy would outlive the reference. Not confirming
+    // is always safe.
+    struct FnSlotLentRead {
+        llvm::Value* result = nullptr;
+        llvm::CallInst* read = nullptr;
+        llvm::BasicBlock* endBB = nullptr;
+        llvm::Instruction* endInst = nullptr;  // null: endBB was empty
+    };
+    FnSlotLentRead lastFnSlotLentRead_;
+    void noteFnSlotLentRead(llvm::Value* result, llvm::CallInst* read);
+    bool fnSlotReadIsPending(llvm::Value* v) const;
+    bool confirmFnSlotReadTaken(llvm::Value* v);
 
     // #2608 / #2635 / §28.11 / stdlib §4.3: record an OWNING array-backed
     // collection's element disposer in its `bz_array_t` header at CONSTRUCTION,

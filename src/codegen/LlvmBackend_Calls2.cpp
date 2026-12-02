@@ -14313,14 +14313,27 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // callee is not this shape and is not touched: its slot keeps
             // the reference for the whole scope.
             const bool calleeIsField = calleeReadsClosureField(call.callee.get());
-            if (calleeIsField) emitClosureRetain(closurePtr);
+            // #9543 lane A (§28.9 / §28.3.11, v0.361): the callee is a
+            // function value READ out of a dictionary slot (`d[k](args)`).
+            // The slot holds the reference, and the callee may make the
+            // table let it go while it runs (`d.Remove(k)`, `d.Clear()`, an
+            // overwrite) — the field arm's shape one holder over. So the call
+            // takes a reference of its OWN for the duration of the call,
+            // which also makes this read a reference-taking one: the table
+            // records no lend for it (`confirmFnSlotReadTaken`). The callee
+            // pointer is used for the call alone, so the reference covers
+            // every use of the value.
+            const bool calleeIsDictSlot =
+                !calleeIsField && fnSlotReadIsPending(closurePtr);
+            if (calleeIsField || calleeIsDictSlot) emitClosureRetain(closurePtr);
+            if (calleeIsDictSlot) confirmFnSlotReadTaken(closurePtr);
             llvm::Value* ccRes = emitClosureCall(closurePtr, calleeTy, &call);
             // `!diverged_` mirrors #4078's release discipline in
             // `emitClosureCall` and #8763's property twin (a leak on the
             // throw path is the safe direction; the reference is never
             // released twice).
-            if (calleeIsField && !diverged_ && closurePtr &&
-                closurePtr->getType()->isPointerTy())
+            if ((calleeIsField || calleeIsDictSlot) && !diverged_ &&
+                closurePtr && closurePtr->getType()->isPointerTy())
                 emitClosureRelease(closurePtr);
             // fix-forward #9257 (§28.9 / §28.3.11, v0.359): a DIRECTLY
             // invoked mixed-arm conditional `(if c then P else g)(5)`. Its

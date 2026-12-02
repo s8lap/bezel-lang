@@ -1409,6 +1409,145 @@ llvm::Value* Emitter::emitCounterTotal(llvm::Value* dict,
 // indexer get/set lower through the identical bz_array_* runtime. IOwningList<T>
 // is the only owning-set (disposing) one; IReadOnlyList<T> / IList<T> are
 // borrowing — IReadOnlyList<T> is read-only so its setter branch never runs.
+// #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8): give every value of a
+// function-valued borrowing dictionary a reference of the slot's own — the
+// values snapshot walk `emitCounterTotal` uses, retaining each slot.
+void Emitter::emitDictRetainFnValues(llvm::Value* dict, bool strKey) {
+    llvm::Value* valsSlot = entryAlloca(ptrTy());
+    llvm::Value* cntSlot = entryAlloca(i64());
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), valsSlot);
+    builder_.CreateStore(builder_.getInt64(0), cntSlot);
+    // The `_tracked` snapshot: this walk IS a reference-taking reader (each
+    // value read is retained below, before anything else runs), so it does
+    // not record a lend on the table.
+    auto* vfn = declareC(strKey ? "bz_dict_values_str_tracked"
+                                : "bz_dict_values_gen_tracked",
+                         llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), ptrTy(), ptrTy()});
+    builder_.CreateCall(vfn, {dict, valsSlot, cntSlot});
+    llvm::Value* vals = builder_.CreateLoad(ptrTy(), valsSlot, "dfr.vals");
+    llvm::Value* n = builder_.CreateLoad(i64(), cntSlot, "dfr.n");
+    llvm::Value* idxSlot = entryAlloca(i64());
+    builder_.CreateStore(builder_.getInt64(0), idxSlot);
+    auto* condBB = llvm::BasicBlock::Create(llvm_, "dfr.cond", currentFn_);
+    auto* bodyBB = llvm::BasicBlock::Create(llvm_, "dfr.body", currentFn_);
+    auto* endBB = llvm::BasicBlock::Create(llvm_, "dfr.end", currentFn_);
+    builder_.CreateBr(condBB);
+    builder_.SetInsertPoint(condBB);
+    llvm::Value* i = builder_.CreateLoad(i64(), idxSlot);
+    builder_.CreateCondBr(builder_.CreateICmpSLT(i, n), bodyBB, endBB);
+    builder_.SetInsertPoint(bodyBB);
+    llvm::Value* slot = builder_.CreateGEP(ptrTy(), vals, i);
+    builder_.CreateCall(
+        declareC("bz_dict_fnval_take", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        {builder_.CreateLoad(ptrTy(), slot)});
+    builder_.CreateStore(builder_.CreateAdd(i, builder_.getInt64(1)), idxSlot);
+    builder_.CreateBr(condBB);
+    builder_.SetInsertPoint(endBB);
+    auto* freeFn = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    builder_.CreateCall(freeFn, {vals});
+}
+
+// #9543 lane A (§28.9 / §28.11, v0.361): the TAKE of the dictionary value
+// slot (LlvmBackend_FnSlotSink.hpp, *The dictionary value slot*). A fresh +1
+// producer's reference is transferred into the slot, exactly as
+// `emitFnSlotTake` does. Any other value is retained THROUGH THE RUNTIME
+// (`bz_dict_fnval_take`), which also counts the reference on the cell as an
+// extra one: that count is what lets the slot's give-back return it even
+// after the table has lent a value. A value that was itself just read out of
+// a dictionary is a reader taking a reference of its own, so the read is
+// confirmed.
+void Emitter::emitDictFnValueTake(llvm::Value* v, const ast::Expr* arg) {
+    if (!v || !v->getType()->isPointerTy()) return;
+    if (isClosureSlotProducer(arg)) return;
+    builder_.CreateCall(
+        declareC("bz_dict_fnval_take", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        {v});
+    confirmFnSlotReadTaken(v);
+}
+
+// A fresh +1 producer's reference that the store did not put in a slot after
+// all (`TryAdd` on a present key): dropped under the slot's give-back rule.
+void Emitter::emitDictFnValueDrop(llvm::Value* v) {
+    if (!v || !v->getType()->isPointerTy()) return;
+    builder_.CreateCall(
+        declareC("bz_dict_fnval_drop", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        {v});
+}
+
+// #9543 lane A (§28.9, v0.361): the read half of the dictionary value slot
+// (declared with its contract in LlvmBackend_impl.hpp).
+void Emitter::noteFnSlotLentRead(llvm::Value* result, llvm::CallInst* read) {
+    lastFnSlotLentRead_ = {};
+    if (!result || !read || !result->getType()->isPointerTy()) return;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb) return;
+    lastFnSlotLentRead_.result = result;
+    lastFnSlotLentRead_.read = read;
+    lastFnSlotLentRead_.endBB = bb;
+    lastFnSlotLentRead_.endInst = bb->empty() ? nullptr : &bb->back();
+}
+
+// Nothing has been emitted since the read's lowering ended except
+// instructions that cannot run user code or let a table's value go: no call
+// other than the retain itself (`bz_closure_retain`, or the dictionary slot's
+// `bz_dict_fnval_take`), and no branch (the insertion point
+// is still the block the read ended in). The scan compares instruction
+// ADDRESSES and dereferences only instructions it reaches from the block.
+bool Emitter::fnSlotReadIsPending(llvm::Value* v) const {
+    const FnSlotLentRead& r = lastFnSlotLentRead_;
+    if (!v || r.result != v || !r.read) return false;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || bb != r.endBB) return false;
+    if (builder_.GetInsertPoint() != bb->end()) return false;
+    bool after = (r.endInst == nullptr);
+    for (llvm::Instruction& ins : *bb) {
+        if (!after) {
+            if (&ins == r.endInst) after = true;
+            continue;
+        }
+        if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&ins)) {
+            const llvm::Function* f = cb->getCalledFunction();
+            if (!f || (f->getName() != "bz_closure_retain" &&
+                       f->getName() != "bz_dict_fnval_take"))
+                return false;
+        }
+        if (ins.isTerminator()) return false;
+    }
+    return after;
+}
+
+bool Emitter::confirmFnSlotReadTaken(llvm::Value* v) {
+    if (!fnSlotReadIsPending(v)) return false;
+    const llvm::Instruction* noted = lastFnSlotLentRead_.read;
+    lastFnSlotLentRead_ = {};
+    // The record holds raw pointers. Before the read is dereferenced, find
+    // it (by ADDRESS) among the current function's instructions, so a record
+    // that outlived an erased instruction can never be written through.
+    llvm::CallInst* read = nullptr;
+    for (llvm::BasicBlock& b : *builder_.GetInsertBlock()->getParent()) {
+        for (llvm::Instruction& ins : b)
+            if (&ins == noted) {
+                read = llvm::dyn_cast<llvm::CallInst>(&ins);
+                break;
+            }
+        if (read) break;
+    }
+    if (!read) return false;
+    const llvm::Function* f = read->getCalledFunction();
+    if (!f) return false;
+    const char* twin = nullptr;
+    if (f->getName() == "bz_dict_try_get_gen")
+        twin = "bz_dict_try_get_gen_tracked";
+    else if (f->getName() == "bz_dict_try_get_str")
+        twin = "bz_dict_try_get_str_tracked";
+    if (!twin) return false;
+    llvm::FunctionCallee tw =
+        module_->getOrInsertFunction(twin, read->getFunctionType());
+    read->setCalledFunction(tw);
+    return true;
+}
+
 bool Emitter::isListInterfaceName(const sema::TypeRef* rt, bool* outOwning) {
     if (outOwning) *outOwning = false;
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
@@ -13670,6 +13809,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // Derived from dictValPol (elementPolicyFor) which now handles both Class
         // and Interface correctly per §28.11 v0.135 fix #619.
         llvm::Function* dictValClassDisposer = dictValPol.disposerThunk;
+        // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): a
+        // borrowing Dictionary / SortedDictionary whose VALUE is a function
+        // type pairs its value slot. Add / TryAdd take a reference of the
+        // slot's own (`emitDictFnValueTake`: a +1 producer is transferred,
+        // any other value retained); Remove / Clear give it back through
+        // `fnSlotReleaseThunk(DictionaryValue)`, as the overwrite and the
+        // dictionary's teardown do.
+        const bool dictFnValuePaired =
+            !dictValIsOwning && isDictFnValueSlotPaired(recvTy);
 
         // Helper: extract the (data, code-point length, storage width) TRIPLE
         // every string-key runtime entry point takes. fix #4499 (spec §4.6 /
@@ -15272,6 +15420,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (!disp) disp = dictValueBoxFreer(recvTy);
             if (!disp && dictIsStringValue)
                 disp = stringElementReleaseThunk();
+            if (!disp && dictFnValuePaired)
+                disp = fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
             llvm::Value* dispV = disp
                 ? llvm::cast<llvm::Value>(disp)
                 : llvm::ConstantPointerNull::get(ptrTy());
@@ -15381,6 +15531,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.SetInsertPoint(dupBB);
             if (dictValIsOwning && dictValClassDisposer)
                 builder_.CreateCall(dictValClassDisposer, {v});
+            // #9543 lane A: the value is not stored, so a +1 producer's
+            // reference (which the insert would have transferred) is dropped
+            // here; a borrowed value took nothing.
+            if (dictFnValuePaired &&
+                isClosureSlotProducer(call.args[1].value.get()))
+                emitDictFnValueDrop(v);
             llvm::BasicBlock* dupEnd = builder_.GetInsertBlock();
             builder_.CreateBr(endBB);
             // insBB: absent — the insert path is `Add`'s, verbatim (#429 / §28.9
@@ -15389,6 +15545,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (dictIsStringValue &&
                 !isPlusOneStringProducer(call.args[1].value.get()))
                 emitStringRetain(v);
+            if (dictFnValuePaired)
+                emitDictFnValueTake(v, call.args[1].value.get());
             llvm::Value* vPtr = encodeValue(v);
             if (keyTy) {
                 auto* fn = declareC("bz_dict_set_gen",
@@ -15562,6 +15720,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (dictIsStringValue &&
                 !isPlusOneStringProducer(valExpr))
                 emitStringRetain(v);
+            if (dictFnValuePaired) emitDictFnValueTake(v, valExpr);
             llvm::Value* vPtr = encodeValue(v);
             if (keyTy) {
                 auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
@@ -15668,6 +15827,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (!valDisp) valDisp = dictValueBoxFreer(recvTy);
             if (!valDisp && dictIsStringValue)
                 valDisp = stringElementReleaseThunk();
+            if (!valDisp && dictFnValuePaired)
+                valDisp = fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
             if (keyTy) {
                 // fix #6419: both generic-key returns are hoisted into
                 // `removeResult` so the receiver's §28.3 reclaim can run on the

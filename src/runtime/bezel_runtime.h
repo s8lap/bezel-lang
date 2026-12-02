@@ -441,6 +441,13 @@ void    bz_dict_set_dyn_disposers(void* d, void (*dispose_val)(void*),
 // its first `len/width` code points so distinct keys collided into one entry.
 bool    bz_dict_try_get_str(void* d, const char* k, int64_t k_len, int8_t k_w,
                             void** out);
+// #9543 lane A (spec §28.9, v0.361): the same read for a reader that takes a
+// reference of its own to the value before anything else can run. The plain
+// entry point records on the table that a value was LENT (handed out with no
+// reference), and a table that has lent a value keeps every function value it
+// holds — see `dict_val_giveback` in bezel_runtime_collections.cpp.
+bool    bz_dict_try_get_str_tracked(void* d, const char* k, int64_t k_len,
+                                    int8_t k_w, void** out);
 void    bz_dict_set_str(void* d, const char* k, int64_t k_len, int8_t k_w,
                         void* val);
 
@@ -493,6 +500,7 @@ void* bz_dict_alloc_generic(int64_t key_size,
                              uint64_t (*hash)(const void* key),
                              bool     (*eq)(const void* a, const void* b));
 bool  bz_dict_try_get_gen(void* d, const void* key, void** out);
+bool  bz_dict_try_get_gen_tracked(void* d, const void* key, void** out);  // #9543 lane A
 void  bz_dict_set_gen(void* d, const void* key, void* val);
 
 // issue #388 / stdlib §4.9: generic-key counterpart to bz_dict_set_str_disposing
@@ -542,6 +550,23 @@ void bz_dict_values_str(void* d, void*** vals_out, int64_t* n_out);
 // bz_dict_values_gen — for generic-key dictionaries (key_size > 0). Returns
 // the same shape: a malloc'd void** array of `n` slot values.
 void bz_dict_values_gen(void* d, void*** vals_out, int64_t* n_out);
+// #9543 lane A (spec §28.9, v0.361): the reference-taking reader's twins of the
+// two snapshots above (see bz_dict_try_get_str_tracked), and the three entry
+// points of the function-VALUE slot's reference:
+//   bz_dict_fnval_take     a store of a value that is not a fresh producer's
+//                          retains it for the slot (and counts the reference
+//                          on the cell as an extra one);
+//   bz_dict_fnval_release  the disposer codegen installs. A NO-OP when called
+//                          directly: the table's own letting-go paths give
+//                          the reference back, under the rule documented at
+//                          `dict_fnval_giveback`;
+//   bz_dict_fnval_drop     a fresh producer's reference that was not stored
+//                          after all, dropped under that same rule.
+void bz_dict_values_str_tracked(void* d, void*** vals_out, int64_t* n_out);
+void bz_dict_values_gen_tracked(void* d, void*** vals_out, int64_t* n_out);
+void bz_dict_fnval_take(void* v);
+void bz_dict_fnval_release(void* v);
+void bz_dict_fnval_drop(void* v);
 
 // fix #8279 / stdlib §4.8 / §29.2: release an ERASED `DictionaryEntry<K,V>`
 // SNAPSHOT — the array the erased `IReadOnlyCollection<DictionaryEntry<K,V>>`

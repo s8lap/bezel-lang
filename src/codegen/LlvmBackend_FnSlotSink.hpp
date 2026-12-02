@@ -25,7 +25,8 @@
 //   3. ESCAPE RELIEF. The closure escape walk (`ClosureEscapeWalker`, run by
 //      `Emitter::collectClosureReleaseEligible`) does not read a store into a
 //      PAIRED slot as an escape, so the source local still releases its own
-//      reference at its scope end.
+//      reference at its scope end. (`fnSlotSinkStoreRelievesSource`: every
+//      paired kind but the dictionary value, below.)
 //
 // The three parts read ONE question, `isFnSlotSinkPaired`. If they disagree, a
 // reference is stranded (a leak: a take with no give-back, or a paired store
@@ -50,6 +51,48 @@
 // Steps a-c without d do nothing, because every part asks `isFnSlotSinkPaired`
 // first. Step d without b and c is a use-after-free: the walk's relief
 // releases the source while the slot still reads the value.
+//
+// THE DICTIONARY VALUE SLOT (#9543 lane A, `FnSlotSink::DictionaryValue`).
+// A dictionary hands its values out by many routes (the indexer, `GetOrNull`,
+// `TryGetValue`'s `out`, `GetOrAdd`, `Values`, an entry's `.Value`, every
+// enumeration), and before the slot was paired every one of them handed out a
+// plain copy that stayed valid because the dictionary never let a value go.
+// Pairing the slot must not turn any of those copies into a dangling one, and
+// a list of read spellings cannot promise that (two attempts were refuted on
+// exactly that, #10028). So the three parts differ from the Array's:
+//
+//   1. TAKE: `Emitter::emitDictFnValueTake`, not `emitFnSlotTake`. A fresh
+//      producer's reference is still moved in; any other value is retained
+//      by the RUNTIME (`bz_dict_fnval_take`), which counts that reference on
+//      the closure cell as an extra one.
+//   2. GIVE-BACK: `fnSlotReleaseThunk(DictionaryValue)` is the runtime's
+//      `bz_dict_fnval_release`, a marker the table's letting-go paths
+//      recognise. The rule lives in ONE runtime routine
+//      (`dict_fnval_giveback`, bezel_runtime_collections.cpp): an extra
+//      reference is always given back (the cell is left with every reference
+//      it had before pairing); a reference the value always had is given
+//      back only while the table has not LENT a value, and every reading
+//      entry point of the runtime records the lend. No read route can be
+//      missed, because there is no other way to get a value out.
+//   3. NO ESCAPE RELIEF (`fnSlotSinkStoreRelievesSource`). A relieved source
+//      local would drop, in compiled code, a reference it kept before
+//      pairing — outside the rule in 2, so a lent copy could outlive it. The
+//      source local keeps its reference exactly as before (a leak that is
+//      not new); closing it needs the local's release routed through the
+//      same runtime rule, which is left for a follow-up.
+//
+// PRECISION, not safety: a reader that takes a reference of its own right at
+// the read confirms it (`Emitter::confirmFnSlotReadTaken`), which swaps the
+// runtime read for its `_tracked` twin, so the table is not marked lent and a
+// fresh value is released with its slot. An unconfirmed route leaks a fresh
+// value, as it did before pairing; it never frees one in use.
+//
+// For another lane: a consumer that RETAINS a function value for a holder of
+// its own (and keeps that reference for as long as the holder has the value)
+// may call `confirmFnSlotReadTaken(v)` right after its retain. It returns
+// false, and changes nothing, unless `v` is the result of the dictionary read
+// just lowered with nothing emitted in between. Never confirm for a
+// temporary retain while a plain copy of `v` goes on to live elsewhere.
 //
 // This header holds the parts the namespace-scope escape walkers
 // (LlvmBackend_Setup.cpp) read as well as the `Emitter`, so they are free
@@ -104,9 +147,9 @@ enum class FnSlotSink : std::uint8_t {
 constexpr bool isFnSlotSinkPaired(FnSlotSink k) {
     switch (k) {
     case FnSlotSink::ArrayElement:
+    case FnSlotSink::DictionaryValue:
         return true;
     case FnSlotSink::None:
-    case FnSlotSink::DictionaryValue:
     case FnSlotSink::QueueElement:
     case FnSlotSink::StackElement:
     case FnSlotSink::LinkedListElement:
@@ -119,6 +162,14 @@ constexpr bool isFnSlotSinkPaired(FnSlotSink k) {
     return false;
 }
 
+// Does a store into a PAIRED slot of kind `k` relieve the escape walk, so that
+// the source local still releases its own reference at its scope end? Every
+// paired kind but the dictionary value: see *The dictionary value slot* above
+// (part 3).
+constexpr bool fnSlotSinkStoreRelievesSource(FnSlotSink k) {
+    return isFnSlotSinkPaired(k) && k != FnSlotSink::DictionaryValue;
+}
+
 // The element-slot sink of a built-in container, keyed on its head name
 // (`Emitter::slotCollectionHead`). Every head that names the SAME runtime slot
 // maps to the same kind, because the pair belongs to the RUNTIME slot, not to
@@ -127,6 +178,21 @@ constexpr FnSlotSink fnSlotSinkForCollectionHead(std::string_view head) {
     if (head == "Array" || head == "IList" || head == "IReadOnlyList" ||
         head == "FrozenArray")
         return FnSlotSink::ArrayElement;
+    return FnSlotSink::None;
+}
+
+// #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): the VALUE-slot
+// sink of a built-in BORROWING dictionary, keyed on its head name. Its own
+// table, not a row of `fnSlotSinkForCollectionHead`: that table names the
+// heads whose storage is the Array slot (its consumers read `genericArgs[0]`
+// as the element), while a dictionary's function value sits in its SECOND
+// generic argument (`fnSlotSinkElementTypeArg(DictionaryValue)`). Both heads
+// are the same runtime `bz_dict_t`. `OwningDictionary` is the owning family
+// (its values are moved in and disposed by the element policy), so it is not
+// listed.
+constexpr FnSlotSink fnSlotSinkForDictionaryHead(std::string_view head) {
+    if (head == "Dictionary" || head == "SortedDictionary")
+        return FnSlotSink::DictionaryValue;
     return FnSlotSink::None;
 }
 
@@ -147,6 +213,11 @@ constexpr FnSlotSink fnSlotSinkForBuiltinStore(std::string_view head,
         if (member == "Insert" || member == "Set")
             return argIndex == 1 ? FnSlotSink::ArrayElement : FnSlotSink::None;
     }
+    // `Add(key, value)` and `TryAdd(key, value)` take the value second
+    // (stdlib §4.8, §4.17).
+    if (fnSlotSinkForDictionaryHead(head) == FnSlotSink::DictionaryValue &&
+        (member == "Add" || member == "TryAdd"))
+        return argIndex == 1 ? FnSlotSink::DictionaryValue : FnSlotSink::None;
     return FnSlotSink::None;
 }
 
@@ -154,6 +225,9 @@ constexpr FnSlotSink fnSlotSinkForBuiltinStore(std::string_view head,
 // of head `head` (the same built-in caveat as `fnSlotSinkForBuiltinStore`).
 constexpr FnSlotSink fnSlotSinkForIndexerStore(std::string_view head) {
     if (head == "Array" || head == "IList") return FnSlotSink::ArrayElement;
+    // `d[k] := v` adds or replaces the value at `k` (stdlib §4.8, §4.17).
+    if (fnSlotSinkForDictionaryHead(head) == FnSlotSink::DictionaryValue)
+        return FnSlotSink::DictionaryValue;
     return FnSlotSink::None;
 }
 
