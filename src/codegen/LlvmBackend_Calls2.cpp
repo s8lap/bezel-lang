@@ -26439,6 +26439,160 @@ void Emitter::dropArgBoxCall(std::size_t idx) {
     pendingArgBoxReleases_.resize(idx);
 }
 
+// fix #10103 (§14.2 / §11.8 / §22.6, v0.361): the DECLARED RESULT of the
+// member an ERASED (unspecialised) generic template calls through one of its
+// type parameter's BOUNDS — the type of the PLACEHOLDER VALUE the template
+// lowers that call to.
+//
+// THE DEFECT (#10103).  A generic declaration is emitted TWICE: once per
+// instantiation (the monomorphised body) and once UNSPECIALISED — the
+// "template" — with its type parameters erased to the `int` (i32)
+// placeholder (§11.8 leaves the realisation strategy open; the erased
+// template is an implementation choice).  A type parameter whose constraint
+// is an INTERFACE is erased to that placeholder: §14.2 admits a RECORD for
+// an interface bound, and a record arrives BY VALUE where a class arrives
+// as a pointer, so there is no single uniform erased representation — the
+// #6870 reference erasure covers the `class`-bound and class-type-bound
+// shapes, and the interface-bound shape is the part #6870 leaves OPEN.
+//
+// ⇒ So inside the template a `T`-typed RECEIVER is an i32, and the
+// interface dispatch has nothing to dispatch on: issue #484's
+// non-pointer-receiver guard in `emitMethodCall` refuses the call,
+// `lowerExpr` returns null, and the enclosing expression does not lower.
+// At a RETURN-VALUE position that became the internal diagnostic
+//
+//     internal: return-value expression failed to lower to a value
+//     (degraded to a zero/null return value) — #2491
+//
+// and at a CALL-ARGUMENT position
+//
+//     internal: lowerExpr returned null for call argument in
+//     buildOrderedArgs — #1386
+//
+// — an internal ERROR, so a legal program was REFUSED TO COMPILE.  Both are
+// compiler defects (Appendix C): the open body is well formed — §14.2 puts
+// every bound's members on `T`'s surface and §22.6 resolves the overload
+// over that set — and the backend must lower it.
+//
+// ⇒⇒ MEASURED, the shape is NOT "two bounds with a same-named member":
+// the diagnostic fires for ONE bound as well, for a member of the FIRST
+// bound and of the SECOND, and for a GENERIC bound (`where E: IA<int>, IB`)
+// — the predicate is the interface bound itself, not the number of bounds
+// nor the member's name.  The #10064 fix (the receiver substitution read
+// at the bound the member came from) is a SEMANTIC fix and does not touch
+// this: the specialised body was always correct, and it is the OPEN body
+// that cannot lower.
+//
+// THE FIX.  The template lowers the bound-member call to a PLACEHOLDER value
+// of the member's DECLARED RESULT — the same zero/null the enclosing return
+// already degraded to — so the open body lowers each bound call to a value
+// and the internal diagnostics disappear.
+//
+// ⇒⇒ WHY THE PLACEHOLDER IS UNOBSERVABLE.  The erased template is reachable
+// only by a substitution that (a) fits the i32 placeholder (the #1943 /
+// #428 width gate) and (b) CONFORMS to the bound (§14.2).  (a) admits only
+// the primitive-width types, and (b) admits a primitive only for a bound the
+// standard library declares it against — the synthesized builtin
+// interfaces.  A USER interface admits no primitive, so a template over a
+// user-interface bound has NO reachable substitution: a local call
+// monomorphises (the parameter's declared type is the bare type parameter,
+// so the caller's own inference binds it and the specialised body runs),
+// and a cross-module call has no conforming primitive-width argument.  The
+// placeholder is therefore never observed — the specialised body, which is
+// what runs, computes the real value.
+//
+// ⇒⇒ The SYNTHESIZED builtin interfaces are EXCLUDED, deliberately: their
+// templates ARE live (at `int`), so a placeholder there would be an
+// OBSERVABLE wrong answer where today the compile is refused.  Every member
+// of those reachable from a generic body already has a placeholder dispatch
+// (`CompareTo`, `Equals`, `GetHashCode`, `ToString` — #6907 / #6933) or
+// is refused by sema (a static member, §22.12), so excluding them changes
+// nothing that works today.
+//
+// ⇒⇒ THE DISCRIMINATOR IS THE SCOPE, NOT THE NAME (#6870's fix-forward
+// finding): the receiver's type parameter is found by NAME among the
+// method's own generic parameters and the ENCLOSING TYPE's (§14.2: a bound
+// names "another type parameter — of the same declaration, or of the
+// enclosing type"), and the resolved TypeRef cannot tell a type parameter
+// from an always-available builtin of the same spelling.
+static const sema::TypeRef* erasedTemplateBoundCallReturnType(
+        const sema::MethodSymbol* currentMethod, sema::SemaContext& ctx,
+        sema::MethodSymbol* ms, const sema::TypeRef* recvTy,
+        const std::unordered_map<std::string_view, llvm::Type*>& genericSubst,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>&
+            genericSubstSemaTy) {
+    if (!ms || !ms->parent || !recvTy) return nullptr;
+    // The receiver must be a BARE TYPE PARAMETER: a declaration-less
+    // single-part Named ref with no generic arguments.
+    if (recvTy->kind != sema::TypeRef::Kind::Named || recvTy->declaration)
+        return nullptr;
+    if (!recvTy->astNode || !recvTy->astNode->name ||
+        recvTy->astNode->name->parts.size() != 1 ||
+        !recvTy->genericArgs.empty())
+        return nullptr;
+    const std::string_view pname = recvTy->headName();
+    // The ERASED TEMPLATE only: an active substitution means a real
+    // specialisation, whose receiver is the CONCRETE value (a class
+    // pointer, a record by value) and whose member call dispatches for
+    // real — the substitution is what makes the receiver a pointer.
+    if (genericSubst.count(pname) || genericSubstSemaTy.count(pname))
+        return nullptr;
+    // The type parameter that NAMES the receiver: the METHOD's own
+    // parameters first, then the ENCLOSING TYPE's.
+    const sema::GenericParamSymbol* gp = nullptr;
+    if (currentMethod) {
+        auto scan = [&](const std::vector<sema::Symbol*>& ps) {
+            if (gp) return;
+            for (sema::Symbol* s : ps) {
+                auto* cand =
+                    dynamic_cast<const sema::GenericParamSymbol*>(s);
+                if (cand && cand->name == pname) {
+                    gp = cand;
+                    return;
+                }
+            }
+        };
+        scan(currentMethod->genericParams);
+        if (!gp && currentMethod->parent)
+            scan(currentMethod->parent->genericParams);
+    }
+    if (!gp) return nullptr;
+    // The member must be declared by one of the parameter's BOUNDS (§14.2:
+    // "Inside the generic body, T's surface includes IFoo's members") or by
+    // one of that bound's ANCESTOR interfaces — the bound's surface includes
+    // its ancestors' members too.  EVERY bound is checked: with two bounds
+    // declaring same-name members, the member belongs to the bound that
+    // DECLARES it, which is not necessarily the first one.
+    const sema::TypeSymbol* bound = nullptr;
+    for (const sema::GenericParamConstraint& c : gp->constraints) {
+        if (c.kind != "type") continue;
+        const sema::TypeRef* b = c.importedBound;
+        if (!b && c.astBound) b = ctx.resolvedType(*c.astBound);
+        if (!b || !b->declaration) continue;
+        if (b->declaration->kind != ast::TypeDeclKind::Interface) continue;
+        std::vector<const sema::TypeSymbol*> work{b->declaration};
+        while (!work.empty()) {
+            const sema::TypeSymbol* t = work.back();
+            work.pop_back();
+            if (t == ms->parent) {
+                bound = b->declaration;
+                break;
+            }
+            for (sema::TypeSymbol* base : t->baseTypes) work.push_back(base);
+        }
+        if (bound) break;
+    }
+    if (!bound) return nullptr;
+    // A bound a PRIMITIVE conforms to keeps the template LIVE — see the
+    // comment above.
+    if (bound->isSynthesizedBuiltinInterface) return nullptr;
+    // The member's DECLARED RESULT — the placeholder value's type.  The
+    // caller lowers it: a type-parameter result is the i32 placeholder here
+    // (the same erasure the receiver has), and a reference result is a null
+    // pointer — the zero/null the enclosing return already degraded to.
+    return sema::methodReturnResolvedType(*ms, ctx);
+}
+
 llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                             std::vector<llvm::Value*>& args,
                             bool baseQualified,
@@ -27000,7 +27154,40 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
         // The specialized versions (called via emitInlineGenericMethod /
         // emitGenericSpecialization with concrete `ptr` args) have a real `ptr`
         // receiver and reach the dispatch correctly.
-        if (!recv->getType()->isPointerTy()) return nullptr;
+        //
+        // fix #10103 (§14.2 / §11.8 / §22.6, v0.361): the ONE shape that made
+        // this refusal a COMPILER DEFECT — a member declared by a BOUND of the
+        // receiver's type parameter (a `T`-typed receiver in the erased
+        // template, `where T: IFoo`).  The erased template has no pointer to
+        // dispatch on, so the call did not lower and the enclosing expression
+        // did not either: the internal "#2491" diagnostic at a return-value
+        // position and the internal "#1386" ERROR at a call-argument position
+        // (which REFUSED a legal program).  The template lowers such a call to
+        // a PLACEHOLDER value of the member's declared result instead — the
+        // template is unreachable for a user-interface bound (see
+        // `erasedTemplateBoundCallReturnType`'s own comment), so the
+        // placeholder is never observed, and the open body now lowers each
+        // bound call to a value.
+        if (!recv->getType()->isPointerTy()) {
+            // fix #10103 (§14.2 / §11.8 / §22.6, v0.361): the erased
+            // template's BOUND-MEMBER call lowers to a placeholder value of
+            // the member's declared result instead of not lowering at all.
+            if (const sema::TypeRef* boundRet =
+                        erasedTemplateBoundCallReturnType(
+                                currentMethod_, ctx_, ms, ifaceRecvTy,
+                                genericSubst_, genericSubstSemaTy_)) {
+                // A UNIT result has no value to lower to — the call's value is
+                // null on the ordinary path too, and the enclosing statement
+                // reads that as "no value" (§4.7).
+                if (boundRet->kind != sema::TypeRef::Kind::Unit) {
+                    llvm::Type* ty = lowerTypeRef(boundRet);
+                    if (ty && !ty->isVoidTy() && !ty->isFunctionTy() &&
+                        !ty->isArrayTy())
+                        return llvm::Constant::getNullValue(ty);
+                }
+            }
+            return nullptr;
+        }
         // fix #2752 / §4.6 / stdlib §9.6 + §2.9: `string` really does implement
         // these interfaces — stdlib §9.6 declares
         //   `public class String: IEnumerable<char>, IComparable<string>,

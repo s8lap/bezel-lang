@@ -54,6 +54,19 @@
 // #5009-review gates: both are at the CALLER side of the #484 guard's null
 // return, in the two sibling files.
 //
+// NOTE (fix #10103, §14.2 / §11.8 / §22.6, v0.361): `emitMethodCall` itself
+// DID change since — the erased template now lowers a bound-member call to a
+// VALUE (a placeholder of the member's declared result) instead of refusing
+// it, so for the DIRECT-interface-bound shape the #484 guard's null return no
+// longer happens and the interpolation hole no longer degrades.  The rows
+// below are UNAFFECTED: they assert the runtime VALUE, and the value comes
+// from the SPECIALIZED clone, which was always correct.  The diagnostic-text
+// pin moved with it: the sibling lit row
+// (tests/lit/interp_t_member_dead_template_body_warns_5032.bzl) now pins the
+// (c)-branch text on the TYPE-PARAMETER-BOUND chain shape, and the
+// direct-bound silence is pinned by
+// tests/lit/generic_interface_bound_member_erased_template_no_degrade_10103.bzl.
+//
 // BEHAVIOUR-FLIP GREP: grepped every "#1386" occurrence (~150+ hits) across
 // tests/ before this fix. No existing test asserted the old unconditional
 // Error / IR-verifier-abort behaviour for a null interpolation part or a
