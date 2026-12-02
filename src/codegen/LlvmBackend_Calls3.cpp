@@ -6008,14 +6008,30 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
     // substitution stdlib §5 attaches no ownership to the produced element —
     // so the lazy node owns it and releases it once at its dispose
     // (bz_lazy_own_results), however much of the sequence is consumed.
+    //
+    // fix #10138 (§28.3 *Calls mint* clause 7, *Bare-type-parameter returns*
+    // callee-side clause 1, K1.6, stdlib §5, §28.9, v0.361): the NULLABLE
+    // `string?` spelling of that result is the SAME runtime-managed reference
+    // with a null state (§28.9), and the closure-call convention normalizes it
+    // exactly as the non-nullable one: a `string?` result's arms are each +1
+    // (a borrow arm is retained — #2200 / #5290 make lowerConditional /
+    // lowerCaseExpr normalize EVERY arm of a `string?` result to +1, and
+    // bz_string_retain is null-safe), so the produced value carries exactly
+    // one reference. stdlib §5 attaches no ownership to it at a runtime-managed
+    // substitution, so the node owns it and releases it once at its dispose —
+    // the SAME pooling the non-nullable result gets. Before this, a `string?`
+    // result was left un-owned and every string it minted leaked (§28.9 makes
+    // the reclamation the runtime's job).
+    //
+    // The NULL element needs no special case: bz_lazy_record_result records
+    // the value the callback wrote into `cur` only when it is non-null ("a
+    // null `string?` result holds no reference"), and the runtime's release
+    // walk is over the recorded values.
     auto ownResultsIfString = [&](llvm::Value* e,
                                   const sema::TypeRef* retTy) -> llvm::Value* {
         if (!e || !retTy) return e;
         const sema::TypeRef* r = resolveTypeParamRef(retTy);
-        // A `string?` result stays un-owned (the pre-fix leak): the
-        // element-out terminals' K8 snapshot (`lazyTempAtK8` in
-        // tryLowerCollectionInstanceCall) covers the non-nullable element only.
-        if (!r || r->nullable || r->kind != sema::TypeRef::Kind::Primitive ||
+        if (!r || r->kind != sema::TypeRef::Kind::Primitive ||
             r->primitive != sema::PrimitiveType::String)
             return e;
         auto* fn = declareC("bz_lazy_own_results", ptrTy(), {ptrTy()});

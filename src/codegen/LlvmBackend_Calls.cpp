@@ -4742,8 +4742,18 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // last one. The snapshot therefore lives to the end of the full
         // expression, after every use of the element, as a `Array<string>`
         // temporary holding a reference per slot.
+        // fix #10138 (§28.9, stdlib §5, v0.361): the element slot is a
+        // runtime-managed reference, and the NULLABLE `string?` form is the
+        // SAME reference with a null state (§28.9) — so the snapshot's
+        // per-slot reference accounting is the same for it (every refcount
+        // helper is null-safe). The gate therefore reads `isStringTypeRef`
+        // (the nullable form INCLUDED) and not `isStringTypeRefNonNull`: a
+        // `string?` element that a `Select`/`Zip` callback produced is pooled
+        // (ownResultsIfString) and its snapshot CO-OWNED, so the element-out
+        // terminal's snapshot has to live past the consumer's take of the
+        // element exactly as the non-nullable one does.
         if (!dictEntryStrKey && !isStringRecvTerm && elemRef &&
-            isStringTypeRefNonNull(resolveTypeParamRef(elemRef))) {
+            isStringTypeRef(resolveTypeParamRef(elemRef))) {
             const sema::TypeRef* callTy = ctx_.exprType(call);
             if (callTy && callTy->kind == sema::TypeRef::Kind::Primitive &&
                 callTy->primitive == sema::PrimitiveType::String &&
