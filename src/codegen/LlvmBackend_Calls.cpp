@@ -21413,6 +21413,39 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* val = mathConvertToT(vals[0], call.args[valSrc].value.get());   // #6948
             llvm::Value* lo  = mathConvertToT(vals[1], call.args[loSrc].value.get());
             llvm::Value* hi  = mathConvertToT(vals[2], call.args[hiSrc].value.get());
+            // fix #10108 (stdlib §2.2, v0.361): "`Clamp` raises
+            // `ArgumentException` when `low` compares greater than `high`"
+            // -- the DECLARATION's own annotation (`// low > high:
+            // ArgumentException`) and §2.2's "Raises." paragraph. The
+            // raise is a PRECONDITION, not a result: "Those three results
+            // answer the call only where `low` does not compare greater
+            // than `high`: where it does (`low.CompareTo(high) > 0`), the
+            // call raises `ArgumentException` whatever `value` is".
+            //
+            // The guard therefore compares `low` with `high` by T's OWN
+            // order (§2.2: "Ordering throughout is `T`'s `CompareTo`") and
+            // fires whatever `value` is -- it does not look at `value` at
+            // all, so it is emitted BEFORE the result is selected.
+            //
+            // Each arm below emits the guard with the SAME comparison its
+            // own result uses, plus ONE `low`-with-`high` comparison: a
+            // POSITIVE comparison result means "greater than" (§2.8), which
+            // is how every arm below already reads its own two.
+            auto clampLowGtHigh = [&](llvm::Value* cmp) -> llvm::Value* {
+                if (!cmp) return nullptr;
+                return builder_.CreateICmpSGT(
+                    cmp, llvm::ConstantInt::get(cmp->getType(), 0),
+                    "clamp.lowgt.high");
+            };
+            // The raise itself goes through the ONE built-in raise helper
+            // the other builtins use (`emitGuardThrow`), so the raised
+            // object is the standard `ArgumentException` and the throw
+            // edge unwinds the enclosing scopes' disposals exactly as
+            // every other built-in raise does. `bad` is the predicate
+            // "`low` compares greater than `high`".
+            auto emitClampRangeGuard = [&](llvm::Value* bad) {
+                if (bad) emitGuardThrow(bad, "ArgumentException");
+            };
             // fix #7935 (stdlib §2.2, §2.6, v0.355): the BUILT-IN `Guid`
             // value record declares `IComparable<Guid>` (stdlib §2.6), so the
             // call is ADMITTED and must order by §2.6's rule. stdlib §2.2's
@@ -21422,6 +21455,14 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // the `string`, `decimal`, `IComparable` and `DateTime` arms of
             // this very call already implement.
             if (isGuidArg(call.args[valSrc].value.get())) {
+                // fix #10108 (stdlib §2.2, v0.361): `low` greater than
+                // `high` raises `ArgumentException`. The comparison is
+                // §2.6's Guid order -- the one the two result comparisons
+                // below use -- and the guard fires before them, because
+                // §2.2's raise does not depend on `value`.
+                llvm::Value* cmpLH = emitGuidCmp(lo, hi);
+                if (!cmpLH) return nullptr;
+                emitClampRangeGuard(clampLowGtHigh(cmpLH));
                 llvm::Value* cmpLo = emitGuidCmp(val, lo);
                 llvm::Value* cmpHi = emitGuidCmp(val, hi);
                 if (!cmpLo || !cmpHi) return nullptr;
@@ -21446,9 +21487,18 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (const sema::TypeRef* et =
                     mathEnumTypeRef(call.args[valSrc].value.get())) {
                 if (llvm::Function* thunk = buildEnumCompareToThunk(et)) {
+                    // fix #10108 (stdlib §2.2, v0.361): `low` greater than
+                    // `high` raises `ArgumentException`, by the enum's OWN
+                    // `CompareTo` (§2.2's "Ordering throughout is `T`'s
+                    // `CompareTo`"). `cmpLH` is null exactly when `cmpLo`
+                    // is -- the three operands share ONE type, so
+                    // `emitEnumCmp` declines all three or none -- so the
+                    // arm's admission is unchanged.
+                    llvm::Value* cmpLH = emitEnumCmp(lo, hi, et, thunk);
                     llvm::Value* cmpLo = emitEnumCmp(val, lo, et, thunk);
                     llvm::Value* cmpHi = emitEnumCmp(val, hi, et, thunk);
-                    if (cmpLo && cmpHi) {
+                    if (cmpLH && cmpLo && cmpHi) {
+                        emitClampRangeGuard(clampLowGtHigh(cmpLH));
                         llvm::Value* ltLo = builder_.CreateICmpSLT(
                             cmpLo, llvm::ConstantInt::get(cmpLo->getType(), 0));
                         llvm::Value* gtHi = builder_.CreateICmpSGT(
@@ -21464,6 +21514,12 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     // #7716: by ticks, in the stdlib §2.2 form — `low` when
                     // value < low, `high` when value > high, else `value` —
                     // and each result is an ORIGINAL word, keeping its Kind.
+                    // fix #10108 (stdlib §2.2, v0.361): `low` greater than
+                    // `high` raises `ArgumentException`, by the TICK order
+                    // §2.5 gives a `DateTime` — the same order the two
+                    // result comparisons below use.
+                    emitClampRangeGuard(builder_.CreateICmpSGT(
+                        mathCmpKey(lo), mathCmpKey(hi), "clamp.dt.lowgt.high"));
                     llvm::Value* kVal = mathCmpKey(val);
                     llvm::Value* inner = builder_.CreateSelect(
                         builder_.CreateICmpSGT(kVal, mathCmpKey(hi)), hi, val);
@@ -21489,6 +21545,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // only differ once `low > high`), so this is not a behaviour
                 // flip of the normal case.
                 const bool uns = mathUnsignedCmp(call.args[valSrc].value.get());
+                // fix #10108 (stdlib §2.2, v0.361): `low` greater than
+                // `high` raises `ArgumentException`, by T's OWN order —
+                // for an unsigned T (byte, ushort, uint, ulong, char) that
+                // is the UNSIGNED comparison (§2.2 / §5.1), the same
+                // signedness the two result comparisons below use.
+                emitClampRangeGuard(uns ? builder_.CreateICmpUGT(lo, hi)
+                                         : builder_.CreateICmpSGT(lo, hi));
                 llvm::Value* inner = builder_.CreateSelect(
                     uns ? builder_.CreateICmpUGT(val, hi)
                         : builder_.CreateICmpSGT(val, hi), hi, val);
@@ -21499,6 +21562,17 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                            comparableCompareTo(call.args[valSrc].value.get())) {
                 // #1141: non-numeric IComparable<T> → value.CompareTo(lo) < 0 ?
                 // lo : (value.CompareTo(hi) > 0 ? hi : value).
+                // fix #10108 (stdlib §2.2, v0.361): `low` greater than
+                // `high` raises `ArgumentException`. The comparison is
+                // `low`'s OWN `CompareTo` with `high` — the SAME member
+                // the two result comparisons below use, so the raise and
+                // the result answer one order (§2.2: "Ordering throughout
+                // is `T`'s `CompareTo`"). The RECEIVER is `low`, hence
+                // the `low` operand's own expression.
+                llvm::Value* cmpLH =
+                    emitCompareToCmp(cmpMs, lo, hi, call.args[loSrc].value.get());
+                if (!cmpLH) return nullptr;
+                emitClampRangeGuard(clampLowGtHigh(cmpLH));
                 llvm::Value* cmpLo =
                     emitCompareToCmp(cmpMs, val, lo, call.args[valSrc].value.get());
                 llvm::Value* cmpHi =
@@ -21517,6 +21591,15 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // condition would emit its allocas and call and then emit them
                 // again in the body, leaving dead `bz_decimal_cmp` calls in the
                 // block.
+                llvm::Value* cmpLH = emitDecCmp(lo, hi);
+                if (!cmpLH) {
+                    rejectNonNumericMathOperand(lo);
+                    return nullptr;
+                }
+                // fix #10108 (stdlib §2.2, v0.361): `low` greater than
+                // `high` raises `ArgumentException`, by §4.4's decimal
+                // order -- the one the two result comparisons below use.
+                emitClampRangeGuard(clampLowGtHigh(cmpLH));
                 llvm::Value* cmpLo = emitDecCmp(val, lo);
                 llvm::Value* cmpHi = emitDecCmp(val, hi);
                 // Fail CLOSED, and loudly: a null here means the operands did
@@ -21535,6 +21618,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             } else if (isStringArg(call.args[valSrc].value.get())) {
                 // fix #2785 / stdlib §9.6: ordinal string ordering, same shape
                 // as the CompareTo arm above.
+                llvm::Value* cmpLH = emitStrCmp(lo, hi);
+                if (!cmpLH) return nullptr;
+                // fix #10108 (stdlib §2.2, v0.361): `low` greater than
+                // `high` raises `ArgumentException`, by §9.6's ordinal
+                // string order -- the one the two result comparisons
+                // below use.
+                emitClampRangeGuard(clampLowGtHigh(cmpLH));
                 llvm::Value* cmpLo = emitStrCmp(val, lo);
                 llvm::Value* cmpHi = emitStrCmp(val, hi);
                 if (!cmpLo || !cmpHi) return nullptr;
@@ -21556,6 +21646,12 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 if (!val->getType()->isFloatingPointTy()) val = builder_.CreateSIToFP(val, dbl);
                 if (!lo->getType()->isFloatingPointTy())  lo  = builder_.CreateSIToFP(lo, dbl);
                 if (!hi->getType()->isFloatingPointTy())  hi  = builder_.CreateSIToFP(hi, dbl);
+                // fix #10108 (stdlib §2.2, v0.361): `low` greater than
+                // `high` raises `ArgumentException`, by the same ordering
+                // the two result comparisons below use. An UNORDERED pair
+                // (a `NaN` operand) is not "greater than", so it does not
+                // raise -- the same reading the result comparisons give.
+                emitClampRangeGuard(builder_.CreateFCmpOGT(lo, hi));
                 // fix #7901: stdlib §2.2's order, the same one the integer
                 // arm above and the `string` / `decimal` / `IComparable` /
                 // `DateTime` arms implement -- "`low` when `value` compares
