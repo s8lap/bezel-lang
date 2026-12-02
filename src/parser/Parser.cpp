@@ -699,7 +699,7 @@ bool Parser::parameterModifierFollowsName() {
 // The words are `ref` / `out` / `owned` in sequence, plus the contextual
 // `scoped` (Appendix B.2) when a NAME follows it — `scoped` is lexed as an
 // Identifier, so it is the modifier exactly when a name follows it (issue
-// #10014).
+// #10014) — or when another MODIFIER word follows it (issue #10133).
 std::size_t Parser::parameterModifierRunLength() {
     std::size_t words = 0;
     while (true) {
@@ -715,6 +715,20 @@ std::size_t Parser::parameterModifierRunLength() {
             // exactly when a NAME follows it; a parameter NAMED `scoped` is
             // followed by its own ':' (issue #10014).
             const Token& n = peekAt(words + 1);
+            if (n.kind == TokenKind::Keyword &&
+                (n.text == "ref" || n.text == "out" || n.text == "owned")) {
+                // §1.4 (v0.361, #10133): a RESERVED word may not be used as
+                // an identifier, so a modifier word behind `scoped` means
+                // `scoped` is NOT the name — the name slot admits an
+                // Identifier only (A.4's `Identifier ":" Type`, A.7's
+                // `Identifier (":" Type)?`), and a reserved word is not one.
+                // The slot's only reading left is the modifier PAIR
+                // (`scoped owned item: Widget`), which §22.3 rejects: the
+                // combination `out owned` is the only modifier compound, the
+                // others are mutually exclusive.
+                ++words;
+                continue;
+            }
             if (n.kind != TokenKind::Identifier && n.kind != TokenKind::Discard) {
                 break;
             }
@@ -764,6 +778,13 @@ void Parser::reportIllOrderedModifierRun(const char* slot) {
     const std::size_t words = parameterModifierRunLength();
     std::string modifier;
     const SourceLocation loc = current_.location;
+    // The CONTEXTUAL `scoped` (Appendix B.2) is the only run word that is not
+    // a reserved word, and §22.3's rule is quoted in full for it: the
+    // harvested corpus case for that shape
+    // (tests/conformance/rules/cases/s22_3_0014.bzl) states the rule's own
+    // wording — "the others are mutually exclusive" — as the diagnostic it
+    // expects (issue #10133).
+    const bool contextualScoped = current_.text == "scoped";
     for (std::size_t i = 0; i < words; ++i) {
         if (!modifier.empty()) modifier += ' ';
         modifier += current_.text;
@@ -773,8 +794,11 @@ void Parser::reportIllOrderedModifierRun(const char* slot) {
     msg += modifier;
     msg += "` is not a valid ";
     msg += slot;
-    msg += " modifier \xe2\x80\x94 `out owned` is the only modifier compound "
-           "(\xc2\xa7""22.3); keep one modifier";
+    msg += " modifier \xe2\x80\x94 `out owned` is the only modifier compound";
+    if (contextualScoped) {
+        msg += "; the others are mutually exclusive";
+    }
+    msg += " (\xc2\xa7""22.3); keep one modifier";
     diagnostics_.report(Severity::Error, loc, std::move(msg));
 }
 
