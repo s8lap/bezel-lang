@@ -7464,7 +7464,8 @@ bool ExprTC::typeParamIsSubtypeOfTypeParam(std::string_view from,
 // spelling is unambiguous; when they are at DIFFERENT positions the spelling
 // alone cannot decide the question, and the pair is LEFT ALONE (the empty
 // token) rather than decided on a name that does not decide it.
-ExprTC::TypeParamIdentity ExprTC::typeParamIdentity(std::string_view name)
+ExprTC::TypeParamIdentity ExprTC::typeParamIdentity(std::string_view name,
+                                                    const TypeRef* ref)
     const {
     TypeParamIdentity id;
     if (name.empty()) return id;
@@ -7518,6 +7519,65 @@ ExprTC::TypeParamIdentity ExprTC::typeParamIdentity(std::string_view name)
     }();
     const auto bIt = blockPos.find(name);
     const auto eIt = extPos.find(name);
+    // fix #10106 (§26.4 *Type-parameter binding*, §14.1 *Type-parameter
+    // names*, v0.361): the spelling's BINDER decides which vocabulary it
+    // belongs to — the declaration that owns the type (see
+    // `typeParamSpellingBinder`), compared by pointer, never by where its
+    // bytes sit in some file.
+    const TypeParamBinder binder =
+        ref ? typeParamSpellingBinder(*ref, extDecl) : TypeParamBinder{};
+    // The type at argument position `i` of the extended type, spelled in
+    // THIS block's vocabulary (a concrete head argument has no spelling).
+    auto atPosition = [&](int i) {
+        TypeParamIdentity r;
+        if (i >= 0 && i < static_cast<int>(headArgBlockName.size()) &&
+            !headArgBlockName[i].empty()) {
+            r.token = "p" + std::to_string(i);
+            r.blockName = std::string(headArgBlockName[i]);
+        } else {
+            r.token = "x" + std::to_string(i);
+        }
+        return r;
+    };
+    if (binder.kind == TypeParamBinder::Kind::Extended) {
+        // A member signature of the EXTENDED type: its own parameter, at
+        // its own argument position (§26.4 binds one type per position).
+        // A spelling that is not one of its parameters (a member's own
+        // method parameter, unsubstituted) is not decided here.
+        if (eIt == extPos.end()) return id;
+        return atPosition(eIt->second);
+    }
+    if (binder.kind == TypeParamBinder::Kind::OtherBlock &&
+        binder.otherBlock && binder.otherBlock->targetType) {
+        // A member signature of ANOTHER block over the same type: that
+        // block's head bound the spelling at its own argument position, and
+        // a call on `this` binds that block's parameters by the receiver
+        // (§26.4: "bound by the receiver at a call or a property read").
+        const auto& oargs = binder.otherBlock->targetType->genericArgs;
+        for (std::size_t i = 0; i < oargs.size(); ++i) {
+            const ast::Type* ga = oargs[i].get();
+            if (!ga || ga->kind != ast::TypeKind::Named || !ga->name ||
+                ga->name->parts.size() != 1 || !ga->genericArgs.empty() ||
+                ga->nullable)
+                continue;
+            if (ga->name->parts[0] == name)
+                return atPosition(static_cast<int>(i));
+        }
+        return id;  // not one of that head's top-level parameters
+    }
+    if (binder.kind == TypeParamBinder::Kind::Block) {
+        // Written in THIS block's text: the block's scope resolves it — the
+        // enclosing method's own parameter first (§14.1), then the head's
+        // fresh parameter, "always, shadowing any same-named type in scope"
+        // (§26.4).
+        if (isMethodParam) {
+            id.token = "m" + std::string(name);
+            id.blockName = std::string(name);
+            return id;
+        }
+        if (bIt != blockPos.end()) return atPosition(bIt->second);
+        // Neither: fall through to the name-keyed reading below.
+    }
     if (bIt != blockPos.end() && eIt != extPos.end() &&
         bIt->second != eIt->second) {
         // The spelling is in BOTH vocabularies at DIFFERENT argument
@@ -7568,6 +7628,163 @@ ExprTC::TypeParamIdentity ExprTC::typeParamIdentity(std::string_view name)
         return id;
     }
     return id;
+}
+
+// fix #10106 (§26.4 *Type-parameter binding*, v0.361): see the declaration
+// in ExprTypecheck_impl.hpp. The BINDER of a type-parameter spelling inside
+// the extension block `extDecl`, decided by OWNERSHIP.
+//
+// WHY OWNERSHIP AND NOT A POSITION. §26.4 binds each head identifier as a
+// fresh block parameter and reads every member as a generic method "that
+// declares the block's parameters before its own — bound by the receiver".
+// The identity of a spelling is therefore a property of the DECLARATION that
+// bound it. Inside a block the compiler sees spellings from three binders:
+// the block's own text, the EXTENDED type's member signatures (the
+// member-access substitution keeps them — `this.a` over `class Pair<K, V>`
+// reads as Pair's `K`), and the member signatures of OTHER blocks over the
+// same type (`this.G()`). The TypeRef a member access yields is the member's
+// own signature TypeRef, or a copy of it that keeps its `ast::Type` node, so
+// comparing the TypeRef and its node BY POINTER against each declaration's
+// signature types says which declaration owns the spelling — for a local and
+// an imported (re-parsed or wire-typed) member alike. A byte offset cannot:
+// an imported member's re-parsed node carries the LIBRARY file's offsets,
+// which may fall inside an importer block's span (the refuted first attempt
+// at this fix, review rev-c43).
+ExprTC::TypeParamBinder ExprTC::typeParamSpellingBinder(
+    const TypeRef& ref, const ast::ExtensionDecl* extDecl) const {
+    TypeParamBinder out;
+    // Does the signature type `t` (a resolved TypeRef) carry `ref`?
+    std::function<bool(const TypeRef*, int)> refIn =
+        [&](const TypeRef* t, int depth) -> bool {
+        if (!t || depth > 32) return false;
+        if (t == &ref) return true;
+        if (ref.astNode && t->astNode == ref.astNode) return true;
+        for (const TypeRef* ga : t->genericArgs)
+            if (refIn(ga, depth + 1)) return true;
+        if (refIn(t->arrayElement, depth + 1)) return true;
+        if (refIn(t->funcReturn, depth + 1)) return true;
+        for (const auto& fp : t->funcParams)
+            if (refIn(fp.type, depth + 1)) return true;
+        return false;
+    };
+    // Does the signature type node `t` (an AST type) carry `ref`'s node?
+    std::function<bool(const ast::Type*)> nodeIn =
+        [&](const ast::Type* t) -> bool {
+        if (!t || !ref.astNode) return false;
+        if (t == ref.astNode) return true;
+        for (const auto& ga : t->genericArgs)
+            if (nodeIn(ga.get())) return true;
+        if (nodeIn(t->arrayElement.get())) return true;
+        if (nodeIn(t->funcReturn.get())) return true;
+        for (const auto& fp : t->funcParams)
+            if (nodeIn(fp.type.get())) return true;
+        return false;
+    };
+    auto paramsIn = [&](const std::vector<Symbol*>& ps) {
+        for (const Symbol* p : ps)
+            if (const auto* psym = dynamic_cast<const ParameterSymbol*>(p)) {
+                if (nodeIn(psym->declType)) return true;
+                if (refIn(psym->resolvedDeclType, 0)) return true;
+            }
+        return false;
+    };
+    auto astParamsIn = [&](const std::vector<ast::Param>& ps) {
+        for (const auto& p : ps)
+            if (nodeIn(p.type.get())) return true;
+        return false;
+    };
+    // Is `ref` one of the member `m`'s SIGNATURE types?
+    auto memberOwns = [&](const Symbol* m) -> bool {
+        if (!m) return false;
+        if (const auto* fs = dynamic_cast<const FieldSymbol*>(m)) {
+            if (const auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl))
+                if (nodeIn(fd->type.get())) return true;
+            if (fs->posParam && nodeIn(fs->posParam->type.get())) return true;
+            if (refIn(ctx_.importedMemberType(fs), 0)) return true;
+            if (refIn(storageComponentType(fs, ctx_), 0)) return true;
+            return false;
+        }
+        if (const auto* ms = dynamic_cast<const MethodSymbol*>(m)) {
+            if (const auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl))
+                if (nodeIn(md->returnType.get()) || astParamsIn(md->params))
+                    return true;
+            if (const auto* od =
+                    dynamic_cast<const ast::OperatorDecl*>(ms->decl))
+                if (nodeIn(od->returnType.get()) || astParamsIn(od->params))
+                    return true;
+            if (refIn(ctx_.importedReturnType(ms), 0)) return true;
+            return paramsIn(ms->params);
+        }
+        if (const auto* cs = dynamic_cast<const ConstructorSymbol*>(m)) {
+            if (const auto* cd =
+                    dynamic_cast<const ast::ConstructorDecl*>(cs->decl))
+                if (astParamsIn(cd->params)) return true;
+            return paramsIn(cs->params);
+        }
+        if (const auto* ps = dynamic_cast<const PropertySymbol*>(m)) {
+            if (const auto* pd =
+                    dynamic_cast<const ast::PropertyDecl*>(ps->decl))
+                if (nodeIn(pd->type.get()) || astParamsIn(pd->indexerParams))
+                    return true;
+            if (refIn(ctx_.importedMemberType(ps), 0)) return true;
+            return paramsIn(ps->indexerParams);
+        }
+        return false;
+    };
+    // 1. The EXTENDED type's member signatures and base clause.
+    if (currentType_) {
+        for (const Symbol* m : currentType_->members)
+            if (memberOwns(m)) {
+                out.kind = TypeParamBinder::Kind::Extended;
+                return out;
+            }
+        for (const TypeRef* b : currentType_->baseTypeRefs)
+            if (refIn(b, 0)) {
+                out.kind = TypeParamBinder::Kind::Extended;
+                return out;
+            }
+        if (const auto* td = dynamic_cast<const ast::TypeDecl*>(
+                currentType_->decl)) {
+            for (const auto& b : td->baseTypes)
+                if (nodeIn(b.get())) {
+                    out.kind = TypeParamBinder::Kind::Extended;
+                    return out;
+                }
+            if (astParamsIn(td->positionalFields)) {
+                out.kind = TypeParamBinder::Kind::Extended;
+                return out;
+            }
+        }
+    }
+    // 2. The member signatures of ANOTHER extension block over the same type.
+    auto otherBlockOwns = [&](const ExtensionSymbol* es) -> bool {
+        if (!es) return false;
+        const auto* ed = dynamic_cast<const ast::ExtensionDecl*>(es->decl);
+        if (!ed || ed == extDecl || !ed->targetType) return false;
+        const TypeRef* tr = ctx_.resolvedType(*ed->targetType);
+        if (!tr || tr->kind != TypeRef::Kind::Named ||
+            tr->declaration != currentType_)
+            return false;
+        for (const Symbol* m : es->members)
+            if (memberOwns(m)) {
+                out.kind = TypeParamBinder::Kind::OtherBlock;
+                out.otherBlock = ed;
+                return true;
+            }
+        return false;
+    };
+    if (currentType_) {
+        if (ctx_.module())
+            for (const Symbol* child : ctx_.module()->children)
+                if (otherBlockOwns(dynamic_cast<const ExtensionSymbol*>(child)))
+                    return out;
+        for (const ExtensionSymbol* es : importedExtensions_)
+            if (otherBlockOwns(es)) return out;
+    }
+    // 3. Any other written type: this block's own text. A node-less type no
+    //    declaration above owns has no binder to read.
+    if (ref.astNode) out.kind = TypeParamBinder::Kind::Block;
+    return out;
 }
 
 // fix #9585 (§14.2 *A type parameter as the type argument* case 1, v0.361):
@@ -13163,8 +13380,12 @@ void ExprTC::checkAssignable(
             // resolves_and_runs_4238` and `.self_call_to_computed_property_4292`.
             // The position mapping admits that same-position pair and refuses
             // only the different-position one.
-            const TypeParamIdentity fromId = typeParamIdentity(fromTpHead);
-            const TypeParamIdentity toId = typeParamIdentity(toTpHead);
+            // fix #10106: each spelling is attributed by its BINDER (the
+            // declaration that owns `from` / `to`), so a spelling both
+            // vocabularies share at different positions is decided too.
+            const TypeParamIdentity fromId =
+                typeParamIdentity(fromTpHead, from);
+            const TypeParamIdentity toId = typeParamIdentity(toTpHead, to);
             // `toIsCalleeFreeParam`: a callee's own unsubstituted method type
             // parameter is an INFERENCE slot (`Id(5)` infers `T = int`), not a
             // conversion target — the same exemption narrow #4915 gave

@@ -3277,7 +3277,34 @@ private:
         std::string token;      // "" = not decidable here
         std::string blockName;  // the block-vocabulary spelling ("" if none)
     };
-    TypeParamIdentity typeParamIdentity(std::string_view name) const;
+    // fix #10106 (§26.4, §14.1, v0.361): `ref` is the type the spelling was
+    // read from. Its BINDER — the declaration that owns the type (a member
+    // of the extended type, a member of ANOTHER extension block, or the
+    // block's own text) — attributes a spelling the vocabularies share; see
+    // `typeParamSpellingBinder`. Null = no binder known (the name decides).
+    TypeParamIdentity typeParamIdentity(std::string_view name,
+                                        const TypeRef* ref = nullptr) const;
+
+    // fix #10106 (§26.4 *Type-parameter binding*, v0.361): WHICH declaration
+    // bound the type-parameter spelling `ref` carries, inside the extension
+    // block `extDecl` over `currentType_`. Decided by OWNERSHIP (the TypeRef
+    // or its `ast::Type` node is one of a declaration's signature types,
+    // compared by POINTER), never by a source position:
+    //   * Extended — a member signature (or base clause) of the EXTENDED
+    //     type, local or imported: the extended type's own parameter;
+    //   * OtherBlock — a member signature of ANOTHER extension block over the
+    //     same type (`otherBlock`): that block's head binds the spelling;
+    //   * Block — any other type node (written in this block's text: §26.4
+    //     resolves it in the block's scope, the method's own parameters
+    //     first);
+    //   * Unknown — a node-less type no declaration owns.
+    struct TypeParamBinder {
+        enum class Kind { Unknown, Block, Extended, OtherBlock };
+        Kind kind = Kind::Unknown;
+        const ast::ExtensionDecl* otherBlock = nullptr;
+    };
+    TypeParamBinder typeParamSpellingBinder(
+        const TypeRef& ref, const ast::ExtensionDecl* extDecl) const;
 
     // fix #6295 item 1 (§14.2, §27.6, stdlib §2.2, v0.355): does the type
     // parameter `paramName` satisfy the SELF-RECURRENT bound `where T:
