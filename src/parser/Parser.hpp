@@ -199,6 +199,16 @@ private:
     // expression.
     bool atArmBodyTerminator() const;
 
+    // #10102 (§19.2, §31.2.2, A.7 ArmBody): does a STATEMENT start at the
+    // current token? The test BOTH arm bodies dispatch on — the `case` arm and
+    // the catch arm admit the SAME ArmBody forms (§31.2.2: "A catch arm's
+    // body uses the same shape as a `case` arm body"), and A.7's Statement
+    // alternative is ANY statement, so the dispatch must recognise every
+    // statement-leading keyword. A list that misses one sends a legal arm body
+    // down the expression path and cascades 30-plus diagnostic lines over the
+    // rest of the file (issue #10102).
+    bool atArmBodyStatementStart() const;
+
     // §1.6 / §21.5 (v0.201, #2051): the closer of a `while`/`for`/`await for`.
     // Call after `consumeKeyword("end")`. `keyword` is the loop's introducing
     // keyword (`"while"`/`"for"`); `loopLabel` is its loop label (empty when

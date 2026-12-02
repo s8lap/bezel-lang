@@ -136,16 +136,14 @@ ast::CaseArm Parser::parseCaseStmtArm(bool scrutineeLess) {
                 Severity::Error, current_.location,
                 "expected 'end' to close 'do' arm body");
         }
-    } else if (current_.kind == TokenKind::Keyword &&
-               (current_.text == "return"  || current_.text == "var"     ||
-                current_.text == "using"   || current_.text == "for"     ||
-                current_.text == "while"   || current_.text == "if"      ||
-                current_.text == "break"   || current_.text == "continue"||
-                current_.text == "try"     || current_.text == "yield"   ||
-                current_.text == "await")) {
+    } else if (atArmBodyStatementStart()) {
         // Statement-only keywords → parse as statement (form 2). The
         // statement consumes its own `;`, leaving `,` or `end` for the
         // outer case-arm loop.
+        //
+        // #10102 (§19.2, §31.2.2, A.7 ArmBody): the same test the catch arm
+        // dispatches on — the two arms admit the SAME ArmBody forms, so the
+        // Statement alternative is read the same way in both.
         //
         // #9958 (§19.2, A.7 ArmBody): the statement's terminating `;` ends
         // the ARM BODY, and the arm separator `,` follows. A missing `;` is
@@ -774,12 +772,21 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                     }
                     consumePunctuator(";"); // optional: present in statement form, absent in expression form
                     arm.body = std::move(blk);
-                } else if (isKeyword("return") ||
-                    isKeyword("var")      || isKeyword("const")  ||
-                    isKeyword("yield")    || isKeyword("break")  ||
-                    isKeyword("continue") || isKeyword("using")  ||
-                    isKeyword("await")) {
+                } else if (atArmBodyStatementStart()) {
                     // Statement-leading: delegate to parseStatement() as before.
+                    //
+                    // #10102 (§19.2, §31.2.2, A.7 ArmBody): the SAME test the
+                    // `case` arm dispatches on. §31.2.2 says a catch arm's
+                    // body "uses the same shape as a `case` arm body", and
+                    // A.7's Statement alternative is ANY statement — so a
+                    // catch arm body may be a compound statement (`if`,
+                    // `while`, `for`, `try`) exactly as a `case` arm body may.
+                    // Before this, the catch arm's dispatch read a KEYWORD
+                    // SUBSET that missed the compound statements, so such a
+                    // body fell to the expression path, parseExpression could
+                    // not read the keyword, and the parser walked the rest of
+                    // the file: 35 diagnostic lines for one legal program
+                    // (issue #10102).
                     //
                     // #9958 (§19.2, A.7 ArmBody): the catch arm admits the same
                     // Statement arm-body form, so the statement's terminating

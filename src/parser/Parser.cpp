@@ -471,6 +471,42 @@ bool Parser::atArmBodyTerminator() const {
            isKeyword("finally");
 }
 
+// #10102 (§19.2, §31.2.2, A.7 ArmBody): does a STATEMENT start at the current
+// token? — the test BOTH arm bodies dispatch on.
+//
+// A.7's ArmBody admits three forms: an Expression, "a Statement whose
+// terminating `;` ends the arm body", and a `do … end` block. §31.2.2 says a
+// catch arm's body "uses the same shape as a `case` arm body", so the two arms
+// admit the SAME forms.
+//
+// The Statement alternative is ANY statement, so the dispatch must recognise
+// EVERY statement-leading keyword. A list that misses one sends a legal arm
+// body down the EXPRESSION path, where parseExpression cannot read the
+// keyword, and the parser then walks the rest of the file as if the keyword
+// were part of the enclosing construct — the 30-plus-line diagnostic cascade
+// issue #10102 reports (MEASURED on r30-c1: a catch arm whose body is an `if`
+// drew 35 diagnostic lines, while the same shape in a `case` arm drew none).
+//
+// The set is the union of the keywords the two arms admitted before, so
+// neither arm LOSES a shape it admitted: `return`/`var`/`const`/`using`/
+// `yield`/`break`/`continue`/`await` (the catch arm's list) and `if`/`while`/
+// `for`/`try` (the `case` arm's list).
+//
+// `do` is NOT in the set: it is the block form (ArmBody form 3), and each arm
+// dispatches it BEFORE this test. `throw` is not in the set either: A.7's
+// ThrowExpr makes it an EXPRESSION, so the expression path reads it (and a
+// bare `throw` re-raise, §31.2.4, needs no statement dispatch). `case`/`when`
+// are not in the set: a nested case statement in arm-body position is a
+// separate question neither arm admits today.
+bool Parser::atArmBodyStatementStart() const {
+    if (current_.kind != TokenKind::Keyword) return false;
+    const std::string_view text = current_.text;
+    return text == "return"  || text == "var"     || text == "const"  ||
+           text == "using"   || text == "for"     || text == "while"  ||
+           text == "if"      || text == "break"   || text == "continue" ||
+           text == "try"     || text == "yield"   || text == "await";
+}
+
 // #9958 (§19.2, A.7 ArmBody): report a statement's missing terminating `;`.
 //
 // The ordinary report points at the token that SHOULD have carried the `;` —
