@@ -18,6 +18,16 @@
 //
 // The admitting twins (green on base) live in the conformance corpus
 // candidates, not here (owner 2026-11-12).
+//
+// fix #10071 (§14.2 rule 1, §14.5 *Constraints*, stdlib §2.8, v0.361): every
+// call below WRITES its type argument. Inferred, `Math.Min(c0, c1)` binds
+// `T = Node` (resp. `T = D`), and neither conforms to `IComparable<T>` at that
+// T: `Node` reaches `IComparable<IFoo>` only, `D` inherits `IComparable<B>`
+// only, and IComparable is invariant -- the inferred spelling is refused (as
+// `Array<Node>.Min()` / `Array<D>.Min()` always were). At `T = IFoo` (rule 3)
+// and `T = B` (rule 1) the bound holds; the operands keep their class static
+// type in the class arm, so the witness lookup this suite pins is still the
+// one exercised (the IFoo rows read `Key()`, the member `T = IFoo` declares).
 
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
@@ -46,7 +56,7 @@ BEZEL_TEST(math_minmax_clamp_record_compareto_overload_9991,
     "    using var c0 := new Node(0);\n"
     "    using var c1 := new Node(2);\n"
     "    using var c2 := new Node(1);\n"
-    "    Console.WriteLine(Math.Min(c0, c1).V.ToString() + \" \" + Math.Max(c0, c1).V.ToString());\n"
+    "    Console.WriteLine(Math.Min<IFoo>(c0, c1).Key().ToString() + \" \" + Math.Max<IFoo>(c0, c1).Key().ToString());\n"
     "    return 0;\n"
     "  end Main;\n"
     "end Program;\n"));
@@ -75,7 +85,7 @@ BEZEL_TEST(math_minmax_clamp_record_compareto_overload_9991,
     "    using var c0 := new Node(0);\n"
     "    using var c1 := new Node(2);\n"
     "    using var c2 := new Node(1);\n"
-    "    Console.WriteLine(Math.Min(c0, c1).V.ToString() + \" \" + Math.Max(c0, c1).V.ToString());\n"
+    "    Console.WriteLine(Math.Min<IFoo>(c0, c1).Key().ToString() + \" \" + Math.Max<IFoo>(c0, c1).Key().ToString());\n"
     "    return 0;\n"
     "  end Main;\n"
     "end Program;\n"));
@@ -103,7 +113,7 @@ BEZEL_TEST(math_minmax_clamp_record_compareto_overload_9991,
     "    using var c0 := new D(0);\n"
     "    using var c1 := new D(2);\n"
     "    using var c2 := new D(1);\n"
-    "    Console.WriteLine(Math.Max(c0, c1).V.ToString() + \" \" + Math.Min(c0, c1).V.ToString());\n"
+    "    Console.WriteLine(Math.Max<B>(c0, c1).V.ToString() + \" \" + Math.Min<B>(c0, c1).V.ToString());\n"
     "    return 0;\n"
     "  end Main;\n"
     "end Program;\n"));
@@ -130,7 +140,7 @@ BEZEL_TEST(math_minmax_clamp_record_compareto_overload_9991,
     "  public static method Main(): int\n"
     "    using var c0 := new D(0);\n"
     "    using var c1 := new D(2);\n"
-    "    Console.WriteLine(Math.Max(c0, c1).V.ToString() + \" \" + Math.Min(c0, c1).V.ToString());\n"
+    "    Console.WriteLine(Math.Max<B>(c0, c1).V.ToString() + \" \" + Math.Min<B>(c0, c1).V.ToString());\n"
     "    return 0;\n"
     "  end Main;\n"
     "end Program;\n"));

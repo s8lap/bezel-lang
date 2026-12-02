@@ -250,6 +250,16 @@ BEZEL_TEST(math_minmax_iface_arg_2782,
 // CONTROL — a CLASS argument, the #1148 path.  Unchanged by this fix: the
 // interface arm is tried only after the existing kind test returns nothing, so
 // every shape that worked before takes a bit-identical path.
+//
+// fix #10071 (§14.2 rule 1, §14.5 *Constraints*, stdlib §2.8, v0.361): the
+// type argument is now WRITTEN. With it inferred, `Math.Min(a, b)` over
+// `a, b: Node` is `T = Node`, and `Node` (which reaches `IComparable<IFoo>`
+// only — IComparable is invariant) does not satisfy `where T:
+// IComparable<T>`; that inferred spelling is now refused, as the collection's
+// `Array<Node>.Min()` always refused it (pinned by
+// sema_math_min_iface_ancestor_witness_10071). `T = IFoo` conforms by rule 3
+// and each `Node` operand converts to it, so the class operands still take
+// the class arm and the value is still 37.
 BEZEL_TEST(math_minmax_iface_arg_2782, control_class_argument_unchanged) {
     BEZEL_EXPECT_EQ(runChecked(
         std::string(IFOO) + NODE +
@@ -257,7 +267,7 @@ BEZEL_TEST(math_minmax_iface_arg_2782, control_class_argument_unchanged) {
         "  public static method Main(): int "
         "    using var a := new Node(7); "
         "    using var b := new Node(3); "
-        "    return Math.Min(a, b).Rank() * 10 + Math.Max(a, b).Rank(); "
+        "    return Math.Min<IFoo>(a, b).Rank() * 10 + Math.Max<IFoo>(a, b).Rank(); "
         "  end Main; "
         "end C; "), 37);
 }

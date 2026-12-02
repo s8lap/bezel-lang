@@ -26945,46 +26945,61 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 }
                             }
                         }
-                        // fix #10109 (spec §14.2 *Interface conformance*
-                        // rule 1, §14.1 *Instantiation and its site*, stdlib
-                        // §2.2 / §2.8, v0.361): the INSTANTIATION question for
-                        // a class / record / enum operand. Every
-                        // `IComparable<X>` the operand's closure reaches is
-                        // re-expressed in the operand's OWN type arguments by
-                        // §12.9's `collectAncestorInstantiationsOf` (the walk
-                        // `classOrIfaceComparableAtInstance` reads), and the
-                        // witness serves the call only when the operand IS an
-                        // `X` at that instantiation: `X` is the operand's own
-                        // type, or an ancestor instantiation the operand
-                        // reaches (the #2782 shape, `class Node: IFoo` with
-                        // `IFoo: IComparable<IFoo>`). `C<int>` over `class
-                        // C<U>: IComparable<C<string>>` reaches no `C<string>`
-                        // and is refused. An empty walk (an imported symbol
-                        // with no parallel `baseTypeRefs`) keeps the NAME
-                        // answer, as the collection gate's twin does.
+                        // fix #10109 / #10071 (spec §14.2 *Interface
+                        // conformance* rules 1 and 3, §14.1 *Instantiation
+                        // and its site*, §14.5 *Constraints*, stdlib §2.2 /
+                        // §2.8, v0.361): the INSTANTIATION question for a
+                        // class / record / enum operand. Every
+                        // `IComparable<X>` the closure of `T` reaches is
+                        // re-expressed in `T`'s OWN type arguments by §12.9's
+                        // `collectAncestorInstantiationsOf` (the walk the
+                        // collection gate's `classOrIfaceComparableAtInstance`
+                        // reads), and `T` conforms only when some `X` IS `T`:
+                        // IComparable is invariant (stdlib §2.8), so
+                        //   * `C<int>` over `class C<U>:
+                        //     IComparable<C<string>>` is refused (#10109), and
+                        //   * `Node` over `class Node: IFoo`, `interface IFoo:
+                        //     IComparable<IFoo>` is refused at the inferred
+                        //     `T = Node` (#10071) — §14.5: "Constraints do not
+                        //     act as inference sources", so `T` is never
+                        //     re-inferred as `IFoo` — exactly as the
+                        //     collection's `Array<Node>.Min()` refuses it.
+                        // `T` is the EXPLICIT list's argument when one is
+                        // written (stdlib §2.2 declares ONE type parameter
+                        // for the call, and the operands convert to it at
+                        // their conversion sites, §5.1), so
+                        // `Math.Min<IFoo>(x, y)` is judged at `IFoo`, which
+                        // conforms by rule 3. An empty walk (an imported
+                        // symbol with no parallel `baseTypeRefs`) keeps the
+                        // NAME answer, as the collection gate's twin does.
+                        auto mathWitnessT = [&](const TypeRef* opTy)
+                            -> const TypeRef* {
+                            if (ma->typeArgs.size() == 1 && ma->typeArgs[0])
+                                if (const TypeRef* e =
+                                        ctx_.resolvedType(*ma->typeArgs[0]))
+                                    if (e->kind == TypeRef::Kind::Named &&
+                                        e->declaration && !e->nullable)
+                                        return e;
+                            return opTy;
+                        };
                         auto mathOperandReachesItsWitness =
                             [&](const TypeRef* opTy,
                                 TypeSymbol* icmpSym) -> bool {
                             if (!icmpSym) return true;
+                            const TypeRef* tTy = mathWitnessT(opTy);
+                            if (tTy->declaration->kind ==
+                                ast::TypeDeclKind::Interface)
+                                return selfComparableIfaceArg(ctx_, tTy,
+                                                              icmpSym);
                             std::vector<TypeRef*> impls;
-                            collectAncestorInstantiationsOf(opTy, icmpSym,
+                            collectAncestorInstantiationsOf(tTy, icmpSym,
                                                             impls);
                             if (impls.empty()) return true;
                             for (TypeRef* impl : impls) {
                                 if (!impl || impl->genericArgs.size() != 1)
                                     continue;
                                 const TypeRef* ga = impl->genericArgs[0];
-                                if (!ga) continue;
-                                if (typeRefEqual(ga, opTy)) return true;
-                                if (ga->kind != TypeRef::Kind::Named ||
-                                    !ga->declaration)
-                                    continue;
-                                std::vector<TypeRef*> ups;
-                                collectAncestorInstantiationsOf(
-                                    opTy, ga->declaration, ups);
-                                for (TypeRef* up : ups)
-                                    if (up && typeRefEqual(up, ga))
-                                        return true;
+                                if (ga && typeRefEqual(ga, tTy)) return true;
                             }
                             return false;
                         };
@@ -27123,7 +27138,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     // argument must be one the operand IS at
                                     // its own instantiation.
                                     const std::string tn =
-                                        mathSpellT(argTy);
+                                        mathSpellT(mathWitnessT(argTy));
                                     ctx_.diagnostics().report(
                                         Severity::Error, ce.span.begin,
                                         "type argument `" + tn +
