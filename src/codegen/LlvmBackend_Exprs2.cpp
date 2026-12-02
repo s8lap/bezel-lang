@@ -13013,6 +13013,45 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             calleeFormalSubstParams_ = savedParams;
             calleeFormalSemaSubst_ = std::move(savedSema);
         };
+    // fix #10155 (§15.4 / §14.1, v0.361): the RECORD path's twin of the
+    // #10135 class-constructor fix above. A record is built on a SEPARATE
+    // path — `buildRecordValue` — which never saw the constructed type's own
+    // type-argument bindings, so a collection literal at a generic record's
+    // constructor parameter was materialized against the formal's RAW
+    // DECLARED type (the bare type parameter `T`): no §15.4 target, the
+    // materializer returned null, and the WHOLE CONSTRUCTION was DECLINED
+    // (the local degraded to a zero-initialized value and the compiler
+    // printed its own `#2434` warning).
+    //
+    // §14.1: "An instantiation of a generic declaration is the constructed
+    // type or constructed member obtained by substituting type arguments for
+    // its type parameters" — so at `new R<Array<int>>([500, 7])` the
+    // constructor's formal `v: T` HAS the type `Array<int>`, and §15.4
+    // ("A collection literal has no standalone type. It is well-typed only in
+    // a context that provides the target type: a type annotation, or the
+    // parameter type of a method call") makes that substituted parameter type
+    // the literal's TARGET TYPE.
+    //
+    // The mechanism is the SAME #4813 one the class path and the method-call
+    // path use (the same two fields), so the three paths cannot drift. The
+    // bindings installed are the CONSTRUCTED RECORD's own type parameters
+    // (`ctorClassSemaSubst`, filled only for an instantiation with CONCRETE
+    // type arguments), so an enclosing scope's same-named parameter cannot be
+    // taken for the record's.
+    //
+    // `buildOrderedArgs`' collection-literal arm applies the substitution
+    // only when `calleeFormalSubstParams_` IS the very formal list it is
+    // binding (`== &params`). The constructor this `new` site selects is the
+    // SAME one `buildRecordValue` resolves — sema publishes the selection
+    // (`ctx_.resolvedNewCtor(&args)`, keyed by the address of this site's
+    // argument vector) and `ctorForArgs` adopts it — so the params list
+    // installed here IS the one `buildOrderedArgs` will be handed.
+    const std::vector<ast::Param>* recordCtorParams = nullptr;
+    if (sema::ConstructorSymbol* recCs = ctorForArgs(t, ne.args)) {
+        if (auto* recCd =
+                dynamic_cast<const ast::ConstructorDecl*>(recCs->decl))
+            recordCtorParams = &recCd->params;
+    }
     //
     // fix #3143 (§14.1 / §2.5, v0.254): ONE branch, reading the parameter names
     // from whichever source carries them. This used to be two — a local
@@ -13106,7 +13145,22 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
         // construction-argument expressions are lowered under the enclosing
         // scope's binding while the record's field layout uses the new type's
         // substitution (active in genericSubst_).
-        llvm::Value* rec = buildRecordValue(t, ne.args, savedSubst, savedSemaTy);
+        //
+        // fix #10155 (§15.4 / §14.1, v0.361): the constructed RECORD's own
+        // type-argument bindings, installed as the CALLEE's formal bindings
+        // while the constructor's arguments are lowered — the same #4813
+        // mechanism the class path above uses (see the comment above).
+        llvm::Value* rec = nullptr;
+        {
+            const std::vector<ast::Param>* savedParams =
+                calleeFormalSubstParams_;
+            auto savedSema = std::move(calleeFormalSemaSubst_);
+            calleeFormalSubstParams_ = recordCtorParams;
+            calleeFormalSemaSubst_ = ctorClassSemaSubst;
+            rec = buildRecordValue(t, ne.args, savedSubst, savedSemaTy);
+            calleeFormalSubstParams_ = savedParams;
+            calleeFormalSemaSubst_ = std::move(savedSema);
+        }
         genericSubst_ = std::move(savedSubst);
         genericSubstSemaTy_ = std::move(savedSemaTy);
         return rec;
