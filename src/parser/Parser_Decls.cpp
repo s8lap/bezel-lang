@@ -1217,7 +1217,19 @@ std::unique_ptr<ast::Type> Parser::parseType() {
             type->kind = ast::TypeKind::Function;
             auto parseFuncParam = [&]() -> ast::FuncParamType {
                 ast::FuncParamType fp;
-                if (consumeKeyword("ref")) {
+                // §22.3 (v0.361, #10132): an ILL-ORDERED modifier PAIR in a
+                // FUNCTION TYPE's parameter list — `(ref owned x: int) -> void`.
+                // The modifier branch below reads ONE modifier word, so the
+                // SECOND word fell into the type slot (A.5's name slot admits
+                // only an Identifier, and a reserved word is not one) and the
+                // name the author wrote behind it was left over: EIGHT
+                // diagnostics where §22.3's rule (ONE modifier) wants ONE.
+                // ONE diagnostic AT the pair's first word, and the pair
+                // consumed whole so the word behind it still parses.
+                if (parameterModifierRunIsIllOrdered(ModifierSlot::FunctionType)) {
+                    reportIllOrderedModifierRun(ModifierSlot::FunctionType,
+                                                "function-type parameter");
+                } else if (consumeKeyword("ref")) {
                     fp.modifier = "ref";
                 } else if (consumeKeyword("out")) {
                     if (consumeKeyword("owned")) fp.modifier = "out owned";

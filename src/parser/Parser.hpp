@@ -128,11 +128,27 @@ private:
     // A RUN of modifier words (`ref out body`, issue #10015) is the modifier
     // too: the words in SEQUENCE, with a NAME following the last of them.
     bool parameterModifierFollowsName();
-    // §22.3 / A.4 / A.7 (v0.361, #10086): the MODIFIER RUN of a parameter
-    // declaration — the number of §22.3 modifier WORDS at the current token.
-    // The words are `ref` / `out` / `owned` in sequence, plus the contextual
-    // `scoped` (Appendix B.2) when a NAME follows it.
-    std::size_t parameterModifierRunLength();
+    // §22.3 / A.4 / A.5 / A.7 (v0.361, #10086, #10132): the MODIFIER RUN of a
+    // parameter declaration — the number of §22.3 modifier WORDS at the
+    // current token. The words are `ref` / `out` / `owned` in sequence, plus
+    // the contextual `scoped` (Appendix B.2).
+    //
+    // The SLOTS' own rules differ, so the SLOT is a PARAMETER and there is
+    // ONE mechanism (issue #10132):
+    //
+    //  - `Named` — A.4's method slot and A.7's lambda slot: the contextual
+    //    `scoped` is the modifier exactly when a NAME follows it (an
+    //    Identifier or the bare ignore `_`), and the name slot holds ONE
+    //    word.
+    //  - `FunctionType` — A.5's function-type slot: the contextual `scoped`
+    //    is the modifier exactly when the next token can BEGIN a
+    //    FuncParamType (an Identifier, `(` or `[`), and the name slot is
+    //    OPTIONAL and may be a bare NamedType.
+    enum class ModifierSlot {
+        Named,
+        FunctionType,
+    };
+    std::size_t parameterModifierRunLength(ModifierSlot slot);
     // §22.3 (v0.361, #10086): an ILL-ORDERED modifier RUN — two or more
     // modifier words that are not the `out owned` compound, with a NAME
     // behind the last of them. A.4's `ParamModifiers ::= "ref" | "out"
@@ -141,11 +157,25 @@ private:
     // owned` is the only modifier compound; the others are mutually
     // exclusive." So the pair is the mistake, and the name behind it is the
     // name (the name slot holds ONE word, so the pair cannot be its content).
-    bool parameterModifierRunIsIllOrdered();
+    //
+    // A.5's name slot is OPTIONAL and may be a bare NamedType, so THAT slot's
+    // test is an IDENTIFIER behind the run — the name (`x: int`) or the
+    // NamedType (`Holder`) — while a bare type behind it (`int`) is not
+    // (issue #10132).
+    bool parameterModifierRunIsIllOrdered(ModifierSlot slot);
+    // The A.4 / A.7 reading of the test above — the shared call sites keep
+    // their own spelling.
+    bool parameterModifierRunIsIllOrdered() {
+        return parameterModifierRunIsIllOrdered(ModifierSlot::Named);
+    }
     // Reports an ill-ordered modifier run as ONE diagnostic AT its FIRST word,
     // naming the words the author wrote, and CONSUMES the whole run, so the
     // NAME behind it still parses and the parameter list does not cascade.
-    void reportIllOrderedModifierRun(const char* slot);
+    void reportIllOrderedModifierRun(ModifierSlot slot, const char* slotName);
+    // The A.4 / A.7 spelling of the reporter above.
+    void reportIllOrderedModifierRun(const char* slotName) {
+        reportIllOrderedModifierRun(ModifierSlot::Named, slotName);
+    }
     // §22.3 / Appendix A.3 (v0.361, #9993): a parameter MODIFIER written in a
     // slot that admits none. A.3's `PositionalField ::= Identifier ":" Type`
     // carries no modifier — §28.1's list of the positions `owned` may appear

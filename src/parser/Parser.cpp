@@ -687,8 +687,8 @@ bool Parser::parameterModifierFollowsName() {
     return after.kind == TokenKind::Identifier || after.kind == TokenKind::Discard;
 }
 
-// §22.3 / A.4 / A.7 (v0.361, #10086): the MODIFIER RUN of a parameter
-// declaration.
+// §22.3 / A.4 / A.5 / A.7 (v0.361, #10086, #10132, #10133): the MODIFIER RUN
+// of a parameter declaration.
 //
 // A.4's `ParamModifiers ::= "ref" | "out" "owned"? | "owned" | "scoped"` (and
 // A.5's FuncParamMods, the set A.7's `LambdaParam ::= FuncParamMods?
@@ -697,10 +697,17 @@ bool Parser::parameterModifierFollowsName() {
 // exclusive."
 //
 // The words are `ref` / `out` / `owned` in sequence, plus the contextual
-// `scoped` (Appendix B.2) when a NAME follows it — `scoped` is lexed as an
-// Identifier, so it is the modifier exactly when a name follows it (issue
-// #10014) — or when another MODIFIER word follows it (issue #10133).
-std::size_t Parser::parameterModifierRunLength() {
+// `scoped` (Appendix B.2) when the slot's own test says so — `scoped` is
+// lexed as an Identifier, so it is the modifier exactly when a name follows
+// it (issue #10014) — or when another MODIFIER word follows it (issue
+// #10133).
+//
+// The SLOTS' rules differ, so the SLOT is a PARAMETER and there is ONE
+// mechanism (issue #10132): A.4's / A.7's slot takes the contextual `scoped`
+// as the modifier exactly when a NAME follows it (an Identifier or the bare
+// ignore `_`), while A.5's function-type slot takes it exactly when the next
+// token can BEGIN a FuncParamType (an Identifier, `(` or `[`).
+std::size_t Parser::parameterModifierRunLength(ModifierSlot slot) {
     std::size_t words = 0;
     while (true) {
         const Token& t = peekAt(words);
@@ -712,8 +719,8 @@ std::size_t Parser::parameterModifierRunLength() {
         }
         if (t.kind == TokenKind::Identifier && t.text == "scoped") {
             // `scoped` is CONTEXTUAL (Appendix B.2): it is the modifier
-            // exactly when a NAME follows it; a parameter NAMED `scoped` is
-            // followed by its own ':' (issue #10014).
+            // exactly when the slot's own test says so; a parameter NAMED
+            // `scoped` is followed by its own ':' (issue #10014).
             const Token& n = peekAt(words + 1);
             if (n.kind == TokenKind::Keyword &&
                 (n.text == "ref" || n.text == "out" || n.text == "owned")) {
@@ -729,9 +736,21 @@ std::size_t Parser::parameterModifierRunLength() {
                 ++words;
                 continue;
             }
-            if (n.kind != TokenKind::Identifier && n.kind != TokenKind::Discard) {
-                break;
-            }
+            // The CONTEXTUAL `scoped` (Appendix B.2) is the modifier exactly
+            // when the slot's own test says so:
+            //  - A.4's / A.7's slot: a NAME follows it — an Identifier or the
+            //    bare ignore `_`;
+            //  - A.5's function-type slot: the next token can BEGIN a
+            //    FuncParamType — an Identifier (a named parameter or a
+            //    NamedType) or `(` / `[`.
+            const bool scopedIsModifier =
+                slot == ModifierSlot::Named
+                    ? (n.kind == TokenKind::Identifier ||
+                       n.kind == TokenKind::Discard)
+                    : (n.kind == TokenKind::Identifier ||
+                       (n.kind == TokenKind::Punctuator &&
+                        (n.text == "(" || n.text == "[")));
+            if (!scopedIsModifier) break;
             ++words;
             continue;
         }
@@ -740,7 +759,7 @@ std::size_t Parser::parameterModifierRunLength() {
     return words;
 }
 
-// §22.3 (v0.361, #10086): an ILL-ORDERED modifier RUN.
+// §22.3 (v0.361, #10086, #10132): an ILL-ORDERED modifier RUN.
 //
 // A parameter slot admits ONE modifier (§22.3), and the only compound of two
 // is `out owned`. So a RUN of two or more modifier words is a mistake — the
@@ -754,28 +773,42 @@ std::size_t Parser::parameterModifierRunLength() {
 // the NAME (`ref owned: int`, issues #9955 / #9971 / #10078) or the compound's
 // second half (`out owned: int`, issue #9994) — those readings are kept.
 //
+// A.5's function-type slot differs: its name slot is OPTIONAL and may be a
+// bare NamedType, so THAT slot's test is an IDENTIFIER behind the run — the
+// name (`x: int`) or the NamedType (`Holder`) — while a bare type behind it
+// (`int`) is not: the name slot is then empty and the word is the
+// parameter's type (issue #10132).
+//
 // `out owned` is the compound, so it is never ill-ordered.
-bool Parser::parameterModifierRunIsIllOrdered() {
-    const std::size_t words = parameterModifierRunLength();
+bool Parser::parameterModifierRunIsIllOrdered(ModifierSlot slot) {
+    const std::size_t words = parameterModifierRunLength(slot);
     if (words < 2) return false;
     // §22.3: "The combination `out owned` is the only modifier compound; the
     // others are mutually exclusive."
     if (words == 2 && peekAt(0).text == "out" && peekAt(1).text == "owned") {
         return false;
     }
-    // A NAME behind the run — the name the author wrote after the pair.
     const Token& after = peekAt(words);
-    return after.kind == TokenKind::Identifier || after.kind == TokenKind::Discard;
+    if (slot == ModifierSlot::Named) {
+        // A NAME behind the run — the name the author wrote after the pair.
+        return after.kind == TokenKind::Identifier ||
+               after.kind == TokenKind::Discard;
+    }
+    // A.5's name slot is OPTIONAL and may be a bare NamedType, so this slot's
+    // test is an IDENTIFIER behind the run — the name (`x:int`) or the
+    // NamedType (`Holder`) — while a bare type behind it (`int`) is not.
+    return after.kind == TokenKind::Identifier;
 }
 
-// §22.3 (v0.361, #10086): report an ill-ordered modifier run.
+// §22.3 (v0.361, #10086, #10132): report an ill-ordered modifier run.
 //
 // ONE diagnostic, AT the run's FIRST word, naming the words the author wrote
 // — the pair is the mistake, and the name behind it is the name. The run is
 // CONSUMED as a whole, so the name behind it still parses and the parameter
 // list does not cascade into the follow-on diagnostics (issue #10086).
-void Parser::reportIllOrderedModifierRun(const char* slot) {
-    const std::size_t words = parameterModifierRunLength();
+void Parser::reportIllOrderedModifierRun(ModifierSlot slot,
+                                          const char* slotName) {
+    const std::size_t words = parameterModifierRunLength(slot);
     std::string modifier;
     const SourceLocation loc = current_.location;
     // The CONTEXTUAL `scoped` (Appendix B.2) is the only run word that is not
@@ -793,7 +826,7 @@ void Parser::reportIllOrderedModifierRun(const char* slot) {
     std::string msg = "`";
     msg += modifier;
     msg += "` is not a valid ";
-    msg += slot;
+    msg += slotName;
     msg += " modifier \xe2\x80\x94 `out owned` is the only modifier compound";
     if (contextualScoped) {
         msg += "; the others are mutually exclusive";
