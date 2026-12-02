@@ -17734,7 +17734,8 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     // (`accessorAncestorGenericSubst`), so the admission test and the callee
     // agree. A chain the substitution cannot prove keeps the erased type (the
     // class stays out, exactly as before).
-    auto currentTy = [&](const sema::TypeSymbol* c) -> llvm::Type* {
+    auto currentTy = [&](const sema::TypeSymbol* c,
+                         bool slotMemberClosed = true) -> llvm::Type* {
         if (sema::MethodSymbol* ms = findMethodByName(c, "Current")) {
             // fix #10005 (spec §14.1, §14.2, §29.2, v0.361): the METHOD
             // spelling of a `Current` DECLARED ON A GENERIC ANCESTOR
@@ -17760,18 +17761,27 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
             // unchanged).
             //
             // A member the enumerator drives through the object's VTABLE SLOT
-            // (`vtableSlot_`) keeps the erased read, because the SLOT holds
-            // the erased template: the slot of a non-generic class over a
-            // generic base is filled with the ancestor's erased member (the
-            // METHOD twin of #6377's vtable-accessor repair, which repairs the
-            // ACCESSOR slots only). Reading the closed binding here while the
-            // callee reads the slot would break the agreement the whole
-            // admission test rests on -- the class would be admitted and then
-            // driven through the erased member. So this arm and the callee
-            // agree on the erased read, and the class stays out exactly as
-            // before (a separate defect, filed as its own issue).
+            // (`vtableSlot_`) keeps the erased read for a ROOT
+            // (`slotMemberClosed` false), because the SLOT holds the erased
+            // template: the slot of a non-generic class over a generic base is
+            // filled with the ancestor's erased member (the METHOD twin of
+            // #6377's vtable-accessor repair, which repairs the ACCESSOR slots
+            // only), and a root is driven through the slot (a subclass this
+            // module cannot see inherits it). Reading the closed binding there
+            // would admit the root and drive it through the erased member.
+            //
+            // fix #10076 (spec §14.1, §14.2, §29.2, v0.361): an ARM is the
+            // class itself, matched by its own descriptor, and its callee is
+            // built at the class's closed ancestor bindings
+            // (`enumeratorGenericArmFns`), never read from the slot. So the
+            // arm reads the closed binding whether or not the member is
+            // virtual: a `virtual` / `abstract` `Current` on a generic
+            // ancestor, or an `override` on a generic middle class, made the
+            // class no candidate at all (the loop read `0`, or was refused
+            // with "not yet implemented: codegen for this for statement").
             if (ms->parent && !ms->parent->genericParams.empty() &&
-                c->genericParams.empty() && !vtableSlot_.count(ms)) {
+                c->genericParams.empty() &&
+                (slotMemberClosed || !vtableSlot_.count(ms))) {
                 CallableInfo ci;
                 if (callableInfo(ms, ci) && ci.returnType) {
                     std::unordered_map<std::string_view, llvm::Type*> ll;
@@ -18002,7 +18012,8 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
             // class (one descriptor per instantiation) stays out.
             if (c == srcTs || !descArray_.count(c) || !c->genericParams.empty())
                 continue;
-            if (!findMethodByName(c, "MoveNext") || currentTy(c) != elemTy)
+            if (!findMethodByName(c, "MoveNext") ||
+                currentTy(c, /*slotMemberClosed=*/false) != elemTy)
                 continue;
             if (std::find(rootCands.begin(), rootCands.end(), c) == rootCands.end())
                 rootCands.push_back(c);
