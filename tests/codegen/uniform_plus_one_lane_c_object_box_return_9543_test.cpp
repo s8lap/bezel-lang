@@ -7,12 +7,12 @@
 // that pairs these sinks turns the rows GREEN without editing them (a row may only
 // change for an explained test bug).
 //
-// THE RULE. §28.9 (v0.360), *Runtime-managed types*: function-typed values are
+// THE RULE. §28.9 (v0.361), *Runtime-managed types*: function-typed values are
 // runtime-managed - "regardless of whether they capture" - and "carry no disposal
 // obligation"; the runtime manages the closure object. So a function value stored
 // into a container, box, record, choice or task result must stay callable for as
 // long as the holder holds it, and the closure must be released exactly once when
-// the holder lets go. §28.3.8 (v0.360) lists the function-typed holders. A store of
+// the holder lets go. §28.3.8 (v0.361) lists the function-typed holders. A store of
 // a BORROWED function value (a read of a field of a holder that dies first) that
 // takes no reference of its own is a use-after-free; a store of a FRESH (+1) lambda
 // that nobody releases is a leak. Which values are admitted is §28.3.8's rule: the
@@ -431,7 +431,7 @@ public class Program
   end Read;
   static method Fill(s: Array<Object>, k: int)
     var h := new H(k);
-    s.Add(0);
+    s.Add("seed");
     s[0] := h.cb;
   end Fill;
   public static method Main(): int
@@ -466,7 +466,7 @@ public class Program
     return (s[0] as Fn)!();
   end Read;
   static method Fill(s: Array<Object>, k: int)
-    s.Add(0);
+    s.Add("seed");
     s[0] := lambda() => k;
   end Fill;
   public static method Main(): int
