@@ -1183,6 +1183,9 @@ s11_2_0130	pass
 s11_2_0161	pass	
 s11_2_0162	pass	
 s11_2_0163	fail	#6785
+s11_2_9695	pass	
+s11_2_9696	pass	
+s11_2_9697	pass	
 s11_3_0001	pass	
 s11_3_0002	pass	
 s11_3_0003	pass	
@@ -1788,6 +1791,7 @@ s15_4_9979	pass
 s15_4_9980	pass	
 s15_4_9981	pass	
 s15_4_9982	pass	
+s15_4_9983	pass	
 s15_4_9999	pass	
 s15_4_1_0001	pass	#4202
 s15_4_1_0002	fail	divergence
@@ -2523,6 +2527,7 @@ s22_6_9924	pass
 s22_6_9925	pass	
 s22_6_9926	pass	
 s22_6_9928	pass	
+s22_6_9930	pass	
 s22_7_0001	pass	
 s22_7_0002	pass	
 s22_7_0003	pass	
@@ -2944,6 +2949,11 @@ s26_5_1_2025	pass
 s26_5_1_2026	pass	
 s26_5_1_2027	pass	
 s26_5_1_2028	pass	
+s26_5_1_2029	pass	
+s26_5_1_2030	pass	
+s26_5_1_2031	pass	
+s26_5_1_2033	pass	
+s26_5_1_2034	pass	
 s26_6_0001	pass	
 s26_6_0002	fail	divergence
 s26_6_0003	pass	
@@ -3501,6 +3511,7 @@ s28_3_9992	pass
 s28_3_9993	pass	
 s28_3_9994	pass	
 s28_3_9995	pass	
+s28_3_9996	pass	
 s28_3_1_7550	pass	
 s28_3_1_7551	pass	
 s28_3_1_7552	pass	
@@ -3601,6 +3612,8 @@ s28_3_11_9983	pass
 s28_3_11_9984	pass	
 s28_3_11_9985	pass	
 s28_3_11_9986	pass	
+s28_3_11_9987	pass	
+s28_3_11_9989	pass	
 s28_4_0001	pass	
 s28_4_0002	pass	
 s28_4_0003	pass	
@@ -3697,6 +3710,7 @@ s28_6_7312	pass
 s28_6_7313	pass	
 s28_6_7315	pass	
 s28_6_7317	pass	
+s28_6_9990	pass	
 s28_7_0001	pass	
 s28_7_0002	pass	
 s28_7_0003	pass	
@@ -4006,6 +4020,9 @@ s28_11_9917	pass
 s28_11_9929	pass	
 s28_11_9930	pass	
 s28_11_9931	pass	
+s28_11_9932	pass	
+s28_11_9933	pass	
+s28_11_9934	pass	
 s28_12_0001	pass	
 s28_12_0002	pass	
 s28_12_0003	fail	divergence
@@ -4185,6 +4202,8 @@ s29_3_9955	pass
 s29_3_9956	pass	
 s29_3_9957	pass	
 s29_3_9958	pass	
+s29_3_9961	pass	
+s29_3_9962	pass	
 s29_4_0001	pass	
 s29_4_0002	pass	
 s29_4_0003	pass	
@@ -5177,6 +5196,12 @@ l4_8_0906	pass
 l4_8_0907	pass	
 l4_8_0908	pass	
 l4_8_2210	pass	
+l4_8_9102	pass	
+l4_8_9103	pass	
+l4_8_9104	pass	
+l4_8_9105	pass	
+l4_8_9106	pass	
+l4_8_9107	pass	
 l4_8_9960	pass	
 l4_8_9961	pass	
 l4_8_9970	pass	
