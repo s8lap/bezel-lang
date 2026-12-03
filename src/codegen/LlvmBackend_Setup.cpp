@@ -73386,7 +73386,23 @@ llvm::Value* Emitter::lowerReturnCollectionLiteral(
             llvm::Value* gep = builder_.CreateGEP(
                 aty, tmp,
                 {builder_.getInt32(0), builder_.getInt32((int)i)});
-            builder_.CreateStore(ev, gep);
+            // fix #10215 (§15.4 / §15.1 / §7.2 / §3.3, v0.361): a NULLABLE
+            // element type makes the slot the §7.2 tagged `{i8 hasValue, T}`
+            // struct (`int?` → `{i8, i32}`), but the element was stored RAW —
+            // the raw payload's low byte landed in the `hasValue` byte and the
+            // 4-byte payload was left uninitialised, so the read-back was
+            // stack garbage (measured `e0=32764`, `e0=31710`; the low half of
+            // a stack address).
+            //
+            // The EXPLICIT-ARGUMENT arm of `buildOrderedArgs` (#1382) and the
+            // static-field / local-decl inline-array initializers already
+            // route the element through `coerceToNullableSlot`; this arm was
+            // the ONLY spelling of "build an inline array from a literal" that
+            // did not, so the two drifted (#2924's four-way-mirror finding).
+            // Reuse the SAME helper rather than a parallel conversion: it
+            // returns `v` unchanged unless the destination slot IS the tagged
+            // struct, so every non-nullable element type is byte-identical.
+            builder_.CreateStore(coerceToNullableSlot(elemTy, ev), gep);
         }
         return builder_.CreateLoad(aty, tmp, "ret.inlarr");
     }
