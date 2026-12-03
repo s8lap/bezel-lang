@@ -25587,6 +25587,71 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 "\xC2\xA7""2.15)");
                         }
                     }
+                    // fix #10229 (stdlib §2.14, spec §4.6, v0.361): the SAME
+                    // read surface on the built-in `IDeserializer` INTERFACE.
+                    //
+                    // §2.14 declares the interface's read members with their
+                    // return types —
+                    //
+                    //     method ReadInt(): long;      method ReadBool(): bool;
+                    //     method ReadString(): string; method ReadChar(): char;
+                    //     method ReadFieldName(): string; …
+                    //
+                    // — and the interface is the receiver a hand-written
+                    // `Deserialize(d: IDeserializer)` body uses (stdlib §2.14's
+                    // OWN worked example is written against it). The interface
+                    // carries NO member surface in sema: it has no `TypeDecl`,
+                    // so the ordinary member lookup finds nothing and the call
+                    // was left UNTYPED.
+                    //
+                    // WHY THAT IS A WRONG-OUTPUT DEFECT AND NOT A COSMETIC ONE.
+                    // An UNTYPED initializer infers NOTHING for the local it
+                    // binds (§21.1's `var greeting := "Hello"; // type
+                    // inferred`), so the local has NO type — and §4.6's rule
+                    // ("`s + t` concatenates two strings. The compiler does not
+                    // implicitly convert other types to `string`") then refuses
+                    // the concatenation:
+                    //
+                    //     var t := d.ReadString();
+                    //     t := t + "x";            // refused: `+` requires
+                    //                             // both operands to be `string`
+                    //
+                    // even though §2.14 declares the read to RETURN `string`.
+                    // The CONCRETE deserializers (`BinaryDeserializer` /
+                    // `JsonDeserializer`, typed by fix #1397 above) were already
+                    // admitted; only the INTERFACE they implement was not.
+                    //
+                    // THE SURFACE IS §2.14's, verbatim — the same rows the
+                    // concrete arm above types, so the two receivers cannot
+                    // drift. THE ARITY GATE IS §2.14's TOO: every `IDeserializer`
+                    // member takes NO parameter, and codegen's own lowering
+                    // gates each read on `call.args.empty()`
+                    // (`Emitter::lowerDeserializerReadMethod`,
+                    // src/codegen/LlvmBackend_Serialization.cpp), so a call that
+                    // supplies arguments is NOT the declared member and keeps
+                    // the behaviour it has today.
+                    if (rcn == "IDeserializer" && ce.args.empty()) {
+                        using P = PrimitiveType;
+                        if (m == "ReadInt")
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Long));
+                        else if (m == "ReadUInt")
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::ULong));
+                        else if (m == "ReadFloat")
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Double));
+                        else if (m == "ReadDecimal")
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Decimal));
+                        else if (m == "ReadBool" || m == "TryReadNull" ||
+                                 m == "HasMoreElements")
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Bool));
+                        else if (m == "ReadString" || m == "ReadFieldName")
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::String));
+                        else if (m == "ReadChar")
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Char));
+                        else if (m == "BeginObject" || m == "BeginArray")
+                            ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Int));
+                        // SkipValue / EndObject / EndArray → unit (§2.14), so
+                        // no return type is set — the same as the concrete arm.
+                    }
 
                     // fix #2513 / spec §35.2 (v0.236): the four stdlib `Result<T,E>`
                     // compiler-provided per-instantiation combinators (Map /
