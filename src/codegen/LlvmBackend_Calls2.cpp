@@ -11566,7 +11566,7 @@ std::vector<const sema::TypeRef*> ifaceReceiverInstArgs(
 // (§28.11 / §9.4), so the caller still holds the only reference the
 // producer minted.
 //
-// ONE IMPLEMENTATION, TWO SPELLINGS. §7.5: "`x?.M` returns null if `x` is
+// ONE IMPLEMENTATION, THREE SPELLINGS. §7.5: "`x?.M` returns null if `x` is
 // null; otherwise it performs the access" — the `?.` spelling performs the
 // SAME access as the `.` spelling, so the same argument-pass discharge is
 // owed. Before #10256 the `?.` spelling (`lowerNullCondCall`) had NO
@@ -11575,8 +11575,20 @@ std::vector<const sema::TypeRef*> ifaceReceiverInstArgs(
 // issue #10256: `p?.Consume("q" + i.ToString())` over 200 iterations printed
 // `690` and reported "SUMMARY: AddressSanitizer: 7290 byte(s) leaked in 400
 // allocation(s)", while the `.` spelling of the same program was clean).
-// This function is the ONE implementation both call sites use, so the two
+// This function is the ONE implementation every call site uses, so the
 // spellings cannot drift.
+//
+// fix #10262 (§7.6, §28.3, §28.9, v0.361): the THIRD spelling. §7.6's
+// `?(args)` — a null-conditional INVOCATION of a FUNCTION VALUE — has its own
+// lowering (the `ast::NullCondCallExpr` arm in LlvmBackend_Exprs.cpp) and
+// carried NO producer release either, so a `?(args)` call's producer argument
+// leaked once per call (MEASURED, issue #10262: `h?("q" + i.ToString())` over
+// 200 iterations printed `690` and reported the same "7290 byte(s) leaked in
+// 400 allocation(s)", while the `.` spelling of the same program was clean).
+// Its callee is a FUNCTION VALUE, not a method: there is no `MethodSymbol` to
+// ask #4322/#4342/#8307 about, so the callee's FORMAL types and its RETURN
+// type come from the function TYPE (`fnType`) instead. `ms` is null for that
+// shape and `fnType` is null for the method shape; exactly one of them is set.
 //
 // THE SET, AND THE TWO EDGES. The SET is computed ONCE, BEFORE the call,
 // from #429's own predicate (`isPlusOneStringProducer`) and #429's own
@@ -11613,16 +11625,45 @@ std::vector<const sema::TypeRef*> ifaceReceiverInstArgs(
 //
 // `wasRecordCallResultInitOutermost` is the #4342 flag, captured at the
 // call site's ENTRY (the `.` spelling captures and clears it there; the `?.`
-// spelling passes the value it read at its own entry).
+// spelling passes the value it read at its own entry). It is read only for
+// the METHOD callee — the function-VALUE callee's alias suppression is armed
+// for EVERY shape (see below).
 std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
-    sema::MethodSymbol* ms, const std::vector<llvm::Value*>& args,
+    sema::MethodSymbol* ms, const sema::TypeRef* fnType,
+    const std::vector<llvm::Value*>& args,
     const std::vector<const ast::Expr*>& argExprs,
     bool wasRecordCallResultInitOutermost) {
     std::vector<llvm::Value*> temps;
     if (diverged_ || args.empty()) return temps;
-    const std::size_t argOffset = isStaticMethod(ms) ? 0 : 1;
+    // fix #10262 (§7.6, v0.361): the `?(args)` callee is a FUNCTION VALUE, so
+    // `args[0]` is the closure ENV pointer (not an argument) and the user
+    // arguments start at index 1 — exactly as an instance method's do. A
+    // STATIC method's arguments start at index 0 (no receiver).
+    const std::size_t argOffset = (ms && isStaticMethod(ms)) ? 0 : 1;
+    // fix #10262 (§7.6, §28.9, v0.361): the ALIAS question (#4322) for a
+    // FUNCTION-VALUE callee. A method callee answers it with
+    // `calleeReturnMayAliasStringArgUnretained`, which reads the callee's
+    // DECLARED return type and walks the callee's own fields. A function
+    // value's body is not known at the call site (it may be a lambda or a
+    // method reference), so that analysis cannot be run on it; the SAFE
+    // direction is taken instead: a DECLARED return type (a Record / Choice /
+    // Class) or an InlineArray MAY embed the string argument bare — the #4322
+    // shape — so the release is withheld for those, while a PRIMITIVE return
+    // type (`int`, `string`, `bool`, `Object`) embeds nothing and the release
+    // proceeds. MEASURED: the `.` spelling's own function-value invoke is
+    // clean for `((string) -> int)` and `((string) -> string)` and a
+    // heap-use-after-free for `((string) -> Rec)` (a method reference whose
+    // record-returning body stores the argument bare), so the release set
+    // computed here is a SUBSET of the `.` spelling's — never a new
+    // use-after-free.
+    const bool fnValueMayAliasArg =
+        fnType && fnType->funcReturn &&
+        ((fnType->funcReturn->kind == sema::TypeRef::Kind::Named &&
+          fnType->funcReturn->declaration) ||
+         fnType->funcReturn->kind == sema::TypeRef::Kind::InlineArray);
     const bool calleeMayAliasArg =
-        calleeReturnMayAliasStringArgUnretained(ctx_, ms);
+        ms ? calleeReturnMayAliasStringArgUnretained(ctx_, ms)
+           : fnValueMayAliasArg;
     // fix #4322 (§9.7 / §28.3 / §28.9, v0.298): the call-wide #4322
     // suppression — the callee's return type may embed a plain string
     // argument via a bare, unretained store (a Record/Choice return, or
@@ -11661,10 +11702,25 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
     // from the class disposer cascade) reclaims the +1 on the string
     // argument at the class instance's disposal — the Class twin of
     // recordStringFields for a record-typed local.
+    //
+    // fix #10262 (§7.6, §28.3, §28.9, v0.361): the FUNCTION-VALUE callee
+    // arms the alias suppression for EVERY shape, not only for a record-typed
+    // init. The #4342 flag distinguishes "this call is the initializer of a
+    // record-typed local" from "the result is read inline", and it was sound
+    // for the METHOD callee because the method's own record-returning fast
+    // path retains. A function value may be a METHOD REFERENCE whose
+    // record-returning body stores the argument BARE (#4322's shape), and
+    // MEASURED on the `.` spelling's own function-value invoke, releasing the
+    // argument there is a heap-use-after-free (`h("q" + i).S.Length` with
+    // `h := new Program().MakeRec`). Withholding the release is the safe
+    // direction (a leak, never a use-after-free), so the `?(args)` spelling
+    // never releases a producer whose callee may alias it.
     const bool suppressForCallResultClaim =
         calleeMayAliasArg &&
-        (wasRecordCallResultInitOutermost ||
-         recordCallResultInitOutermostClassWithRecordField_);
+        (ms ? (wasRecordCallResultInitOutermost ||
+               recordCallResultInitOutermostClassWithRecordField_)
+            : /* a function VALUE: the alias hazard is taken for every shape */
+              true);
     for (std::size_t ai = argOffset; ai < args.size() && ai < argExprs.size();
          ++ai) {
         if (!argExprs[ai] || !isPlusOneStringProducer(argExprs[ai]) ||
@@ -11685,9 +11741,33 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
         // producer's +1 is left with the callee's store (a leak, never a
         // UAF).
         const std::size_t pos = ai - argOffset;
-        if (formalIsObjectOrInterface(ms, pos) &&
-            !objectFormalArgNonEscaping(ms, pos))
-            continue;
+        if (ms) {
+            if (formalIsObjectOrInterface(ms, pos) &&
+                !objectFormalArgNonEscaping(ms, pos))
+                continue;
+        } else {
+            // fix #10262 (§7.6, §28.9, v0.361): the same #8307 gate for the
+            // FUNCTION-VALUE callee, read from the function TYPE's parameter
+            // list (there is no `MethodSymbol` to ask, and no escape
+            // analysis for an unknown callee). The callee of `f?(args)` may
+            // store an `Object`-typed argument raw, so a caller-side release
+            // would free the string under that field; the release is
+            // withheld (the safe direction).
+            //
+            // The formal must also be a BY-VALUE `string` / `string?` — the
+            // same shape the `.` spelling's function-value invoke discharges
+            // (`isStringPinFormalType`, the borrowed-string pin's own
+            // predicate): a formal with a modifier (`owned` transfers the
+            // value, `ref`/`out` alias the caller's slot) is not the
+            // producer's own reference to drop, and a non-string formal
+            // never carries a string producer.
+            if (pos >= fnType->funcParams.size()) continue;
+            const auto& fp = fnType->funcParams[pos];
+            if (!fp.modifier.empty() || !fp.type) continue;
+            const sema::TypeRef* pty = resolveTypeParamRef(fp.type);
+            if (isObjectOrInterfaceTarget(pty)) continue;
+            if (!isStringPinFormalType(pty)) continue;
+        }
         temps.push_back(args[ai]);
     }
     if (!temps.empty()) {
@@ -21143,7 +21223,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // propagating edge drops exactly the temporaries the normal-edge
     // release below drops.
     const std::vector<llvm::Value*> argProducerReleaseTemps =
-        prepareCallArgProducerRelease(ms, args, argExprs,
+        prepareCallArgProducerRelease(ms, /*fnType=*/nullptr, args, argExprs,
                                       wasRecordCallResultInitOutermost);
 
     // fix #7538: the caller's owning-choice argument slots are zeroed HERE, at
@@ -33651,7 +33731,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // the closure cleanup replaced, exactly as the `.` spelling's own
     // `unwindTarget_ = clRel.savedUnwindTarget;` does.
     const std::vector<llvm::Value*> argProducerReleaseTemps =
-        prepareCallArgProducerRelease(ms, args, argExprs,
+        prepareCallArgProducerRelease(ms, /*fnType=*/nullptr, args, argExprs,
                                       wasRecordCallResultInitOutermost);
     // fix #7722 (§15.3 *Parameter passing*, §28.1 clause 1, v0.359): the `?.`
     // twin of the ordinary path's PLAIN move-only mark. This path has NO

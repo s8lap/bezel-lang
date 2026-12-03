@@ -5865,6 +5865,60 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     ncOwnedWraps);
             args.push_back(v);
         }
+        // fix #10262 (§7.6, §28.3 *Auto-drop (affine)*, §28.9, v0.361): the
+        // #429 ARGUMENT-PRODUCER release — the caller-side discharge of a +1
+        // string producer passed DIRECTLY as an argument of a `?(args)`
+        // null-conditional invocation. The producer's rc=1 reference is the
+        // CALLER's to drop (§28.9), exactly once, on every path (§28.3:
+        // "every owned value is disposed exactly once on every path").
+        //
+        // WHAT LEAKED. §7.6's `?(args)` has its OWN lowering (this arm), and
+        // it carried NO producer release at all: the arguments were lowered
+        // with `lowerExpr(*a.value)` and pushed into the call's operand list,
+        // and nothing dropped the producer's reference. MEASURED (issue
+        // #10262): `h?("q" + i.ToString())` over 200 iterations printed `690`
+        // (the right answer) and reported "SUMMARY: AddressSanitizer: 7290
+        // byte(s) leaked in 400 allocation(s)" — the producer's 32-byte
+        // header plus its data buffer, once per iteration — while the `.`
+        // spelling of the SAME program (`h("q" + i.ToString())`) was clean.
+        //
+        // §7.6: "**Evaluation** is §7.5's: the function-valued operand is
+        // evaluated first, and when it is null the invocation does not occur
+        // and the argument expressions are not evaluated". So the `?(args)`
+        // spelling performs the SAME access as the `.` spelling, and the same
+        // argument-pass discharge is owed. §28.3's *Exception-path discharge*
+        // is the rule the throwing edge violates ("Exceptions therefore do
+        // not produce leaks"); §28.9's runtime-managed tier is the tier the
+        // released value belongs to.
+        //
+        // ONE IMPLEMENTATION, THREE SPELLINGS. The release SET is computed
+        // by `Emitter::prepareCallArgProducerRelease` — the SAME helper the
+        // `.` spelling (`lowerCallDispatch`) and the `?.` spelling
+        // (`lowerNullCondCall`) use — so the three spellings of one argument
+        // pass cannot drift. This callee is a FUNCTION VALUE, so the helper
+        // is given the function TYPE (`fnRt`) instead of a `MethodSymbol`:
+        // the callee's formal types come from the type's parameter list, and
+        // the #4322 alias hazard is taken for every shape (see the helper's
+        // own comment).
+        //
+        // THE ARGUMENT EXPRESSIONS ARE PARALLEL TO `args`. `args[0]` is the
+        // closure ENV pointer (the Closure ABI is `{ ptr fn, ptr env }` and
+        // the call is `fn(env, user args...)`), so the user arguments start
+        // at index 1 — exactly as an instance method's do — and index 0
+        // carries no argument expression.
+        std::vector<const ast::Expr*> argExprs;
+        argExprs.reserve(nc->args.size() + 1);
+        argExprs.push_back(nullptr);  // the env pointer: not an argument
+        for (const auto& a : nc->args) argExprs.push_back(a.value.get());
+        // The EXCEPTION-edge cleanup block the helper installs is live only
+        // for the duration of the call: the enclosing unwind target is
+        // restored right after it (the `?.` spelling does the same with
+        // `unwindTarget_ = clRel.savedUnwindTarget;`).
+        llvm::BasicBlock* savedUnwindTarget = unwindTarget_;
+        const std::vector<llvm::Value*> argProducerReleaseTemps =
+            prepareCallArgProducerRelease(/*ms=*/nullptr, fnRt, args, argExprs,
+                                          /*wasRecordCallResultInitOutermost=*/
+                                              false);
         if (!diverged_) dischargeFunctionValueOwnedWraps(ncOwnedWraps);
         std::vector<llvm::Type*> argTys;
         for (auto* v : args) argTys.push_back(v->getType());
@@ -5873,6 +5927,25 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // instruction); only name the result when it is a real value.
         llvm::Value* callRes = builder_.CreateCall(
             fnTy, fnPtr, args, voidResult ? "" : "nccall.ret");
+        // fix #10262 (§7.6, §28.3, §28.9, v0.361): the exception-edge cleanup
+        // block ends here — the call has returned (or the callee's throw has
+        // been swallowed by this spelling's own missing pending check, see
+        // the handback), so the enclosing unwind target is restored and the
+        // block is no longer reachable.
+        unwindTarget_ = savedUnwindTarget;
+        // fix #10262 (§7.6, §28.3 *Auto-drop (affine)*, §28.9, v0.361): the
+        // NORMAL-return edge of the #429 argument-producer release — the
+        // `?(args)` twin of the `.` spelling's own release
+        // (`lowerCallDispatch`'s). The SET was computed BEFORE the call
+        // (`prepareCallArgProducerRelease`, which also installed the
+        // exception-edge cleanup), so this edge and the throwing edge drop
+        // exactly the same values, each exactly once (§28.3, §28.9).
+        //
+        // Gated on `!diverged_` exactly as the `.` form gates its own: a
+        // `throw` argument branched the current BB to `unwindBB_`, and the
+        // exception edge is the unwind cleanup's job.
+        if (!diverged_)
+            for (llvm::Value* t : argProducerReleaseTemps) emitStringRelease(t);
         // Wrap the non-void result into R? in THIS (call) block so it dominates
         // its PHI edge; the void case has no result to wrap.
         llvm::Value* wrapped =

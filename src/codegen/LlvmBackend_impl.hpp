@@ -17133,14 +17133,25 @@ private:
     // on every path"; the *Exception-path discharge* paragraph: "Exceptions
     // therefore do not produce leaks").
     //
-    // ONE IMPLEMENTATION, TWO SPELLINGS. §7.5: "`x?.M` returns null if `x` is
-    // null; otherwise it performs the access" — the `?.` spelling performs the
-    // SAME access as the `.` spelling, so the same argument-pass discharge is
-    // owed. Before #10256 the `?.` spelling (`lowerNullCondCall`) carried NO
+    // ONE IMPLEMENTATION, THREE SPELLINGS. §7.5: "`x?.M` returns null if `x`
+    // is null; otherwise it performs the access" — the `?.` spelling performs
+    // the SAME access as the `.` spelling, so the same argument-pass discharge
+    // is owed. Before #10256 the `?.` spelling (`lowerNullCondCall`) carried NO
     // producer release at all — neither on the normal edge nor on the
     // throwing one — so a `?.` call's producer argument leaked once per call.
     // This function is the ONE implementation both call sites use, so the two
     // spellings cannot drift.
+    //
+    // fix #10262 (§7.6, §28.3, §28.9, v0.361): the THIRD spelling. §7.6's
+    // `?(args)` — a null-conditional INVOCATION of a FUNCTION VALUE — has its
+    // own lowering (the `ast::NullCondCallExpr` arm in
+    // LlvmBackend_Exprs.cpp) and carried NO producer release either, so a
+    // `?(args)` call's producer argument leaked once per call. Its callee is
+    // a FUNCTION VALUE, not a method: there is no `MethodSymbol` to ask
+    // #4322/#4342/#8307 about, so the callee's FORMAL types and its RETURN
+    // type come from the function TYPE (`fnType`) instead. `ms` is null for
+    // that shape and `fnType` is null for the method shape; exactly one of
+    // them is set.
     //
     // THE SET, AND THE TWO EDGES. The SET is computed ONCE, BEFORE the call,
     // from #429's own predicate (`isPlusOneStringProducer`) and #429's own
@@ -17155,9 +17166,12 @@ private:
     //
     // `wasRecordCallResultInitOutermost` is the #4342 flag, captured at the
     // call site's ENTRY (the `.` spelling captures and clears it there; the
-    // `?.` spelling passes the value it read at its own entry).
+    // `?.` spelling passes the value it read at its own entry). It is read
+    // only for the METHOD callee: the function-VALUE callee's alias
+    // suppression is armed for EVERY shape (see the definition).
     std::vector<llvm::Value*> prepareCallArgProducerRelease(
-        sema::MethodSymbol* ms, const std::vector<llvm::Value*>& args,
+        sema::MethodSymbol* ms, const sema::TypeRef* fnType,
+        const std::vector<llvm::Value*>& args,
         const std::vector<const ast::Expr*>& argExprs,
         bool wasRecordCallResultInitOutermost);
 
