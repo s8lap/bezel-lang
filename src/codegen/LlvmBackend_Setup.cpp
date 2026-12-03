@@ -3,6 +3,7 @@
 #include "codegen/LlvmBackend_CallBoundedDecl.hpp"  // fix #9150 / #9151: the ONE §28.14 call-bounded declaration proof (no-body + imported callee)
 #include "codegen/LlvmBackend_EnumMembers.hpp"  // fix #3862 (§10.4, v0.357): the ONE enum-member gate (lowering + ownership walk)
 #include "codegen/LlvmBackend_IndexerParams.hpp"  // fix #9102: the ONE indexer index-parameter shape (lowering + escape walk)
+#include "codegen/LlvmBackend_Serialization.hpp"  // fix #10193: the ONE built-in deserializer string-read classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_TextReader.hpp"  // fix #9199: the ONE built-in `TextReader.ReadToEnd()` classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
@@ -32118,6 +32119,66 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                 }
             }
         }
+    }
+    // fix #10193 (stdlib §2.14 / §2.15 / §4.6 / §28.3 / §28.9, v0.361): the
+    // built-in deserializers' STRING-returning read members — `ReadString()`
+    // and `ReadFieldName()` — are +1 string PRODUCERS.
+    //
+    // §2.14 declares `method ReadString(): string;` and
+    // `method ReadFieldName(): string;` on the `IDeserializer` vocabulary
+    // interface, and §2.15 declares the `BinaryDeserializer` /
+    // `JsonDeserializer` pair that implements it. The lowering
+    // (`Emitter::lowerDeserializerReadMethod`,
+    // LlvmBackend_Serialization.cpp) forwards each read to the runtime, and
+    // `bz_binder_read_string` / `bz_binder_read_field_name` each "return a
+    // newly-allocated bz_string_struct* (caller owns)" — a `malloc`'d header
+    // whose rc is set to 1 (`bz_string_init_rc`), the producer's reference
+    // (§28.3's "Fresh productions are owned", §28.9's "the implementation
+    // reclaims the production", §4.6's "`string` is runtime-managed: its
+    // memory is reclaimed automatically"). So the CALLER owns exactly ONE
+    // reference and must discharge it.
+    //
+    // WITHOUT THIS ARM every consumer read the result as a BORROW, so nothing
+    // discharged the producer's +1: a bound local retained it ON TOP of the
+    // producer's own +1 (rc 1 -> 2) and its scope-end release dropped only
+    // the bind's share (rc 2 -> 1), never the producer's; an interpolation
+    // hole copied the bytes and released nothing; a field store retained on
+    // top of it. The string itself (its 32-byte header and its data buffer)
+    // leaked once per read.
+    // MEASURED (issue #10193; generated-code LeakSanitizer/ASan):
+    //   var t := d.ReadString();                    -> 35 byte(s) in 2 allocations
+    //   Console.WriteLine($"[{d.ReadString()}]");   -> 35 byte(s) in 2 allocations
+    //   the same over `JsonDeserializer`             -> 35 byte(s) in 2 allocations
+    //   the same over an `IDeserializer` receiver   -> 35 byte(s) in 2 allocations
+    //   two reads in one body                       -> 70 byte(s) in 4 allocations
+    //   a USER method returning a fresh `string` (the control) -> CLEAN
+    //
+    // A bound local TRANSFERS the single reference (no extra retain) and the
+    // scope-end release drops rc 1->0 exactly once; an interpolation hole
+    // releases it after the concat borrows its bytes; a string-field store
+    // TRANSFERS it into the field. No double free: an ESCAPING local is
+    // excluded from the scope-end release by the escape walk (its +1 then
+    // leaks — the safe direction, unchanged from before this fix).
+    //
+    // The member is recognised by the ONE classifier
+    // (`LlvmBackend_Serialization.hpp`), which the LOWERING reads too, so the
+    // two halves cannot drift — the same discipline the built-in
+    // `Console.ReadLine()` (#9213) and `TextReader.ReadToEnd()` (#9199)
+    // classifiers state.
+    //
+    // The `?.` SPELLING (§7.5) is admitted too: `d?.ReadString()` on a
+    // NULLABLE `IDeserializer?` performs the SAME access on its non-null path
+    // (the `?.` lowering runs the `.` twin — a synthetic `MemberAccessExpr`
+    // over a placeholder receiver — so the runtime read is literally the same
+    // `bz_binder_read_string`), so it mints the SAME fresh +1 string; on its
+    // null path it yields a bare null, which carries no reference and is
+    // released by the null-safe release. MEASURED (issue #10193's sibling
+    // shape, `var d: IDeserializer? := …; d?.ReadString() ?? "none";`): 35
+    // byte(s) in 2 allocations before this arm, clean after it.
+    if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
+        if (classifyBuiltinDeserializerStringRead(*call, ctx_) !=
+            BuiltinDeserializerStringRead::None)
+            return true;  // bz_binder_read_string → rc=1 heap string
     }
     // #2065 / §8.5 / §9.1 / §9.2 / §4.6 / §28.9 (v0.204): the SYNTHESIZED
     // `ToString()` on a positional or auto-hashable body record is a

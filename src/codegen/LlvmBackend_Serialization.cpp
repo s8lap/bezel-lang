@@ -15,6 +15,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
 
 #include "ast/Node.hpp"
+#include "codegen/LlvmBackend_Serialization.hpp"  // fix #10193: the ONE built-in deserializer string-read classifier (lowering + consumer-side classification)
 #include "sema/CollectionShape.hpp"  // serializationSequenceCollectionElement — §9.8 (#8391)
 #include "sema/EnumValues.hpp"  // fix #3140: enumConstantWireNames — §9.8
 #include "sema/Symbol.hpp"
@@ -5123,12 +5124,38 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
         emitPendingCheck();
         return builder_.CreateTrunc(b8, i1(), "der.bool");
     }
-    if (methodName == "ReadString" && call.args.empty()) {
+    // fix #10193 (stdlib §2.14 / §4.6 / §28.3 / §28.9, v0.361): the two
+    // STRING-returning read members. The member is picked by the ONE
+    // classifier (`LlvmBackend_Serialization.hpp`), which the consumer-side
+    // +1-producer classification (`Emitter::isPlusOneStringProducer`,
+    // LlvmBackend_Setup.cpp) reads too — so the two halves cannot drift:
+    // `bz_binder_read_string` / `bz_binder_read_field_name` each return a
+    // freshly-allocated string whose rc is 1 (the producer's reference), so
+    // the CALLER owns exactly one reference and must discharge it.
+    //
+    // The `.` SPELLING only: the `?.` spelling (§7.5) lowers through the `.`
+    // twin — a synthetic `MemberAccessExpr` over a placeholder receiver — so
+    // this lowering never sees a `NullCondMemberExpr` callee, and asking for
+    // the `.` spelling keeps it that way.
+    switch (classifyBuiltinDeserializerDotStringRead(call, ctx_)) {
+    case BuiltinDeserializerStringRead::ReadString:
         // Returns a newly-allocated string (rc=1); the caller owns it.
-        auto* fn = declareC("bz_binder_read_string", ptrTy(), {ptrTy()});
-        llvm::Value* v = builder_.CreateCall(fn, {der}, "der.str");
-        emitPendingCheck();
-        return v;
+        {
+            auto* fn = declareC("bz_binder_read_string", ptrTy(), {ptrTy()});
+            llvm::Value* v = builder_.CreateCall(fn, {der}, "der.str");
+            emitPendingCheck();
+            return v;
+        }
+    case BuiltinDeserializerStringRead::ReadFieldName:
+        // Returns a newly-allocated string (rc=1); the caller owns it.
+        {
+            auto* fn = declareC("bz_binder_read_field_name", ptrTy(), {ptrTy()});
+            llvm::Value* v = builder_.CreateCall(fn, {der}, "der.fieldname");
+            emitPendingCheck();
+            return v;
+        }
+    case BuiltinDeserializerStringRead::None:
+        break;
     }
     if (methodName == "ReadChar" && call.args.empty()) {
         auto* fn = declareC("bz_binder_read_char", i32(), {ptrTy()});
@@ -5146,12 +5173,6 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
         llvm::Value* v = builder_.CreateCall(fn, {der}, "der.beginobj");
         emitPendingCheck();
         return v;  // int field count (or -1 for JSON)
-    }
-    if (methodName == "ReadFieldName" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_read_field_name", ptrTy(), {ptrTy()});
-        llvm::Value* v = builder_.CreateCall(fn, {der}, "der.fieldname");
-        emitPendingCheck();
-        return v;
     }
     if (methodName == "SkipValue" && call.args.empty()) {
         auto* fn = declareC("bz_binder_skip_value", voidTy, {ptrTy()});
