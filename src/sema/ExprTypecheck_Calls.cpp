@@ -26022,7 +26022,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             // the heads `isBorrowBearingBuiltinClassHead`
                             // lists (the plain and owning collections,
                             // `StringBuilder`, `Random`, `TextReader`) — and
-                            // `Mutex` (stdlib §6.11) is a heap class that is
+                            // `Mutex` (stdlib §6.2) is a heap class that is
                             // not on that list, so a `static` built-in-class
                             // read reached this call site unseen and the
                             // awaiting domain disposed the origin domain's
@@ -46408,7 +46408,7 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         //
         // fix #9980 (§31.4 / §7.5 rule 2, v0.361): the whole block — `Message`
         // / `StackTrace` / `CauseChain` / `SupersededChain` / `ParamName` /
-        // `FaultStackTrace` and stdlib §2.15's fault-location members — is now
+        // `FaultStackTrace` (stdlib §6.8) and stdlib §2.15's fault-location members — is now
         // ONE helper (`builtinExcSurfaceMemberType`), so the `?.` spelling can
         // ask the SAME question and get the SAME type (§7.5 rule 2: "`x?.M`
         // resolves `M` as `x.M` does"). The helper keeps this spelling's

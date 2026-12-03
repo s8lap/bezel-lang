@@ -1,7 +1,7 @@
 #pragma once
 
 // fix #9974 (spec §14.2 *Interface conformance* rule 2, §22.6, §11.2, v0.361;
-// stdlib §2.8 / §4.4): the ONE `CompareTo` lookup for a CLASS element — the
+// stdlib §2.8 / §4.4): the ONE `IComparable<T>.CompareTo` lookup for a CLASS element — the
 // overload whose parameter IS the element type.
 //
 // WHAT IT PICKS. The non-static, single-parameter `CompareTo` of `decl`

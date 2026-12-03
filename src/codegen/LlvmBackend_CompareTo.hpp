@@ -1,7 +1,7 @@
 #pragma once
 
 // fix #9444 / #9976 / #9991 (spec §14.2 *Interface conformance* rules 1 and 2
-// and §22.6, v0.361; stdlib §2.8): the `CompareTo` lookups — the element's
+// and §22.6, v0.361; stdlib §2.8): the `IComparable<T>.CompareTo` lookups — the element's
 // OWN `IComparable<T>.CompareTo(other: T)`.
 //
 // WHAT IT PICKS. `selfCompareToOverload` picks the non-static,

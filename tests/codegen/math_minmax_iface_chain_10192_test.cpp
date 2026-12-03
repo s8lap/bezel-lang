@@ -9,7 +9,7 @@
 // STATICALLY typed `IBaz` was judged at `IBaz`, which has no
 // `IComparable<IBaz>`.
 //
-// stdlib §2.2: "`Min(a, b)` returns `a` when `a.CompareTo(b) <= 0`", and
+// stdlib §2.2 (`Math`): "`Min(a, b)` returns `a` when `a.CompareTo(b) <= 0`", and
 // "Ordering throughout is `T`'s `CompareTo` (§2.8)". The CompareTo below is
 // REVERSED (`other.Key() - this.V`), so the order is observable: it is the
 // user's, not the numeric one.

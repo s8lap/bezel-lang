@@ -1,5 +1,5 @@
 // fix #10109 -- sema: `Math.Min/Max/Clamp<T>(a: T, b: T): T where T:
-// IComparable<T>` (stdlib §2.2, v0.361) admitted a class whose `IComparable`
+// IComparable<T>` (stdlib §2.2 / §2.8, v0.361) admitted a class whose `IComparable`
 // names a DIFFERENT instantiation of the class than the one the call is at.
 //
 // Spec §14.2 *Interface conformance* rule 1 (v0.361) and stdlib §2.8 ("both

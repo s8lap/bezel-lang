@@ -1,5 +1,5 @@
 // fix #10071 -- sema: `Math.Min/Max<T>(a: T, b: T): T where T: IComparable<T>`
-// (stdlib §2.2, v0.361) ADMITTED a class whose only `IComparable` witness is
+// (stdlib §2.2 / §2.8, v0.361) ADMITTED a class whose only `IComparable` witness is
 // declared at an INTERFACE it implements, while the collection's
 // `Array<T>.Min()` (stdlib §5.1, the same `where T: IComparable<T>`) refused
 // the very same element type. One type, two verdicts.

@@ -5,7 +5,7 @@
 // drive") in a single-module program.
 //
 // WHAT THE DOCUMENTS REQUIRE: spec §29.2 (v0.361): every enumerator object
-// `GetEnumerator` returns is driven; stdlib §5 says the same of the
+// `IEnumerable<T>.GetEnumerator` returns is driven; stdlib §5 says the same of the
 // `IEnumerable<T>` view. Spec §14.1 / §14.2: a member inherited from a
 // generic base runs at the bindings the subclass's base clause fixes
 // (`Mid: AbsG<long>` fixes `T := long`), so the inherited `Current` is a

@@ -12,7 +12,7 @@
 //     as `Sort` and `OrderBy`, by implementing `IComparable<E>`".
 //   * stdlib §4.4 (v0.360): `Sort()` / `Sorted()` "for a concrete element type
 //     the natural-order comparer is that type's own `CompareTo`";
-//     stdlib §2.8: "`a.CompareTo(b)` returns a negative number if `a < b`".
+//     stdlib §2.8 (`IComparable<T>`): "`a.CompareTo(b)` returns a negative number if `a < b`".
 //
 // THE DEFECT. `buildEnumCompareToThunk` / `buildRecordCompareToThunk` looked
 // the member up with `findMethodByName(decl, "CompareTo")`, which returns the

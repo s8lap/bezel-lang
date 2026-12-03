@@ -16,7 +16,7 @@
 // KEYED members (`Contains(key: K)` / `Remove(key: K)` — the KEY) and the
 // elided `ICollection<DictionaryEntry<K, V>>` members (`Add(item)` /
 // `Contains(item)` / `Remove(item)` — the ELEMENT TYPE, reachable per
-// stdlib §1's elision rule). `Add` has NO keyed one-argument form: stdlib
+// stdlib §1's elision rule). `Add` (§4.8) has NO keyed one-argument form: stdlib
 // §4.8 declares `Add(key: K, value: V)` — TWO parameters.
 //
 // WHY THIS IS SHARED. Two sema sites ask the SAME question — "what is the

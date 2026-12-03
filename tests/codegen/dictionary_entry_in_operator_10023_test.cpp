@@ -23,7 +23,7 @@
 // `Dictionary<K, V>: ICollection<DictionaryEntry<K, V>>` (stdlib §4.8, and
 // docs/Bezel_For_Code_Generation.md §5), so `Contains(entry)` is a public
 // member of the concrete class BESIDE its own keyed `Contains(key: K)`
-// (stdlib §1's elision rule). ⇒ `e in d` IS `d.Contains(e)`, and the two
+// (stdlib §1's elision rule). ⇒ `e in d` IS `d.Contains(e)` (stdlib §4.8), and the two
 // spellings must answer the same question.
 //
 // THE DEFECT (issue #10023, measured on r30-c1):
@@ -69,7 +69,7 @@
 // MALFORMED IR ("Invalid operand types for ICmp instruction" — `icmp eq
 // { ptr, i32 } %52, zeroinitializer`).
 //
-// SCOPE. Only `Dictionary<K, V>` carries the entry forms: stdlib §4.9's
+// SCOPE. Only `Dictionary<K, V>` (stdlib §4.8) carries the entry forms: stdlib §4.9's
 // `OwningDictionary<K, V>` conforms to `IDisposable` ONLY, and stdlib §4.17's
 // `SortedDictionary<K, V>` conforms to the read-only
 // `IReadOnlyCollection<DictionaryEntry<K, V>>` — and `IReadOnlyCollection<T>`

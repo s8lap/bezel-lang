@@ -12775,7 +12775,7 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
                     // the `Counter<K>` VIEW. `Counter<K>` is resolved onto
                     // the `Dictionary<K, int>` it is lowered onto
                     // (`TypeRef::counterView`, TypeResolution_Names.cpp), so
-                    // `inHead` reads `Dictionary` here — but stdlib §4.20
+                    // `inHead` reads `Dictionary` (stdlib §4.8) here — but stdlib §4.20
                     // declares `Contains(key: K): bool` and NOTHING else that
                     // takes an argument, and its `IEnumerable<DictionaryEntry<
                     // K, int>>` conformance (stdlib §4.1) declares no

@@ -5,13 +5,13 @@
 // WHAT THE DOCUMENTS REQUIRE.
 //   * stdlib §4.18 (v0.360): `SortedSet<T>` iterates "in ascending order";
 //     stdlib §4.4: "for a concrete element type the natural-order comparer is
-//     that type's own `CompareTo` (for example `int.CompareTo`)"; stdlib §4.17
+//     that type's own `CompareTo` (for example `int.CompareTo`, stdlib §9.1)"; stdlib §4.17
 //     (`SortedDictionary`): "Ordering is defined by `K`'s
 //     `IComparable<K>.CompareTo`".
 //   * spec §10.5 *Ordering* (v0.360): "An enum that wants an order states it:
 //     ... or, for interface-constrained generics such as `Sort` and `OrderBy`,
 //     by implementing `IComparable<E>` as above."
-//   * stdlib §2.8: "`a.CompareTo(b)` returns a negative number if `a < b`".
+//   * stdlib §2.8 (`IComparable<T>`): "`a.CompareTo(b)` returns a negative number if `a < b`".
 //
 // THE DEFECT. `buildSortedKeyComparator` had no arm for an enum; the enum (an
 // inline integer, §10.3) fell to the `bz$sdcmp$i32` ordinal comparator.

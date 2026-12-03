@@ -6,7 +6,7 @@
 // nothing: the call degraded to a zero/null result with only the #2491
 // warning, or was refused by the #2786 guard.
 //
-// stdlib §2.2 fixes the result: `Min(a, b)` is `a` when `a.CompareTo(b) <= 0`,
+// stdlib §2.2 (`Math`) fixes the result: `Min(a, b)` is `a` when `a.CompareTo(b) <= 0`,
 // else `b`; `Max(a, b)` is `a` when `a.CompareTo(b) >= 0`, else `b`.
 //
 // NARROW: `Math.Min(this, other).K` (a member read DIRECTLY on the result) and

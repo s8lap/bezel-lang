@@ -18,9 +18,9 @@
 //   * stdlib §4.4 (v0.361): `Array<T>.Sort()` / `Sorted()` — "for a concrete
 //     element type the natural-order comparer is that type's own `CompareTo`";
 //     stdlib §5.1 (v0.361): `Min()` / `Max()` under the same
-//     `where T: IComparable<T>` constraint; stdlib §2.2 (v0.361):
+//     `where T: IComparable<T>` constraint; stdlib §2.2 (v0.361; §2.8 for `IComparable`):
 //     `Math.Min<T>(a: T, b: T): T where T: IComparable<T>`.
-//   * stdlib §2.8 (v0.361): "`a.CompareTo(b)` returns a negative number if
+//   * stdlib §2.8 (v0.361, `IComparable<T>`): "`a.CompareTo(b)` returns a negative number if
 //     `a < b`, zero if equal, a positive number if `a > b`" — the order the
 //     class's own member defines is the order the collections must impose.
 //

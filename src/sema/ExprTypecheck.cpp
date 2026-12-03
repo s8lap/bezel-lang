@@ -9796,7 +9796,7 @@ void ExprTC::checkAssignable(
                     return f;
                 // The same head, or two BUILT-IN single-argument heads (the
                 // element of `Array<T>` IS the element of the `IEnumerable<T>`
-                // / `IList<T>` it converts to, stdlib §4.4 / §29): the slots
+                // / `IList<T>` it converts to, stdlib §4.1 / §4.4 / §29): the slots
                 // correspond one-to-one. A user generic type's conversion to
                 // another head goes through its base clause, whose argument
                 // mapping this walk does not model, so it is left alone.
@@ -16090,7 +16090,7 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
             //   public property IsEmpty: bool => Length = 0;
             //
             // stdlib §4.15 (v0.361) declares the same on `ArraySpan<T>`
-            // (l.3261) and on `ReadOnlyArraySpan<T>` (l.3331); stdlib §3.3
+            // (l.3261) and on `ReadOnlyArraySpan<T>` (stdlib §4.15, l.3331); stdlib §3.3
             // (v0.361) declares it on `ReadOnlyStringSpan` (l.1526):
             //
             //   public pure property IsEmpty: bool => Length = 0;

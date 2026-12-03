@@ -17,9 +17,9 @@
 // `Dictionary<K, V>` declares that conformance (docs/Bezel_For_Code_Generation.md
 // §5: `public class Dictionary<K, V>: ICollection<DictionaryEntry<K, V>>`), so
 // `Contains(entry)` is a public member of the class BESIDE its own keyed
-// `Contains(key: K)` (stdlib §1's elision rule). `OwningDictionary<K, V>`
+// `Contains(key: K)` (stdlib §1's elision rule). `OwningDictionary<K, V>` (§4.9)
 // (stdlib §4.9) conforms to `IDisposable` ONLY and `SortedDictionary<K, V>`
-// (stdlib §4.17) conforms to the READ-ONLY `IReadOnlyCollection<T>` — and
+// (stdlib §4.17) conforms to the READ-ONLY `IReadOnlyCollection<T>` (§4.1) — and
 // `IReadOnlyCollection<T>` declares NO `Contains` (stdlib §4.1) — so NEITHER
 // declares an entry form.
 //

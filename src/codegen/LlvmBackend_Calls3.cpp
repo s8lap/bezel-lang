@@ -1385,7 +1385,7 @@ llvm::Function* Emitter::specializedClassCompareToFn(
 }
 
 // fix #9444 (spec §14.2 *Interface conformance* rule 2 and §22.6, v0.361;
-// stdlib §2.8): the `CompareTo` lookup this file's comparator thunks share
+// stdlib §2.8): the `IComparable<T>.CompareTo` lookup this file's comparator thunks share
 // with the SELECTOR `Min`/`Max` arm — `selfCompareToOverload` — lives in
 // LlvmBackend_CompareTo.hpp: ONE spelling of "the overload whose parameter IS
 // the declaring type", so the thunks and the selector arm cannot disagree

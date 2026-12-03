@@ -190,7 +190,7 @@ BEZEL_TEST(constraint_collection_member_7086,
 // the reason is a CONFORMANCE rule the call site now reads: `Array<int>` —
 // a BUILT-IN collection — conforms to NO user interface. §14.2 *Interface
 // conformance* (rules 1-7) reads the CANDIDATE's own declaration: the
-// built-in's standard-library declaration (stdlib §4.4) lists `IList<T>`,
+// built-in's standard-library declaration (stdlib §4.4) lists `IList<T>` (§4.1),
 // NOT the user interface `MyI`, and no rule makes a candidate conform to
 // an interface it does not list (`MyI` EXTENDS `IList<int>`, which is the
 // other direction). So `Array<int>` does not satisfy `where T: MyI`, and

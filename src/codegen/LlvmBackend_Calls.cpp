@@ -4547,7 +4547,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     if (!isArr && !isDict && !isStrBld && !lazyTerminal) return nullptr;
 
     // fix #9974 (spec §14.2 *Interface conformance* rule 2, §22.6, §11.2,
-    // v0.361; stdlib §2.8 / §4.4): the CLASS element's `CompareTo` — the
+    // v0.361; stdlib §2.8 / §4.4): the CLASS element's `IComparable<T>.CompareTo` — the
     // overload whose parameter IS the element type, NOT the first member of
     // the name (`findMethodByName`). Overloads are legal (§22.6), so a
     // `CompareTo(other: int)` declared before `CompareTo(other: C)` was
