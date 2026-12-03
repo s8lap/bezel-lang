@@ -1062,8 +1062,101 @@ void Emitter::emitStringDeathTrackingCtor() {
 // here — a by-value result has no caller-side string release (the same
 // safe-direction leak as an unbound `d.First()` entry, #8267) — so the cost of
 // the fix is one retained string per such call, in exchange for a live Key.
-// A state-machine body is excluded for the same reason `bindCoOwnedArrayCopyOut`
-// excludes it.
+//
+// fix #8643 (§28.11 *The element slot policy*, §28.9, v0.361): the receiver
+// expressions of an element COPY-OUT shape — a shape whose value is a copy of
+// one element read out of a collection.
+//
+//   - `arr[i]`               — the indexer-get (the #6566 hand-off's shape)
+//   - `(if c then arr[i] else arr[j])` — the if-expression: BOTH arms copy
+//     one element out, so BOTH receivers are collected
+//   - `arr.First()` / `arr.Last()` / `arr.Single()` / `arr.ElementAt(i)` — the
+//     element terminals (stdlib §5): they copy the element out by the same
+//     route, so the receiver is the collection they read
+//
+// The element terminals are lowered in `tryLowerCollectionInstanceCall`
+// (LlvmBackend_Calls.cpp), which records NO #6566 hand-off, so the return face
+// could not see them; the if-expression's arms are lowered in their OWN
+// blocks, so the receiver value a hand-off would hold lives in a block that
+// does not dominate the return's join block.
+//
+// This helper only RECOGNIZES the shape (pure AST, no types): whether the
+// receiver is a collection that co-owns its slots, and whether it dies at this
+// return, is decided by the caller.
+static void collectCoOwnCopyOutReceivers(const ast::Expr* e,
+                                          std::vector<const ast::Expr*>& out) {
+    if (!e) return;
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+        if (ix->target) out.push_back(ix->target.get());
+        return;
+    }
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+        collectCoOwnCopyOutReceivers(c->thenValue.get(), out);
+        collectCoOwnCopyOutReceivers(c->elseValue.get(), out);
+        return;
+    }
+    if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
+        auto* ma =
+            dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+        if (!ma || !ma->target) return;
+        std::string_view m = ma->member;
+        if (m == "First" || m == "Last" || m == "Single" || m == "ElementAt")
+            out.push_back(ma->target.get());
+        return;
+    }
+}
+
+// fix #8643 (§28.11 *The element slot policy*, §28.9, v0.361): the RETURN face
+// of the co-owning copy-out — `return arr[i];` (the #8627 shape) and its
+// SIBLING SPELLINGS (#8643):
+//
+//   1. `return (if n > -1 then arr[0] else arr[1]);` — the if-expression
+//   2. `return arr.First();`                        — the element terminal
+//   3. `return arr.ElementAt(0);`                   — the element terminal
+//   4. `return arr[0];` in an `async` body          — the state machine
+//
+// THE RULE is unchanged: §28.11's indexer-get row "copy out (a runtime-managed
+// reference the copy holds — a `DictionaryEntry<string, V>`'s `Key` — keeps
+// §28.9's unbounded lifetime through every later mutation or disposal of the
+// collection)" (v0.361). `First()` / `ElementAt` return the element by the same
+// copy-out, so the same rule governs them.
+//
+// THE DEFECT the four spellings share. #8627's retain fired only when the
+// returned expression WAS the #6566 hand-off's own `IndexExpr`, in a body that
+// is not a state machine. Each sibling spelling missed it for its own reason:
+// the if-expression's value is a `ConditionalExpr` (not an indexer-get), the
+// element terminals record no hand-off at all, and the async body's indexer-get
+// is excluded by the state-machine guard. Each of them therefore handed the
+// caller a `DictionaryEntry<string, V>` whose `Key` the dying snapshot gave
+// back — a heap-use-after-free on the caller's read (#8643).
+//
+// THE MECHANISM is #8627's, reused unchanged: one reference per embedded
+// string is taken on behalf of the returned copy, through
+// `bz_array_coown_copy_out` on a scratch copy of the value, before the
+// return's scope-end disposals give the array's own reference back. The
+// runtime takes the references only when the array is, at run time, a co-owner
+// of its slots (the stamp), and otherwise zeroes the scratch.
+//
+// THE RECEIVER, for the sibling spellings. The hand-off cannot serve them: the
+// element terminal's receiver was lowered inside the call, and the
+// if-expression's arms were lowered in their own blocks, so neither value
+// dominates this point. The receiver of a sibling spelling is therefore a
+// LOCAL, and its own storage is read here — the same array the call read. A
+// receiver that is a TEMPORARY (`MakeDict(n).ToArray().First()`) is left to
+// the #8627 shape's own scope: re-lowering it here would evaluate it twice.
+//
+// THE SCOPE, still deliberately narrow (recorded interpretation): only a
+// receiver that DIES at this return — a local of the method, or a temporary
+// such as `MakeDict(n).ToArray()` — is covered. A receiver that outlives the
+// call (a parameter, a field, `this.items`) still returns the pre-fix borrow.
+//
+// A state-machine body is excluded for the LOCAL-BINDING face
+// (`bindCoOwnedArrayCopyOut`: its holder is not a frame field, so it would not
+// survive a suspend) but NOT for this one: the return face keeps NO holder —
+// it takes ONE reference, on behalf of the returned copy, at the return itself,
+// before the body's disposals run. An ITERATOR body is still excluded: its
+// `return` ends the iteration, and there is no returned copy to own the
+// reference.
 void Emitter::retainCoOwnedArrayCopyOutForReturn(const ast::Expr* src,
                                                  llvm::Value* v) {
     const ast::Expr* readExpr = lastArrayElemReadExpr_;
@@ -1074,32 +1167,96 @@ void Emitter::retainCoOwnedArrayCopyOutForReturn(const ast::Expr* src,
     lastArrayElemReadRecv_ = nullptr;
     lastArrayElemReadElemTy_ = nullptr;
     lastArrayElemReadEsz_ = 0;
-    if (!src || !v || !recv || !et || src != readExpr) return;
-    if (smStateStruct_ || !currentFn_ || !builder_.GetInsertBlock()) return;
-    auto* ix = dynamic_cast<const ast::IndexExpr*>(src);
-    if (!ix || !ix->target) return;
-    const ast::Expr* tgt = ix->target.get();
-    bool receiverDiesHere = false;
-    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(tgt))
-        receiverDiesHere =
-            dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id)) != nullptr;
-    else if (dynamic_cast<const ast::CallExpr*>(tgt))
-        receiverDiesHere = true;
-    if (!receiverDiesHere) return;
-    if (auto* ri = llvm::dyn_cast<llvm::Instruction>(recv)) {
+    if (!src || !v) return;
+    // fix #8643 (§28.9, §28.11, v0.361): an ASYNC body is no longer excluded
+    // (see the note above); an ITERATOR body still is.
+    if (smStateStruct_ && smKind_ != SuspendKind::Await) return;
+    if (!currentFn_ || !builder_.GetInsertBlock()) return;
+
+    // The receiver of the copy-out, the value that holds it at run time, the
+    // element's type and its size.
+    const ast::Expr* recvExpr = nullptr;
+    llvm::Value* recvVal = nullptr;
+    const sema::TypeRef* elemTy = nullptr;
+    int64_t elemSz = 0;
+
+    if (readExpr && src == readExpr && recv && et) {
+        // `return arr[i];` — #8627's shape, the #6566 hand-off's own read.
+        auto* ix = dynamic_cast<const ast::IndexExpr*>(src);
+        if (!ix || !ix->target) return;
+        const ast::Expr* tgt = ix->target.get();
+        bool receiverDiesHere = false;
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(tgt))
+            receiverDiesHere =
+                dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id)) != nullptr;
+        else if (dynamic_cast<const ast::CallExpr*>(tgt))
+            receiverDiesHere = true;
+        if (!receiverDiesHere) return;
+        recvExpr = tgt;
+        recvVal = recv;
+        elemTy = et;
+        elemSz = esz;
+    } else {
+        // fix #8643: the SIBLING SPELLINGS of the same copy-out-at-return.
+        // The plain indexer-get is NOT re-derived here: #8627's shape keeps
+        // its own scope (a TEMPORARY receiver is covered there, through the
+        // hand-off's value), so an indexer-get that the hand-off did not
+        // record keeps the pre-#8643 behaviour.
+        if (dynamic_cast<const ast::IndexExpr*>(src)) return;
+        std::vector<const ast::Expr*> recvExprs;
+        collectCoOwnCopyOutReceivers(src, recvExprs);
+        if (recvExprs.empty()) return;
+        // EVERY receiver must be the SAME local: the reference is taken on
+        // behalf of ONE collection's slot, and the if-expression's arms may
+        // name different collections (then the receiver of the arm that ran
+        // is not known here).
+        auto* id0 = dynamic_cast<const ast::IdentifierExpr*>(recvExprs[0]);
+        if (!id0) return;
+        sema::Symbol* sym0 = ctx_.exprSymbol(*id0);
+        if (dynamic_cast<sema::LocalSymbol*>(sym0) == nullptr) return;
+        for (const ast::Expr* r : recvExprs) {
+            auto* id = dynamic_cast<const ast::IdentifierExpr*>(r);
+            if (!id || ctx_.exprSymbol(*id) != sym0) return;
+        }
+        recvExpr = recvExprs[0];
+        // The receiver must be a COLLECTION (a user class's own `First()`
+        // method is not an element terminal): `isCollectionTypeName` rejects
+        // a user-class declaration, so only the builtin array-backed shapes
+        // pass.
+        const sema::TypeRef* recvTy = ctx_.exprType(*recvExpr);
+        if (!recvTy) return;
+        if (!isCollectionTypeName(recvTy) && !isListInterfaceName(recvTy))
+            return;
+        if (recvTy->genericArgs.empty() || !recvTy->genericArgs[0]) return;
+        elemTy = resolveTypeParamRef(recvTy->genericArgs[0]);
+        if (!arrayElemEmbedsCoOwnedStrings(elemTy)) return;
+        elemSz = collectionElemSize(recvTy);
+        if (elemSz <= 0) return;
+        // The receiver's VALUE: the local's own storage, read here. The slot
+        // holds a pointer (the collection's handle), never a by-value
+        // collection, so the load is a pointer load.
+        llvm::AllocaInst* slot = localSlot(*id0);
+        if (!slot || !slot->getAllocatedType()->isPointerTy()) return;
+        llvm::Type* slotTy = nullptr;
+        llvm::Value* slotAddr = lvalueAddr(*id0, slotTy);
+        if (!slotAddr) return;
+        recvVal = builder_.CreateLoad(ptrTy(), slotAddr, "coown.recv");
+    }
+
+    if (auto* ri = llvm::dyn_cast<llvm::Instruction>(recvVal)) {
         if (ri->getFunction() != currentFn_) return;
-    } else if (auto* ra = llvm::dyn_cast<llvm::Argument>(recv)) {
+    } else if (auto* ra = llvm::dyn_cast<llvm::Argument>(recvVal)) {
         if (ra->getParent() != currentFn_) return;
     } else {
         return;
     }
-    llvm::Type* ety = lowerTypeRef(et);
+    llvm::Type* ety = lowerTypeRef(elemTy);
     auto* est = llvm::dyn_cast_or_null<llvm::StructType>(ety);
     if (!est || v->getType() != ety) return;
-    if (esz != static_cast<int64_t>(
+    if (elemSz != static_cast<int64_t>(
                    module_->getDataLayout().getTypeAllocSize(ety)))
         return;
-    if (isDictEntryStringKeyTypeRef(et) &&
+    if (isDictEntryStringKeyTypeRef(elemTy) &&
         (est->getNumElements() == 0 || !est->getElementType(0)->isPointerTy()))
         return;
     llvm::AllocaInst* scratch = entryAlloca(ety);
@@ -1107,7 +1264,7 @@ void Emitter::retainCoOwnedArrayCopyOutForReturn(const ast::Expr* src,
     auto* fn = declareC("bz_array_coown_copy_out",
                         llvm::Type::getVoidTy(llvm_),
                         {ptrTy(), ptrTy(), i64()});
-    builder_.CreateCall(fn, {recv, scratch, builder_.getInt64(esz)});
+    builder_.CreateCall(fn, {recvVal, scratch, builder_.getInt64(elemSz)});
 }
 
 llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
