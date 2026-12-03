@@ -28198,6 +28198,12 @@ void ExprTC::checkCallArity(
         // argument regardless of W's actual binding.
         const std::vector<std::pair<std::string, TypeRef*>>* extBinding =
             nullptr;
+        // fix #10200 (§7.5, §26.5, v0.361): `a?.m(args)` is `a.m(args)` when
+        // `a` is non-null, so the `?.` callee's recorded receiver binding
+        // substitutes into the formals exactly as the `.` spelling's does.
+        if (auto* ncExt = dynamic_cast<const ast::NullCondMemberExpr*>(
+                ce.callee.get()))
+            extBinding = ctx_.exprExtBinding(*ncExt);
         if (auto* ma =
                 dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get())) {
             recvTarget = ma->target.get();
@@ -54041,9 +54047,17 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                 !builtinStringBuilderDeclaresMember(recvTy, nm.member) &&
                 !builtinObjectBaseDeclaresMember(recvTy, nm.member) &&
                 !primitiveReceiverCommitsObjectSlotMember(recvTy, nm.member)) {
+                // fix #10200 (§7.5, §26.5 rule 2, v0.361): record the
+                // receiver's binding of the block's type parameters on the
+                // `?.` callee, as the `.` spelling does on its
+                // MemberAccessExpr, so the call's lambda arguments are typed
+                // against the substituted formal.
+                std::vector<std::pair<std::string, TypeRef*>> extBinding;
                 member = lookupExtensionMember(
-                    recvTy, nm.member, nullptr, nm.span.begin,
+                    recvTy, nm.member, &extBinding, nm.span.begin,
                     /*reportAmbiguity=*/true, currentCallArity_);
+                if (member && !extBinding.empty())
+                    ctx_.setExprExtBinding(&nm, std::move(extBinding));
             }
         }
         // fix #7782 (spec §30.3, §7.5, §27.6, v0.350): the `?.` twin of the

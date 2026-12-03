@@ -16037,10 +16037,16 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         auto extensionCalleeIsSole2 = [&]() -> bool {
             if (!calleeMs2 || !calleeMs2->extensionDecl || calleeMs2->parent)
                 return false;
-            const auto* ma2 =
-                dynamic_cast<const ast::MemberAccessExpr*>(ce->callee.get());
-            if (!ma2 || !ma2->target) return false;
-            const TypeRef* recv2 = ctx_.exprType(*ma2->target);
+            const ast::Expr* recvTarget2 = nullptr;
+            if (const auto* ma2 = dynamic_cast<const ast::MemberAccessExpr*>(
+                    ce->callee.get()))
+                recvTarget2 = ma2->target.get();
+            else if (const auto* nc2 =
+                         dynamic_cast<const ast::NullCondMemberExpr*>(
+                             ce->callee.get()))
+                recvTarget2 = nc2->target.get();  // fix #10200 (§7.5)
+            if (!recvTarget2) return false;
+            const TypeRef* recv2 = ctx_.exprType(*recvTarget2);
             if (!recv2) return false;
             bool ambiguous2 = false;
             Symbol* found2 = lookupExtensionMember(
@@ -16323,11 +16329,22 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // inferred". The receiver's binding (`exprExtBinding`, §26.5
             // rule 2) is substituted into every formal read below.
             std::unordered_map<std::string_view, TypeRef*> extSubst2;
-            if (calleeMs2 && !calleeMs2->parent && calleeMs2->extensionDecl)
+            // fix #10200 (§7.5, §26.5, v0.361): `a?.m(args)` "is `a.m(args)`
+            // when `a` is non-null", so the `?.` spelling's callee
+            // (`NullCondMemberExpr`) carries the same receiver binding.
+            if (calleeMs2 && !calleeMs2->parent && calleeMs2->extensionDecl) {
+                const ast::Expr* bndKey2 = nullptr;
                 if (auto* maC2 = dynamic_cast<const ast::MemberAccessExpr*>(
                         ce->callee.get()))
-                    if (const auto* bnd2 = ctx_.exprExtBinding(*maC2))
+                    bndKey2 = maC2;
+                else if (auto* ncC2 =
+                             dynamic_cast<const ast::NullCondMemberExpr*>(
+                                 ce->callee.get()))
+                    bndKey2 = ncC2;
+                if (bndKey2)
+                    if (const auto* bnd2 = ctx_.exprExtBinding(*bndKey2))
                         for (const auto& [nm, ty] : *bnd2) extSubst2[nm] = ty;
+            }
             auto formalOf2 = [&](const TypeRef* f) -> const TypeRef* {
                 return extSubst2.empty() || !f
                            ? f : substituteReturnType(
@@ -17510,9 +17527,19 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                 // `!ms->parent && ms->extensionDecl` arm).
                                 if (calleeMs2 && !calleeMs2->parent &&
                                     calleeMs2->extensionDecl) {
-                                    if (auto* maC = dynamic_cast<
+                                    // fix #10200 (§7.5, v0.361): the `?.`
+                                    // spelling's callee carries the same
+                                    // binding on its NullCondMemberExpr.
+                                    const ast::Expr* maC = nullptr;
+                                    if (auto* maC0 = dynamic_cast<
                                             const ast::MemberAccessExpr*>(
-                                            ce->callee.get())) {
+                                            ce->callee.get()))
+                                        maC = maC0;
+                                    else if (auto* ncC0 = dynamic_cast<
+                                            const ast::NullCondMemberExpr*>(
+                                            ce->callee.get()))
+                                        maC = ncC0;
+                                    if (maC) {
                                         if (const auto* bnd =
                                                 ctx_.exprExtBinding(*maC)) {
                                             if (!bnd->empty()) {
