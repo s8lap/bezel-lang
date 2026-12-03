@@ -71482,6 +71482,10 @@ void Emitter::collectValueLikeChoiceFieldOwners() {
 //                 `storeArgTakes(c, i)` names: a store into a slot that takes
 //                 a reference of its own. Only a walk that sets
 //                 `storeArgTakes` ever sees it.
+//   AliasRhs   -- #10252: the operand of an `as` to a FUNCTION type that
+//                 BINDS a local (`var g := o as F;`): the read keeps nothing
+//                 only if every use of that local keeps nothing, so it is
+//                 reported apart (`aux` is the local).
 //   Other      -- anything else.
 // `inLambda` is set for a read inside a lambda body (a capture).
 namespace {
@@ -71491,7 +71495,7 @@ struct DynFnvalUseWalk {
     // are told apart from Other only for a call of a boxed-return minter;
     // every other client treats them as Other.
     enum class Use { Other, Inspect, CastCallee, StoreRhs, Return, SinkStore,
-                     Discard, LocalInit };
+                     Discard, LocalInit, AliasRhs };
     std::function<bool(const ast::Expr*)> tracked;
     // An `as` / compare target type a function value cannot have.
     std::function<bool(const ast::TypeTestExpr*)> castCannotYieldFnval;
@@ -71506,6 +71510,15 @@ struct DynFnvalUseWalk {
     int lambdaDepth = 0;
     const ast::TypeTestExpr* calleeCast = nullptr;
     const ast::TypeTestExpr* storeArgCast = nullptr;
+    // #10252: the `as` cast that binds a local (`var g := o as F;`) and the
+    // local it binds; the cast's operand is read in the `AliasRhs` position.
+    const ast::TypeTestExpr* aliasCast = nullptr;
+    const ast::LocalDecl* aliasDecl = nullptr;
+    // #10252: the (bang-stripped) argument expression of a sink-store call
+    // argument: read as a `SinkStore` wherever it stands, so the ALIAS
+    // spelling's local (`q.Enqueue(g!)`) is read like the direct spelling's
+    // cast (`q.Enqueue((o as F)!)`).
+    const ast::Expr* storeArgValue = nullptr;
 
     void report(const ast::Expr* e, Use u, const ast::Node* aux) {
         if (tracked && tracked(e)) onUse(e, u, aux, lambdaDepth > 0);
@@ -71525,6 +71538,10 @@ struct DynFnvalUseWalk {
     }
     void expr(const ast::Expr* e, Use use, const ast::Node* aux = nullptr) {
         if (!e) return;
+        // #10252: the argument of a sink store reads as such wherever it
+        // stands: the ALIAS spelling's local behind its `!`
+        // (`q.Enqueue(g!)`), the direct spelling's cast included.
+        if (e == storeArgValue) use = Use::SinkStore;
         report(e, use, aux);
         const Use o = Use::Other;
         if (dynamic_cast<const ast::IntLiteralExpr*>(e) ||
@@ -71569,12 +71586,20 @@ struct DynFnvalUseWalk {
                 while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(v))
                     v = pb->operand.get();
                 const ast::TypeTestExpr* savedStore = storeArgCast;
+                const ast::Expr* savedStoreValue = storeArgValue;
                 storeArgCast = (a.modifier.empty() && a.name.empty() &&
                                 storeArgTakes(ce, i))
                                    ? dynamic_cast<const ast::TypeTestExpr*>(v)
                                    : nullptr;
+                // #10252: the argument itself (behind any `!`), so the ALIAS
+                // spelling's local reads as a sink store too.
+                storeArgValue = (a.modifier.empty() && a.name.empty() &&
+                                 storeArgTakes(ce, i))
+                                    ? v
+                                    : nullptr;
                 expr(a.value.get(), o);
                 storeArgCast = savedStore;
+                storeArgValue = savedStoreValue;
             }
             return;
         }
@@ -71597,6 +71622,7 @@ struct DynFnvalUseWalk {
             expr(ue->operand.get(), o); return; }
         if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(e)) {
             Use u = o;
+            const ast::Node* uAux = tt;
             if (tt->op == "is" || tt->op == "is not")
                 u = Use::Inspect;
             else if (tt->op == "as" && castCannotYieldFnval(tt))
@@ -71605,13 +71631,26 @@ struct DynFnvalUseWalk {
                 u = Use::CastCallee;
             else if (tt->op == "as" && tt == storeArgCast && castToFunction(tt))
                 u = Use::SinkStore;
+            // #10252: the narrowing that BINDS a local (`var g := o as F;`).
+            // The read of `o` keeps nothing only if every use of `g` does, so
+            // it is reported apart, with the local as `aux`.
+            else if (tt->op == "as" && tt == aliasCast && castToFunction(tt)) {
+                u = Use::AliasRhs;
+                uAux = aliasDecl;
+            }
             const ast::TypeTestExpr* saved = calleeCast;
             const ast::TypeTestExpr* savedStore = storeArgCast;
+            const ast::TypeTestExpr* savedAlias = aliasCast;
+            const ast::LocalDecl* savedAliasDecl = aliasDecl;
             calleeCast = nullptr;
             storeArgCast = nullptr;
-            expr(tt->operand.get(), u, tt);
+            aliasCast = nullptr;
+            aliasDecl = nullptr;
+            expr(tt->operand.get(), u, uAux);
             calleeCast = saved;
             storeArgCast = savedStore;
+            aliasCast = savedAlias;
+            aliasDecl = savedAliasDecl;
             return;
         }
         if (auto* co = dynamic_cast<const ast::ConditionalExpr*>(e)) {
@@ -71653,7 +71692,20 @@ struct DynFnvalUseWalk {
         const Use o = Use::Other;
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
             if (onLocal) onLocal(ld, lambdaDepth > 0);
-            expr(ld->initializer.get(), Use::LocalInit, ld); return; }
+            // #10252: the initializer may BIND the tracked read into a local
+            // (`var g := o as F;`). The read keeps nothing only if every use
+            // of that local keeps nothing, so the cast is marked here and the
+            // local is what the `AliasRhs` report carries. #9543 lane C: the
+            // initializer itself is read in the LocalInit position.
+            const ast::TypeTestExpr* savedAlias = aliasCast;
+            const ast::LocalDecl* savedAliasDecl = aliasDecl;
+            aliasCast =
+                dynamic_cast<const ast::TypeTestExpr*>(ld->initializer.get());
+            aliasDecl = ld;
+            expr(ld->initializer.get(), Use::LocalInit, ld);
+            aliasCast = savedAlias;
+            aliasDecl = savedAliasDecl;
+            return; }
         if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
             expr(lc->value.get(), o); return; }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
@@ -72448,6 +72500,15 @@ void Emitter::armDynFnvalMintPin(const ast::LocalDecl* ld,
 // slot took nothing and the DISOWNED reference was the one the slot lived on
 // (balanced by accident); once the slot took its own, the disowned one was
 // never released (15200 B / 200 reads).
+//
+// #10252 (§28.9 / §28.11 / §30.5, v0.361): the same store in the ALIAS
+// spelling (`var g := o as F; q.Enqueue(g!);`). The narrowing binds the
+// reader's value into a local, so the reader's read is decided by that
+// local's uses: the local's only use is the stamped slot's, which takes a
+// reference of its own and is relieved the same way, so the reader may
+// release its reference at `o`'s scope end. The reader is recorded for the
+// local (`sharedObjectAwaitAliasReaders_`) so the store's hand-off finds its
+// pin slot through the alias.
 void Emitter::collectSharedObjectAwaitReads(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     if (!isFnSlotSinkPaired(FnSlotSink::TaskResult)) return;
@@ -72499,6 +72560,10 @@ void Emitter::collectSharedObjectAwaitReads(
     for (const ast::LocalDecl* ld : cands) {
         bool found = false;
         bool safe = true;
+        // #10252: the alias locals the reader is narrowed into (`var g := o as
+        // F;`). Each is walked on its own below; the reader's read keeps
+        // nothing only if every use of every alias does.
+        std::vector<const ast::LocalDecl*> aliasLocals;
         DynFnvalUseWalk w;
         w.tracked = [&](const ast::Expr* e) {
             auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
@@ -72519,7 +72584,24 @@ void Emitter::collectSharedObjectAwaitReads(
             if (u == U::Inspect) return;
             // #10006 fix-forward: a store into a stamped sequence slot (see
             // above; `storeArgTakes` names it).
-            if (u == U::SinkStore) return;
+            if (u == U::SinkStore) {
+                // The DIRECT spelling only: the narrowing `(o as F)!` is
+                // itself the sink-store argument (`aux` is that cast). A
+                // local that IS the argument keeps nothing only when the
+                // reader's own reference is released, which the alias walk
+                // below decides; so it is not admitted here.
+                if (aux && dynamic_cast<const ast::TypeTestExpr*>(aux)) return;
+                safe = false;
+                return;
+            }
+            // #10252: the narrowing binds an alias local; the read of `o`
+            // keeps nothing only if every use of that local keeps nothing
+            // (walked below).
+            if (u == U::AliasRhs) {
+                if (aux) aliasLocals.push_back(
+                    static_cast<const ast::LocalDecl*>(aux));
+                return;
+            }
             // A callee cast keeps nothing only when the CALL's result cannot
             // go on running the function value after it returns. A value
             // result (a number, `bool`, `char`) or none cannot; a `Task` or an
@@ -72548,7 +72630,7 @@ void Emitter::collectSharedObjectAwaitReads(
         // #10006 fix-forward: the stamped-sequence store spellings, keyed as
         // the hand-off that relieves them (`emitSeqFnValueStoreHandoff`
         // gates on `isSeqFnValueSlotPaired` of the same receiver type).
-        w.storeArgTakes = [&](const ast::CallExpr* ce, std::size_t i) {
+        auto storeArgTakes = [&](const ast::CallExpr* ce, std::size_t i) {
             auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(ce->callee.get());
             if (!ma || !ma->target) return false;
             const sema::TypeRef* rt = ctx_.exprType(*ma->target);
@@ -72556,7 +72638,44 @@ void Emitter::collectSharedObjectAwaitReads(
             return isFnSlotSinkPairedByStamp(
                 fnSlotSinkForSequenceStore(rt->headName(), ma->member, i));
         };
+        w.storeArgTakes = storeArgTakes;
         for (const auto& s : body) w.stmt(s.get());
+        // #10252: the ALIAS spelling. `var g := o as F;` binds the reader's
+        // value into a local, and the local's uses decide the reader's read.
+        // The only use that keeps nothing is a store into a stamped sequence
+        // slot (the slot takes a reference of its own there, and the store's
+        // hand-off re-counts it as one the value always had, so the reader's
+        // reference is released at `o`'s scope end and the slot's lives on).
+        // Every other use (an argument, a `return`, a capture, a call, a
+        // rebinding) leaves the reader on its disowning read, as before.
+        for (const ast::LocalDecl* alias : aliasLocals) {
+            bool aliasSafe = true;
+            DynFnvalUseWalk aw;
+            aw.tracked = [&](const ast::Expr* e) {
+                auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+                if (!id) return false;
+                auto* ls =
+                    dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+                return ls && ls->decl == alias;
+            };
+            aw.castCannotYieldFnval = [](const ast::TypeTestExpr*) { return false; };
+            aw.castToFunction = w.castToFunction;
+            aw.onUse = [&](const ast::Expr*, DynFnvalUseWalk::Use u,
+                           const ast::Node*, bool inLambda) {
+                using U = DynFnvalUseWalk::Use;
+                if (inLambda) { aliasSafe = false; return; }
+                if (u == U::Inspect) return;
+                if (u == U::SinkStore) return;
+                aliasSafe = false;
+            };
+            aw.onLocal = [](const ast::LocalDecl*, bool) {};
+            aw.storeArgTakes = storeArgTakes;
+            for (const auto& s : body) aw.stmt(s.get());
+            if (!aliasSafe || aw.incomplete || aw.sawYield) { safe = false; continue; }
+            // The store of `g!` relieves the slot's reference through the
+            // READER's pin slot (`emitSeqFnValueStoreHandoff`).
+            sharedObjectAwaitAliasReaders_[alias] = ld;
+        }
         if (found && safe && !w.incomplete && !w.sawYield)
             sharedObjectAwaitReads_.insert(
                 static_cast<const ast::UnaryExpr*>(ld->initializer.get()));

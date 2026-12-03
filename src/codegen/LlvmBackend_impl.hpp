@@ -2513,6 +2513,13 @@ private:
     // its own (`emitSeqFnValueStoreHandoff`).
     std::unordered_map<const ast::Node*, llvm::AllocaInst*>
         sharedObjectAwaitPinSlots_;
+    // #10252: the ALIAS spelling's reader: an alias local (`var g := o as F;`)
+    // and the `await` reader it narrows (`o`). The stamped-sequence store of
+    // `g!` re-counts the slot's reference through the reader's pin slot
+    // (`emitSeqFnValueStoreHandoff`), exactly as the direct spelling
+    // `(o as F)!` does.
+    std::unordered_map<const ast::Node*, const ast::Node*>
+        sharedObjectAwaitAliasReaders_;
     llvm::AllocaInst* pendingObjectAwaitShareSlot_ = nullptr;
     void collectSharedObjectAwaitReads(
         const std::vector<std::unique_ptr<ast::Stmt>>& body);

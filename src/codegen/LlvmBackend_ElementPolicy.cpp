@@ -756,6 +756,10 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
         const ast::Expr* x = arg;
         while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(x))
             x = pb->operand.get();
+        // The reader's pin slot. The DIRECT spelling names the reader itself
+        // (`(o as F)!`); the ALIAS spelling (`var g := o as F; q.Enqueue(g!);`,
+        // #10252) names the local the reader was narrowed into, whose reader
+        // is recorded per declaration (`sharedObjectAwaitAliasReaders_`).
         auto* tt = dynamic_cast<const ast::TypeTestExpr*>(x);
         auto* oid = (tt && tt->op == "as")
                         ? dynamic_cast<const ast::IdentifierExpr*>(tt->operand.get())
@@ -764,6 +768,16 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
                         : nullptr;
         auto it = ols ? sharedObjectAwaitPinSlots_.find(ols->decl)
                       : sharedObjectAwaitPinSlots_.end();
+        if (it == sharedObjectAwaitPinSlots_.end()) {
+            // #10252: the alias local's reader.
+            auto* aid = dynamic_cast<const ast::IdentifierExpr*>(x);
+            auto* als = aid ? dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*aid))
+                            : nullptr;
+            auto rit = als ? sharedObjectAwaitAliasReaders_.find(als->decl)
+                           : sharedObjectAwaitAliasReaders_.end();
+            if (rit != sharedObjectAwaitAliasReaders_.end())
+                it = sharedObjectAwaitPinSlots_.find(rit->second);
+        }
         if (it != sharedObjectAwaitPinSlots_.end()) {
             llvm::AllocaInst* held = it->second;
             if (!held || held->getFunction() != currentFn_ || !coll || !v ||
