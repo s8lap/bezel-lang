@@ -20421,6 +20421,27 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // spilling a record receiver to a stack slot (records pass `this` by
         // pointer — CG29). Enums lower as their integer ordinal and never reach
         // here (they take the integer min/max branch).
+        // fix #10192 (spec §14.5 / §14.2 rule 3, stdlib §2.2, v0.361): an
+        // EXPLICIT type list `Math.Min<IFoo>(a, b)` makes T the INTERFACE the
+        // bound is judged at (sema, fix #10071 / #10171), and each operand
+        // converts to T at its argument site (§5.1). The ordering is then
+        // T's `CompareTo` dispatched through the §13 itable of the OPERAND'S
+        // OBJECT -- so an operand statically typed at a SUB-interface
+        // (`IBaz: IFoo`) is compared as T, not as its own static type
+        // (`IBaz` has no `IComparable<IBaz>` in its chain, so judging the
+        // comparator there refused a call sema had admitted: "could not lower
+        // a comparison"). Null when there is no explicit T or it is not a
+        // non-nullable interface.
+        auto mathExplicitIfaceT = [&]() -> const sema::TypeRef* {
+            if (ma->typeArgs.size() != 1 || !ma->typeArgs[0]) return nullptr;
+            const sema::TypeRef* et =
+                resolveTypeParamRef(ctx_.resolvedType(*ma->typeArgs[0]));
+            if (!et || et->nullable ||
+                et->kind != sema::TypeRef::Kind::Named || !et->declaration ||
+                et->declaration->kind != ast::TypeDeclKind::Interface)
+                return nullptr;
+            return et;
+        };
         auto comparableCompareTo =
             [&](const ast::Expr* e) -> sema::MethodSymbol* {
             const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
@@ -20448,6 +20469,12 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // so the ordering the constraint GUARANTEES is exactly the one the
             // comparison must use (spec §14.2 *Interface conformance* rule 6).
             if (t) t = resolveTypeParamRef(t);
+            // fix #10192: an INTERFACE operand under an explicit interface T
+            // is compared as T (see `mathExplicitIfaceT`).
+            if (t && !t->nullable && t->kind == sema::TypeRef::Kind::Named &&
+                t->declaration &&
+                t->declaration->kind == ast::TypeDeclKind::Interface)
+                if (const sema::TypeRef* et = mathExplicitIfaceT()) t = et;
             // #1215 / §14.2: nullable types do not satisfy IComparable<T> —
             // sema already rejects them; guard here defensively so a nullable
             // pointer is never passed as a CompareTo receiver (null deref).
@@ -20523,15 +20550,37 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 if (t->declaration->kind == ast::TypeDeclKind::Class) {
                     std::vector<const sema::TypeSymbol*> chain;
                     std::vector<const sema::TypeSymbol*> byRef;
+                    // fix #10192 (spec §14.2 rule 3, §5.1, v0.361): the types
+                    // the class CONVERTS TO include every interface in its
+                    // EXTENSION CHAIN, not only the ones its own inheritance
+                    // clause lists: `class Node: IBaz` with `IBaz: IFoo`
+                    // converts to `IFoo` (§5.1), so `CompareTo(other: IFoo)`
+                    // is a legal witness for `Math.Min<IFoo>(n0, n1)`. The
+                    // walk follows each interface's own `baseTypes`
+                    // transitively (a visited test keeps a diamond finite).
+                    std::vector<const sema::TypeSymbol*> work;
+                    auto addByRef = [&](const sema::TypeSymbol* b) {
+                        if (!b) return;
+                        if (b->kind != ast::TypeDeclKind::Class &&
+                            b->kind != ast::TypeDeclKind::Interface)
+                            return;
+                        for (const sema::TypeSymbol* d : byRef)
+                            if (d == b) return;
+                        byRef.push_back(b);
+                        if (b->kind == ast::TypeDeclKind::Interface)
+                            work.push_back(b);
+                    };
                     for (const sema::TypeSymbol* c = t->declaration; c;
                          c = baseClassOf(c)) {
                         chain.push_back(c);
-                        for (const sema::TypeSymbol* b : c->baseTypes) {
-                            if (!b) continue;
-                            if (b->kind == ast::TypeDeclKind::Class ||
-                                b->kind == ast::TypeDeclKind::Interface)
-                                byRef.push_back(b);
-                        }
+                        for (const sema::TypeSymbol* b : c->baseTypes)
+                            addByRef(b);
+                    }
+                    while (!work.empty()) {
+                        const sema::TypeSymbol* i = work.back();
+                        work.pop_back();
+                        for (const sema::TypeSymbol* b : i->baseTypes)
+                            addByRef(b);
                     }
                     if (sema::MethodSymbol* cm = convertibleCompareToOverload(
                             ctx_, chain, byRef,
@@ -21143,6 +21192,9 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 cmpMs->parent->kind == ast::TypeDeclKind::Interface) {
                 const sema::TypeRef* rt =
                     recvExpr ? ctx_.exprType(*recvExpr) : nullptr;
+                // fix #10192: under an explicit interface T the thunk is
+                // T's (the dispatch itself is through the object's itable).
+                if (const sema::TypeRef* et = mathExplicitIfaceT()) rt = et;
                 if (!rt || !rt->declaration) return nullptr;
                 if (!a || !b || !a->getType()->isPointerTy() ||
                     !b->getType()->isPointerTy())
