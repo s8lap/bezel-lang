@@ -34173,6 +34173,17 @@ bool Emitter::returnedStringLocalOwnsPlusOne(const ast::Expr* e) const {
     // `const` can never be a `using var`), so the isUsing guard is unaffected.
     LocalDeclInitView view = localDeclInitView(loc->decl);
     if (view.init && !view.isUsing && isPlusOneStringProducer(view.init)) {
+        // fix #10216 (§28.3 / §28.9, v0.361): a built-in deserializer
+        // `ReadString()` / `ReadFieldName()` is string-typed by §2.14's own
+        // declaration, whatever sema's `exprType` of an INFERRED local over an
+        // `IDeserializer` receiver says (that interface carries no member
+        // surface in sema). The ONE classifier of fix #10193 decides, so
+        // `var t := d.ReadString(); return t;` transfers the producer's +1
+        // instead of minting a second reference nobody releases.
+        if (auto* initCall = dynamic_cast<const ast::CallExpr*>(view.init))
+            if (classifyBuiltinDeserializerStringRead(*initCall, ctx_) !=
+                BuiltinDeserializerStringRead::None)
+                return true;
         const sema::TypeRef* lt = nullptr;
         if (view.type) lt = ctx_.resolvedType(*view.type);
         if (!lt) lt = ctx_.exprType(*view.init);
