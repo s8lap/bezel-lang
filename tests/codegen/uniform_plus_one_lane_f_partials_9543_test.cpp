@@ -1,5 +1,5 @@
 // FROZEN tests-first contract for #9543 (R44 campaign `uniform-plus-one`).
-// Lane F - PARTIAL sinks: FrozenArray copy, `ref` field store, lazy selector over a local function value (S06, S36, S37).
+// Lane F - PARTIAL sinks: FrozenArray copy and lazy selector over a local function value (S06, S37).
 //
 // STATUS: every row below is RED on r30-c1 BY DESIGN (milestone step 1, CLAUDE.md
 // "Per-milestone workflow"). This file is NOT picked before gate 2; the R44 lane
@@ -28,6 +28,10 @@
 // corrected by review r43-rev-c120-9543-census: the producer leg of S20 and S31 is
 // CLEAN on base and is therefore NOT a row. Each program is the census probe split
 // into a borrowed-only and a fresh-only program, so each row fails for ONE reason.
+//
+// R44 c02 re-measure: the S36 `ref` field store row (PutP, `ref c.f`) is now CLEAN on r30-c1
+// (a leak of 400 allocations in R43; fixed since) and is dropped; its program is kept as a
+// corpus candidate (r44-c02-9543-tests2 corpus-candidates/ref_store_fresh_ref_param_clean_on_base.bzl).
 
 #include <string>
 
@@ -49,41 +53,6 @@ std::string runOut(const std::string& prog) {
 }
 
 }  // namespace
-
-// S36: `PutP(ref c.f, i)` with callee `slot := lambda() => k` overwrites the field's constructor-time closure; the displaced closure and the new one must each be released once. RED on base: LeakSanitizer (400 allocations). (The BORROWED twin `Put(ref c.f, h)` is CLEAN on base - the 9249 caller-side transfer - so it is a corpus candidate.)
-static const char* k_ref_param_store_of_fresh_lambda_into_a_class_field_releases_the_displaced_value = R"BZL(
-module M;
-import System;
-type Fn := () -> int;
-public class H
-  public cb: Fn;
-  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
-end H;
-class C
-  public f: Fn;
-  public constructor() this.f := lambda() => 0; end constructor;
-end C;
-public class Program
-  static method PutP(ref slot: Fn, k: int)
-    slot := lambda() => k;
-  end PutP;
-  public static method Main(): int
-    var t := 0;
-    for var i in 0 ..< 200 do
-      var c := new C();
-      Program.PutP(ref c.f, i);
-      t := t + c.f();
-    end for;
-    Console.WriteLine(t);
-    return 0;
-  end Main;
-end Program;
-)BZL";
-
-BEZEL_TEST(codegen_uniform_plus_one_lane_f_partials_9543,
-           ref_param_store_of_fresh_lambda_into_a_class_field_releases_the_displaced_value_spec_22_3_28_9_v0_360) {
-    BEZEL_EXPECT_EQ(runOut(k_ref_param_store_of_fresh_lambda_into_a_class_field_releases_the_displaced_value), "19900\n");
-}
 
 // S37: `xs.Where(lambda(x) => x < f()).ToArray()` where `f` is a captured function-typed local; the lazy sequence's selector closure must be released with the sequence. Expected output: sum over i of |{x in [1,2,3] : x < i+1}|. RED on base: LeakSanitizer (200 allocations).
 static const char* k_lazy_where_over_captured_function_local_releases_the_selector = R"BZL(
