@@ -882,6 +882,7 @@ bool Emitter::isCountedFnFieldRead(const ast::Expr* e) const {
         return false;
     auto* fs = dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*ma));
     if (!fs || fs->posParam || isStaticField(fs)) return false;
+    // SEAM-DEBT: #10235 a `Task<Object>` fn-slot FieldDecl read (#9543 lane D): read off the sema symbol, not its AST decl.
     auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
     const sema::TypeRef* dt =
         (fd && fd->type) ? ctx_.resolvedType(*fd->type) : nullptr;

@@ -586,6 +586,7 @@ inline bool methodReturnsBareTypeParam(const sema::SemaContext& ctx,
 inline bool genericMethodReturnsScalarPrimitive(const sema::SemaContext& ctx,
                                                 const sema::MethodSymbol* ms) {
     if (!ms || ms->genericParams.empty() || ctx.isImported(ms)) return false;
+    // SEAM-DEBT: #10235 a scalar-result generic callee MethodDecl read (#9912): read off the sema symbol, not its AST decl.
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md || !md->returnType || md->returnOwned) return false;
     const sema::TypeRef* rt = ctx.resolvedType(*md->returnType);

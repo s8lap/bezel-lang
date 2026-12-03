@@ -7697,6 +7697,7 @@ ExprTC::TypeParamBinder ExprTC::typeParamSpellingBinder(
     auto memberOwns = [&](const Symbol* m) -> bool {
         if (!m) return false;
         if (const auto* fs = dynamic_cast<const FieldSymbol*>(m)) {
+            // SEAM-DEBT: #10235 a generic extension block member decl read (#10106/#9519): read off the sema symbol, not its AST decl.
             if (const auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl))
                 if (nodeIn(fd->type.get())) return true;
             if (fs->posParam && nodeIn(fs->posParam->type.get())) return true;
@@ -7705,10 +7706,12 @@ ExprTC::TypeParamBinder ExprTC::typeParamSpellingBinder(
             return false;
         }
         if (const auto* ms = dynamic_cast<const MethodSymbol*>(m)) {
+            // SEAM-DEBT: #10235 a generic extension block member decl read (#10106/#9519): read off the sema symbol, not its AST decl.
             if (const auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl))
                 if (nodeIn(md->returnType.get()) || astParamsIn(md->params))
                     return true;
             if (const auto* od =
+                    // SEAM-DEBT: #10235 a generic extension block member decl read (#10106/#9519): read off the sema symbol, not its AST decl.
                     dynamic_cast<const ast::OperatorDecl*>(ms->decl))
                 if (nodeIn(od->returnType.get()) || astParamsIn(od->params))
                     return true;
@@ -7717,12 +7720,14 @@ ExprTC::TypeParamBinder ExprTC::typeParamSpellingBinder(
         }
         if (const auto* cs = dynamic_cast<const ConstructorSymbol*>(m)) {
             if (const auto* cd =
+                    // SEAM-DEBT: #10235 a generic extension block member decl read (#10106/#9519): read off the sema symbol, not its AST decl.
                     dynamic_cast<const ast::ConstructorDecl*>(cs->decl))
                 if (astParamsIn(cd->params)) return true;
             return paramsIn(cs->params);
         }
         if (const auto* ps = dynamic_cast<const PropertySymbol*>(m)) {
             if (const auto* pd =
+                    // SEAM-DEBT: #10235 a generic extension block member decl read (#10106/#9519): read off the sema symbol, not its AST decl.
                     dynamic_cast<const ast::PropertyDecl*>(ps->decl))
                 if (nodeIn(pd->type.get()) || astParamsIn(pd->indexerParams))
                     return true;
@@ -7743,6 +7748,7 @@ ExprTC::TypeParamBinder ExprTC::typeParamSpellingBinder(
                 out.kind = TypeParamBinder::Kind::Extended;
                 return out;
             }
+        // SEAM-DEBT: #10235 a generic extension block member decl read (#10106/#9519): read off the sema symbol, not its AST decl.
         if (const auto* td = dynamic_cast<const ast::TypeDecl*>(
                 currentType_->decl)) {
             for (const auto& b : td->baseTypes)
@@ -21036,6 +21042,7 @@ Symbol* ExprTC::lookupExtensionMember(
                 // comment above) references the extension's free var as a
                 // bound is still deferred.
                 if (!freeVars.empty() && !targetIsBuiltin) {
+                    // SEAM-DEBT: #10235 a generic extension block member decl read (#10106/#9519): read off the sema symbol, not its AST decl.
                     if (auto* md = dynamic_cast<const ast::MethodDecl*>(
                             ms->decl)) {
                         if (extMethodOwnConstraintUsesFreeVar(md, freeVars))

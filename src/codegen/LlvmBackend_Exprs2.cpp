@@ -13187,6 +13187,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     const std::vector<ast::Param>* recordCtorParams = nullptr;
     if (sema::ConstructorSymbol* recCs = ctorForArgs(t, ne.args)) {
         if (auto* recCd =
+                // SEAM-DEBT: #10235 a generic record ctor ConstructorDecl read (#10155): read off the sema symbol, not its AST decl.
                 dynamic_cast<const ast::ConstructorDecl*>(recCs->decl))
             recordCtorParams = &recCd->params;
     }

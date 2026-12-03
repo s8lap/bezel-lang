@@ -35835,6 +35835,7 @@ void Emitter::armClosureLocalRefcount(const void* declNode,
 static bool genericMethodReturnsRuntimeManagedString(
         const sema::SemaContext& ctx, const sema::MethodSymbol* ms) {
     if (!ms || ms->genericParams.empty() || ctx.isImported(ms)) return false;
+    // SEAM-DEBT: #10235 a generic callee MethodDecl read (#9912/#10130/#10176): read off the sema symbol, not its AST decl.
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md || !md->returnType || md->returnOwned) return false;
     const sema::TypeRef* rt = ctx.resolvedType(*md->returnType);
@@ -35888,6 +35889,7 @@ static const sema::TypeRef* calleeTypeParamBindingAtCall(
         if (t) return t;
     }
     // The INFERRED binding.
+    // SEAM-DEBT: #10235 a generic callee MethodDecl read (#9912/#10130/#10176): read off the sema symbol, not its AST decl.
     const ast::MethodDecl* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md) return nullptr;
     for (std::size_t pi = 0; pi < md->params.size() && pi < args.size(); ++pi) {
@@ -35933,6 +35935,7 @@ static const sema::TypeRef* calleeTypeParamBindingAtCall(
 static bool genericMethodReturnsIteratorFrame(
         const sema::SemaContext& ctx, const sema::MethodSymbol* ms) {
     if (!ms || ms->genericParams.empty() || ctx.isImported(ms)) return false;
+    // SEAM-DEBT: #10235 a generic callee MethodDecl read (#9912/#10130/#10176): read off the sema symbol, not its AST decl.
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md || !md->returnType || md->returnOwned) return false;
     const sema::TypeRef* rt = ctx.resolvedType(*md->returnType);

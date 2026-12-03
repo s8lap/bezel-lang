@@ -15762,6 +15762,7 @@ const sema::TypeRef* Emitter::laneEEligibleReturnType(
         return it->second;
     }
     laneERetTy_[ms] = nullptr;
+    // SEAM-DEBT: #10235 an fn-slot sink callee MethodDecl read (#9543 lane E): read off the sema symbol, not its AST decl.
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md || !md->returnType || md->returnOwned) return nullptr;
     const sema::TypeRef* rt = ctx_.resolvedType(*md->returnType);
@@ -16004,6 +16005,7 @@ Emitter::LaneEPlan Emitter::laneEReturnPlan(const sema::MethodSymbol* ms) {
         return it->second;
     laneEPlans_[ms] = LaneEPlan::None;  // in progress: a cycle sees None
     // ---- eligibility of the method itself ----
+    // SEAM-DEBT: #10235 an fn-slot sink callee MethodDecl read (#9543 lane E): read off the sema symbol, not its AST decl.
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md || ctx_.isImported(ms) || ms->isOperator ||
         !isStaticMethod(const_cast<sema::MethodSymbol*>(ms)) ||
@@ -16383,6 +16385,7 @@ void Emitter::laneEEmitReturnTake(const ast::ReturnStmt* rs, llvm::Value* v) {
         // should it ever be the method's own, a KEEP plan still takes (the
         // base+1 its callers give back).
         if (!currentMethod_ || !currentReturnTypeNode_) return;
+        // SEAM-DEBT: #10235 an fn-slot sink callee MethodDecl read (#9543 lane E): read off the sema symbol, not its AST decl.
         auto* md = dynamic_cast<const ast::MethodDecl*>(currentMethod_->decl);
         if (!md || currentReturnTypeNode_ != md->returnType.get()) return;
         if (laneEReturnPlan(currentMethod_) != LaneEPlan::Keep) return;

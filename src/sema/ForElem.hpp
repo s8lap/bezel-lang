@@ -180,6 +180,7 @@ inline TypeRef* forInElementType(SemaContext& ctx, const ast::ForStmt* fs,
                     for (auto* m : t->members) {
                         auto* ms = dynamic_cast<MethodSymbol*>(m);
                         if (ms && ms->name == "GetEnumerator" && ms->decl) {
+                            // SEAM-DEBT: #10235 a GetEnumerator MethodDecl return-type read (#10017): read off the sema symbol, not its AST decl.
                             auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
                             if (md && md->returnType) {
                                 auto* rt = ctx.resolvedType(*md->returnType);
