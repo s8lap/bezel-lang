@@ -255,3 +255,288 @@ BEZEL_TEST(codegen_uniform_plus_one_lane_b_queue_stack_linkedlist_9543,
            llist_fresh_function_value_is_released_with_the_container_spec_28_9_v0_360) {
     BEZEL_EXPECT_EQ(runOut(k_llist_fresh_function_value_is_released_with_the_container), "19900\n");
 }
+
+// S16 give-back: `Queue<Fn>.Dequeue` hands the slot's reference to the caller's local, which releases it at scope end; the remaining element is released with the container. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_queue_dequeue_gives_the_function_value_back_to_the_caller = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Queue<Fn>): int
+    var f := s.Dequeue();
+    return f() + s.Peek()();
+  end Read;
+  static method Fill(s: Queue<Fn>, k: int)
+    s.Enqueue(lambda() => k);
+    s.Enqueue(lambda() => k + 1);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Queue<Fn> := new Queue<Fn>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_b_queue_stack_linkedlist_9543,
+           queue_dequeue_gives_the_function_value_back_to_the_caller_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_queue_dequeue_gives_the_function_value_back_to_the_caller), "40000\n");
+}
+
+// S16 give-back: `Queue<Fn>.Clear` must release every stored function value. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_queue_clear_releases_every_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Queue<Fn>): int
+    return s.Peek()();
+  end Read;
+  static method Fill(s: Queue<Fn>, k: int)
+    s.Enqueue(lambda() => k);
+    s.Clear();
+    s.Enqueue(lambda() => k);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Queue<Fn> := new Queue<Fn>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_b_queue_stack_linkedlist_9543,
+           queue_clear_releases_every_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_queue_clear_releases_every_function_value), "19900\n");
+}
+
+// S17 give-back: `Stack<Fn>.Pop` hands the slot's reference to the caller's local, which releases it at scope end; the remaining element is released with the container. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_stack_pop_gives_the_function_value_back_to_the_caller = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Stack<Fn>): int
+    var f := s.Pop();
+    return f() + s.Peek()();
+  end Read;
+  static method Fill(s: Stack<Fn>, k: int)
+    s.Push(lambda() => k);
+    s.Push(lambda() => k + 1);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Stack<Fn> := new Stack<Fn>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_b_queue_stack_linkedlist_9543,
+           stack_pop_gives_the_function_value_back_to_the_caller_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_stack_pop_gives_the_function_value_back_to_the_caller), "40000\n");
+}
+
+// S17 give-back: `Stack<Fn>.Clear` must release every stored function value. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_stack_clear_releases_every_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Stack<Fn>): int
+    return s.Peek()();
+  end Read;
+  static method Fill(s: Stack<Fn>, k: int)
+    s.Push(lambda() => k);
+    s.Clear();
+    s.Push(lambda() => k);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Stack<Fn> := new Stack<Fn>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_b_queue_stack_linkedlist_9543,
+           stack_clear_releases_every_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_stack_clear_releases_every_function_value), "19900\n");
+}
+
+// S18 give-back: `LinkedList<Fn>.RemoveFirst` must release the removed node's function value; the survivor is released with the container. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_llist_remove_first_releases_the_removed_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: LinkedList<Fn>): int
+    return s.First!();
+  end Read;
+  static method Fill(s: LinkedList<Fn>, k: int)
+    s.AddLast(lambda() => k);
+    s.AddLast(lambda() => k + 1);
+    s.RemoveFirst();
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: LinkedList<Fn> := new LinkedList<Fn>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_b_queue_stack_linkedlist_9543,
+           llist_remove_first_releases_the_removed_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_llist_remove_first_releases_the_removed_function_value), "20100\n");
+}
+
+// S18 give-back: `LinkedList<Fn>.RemoveLast` must release the removed node's function value. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_llist_remove_last_releases_the_removed_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: LinkedList<Fn>): int
+    return s.First!();
+  end Read;
+  static method Fill(s: LinkedList<Fn>, k: int)
+    s.AddLast(lambda() => k);
+    s.AddLast(lambda() => k + 1);
+    s.RemoveLast();
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: LinkedList<Fn> := new LinkedList<Fn>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_b_queue_stack_linkedlist_9543,
+           llist_remove_last_releases_the_removed_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_llist_remove_last_releases_the_removed_function_value), "19900\n");
+}
+
+// S18 asymmetric arm: `LinkedList<Fn>.AddFirst` (a separate arm from AddLast) stores a BORROWED function value. The list must take its own reference. RED on base: heap-use-after-free.
+static const char* k_llist_add_first_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: LinkedList<Fn>): int
+    return s.First!();
+  end Read;
+  static method Fill(s: LinkedList<Fn>, k: int)
+    var h := new H(k);
+    s.AddFirst(h.cb);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: LinkedList<Fn> := new LinkedList<Fn>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_b_queue_stack_linkedlist_9543,
+           llist_add_first_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_llist_add_first_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S18 asymmetric arm: `LinkedList<Fn>.AddFirst` stores a FRESH lambda; the container's teardown must release it. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_llist_add_first_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: LinkedList<Fn>): int
+    return s.First!();
+  end Read;
+  static method Fill(s: LinkedList<Fn>, k: int)
+    s.AddFirst(lambda() => k);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: LinkedList<Fn> := new LinkedList<Fn>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_b_queue_stack_linkedlist_9543,
+           llist_add_first_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_llist_add_first_fresh_function_value_is_released_with_the_container), "19900\n");
+}
