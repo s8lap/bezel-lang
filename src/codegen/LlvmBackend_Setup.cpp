@@ -14443,6 +14443,71 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs, llvm::Function* f
             }
         }
     }
+    // fix #10257 (§22.9 / §28.4 / §28.9, v0.361): a RUNTIME-MANAGED field
+    // (`string` / a closure / a box — §28.9's tier) holds a reference of its
+    // OWN: the field store takes it (the §28.9 refcount discipline, the #429
+    // field-store category) and the generated `Dispose()` releases it in
+    // §28.4's field-disposal pass. §22.9's construction unwind runs THAT
+    // PASS ("the owned-field disposals of §28.4's generated Dispose()"), so
+    // the construction-unwind edge must release the runtime-managed field's
+    // reference too — the instance is discarded there, so nothing else ever
+    // would.
+    //
+    // THE GAP (MEASURED — issue #10257, on r30-c1). The gate above
+    // (`hasOwnedToClean`) is keyed on the OWNED-bearing families only, so a
+    // class whose only reference-holding field is runtime-managed never got a
+    // `ctor.cleanup` block AT ALL: its constructor body's throw edge went
+    // straight to the bare `propagate` block and the field's +1 was never
+    // released. Measured: a class with one `string` field leaked 7290 bytes /
+    // 400 allocations over 200 constructions (the string pair per
+    // construction); the non-throwing twin is clean, because the instance's
+    // generated `Dispose()` releases the field's reference on the normal
+    // path. The instance block itself is reclaimed raw by the `new` site
+    // (`Emitter::emitNewPendingCheck`), so the string survived with rc=1.
+    //
+    // The families below are exactly the ones `emitOwnedFieldDisposals`'s
+    // runtime-managed walks release — its #429 string / closure / box walks,
+    // its #4253 record-with-strings walk — so installing the cleanup block
+    // lets the SAME pass the normal `Dispose()` runs decide what to release.
+    // Each walk keeps its own admission rules (a box-only field, a fresh
+    // record construction, ...), so this gate only answers the conservative
+    // "could this class hold a reference that pass releases?" — over-approximating
+    // is safe, because the pass itself is null-guarded and per-family gated.
+    // (The value-like-choice family is already in the gate above.)
+    //
+    // ⚠ CLASSES ONLY. §28.4's disposal pass is a CLASS pass: a record has no
+    // `Dispose()` at all (§8.7 — `Dispose()` is class-only), so it has no
+    // field-disposal pass to run and no core disposer to call (the `isThis`
+    // arm below). A record's own components are borrows (§9.7) and their
+    // references are discharged by the HOLDER's pass (the record-local
+    // scope-end release, or the §28.4 record-typed-field walk for a class
+    // field) — never by the record's own constructor.
+    bool hasManagedToClean = false;
+    if (cs->parent->kind == ast::TypeDeclKind::Class) {
+        for (const sema::Symbol* m : cs->parent->members) {
+            // A member with no instance slot cannot hold anything: the release
+            // walks skip it the same way (their `fieldIndex_` lookup).
+            if (fieldIndex_.find(m) == fieldIndex_.end()) continue;
+            const bool isField =
+                dynamic_cast<const sema::FieldSymbol*>(m) != nullptr;
+            // An auto-property's storage is a MemberSymbol, not a FieldSymbol
+            // (fix #2778) — the release walks take it too.
+            if (!isField && !sema::isAutoPropertyStorageSymbol(m, ctx_))
+                continue;
+            if (isStringStorageMember(m) ||          // #429 string field
+                isTypeParamStringStorageMember(m) || // fix #4965 (§14.1)
+                isClosureStorageMember(m) ||         // #429 closure field
+                isTypeParamFunctionStorageMember(m) || // fix #5389 (§14.1)
+                isBoxStorageMember(m) ||             // #429 box field
+                isDynBoxStorageMember(m) ||          // fix #8215 (§8.1)
+                isDynFnvalStorageMember(m) ||        // fix #9061 (§8.1 / §27.5)
+                isRecordWithStringFieldsTypeRef(     // fix #4253 (§9.7)
+                    recordMemberType(m))) {
+                hasManagedToClean = true;
+                break;
+            }
+        }
+    }
     // §22.9 (v0.181): a `this(...)`-chaining constructor's BODY throw is a
     // different case from the ordinary base-anchored one this block otherwise
     // handles. By the time control can reach here for a this(...)-chaining
@@ -14462,14 +14527,33 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs, llvm::Function* f
     // statically-resolved core, scoped to exactly this class and its own real
     // base chain, is safe at every chain depth (mirrors emitBaseDisposeChain's
     // own use of the base's core for the identical reason).
-    if (hasOwnedToClean || baseClassOf(cs->parent) ||
+    if (hasOwnedToClean || hasManagedToClean || baseClassOf(cs->parent) ||
         (isThis && findDestructor(cs->parent))) {
         auto* savedInsert = builder_.GetInsertBlock();
         auto* cleanupBB =
             llvm::BasicBlock::Create(llvm_, "ctor.cleanup", currentFn_);
         builder_.SetInsertPoint(cleanupBB);
         if (isThis) {
-            builder_.CreateCall(disposerCoreFns_[cs->parent], {currentThis_});
+            // fix #10257: look the core disposer up instead of indexing the
+            // map. `disposerCoreFns_` has an entry for every CLASS (the
+            // `Dispose()`/core pair is created in declareFunctions) but NOT
+            // for a RECORD — §8.7: `Dispose()` is class-only, so a record has
+            // no core disposer, and `operator[]` would silently insert a null
+            // that `CreateCall` then dereferences (the emitter crashed).
+            //
+            // A GENERIC class's INSTANTIATION needs the SPECIALIZED core:
+            // the shared, type-erased template's field layout is not the
+            // instantiation's (the same reason inlineCtorBody uses
+            // `specializedDisposerCoreFor` here, and emitBaseDisposeChain
+            // does for a base).
+            llvm::Function* core = nullptr;
+            if (!cs->parent->genericParams.empty()) {
+                core = specializedDisposerCoreFor(cs->parent);
+            } else {
+                auto it = disposerCoreFns_.find(cs->parent);
+                if (it != disposerCoreFns_.end()) core = it->second;
+            }
+            if (core) builder_.CreateCall(core, {currentThis_});
         } else {
             emitOwnedFieldDisposals(cs->parent);   // assigned owned fields (reverse)
             emitBaseDisposeChain(cs->parent);      // the base subobject
