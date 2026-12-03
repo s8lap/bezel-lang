@@ -35825,6 +35825,47 @@ static const sema::TypeRef* calleeTypeParamBindingAtCall(
     return nullptr;
 }
 
+// fix #10176 (§29.3 / §29.4 / §29.7 / §28.3, v0.361): a GENERIC method whose
+// declared result is a SYNCHRONOUS deferred-activation FRAME — one of the four
+// iterator-format heads (`IEnumerable<T>`, `IEnumerator<T>`,
+// `IOwningEnumerable<T>`, `IOwningEnumerator<T>`).
+//
+// WHY THE FRAME IS THE ONE GENERIC CALLEE WHOSE PLAIN PARAMETER IS A BORROW.
+// §29.3: "The returned state machine holds its factory's plain arguments'
+// borrows — the sources each contributes — until it completes or is disposed",
+// and §29.4 / §29.7 bound that hold to the frame's life (its completion or its
+// disposal). The frame therefore never takes OWNERSHIP of a plain argument: it
+// holds a BORROW of it, and §28.3's *Frame locals* rule ("a bound frame keeps
+// its sources frozen until it is disposed or moved") bounds the frame's life by
+// the source's scope. And §28.3 *Calls mint for the mint-announcing families*
+// (clauses 5-6) forbids the callee from carrying that borrow OUT: a return
+// through a mint-announcing head ("an unmarked iterable return transfers the
+// container to the caller as an `owned` return does") must supply a fresh or
+// owned frame — "returning a plain parameter, a borrowed local, or a field or
+// property read" is a compile error. So the caller's scope-end reclaim of the
+// argument's own backing is sound at a generic iterator callee exactly as it is
+// at the non-generic iterator twin (§28.3.4: a plain parameter is a borrow,
+// whatever the callee's genericity).
+//
+// An ORDINARY generic method callee is NOT admitted here: whether its body
+// lets the argument outlive the call is a question about the UNSUBSTITUTED
+// template, and that conservatism has its own decision (issue #8798). This
+// predicate is deliberately narrower than that family.
+//
+// Read from the resolved signature, local methods only (an imported body is
+// never reconstructed, so the answer is false there, fail-closed).
+static bool genericMethodReturnsIteratorFrame(
+        const sema::SemaContext& ctx, const sema::MethodSymbol* ms) {
+    if (!ms || ms->genericParams.empty() || ctx.isImported(ms)) return false;
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md || !md->returnType || md->returnOwned) return false;
+    const sema::TypeRef* rt = ctx.resolvedType(*md->returnType);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    const std::string_view head = rt->headName();
+    return common::isSyncIterFormatEnumerableHead(head) ||
+           common::isSyncIterFormatEnumeratorHead(head);
+}
+
 // fix #5275 (§22.3 / §28.9, v0.313): the #1430 `ms` admission test, extracted
 // so walkCallArgs below and refFormalWriteVerdict (which asks the same question
 // of the same callee) cannot drift apart — a second copy of this filter is
@@ -35846,7 +35887,8 @@ static const sema::TypeRef* calleeTypeParamBindingAtCall(
 // asserted off a shape neither issue covers.
 static const sema::MethodSymbol* plainBorrowAnalysisCallee(
         const sema::SemaContext& ctx, const ast::Expr* callee,
-        bool admitBareTypeParamReturn = false) {
+        bool admitBareTypeParamReturn = false,
+        bool admitIteratorFrameResult = false) {
     if (!callee) return nullptr;
     auto* ms = dynamic_cast<const sema::MethodSymbol*>(
         ctx.exprSymbol(*callee));
@@ -35860,12 +35902,28 @@ static const sema::MethodSymbol* plainBorrowAnalysisCallee(
     // the argument without a reference of its own nor keep the argument alive
     // past the call — the argument is a CALL-BOUNDED BORROW there exactly as
     // it is at the non-generic twin of the same signature (§14.1).
+    //
+    // fix #10176 (§29.3 / §29.4 / §29.7 / §28.3, v0.361): a generic method
+    // whose declared result is a SYNCHRONOUS deferred-activation FRAME (an
+    // iterator's enumerable/enumerator). The frame holds its factory's plain
+    // arguments as BORROWS (§29.3) and never ownership, and §28.3's *Frame
+    // locals* rule bounds the frame's life by the source's scope; §28.3
+    // *Calls mint for the mint-announcing families* (clauses 5-6) forbids the
+    // callee from returning that borrow through the mint-announcing head. So
+    // the argument is a CALL-BOUNDED borrow exactly as at the non-generic
+    // iterator twin (§28.3.4). `admitIteratorFrameResult` is the ONE
+    // consumer-specific clause for it: only the borrowing-Array walk asks this
+    // question (the string walk's generic relaxation is #9912's own, and the
+    // choice / record / dict-materializer / grouping walks keep their
+    // conservative ESCAPE).
     if (ms && (ms->isOperator || ms->extensionDecl ||
                (!ms->genericParams.empty() &&
                 !(admitBareTypeParamReturn &&
                   (methodReturnsBareTypeParam(ctx, ms) ||
                    genericMethodReturnsScalarPrimitive(ctx, ms) ||
-                   genericMethodReturnsRuntimeManagedString(ctx, ms)))) ||
+                   genericMethodReturnsRuntimeManagedString(ctx, ms))) &&
+                !(admitIteratorFrameResult &&
+                  genericMethodReturnsIteratorFrame(ctx, ms))) ||
                (ms->decl == nullptr && !ctx.isImported(ms))))
         return nullptr;
     return ms;
@@ -39099,7 +39157,16 @@ struct StringEscapeWalker {
             // Retained` below is unchanged and still applies on top of the
             // admitted `ms` exactly as it did before this relaxation.
             ms = plainBorrowAnalysisCallee(ctx, callee,
-                                           /*admitBareTypeParamReturn=*/true);
+                                           /*admitBareTypeParamReturn=*/true,
+                                           // fix #10176 (§29.3 / §29.4 /
+                                           // §29.7 / §28.3, v0.361): a generic
+                                           // ITERATOR-FRAME callee is admitted
+                                           // for the borrowing-Array walk only
+                                           // — the frame holds its plain
+                                           // arguments as borrows, so the
+                                           // argument is call-bounded there.
+                                           /*admitIteratorFrameResult=*/
+                                           borrowingArrayMode);
             // fix #2222 residue (FFI+concat scope-end release gap): when the
             // callee is NOT a compiled MethodSymbol, fall through to the FFI
             // form (`extern`/`extern "c"`/`extern block`). An FFI callee with
@@ -39504,6 +39571,20 @@ struct StringEscapeWalker {
         auto genericFormalAdmitted = [&](std::size_t fi) {
             if (!ms || ms->genericParams.empty() ||
                 methodReturnsBareTypeParam(ctx, ms))
+                return true;
+            // fix #10176 (§29.3 / §29.4 / §29.7 / §28.3, v0.361): a generic
+            // ITERATOR-FRAME callee holds its factory's plain arguments as
+            // BORROWS (§29.3) and never ownership, and §28.3's *Frame locals*
+            // rule bounds the frame's life by the source's scope — while §28.3
+            // *Calls mint for the mint-announcing families* (clauses 5-6)
+            // forbids the callee from returning that borrow through the
+            // mint-announcing head. So a plain formal of such a callee is a
+            // CALL-BOUNDED borrow exactly as it is at the non-generic iterator
+            // twin (§28.3.4). Admitted for the borrowing-Array walk only (the
+            // walk whose armed release is the missing one); the ordinary
+            // generic-callee conservatism of issue #8798 is untouched.
+            if (borrowingArrayMode &&
+                genericMethodReturnsIteratorFrame(ctx, ms))
                 return true;
             const sema::TypeRef* ft = sema::formalParamResolvedType(*ms, fi);
             if (!ft)
