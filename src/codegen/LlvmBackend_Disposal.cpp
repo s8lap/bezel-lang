@@ -15923,20 +15923,43 @@ bool Emitter::laneEIsSideEffectFree(const ast::Expr* e) {
     return false;
 }
 
+// The initializer of a `var` (LocalDecl) or a §21.1 runtime `const`
+// (LocalConstDecl) local, with its declared type node; null for a `using`
+// local or a no-init `var`. Both binding forms lower their record value into
+// the same slot (`lowerLocalDeclHoldingRecordStrings`), so the lane-E trace
+// treats them alike (§21.1, v0.361: a runtime `const` may bind a record).
+static const ast::Expr* laneELocalInitializer(const ast::Node* d,
+                                              const ast::Type** typeOut) {
+    if (typeOut) *typeOut = nullptr;
+    if (auto* ld = dynamic_cast<const ast::LocalDecl*>(d)) {
+        if (ld->isUsing) return nullptr;
+        if (typeOut) *typeOut = ld->type.get();
+        return ld->initializer.get();
+    }
+    if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(d)) {
+        if (typeOut) *typeOut = lc->type.get();
+        return lc->value.get();
+    }
+    return nullptr;
+}
+
 // A TRACED-FRESH local: `var L := new RT(<every function-typed argument a +1
-// closure producer>)` or `var L := M` for a traced-fresh M. Its cells are
-// owned by nobody but the value (the construction store is a bare store).
-bool Emitter::laneETracedLocalInit(const ast::LocalDecl* ld,
+// closure producer>)` or `var L := M` for a traced-fresh M (or the `const`
+// spelling of either). Its cells are owned by nobody but the value (the
+// construction store is a bare store).
+bool Emitter::laneETracedLocalInit(const ast::Node* ld,
                                    const sema::TypeSymbol* recTs, int depth) {
-    if (!ld || depth > 8 || ld->isUsing || !ld->initializer) return false;
-    const sema::TypeRef* lt = ld->type ? ctx_.resolvedType(*ld->type)
-                                       : ctx_.exprType(*ld->initializer);
+    if (!ld || depth > 8) return false;
+    const ast::Type* declTy = nullptr;
+    const ast::Expr* init = laneELocalInitializer(ld, &declTy);
+    if (!init) return false;
+    const sema::TypeRef* lt = declTy ? ctx_.resolvedType(*declTy)
+                                     : ctx_.exprType(*init);
     if (!lt || lt->nullable || lt->kind != sema::TypeRef::Kind::Named ||
         lt->declaration != recTs)
         return false;
-    const ast::Expr* init = ld->initializer.get();
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(init)) {
-        const ast::LocalDecl* src = laneETracedLocalOf(id, recTs);
+        const ast::Node* src = laneETracedLocalOf(id, recTs);
         if (!src || src == ld) return false;
         laneEAllowedUses_.insert(id);
         return true;
@@ -15960,13 +15983,18 @@ bool Emitter::laneETracedLocalInit(const ast::LocalDecl* ld,
     return true;
 }
 
-const ast::LocalDecl* Emitter::laneETracedLocalOf(
+const ast::Node* Emitter::laneETracedLocalOf(
         const ast::Expr* e, const sema::TypeSymbol* recTs) {
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
     if (!id) return nullptr;
     auto* ls = dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
     if (!ls) return nullptr;
-    auto* ld = dynamic_cast<const ast::LocalDecl*>(ls->decl);
+    // Either binding form: a `var` (LocalDecl) or a §21.1 runtime `const`
+    // (LocalConstDecl), which may bind a record value (§21.1, v0.361).
+    const ast::Node* ld = nullptr;
+    if (auto* v = dynamic_cast<const ast::LocalDecl*>(ls->decl)) ld = v;
+    else if (auto* c = dynamic_cast<const ast::LocalConstDecl*>(ls->decl))
+        ld = c;
     if (!ld) return nullptr;
     // Recursion through copies is bounded by the declaration order.
     static thread_local int depth = 0;
@@ -15980,7 +16008,7 @@ const ast::LocalDecl* Emitter::laneETracedLocalOf(
 // Every use of a traced-fresh local is one the plan walk admitted (a returned
 // value, a `with` source, the initializer of another traced-fresh local):
 // no other binding can alias its cells.
-bool Emitter::laneETracedLocalUses(const ast::LocalDecl* ld, int) {
+bool Emitter::laneETracedLocalUses(const ast::Node* ld, int) {
     auto it = laneELocalUses_.find(ld);
     if (it == laneELocalUses_.end()) return true;
     for (const ast::Expr* u : it->second)
@@ -16112,7 +16140,7 @@ Emitter::LaneEPlan Emitter::laneEReturnPlan(const sema::MethodSymbol* ms) {
         PathKind kind = PathKind::Fresh;
         const ast::CallExpr* xferCall = nullptr;
         std::vector<const sema::Symbol*> replaced;  // fn members a with drops
-        const ast::LocalDecl* withSrc = nullptr;
+        const ast::Node* withSrc = nullptr;
     };
     std::vector<const sema::Symbol*> storage;
     std::vector<const sema::Symbol*> pos;
@@ -16253,7 +16281,7 @@ Emitter::LaneEPlan Emitter::laneEReturnPlan(const sema::MethodSymbol* ms) {
                                 good = true;
                             }
                         }
-                    } else if (const ast::LocalDecl* src = laneETracedLocalOf(
+                    } else if (const ast::Node* src = laneETracedLocalOf(
                                    we->source.get(), ts)) {
                         laneEAllowedUses_.insert(we->source.get());
                         p.kind = ak;
@@ -16271,15 +16299,15 @@ Emitter::LaneEPlan Emitter::laneEReturnPlan(const sema::MethodSymbol* ms) {
     for (const auto& [rs, p] : paths) {
         (void)rs;
         const ast::Expr* e = rs->value.get();
-        const ast::LocalDecl* tl = nullptr;
+        const ast::Node* tl = nullptr;
         if (p.withSrc) tl = p.withSrc;
         else if (dynamic_cast<const ast::IdentifierExpr*>(e))
             tl = laneETracedLocalOf(e, ts);
         // Walk the copy chain: each link's uses must be admitted.
         for (int d = 0; tl && d < 9; ++d) {
             if (!laneETracedLocalUses(tl, 0)) return LaneEPlan::None;
-            auto* nid =
-                dynamic_cast<const ast::IdentifierExpr*>(tl->initializer.get());
+            auto* nid = dynamic_cast<const ast::IdentifierExpr*>(
+                laneELocalInitializer(tl, nullptr));
             tl = nid ? laneETracedLocalOf(nid, ts) : nullptr;
         }
     }

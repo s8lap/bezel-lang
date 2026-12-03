@@ -19580,7 +19580,7 @@ private:
         std::vector<const sema::Symbol*> takeMembers;
         // Fresh or Keep: a traced-fresh `with` SOURCE local whose REPLACED
         // function-typed members are dropped by the copy, released here.
-        const ast::LocalDecl* withSrcLocal = nullptr;
+        const ast::Node* withSrcLocal = nullptr;  // a LocalDecl or LocalConstDecl
         std::vector<const sema::Symbol*> withSrcReleaseMembers;
     };
     LaneEPlan laneEReturnPlan(const sema::MethodSymbol* ms);
@@ -19589,11 +19589,13 @@ private:
     const sema::TypeRef* laneEEligibleReturnType(const sema::MethodSymbol* ms,
                                                  bool* isChoice);
     void laneEBuildRefIndex();
-    bool laneETracedLocalInit(const ast::LocalDecl* ld,
+    // A traced local is a `var` (ast::LocalDecl) or a §21.1 runtime `const`
+    // (ast::LocalConstDecl): both may bind a record value.
+    bool laneETracedLocalInit(const ast::Node* ld,
                               const sema::TypeSymbol* recTs, int depth);
-    bool laneETracedLocalUses(const ast::LocalDecl* ld, int depth);
-    const ast::LocalDecl* laneETracedLocalOf(const ast::Expr* e,
-                                             const sema::TypeSymbol* recTs);
+    bool laneETracedLocalUses(const ast::Node* ld, int depth);
+    const ast::Node* laneETracedLocalOf(const ast::Expr* e,
+                                        const sema::TypeSymbol* recTs);
     bool laneEIsLiveClassFieldRead(const ast::Expr* e);
     bool laneEIsSideEffectFree(const ast::Expr* e);
     void laneEForEachFnCell(llvm::Value* v, const sema::TypeRef* ty,
