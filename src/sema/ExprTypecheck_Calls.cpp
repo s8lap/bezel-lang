@@ -35636,6 +35636,35 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
             elementTy = dictionaryEntryElementType(ctx_, recvTy);
         TypeRef* targetTy = paramTy;
         if (elementTy && (entryShapedPos || m == "Add")) targetTy = elementTy;
+        // fix #10209 (§5.1, stdlib §4.8, v0.361): the element type is the
+        // BUILT-IN `DictionaryEntry<K, V>` symbol, compared by IDENTITY. A
+        // USER-declared type — a `record DictionaryEntry<A, B>` included —
+        // is never that symbol, and `checkAssignable`'s declaration-less
+        // target arms match by head NAME only, so such an operand must not
+        // reach it: it is refused here with the SAME §5.1 diagnostic as any
+        // other mismatched operand of the one-argument `Add`.
+        if (elementTy && m == "Add" && !callAlreadyRefused &&
+            argTy->kind == TypeRef::Kind::Named && argTy->declaration &&
+            isUserDeclaredTypeSym(argTy->declaration)) {
+            ctx_.diagnostics().report(
+                Severity::Error, a.value->span.begin,
+                std::string("the argument to `") + std::string(diagName) +
+                    "<T>." + std::string(m) +
+                    "` has a type that is not implicitly convertible to the "
+                    "target type (§5.1)");
+            continue;
+        }
+        // fix #10209: a MISMATCHED built-in entry at the one-argument `Add`
+        // over a PRIMITIVE key keeps the base's explanatory §5.1 reason
+        // ("read the entry's `.Key` or `.Value` instead"), which typing the
+        // position against the element type (#10196) had dropped. `Object`
+        // is excluded: it admits any value, so the element target is kept.
+        if (elementTy && m == "Add" && !entryShapedPos &&
+            argTy->kind == TypeRef::Kind::Named && !argTy->declaration &&
+            argTy->headName() == "DictionaryEntry" &&
+            paramTy && paramTy->kind == TypeRef::Kind::Primitive &&
+            paramTy->primitive != PrimitiveType::Object)
+            targetTy = paramTy;
         checkAssignable(
             argTy, targetTy, a.value->span.begin,
             std::string("argument to `") + std::string(diagName) + "<T>." +
