@@ -9788,7 +9788,7 @@ bool Emitter::isDrainedEntryOwnedProducer(const ast::Expr* e,
     if (rt->genericArgs.size() < 2) return false;
     const sema::TypeRef* vTy = rt->genericArgs[1];
     if (!vTy) return false;
-    // stdlib §4.9: `where V: class` — the entry's `Value` is a CLASS
+    // stdlib §4.9 (`DrainedEntry<K, V>`): `where V: class` — its value is a CLASS
     // reference, and it is OWNED (`public owned Value: V;`), so it is the
     // value the entry's discharge disposes. A value-typed `V` owns nothing to
     // dispose (the stdlib's own constraint refuses it anyway).
@@ -9893,6 +9893,12 @@ void Emitter::disposeDisplacedDrainedEntryLocal(const ast::Expr* target,
     if (!id) return;  // field / index / static target — not a plain local
     auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
     if (!loc) return;  // a parameter (borrow or owned) — excluded
+    // LOCALDECL-ONLY: `target` is an ASSIGNMENT target — this helper's
+    // sole caller is the `:=` store sequence of an AssignmentStmt in
+    // lowerStmt (LlvmBackend_Stmts.cpp) — and §21.1 makes a `const` local a
+    // single-assignment binding, so sema rejects the store before codegen
+    // runs. A LocalConstDecl cannot reach here; same reason as the class
+    // and collection siblings' sites. // per §21.1
     auto* ld = dynamic_cast<const ast::LocalDecl*>(loc->decl);
     if (!ld) return;  // not a plain `var` local
     // The local must be a §4.9 `DrainedEntry<K, V>` one.
