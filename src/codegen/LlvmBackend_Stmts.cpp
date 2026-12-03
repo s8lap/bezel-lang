@@ -2930,6 +2930,36 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // (`syncCellToOrigSlot`) still runs.
                 if (!handled && as->op == ":=")
                     lowerDictEntryKeyReassign(*as->target, addr, elemTy, rhs);
+                // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the drop-on-
+                // overwrite of the §8.6 box that a store into a CAPTURED
+                // box-producer `Object?` local DISPLACES.
+                //
+                // A captured local's scope-end box release is SUPPRESSED (the
+                // capture is an escape), and the capturing env's destructor
+                // releases the CELL's FINAL content (#672 / #802, #10120). The
+                // value the variable holds BETWEEN two stores is therefore
+                // owned by NOBODY: the store that replaces it dropped the
+                // reference on the floor and the box leaked — 24 B per store,
+                // MEASURED on the issue's repro as "4800 byte(s) leaked in 200
+                // allocation(s)".
+                //
+                // This helper gives the displaced value's reference back, so
+                // the store DISCHARGES the env's claim on the value it
+                // replaces and the envdtor claims the one the store left
+                // behind: each box is released exactly once (§28.7's
+                // drop-on-overwrite, §28.9's runtime management of a §8.6
+                // box).
+                //
+                // It is placed BEFORE the §28.7 class drop-on-overwrite below
+                // (which reads the slot to dispose the displaced value) and
+                // empties the slot when the displaced value was a box, so the
+                // two protocols never read the same freed pointer. The store
+                // itself is NOT taken over: the plain store and the guarded
+                // local's write-back to its pre-boxing slot
+                // (`syncCellToOrigSlot`) still run.
+                if (!handled && as->op == ":=")
+                    lowerCapturedBoxLocalReassign(*as->target, addr, elemTy,
+                                                  rhs);
                 if (!handled) {
                     // fix #2960 / §8.6 / §28.9 (v0.240): drop-on-overwrite
                     // for a managed Object/interface LOCAL. The pre-pass admits

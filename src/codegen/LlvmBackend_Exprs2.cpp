@@ -3344,6 +3344,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     for (const auto& [decl, declSym] : capturedLocalDecls) {
         llvm::AllocaInst* slot = locals_[decl];
         bool alreadyBoxed = cellVars_.count(slot) != 0;
+        // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): publish the "a store
+        // into this captured local releases the box it displaces" fact under
+        // the CAPTURE SYMBOL. The declaration-keyed set belongs to the
+        // ENCLOSING function's analysis; the capturing lambda's BODY is a
+        // separate function (with its own analysis, and its own re-scan of
+        // the capture-reclaim family), so a store from inside the body reads
+        // the symbol-keyed copy instead.
+        if (capturedBoxReassignLocals_.count(static_cast<const void*>(decl)))
+            capturedBoxReassignSyms_.insert(declSym);
         CaptureEntry ce;
         ce.valTy = alreadyBoxed ? cellVars_[slot]
                                 : slot->getAllocatedType();

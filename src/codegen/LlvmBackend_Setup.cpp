@@ -45769,6 +45769,118 @@ bool Emitter::lowerCapturedClosureLocalReassign(const ast::Expr& target,
 }
 
 
+// fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the BOX twin of
+// lowerCapturedClosureLocalReassign — the drop-on-overwrite of a §8.6 box
+// that a store into a CAPTURED box-producer `Object?` local displaces.
+//
+// THE DEFECT. `var o: Object? := 3;` is a +1 box producer. A lambda that
+// captures `o` is an escape for the scope-end box release, so the capture
+// transfers the producer's +1 to the capturing env, whose destructor releases
+// the CELL's FINAL content (§27.5 / §28.9, #672 / #802). The value the
+// variable holds BETWEEN two stores is owned by NOBODY: the store that
+// replaces it dropped the reference on the floor, and the box leaked —
+// 24 B per store, MEASURED on the issue's repro as "4800 byte(s) leaked in
+// 200 allocation(s)" over 200 iterations.
+//
+// THE FIX. The store gives the displaced value's reference back, THROUGH the
+// cell, exactly once: the store's release DISCHARGES the env's claim on the
+// value it replaces, and the envdtor's release claims the one the store left
+// behind. Each box is therefore released exactly once — the chain
+// v0 -> v1 -> ... -> vn, where the store that displaces v(i) releases it and
+// the envdtor releases the final v(n).
+//
+// THE DISCRIMINATOR. The displaced value is released ONLY when it IS a §8.6
+// box: `emitObjectSlotBoxOp` tells a box from a class instance, a string, a
+// function value and null at RUN TIME (the pointer representations overlap,
+// so the test cannot be static). A class instance in the cell belongs to the
+// adoption rules (§28.3), not to the box rule, and is left alone.
+//
+// NO RETAIN OF THE NEW VALUE. The qualification (every write's source is a
+// FRESH box or DEFINITELY not a box — `boxWriteUnmanaged` is empty) means
+// the cell's content always carries its OWN reference: a fresh box's +1, or
+// nothing at all. So the store needs no retain, and the envdtor releases the
+// content the store left behind exactly once.
+//
+// THE STORE ITSELF IS NOT TAKEN OVER. The helper only DISCHARGES the
+// displaced value; the assignment's own plain store (and the guarded local's
+// write-back to its pre-boxing slot, `syncCellToOrigSlot`) still run, so the
+// store's ADDRESSING is unchanged.
+void Emitter::lowerCapturedBoxLocalReassign(const ast::Expr& target,
+                                            llvm::Value* addr,
+                                            llvm::Type* elemTy,
+                                            llvm::Value* newVal) {
+    if (!addr || !elemTy || !newVal) return;
+    if (!elemTy->isPointerTy()) return;
+    if (!newVal->getType()->isPointerTy()) return;
+    const sema::Symbol* sym = ctx_.exprSymbol(target);
+    if (!sym) return;
+    const auto* locSym = dynamic_cast<const sema::LocalSymbol*>(sym);
+    if (!locSym || !locSym->decl) return;
+    // The target must be a CAPTURED box-producer local whose store releases
+    // the displaced box. In the ENCLOSING function the fact is keyed by the
+    // declaration (the analysis belongs to that function); inside the
+    // capturing lambda's BODY it is keyed by the captured symbol (the
+    // capture site published it there — the body's own analysis is a
+    // different function's).
+    const bool enclosing =
+        currentFn_ == boxCaptureLocalsFn_ &&
+        capturedBoxReassignLocals_.count(
+            static_cast<const void*>(locSym->decl)) != 0;
+    const bool inLambdaBody = capturedBoxReassignSyms_.count(sym) != 0;
+    if (!enclosing && !inLambdaBody) return;
+    // §28.7's OTHER drop-on-overwrite — #2960's state-bit arm, which owns the
+    // displaced box of a local that has a scope-end box release — must not run
+    // TOO: the two would release the same box twice. A CAPTURED local has no
+    // such arm (the capture suppressed the scope-end release), so the check
+    // declines here in every admitted shape; it is the guard that keeps the
+    // two disciplines from ever counting one store twice.
+    if (objectSlotHeldByRuntimeRelease(localSlot(target), nullptr)) return;
+    llvm::Value* nullp = llvm::ConstantPointerNull::get(ptrTy());
+    llvm::Value* oldVal = builder_.CreateLoad(elemTy, addr, "capbox.old");
+    // The displaced value is live and is not the value being stored (a
+    // self-assignment `o := o` displaces nothing — §28.7's liveness test,
+    // the same one the class drop-on-overwrite applies).
+    llvm::Value* doRelease = builder_.CreateICmpNE(oldVal, nullp,
+                                                    "capbox.live");
+    if (newVal->getType() == oldVal->getType())
+        doRelease = builder_.CreateAnd(
+            doRelease,
+            builder_.CreateICmpNE(oldVal, newVal, "capbox.diff"),
+            "capbox.do");
+    auto* relBB = llvm::BasicBlock::Create(llvm_, "capbox.release",
+                                           currentFn_);
+    auto* contBB = llvm::BasicBlock::Create(llvm_, "capbox.cont", currentFn_);
+    builder_.CreateCondBr(doRelease, relBB, contBB);
+    builder_.SetInsertPoint(relBB);
+    // The release comes BEFORE the store, so the slot never holds a pointer
+    // whose box has already been freed (the order #2960's drop-on-overwrite
+    // uses). `emitObjectSlotBoxOp` tells a box from a class instance, a
+    // string, a function value and null at RUN TIME and releases ONLY a box;
+    // the pin says whether it did.
+    llvm::AllocaInst* pin = builder_.CreateAlloca(ptrTy(), nullptr,
+                                                  "capbox.pin");
+    builder_.CreateStore(nullp, pin);
+    emitObjectSlotBoxOp(oldVal, /*retain=*/false, pin);
+    // The §28.7 class drop-on-overwrite that runs AFTER this helper reads the
+    // slot to dispose the displaced value; a RELEASED box must not be read
+    // there (its vtable is gone). So the slot is emptied when the box was
+    // released: the class arm then sees "nothing to dispose", which is what
+    // a box displacing a box means for the class protocol (a box is
+    // runtime-managed — §28.1: "the discharge points disposing nothing for
+    // it" — §28.9). The assignment's own store puts the new value back.
+    llvm::Value* pinned = builder_.CreateLoad(ptrTy(), pin, "capbox.pinned");
+    llvm::Value* wasBox = builder_.CreateICmpNE(pinned, nullp,
+                                                 "capbox.wasbox");
+    auto* nullBB = llvm::BasicBlock::Create(llvm_, "capbox.emptied",
+                                             currentFn_);
+    builder_.CreateCondBr(wasBox, nullBB, contBB);
+    builder_.SetInsertPoint(nullBB);
+    builder_.CreateStore(nullp, addr);
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(contBB);
+}
+
+
 // #429 (box RETURN category) / §8.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. Recognize a CallExpr whose resolved callee is a
 // USER-DEFINED, LOCALLY-COMPILED MethodSymbol (backed by an ast::MethodDecl,
@@ -63664,6 +63776,18 @@ struct BoxEscapeWalker {
     // an otherwise-safe-read position (`cap is T` / `cap as T` / `cap = null`).
     // See the String walker for the full rationale.
     bool inLambda = false;
+    // fix #10160 (§27.5 / §8.6 / §28.9, v0.361): the CAPTURE-IGNORING mode.
+    // When true, a read of the target inside a lambda body does not by itself
+    // make the local escape: the closure holds the CELL, and a store that
+    // replaces the cell's content discharges the env's claim on the displaced
+    // value (the envdtor releases the cell's FINAL content instead), so the
+    // capture is not an ALIAS of the box. The walk still decides every OTHER
+    // question — a read that FORWARDS the value (`var q: Object := o;`, a call
+    // argument, a return) is a non-safe read and still escapes, so the store's
+    // release of the displaced box can never free a box somebody else holds a
+    // reference to. Used only by `collectBoxCaptureLocals`'s #10160 arm; the
+    // default (false) leaves every other use of this walker byte-identical.
+    bool lambdaCaptureNotEscape = false;
     // fix #6309 / §5.1 / §8.6 / §28.9 (v0.338): the per-candidate verdict map
     // for the box ALIAS relaxation. Keyed by the candidate node; the value is
     // `true` for a candidate that (a) does not escape and (b) is not itself
@@ -63975,7 +64099,24 @@ struct BoxEscapeWalker {
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
             // FINDING [1]: inside a lambda body, a captured-local read always
             // escapes — the env outlives the scope (safe-read does not apply).
-            if (isTargetIdent(id) && (!safeRead || inLambda) && !slotWriteMode)
+            //
+            // fix #10160 (§27.5 / §8.6 / §28.9, v0.361): the
+            // `lambdaCaptureNotEscape` mode is the ONE question this walk is
+            // asked when the local's box must be released at a store that
+            // DISPLACES it (§28.7's drop-on-overwrite, applied to a captured
+            // local). A capture is not an ALIAS of the box: the closure holds
+            // the CELL, and the cell's content is what the store replaces, so
+            // the env's claim on the displaced box is discharged BY the store
+            // (the envdtor releases the cell's FINAL content instead). What
+            // the store must NOT do is free a box somebody else holds a
+            // reference to — and that is what the rest of this walk still
+            // decides: a read that FORWARDS the value (`var q: Object := o;`,
+            // a call argument, a return) is a non-safe read and still escapes.
+            // Only the env's own non-forwarding read of the cell (`o is int`,
+            // `o as int`, `o == null`) stops being an escape here.
+            if (isTargetIdent(id) &&
+                (!safeRead || (inLambda && !lambdaCaptureNotEscape)) &&
+                !slotWriteMode)
                 escaped = true;   // fix #3447: a READ never writes the slot
             return;
         }
@@ -65367,6 +65508,16 @@ void Emitter::collectBoxCaptureLocals(
     singleCaptureLocals_.clear();  // #694
     multiCaptureLocals_.clear();   // fix #4240
     assignedCaptureVars_.clear();  // fix #2706
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the captured box-producer
+    // locals whose store releases the displaced box — recomputed with the
+    // other capture facts below (the set is cleared here so a body that has
+    // no captures leaves it empty, and the arm at the end of this function
+    // refills it).
+    capturedBoxReassignLocals_.clear();
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the captured box-producer
+    // locals whose stores precede their captures — recomputed with the other
+    // capture facts below.
+    capturedBoxStoresPrecedeCaptures_.clear();
     returnedCaptureVars_.clear();  // fix #4198
 
     // Candidate box-producer locals (same predicate as collectBoxReleaseEligible).
@@ -65445,6 +65596,12 @@ void Emitter::collectBoxCaptureLocals(
     std::vector<const ast::LambdaExpr*> lambdas;
     collectAllLambdas(body, lambdas);
     std::unordered_map<const void*, int> captureCount;
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the EARLIEST capture
+    // position of each captured local, keyed by its declaration — see the
+    // capture loop below. Paired with `lastBoxWriteOffset` (the LATEST
+    // store position) it decides whether every store precedes every
+    // capture, which is the order the multi-env accounting needs.
+    std::unordered_map<const void*, std::uint32_t> firstBoxCaptureOffset;
     for (const ast::LambdaExpr* lam : lambdas) {
         std::unordered_set<const sema::Symbol*> caps;
         collectCapturedSyms(*lam, caps);
@@ -65468,8 +65625,24 @@ void Emitter::collectBoxCaptureLocals(
         }
         for (const sema::Symbol* s : caps) {
             if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(s)) {
-                if (loc->decl)
+                if (loc->decl) {
                     captureCount[static_cast<const void*>(loc->decl)]++;
+                    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the SOURCE
+                    // POSITION of the EARLIEST capture of this local — the
+                    // order the multi-env accounting needs (a store that
+                    // precedes every capture leaves the captures claiming
+                    // the SAME value, which is what makes their destructor
+                    // releases balance the store's release of the displaced
+                    // one). The parser stamps a span on every expression, so
+                    // the lambda literal's own begin offset is the capture's
+                    // position.
+                    const void* ckey = static_cast<const void*>(loc->decl);
+                    const std::uint32_t coff = lam->span.begin.offset;
+                    auto cit = firstBoxCaptureOffset.find(ckey);
+                    if (cit == firstBoxCaptureOffset.end() ||
+                        coff < cit->second)
+                        firstBoxCaptureOffset[ckey] = coff;
+                }
             } else if (dynamic_cast<const sema::ParameterSymbol*>(s)) {
                 captureCount[static_cast<const void*>(s)]++;
             }
@@ -65512,6 +65685,9 @@ void Emitter::collectBoxCaptureLocals(
     // box-producer candidates whose writes the envdtor's box release cannot
     // account for (`boxWriteUnmanaged`, applied to boxCaptureLocals_ below).
     std::unordered_set<const void*> boxWriteUnmanaged;
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the LATEST store position
+    // of each candidate — see the assignment arm below.
+    std::unordered_map<const void*, std::uint32_t> lastBoxWriteOffset;
     std::function<void(const ast::Stmt*)> scanAssign = [&](const ast::Stmt* s) {
         if (!s) return;
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
@@ -65529,6 +65705,24 @@ void Emitter::collectBoxCaptureLocals(
                             (as->op != ":=" ||
                              boxLocalAssignmentSourceKind(as->value.get()) < 0))
                             boxWriteUnmanaged.insert(key);
+                        // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the
+                        // SOURCE POSITION of the LATEST store of this
+                        // candidate — the other half of the order the
+                        // multi-env accounting needs (every store must
+                        // precede every capture). The parser stamps a span
+                        // on every statement, so the assignment's own begin
+                        // offset is the store's position. A store inside a
+                        // lambda body sits after that lambda's own capture
+                        // (the body is inside the lambda's span), so the
+                        // shape is correctly excluded.
+                        if (loc->decl && candidates.count(key)) {
+                            const std::uint32_t woff =
+                                as->span.begin.offset;
+                            auto wit = lastBoxWriteOffset.find(key);
+                            if (wit == lastBoxWriteOffset.end() ||
+                                woff > wit->second)
+                                lastBoxWriteOffset[key] = woff;
+                        }
                     } else if (dynamic_cast<sema::ParameterSymbol*>(sym)) {
                         assignedCaptureVars_.insert(
                             static_cast<const void*>(sym));
@@ -65599,12 +65793,115 @@ void Emitter::collectBoxCaptureLocals(
     //     the releases on the final one).
     // Every other written candidate is left out: its content is not released
     // by the envdtor (a leak, never a second release).
+    //
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the MULTI-ENV exclusion is
+    // narrowed to the shape that actually desynchronizes. With two or more
+    // envs the per-capture retains land on the value present AT THE CAPTURE
+    // while the destructors release the value the cell holds LAST — so the
+    // two pair up only while NOTHING is written between the captures. When
+    // every store PRECEDES every capture, every env claimed the SAME value
+    // (the one the last store left behind) and that value is still the cell's
+    // content at every destructor, so the accounting is exact: the store's
+    // release gives back the value it displaced (which no env ever claimed,
+    // the captures coming later) and the N destructors release the final
+    // value N times against the producer's +1 and the N-1 per-capture
+    // retains (#672 / #802).
+    capturedBoxStoresPrecedeCaptures_.clear();
+    for (const auto& [d, woff] : lastBoxWriteOffset) {
+        auto it = firstBoxCaptureOffset.find(d);
+        if (it == firstBoxCaptureOffset.end()) continue;
+        if (woff < it->second) capturedBoxStoresPrecedeCaptures_.insert(d);
+    }
     for (const void* d : candidates) {
         const bool written = assignedCaptureVars_.count(d) ||
                              overwrittenByArg.count(d);
+        const bool multiDesync =
+            multiCaptureLocals_.count(d) &&
+            !capturedBoxStoresPrecedeCaptures_.count(d);
         if (written && (boxWriteUnmanaged.count(d) || overwrittenByArg.count(d) ||
-                        multiCaptureLocals_.count(d)))
+                        multiDesync))
             boxCaptureLocals_.erase(d);
+    }
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the captured box-producer
+    // locals whose `:=` store must RELEASE the box the store displaces.
+    //
+    // The envdtor releases the CELL's FINAL content (#672 / #802), so the
+    // value the variable holds BETWEEN two stores is owned by nobody: the
+    // store that replaces it must give the reference back (§28.7's
+    // drop-on-overwrite, §28.9's runtime management of a §8.6 box). Without
+    // it the displaced box leaks, 24 B per store — the issue's repro.
+    //
+    // The release is emitted only where it is provably safe:
+    //   * the cell's holders and the stores agree on WHICH value each
+    //     release names. With ONE env the envdtor's release of the final
+    //     content and the store's release of the displaced one are a matched
+    //     pair: the store DISCHARGES the env's claim on the value it
+    //     replaces, and the envdtor claims the one the store left behind.
+    //     With SEVERAL envs the per-capture retains land on the value present
+    //     AT THE CAPTURE while the destructors release the value the cell
+    //     holds LAST, so the two pair up only while every store PRECEDES
+    //     every capture (`capturedBoxStoresPrecedeCaptures_`) — then every
+    //     env claimed the same value, the store released the value no env
+    //     had claimed, and the N destructors release the final value N
+    //     times against the producer's +1 and the N-1 per-capture retains.
+    //     Any other multi-env shape is left out (a leak, never a second
+    //     release).
+    //   * every write is a plain `:=` whose source is a FRESH box or
+    //     DEFINITELY not a box (`boxWriteUnmanaged` is empty), so the value
+    //     the store displaces is either the producer's own box or not a box
+    //     at all. A source of UNKNOWN provenance may be a box the variable
+    //     only borrows, and releasing it would free somebody else's box.
+    //   * the variable is never an `out` / `ref` recipient: a callee's write
+    //     is a write the walk cannot classify.
+    //   * the CAPTURE-IGNORING escape walk finds no other use of the
+    //     variable that FORWARDS the box (`var q: Object := o;`, a call
+    //     argument, a return). The capture itself is not such a use: the
+    //     closure holds the CELL, and the store replaces the cell's content,
+    //     so the env never holds a reference to the displaced box.
+    capturedBoxReassignLocals_.clear();
+    for (const void* d : candidates) {
+        if (!boxCaptureLocals_.count(d)) continue;         // the env claims it
+        // fix #10160: several envs are admitted only when every store
+        // precedes every capture (the order the accounting needs — see the
+        // comment above).
+        if (multiCaptureLocals_.count(d) &&
+            !capturedBoxStoresPrecedeCaptures_.count(d))
+            continue;
+        if (!assignedCaptureVars_.count(d)) continue;        // it is WRITTEN
+        if (boxWriteUnmanaged.count(d)) continue;            // unknown source
+        if (overwrittenByArg.count(d)) continue;             // out/ref recipient
+        BoxEscapeWalker w{
+            ctx_, d,
+            [this](const ast::Expr* value) {
+                return boxLocalAssignmentSourceKind(value);
+            },
+            [this](const ast::Expr* r) {       // fix #3447
+                return knownBoxReceiverShape(r, /*allowPureBinding=*/true);
+            }};
+        w.methodRefRetainsBox =                  // fix #6057
+            [this](const ast::MemberAccessExpr* m) {
+                return methodRefRetainsBoxReceiver(*m,
+                                                   /*allowPureBinding=*/true);
+            };
+        w.isSynthesizedEqualsCallee =            // fix #5068
+            [this](const sema::MethodSymbol* ms, const ast::Expr* r) {
+                const sema::TypeRef* rt = r ? ctx_.exprType(*r) : nullptr;
+                return rt && rt->kind == sema::TypeRef::Kind::Named &&
+                       isSynthesizedIEquatableEquals(ms, rt->declaration);
+            };
+        // fix #10160: the capture is not an alias of the box (the closure
+        // holds the cell), so the walk must not count the env's own
+        // non-forwarding read of the cell as an escape.
+        w.lambdaCaptureNotEscape = true;
+        for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
+        if (w.escaped) continue;
+        // A sidecar alloca cannot survive an async/iterator suspension, and
+        // the state-machine analysis's suspend-live verdict is the same one
+        // collectBoxReleaseEligible declines on (the leak direction).
+        if (w.sawManagedAssignment && smLocalFields_.count(
+                static_cast<const ast::Node*>(d)))
+            continue;
+        capturedBoxReassignLocals_.insert(d);
     }
     std::function<void(const ast::Stmt*)> scanOverwritable =
         [&](const ast::Stmt* s) {

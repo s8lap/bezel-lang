@@ -21750,6 +21750,9 @@ private:
               singleCaptureLocals_(e.singleCaptureLocals_),
               multiCaptureLocals_(e.multiCaptureLocals_),  // fix #4240
               assignedCaptureVars_(e.assignedCaptureVars_),
+              capturedBoxReassignLocals_(e.capturedBoxReassignLocals_),  // fix #10160
+              capturedBoxStoresPrecedeCaptures_(
+                  e.capturedBoxStoresPrecedeCaptures_),  // fix #10160
               returnedCaptureVars_(e.returnedCaptureVars_),  // fix #4198
               definitelyEscapingLambdas_(e.definitelyEscapingLambdas_),
               boxCaptureLocalsFn_(e.boxCaptureLocalsFn_),
@@ -21774,6 +21777,10 @@ private:
             e_.singleCaptureLocals_ = std::move(singleCaptureLocals_);
             e_.multiCaptureLocals_ = std::move(multiCaptureLocals_);  // fix #4240
             e_.assignedCaptureVars_ = std::move(assignedCaptureVars_);
+            e_.capturedBoxReassignLocals_ =
+                std::move(capturedBoxReassignLocals_);  // fix #10160
+            e_.capturedBoxStoresPrecedeCaptures_ =
+                std::move(capturedBoxStoresPrecedeCaptures_);  // fix #10160
             e_.returnedCaptureVars_ =
                 std::move(returnedCaptureVars_);  // fix #4198
             e_.definitelyEscapingLambdas_ =
@@ -21816,6 +21823,15 @@ private:
         std::unordered_set<const void*> singleCaptureLocals_;
         std::unordered_set<const void*> multiCaptureLocals_;  // fix #4240
         std::unordered_set<const void*> assignedCaptureVars_;
+        // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the captured box-producer
+        // locals whose store releases the displaced box. Travels with the
+        // family above (it is computed by the same collectBoxCaptureLocals
+        // pass and read by the same capture/store sites).
+        std::unordered_set<const void*> capturedBoxReassignLocals_;
+        // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the captured
+        // box-producer locals whose stores precede their captures (the order
+        // the multi-env accounting needs). Travels with the family above.
+        std::unordered_set<const void*> capturedBoxStoresPrecedeCaptures_;
         std::unordered_set<const void*> returnedCaptureVars_;  // fix #4198
         std::unordered_set<const void*> definitelyEscapingLambdas_;
         llvm::Function* boxCaptureLocalsFn_;
@@ -25941,6 +25957,35 @@ private:
                                           llvm::Value* newVal,
                                           const ast::Expr* valueExpr);
 
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the captured-cell twin of
+    // the #2960 drop-on-overwrite. A `:=` store into a CAPTURED box-producer
+    // `Object?` local replaces the value the shared cell holds, and the
+    // reference that value carried is given back HERE — the envdtor's release
+    // (which releases the cell's FINAL content) takes the place of the
+    // displaced one, so the two are a matched pair and each box is released
+    // exactly once.
+    //
+    // The helper takes the cell (or, before the capture site, the local's own
+    // slot — `lvalueAddr`'s `boxedStorage` yields whichever is current), loads
+    // the displaced value and releases it ONLY when it IS a §8.6 box (the
+    // run-time discriminator `emitObjectSlotBoxOp`, so a class instance, a
+    // string or null in the cell is left alone). The new value needs no
+    // retain: the qualification (every write's source is a fresh box or
+    // definitely not a box) means the cell's content is always owned.
+    //
+    // Works both in the enclosing function's body and inside the capturing
+    // lambda's own body (a store into the captured local from the closure),
+    // which is why the fact is published under the captured SYMBOL
+    // (`capturedBoxReassignSyms_`) as well as under the declaration
+    // (`capturedBoxReassignLocals_`).
+    //
+    // The helper DISCHARGES the displaced value only; the assignment's own
+    // store is not taken over.
+    void lowerCapturedBoxLocalReassign(const ast::Expr& target,
+                                       llvm::Value* addr,
+                                       llvm::Type* elemTy,
+                                       llvm::Value* newVal);
+
     // #422 / §27.5 / §28.9: the set of `var` closure (function-typed) LocalDecl
     // nodes PROVABLY eligible for scope-end bz_closure_release — initialized
     // once by a codegen-internal +1 producer (a lambda expression or a method
@@ -26723,6 +26768,59 @@ private:
     // to suppress BOTH the retain and the envdtor release for such a cell —
     // a bounded leak instead of an over-release.
     std::unordered_set<const void*> assignedCaptureVars_;
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): LOCAL DECL NODES whose
+    // `:=` store must RELEASE the §8.6 box the store displaces.
+    //
+    // A captured box-producer local's scope-end release is suppressed (the
+    // capture is an escape), and the capturing env's envdtor releases the
+    // CELL's FINAL content instead. So the value the variable holds BETWEEN
+    // two stores is owned by nobody: the store that replaces it must give the
+    // reference back (§28.7's drop-on-overwrite, §28.9's runtime management).
+    // Without it the displaced box leaks, 24 B per store (the issue's repro).
+    //
+    // The set holds only locals for which the release is provably safe:
+    //   * the local is a +1 box producer and is captured by EXACTLY ONE env
+    //     (so the envdtor's release of the final content and the store's
+    //     release of the displaced one are a matched pair);
+    //   * every write is a plain `:=` whose source is a FRESH box or
+    //     DEFINITELY NOT a box (boxLocalAssignmentSourceKind >= 0) — an
+    //     unknown-provenance source may be a box the local only BORROWS;
+    //   * the local is never an `out`/`ref` recipient (a callee's write is
+    //     not classifiable);
+    //   * the capture-ignoring escape walk (BoxEscapeWalker's
+    //     `lambdaCaptureNotEscape` mode) finds NO other use of the local
+    //     that forwards the box — so no other holder has a reference to it.
+    //
+    // Computed by collectBoxCaptureLocals (which owns the capture facts);
+    // consulted by lowerCapturedBoxLocalReassign at the store site.
+    std::unordered_set<const void*> capturedBoxReassignLocals_;
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the CAPTURE SYMBOLS whose
+    // capturing lambda's BODY may store into the captured local. The body of
+    // a lambda is a separate FUNCTION, so the decl-keyed set above (which
+    // belongs to the ENCLOSING function's analysis) is not readable there;
+    // the capture site publishes the fact under the captured symbol instead.
+    // INSERT-ONLY and keyed by the symbol, so it survives the per-lambda
+    // re-scan of the capture-reclaim family (which clears the decl-keyed
+    // sets) and cannot collide across functions.
+    std::unordered_set<const sema::Symbol*> capturedBoxReassignSyms_;
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the captured box-producer
+    // locals EVERY one of whose stores PRECEDES every one of whose captures.
+    //
+    // The order is what makes the accounting add up. A store that displaces
+    // the cell's content gives the displaced value's reference back; the
+    // capturing env's destructor gives back the FINAL content's. With ONE env
+    // the two are a matched pair whatever the order is. With SEVERAL envs the
+    // per-capture retains land on the value present AT THE CAPTURE while the
+    // destructors release the value the cell holds LAST, so the pair only
+    // matches when nothing is written between the captures — that is, when
+    // every store precedes every capture.
+    //
+    // The order is read from the SOURCE POSITIONS (the parser stamps a span
+    // on every statement and every expression), which is the only order the
+    // AST records: a write inside a lambda body sits after that lambda's own
+    // capture, so the shape is excluded — correctly, since the body runs
+    // after the capture.
+    std::unordered_set<const void*> capturedBoxStoresPrecedeCaptures_;
     // fix #9736 (§27.5 / §28.9, v0.360): LambdaExpr nodes whose closure can
     // be RELEASED while the frame still runs, by an overwrite of its holder:
     // the right-hand side of an assignment (`w := lambda …`, `h.F := lambda
