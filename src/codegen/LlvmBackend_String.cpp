@@ -5159,6 +5159,42 @@ llvm::Value* Emitter::emitValueHashCode(llvm::Value* val,
         return builder_.CreateCall(helper->getFunctionType(), helper,
                                    {spill});
     }
+    // fix #10168 (stdlib §4.8 / §4.20, spec §9.1 / §8.3 / §9.3, v0.361): the
+    // builtin `DictionaryEntry<K, V>` is a POSITIONAL RECORD (stdlib §4.8:
+    // `public record DictionaryEntry<K, V>(Key: K, Value: V);`), so §8.3's
+    // positional-record row hashes it over BOTH positional fields, in
+    // declaration order, with an ORDER-SENSITIVE combiner ("the combining
+    // function **must be order-sensitive**").
+    //
+    // The type carries NO TypeSymbol (isDictEntryRecordTy's comment), so the
+    // record arm above never sees it and the shape-driven fold at the end of
+    // this function folded its components with NO declared type — which, for a
+    // `string` component, happened to hash by CONTENT (the "a pointer with no
+    // declared type is a string" fallback) while the EQUALITY half compared
+    // that same component by POINTER: a hash/equality disagreement (§8.3: "if
+    // `a.Equals(b)` then `a.GetHashCode() = b.GetHashCode()`"), and the
+    // visible effect issue #10168 is about — a
+    // `Dictionary<DictionaryEntry<string, int>, V>` KEY (and a
+    // `Counter<DictionaryEntry<string, int>>` KEY) was found only when the
+    // probe carried the very same string OBJECT.
+    //
+    // The fold is the record fold `emitRecordHashCode` performs — seed 17,
+    // `h = h * 31 + memberHash` per field — over the two components' DECLARED
+    // types, so the entry hashes exactly as the equivalent user
+    // `record R(S: string, N: int)` does. (For the `DictionaryEntry<string,
+    // int>` shape the values are UNCHANGED by this arm: the shape-driven fold
+    // already hashed the `Key` by content and the `Value` by its bits — so
+    // only the equality half moves, and no stored hash needs re-deriving.)
+    if (isDictEntryRecordTy(fieldTy) && val->getType()->isStructTy()) {
+        llvm::Value* kh = emitValueHashCode(
+            builder_.CreateExtractValue(val, {0}, "de.k.h"), fieldTy->genericArgs[0]);
+        llvm::Value* vh = emitValueHashCode(
+            builder_.CreateExtractValue(val, {1}, "de.v.h"), fieldTy->genericArgs[1]);
+        llvm::Value* h = builder_.getInt32(17);   // non-zero seed
+        h = builder_.CreateAdd(builder_.CreateMul(h, builder_.getInt32(31)), kh);
+        h = builder_.CreateAdd(builder_.CreateMul(h, builder_.getInt32(31)), vh);
+        return h;
+    }
     bool isString = fieldTy && fieldTy->kind == K::Primitive &&
                     fieldTy->primitive == sema::PrimitiveType::String;
     if (isString || (!fieldTy && val->getType()->isPointerTy())) {

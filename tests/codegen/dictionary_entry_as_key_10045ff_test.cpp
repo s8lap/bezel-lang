@@ -104,10 +104,12 @@ BEZEL_TEST(dictionary_entry_as_key_10045ff,
 // ── A DICTIONARY KEYED BY ENTRIES ──────────────────────────────────────────
 // stdlib §4.8's own `Contains(key: K)` / `Remove(key: K)` at
 // `K = DictionaryEntry<int, int>`, and spec §17.5's `e in k`. (The key is
-// an `int`/`int` entry on purpose: a `DictionaryEntry<string, …>` KEY is
-// hashed by its raw bytes — a separate, pre-existing defect that answers
-// `False` under ASan for ANY probe spelling, `ContainsKey` included — and
-// this row pins the codegen refusal, not that.)
+// an `int`/`int` entry on purpose: the `DictionaryEntry<string, …>` KEY
+// shape is pinned by #10168's own row
+// (tests/codegen/dictionary_entry_key_hash_10168_test.cpp) — before #10168
+// the built-in entry's key compared by POINTER, so it answered `False` under
+// ASan for ANY probe spelling, `ContainsKey` included. This row pins the
+// codegen refusal, not that.)
 BEZEL_TEST(dictionary_entry_as_key_10045ff,
            dictionary_keyed_by_entries_contains_remove_in_stdlib_4_8) {
     expectRuns(

@@ -8549,6 +8549,48 @@ private:
     // §7.2), so the out-of-range answer is distinguishable from the entry and
     // the two spellings agree on one layout.
     bool isNullableDictEntryTy(const sema::TypeRef* rt);
+    // fix #10168 (stdlib §4.8 / §4.20, spec §9.1 / §8.3 / §9.3, v0.361): is rt
+    // the builtin `DictionaryEntry<K, V>` — the POSITIONAL RECORD stdlib §4.8
+    // declares (`public record DictionaryEntry<K, V>(Key: K, Value: V);`)?
+    //
+    // stdlib §4.8's declaration is a RECORD, so §9.1 gives it value equality
+    // over its two positional fields ("Value equality (`=`, `<>`) based on all
+    // positional fields"), §8.3's positional-record row gives it "Field-by-
+    // field value equality" and a hash "of all positional fields", and §9.3's
+    // admissible-component list admits a `string` component — so the `Key` of
+    // a `DictionaryEntry<string, V>` compares by §4.6's CONTENT, exactly as
+    // the `S` of a user `record R(S: string, N: int)` does.
+    //
+    // BUT the type is a COMPILER BUILTIN: neither spelling of its TypeRef
+    // carries a `TypeSymbol` (the synthetic element type sema builds carries
+    // only an `importedName`; the WRITTEN annotation resolves through
+    // `builtinTypeArity` with NO TypeSymbol either — the same gap
+    // `isNullableDictEntryTy` above documents), so `recordTypeOfRef` /
+    // `hashKeyRecordOfRef` — which ask for `rt->declaration` — decline it, and
+    // the codegen's record-equality machinery (which drives each member's
+    // comparison off the member's DECLARED type) never sees it.
+    //
+    // MEASURED on r30-c1 (fed208fe3), for the issue #10168 repro
+    // (`Dictionary<DictionaryEntry<string, int>, V>` and
+    // `Counter<DictionaryEntry<string, int>>`): the entry's two components
+    // fell to the shape-driven fallback, which compared the `Key` (a `string`)
+    // by POINTER while the hash half folded the same component by CONTENT — a
+    // hash/equality disagreement (§8.3: "if `a.Equals(b)` then
+    // `a.GetHashCode() = b.GetHashCode()`"). The entry was found only when the
+    // probe carried the very same string OBJECT: a probe built from a
+    // different string object with equal content answered `False` in the
+    // plain build too, and under ASan — where the allocator does not hand the
+    // freed probe's address back — EVERY probe answered `False`.
+    //
+    // The predicate is the ONE read of that shape, so the equality half
+    // (`emitValueEquality`) and the hash half (`emitValueHashCode`) cannot
+    // drift apart — the defect they shared.
+    //
+    // NOT the nullable form: `DictionaryEntry<K, V>?` lowers to the tagged
+    // `{i8 hasValue; {K, V}}` struct (fix #8232), whose field 0 is the null
+    // tag and not the `Key` — so the nullable spelling is declined here and
+    // handled by the nullable-value arm instead.
+    bool isDictEntryRecordTy(const sema::TypeRef* rt);
     // fix #2447 / §35.9 / §7.2: is rt a NULLABLE CHOICE (a nullable Named
     // TypeRef whose declaration is a choice)? "`C?` is the ordinary
     // nullable value type (§7.2)" (§35.9, "Nullable `C?`") — a choice's

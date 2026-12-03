@@ -1070,6 +1070,26 @@ bool Emitter::isNullableDictEntryTy(const sema::TypeRef* rt) {
     return rt->genericArgs[0] != nullptr && rt->genericArgs[1] != nullptr;
 }
 
+// fix #10168 (stdlib §4.8 / §4.20, spec §9.1 / §8.3 / §9.3, v0.361): the
+// builtin `DictionaryEntry<K, V>` — stdlib §4.8's POSITIONAL RECORD
+// (`public record DictionaryEntry<K, V>(Key: K, Value: V);`) — as a
+// NON-NULLABLE value. See the declaration comment in LlvmBackend_impl.hpp for
+// the full rationale (the builtin has no TypeSymbol, so the record-equality
+// machinery never saw it and the entry's `Key` compared by POINTER).
+//
+// The shape test is the one `isNullableDictEntryTy` above uses — the
+// declaration-less Named TypeRef whose head is "DictionaryEntry" — minus the
+// nullable spelling (whose LLVM layout is the tagged `{i8 hasValue; {K, V}}`
+// struct, NOT the bare `{K, V}` this predicate's components describe).
+bool Emitter::isDictEntryRecordTy(const sema::TypeRef* rt) {
+    if (!rt || rt->nullable) return false;
+    if (rt->kind != sema::TypeRef::Kind::Named) return false;
+    if (rt->declaration) return false;
+    if (rt->headName() != "DictionaryEntry") return false;
+    if (rt->genericArgs.size() < 2) return false;
+    return rt->genericArgs[0] != nullptr && rt->genericArgs[1] != nullptr;
+}
+
 
 // fix #2447 / §35.9 / §7.2: a NULLABLE CHOICE (a nullable Named TypeRef
 // whose declaration is a choice) is a value type that lacked a null
@@ -11651,6 +11671,42 @@ llvm::Value* Emitter::emitValueEquality(llvm::Value* l, llvm::Value* r,
         // using `instTy->genericArgs`, bypassing the empty outer substitution.
         RecordSubstGuard fieldSubst(this, fieldTy);
         return emitChoiceEquality(l, r, fieldTy->declaration, fieldTy);
+    }
+    // fix #10168 (stdlib §4.8 / §4.20, spec §9.1 / §8.3 / §9.3, v0.361): the
+    // builtin `DictionaryEntry<K, V>` is a POSITIONAL RECORD (stdlib §4.8:
+    // `public record DictionaryEntry<K, V>(Key: K, Value: V);`), so §9.1's
+    // "value equality based on all positional fields" and §8.3's
+    // "field-by-field value equality" compare its two components — the `Key`
+    // by §4.6's CONTENT when it is a `string`.
+    //
+    // The type carries NO TypeSymbol (isDictEntryRecordTy's comment), so the
+    // record arms above never see it and the shape-driven fallback below
+    // compared its components by LLVM SHAPE: the `Key` (a `string`) by
+    // POINTER. That is the defect issue #10168 is about: a
+    // `Dictionary<DictionaryEntry<string, int>, V>` KEY (and a
+    // `Counter<DictionaryEntry<string, int>>` KEY) was found only when the
+    // probe carried the very same string OBJECT — and under ASan, where the
+    // allocator does not hand the freed probe's address back, NO probe was
+    // found at all.
+    //
+    // The comparison is driven by the two components' DECLARED types — the
+    // same per-member dispatch `emitStructEquality` performs for a user
+    // record (issue #462's `recordMemberTypeResolved`) — so the entry
+    // compares exactly as the equivalent user `record R(S: string, N: int)`
+    // does. The `Key`/`Value` order is the record's declaration order
+    // (§9.1), which is also the `{K, V}` layout order `lowerTypeRef` gives
+    // the entry.
+    if (isDictEntryRecordTy(fieldTy) && l->getType()->isStructTy() &&
+        r->getType()->isStructTy()) {
+        llvm::Value* lk = builder_.CreateExtractValue(l, {0}, "de.k.l");
+        llvm::Value* rk = builder_.CreateExtractValue(r, {0}, "de.k.r");
+        llvm::Value* lv = builder_.CreateExtractValue(l, {1}, "de.v.l");
+        llvm::Value* rv = builder_.CreateExtractValue(r, {1}, "de.v.r");
+        llvm::Value* keyEq =
+            emitValueEquality(lk, rk, fieldTy->genericArgs[0]);
+        llvm::Value* valEq =
+            emitValueEquality(lv, rv, fieldTy->genericArgs[1]);
+        return builder_.CreateAnd(keyEq, valEq);
     }
     // Fallback by LLVM shape (covers null fieldTy and primitives/enums/refs).
     // Nested structs recurse; floats use FCmp; everything else (integers,
