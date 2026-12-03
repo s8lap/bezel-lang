@@ -25970,6 +25970,74 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         }
                     }
 
+                    // fix #10210 (stdlib §6.8 / spec §30.14, v0.361): the
+                    // METHOD-REFERENCE entry is the twin shape #10205 fixed
+                    // for the LAMBDA entry, and it binds no row either when
+                    // its arity does not match the number of spawn arguments.
+                    // The Spawn rows take the entry's PARAMETERS as SEPARATE
+                    // arguments — the row `Spawn(entry: () -> ())` binds a
+                    // ZERO-parameter entry, the row
+                    // `Spawn<A>(entry: (A) -> (), arg: A)` binds a
+                    // ONE-parameter entry AND a matching `arg` — so a
+                    // method reference with an arity no row matches fits no
+                    // row at all. The static-method ADAPTER (codegen) is not
+                    // the lambda adapter, so the failure mode differs: the
+                    // adapter calls the entry method with the spawn's
+                    // argument slots, which the sender never filled — a
+                    // NULL argument the spawned domain dereferences
+                    // (SIGSEGV), or, with more spawn arguments than the
+                    // entry's parameters, the packed-argument ARRAY read as
+                    // the parameter value (garbage), or, with fewer, the
+                    // argument silently dropped. The entry's arity must
+                    // therefore equal the number of spawn arguments (spec
+                    // §30.14's "Data enters the new domain only through the
+                    // explicit `arg` parameters").
+                    //
+                    // The entry's ARITY is the parameter count of the
+                    // entry's own function type (§27.6's method-reference
+                    // formation): the method's DECLARED parameters, plus the
+                    // receiver for an UNBOUND extension reference (§27.6 /
+                    // #1306 — "the resulting function has the receiver as its
+                    // first parameter"). A DEFAULTED parameter is still a
+                    // parameter slot: the default is materialized by the
+                    // CALLER, and the spawn adapter is not a caller — it
+                    // fills the slots positionally — so a defaulted
+                    // parameter is admitted only with its own `arg`.
+                    if (entryExpr &&
+                        !dynamic_cast<const ast::LambdaExpr*>(entryExpr)) {
+                        if (const auto* entryMs = dynamic_cast<const MethodSymbol*>(
+                                ctx_.exprSymbol(*entryExpr))) {
+                            std::size_t entryArity =
+                                sema::formalParamCount(*entryMs);
+                            if (entryMs->extensionDecl) {
+                                // an EXTENSION method reference: the UNBOUND
+                                // form takes the receiver as its first
+                                // parameter; the BOUND form captures it.
+                                const auto* entryMa =
+                                    dynamic_cast<const ast::MemberAccessExpr*>(
+                                        entryExpr);
+                                if (entryMa && extensionRefIsUnbound(*entryMa))
+                                    ++entryArity;
+                            }
+                            const std::size_t spawnArgCount =
+                                ce.args.size() - 1;
+                            if (entryArity != spawnArgCount) {
+                                ctx_.diagnostics().report(
+                                    Severity::Error, entryExpr->span.begin,
+                                    "Domain.Spawn entry method reference takes " +
+                                        std::to_string(entryArity) +
+                                        " parameter(s) but the call passes " +
+                                        std::to_string(spawnArgCount) +
+                                        " spawn argument(s): every Domain.Spawn "
+                                        "row binds the entry's parameters as "
+                                        "separate arguments — pass a matching "
+                                        "`arg` for each entry parameter, or "
+                                        "declare the entry with no parameters "
+                                        "(stdlib \xC2\xA7""6.8, \xC2\xA7""30.14)");
+                            }
+                        }
+                    }
+
                     // Check 2: per-argument sendability (args 1..N match params).
                     // For a static method reference, the entry's params come from the
                     // method symbol. For a lambda, from the lambda type.
