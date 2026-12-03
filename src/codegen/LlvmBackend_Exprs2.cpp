@@ -15264,6 +15264,86 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 const std::vector<llvm::Value*> ctorStringPins =
                     emitBorrowedStringArgPins(args, &ctorArgExprsAligned,
                                               cs->params, /*argOffset=*/1);
+                // fix #9992 (§28.3 *Exception-path discharge* / §28.9, v0.361):
+                // the EXCEPTION-edge twin of the #429 constructor-argument
+                // producer release below (the call arm's twin is in
+                // LlvmBackend_Calls2.cpp's lowerCallDispatch — the two arms
+                // mirror each other, as they have since #429).
+                //
+                // WHAT LEAKS. A +1 string producer passed DIRECTLY as a
+                // constructor argument (`new Program("q" + i.ToString())`)
+                // holds an independent rc=1 reference that the CALLER owns;
+                // the #429 release below drops it after the ctor body runs —
+                // on the NORMAL edge only. A constructor whose BODY throws
+                // therefore stranded one string per construction: MEASURED on
+                // r30-c1 (issue #9992's family), `new Program("q" +
+                // i.ToString())` in a 200-iteration try/catch loop printed
+                // `200` and leaked "SUMMARY: AddressSanitizer: 7290 byte(s)
+                // leaked in 400 allocation(s)" — the producer's 32-byte header
+                // plus its data buffer, once per iteration. The NON-throwing
+                // twin is clean (the #429 release fires there), so this is the
+                // throw edge alone.
+                //
+                // §28.3's *Exception-path discharge* is the rule that leak
+                // violates ("Exceptions therefore do not produce leaks"), and
+                // §28.9's runtime-managed tier is the tier the value belongs
+                // to.
+                //
+                // THE SHAPE OF THE FIX — the twin the string PIN already has
+                // in this arm (fix-forward #5262-ff's
+                // `stringPinArgUnwindCleanup`): the release SET is computed
+                // ONCE, BEFORE the body runs, and an unwind cleanup block
+                // drops the SAME values on the propagating edge. The
+                // normal-edge release below then iterates that very vector,
+                // so the two edges drop exactly the same values, each exactly
+                // once.
+                //
+                // EXACTLY-ONCE. The cleanup block's only predecessors are the
+                // unwind edges emitted while it is installed (the call arm's
+                // `emitNewPendingCheck` edge, the inline arm's
+                // `inlineCtorBody` edges); each of them branches away from
+                // the construction for good and never rejoins the
+                // normal-edge continuation, so the producer's reference is
+                // dropped on the unwind edge OR after the body on the normal
+                // edge, never both.
+                std::vector<llvm::Value*> ctorProducerTemps;
+                if (!diverged_) {
+                    for (std::size_t ai = 1;
+                         ai < args.size() && ai < ctorArgExprs.size() + 1; ++ai) {
+                        if (!ctorArgExprs[ai - 1] ||
+                            !isPlusOneStringProducer(ctorArgExprs[ai - 1]))
+                            continue;
+                        // fix #8307 (§28.9 / §8.6, v0.357): the same gate the
+                        // normal-edge release below applies — a field store of
+                        // an `Object`/interface formal does NOT retain, so the
+                        // producer is left with the constructor unless it
+                        // provably does not keep the formal.
+                        if (formalIsObjectOrInterface(cs, ai - 1) &&
+                            !objectFormalArgNonEscaping(cs, ai - 1))
+                            continue;
+                        ctorProducerTemps.push_back(args[ai]);
+                    }
+                }
+                // The cleanup block: the producer's own reference, dropped on
+                // the propagating edge, then the enclosing unwind (the pin
+                // cleanup, the closure cleanup, or the catch/propagate
+                // boundary — whatever `unwindTarget_` names at the install
+                // point). `unwindBB()` is captured BEFORE the block is
+                // installed, so the chain never loops.
+                const auto makeCtorProducerUnwindCleanup =
+                    [&](const std::vector<llvm::Value*>& temps)
+                        -> llvm::BasicBlock* {
+                        auto* savedInsert = builder_.GetInsertBlock();
+                        llvm::BasicBlock* enclosingUnwind = unwindBB();
+                        auto* cleanupBB = llvm::BasicBlock::Create(
+                            llvm_, "ctorargtmp.throw.cleanup", currentFn_);
+                        builder_.SetInsertPoint(cleanupBB);
+                        for (llvm::Value* t : temps)
+                            emitStringRelease(t);  // null-safe (§28.9)
+                        builder_.CreateBr(enclosingUnwind);
+                        if (savedInsert) builder_.SetInsertPoint(savedInsert);
+                        return cleanupBB;
+                    };
 
                 if (!typesMismatch && !needsInlineForLayout) {
                     // fix #2305: install the unwind-edge cleanup so a
@@ -15294,6 +15374,17 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // catch/propagate target and not to the closure block.
                     if (!ctorStringPins.empty())
                         unwindTarget_ = stringPinArgUnwindCleanup(ctorStringPins);
+                    // fix #9992 (§28.3 *Exception-path discharge* / §28.9,
+                    // v0.361): the producer's OWN reference, dropped on the
+                    // propagating edge. Installed ON TOP of the pin cleanup
+                    // above, so the order on a propagating edge is: the
+                    // producer's own reference, then the pins, then the
+                    // enclosing catch/propagate boundary — the same order the
+                    // method-call arm uses (LlvmBackend_Calls2.cpp's
+                    // `argtmp.throw.cleanup`).
+                    if (!ctorProducerTemps.empty())
+                        unwindTarget_ =
+                            makeCtorProducerUnwindCleanup(ctorProducerTemps);
                     // §22.9 / §28.3 (FINDING [4]): the called ctor disposed its
                     // assigned owned fields + base subobject on its own unwind
                     // path (without freeing `this`); reclaim the instance block
@@ -15473,6 +15564,17 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     llvm::BasicBlock* savedInlinePinUnwind = unwindTarget_;
                     if (!ctorStringPins.empty())
                         unwindTarget_ = stringPinArgUnwindCleanup(ctorStringPins);
+                    // fix #9992 (§28.3 *Exception-path discharge* / §28.9,
+                    // v0.361): the same producer cleanup as the call arm
+                    // above. `inlineCtorBody` captures `unwindBB()` for its
+                    // own §22.9 instance-cleanup block AFTER the leading
+                    // chain call, so BOTH the chain call's throw edge and the
+                    // body's throw edge reach this cleanup first — the
+                    // producer's reference is dropped before the instance
+                    // block is reclaimed, and before the pins are dropped.
+                    if (!ctorProducerTemps.empty())
+                        unwindTarget_ =
+                            makeCtorProducerUnwindCleanup(ctorProducerTemps);
                     inlineCtorBody(cs, obj);
                     unwindTarget_ = savedInlinePinUnwind;
                     unwindTarget_ = savedUnwindTarget;
@@ -15549,22 +15651,18 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // runs. Constructor params are borrows; field-store of a param
                 // retains independently (rc→2) so our release (rc→1) is safe.
                 // args[0]=obj; args[1..n]=ctor params; ctorArgExprs is parallel.
+                //
+                // fix #9992 (§28.3 *Exception-path discharge* / §28.9, v0.361):
+                // the release SET was computed ONCE, BEFORE the ctor body ran
+                // (`ctorProducerTemps` above), so the NORMAL edge drops
+                // exactly the values the THROW edge drops — each exactly
+                // once. #429's own predicate (`isPlusOneStringProducer`) and
+                // #8307's `Object`-formal gate are UNCHANGED; only the
+                // DECISION moved earlier (before the body), which is what
+                // lets the throw edge drop the same set.
                 if (!diverged_) {
-                    for (std::size_t ai = 1;
-                         ai < args.size() && ai < ctorArgExprs.size() + 1; ++ai) {
-                        if (!ctorArgExprs[ai - 1] ||
-                            !isPlusOneStringProducer(ctorArgExprs[ai - 1]))
-                            continue;
-                        // fix #8307 (§28.9 / §8.6, v0.357): a field store of
-                        // an `Object`/interface formal does NOT retain (its
-                        // source type is `Object`), so the producer is left
-                        // with the constructor unless it provably does not
-                        // keep the formal — see objectFormalArgNonEscaping.
-                        if (formalIsObjectOrInterface(cs, ai - 1) &&
-                            !objectFormalArgNonEscaping(cs, ai - 1))
-                            continue;
-                        emitStringRelease(args[ai]);
-                    }
+                    for (llvm::Value* t : ctorProducerTemps)
+                        emitStringRelease(t);
                     // fix-forward #9112: the closure twin of the string loop
                     // above (see the helper's comment).
                     emitTypeParamClosureCtorArgReleases(*cd, cs->parent, args,

@@ -6996,8 +6996,16 @@ private:
     // field twice, lowerStringFieldStore's release-old of the second store
     // drops the SOLE reference and the parameter dangles. Retain every
     // admissible argument now; the caller releases the returned vector on the
-    // normal-return edge (an unwind leaks the +1 — the safe direction, the
-    // same one the #429 producer release takes).
+    // normal-return edge AND on the exception-unwind edge — fix #5262-ff
+    // (§4.6 / §28.3 "Exception-path discharge" / §28.9, v0.313) installed
+    // `stringPinArgUnwindCleanup` for the unwind edge, and fix #9992
+    // (§28.3 *Exception-path discharge* / §28.9, v0.361) gave the #429
+    // PRODUCER release its own unwind twin (`argtmp.throw.cleanup` in the
+    // method-call arm, `ctorargtmp.throw.cleanup` in the constructor arm). The
+    // parenthetical this paragraph used to carry ("an unwind leaks the +1 —
+    // the safe direction, the same one the #429 producer release takes")
+    // described the PRE-#5262-ff / PRE-#9992 behaviour; neither release leaks
+    // on the unwind edge any more.
     //
     // Excluded: a non-empty modifier (`ref`/`out`/`owned` alias or transfer
     // the caller's slot, not a by-value borrow), a +1 producer argument

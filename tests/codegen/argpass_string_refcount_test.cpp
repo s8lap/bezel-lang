@@ -11,8 +11,13 @@
 // Ownership convention (argument-pass sub-slice):
 //   - A +1 string producer in argument position is released by the CALLER after
 //     the call returns (bz_string_release on the argument value).
-//   - The release runs only on normal-exit paths; on exception paths the
-//     temporary leaks (the safe direction — a leak is harmless, a UAF is not).
+//   - The release runs on the normal-exit path AND on the exception-unwind
+//     path: fix #9992 (§28.3 *Exception-path discharge*, §28.9, v0.361) gave
+//     the producer release its unwind-edge twin, so a callee that THROWS no
+//     longer strands the temporary ("on exception paths the temporary leaks
+//     (the safe direction)" was the pre-#9992 wording, and it described the
+//     leak this fix removed). The regression row lives in
+//     tests/codegen/argpass_string_arg_throw_leak_9992_test.cpp.
 //   - Non-producer arguments (literals / local identifiers / field reads) are
 //     NOT released (they do not hold an independent +1 from the call-site's
 //     perspective). Literals carry the sentinel rc; locals' +1 is owned by the
