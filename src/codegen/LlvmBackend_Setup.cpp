@@ -53274,9 +53274,17 @@ void Emitter::collectClosureReleaseEligible(
         seqMoveOutScan = [&](const std::vector<std::unique_ptr<ast::Stmt>>& v) {
             for (std::size_t j = 0; j < v.size(); ++j) {
                 const ast::Stmt* s = v[j].get();
-                if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
-                    if (isSeqFnMoveOutCall(ld->initializer.get()) &&
-                        stmtsAfterUseNameOnlyByInvocation(v, j, ld->name))
+                // Either binding form: a `var` (LocalDecl) or a §21.1 runtime
+                // `const` (LocalConstDecl), read through the shared
+                // `localDeclInitView` (§21.1, v0.361).
+                const ast::LocalDecl* ld = dynamic_cast<const ast::LocalDecl*>(s);
+                const ast::LocalConstDecl* lc =
+                    dynamic_cast<const ast::LocalConstDecl*>(s);
+                if (ld || lc) {
+                    LocalDeclInitView mv = localDeclInitView(s);
+                    if (isSeqFnMoveOutCall(mv.init) &&
+                        stmtsAfterUseNameOnlyByInvocation(
+                            v, j, ld ? ld->name : lc->name))
                         seqMoveOutInvokedOnly.insert(static_cast<const void*>(s));
                 } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
                     seqMoveOutScan(is->ifBranch.body);
