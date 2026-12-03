@@ -20445,6 +20445,16 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         auto comparableCompareTo =
             [&](const ast::Expr* e) -> sema::MethodSymbol* {
             const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
+            // fix #10199 (stdlib §2.2, spec §14.5 / §9, v0.361): a `this` /
+            // `base` operand carries NO published expression type -- sema
+            // types the keyword through the enclosing declaration, not an
+            // `exprType` entry -- so `t` was null, no comparator was found,
+            // and `Math.Min(this, other)` degraded to a zero/null result
+            // (#2491 warning only) or tripped the #2786 guard. The
+            // receiver's static type is the ENCLOSING type
+            // (`thisReceiverTypeRef`), the same recovery the §8.5 hole and
+            // the §27.6 method-reference sites use.
+            if (!t && e) t = thisReceiverTypeRef(e);
             // fix #8312 (stdlib §2.2 / §2.8, spec §14.2 *Interface
             // conformance* rule 6 / §14.1, v0.355): the argument may be a
             // TYPE PARAMETER. Inside a generic body
@@ -20724,6 +20734,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // `CompareTo`.
         auto mathEnumTypeRef = [&](const ast::Expr* e) -> const sema::TypeRef* {
             const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
+            // fix #10199: a `this` operand has no published exprType.
+            if (!t && e) t = thisReceiverTypeRef(e);
             // fix #8312 (spec §14.1, v0.355): the operand is read through the
             // ACTIVE MONOMORPHIZATION, so inside a generic body the ORDER is
             // the CONCRETE type's own (spec §3.6 rule 2).
@@ -21192,6 +21204,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 cmpMs->parent->kind == ast::TypeDeclKind::Interface) {
                 const sema::TypeRef* rt =
                     recvExpr ? ctx_.exprType(*recvExpr) : nullptr;
+                if (!rt && recvExpr) rt = thisReceiverTypeRef(recvExpr);
                 // fix #10192: under an explicit interface T the thunk is
                 // T's (the dispatch itself is through the object's itable).
                 if (const sema::TypeRef* et = mathExplicitIfaceT()) rt = et;
@@ -21228,6 +21241,10 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (recvExpr && cmpMs->parent &&
                 !cmpMs->parent->genericParams.empty()) {
                 sema::TypeRef* recvTy = ctx_.exprType(*recvExpr);
+                // fix #10199: a `this` receiver has no published exprType.
+                if (!recvTy)
+                    recvTy = const_cast<sema::TypeRef*>(
+                        thisReceiverTypeRef(recvExpr));
                 if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
                     recvTy->declaration == cmpMs->parent &&
                     !recvTy->genericArgs.empty()) {
