@@ -27834,7 +27834,58 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     // it as before; typing it `T` waits on
                                     // codegen boxing the operands (filed
                                     // separately from #10171).
+                                    //
+                                    // fix #10186 (spec §5.1, §8.6, §14.5,
+                                    // stdlib §2.2, v0.361): the deferral
+                                    // above covers the operand list of ONE
+                                    // value KIND — the lowering yields the
+                                    // UNBOXED operand there, and every
+                                    // operand is of ONE representation, so
+                                    // the unboxed result is uniform and the
+                                    // use boxes it as before.
+                                    //
+                                    // A MIXED operand list — a value-kind
+                                    // operand beside a reference-kind one
+                                    // (`Math.Min<IFoo>(E.Hi, node)`), or
+                                    // beside another value kind — is a
+                                    // DIFFERENT shape: the operands do not
+                                    // agree in their own representation, so
+                                    // there is no unboxed result to keep.
+                                    // They agree at `T` (§14.5: "all
+                                    // arguments for a type parameter must
+                                    // agree"; §5.1 converts each of them to
+                                    // `T` at its argument conversion site),
+                                    // and the codegen now BOXES the value-kind
+                                    // operand to reach `T` (§8.6) and
+                                    // compares through `T`'s `CompareTo`
+                                    // (§2.2) — so the result is a `T` and the
+                                    // call is typed `T`.
+                                    //
+                                    // MEASURED on the base (r30-c1): the
+                                    // mixed operand list reached the integer
+                                    // arm (an enum lowers to its underlying
+                                    // integer, §10.3) beside a class
+                                    // operand (a pointer) and emitted
+                                    // `icmp slt i32 1, ptr %6` — malformed IR
+                                    // and an ABORTED compiler. Typing the
+                                    // call at the operand type there made the
+                                    // lowering yield a `T` typed as an
+                                    // ENUM: the use site then read the box's
+                                    // vtable word as the enum's ordinal (a
+                                    // garbage value, MEASURED: `2469232`).
+                                    bool uniformValueKind = true;
+                                    for (const auto& arg : ce.args) {
+                                        if (!arg.value) continue;
+                                        const TypeRef* at =
+                                            ctx_.exprType(*arg.value);
+                                        if (!at) continue;
+                                        if (!typeRefEqual(at, argTy)) {
+                                            uniformValueKind = false;
+                                            break;
+                                        }
+                                    }
                                     const bool valueKindAtIface =
+                                        uniformValueKind &&
                                         boundT != argTy &&
                                         boundT->declaration->kind ==
                                             ast::TypeDeclKind::Interface &&

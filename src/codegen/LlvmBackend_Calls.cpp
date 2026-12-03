@@ -21004,6 +21004,58 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     : builder_.CreateFPTrunc(v, dst, "mm.conv");
             return v;
         };
+        // fix #10186 (spec §5.1, §8.6, §14.5, stdlib §2.2, v0.361): the
+        // EXPLICIT INTERFACE `T` the call is TYPED AT.
+        //
+        // stdlib §2.2 declares
+        //     public static method Min<T>(a: T, b: T): T
+        //                                     where T: IComparable<T>;
+        // so `Math.Min<IFoo>(a, b)` binds T = IFoo, and §5.1 converts each
+        // operand to T at its ARGUMENT CONVERSION SITE: a VALUE-KIND operand
+        // (an enum, a record) reaches T by BOXING (§8.6), a reference-kind
+        // operand (a class) by a reference conversion (its bare pointer).
+        //
+        // The gate is the CALL's own SEMANTIC TYPE, not the written type
+        // argument: the lowering must yield a value OF that type, and the
+        // semantic type is what the use site reads. A call typed at its
+        // OPERAND type — the operand list of ONE value kind, which sema
+        // keeps at the operand type because the lowering yields the UNBOXED
+        // operand there — is not this arm, and its operands are all of ONE
+        // representation, so the pre-fix arms remain right there.
+        auto mathCallIfaceT = [&]() -> const sema::TypeRef* {
+            const sema::TypeRef* it = mathExplicitIfaceT();
+            if (!it) return nullptr;
+            const sema::TypeRef* ct = ctx_.exprType(call);
+            if (!ct || !sema::typeRefEqual(ct, it)) return nullptr;
+            return it;
+        };
+        // fix #10186 (spec §5.1, §8.6, v0.361): the conversion of ONE
+        // operand to the explicit interface T.
+        //
+        // A reference-kind operand is already a reference — §5.1's reference
+        // conversion leaves it the bare pointer it lowered to (a class is a
+        // `ptr`, CG19) — so it needs no conversion. A value-kind operand
+        // BOXES (§8.6): `boxForTarget` is the ONE §8.6 boxing helper the
+        // compiler already uses at every argument, assignment and return
+        // site, so the box it mints is the `{vtable*, rc, payload}` box the
+        // §13 itable dispatch reads — the same box the use site would have
+        // minted for the same conversion.
+        auto mathIfaceOperand = [&](llvm::Value* v, const ast::Expr* e,
+                                    const sema::TypeRef* it) -> llvm::Value* {
+            if (!v || !it) return v;
+            if (v->getType()->isPointerTy()) return v;
+            // The box this mints is a TEMPORARY of THIS call: the ARM owns its
+            // +1 (§8.6) and releases it below when the comparison did not
+            // select it. Publishing the mint in `lastBoxMint_` would let a
+            // CALLER site's release reader free it as well (a double free), so
+            // the mint is kept OUT of that channel — the same save/clear/restore
+            // discipline the other `boxForTarget` sites use.
+            llvm::Value* savedMint = lastBoxMint_;
+            lastBoxMint_ = nullptr;
+            llvm::Value* boxed = boxForTarget(v, it, e);
+            lastBoxMint_ = savedMint;
+            return boxed;
+        };
         // fix #7226 (spec §5.1, v0.344): the WIDENING of an operand to a
         // `double` PARAMETER of a `Math` built-in. §5.1's table has the row
         // "| `float` | `double` |", so a `float` argument reaches a `double`
@@ -21395,6 +21447,46 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             }
             return r;
         };
+        // fix #10186 (spec §5.1, §8.6, §14.5, stdlib §2.2, v0.361): the
+        // ORDER of two operands converted to the explicit interface T.
+        //
+        // stdlib §2.2: "Ordering throughout is `T`'s `CompareTo` (§2.8)", and
+        // `T` here is the INTERFACE the call is typed at — so the comparison
+        // is the interface's own `CompareTo`, dispatched through the §13
+        // itable of the operand's OBJECT: the box's `itmap$box$C` for a value
+        // kind, the class's `itmap$C` for a reference kind. `emitCompareToCmp`
+        // with the interface's `CompareTo` is that dispatch — the very call a
+        // written-out `a.CompareTo(b)` makes (#2768's `bz$ifacecmp$<Iface>`
+        // thunk) — so the intrinsic and the written-out call cannot disagree
+        // about the order.
+        //
+        // Fails CLOSED: a comparison that cannot be established returns null
+        // and the caller refuses the call with a diagnostic, rather than
+        // selecting an operand on an unestablished order.
+        auto mathIfaceCmp = [&](const sema::TypeRef* it, llvm::Value* a,
+                                llvm::Value* b) -> llvm::Value* {
+            if (!it || !a || !b) return nullptr;
+            if (!a->getType()->isPointerTy() || !b->getType()->isPointerTy())
+                return nullptr;
+            sema::MethodSymbol* cmpMs = selfComparableIfaceCompareTo(it);
+            if (!cmpMs) return nullptr;
+            return emitCompareToCmp(cmpMs, a, b, nullptr);
+        };
+        // fix #10186 (spec §5.1, §8.6, stdlib §2.2, v0.361): the REFUSAL of
+        // a `Math` call whose operands cannot be converted to the explicit
+        // interface T. Fails CLOSED with a spec-cited diagnostic — never a
+        // malformed IR, and never a comparison on an unestablished order
+        // (the #2786 discipline).
+        auto rejectMathIfaceOperand = [&](const sema::TypeRef* it) {
+            ctx_.diagnostics().report(
+                Severity::Error, call.span.begin,
+                "`Math." + std::string(m) + "` could not convert its operands "
+                "to the interface type argument `T` (stdlib §2.2 requires "
+                "`" + std::string(m) + "<T>(a: T, b: T): T`; §5.1 converts "
+                "each argument to `T` at its argument conversion site, and "
+                "§8.6 boxes a value type into an interface it implements). "
+                "(#10186)");
+        };
         if (call.args.size() == 1 && call.args[0].value) {
             llvm::Value* arg = lowerExpr(*call.args[0].value);
             if (!arg) return nullptr;
@@ -21679,6 +21771,92 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 rejectMixedGuidOperands({call.args[0].value.get(),
                                          call.args[1].value.get()}))
                 return nullptr;
+            // fix #10186 (spec §5.1, §8.6, §14.5, stdlib §2.2, v0.361): the
+            // operands of an EXPLICIT INTERFACE `T` are converted to T
+            // BEFORE the comparison and the select.
+            //
+            // THE DEFECT. The lowering used the operands' OWN
+            // representations, so an enum operand (its underlying integer,
+            // §10.3) beside a class operand (a pointer) reached the integer
+            // arm and emitted
+            //     %min.result = select i1 %cmp, i32 1, ptr %64
+            // — "Both operands to ICmp instruction are not of the same type!"
+            // — malformed IR, and an ABORTED compiler on a program the
+            // documents admit (stdlib §2.2 declares `Min<T>(a: T, b: T): T`,
+            // §5.1 converts each argument to `T` at its argument conversion
+            // site, §8.6 boxes a value type into an interface it implements).
+            //
+            // THE ARM. Each operand is converted to T — a value kind BOXES
+            // (§8.6), a reference kind is already a reference — and the
+            // comparison is T's own `CompareTo` (§2.2: "Ordering throughout
+            // is `T`'s `CompareTo`"), dispatched through the §13 itable of
+            // the operand's OBJECT. The select is over the CONVERTED
+            // operands, so the result is a T (§2.2's `Min<T>(a: T, b: T):
+            // T`).
+            //
+            // IT FIRES ONLY WHERE AN OPERAND MUST BE BOXED: an operand list
+            // of references (two classes) needs no conversion, and its
+            // pre-fix lowering (the class's own `CompareTo`) is unchanged.
+            // A call typed at its OPERAND type — the operand list of ONE
+            // value kind, which sema keeps at the operand type because the
+            // lowering yields the UNBOXED operand there — is not this arm
+            // either, and its operands are all of ONE representation.
+            if (const sema::TypeRef* it = mathCallIfaceT()) {
+                const bool aNeedsBox = !a->getType()->isPointerTy();
+                const bool bNeedsBox = !b->getType()->isPointerTy();
+                if (aNeedsBox || bNeedsBox) {
+                    llvm::Value* aI = mathIfaceOperand(
+                        a, call.args[aSrc].value.get(), it);
+                    llvm::Value* bI = mathIfaceOperand(
+                        b, call.args[bSrc].value.get(), it);
+                    // Fails CLOSED: an operand that does not reach T has no
+                    // order to compare, so the call is REFUSED with a
+                    // diagnostic rather than compared on an unestablished
+                    // order (the #2786 discipline).
+                    if (!aI || !bI ||
+                        !aI->getType()->isPointerTy() ||
+                        !bI->getType()->isPointerTy() ||
+                        aI->getType() != bI->getType()) {
+                        rejectMathIfaceOperand(it);
+                        return nullptr;
+                    }
+                    llvm::Value* cmp = mathIfaceCmp(it, aI, bI);
+                    if (!cmp) {
+                        rejectMathIfaceOperand(it);
+                        return nullptr;
+                    }
+                    // stdlib §2.2: "`Min(a, b)` returns `a` when
+                    // `a.CompareTo(b) <= 0` and `b` otherwise"; "`Max(a, b)`
+                    // returns `a` when `a.CompareTo(b) >= 0` and `b`
+                    // otherwise" — so a tie returns `a` in both.
+                    llvm::Value* le = m == "Min"
+                        ? builder_.CreateICmpSLE(
+                              cmp, llvm::ConstantInt::get(cmp->getType(), 0))
+                        : builder_.CreateICmpSGE(
+                              cmp, llvm::ConstantInt::get(cmp->getType(), 0));
+                    llvm::Value* result = builder_.CreateSelect(
+                        le, aI, bI,
+                        m == "Min" ? "min.iface.result" : "max.iface.result");
+                    // A BOXED operand the comparison did NOT select is a dead
+                    // temporary of THIS call: the ARM minted it (§8.6) and owns
+                    // its +1, so it is released here. `bz_box_release` is
+                    // null-safe (§28.9), so the release is emitted
+                    // unconditionally with a null on the "not selected" side.
+                    //
+                    // MEASURED on this lane's first cut: without this release
+                    // every mixed-kind call leaked the 24-byte box — 4800 B in
+                    // 200 allocations for a 200-iteration loop.
+                    if (aNeedsBox)
+                        emitBoxRelease(builder_.CreateSelect(
+                            le, llvm::ConstantPointerNull::get(ptrTy()), aI,
+                            "math.iface.box.release.a"));
+                    if (bNeedsBox)
+                        emitBoxRelease(builder_.CreateSelect(
+                            le, bI, llvm::ConstantPointerNull::get(ptrTy()),
+                            "math.iface.box.release.b"));
+                    return result;
+                }
+            }
             if (m == "Min") {
                 // fix #7935 (stdlib §2.2, §2.6, v0.355): the BUILT-IN `Guid`
                 // value record declares `IComparable<Guid>` (stdlib §2.6), so
@@ -21973,6 +22151,91 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             auto emitClampRangeGuard = [&](llvm::Value* bad) {
                 if (bad) emitGuardThrow(bad, "ArgumentException");
             };
+            // fix #10186 (spec §5.1, §8.6, §14.5, stdlib §2.2, v0.361): the
+            // `Clamp` twin of the `Min`/`Max` arm above — the three operands
+            // are converted to the EXPLICIT INTERFACE `T` before the
+            // comparison and the select, and the comparison is T's own
+            // `CompareTo`.
+            //
+            // The defect was the same one: an enum operand (its underlying
+            // integer, §10.3) beside a class operand (a pointer) reached the
+            // integer arm and emitted `icmp sgt i32 1, ptr %14` — malformed
+            // IR, and an ABORTED compiler on a program the documents admit
+            // (stdlib §2.2 declares `Clamp<T>(value: T, low: T, high: T): T`,
+            // §5.1 converts each argument to `T` at its argument conversion
+            // site, §8.6 boxes a value type into an interface it implements).
+            //
+            // stdlib §2.2's own order for `Clamp` — "`Clamp(value, low,
+            // high)` returns `low` when `value` compares less than `low`,
+            // `high` when it compares greater than `high`, and `value`
+            // otherwise" — is the order the arms below already implement, and
+            // the `low`-greater-than-`high` raise (#10108) is made by the
+            // SAME comparison the result uses, so the raise and the result
+            // answer one order (§2.2: "Ordering throughout is `T`'s
+            // `CompareTo`").
+            if (const sema::TypeRef* it = mathCallIfaceT()) {
+                const bool valNeedsBox = !val->getType()->isPointerTy();
+                const bool loNeedsBox = !lo->getType()->isPointerTy();
+                const bool hiNeedsBox = !hi->getType()->isPointerTy();
+                if (valNeedsBox || loNeedsBox || hiNeedsBox) {
+                    llvm::Value* valI = mathIfaceOperand(
+                        val, call.args[valSrc].value.get(), it);
+                    llvm::Value* loI = mathIfaceOperand(
+                        lo, call.args[loSrc].value.get(), it);
+                    llvm::Value* hiI = mathIfaceOperand(
+                        hi, call.args[hiSrc].value.get(), it);
+                    // Fails CLOSED: an operand that does not reach T has no
+                    // order to compare, so the call is REFUSED with a
+                    // diagnostic rather than compared on an unestablished
+                    // order (the #2786 discipline).
+                    if (!valI || !loI || !hiI ||
+                        !valI->getType()->isPointerTy() ||
+                        !loI->getType()->isPointerTy() ||
+                        !hiI->getType()->isPointerTy() ||
+                        valI->getType() != loI->getType() ||
+                        valI->getType() != hiI->getType()) {
+                        rejectMathIfaceOperand(it);
+                        return nullptr;
+                    }
+                    llvm::Value* cmpLH = mathIfaceCmp(it, loI, hiI);
+                    llvm::Value* cmpLo = mathIfaceCmp(it, valI, loI);
+                    llvm::Value* cmpHi = mathIfaceCmp(it, valI, hiI);
+                    if (!cmpLH || !cmpLo || !cmpHi) {
+                        rejectMathIfaceOperand(it);
+                        return nullptr;
+                    }
+                    emitClampRangeGuard(clampLowGtHigh(cmpLH));
+                    llvm::Value* ltLo = builder_.CreateICmpSLT(
+                        cmpLo, llvm::ConstantInt::get(cmpLo->getType(), 0));
+                    llvm::Value* gtHi = builder_.CreateICmpSGT(
+                        cmpHi, llvm::ConstantInt::get(cmpHi->getType(), 0));
+                    llvm::Value* inner =
+                        builder_.CreateSelect(gtHi, hiI, valI);
+                    llvm::Value* result = builder_.CreateSelect(ltLo, loI, inner,
+                                                 "clamp.iface.result");
+                    // The `Min`/`Max` arm's release, for the THREE operands:
+                    // a boxed operand the result did not select is a dead
+                    // temporary of this call (the ARM minted it and owns its
+                    // +1). `bz_box_release` is null-safe (§28.9).
+                    llvm::Value* notLo = builder_.CreateNot(ltLo);
+                    llvm::Value* isHi = builder_.CreateAnd(notLo, gtHi);
+                    llvm::Value* isVal =
+                        builder_.CreateAnd(notLo, builder_.CreateNot(gtHi));
+                    if (valNeedsBox)
+                        emitBoxRelease(builder_.CreateSelect(
+                            isVal, llvm::ConstantPointerNull::get(ptrTy()),
+                            valI, "clamp.iface.box.release.val"));
+                    if (loNeedsBox)
+                        emitBoxRelease(builder_.CreateSelect(
+                            ltLo, llvm::ConstantPointerNull::get(ptrTy()), loI,
+                            "clamp.iface.box.release.lo"));
+                    if (hiNeedsBox)
+                        emitBoxRelease(builder_.CreateSelect(
+                            isHi, llvm::ConstantPointerNull::get(ptrTy()), hiI,
+                            "clamp.iface.box.release.hi"));
+                    return result;
+                }
+            }
             // fix #7935 (stdlib §2.2, §2.6, v0.355): the BUILT-IN `Guid`
             // value record declares `IComparable<Guid>` (stdlib §2.6), so the
             // call is ADMITTED and must order by §2.6's rule. stdlib §2.2's
