@@ -65451,6 +65451,11 @@ void Emitter::collectBoxCaptureLocals(
     // a retain AND the matching release together, so it leaks — it can never
     // over-release. collectAllLambdas descends fully, so a nested lambda's
     // assignment is reached too.
+    //
+    // fix #10120 (§27.5 / §8.6 / §28.9, v0.361): the same walk collects the
+    // box-producer candidates whose writes the envdtor's box release cannot
+    // account for (`boxWriteUnmanaged`, applied to boxCaptureLocals_ below).
+    std::unordered_set<const void*> boxWriteUnmanaged;
     std::function<void(const ast::Stmt*)> scanAssign = [&](const ast::Stmt* s) {
         if (!s) return;
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
@@ -65463,6 +65468,11 @@ void Emitter::collectBoxCaptureLocals(
                         if (loc->decl)
                             assignedCaptureVars_.insert(
                                 static_cast<const void*>(loc->decl));
+                        const void* key = static_cast<const void*>(loc->decl);
+                        if (loc->decl && candidates.count(key) &&
+                            (as->op != ":=" ||
+                             boxLocalAssignmentSourceKind(as->value.get()) < 0))
+                            boxWriteUnmanaged.insert(key);
                     } else if (dynamic_cast<sema::ParameterSymbol*>(sym)) {
                         assignedCaptureVars_.insert(
                             static_cast<const void*>(sym));
@@ -65513,6 +65523,32 @@ void Emitter::collectBoxCaptureLocals(
                 if (loc->decl)
                     overwrittenByArg.insert(
                         static_cast<const void*>(loc->decl));
+    }
+    // fix #10120 (§27.5 / §8.6 / §28.9, v0.361): the envdtor's box release
+    // (lowerLambda's `releaseBoxInEnvdtor`) gives back the reference the
+    // producer's box held, and assumes the cell's final content IS that box.
+    // A WRITE breaks the assumption: `var o: Object? := 3; o := new Foo(k);`
+    // leaves the Foo in the cell, and on the unwind path (`o := null;` never
+    // reached) the envdtor handed it to bz_box_release — "refcount
+    // over-release (box)". A written local stays in boxCaptureLocals_ only
+    // when the content the envdtor finds is either a box nobody else holds
+    // or not a box at all, which lowerLambda then tells apart at run time:
+    //   * every write is a plain `:=` whose source is a FRESH box or
+    //     DEFINITELY not a box (boxLocalAssignmentSourceKind >= 0 — an
+    //     `Object` value of unknown provenance may be a box another slot
+    //     holds), never an `out` / `ref` argument (a callee's write the walk
+    //     cannot classify);
+    //   * one env holds the cell (#2706's reasoning: with two or more, the
+    //     per-capture retain lands on the value present at the capture and
+    //     the releases on the final one).
+    // Every other written candidate is left out: its content is not released
+    // by the envdtor (a leak, never a second release).
+    for (const void* d : candidates) {
+        const bool written = assignedCaptureVars_.count(d) ||
+                             overwrittenByArg.count(d);
+        if (written && (boxWriteUnmanaged.count(d) || overwrittenByArg.count(d) ||
+                        multiCaptureLocals_.count(d)))
+            boxCaptureLocals_.erase(d);
     }
     std::function<void(const ast::Stmt*)> scanOverwritable =
         [&](const ast::Stmt* s) {

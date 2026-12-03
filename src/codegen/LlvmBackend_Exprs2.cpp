@@ -2008,6 +2008,13 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // closure release branches (a box has an Object static type, never
         // String/Function).
         bool                   releaseBoxInEnvdtor = false;
+        // fix #10120 (§27.5 / §8.6 / §28.9, v0.361): the box-producer local
+        // behind a `releaseBoxInEnvdtor` capture is WRITTEN (`o := new Foo(k)`
+        // / `o := 4`), so the cell's final content need not be the box its
+        // initializer minted — it may be a class instance, a string or null.
+        // The envdtor then releases the content only when the run-time value
+        // IS a §8.6 box (emitObjectSlotBoxOp), never a class instance.
+        bool                   releaseBoxDiscriminated = false;
         // fix #9060 (§14.1 / §27.5 / §28.9, v0.359): the captured `T`-at-
         // `string` parameter's cell is a refcounted cell write target — the
         // lambda's binding slot joins typeParamStringCellHolders_.
@@ -4176,17 +4183,37 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // Exclude guarded-boxing (a box producer in an outer scope captured by an
         // inner-LOOP lambda reuses ONE cell across iterations; the retain/release
         // bookkeeping would not match the per-iteration boxing — leak instead).
+        //
+        // fix #10120 (§27.5 / §8.6 / §28.9, v0.361): the transfer above holds
+        // only while the cell still holds the producer's box. A WRITTEN local
+        // (assignedCaptureVars_, or an `out`/`ref` recipient) may hold
+        // anything its writes stored — `var o: Object? := 3; o := new Foo(k);`
+        // left the Foo in the cell, and the envdtor's unconditional
+        // bz_box_release of it aborted with "refcount over-release (box)" on
+        // the unwind path (where `o := null;` is never reached). A written
+        // local therefore keeps the envdtor release only when every write is a
+        // plain `:=` whose source is a FRESH box or DEFINITELY not a box
+        // (boxLocalAssignmentSourceKind >= 0) and one env holds the cell —
+        // collectBoxCaptureLocals leaves every other written local out of
+        // boxCaptureLocals_. The release then fires only when the run-time
+        // content IS a box (releaseBoxDiscriminated). Anything else keeps the
+        // content unreleased: a leak, never a second release.
         if (!wasGuardedLocal &&
             currentFn_ == boxCaptureLocalsFn_ &&
             boxCaptureLocals_.count(static_cast<const void*>(decl))) {
             ce.releaseBoxInEnvdtor = true;
+            ce.releaseBoxDiscriminated =
+                assignedCaptureVars_.count(static_cast<const void*>(decl)) != 0;
             if (alreadyBoxed) {
                 // 2nd+ capturing env: retain so this env owns an independent +1 to
                 // release in its envdtor. ce.envValue is the shared cell pointer;
                 // the box pointer is its loaded contents.
                 llvm::Value* box =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "box.recap");
-                emitBoxRetain(box);
+                if (ce.releaseBoxDiscriminated)   // fix #10120: see above
+                    emitObjectSlotBoxOp(box, /*retain=*/true);
+                else
+                    emitBoxRetain(box);
             }
         }
         // §27.5 / §28.9 / #672: string and closure (function-typed) captures need
@@ -7511,7 +7538,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     // bz_box_release is null-safe.
                     llvm::Value* box =
                         builder_.CreateLoad(ptrTy(), cell, "box");
-                    emitBoxRelease(box);
+                    // fix #10120 (§27.5 / §8.6 / §28.9, v0.361): a WRITTEN
+                    // local's cell may hold a class instance the write stored
+                    // (`o := new Foo(k)`, the unwind path never reaching
+                    // `o := null;`); bz_box_release on it aborted with
+                    // "refcount over-release (box)". Release only a box.
+                    if (ce.releaseBoxDiscriminated)
+                        emitObjectSlotBoxOp(box, /*retain=*/false);
+                    else
+                        emitBoxRelease(box);
                 } else if ((ce.sym != nullptr || ce.freeCellInEnvdtor) &&
                            isDictEntryStringKeyTypeRef(ce.semaTy)) {
                     // fix #4127 (§27.5/§28.9, stdlib §4.8, v0.295): a
