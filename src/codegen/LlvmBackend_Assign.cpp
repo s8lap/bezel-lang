@@ -22861,6 +22861,104 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                     d.dynamicDispose = true;
                     disposeStack_.back().push_back(d);
                 }
+            } else if (at && at->kind == sema::TypeRef::Kind::Named &&
+                       params[idx].modifier.empty() &&
+                       isUnboundOwnedBuiltinCollectionNewExpr(av)) {
+                // fix #10173 (§28.3.11 *Unbound owned temporaries* / §28.3
+                // *A callee that stores a plain argument* / §28.9 / §28.11,
+                // v0.361): the `new`-of-a-BUILTIN-COLLECTION face of the same
+                // obligation the class-instance arm above discharges.
+                //
+                // THE DEFECT. §28.3.11: an unbound owned temporary is "the
+                // result of an `owned`-returning call (or other owned
+                // producer) that is not bound to any name, not `move`d, and
+                // not returned, but used only by *borrowing* operations
+                // within the expression — as the receiver of a further call,
+                // as a non-`owned` argument, …"; such a temporary "is
+                // disposed at the end of the full expression in which it is
+                // produced". §28.3's *A callee that stores a plain argument*:
+                // "A non-`owned` argument position is a borrowing use
+                // whatever the callee's body does with the parameter, and
+                // the temporary's disposal at its boundary does not depend
+                // on that body." The ownership pass agrees on the verdict:
+                // `producerState` classifies a `new` of a builtin collection
+                // as `Owned` (Ownership.cpp's `new` arm — a builtin
+                // collection is DECLARATION-LESS, so it is neither a value
+                // type nor a reserved value builtin, and the arm falls
+                // through to `Owned`), so the caller owes the discharge.
+                //
+                // The class-instance arm above discharges that temporary for a
+                // heap CLASS and the collection-LITERAL arm (further down)
+                // discharges it for a materialized literal — but a builtin
+                // COLLECTION built by `new` reached NEITHER: the class arm's
+                // `isClassInstance` test reads the RESULT TYPE's kind, and
+                // every builtin collection is DECLARATION-LESS (§4.4–§4.11
+                // declare them without a TypeDecl), so it answered false; and
+                // the literal arm is a separate materialization that a `new`
+                // never enters. MEASURED on the base (r30-c1 @ 6ecd335bc),
+                // the issue's repro verbatim:
+                //     SUMMARY: AddressSanitizer: 120 byte(s) leaked in 2
+                //     allocation(s).
+                // The materialized-literal twin (`[500, 7]`) and the class
+                // twin (`new Item()`) are CLEAN on the same compiler — the
+                // class twin because `isClassInstance` admits it, the literal
+                // twin because the literal arm materializes it.
+                //
+                // THE RELEASE is the collection's own — the runtime free plus
+                // the §28.11 element disposer (`buildCollectionTempDisposal`),
+                // NOT a vtable dispatch: a `bz_array_t*` has no Bezel vtable
+                // at word 0, so the class arm's `dynamicDispose` would be a
+                // WILD JUMP. `buildCollectionTempDisposal` is the same helper
+                // the collection-LITERAL arm uses for the same obligation, so
+                // the two faces cannot drift.
+                //
+                // WHERE. The scope end, on BOTH the normal and the unwind
+                // edges — the boundary the class-instance arm (#1019) and the
+                // literal arm use for the same obligation, so the three faces
+                // of it cannot drift, and the one that keeps the CALLER's own
+                // later reads alive: §28.3's *A callee that stores a plain
+                // argument* makes the callee's store a borrow that "dangles
+                // from the boundary on", and the class twin's own emitted
+                // disposal sits at the scope end (MEASURED in its IR).
+                //
+                // THE SPEC'S BOUNDARY IS THE FULL EXPRESSION'S END (§28.3.11
+                // rule 1), and the SCOPE end is LATER than that — the
+                // fidelity gap is tracked, for every face of this obligation,
+                // at #5294 ("a fresh owned temporary passed to a borrow
+                // parameter is disposed at SCOPE end, not at the full
+                // expression's end"). This arm deliberately follows its two
+                // siblings rather than the spec text: a K8-boundary discharge
+                // here would make the issue's own repro fault (the stored
+                // borrow would be dead before `b2.Get()` reads it, which in
+                // checked mode is a `DisposedAccessException`) while its
+                // class and literal twins — on the scope end — kept working.
+                // #5294's fix-forward moves all three faces together.
+                //
+                // SOUNDNESS. The recognizer is the ONE the hole classifier
+                // (#8171) and the receiver-position reclaim (#6357) already
+                // use — `isUnboundOwnedBuiltinCollectionNewExpr` — so the
+                // population is stated once and cannot drift: a `new` of a
+                // PLAIN builtin collection (the `Owning*` family is excluded
+                // there, and carries its own element cascade). A named local
+                // / field / parameter / `move` / alias argument is not a
+                // `new`, so its own owner still discharges it — no
+                // double-free, no use-after-free. The formal must be PLAIN:
+                // an `owned` formal takes the value (the callee disposes it),
+                // and a `ref`/`out` formal takes the CALLER'S LOCATION
+                // (§22.3), not the value. The §29.11 wrapper case is
+                // excluded upstream (`argWrapperMinted` clears
+                // `isOwnedTempArg`), so the wrapper's own slot-1 Dispose stays
+                // the single reclaim.
+                llvm::AllocaInst* cslot = entryAllocaNullPtr();
+                builder_.CreateStore(v, cslot);
+                // fix #5286 (§28.3 *Unbound owned temporaries* + §30.1,
+                // v0.313): in a state-machine body the discharge can run
+                // AFTER a suspension, on the RESUMED invocation, where an
+                // entry alloca is uninitialised stack. Same promotion as the
+                // class-instance arm above.
+                if (smStateStruct_) asyncHandlerSpillSlots_.push_back(cslot);
+                disposeStack_.back().push_back(
+                    buildCollectionTempDisposal(cslot, at));
             }
         }
         // fix #7278 (§28.3.11 *Unbound owned temporaries*, stdlib §9.6,
