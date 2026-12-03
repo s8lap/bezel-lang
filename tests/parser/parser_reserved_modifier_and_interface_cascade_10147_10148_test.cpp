@@ -23,6 +23,7 @@
 #include "support/aot_support.hpp"         // runAot — the real bezelc AOT oracle
 #include "test_harness.hpp"
 
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 
 namespace {
@@ -131,6 +132,7 @@ BEZEL_TEST(parser_interface_member_cascade_10148,
     auto r = runAot("module M;\npublic interface I\n  q int;\n  z int;\nend I;\n");
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "in interface body"));
     if (r.diagnostics.diagnostics().empty()) return;
     const std::vector<Diagnostic> diags =
         parseDiagnostics(r.diagnostics.diagnostics().front().message);
@@ -156,6 +158,7 @@ BEZEL_TEST(parser_interface_member_cascade_10148,
         auto r = runAot(program);
         BEZEL_EXPECT_FALSE(r.ran);
         BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+        BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "in interface body"));
         if (r.diagnostics.diagnostics().empty()) return;
         const std::vector<Diagnostic> diags =
             parseDiagnostics(r.diagnostics.diagnostics().front().message);

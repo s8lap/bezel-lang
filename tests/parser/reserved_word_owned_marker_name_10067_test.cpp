@@ -48,6 +48,7 @@
 
 using bezel::test::JitResult;
 using bezel::test::parseAll;
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
@@ -211,6 +212,7 @@ BEZEL_TEST(reserved_word_owned_marker_name_10067,
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     // The program was REJECTED, so it never ran: no stdout, no exit code.
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedOwned));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -230,6 +232,7 @@ BEZEL_TEST(reserved_word_owned_marker_name_10067,
     auto r = runAot(kAssignRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedOwned));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -248,6 +251,7 @@ BEZEL_TEST(reserved_word_owned_marker_name_10067,
     auto r = runAot(kBindAtomRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedOwned));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -288,6 +292,7 @@ BEZEL_TEST(reserved_word_owned_marker_name_10067,
     auto r = runAot(kLocalSlotRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedLocal));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -313,6 +318,7 @@ BEZEL_TEST(reserved_word_owned_marker_name_10067,
     auto r = runAot(kMarkerWinsRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedOwned));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 

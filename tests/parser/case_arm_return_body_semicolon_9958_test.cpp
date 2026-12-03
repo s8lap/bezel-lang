@@ -32,9 +32,11 @@
 #include <string>
 #include <string_view>
 
+#include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/aot_support.hpp"   // runAot — the real bezelc AOT oracle
 #include "test_harness.hpp"
 
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 
 namespace {
@@ -105,6 +107,8 @@ BEZEL_TEST(parser_case_arm_9958, return_arm_body_reports_at_the_arm) {
     // error (not an infrastructure failure, which leaves hasErrors() false).
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "expected ';' after the arm-body statement"));
     if (r.diagnostics.diagnostics().empty()) return;
     const std::string captured = r.diagnostics.diagnostics().front().message;
 
@@ -154,6 +158,8 @@ BEZEL_TEST(parser_case_arm_9958,
     // END (an infrastructure failure leaves hasErrors() false).
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "expected ';' after the arm-body statement"));
     if (r.diagnostics.diagnostics().empty()) return;
     const std::string captured = r.diagnostics.diagnostics().front().message;
 

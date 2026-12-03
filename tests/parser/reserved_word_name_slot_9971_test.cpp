@@ -39,11 +39,13 @@
 #include <string>
 
 #include "support/Diagnostic.hpp"     // DiagnosticEngine — the rows' oracle
+#include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/aot_support.hpp"    // runAot — the real bezelc AOT oracle
 #include "support/parse_support.hpp"  // parseAll — the per-diagnostic oracle
 #include "test_harness.hpp"
 
 using bezel::test::parseAll;
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 
 namespace {
@@ -135,6 +137,7 @@ BEZEL_TEST(reserved_word_name_slot_9971,
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     // The program was REJECTED, so it never ran: no stdout, no exit code.
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedLambda));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -176,6 +179,7 @@ BEZEL_TEST(reserved_word_name_slot_9971,
     auto r = runAot(kPositionalFieldRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedPositionalField));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -220,6 +224,7 @@ BEZEL_TEST(reserved_word_name_slot_9971,
     auto r = runAot(kCallSiteMarkerRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedParam));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 

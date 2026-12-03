@@ -57,9 +57,11 @@
 #include <string>
 #include <string_view>
 
+#include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/aot_support.hpp"   // runAot — the real bezelc AOT oracle
 #include "test_harness.hpp"
 
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 
 namespace {
@@ -123,6 +125,8 @@ BEZEL_TEST(parser_reserved_member_name_recovery_10041,
     // error (not an infrastructure failure, which leaves hasErrors() false).
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, std::string(kReservedWordDiagnostic).c_str()));
     if (r.diagnostics.diagnostics().empty()) return;
     const std::string captured = r.diagnostics.diagnostics().front().message;
 
@@ -150,6 +154,8 @@ BEZEL_TEST(parser_reserved_member_name_recovery_10041,
     // REJECTED, and rejected for the RIGHT reason.
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, std::string(kReservedWordDiagnostic).c_str()));
     if (r.diagnostics.diagnostics().empty()) return;
     const std::string captured = r.diagnostics.diagnostics().front().message;
 

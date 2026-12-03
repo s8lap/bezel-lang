@@ -40,11 +40,13 @@
 #include <string>
 
 #include "support/Diagnostic.hpp"     // DiagnosticEngine — the rows' oracle
+#include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/aot_support.hpp"    // runAot — the real bezelc AOT oracle
 #include "support/parse_support.hpp"  // parseAll — the per-diagnostic oracle
 #include "test_harness.hpp"
 
 using bezel::test::parseAll;
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 
 namespace {
@@ -134,6 +136,7 @@ BEZEL_TEST(positional_field_modifier_9993,
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     // The program was REJECTED, so it never ran: no stdout, no exit code.
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedOwnedModifier));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -179,6 +182,7 @@ BEZEL_TEST(positional_field_modifier_9993,
     auto r = runAot(kRefAndOutModifierRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedRefModifier));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -205,6 +209,7 @@ BEZEL_TEST(positional_field_modifier_9993,
     auto r = runAot(kOutOwnedCompoundRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedOutOwnedModifier));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 

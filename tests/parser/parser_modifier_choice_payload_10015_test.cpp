@@ -15,11 +15,13 @@
 #include <string>
 
 #include "support/Diagnostic.hpp"
+#include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/aot_support.hpp"
 #include "support/parse_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::parseAll;
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 
 namespace {
@@ -149,6 +151,8 @@ BEZEL_TEST(parser_modifier_choice_payload_10015,
         "module M;\n\npublic choice F\n  A(ref out body: int),\n  B;\nend F;\n");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "`ref out` is a parameter modifier and a choice payload field"));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 

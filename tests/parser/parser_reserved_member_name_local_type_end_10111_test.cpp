@@ -43,6 +43,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 
 namespace {
@@ -217,6 +218,8 @@ BEZEL_TEST(parser_reserved_member_name_local_type_end_10111,
         // false).
         BEZEL_EXPECT_FALSE(r.ran);
         BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+        BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+            r, std::string(kReservedWordDiagnostic).c_str()));
         // The program never ran: nothing on stdout, and the exit code is
         // the harness's default — a CRASH would report -1 here.
         BEZEL_EXPECT_TRUE(r.stdoutText.empty());
@@ -240,6 +243,8 @@ BEZEL_TEST(parser_reserved_member_name_local_type_end_10111,
 
         BEZEL_EXPECT_FALSE(r.ran);
         BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+        BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+            r, std::string(kReservedWordDiagnostic).c_str()));
         BEZEL_EXPECT_TRUE(r.stdoutText.empty());
         BEZEL_EXPECT_EQ(r.exitCode, 0);
         if (r.diagnostics.diagnostics().empty()) return;

@@ -69,6 +69,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -502,6 +503,7 @@ BEZEL_TEST(parser_catch_arm_10102,
     // infrastructure failure leaves hasErrors() false).
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "§5.1"));
     if (r.diagnostics.diagnostics().empty()) return;
     const std::string captured = r.diagnostics.diagnostics().front().message;
 

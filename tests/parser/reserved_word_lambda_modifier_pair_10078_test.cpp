@@ -52,11 +52,13 @@
 #include <string>
 
 #include "support/Diagnostic.hpp"     // DiagnosticEngine — the rows' oracle
+#include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/aot_support.hpp"    // runAot — the real bezelc AOT oracle
 #include "support/parse_support.hpp"  // parseAll — the per-diagnostic oracle
 #include "test_harness.hpp"
 
 using bezel::test::parseAll;
+using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 
 namespace {
@@ -155,6 +157,7 @@ BEZEL_TEST(reserved_word_lambda_modifier_pair_10078,
         BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
         // The program was REJECTED, so it never ran: no stdout, no exit code.
         BEZEL_EXPECT_FALSE(r.ran);
+        BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedOwned));
         BEZEL_EXPECT_TRUE(r.stdoutText.empty());
         if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -202,6 +205,7 @@ BEZEL_TEST(reserved_word_lambda_modifier_pair_10078,
     auto r = runAot(kLambdaOutRefRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedRef));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
@@ -222,6 +226,7 @@ BEZEL_TEST(reserved_word_lambda_modifier_pair_10078,
     auto r = runAot(kLambdaOwnedOutRepro);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kExpectedOut));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     if (r.diagnostics.diagnostics().size() != 1) return;
 
