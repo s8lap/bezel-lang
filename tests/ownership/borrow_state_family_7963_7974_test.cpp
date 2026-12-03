@@ -935,14 +935,26 @@ BEZEL_TEST(borrow_state_family_7963_7974,
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }
 
-// CONTROL — a NON-ENUMERATOR declaration-less builtin head (`IList<R>`) stays
-// ACCEPTED: the scope is the FOUR ITERATOR-FORMAT ENUMERATOR heads
-// (`common::isIterFormatEnumeratorHead`), not "every declaration-less builtin
-// head".
+// FLIPPED by fix-forward #10206 (v0.361): this row pinned "a NON-ENUMERATOR
+// declaration-less builtin head (`IList<R>`) stays ACCEPTED". Its program
+// stores `G.Lst()` — a STATIC call declared `: IList<R>` WITHOUT `owned` —
+// into the `owned` field `L`. §28.3.4's producers table classifies "a plain
+// concrete class or interface type" call as "Borrowed", and the announcement
+// table's row 4 ("plain concrete class or interface type") makes a STATIC
+// callee "rejected" at the declaration ("nothing names a responsible party");
+// a borrow stored into an `owned` field is the double-free §28.3 / §28.8
+// forbid, for `IList<R>` exactly as for a user class `R` (the user-class twin
+// is rejected on the base). The base admitted the program only because the
+// declaration-less head `IList` was not in `isBorrowBearingBuiltinClassHead`;
+// #10206's completion of that predicate makes the check fire. The row now
+// asserts the rejection and its text. The scoping point the old row made
+// (the four-enumerator-head scope does not widen to "every builtin head") is
+// carried by a spec-legal twin — `static method Lst(): owned IList<R>` — in
+// the lane's corpus-candidates, which both the base and the tip ACCEPT.
 //
-// MEASURED on the base and on the v1 tip: ACCEPTED.
+// MEASURED: base ACCEPTED (the old expectation); tip REJECTED.
 BEZEL_TEST(borrow_state_family_7963_7974,
-           non_enumerator_head_borrow_into_owned_local_control_accepted_spec_28_3) {
+           non_enumerator_head_plain_static_call_into_owned_field_rejected_spec_28_3_4) {
     OwnershipResult r = parseAndCheckOwnership(
         "module M; "
         "class R public constructor() end constructor; end R; "
@@ -968,7 +980,10 @@ BEZEL_TEST(borrow_state_family_7963_7974,
         "    return 0; "
         "  end Main; "
         "end C; ");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "a borrow cannot be stored into an `owned` field"));
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, "§28.3"));
 }
 
 // CONTROL — an ARM MEET whose arms are BOTH owned producers stays ACCEPTED:
