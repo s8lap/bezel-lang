@@ -90,15 +90,23 @@ bool has(const std::string& hay, const char* needle) {
     return hay.find(needle) != std::string::npos;
 }
 
-// The LOAD-BEARING leak check: the harness reports a sanitizer finding (a
-// LeakSanitizer report at exit, a UAF, a double free) as an Error diagnostic
-// carrying this headline. The report TEXT itself goes to the program's stderr,
-// so a check on the captured stdout (`hasSanitizerReport(r.stdoutText)`) would
-// not see it — this one does.
-bool sawSanitizer(const JitResult& r) {
-    for (const auto& d : r.diagnostics.diagnostics())
-        if (d.message.find("sanitizer fired") != std::string::npos) return true;
-    return false;
+// LeakSanitizer counted nothing: 0 leaked allocations, 0 leaked bytes. LSan
+// prints a SUMMARY line only when it finds a leak, so "no summary" is 0. The
+// harness embeds the sanitizer report in the diagnostic text when it fires;
+// `r.ran` is false then too, so a leak fails the row on two independent legs.
+void assertNoLeak(const JitResult& r) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    std::string text;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        text += d.message;
+        text += '\n';
+    }
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary =
+        bezel::test::aot_detail::parseLeakSummary(text, leakedBytes, leakedAllocs);
+    BEZEL_EXPECT_TRUE(sawSummary == false);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: LeakSanitizer") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
 }
 
 }  // namespace
@@ -133,7 +141,7 @@ BEZEL_TEST(array_string_element_set_local_release_10188,
     JitResult r = runAotChecked(src);
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_FALSE(sawSanitizer(r));   // ASan/LSan-clean
+    assertNoLeak(r);   // ASan/LSan-clean
     BEZEL_EXPECT_FALSE(hasSanitizerReport(r.stdoutText));
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_TRUE(has(r.stdoutText, "7090"));
@@ -170,7 +178,7 @@ BEZEL_TEST(array_string_element_set_local_release_10188,
     JitResult r = runAotChecked(src);
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_FALSE(sawSanitizer(r));   // ASan/LSan-clean
+    assertNoLeak(r);   // ASan/LSan-clean
     BEZEL_EXPECT_FALSE(hasSanitizerReport(r.stdoutText));
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_TRUE(has(r.stdoutText, "7090"));
@@ -206,7 +214,7 @@ BEZEL_TEST(array_string_element_set_local_release_10188,
     JitResult r = runAotChecked(src);
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_FALSE(sawSanitizer(r));   // ASan/LSan-clean
+    assertNoLeak(r);   // ASan/LSan-clean
     BEZEL_EXPECT_FALSE(hasSanitizerReport(r.stdoutText));
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_TRUE(has(r.stdoutText, "13490"));
@@ -245,7 +253,7 @@ BEZEL_TEST(array_string_element_set_local_release_10188,
     JitResult r = runAotChecked(src);
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_FALSE(sawSanitizer(r));   // ASan/LSan-clean
+    assertNoLeak(r);   // ASan/LSan-clean
     BEZEL_EXPECT_FALSE(hasSanitizerReport(r.stdoutText));
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_TRUE(has(r.stdoutText, "12800"));
