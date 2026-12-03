@@ -1541,10 +1541,24 @@ bool Emitter::confirmFnSlotReadTaken(llvm::Value* v) {
         twin = "bz_dict_try_get_gen_tracked";
     else if (f->getName() == "bz_dict_try_get_str")
         twin = "bz_dict_try_get_str_tracked";
+    // #9543 lane B (§28.9, v0.361): a stamped `Queue` / `Stack` element read
+    // (`Peek`), and a `Dequeue` / `Pop` move-out whose binder took its own
+    // reference: the slot then goes back by the rule instead of as lent.
+    else if (f->getName() == "bz_array_get")
+        twin = "bz_array_get_tracked";
+    else if (f->getName() == "bz_seq_fnval_drop_out")
+        twin = "bz_seq_fnval_let_go";
     if (!twin) return false;
     llvm::FunctionCallee tw =
         module_->getOrInsertFunction(twin, read->getFunctionType());
     read->setCalledFunction(tw);
+    // #9543 lane B (§28.9, v0.361): `let_go` may RELEASE the slot's
+    // reference, so it must run after the consumer's own retain, which was
+    // emitted just now; the read itself already happened before `drop_out`.
+    if (std::string_view(twin) == "bz_seq_fnval_let_go") {
+        read->removeFromParent();
+        builder_.Insert(read);
+    }
     return true;
 }
 
@@ -12221,6 +12235,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* fn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
                                 {ptrTy(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, slot, builder_.getInt64(esz)});
+            // #9543 lane B (§28.9 / §28.11, v0.361): a stamped `Queue<F>` /
+            // `Stack<F>` took a reference of its own in the runtime; a fresh
+            // producer's value hands its reference over to the slot.
+            if (m != "Add")
+                emitSeqFnValueStoreHandoff(recv, v, recvTy,
+                                           call.args[0].value.get());
             // fix #1881 / §28.3 Unbound owned temporaries / §28.11 "Storing a
             // borrow": a BORROWING collection's Add/Push/Enqueue takes a
             // BORROW — its element parameter carries no `owned` marker — so
@@ -12885,8 +12905,16 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::AllocaInst* out = entryAlloca(retTy);
             auto* fn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
                                 {ptrTy(), i64(), ptrTy(), i64()});
-            builder_.CreateCall(fn, {recv, idx, out, builder_.getInt64(esz)});
-            return builder_.CreateLoad(retTy, out, "arr.elem");
+            llvm::CallInst* getCall =
+                builder_.CreateCall(fn, {recv, idx, out, builder_.getInt64(esz)});
+            llvm::Value* elemV = builder_.CreateLoad(retTy, out, "arr.elem");
+            // #9543 lane B (§28.9, v0.361): `Peek` of a stamped container is a
+            // LENT read unless its consumer takes a reference of its own right
+            // here (`confirmFnSlotReadTaken` reads it through the `_tracked`
+            // twin, which records no lend).
+            if (m == "Peek" && esz == 8 && isSeqFnValueSlotPaired(recvTy))
+                noteFnSlotLentRead(elemV, getCall);
+            return elemV;
         }
         // .Set(i, v)
         if (m == "Set" && call.args.size() == 2 &&
@@ -13104,13 +13132,48 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (recvTy && !recvTy->genericArgs.empty() && recvTy->genericArgs[0])
                 retTy = lowerTypeRef(recvTy->genericArgs[0]);
             llvm::AllocaInst* out = entryAlloca(retTy);
-            auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            // #9543 lane B (§28.9 / §28.11, v0.361): `Dequeue` / `Pop` of a
+            // stamped container MOVES the value out, and the slot's reference
+            // with it. The read records no lend (nothing reads the slot again)
+            // and the remove gives nothing back; then exactly one give-back:
+            //   * the chain call `q.Dequeue()()`, which releases the value
+            //     right after the call (Calls2's `!calleeSym` arm), takes the
+            //     slot's reference over (`bz_seq_fnval_move_out`);
+            //   * a consumer that takes a reference of its own right here (an
+            //     alias-owned local's bind, a dictionary store) confirms the
+            //     read, and the slot's reference goes back by the rule
+            //     (`bz_seq_fnval_let_go`);
+            //   * every other consumer keeps a plain copy, and the slot's
+            //     reference goes back as a lent one (`bz_seq_fnval_drop_out`:
+            //     an extra is released, one the value always had is kept).
+            // An unstamped container's remove behaves as before.
+            const bool seqMoveOut = esz == 8 && isSeqFnValueSlotPaired(recvTy);
+            auto* getFn = declareC(
+                seqMoveOut ? "bz_array_get_tracked" : "bz_array_get",
+                llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
-            auto* remFn = declareC("bz_array_remove_at", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), i64()});
+            auto* remFn = declareC(
+                seqMoveOut ? "bz_array_remove_at_kept" : "bz_array_remove_at",
+                llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), i64()});
             builder_.CreateCall(remFn, {recv, idx, builder_.getInt64(esz)});
-            return builder_.CreateLoad(retTy, out, "arr.pop");
+            llvm::Value* popV = builder_.CreateLoad(retTy, out, "arr.pop");
+            if (seqMoveOut) {
+                if (fnSlotChainCalleeCall_ == &call) {
+                    fnSlotChainCalleeCall_ = nullptr;
+                    builder_.CreateCall(
+                        declareC("bz_seq_fnval_move_out",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+                        {recv, popV});
+                } else {
+                    llvm::CallInst* drop = builder_.CreateCall(
+                        declareC("bz_seq_fnval_drop_out",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+                        {recv, popV});
+                    noteFnSlotLentRead(popV, drop);
+                    seqFnDropOutResult_ = popV;
+                }
+            }
+            return popV;
         }
         // §4.11/§4.12 (#725): Stack.TryPop/TryPeek, Queue.TryDequeue/TryPeek
         // (out item: T): bool. On a non-empty collection, write the top (Stack)

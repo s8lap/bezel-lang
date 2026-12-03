@@ -188,6 +188,67 @@ constexpr FnSlotSink fnSlotSinkForCollectionHead(std::string_view head) {
     return FnSlotSink::None;
 }
 
+// #9543 lane B (§28.9 / §28.11, v0.361; stdlib §4.6, §4.11): the element slot
+// of a built-in `Queue<F>`, `Stack<F>` or `LinkedList<F>`, keyed on its head
+// name. Its own table, not a row of `fnSlotSinkForCollectionHead`, because
+// these kinds are paired BY A RUNTIME STAMP rather than by the compiler (see
+// `isFnSlotSinkPairedByStamp`).
+constexpr FnSlotSink fnSlotSinkForSequenceHead(std::string_view head) {
+    if (head == "Queue") return FnSlotSink::QueueElement;
+    if (head == "Stack") return FnSlotSink::StackElement;
+    if (head == "LinkedList") return FnSlotSink::LinkedListElement;
+    return FnSlotSink::None;
+}
+
+// #9543 lane B: is `k` paired by the RUNTIME? Its container is stamped at
+// construction, while still empty (`bz_seq_fnval_pair` / `bz_llist_fnval_pair`),
+// and from then on the RUNTIME takes the slot's reference at every store and
+// gives it back through the dictionary value slot's rule (lane A's
+// `dict_fnval_giveback`) at every let-go: free, `Clear`, a remove, an unlink.
+// Every runtime read that hands an element out records a lend. So none of
+// `isFnSlotSinkPaired`'s compiler parts apply to these kinds: no codegen take
+// (it would take twice), and no release thunk (the runtime ignores the
+// disposer). The escape relief is NOT `fnSlotSinkStoreRelievesSource`'s: it
+// is `fnSlotSinkForSequenceStore` below, with a runtime half of its own. What
+// codegen adds otherwise is
+// precision only: a fresh producer's store hands its reference over
+// (`bz_seq_fnval_adopt`), a reader that takes a reference of its own reads
+// through a `_tracked` twin (`confirmFnSlotReadTaken`), and a value moved out
+// by `Dequeue` / `Pop` carries the slot's reference with it.
+constexpr bool isFnSlotSinkPairedByStamp(FnSlotSink k) {
+    return k == FnSlotSink::QueueElement || k == FnSlotSink::StackElement ||
+           k == FnSlotSink::LinkedListElement;
+}
+
+// #9543 lane B: the stamped sink that argument `argIndex` of a built-in store
+// METHOD `member` reaches, for a receiver of head `head` (the same built-in
+// caveat as `fnSlotSinkForBuiltinStore`): `Enqueue(v)`, `Push(v)`,
+// `AddFirst(v)` / `AddLast(v)` and `AddBefore(node, v)` / `AddAfter(node, v)`
+// (stdlib §4.6, §4.11). Its own table, not rows of `fnSlotSinkForBuiltinStore`,
+// because the relief it gives differs: the escape walk relieves a bare
+// closure LOCAL stored here (it releases its own reference at its scope end),
+// and that is sound only because the store re-counts the slot's reference as
+// one the value always had (`Emitter::emitSeqFnValueStoreHandoff`,
+// `bz_seq_fnval_relieved`) and a stamped container keeps every reference while
+// it has lent a value (`seq_slot_giveback`). An unstamped container's slot
+// takes a reference of its own in the same call and never gives it back.
+constexpr FnSlotSink fnSlotSinkForSequenceStore(std::string_view head,
+                                                std::string_view member,
+                                                std::size_t argIndex) {
+    const FnSlotSink k = fnSlotSinkForSequenceHead(head);
+    if (k == FnSlotSink::QueueElement && member == "Enqueue")
+        return argIndex == 0 ? k : FnSlotSink::None;
+    if (k == FnSlotSink::StackElement && member == "Push")
+        return argIndex == 0 ? k : FnSlotSink::None;
+    if (k == FnSlotSink::LinkedListElement) {
+        if (member == "AddFirst" || member == "AddLast")
+            return argIndex == 0 ? k : FnSlotSink::None;
+        if (member == "AddBefore" || member == "AddAfter")
+            return argIndex == 1 ? k : FnSlotSink::None;
+    }
+    return FnSlotSink::None;
+}
+
 // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): the VALUE-slot
 // sink of a built-in BORROWING dictionary, keyed on its head name. Its own
 // table, not a row of `fnSlotSinkForCollectionHead`: that table names the

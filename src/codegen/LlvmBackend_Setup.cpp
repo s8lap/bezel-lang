@@ -21672,8 +21672,12 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // the captured-cell overwrite has no such gate, and a reference taken in
     // a body whose release sites are off can only leak.
     if (v && v->getType()->isPointerTy() &&
-        closureAliasOwned_.count(static_cast<const void*>(declNode)))
+        closureAliasOwned_.count(static_cast<const void*>(declNode))) {
         emitClosureRetain(v);
+        // #9543 lane B (§28.9, v0.361): a `Dequeue()` / `Pop()` bind's
+        // move-out read is confirmed by the reference just taken.
+        confirmSeqFnTakeOut(v);
+    }
     // #422 / #429 / §27.5 / §28.9: if this `var` closure (function-typed) local
     // was proven non-escaping and initialized by a +1 closure producer (a lambda
     // expression, a method reference, or a call to a user-defined closure-
@@ -37339,6 +37343,17 @@ static bool isBuiltinArrayFunctionElementStore(const ast::Expr* callee, size_t i
     const sema::TypeRef* rt = ctx.exprType(*ma->target);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;
+    // #9543 lane B (§28.9 / §28.11, v0.361): a stamped `Queue<F>` /
+    // `Stack<F>` / `LinkedList<F>` store relieves a bare closure local too
+    // (`fnSlotSinkForSequenceStore`, LlvmBackend_FnSlotSink.hpp, for why it is
+    // sound). A nullable element is not paired, so it keeps the escape.
+    if (isFnSlotSinkPairedByStamp(
+            fnSlotSinkForSequenceStore(rt->headName(), ma->member, i))) {
+        const sema::TypeRef* el =
+            rt->genericArgs.size() == 1 ? rt->genericArgs[0] : nullptr;
+        return el && !el->nullable &&
+               el->kind == sema::TypeRef::Kind::Function;
+    }
     const FnSlotSink kind =
         fnSlotSinkForBuiltinStore(rt->headName(), ma->member, i);
     if (!fnSlotSinkStoreRelievesSource(kind)) return false;
@@ -53122,6 +53137,38 @@ void Emitter::collectClosureReleaseEligible(
     // the alias owns its reference from the bind, and the capture machinery
     // (the env destructor, or the deferred content release that replaces it
     // when the enclosing body writes the cell) releases it exactly once.
+    // #9543 lane B (§28.9, v0.361): the `Dequeue()` / `Pop()` binds whose
+    // local the rest of its block only INVOKES. Only these are admitted as
+    // owned aliases below: an owned alias copied into another holder (`g2 :=
+    // g;`) is released at its scope end while the copy lives on — a defect of
+    // the owned-alias arm that the `Array` / field reads already show on the
+    // base, and that the move-out read must not inherit.
+    std::unordered_set<const void*> seqMoveOutInvokedOnly;
+    std::function<void(const std::vector<std::unique_ptr<ast::Stmt>>&)>
+        seqMoveOutScan = [&](const std::vector<std::unique_ptr<ast::Stmt>>& v) {
+            for (std::size_t j = 0; j < v.size(); ++j) {
+                const ast::Stmt* s = v[j].get();
+                if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
+                    if (isSeqFnMoveOutCall(ld->initializer.get()) &&
+                        stmtsAfterUseNameOnlyByInvocation(v, j, ld->name))
+                        seqMoveOutInvokedOnly.insert(static_cast<const void*>(s));
+                } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+                    seqMoveOutScan(is->ifBranch.body);
+                    for (const auto& el : is->elifBranches) seqMoveOutScan(el.body);
+                    seqMoveOutScan(is->elseBody);
+                } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+                    seqMoveOutScan(ws->body);
+                } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+                    seqMoveOutScan(fs->body);
+                } else if (auto* db = dynamic_cast<const ast::DoEndBlock*>(s)) {
+                    seqMoveOutScan(db->body);
+                } else if (auto* tr = dynamic_cast<const ast::TryStmt*>(s)) {
+                    seqMoveOutScan(tr->body);
+                    seqMoveOutScan(tr->finallyBody);
+                }
+            }
+        };
+    seqMoveOutScan(body);
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
         if (!s) return;
         {
@@ -53169,9 +53216,17 @@ void Emitter::collectClosureReleaseEligible(
                 const sema::TypeRef* lt = nullptr;
                 if (v.type) lt = ctx_.resolvedType(*v.type);
                 if (!lt) lt = ctx_.exprType(*v.init);
+                // #9543 lane B (§28.9 / §28.11, v0.361): a `Dequeue()` /
+                // `Pop()` of a stamped container is admitted as an alias-owned
+                // bind as well. Its bind takes a reference of the local's own
+                // and confirms the move-out read (`confirmSeqFnTakeOut`), so
+                // the slot's reference goes back by the rule; from there the
+                // local is exactly an alias of a holder that has let go.
                 if (lt && !lt->nullable &&
                     lt->kind == sema::TypeRef::Kind::Function &&
-                    isBorrowedClosureRead(v.init)) {
+                    (isBorrowedClosureRead(v.init) ||
+                     (isSeqFnMoveOutCall(v.init) &&
+                      seqMoveOutInvokedOnly.count(static_cast<const void*>(s))))) {
                     // fix #8440 / fix #8479: an alias owns its reference
                     // from the bind (see the header comment above) and is
                     // walked as a producer-initialized local.

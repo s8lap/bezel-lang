@@ -11176,6 +11176,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     stampOwningLlistElemDisposer(
                         l, rt->genericArgs.empty() ? nullptr : rt->genericArgs[0],
                         common::isOwningPrefixedName(colName));
+                    emitSeqFnValueStamp(l, rt);  // #9543 lane B (§28.9, v0.361)
                     return l;
                 };
                 if (ne.args.empty() || !ne.args[0].value) return allocEmpty();
@@ -11787,6 +11788,10 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // fix #6776 (§8.2): the per-instantiation type tag, read back by
                     // `o is Array<T>` and the through-`Object` ToString.
                     stampBuiltinTypeDesc(arr, rt);
+                    // #9543 lane B (§28.9 / §28.11, v0.361): a `Queue<F>` /
+                    // `Stack<F>` slot holds a reference of its own (stamped
+                    // while empty; a no-op for every other type).
+                    emitSeqFnValueStamp(arr, rt);
                     return arr;
                 };
                 if (!ne.args.empty() && ne.args[0].value) {

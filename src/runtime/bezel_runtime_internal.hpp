@@ -560,6 +560,20 @@ struct bz_array_t {
     // APPENDED last: {…, coown_unowned@88, order_ranks@96, order_nranks@104}.
     int64_t* order_ranks;
     int64_t  order_nranks;
+    // #9543 lane B (§28.9 / §28.11, v0.361; stdlib §4.11): the function-value
+    // PAIRING of a `Queue<F>` / `Stack<F>` (bz_seq_fnval_pair, called by
+    // codegen while the container is EMPTY, at `new`). Zero (the calloc
+    // default) is byte-for-byte the unpaired behaviour. A paired array's
+    // slots each hold a reference of their own (a fresh producer's, moved in,
+    // or an EXTRA one, taken by every other store), and every reading entry
+    // point records the hand-out (`fn_lent`); the slot's give-back is
+    // `dict_fnval_giveback` (bezel_runtime_collections.cpp), with `fn_pins`
+    // (an iteration in progress, bz_seq_fnval_pin) read as lent too.
+    // APPENDED last: {…, order_nranks@104, fn_paired@112, fn_lent@113,
+    // fn_pins@116}.
+    int8_t   fn_paired;
+    int8_t   fn_lent;
+    int32_t  fn_pins;
 };
 typedef struct { char* data; int64_t len; uint8_t width; int64_t rc; } bz_string_hdr;
 struct bz_string_struct {

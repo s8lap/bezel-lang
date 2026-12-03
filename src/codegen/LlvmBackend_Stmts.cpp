@@ -11471,8 +11471,27 @@ bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
                     flag, llvm::ConstantInt::get(i8Ty, 0), "cd.disposed");
                 emitGuardThrow(disposed, "DisposedAccessException");
             }
+            // #9543 lane B (§28.9 / §28.11, v0.361): iterating a stamped
+            // `Queue<F>` / `Stack<F>` whose body only INVOKES the iteration
+            // variable keeps no copy past the loop, so it reads through the
+            // `_tracked` twin (no lend) and PINS the container while it runs:
+            // every give-back during the loop is then a lent one, so the value
+            // being called stays alive. An exit that skips the unpin (a
+            // `return`, a throw) leaves the container read as lent: a leak.
+            const bool seqPin =
+                esz == 8 && !fs.isAwait && !fs.withExpr &&
+                isSeqFnValueSlotPaired(iterTy) &&
+                iterTy->headName() != "LinkedList" &&
+                stmtsUseNameOnlyByInvocation(fs.body, fs.varName);
+            if (seqPin)
+                builder_.CreateCall(declareC("bz_seq_fnval_pin",
+                                             llvm::Type::getVoidTy(llvm_),
+                                             {ptrTy()}),
+                                    {arrObj});
             auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
-            auto* ptrAtFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrAtFn = declareC(
+                seqPin ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at",
+                ptrTy(), {ptrTy(), i64(), i64()});
             // §29.12 / #1232: capture mod epoch before the loop starts.
             auto* getModFn = declareC("bz_array_get_mod", i64(), {ptrTy()});
             llvm::Value* epochVal = builder_.CreateCall(getModFn, {arrObj}, "arr.epoch");
@@ -11545,6 +11564,11 @@ bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
                 idxSlotR);
             builder_.CreateBr(condBBR);
             builder_.SetInsertPoint(endBBR);
+            if (seqPin)
+                builder_.CreateCall(declareC("bz_seq_fnval_unpin",
+                                             llvm::Type::getVoidTy(llvm_),
+                                             {ptrTy()}),
+                                    {arrObj});
             // #1055: a fresh `owned` Array materializer iterated directly as the
             // for-in source (`for var p in s.Split(',') do … end`) is owned by
             // nothing and leaks. Reclaim it here at the loop exit, which both

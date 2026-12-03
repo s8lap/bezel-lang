@@ -1030,6 +1030,14 @@ inline bool isLambdaExprBodyVoidBuiltin(const ast::LambdaExpr& lam) {
 // (release at the local's scope end, LlvmBackend_Setup.cpp).
 bool calleeBodyUsesFormalOnlyByInvocation(const ast::MethodDecl& md,
                                           std::string_view name);
+// #9543 lane B: the same walk over a `for` body for its iteration variable.
+bool stmtsUseNameOnlyByInvocation(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        std::string_view name);
+// The same walk over the statements AFTER index `from` of one block.
+bool stmtsAfterUseNameOnlyByInvocation(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts, std::size_t from,
+        std::string_view name);
 
 // fix #8743 (§7.7 / §12.7 / §28.14, v0.359): the same fail-closed walk, which
 // ALSO admits a comparison of the formal against the `null` literal and an
@@ -17587,6 +17595,51 @@ private:
         if (a >= dictTy->genericArgs.size()) return false;
         return isFnSlotPaired(kind, dictTy->genericArgs[a]);
     }
+
+    // #9543 lane B (§28.9 / §28.11, v0.361; LlvmBackend_FnSlotSink.hpp,
+    // `isFnSlotSinkPairedByStamp`): is `collTy` a built-in `Queue<F>`,
+    // `Stack<F>` or `LinkedList<F>` whose element is a NON-nullable function
+    // type, i.e. a container its construction stamps? The stamp, not this
+    // static answer, decides the runtime's take and give-back; this predicate
+    // only gates codegen's precision steps (adopt, `_tracked` reads, the
+    // `Dequeue` / `Pop` move-out). Defined in LlvmBackend_ElementPolicy.cpp.
+    bool isSeqFnValueSlotPaired(const sema::TypeRef* collTy) const;
+    // Stamp a just-constructed, EMPTY container of type `collTy` (no-op for
+    // every other type). `coll` is the runtime array / list pointer.
+    void emitSeqFnValueStamp(llvm::Value* coll, const sema::TypeRef* collTy);
+    // A FRESH producer's value `v` was just stored into `coll`: the store took
+    // an extra reference in the runtime; hand the producer's own over.
+    void emitSeqFnValueAdopt(llvm::Value* coll, llvm::Value* v,
+                             const sema::TypeRef* collTy);
+    // The hand-off half of a store of `v` (spelled `arg`) into `coll`: a
+    // fresh producer adopts (above); a bare closure LOCAL re-counts the
+    // slot's reference as one the value always had (`bz_seq_fnval_relieved`),
+    // so the local may release its own at its scope end (the escape walk's
+    // relief, `isStampedSequenceFunctionElementStore` in Setup.cpp).
+    void emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
+                                    const sema::TypeRef* collTy,
+                                    const ast::Expr* arg);
+    // The CallExpr whose result the chain arm (`q.Dequeue()()`, Calls2's
+    // `!calleeSym` arm) releases right after invoking it, while that callee
+    // is being lowered; null otherwise.
+    const ast::CallExpr* fnSlotChainCalleeCall_ = nullptr;
+    // A function-typed local bound from a `Dequeue()` / `Pop()` of a stamped
+    // container has JUST retained `v` (its alias-owned bind): if `v` is the
+    // pending move-out read, confirm it (`drop_out` -> `let_go`).
+    bool confirmSeqFnTakeOut(llvm::Value* v);
+    llvm::Value* seqFnDropOutResult_ = nullptr;  // that read's result
+    // Is `callee` (a direct call's callee) `s.First!` / `s.Last!` of a
+    // stamped `LinkedList<F>` (the `!` optional)?
+    bool isLlistFnSlotChainCallee(const ast::Expr* callee) const;
+    // The `bz_llist_node_value_ptr` calls in the current function, and the
+    // ONE emitted since `before` was collected (null unless exactly one).
+    void collectLlistValueReads(
+        std::unordered_set<const llvm::Instruction*>& out) const;
+    llvm::CallInst* newLlistValueRead(
+        const std::unordered_set<const llvm::Instruction*>& before) const;
+    // Is `init` a `Dequeue()` / `Pop()` of a container `isSeqFnValueSlotPaired`
+    // accepts (the local-bind admission, collectClosureReleaseEligible)?
+    bool isSeqFnMoveOutCall(const ast::Expr* init) const;
 
     // fix #9104 / #9112 (§28.11, §28.9, v0.359): the GIVE-BACK half of the
     // function row — the per-element RELEASE thunk (the `void(void*)` callback

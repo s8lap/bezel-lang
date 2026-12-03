@@ -697,4 +697,138 @@ void Emitter::emitFnSlotTake(llvm::Value* v, const ast::Expr* arg) {
     emitClosureRetain(v);
 }
 
+
+// #9543 lane B (§28.9 / §28.11, v0.361; stdlib §4.6, §4.11): the
+// `Queue<F>` / `Stack<F>` / `LinkedList<F>` element slot, paired by a RUNTIME
+// stamp (LlvmBackend_FnSlotSink.hpp, `isFnSlotSinkPairedByStamp`). The stamp
+// is set where the container is built, while it is still empty; codegen's
+// part beyond that is precision only (a missed step leaks, never releases).
+bool Emitter::isSeqFnValueSlotPaired(const sema::TypeRef* collTy) const {
+    if (!collTy || collTy->kind != sema::TypeRef::Kind::Named ||
+        collTy->declaration || collTy->genericArgs.size() != 1)
+        return false;
+    if (!isFnSlotSinkPairedByStamp(fnSlotSinkForSequenceHead(collTy->headName())))
+        return false;
+    const sema::TypeRef* el = collTy->genericArgs[0];
+    return el && !el->nullable && isFunctionElementSlotType(el);
+}
+
+void Emitter::emitSeqFnValueStamp(llvm::Value* coll,
+                                  const sema::TypeRef* collTy) {
+    if (!coll || !coll->getType()->isPointerTy() ||
+        !isSeqFnValueSlotPaired(collTy))
+        return;
+    const bool llist = collTy->headName() == "LinkedList";
+    builder_.CreateCall(
+        declareC(llist ? "bz_llist_fnval_pair" : "bz_seq_fnval_pair",
+                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        {coll});
+}
+
+void Emitter::emitSeqFnValueAdopt(llvm::Value* coll, llvm::Value* v,
+                                  const sema::TypeRef* collTy) {
+    if (!coll || !v || !coll->getType()->isPointerTy() ||
+        !v->getType()->isPointerTy() || !isSeqFnValueSlotPaired(collTy))
+        return;
+    const bool llist = collTy->headName() == "LinkedList";
+    builder_.CreateCall(
+        declareC(llist ? "bz_llist_fnval_adopt" : "bz_seq_fnval_adopt",
+                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+        {coll, v});
+}
+
+void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
+                                         const sema::TypeRef* collTy,
+                                         const ast::Expr* arg) {
+    if (!arg || !isSeqFnValueSlotPaired(collTy)) return;
+    if (isClosureSlotProducer(arg)) {
+        emitSeqFnValueAdopt(coll, v, collTy);
+        return;
+    }
+    // A bare closure LOCAL that owns a reference it releases at its scope end
+    // (the escape walk relieved it through `isBuiltinArrayFunctionElementStore`'s
+    // sequence row, LlvmBackend_Setup.cpp, or it was release-eligible anyway):
+    // the slot's reference is re-counted as one the value always had. A local
+    // that releases nothing (a `for var f in d` element, an alias) and a
+    // parameter (call-bounded, §28.14) keep the store's reference as an extra
+    // one, which a give-back releases: re-counting theirs would strand it.
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(arg);
+    if (!id) return;
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!loc || !loc->decl || currentFn_ != closureReleaseEligibleFn_) return;
+    const void* key = static_cast<const void*>(loc->decl);
+    if (!closureEscapingScopeEndRelease_.count(key) &&
+        !closureReleaseEligible_.count(key))
+        return;
+    if (!coll || !v || !coll->getType()->isPointerTy() ||
+        !v->getType()->isPointerTy())
+        return;
+    const bool llist = collTy->headName() == "LinkedList";
+    builder_.CreateCall(
+        declareC(llist ? "bz_llist_fnval_relieved" : "bz_seq_fnval_relieved",
+                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+        {coll, v});
+}
+
+bool Emitter::isSeqFnMoveOutCall(const ast::Expr* init) const {
+    auto* call = dynamic_cast<const ast::CallExpr*>(init);
+    if (!call || !call->args.empty()) return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+    if (!ma || !ma->target) return false;
+    const sema::TypeRef* rt = ctx_.exprType(*ma->target);
+    if (!isSeqFnValueSlotPaired(rt)) return false;
+    const std::string_view head = rt->headName();
+    return (head == "Queue" && ma->member == "Dequeue") ||
+           (head == "Stack" && ma->member == "Pop");
+}
+
+bool Emitter::confirmSeqFnTakeOut(llvm::Value* v) {
+    // Only the move-out read the Dequeue / Pop arm noted (its `drop_out`
+    // give-back); every other pending read keeps its own consumers' rules.
+    if (!v || seqFnDropOutResult_ != v || lastFnSlotLentRead_.result != v)
+        return false;
+    seqFnDropOutResult_ = nullptr;
+    return confirmFnSlotReadTaken(v);
+}
+
+bool Emitter::isLlistFnSlotChainCallee(const ast::Expr* callee) const {
+    const ast::Expr* e = callee;
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+        e = pb->operand.get();
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
+    if (!ma || !ma->target || (ma->member != "First" && ma->member != "Last"))
+        return false;
+    const sema::TypeRef* rt = ctx_.exprType(*ma->target);
+    return isSeqFnValueSlotPaired(rt) && rt->headName() == "LinkedList";
+}
+
+static bool isLlistValueRead(const llvm::Instruction& ins) {
+    auto* cb = llvm::dyn_cast<llvm::CallInst>(&ins);
+    const llvm::Function* f = cb ? cb->getCalledFunction() : nullptr;
+    return f && f->getName() == "bz_llist_node_value_ptr";
+}
+
+void Emitter::collectLlistValueReads(
+        std::unordered_set<const llvm::Instruction*>& out) const {
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || !bb->getParent()) return;
+    for (llvm::BasicBlock& b : *bb->getParent())
+        for (llvm::Instruction& ins : b)
+            if (isLlistValueRead(ins)) out.insert(&ins);
+}
+
+llvm::CallInst* Emitter::newLlistValueRead(
+        const std::unordered_set<const llvm::Instruction*>& before) const {
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || !bb->getParent()) return nullptr;
+    llvm::CallInst* found = nullptr;
+    for (llvm::BasicBlock& b : *bb->getParent())
+        for (llvm::Instruction& ins : b)
+            if (isLlistValueRead(ins) && !before.count(&ins)) {
+                if (found) return nullptr;  // more than one: not this shape
+                found = llvm::cast<llvm::CallInst>(&ins);
+            }
+    return found;
+}
+
 } // namespace bezel::codegen

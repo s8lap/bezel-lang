@@ -6872,6 +6872,12 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
     auto llRetainElem = [&](llvm::Value* v, const ast::Expr* argExpr) {
         if (llIsStrElem && !isPlusOneStringProducer(argExpr)) emitStringRetain(v);
     };
+    // #9543 lane B (§28.9 / §28.11, v0.361): a stamped `LinkedList<F>` node
+    // took a reference of its own in the runtime (`llist_node_alloc`); a fresh
+    // producer's value hands its reference over to the node.
+    auto llAdoptFn = [&](llvm::Value* v, const ast::Expr* argExpr) {
+        if (!isOwning) emitSeqFnValueStoreHandoff(recv, v, recvTy, argExpr);
+    };
     // fix #2692 / §28.11 / §28.9: the RELEASE half of the same co-ownership, for
     // the removal operations. Every removal below hands the runtime a per-element
     // disposer that `bz_llist_remove_first/_last/_node` invokes EXACTLY ONCE on
@@ -6990,6 +6996,7 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
                             {ptrTy(), ptrTy(), i64()});
         llvm::Value* r = builder_.CreateCall(fn,
             {recv, slot, builder_.getInt64(esz)}, "ll.addFirst");
+        llAdoptFn(v, call.args[0].value.get());
         // fix #1970 / §28.4 / §28.6: for OwningLinkedList<T>.AddFirst the
         // element parameter is `owned`, so a bare owned local/param argument's
         // ownership just transferred into the list (the runtime mem-copies
@@ -7042,6 +7049,7 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
                             {ptrTy(), ptrTy(), i64()});
         llvm::Value* r = builder_.CreateCall(fn,
             {recv, slot, builder_.getInt64(esz)}, "ll.addLast");
+        llAdoptFn(v, call.args[0].value.get());
         // fix #1970 / §28.4 / §28.6: see the AddFirst note above — the
         // OwningLinkedList AddLast path transfers ownership of the element;
         // null the caller's slot so the UnwindIneligibleWalker-eligible local
@@ -7071,6 +7079,7 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
                             {ptrTy(), ptrTy(), ptrTy(), i64()});
         llvm::Value* r = builder_.CreateCall(fn,
             {recv, node, slot, builder_.getInt64(esz)}, "ll.addBefore");
+        llAdoptFn(v, call.args[1].value.get());
         // fix #1970 / §28.4 / §28.6: see the AddFirst note — for
         // OwningLinkedList.AddBefore the element (arg 1) is `owned` and has
         // just been transferred into the new list node; null the caller's
@@ -7094,6 +7103,7 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
                             {ptrTy(), ptrTy(), ptrTy(), i64()});
         llvm::Value* r = builder_.CreateCall(fn,
             {recv, node, slot, builder_.getInt64(esz)}, "ll.addAfter");
+        llAdoptFn(v, call.args[1].value.get());
         // fix #1970 / §28.4 / §28.6: see the AddFirst note — for
         // OwningLinkedList.AddAfter the element (arg 1) is `owned` and has
         // just been transferred into the new list node; null the caller's

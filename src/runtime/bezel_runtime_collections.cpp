@@ -595,6 +595,205 @@ static void bz_array_grow(bz_array_t* arr, int64_t elem_size, int64_t min_cap) {
 // fix #4748 / stdlib §4.4: forward declaration — implementation below.
 static inline void bz_throw_invalid_operation(void);
 
+// ---------------------------------------------------------------------------
+// #9543 lane B (§28.9 / §28.11, v0.361; stdlib §4.6, §4.11): the function
+// VALUE slot of a `Queue<F>` / `Stack<F>` (this array) and of a
+// `LinkedList<F>` (the list below) holds a reference of its own.
+//
+// It is the dictionary value slot's pairing (lane A, *the function VALUE slot
+// of a `Dictionary`* below), one container kind over, and it gives a
+// reference back by the SAME routine (`dict_fnval_giveback`), so its argument
+// carries over unchanged: a slot's reference is a fresh producer's, moved in,
+// or an EXTRA one, counted on the cell; an extra one is always given back,
+// and one the value always had is given back only while the container has
+// not LENT a value — every runtime entry point that hands an element out
+// (`bz_array_get`, `bz_array_ptr_at`, a copy, a slice, a sort, a drain, the
+// enumerator, `bz_llist_node_value_ptr`) records the hand-out. Codegen never
+// reads either struct, so there is no other way to get a value out.
+//
+// What differs from the dictionary is WHERE the pairing is decided. A queue's
+// storage is the ordinary `bz_array_t`, shared with every array-backed kind,
+// so the pairing is a STAMP on the header (`fn_paired`), set by codegen while
+// the container is still EMPTY (`bz_seq_fnval_pair`, at `new`). Every store
+// into a stamped container takes an extra reference in the runtime itself
+// (`bz_array_add` / `insert_at` / `set`, and the list's `add_*`), so a store
+// spelling the compiler does not know still pays for its slot; a fresh
+// producer's store then hands its own reference over (`bz_seq_fnval_adopt`).
+// Every letting-go path of a stamped container (free, Clear, a disposing
+// remove, the list's unlink) gives each slot back through the rule and
+// IGNORES the disposer it was passed, so no caller can release a slot outside
+// the rule. An unstamped container (a literal, a runtime-produced array,
+// every non-function element) behaves exactly as before.
+//
+// A value MOVED OUT of a slot (`Dequeue` / `Pop`) takes the slot's reference
+// with it: `bz_seq_fnval_take_out` gives the caller a reference of its own
+// and the slot's back by the rule, `bz_seq_fnval_drop_out` hands a plain copy
+// and gives the slot's back as a lent one, and `bz_seq_fnval_move_out` (the
+// chain call `q.Dequeue()()`, whose caller releases the value right after
+// the call — what it did before pairing) transfers the slot's reference.
+// ---------------------------------------------------------------------------
+extern "C" void bz_closure_retain(void* c);
+extern "C" void bz_closure_release(void* c);
+extern "C" void bz_dict_fnval_take(void* v);
+static void dict_fnval_giveback(bool lent, void* v);
+
+static inline bool seq_fn_paired(const bz_array_t* a) {
+    return a && a->fn_paired;
+}
+// Record a hand-out of a paired container's element (idempotent; see
+// `dict_lend_vals` for the relaxed-store reasoning).
+static inline void seq_lend(bz_array_t* a) {
+    if (!seq_fn_paired(a)) return;
+    if (!__atomic_load_n(&a->fn_lent, __ATOMIC_RELAXED))
+        __atomic_store_n(&a->fn_lent, (int8_t)1, __ATOMIC_RELAXED);
+}
+static inline bool seq_is_lent(const bz_array_t* a) {
+    return __atomic_load_n(&a->fn_lent, __ATOMIC_RELAXED) != 0 ||
+           __atomic_load_n(&a->fn_pins, __ATOMIC_RELAXED) > 0;
+}
+// The give-back of a queue / stack / list slot: lane A's dictionary rule,
+// with the CONTAINER's lent state (`fn_lent` / an active `foreach` pin)
+// standing for the dictionary's per-read lend. An extra reference goes
+// back; a reference the value always had is kept while a copy is out.
+static void seq_slot_giveback(bool containerLent, void* v) {
+    dict_fnval_giveback(containerLent, v);
+}
+// Give every slot of a paired array back (the container lets them all go).
+static void seq_giveback_all(bz_array_t* a) {
+    if (!a->data) return;
+    const bool lent = seq_is_lent(a);
+    for (int64_t i = a->count - 1; i >= 0; --i) {
+        void* v = ((void**)a->data)[i];
+        if (v) seq_slot_giveback(lent, v);
+    }
+}
+
+extern "C" void bz_seq_fnval_pair(void* arrp) {
+    auto* a = (bz_array_t*)arrp;
+    if (!a || a->count != 0) return;  // only an EMPTY container is stamped
+    if (bz_array_is_canonical_empty(arrp)) return;  // shared: never stamped
+    a->fn_paired = 1;
+}
+// The store of a FRESH producer's value into a paired container: the store
+// took an extra reference, and the producer's own reference becomes the
+// slot's (a reference this value has always had). Unpaired: nothing was
+// taken, and the producer's reference stays in the slot as before.
+static void seq_fnval_adopt(void* v) {
+    uint8_t* c = (uint8_t*)bz_closure_base(v);
+    if (!c) return;
+    uint32_t* xp = (uint32_t*)(c + BZ_CLOSURE_SLOT_EXTRA_OFFSET);
+    uint32_t x = __atomic_load_n(xp, __ATOMIC_RELAXED);
+    while (x > 0 && x < UINT32_MAX) {
+        if (__atomic_compare_exchange_n(xp, &x, x - 1, true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            bz_closure_release(c);
+            return;
+        }
+    }
+}
+extern "C" void bz_seq_fnval_adopt(void* arrp, void* v) {
+    if (!seq_fn_paired((bz_array_t*)arrp) || !v) return;
+    seq_fnval_adopt(v);
+}
+// The store of a closure LOCAL that releases its own reference at its scope
+// end (the escape walk's relief for this store): the slot's reference must
+// then be one the value ALWAYS had — given back only while nothing was lent —
+// never an extra one, which the rule gives back even while a copy is out
+// (that copy would otherwise live on the local's reference, which is going).
+// Paired: the store's extra reference is re-counted as such (no release).
+// Unpaired: nothing was taken, so the slot takes a reference of its own here
+// (never given back: a leak, never a release).
+static void seq_fnval_relieved(bool paired, void* v) {
+    uint8_t* c = (uint8_t*)bz_closure_base(v);
+    if (!c) return;
+    if (!paired) {
+        bz_closure_retain(c);
+        return;
+    }
+    uint32_t* xp = (uint32_t*)(c + BZ_CLOSURE_SLOT_EXTRA_OFFSET);
+    uint32_t x = __atomic_load_n(xp, __ATOMIC_RELAXED);
+    while (x > 0 && x < UINT32_MAX) {
+        if (__atomic_compare_exchange_n(xp, &x, x - 1, true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return;
+    }
+}
+extern "C" void bz_seq_fnval_relieved(void* arrp, void* v) {
+    if (!arrp || !v) return;
+    seq_fnval_relieved(seq_fn_paired((bz_array_t*)arrp), v);
+}
+// `v` was just read out of slot `arrp` (by a `_tracked` read) and the slot is
+// about to be removed without a give-back. The caller gets a reference of its
+// OWN; the slot's goes back by the rule.
+extern "C" void bz_seq_fnval_take_out(void* arrp, void* v) {
+    auto* a = (bz_array_t*)arrp;
+    if (!v) return;
+    bz_closure_retain(bz_closure_base(v));
+    if (!seq_fn_paired(a)) return;  // the slot held no reference of its own
+    seq_slot_giveback(seq_is_lent(a), v);
+}
+// As above, but the caller keeps a PLAIN copy: the slot's reference goes
+// back as a lent one (an extra reference is released, one the value always
+// had is kept), and the cell remembers that a copy is out.
+extern "C" void bz_seq_fnval_drop_out(void* arrp, void* v) {
+    if (!seq_fn_paired((bz_array_t*)arrp) || !v) return;
+    seq_slot_giveback(true, v);
+}
+// The reader of `v` (just read out of slot `arrp`, the slot then removed
+// without a give-back) has JUST taken a reference of its own and holds it for
+// every use of the value (codegen's `confirmFnSlotReadTaken` swaps the
+// `drop_out` above for this): the slot's reference goes back by the rule.
+extern "C" void bz_seq_fnval_let_go(void* arrp, void* v) {
+    auto* a = (bz_array_t*)arrp;
+    if (!seq_fn_paired(a) || !v) return;
+    seq_slot_giveback(seq_is_lent(a), v);
+}
+// The chain call `q.Dequeue()()`: the caller releases the value right after
+// the call, which is what it did before the slot was paired. The slot's
+// reference is TRANSFERRED to it: an extra one leaves the count, and one the
+// value always had is marked dropped (`owed`), as the rule records it.
+extern "C" void bz_seq_fnval_move_out(void* arrp, void* v) {
+    auto* a = (bz_array_t*)arrp;
+    if (!seq_fn_paired(a) || !v) return;
+    uint8_t* c = (uint8_t*)bz_closure_base(v);
+    if (!c) return;
+    // A lent container (or a lent cell) keeps the slot's reference: the
+    // caller's release after the call is then paid for here (a leak, never a
+    // release a plain copy relies on).
+    if (seq_is_lent(a) ||
+        __atomic_load_n(c + BZ_CLOSURE_SLOT_LENT_OFFSET, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(c + BZ_CLOSURE_SLOT_LENT_OFFSET, (uint8_t)1,
+                         __ATOMIC_RELEASE);
+        bz_closure_retain(c);
+        return;
+    }
+    uint32_t* xp = (uint32_t*)(c + BZ_CLOSURE_SLOT_EXTRA_OFFSET);
+    uint32_t x = __atomic_load_n(xp, __ATOMIC_RELAXED);
+    while (x > 0) {
+        if (__atomic_compare_exchange_n(xp, &x, x - 1, true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return;
+    }
+    __atomic_store_n(c + BZ_CLOSURE_SLOT_OWED_OFFSET, (uint8_t)1,
+                     __ATOMIC_RELEASE);
+}
+// An iteration that reads the container through `_tracked` reads and keeps
+// no copy past itself: while it runs, every give-back is a lent one (the
+// value it is calling stays alive). An exit that skips the unpin only leaves
+// the container read as lent (a leak, never a release).
+extern "C" void bz_seq_fnval_pin(void* arrp) {
+    auto* a = (bz_array_t*)arrp;
+    if (seq_fn_paired(a)) __atomic_add_fetch(&a->fn_pins, 1, __ATOMIC_RELAXED);
+}
+extern "C" void bz_seq_fnval_unpin(void* arrp) {
+    auto* a = (bz_array_t*)arrp;
+    if (seq_fn_paired(a) && __atomic_load_n(&a->fn_pins, __ATOMIC_RELAXED) > 0)
+        __atomic_sub_fetch(&a->fn_pins, 1, __ATOMIC_RELAXED);
+}
+// The give-back marker the compiler may install for these sinks: a no-op, as
+// `bz_dict_fnval_release` is (the release happens behind the rule above).
+extern "C" void bz_seq_fnval_release(void* v) { (void)v; }
+
 void bz_array_add(void* arrp, const void* elem, int64_t elem_size) {
     auto* arr = (bz_array_t*)arrp;
     // fix #4748 / stdlib §4.4: structural mutation during sort callback → longjmp out.
@@ -613,10 +812,21 @@ void bz_array_add(void* arrp, const void* elem, int64_t elem_size) {
     // Without this `a1.Add(a2[0])` appended a Key the array never owned and the
     // walk released it once per stamped array — the §28.9 over-release abort.
     if (arr->str_key_esz > 0) bz_array_take_str_dict_key(arrp, arr->count - 1, elem_size);
+    // #9543 lane B: a paired container's slot takes a reference of its own.
+    if (arr->fn_paired && elem) bz_dict_fnval_take(*(void* const*)elem);
     arr->mod_count++;  // §29.12 / #1232: structural mutation
 }
 
 void bz_array_get(void* arrp, int64_t idx, void* out, int64_t elem_size) {
+    auto* arr = (bz_array_t*)arrp;
+    seq_lend(arr);  // #9543 lane B: a hand-out of a paired slot
+    memcpy(out, (char*)arr->data + idx * elem_size, (size_t)elem_size);
+}
+
+// #9543 lane B: the same read for a reader that takes a reference of its own
+// before anything else runs (codegen's `confirmFnSlotReadTaken`): no record.
+extern "C" void bz_array_get_tracked(void* arrp, int64_t idx, void* out,
+                                     int64_t elem_size) {
     auto* arr = (bz_array_t*)arrp;
     memcpy(out, (char*)arr->data + idx * elem_size, (size_t)elem_size);
 }
@@ -644,6 +854,16 @@ void bz_array_set(void* arrp, int64_t idx, const void* elem, int64_t elem_size) 
             bz_array_replace_coown_slot(arr, idx, elem, elem_size);
             return;
         }
+    }
+    // #9543 lane B: a paired slot is REPLACED — take the incoming value's
+    // reference first, then give the displaced one back by the rule.
+    if (arr->fn_paired && idx >= 0 && idx < arr->count && elem) {
+        void* prev = ((void**)arr->data)[idx];
+        void* next = *(void* const*)elem;
+        if (next) bz_dict_fnval_take(next);
+        memcpy((char*)arr->data + idx * elem_size, elem, (size_t)elem_size);
+        if (prev) seq_slot_giveback(seq_is_lent(arr), prev);
+        return;
     }
     memcpy((char*)arr->data + idx * elem_size, elem, (size_t)elem_size);
 }
@@ -680,7 +900,29 @@ void bz_array_set_disposing(void* arrp, int64_t idx, const void* elem,
     memcpy((char*)arr->data + idx * elem_size, elem, (size_t)elem_size);
 }
 
+static void array_remove_at_raw(void* arrp, int64_t idx, int64_t elem_size);
+
+// #9543 lane B: a remove whose caller keeps a PLAIN copy of the element (or
+// none) gives a paired slot back as a lent one: an extra reference is
+// released, one the value always had is kept (`bz_seq_fnval_drop_out`'s
+// rule). A remove that moved the slot's reference out (codegen's `Dequeue` /
+// `Pop` with a give-back of its own) uses `bz_array_remove_at_kept`.
 void bz_array_remove_at(void* arrp, int64_t idx, int64_t elem_size) {
+    auto* arr = (bz_array_t*)arrp;
+    if (arr && arr->fn_paired && idx >= 0 && idx < arr->count && arr->data &&
+        !(bz_sort_in_progress_arr == arr && bz_sort_jmp_buf)) {
+        void* v = ((void**)arr->data)[idx];
+        if (v) seq_slot_giveback(true, v);
+    }
+    array_remove_at_raw(arrp, idx, elem_size);
+}
+
+extern "C" void bz_array_remove_at_kept(void* arrp, int64_t idx,
+                                        int64_t elem_size) {
+    array_remove_at_raw(arrp, idx, elem_size);
+}
+
+static void array_remove_at_raw(void* arrp, int64_t idx, int64_t elem_size) {
     auto* arr = (bz_array_t*)arrp;
     // fix #4748 / stdlib §4.4: structural mutation during sort callback → longjmp out.
     if (bz_sort_in_progress_arr == arr && bz_sort_jmp_buf) {
@@ -729,6 +971,8 @@ void bz_array_insert_at(void* arrp, int64_t idx, const void* elem,
     arr->count++;
     // fix #6560: the inserted slot joins the population — take its reference.
     if (arr->str_key_esz > 0) bz_array_take_str_dict_key(arrp, idx, elem_size);
+    // #9543 lane B: a paired container's slot takes a reference of its own.
+    if (arr->fn_paired && elem) bz_dict_fnval_take(*(void* const*)elem);
     arr->mod_count++;  // §29.12 / #1232: structural mutation
 }
 
@@ -760,6 +1004,9 @@ void bz_array_clear(void* arrp) {
         // `count` is about to forget; the stamp stays, and `bz_array_add`'s
         // take keeps every later slot owned.
         bz_array_drop_all_str_dict_keys(arrp, /*keep_stamp=*/true);
+        // #9543 lane B: `count` is about to forget every paired slot — give
+        // each one back first (the pairing, like the Key stamp, survives).
+        if (arr->fn_paired) seq_giveback_all(arr);
         arr->count = 0;
         arr->mod_count++;  // §29.12 / #1232: structural mutation
     }
@@ -769,6 +1016,12 @@ void bz_array_clear(void* arrp) {
 void bz_array_clear_disposing(void* arrp, void (*dispose_elem)(void*)) {
     if (!arrp) return;
     auto* arr = (bz_array_t*)arrp;
+    // #9543 lane B: a paired slot is given back by the rule, never through
+    // whatever disposer the caller passed.
+    if (arr->fn_paired) {
+        seq_giveback_all(arr);
+        dispose_elem = nullptr;
+    }
     // fix #4748 / stdlib §4.4: structural mutation during sort callback.
     // Dispose elements FIRST (before any jump), then signal the mutation.
     // Since the sort result is abandoned anyway when a mutation is detected,
@@ -801,11 +1054,16 @@ void bz_array_remove_at_disposing(void* arrp, int64_t idx, int64_t elem_size,
     if (!arrp) return;
     auto* arr = (bz_array_t*)arrp;
     if (idx < 0 || idx >= arr->count) return;
+    if (arr->fn_paired) {  // #9543 lane B: the slot goes back by the rule
+        void* v = arr->data ? ((void**)arr->data)[idx] : nullptr;
+        if (v) seq_slot_giveback(seq_is_lent(arr), v);
+        dispose_elem = nullptr;
+    }
     if (dispose_elem && arr->data) {
         void* elem_ptr = ((void**)arr->data)[idx];
         if (elem_ptr) dispose_elem(elem_ptr);
     }
-    bz_array_remove_at(arrp, idx, elem_size);
+    array_remove_at_raw(arrp, idx, elem_size);  // given back above
 }
 
 // fix #642 / stdlib §4.5: PopAt(i) — copy element at idx into *out (transferring
@@ -816,6 +1074,7 @@ void bz_array_pop_at(void* arrp, int64_t idx, void* out, int64_t elem_size) {
     if (!arrp || !out) return;
     auto* arr = (bz_array_t*)arrp;
     if (idx < 0 || idx >= arr->count) return;
+    seq_lend(arr);  // #9543 lane B: a hand-out of a paired slot
     // Copy the element bytes BEFORE shifting so the pointer/value is captured.
     memcpy(out, (char*)arr->data + idx * elem_size, (size_t)elem_size);
     // Remove the slot (no disposal — ownership transferred to caller).
@@ -1140,6 +1399,10 @@ void bz_array_free(void* arrp, void (*dispose_elem)(void*)) {
     if (bz_array_is_canonical_empty(arrp)) return;
     auto* arr = (bz_array_t*)arrp;
     bz_array_release_str_dict_keys(arr);
+    if (arr->fn_paired) {  // #9543 lane B: every slot goes back by the rule
+        seq_giveback_all(arr);
+        dispose_elem = nullptr;
+    }
     if (dispose_elem && arr->data) {
         // Dispose elements in REVERSE insertion order per §28.11: ordered owning
         // collections (OwningArray, OwningStack, OwningQueue) dispose last-inserted
@@ -1178,6 +1441,10 @@ void bz_array_mark_disposed(void* arrp, void (*dispose_elem)(void*)) {
     // stride-recorded walk — or a checked build would leak every Key of a
     // snapshot array that bz_array_free would have released.
     bz_array_release_str_dict_keys(arr);
+    if (arr->fn_paired) {  // #9543 lane B: every slot goes back by the rule
+        seq_giveback_all(arr);
+        dispose_elem = nullptr;
+    }
     if (dispose_elem && arr->data) {
         for (int64_t i = arr->count - 1; i >= 0; --i) {
             void* elem_ptr = ((void**)arr->data)[i];
@@ -1244,6 +1511,7 @@ void bz_array_sort_closure(void* arrp, int64_t elem_size,
                            void* closure,
                            int (*cmpfn)(void*, const void*, const void*)) {
     auto* arr = (bz_array_t*)arrp;
+    seq_lend(arr);  // #9543 lane B: the comparer sees the elements
     if (!arr || arr->count < 2) return;
     bz_sort_in_progress_arr = arr;       // fix #4748: mark sort-in-progress
     bz_sort_mutation_attempted = false;  // clear any stale flag
@@ -1352,6 +1620,7 @@ void bz_array_note_repositioned(void* arrp) {
 void* bz_array_copy(void* arrp, int64_t elem_size) {
     auto* src = (bz_array_t*)arrp;
     if (!src) return bz_array_alloc(elem_size, 0);
+    seq_lend(src);  // #9543 lane B: the copy's elements are plain copies
     auto* dst = (bz_array_t*)bz_array_alloc(elem_size, src->count);
     // fix #6776 (§8.2): a copy is a new instance of the SAME instantiation —
     // carry the source's per-instantiation descriptor (codegen re-stamps the
@@ -1372,6 +1641,7 @@ void* bz_array_copy(void* arrp, int64_t elem_size) {
 // (emitGuardThrow before this call).
 void* bz_array_slice(void* arrp, int64_t start, int64_t end, int64_t elem_size) {
     auto* src = (bz_array_t*)arrp;
+    seq_lend(src);  // #9543 lane B: the slice's elements are plain copies
     int64_t count = end - start;
     if (count < 0) count = 0;
     auto* dst = (bz_array_t*)bz_array_alloc(elem_size, count > 0 ? count : 0);
@@ -1434,6 +1704,7 @@ extern "C" void bz_array_strand_coowned_strings(void* arrp) {
 void bz_array_retain_closures(void* arrp) {
     if (!arrp) return;
     auto* arr = (bz_array_t*)arrp;
+    seq_lend(arr);  // #9543 lane B: a copy of the elements is being made
     if (!arr->data) return;
     for (int64_t i = 0; i < arr->count; ++i) {
         void* elem = ((void**)arr->data)[i];
@@ -1442,6 +1713,15 @@ void bz_array_retain_closures(void* arrp) {
 }
 
 void* bz_array_ptr_at(void* arrp, int64_t idx, int64_t elem_size) {
+    auto* arr = (bz_array_t*)arrp;
+    seq_lend(arr);  // #9543 lane B: a hand-out of a paired slot
+    return (char*)arr->data + idx * elem_size;
+}
+
+// #9543 lane B: the same address for a reader that takes a reference of its
+// own before anything else runs, or reads under a pin (bz_seq_fnval_pin).
+extern "C" void* bz_array_ptr_at_tracked(void* arrp, int64_t idx,
+                                         int64_t elem_size) {
     auto* arr = (bz_array_t*)arrp;
     return (char*)arr->data + idx * elem_size;
 }
@@ -2982,6 +3262,7 @@ int64_t bz_dict_get_mod(void* dp) {
 bool bz_array_drain_next(void* arrp, void** val_out) {
     auto* arr = (bz_array_t*)arrp;
     if (!arr || arr->count == 0) return false;
+    seq_lend(arr);  // #9543 lane B: a hand-out of a paired slot
     // Read the pointer-sized element at index 0 (class-typed element).
     void* elem = ((void**)arr->data)[0];
     if (val_out) *val_out = elem;
@@ -2996,6 +3277,7 @@ bool bz_array_drain_next(void* arrp, void** val_out) {
 bool bz_array_drain_next_lifo(void* arrp, void** val_out) {
     auto* arr = (bz_array_t*)arrp;
     if (!arr || arr->count == 0) return false;
+    seq_lend(arr);  // #9543 lane B: a hand-out of a paired slot
     int64_t last = arr->count - 1;
     void* elem = ((void**)arr->data)[last];
     if (val_out) *val_out = elem;
@@ -3205,6 +3487,11 @@ struct bz_llist_node_t {
     // added at the head (AddFirst) or tail (AddLast) — the head/tail POSITION is
     // not insertion order once AddFirst/AddBefore are mixed in.
     int64_t          seq;
+    // #9543 lane B: the list the node was allocated for, so a read of a
+    // node's value (bz_llist_node_value_ptr) can record the hand-out on a
+    // paired list. Runtime-internal: codegen never reads a node (every access
+    // is a `bz_llist_*` call, and the element offset is this struct's size).
+    struct bz_llist_t* owner;
     // element bytes follow immediately — flexible array trick via alloc
 };
 
@@ -3254,7 +3541,24 @@ struct bz_llist_t {
     // sentinel, never freed); null for a runtime-produced list.
     void* type_name;
     int8_t dyn_stamped;   // the two above were recorded
+    // #9543 lane B: the function-value pairing of a `LinkedList<F>` — the
+    // same three fields, with the same meaning, as `bz_array_t`'s (see
+    // *the function VALUE slot of a `Queue<F>`*). Zero is unpaired.
+    int8_t  fn_paired;
+    int8_t  fn_lent;
+    int32_t fn_pins;
 };
+
+static inline void llist_lend(bz_llist_t* l) {
+    if (!l || !l->fn_paired) return;
+    if (!__atomic_load_n(&l->fn_lent, __ATOMIC_RELAXED))
+        __atomic_store_n(&l->fn_lent, (int8_t)1, __ATOMIC_RELAXED);
+}
+static inline bool llist_is_lent(const bz_llist_t* l) {
+    return __atomic_load_n(&l->fn_lent, __ATOMIC_RELAXED) != 0 ||
+           __atomic_load_n(&l->fn_pins, __ATOMIC_RELAXED) > 0;
+}
+static inline void* llist_node_fn(bz_llist_node_t* n);
 
 // Allocate a node with elem_size bytes of value storage, stamping it with the
 // list's next insertion sequence (#869).
@@ -3264,6 +3568,9 @@ static bz_llist_node_t* llist_node_alloc(bz_llist_t* l, int64_t elem_size,
         1, sizeof(bz_llist_node_t) + (size_t)elem_size);
     if (elem && elem_size > 0)
         memcpy((char*)n + sizeof(bz_llist_node_t), elem, (size_t)elem_size);
+    n->owner = l;  // #9543 lane B
+    // #9543 lane B: a paired list's slot takes a reference of its own.
+    if (l->fn_paired && elem) bz_dict_fnval_take(*(void* const*)elem);
     n->seq = l->next_seq++;  // #869: monotonic insertion order
     l->mod_count++;  // §29.12 / #1232: structural mutation (covers all Add*)
     return n;
@@ -3362,6 +3669,11 @@ static void llist_unlink(bz_llist_t* l, bz_llist_node_t* node,
     else l->tail = node->prev;
     l->count--;
     l->mod_count++;  // §29.12 / #1232: structural mutation (covers all Remove*/Pop*)
+    if (l->fn_paired) {  // #9543 lane B: the slot goes back by the rule
+        void* v = llist_node_fn(node);
+        if (v) seq_slot_giveback(llist_is_lent(l), v);
+        dispose_elem = nullptr;
+    }
     if (dispose_elem) {
         void* vp = (char*)node + sizeof(bz_llist_node_t);
         // For OwningLinkedList<T: class>, element bytes hold a pointer; load it.
@@ -3398,6 +3710,7 @@ void bz_llist_pop_first(void* listp, void* out, int64_t elem_size) {
     auto* l = (bz_llist_t*)listp;
     if (!l || !l->head || !out) return;
     bz_llist_node_t* node = l->head;
+    llist_lend(l);  // #9543 lane B: a hand-out of a paired slot
     // Copy the inline element bytes into the caller's output buffer.
     memcpy(out, (char*)node + sizeof(bz_llist_node_t), (size_t)elem_size);
     // Unlink without disposal (ownership transferred to caller).
@@ -3408,6 +3721,7 @@ void bz_llist_pop_last(void* listp, void* out, int64_t elem_size) {
     auto* l = (bz_llist_t*)listp;
     if (!l || !l->tail || !out) return;
     bz_llist_node_t* node = l->tail;
+    llist_lend(l);  // #9543 lane B: a hand-out of a paired slot
     memcpy(out, (char*)node + sizeof(bz_llist_node_t), (size_t)elem_size);
     llist_unlink(l, node, /*dispose_elem=*/nullptr);
 }
@@ -3434,7 +3748,35 @@ void* bz_llist_last_node(void* listp) {
 }
 
 void* bz_llist_node_value_ptr(void* nodep) {
+    if (nodep) llist_lend(((bz_llist_node_t*)nodep)->owner);  // #9543 lane B
     return nodep ? (char*)nodep + sizeof(bz_llist_node_t) : nullptr;
+}
+
+// #9543 lane B: the same address for a reader that takes a reference of its
+// own before anything else runs (codegen's `confirmFnSlotReadTaken`).
+extern "C" void* bz_llist_node_value_ptr_tracked(void* nodep) {
+    return nodep ? (char*)nodep + sizeof(bz_llist_node_t) : nullptr;
+}
+
+static inline void* llist_node_fn(bz_llist_node_t* n) {
+    return *(void**)((char*)n + sizeof(bz_llist_node_t));
+}
+
+extern "C" void bz_llist_fnval_pair(void* listp) {
+    auto* l = (bz_llist_t*)listp;
+    if (!l || l->count != 0) return;  // only an EMPTY list is stamped
+    l->fn_paired = 1;
+}
+// The list twins of the queue entry points above (same contracts).
+extern "C" void bz_llist_fnval_adopt(void* listp, void* v) {
+    auto* l = (bz_llist_t*)listp;
+    if (!l || !l->fn_paired || !v) return;
+    seq_fnval_adopt(v);
+}
+extern "C" void bz_llist_fnval_relieved(void* listp, void* v) {
+    auto* l = (bz_llist_t*)listp;
+    if (!l || !v) return;
+    seq_fnval_relieved(l->fn_paired != 0, v);
 }
 
 void* bz_llist_node_next(void* nodep) {
@@ -3490,6 +3832,14 @@ void bz_llist_free_owning_wrap(void* listp, void (*fallback)(void*),
 // header its caller's reclaim step frees.
 static void bz_llist_release_contents(bz_llist_t* l,
                                       void (*dispose_elem)(void*)) {
+    if (l->fn_paired) {  // #9543 lane B: every slot goes back by the rule
+        const bool lent = llist_is_lent(l);
+        for (bz_llist_node_t* p = l->tail; p; p = p->prev) {
+            void* v = llist_node_fn(p);
+            if (v) seq_slot_giveback(lent, v);
+        }
+        dispose_elem = nullptr;
+    }
     // §28.11 (#869): dispose elements in REVERSE-INSERTION order — last-inserted
     // first. The positional tail→head walk only equals reverse-insertion when
     // every element was AddLast'd; once AddFirst/AddBefore are mixed in, the
@@ -3590,6 +3940,7 @@ bool bz_llist_drain_next(void* listp, void** val_out) {
     auto* l = (bz_llist_t*)listp;
     if (!l || !l->head) return false;
     bz_llist_node_t* node = l->head;
+    llist_lend(l);  // #9543 lane B: a hand-out of a paired slot
     // Element bytes stored inline after the node header; for class-typed T this
     // is a single void* (the owned class pointer).
     void* elem = *(void**)((char*)node + sizeof(bz_llist_node_t));
@@ -3713,6 +4064,7 @@ static void* bz_array_enum_vtable[4] = {
 };
 
 void* bz_array_enum_alloc(void* arr, int64_t elem_size) {
+    seq_lend((bz_array_t*)arr);  // #9543 lane B: an enumerator hands slots out
     auto* e = (bz_array_enum_t*)calloc(1, sizeof(bz_array_enum_t));
     bz_array_enum_vtable[0] = bz_array_enum_vtable;  // self-referential td
     e->vtable = bz_array_enum_vtable;
@@ -4142,6 +4494,7 @@ static bz_lazy_t* bz_lazy_new(int32_t kind, int64_t esz) {
 }
 
 extern "C" void* bz_lazy_from_array(void* arr, int64_t esz) {
+    seq_lend((bz_array_t*)arr);  // #9543 lane B: a pipeline reads the slots
     auto* e = bz_lazy_new(BZ_LAZY_ARRAY, esz);
     e->arr = arr;
     return e;
@@ -4362,6 +4715,7 @@ extern "C" void* bz_lazy_own_source(void* lazy, void* src, int32_t kind) {
 
 // per §4.6/§4.7 + §5 fix #450: wrap a bz_llist_t* as a lazy source that walks
 extern "C" void* bz_lazy_from_llist(void* llist, int64_t esz) {
+    llist_lend((bz_llist_t*)llist);  // #9543 lane B: a pipeline reads the slots
     auto* e = bz_lazy_new(BZ_LAZY_LLIST, esz);
     e->arr = llist;     // bz_llist_t*
     e->inner = nullptr; // current node, null = not yet started

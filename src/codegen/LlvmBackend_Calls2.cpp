@@ -14339,7 +14339,30 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     if (!calleeSym) {
         sema::TypeRef* calleeTy = ctx_.exprType(*call.callee);
         if (calleeTy && calleeTy->kind == sema::TypeRef::Kind::Function) {
+            // #9543 lane B (§28.9 / §28.11, v0.361): the chain call
+            // `q.Dequeue()()` releases the callee's value right after the
+            // call (the inner-chain release below), so a `Dequeue` / `Pop` of
+            // a stamped container lowered as THIS callee hands the slot's
+            // reference over to that release (`bz_seq_fnval_move_out`).
+            const ast::CallExpr* chainInner =
+                dynamic_cast<const ast::CallExpr*>(call.callee.get());
+            const ast::CallExpr* savedChainCallee = fnSlotChainCalleeCall_;
+            fnSlotChainCalleeCall_ =
+                (chainInner && !isBuiltinCollectionElementBorrowCall(*chainInner) &&
+                 !isTypeParamReturnCall(*chainInner) &&
+                 isSeqFnMoveOutCall(chainInner))
+                    ? chainInner : nullptr;
+            // #9543 lane B: `s.First!()` / `s.Last!()` of a stamped
+            // `LinkedList<F>` reads the node's value slot; the existing
+            // `bz_llist_node_value_ptr` calls are recorded so the one this
+            // callee adds can be told apart (`llistFnChainRead`, below).
+            const bool llistFnChain = isLlistFnSlotChainCallee(call.callee.get());
+            std::unordered_set<const llvm::Instruction*> llistReadsBefore;
+            if (llistFnChain) collectLlistValueReads(llistReadsBefore);
             llvm::Value* closurePtr = lowerExpr(*call.callee);
+            fnSlotChainCalleeCall_ = savedChainCallee;
+            llvm::CallInst* llistFnChainRead =
+                llistFnChain ? newLlistValueRead(llistReadsBefore) : nullptr;
             // fix #9096 (§28.9 / §27.5 / §28.3.11, v0.359): the callee is
             // read from a FIELD (`_f!(this)` — the null-forgiving `!` is
             // transparent, §17.12), so the call borrows the field's
@@ -14366,15 +14389,29 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // every use of the value.
             const bool calleeIsDictSlot =
                 !calleeIsField && fnSlotReadIsPending(closurePtr);
-            if (calleeIsField || calleeIsDictSlot) emitClosureRetain(closurePtr);
+            // #9543 lane B (§28.9 / §28.3.11, v0.361): the callee read a
+            // stamped `LinkedList<F>`'s first / last value slot. It is the
+            // dictionary slot's shape one container over: the call takes a
+            // reference of its own for its duration (the callee may make the
+            // list let the value go), and the read becomes a reference-taking
+            // one (`bz_llist_node_value_ptr_tracked`: no lend recorded).
+            const bool calleeIsLlistSlot =
+                !calleeIsField && !calleeIsDictSlot && llistFnChainRead &&
+                closurePtr && closurePtr->getType()->isPointerTy();
+            if (calleeIsField || calleeIsDictSlot || calleeIsLlistSlot)
+                emitClosureRetain(closurePtr);
             if (calleeIsDictSlot) confirmFnSlotReadTaken(closurePtr);
+            if (calleeIsLlistSlot)
+                llistFnChainRead->setCalledFunction(module_->getOrInsertFunction(
+                    "bz_llist_node_value_ptr_tracked",
+                    llistFnChainRead->getFunctionType()));
             llvm::Value* ccRes = emitClosureCall(closurePtr, calleeTy, &call);
             // `!diverged_` mirrors #4078's release discipline in
             // `emitClosureCall` and #8763's property twin (a leak on the
             // throw path is the safe direction; the reference is never
             // released twice).
-            if ((calleeIsField || calleeIsDictSlot) && !diverged_ &&
-                closurePtr && closurePtr->getType()->isPointerTy())
+            if ((calleeIsField || calleeIsDictSlot || calleeIsLlistSlot) &&
+                !diverged_ && closurePtr && closurePtr->getType()->isPointerTy())
                 emitClosureRelease(closurePtr);
             // fix-forward #9257 (§28.9 / §28.3.11, v0.359): a DIRECTLY
             // invoked mixed-arm conditional `(if c then P else g)(5)`. Its
@@ -24917,6 +24954,32 @@ static bool calleeBodyUsesFormalOnly(const ast::MethodDecl& md,
 bool calleeBodyUsesFormalOnlyByInvocation(const ast::MethodDecl& md,
                                           std::string_view name) {
     return calleeBodyUsesFormalOnly(md, name, /*allowInspection=*/false);
+}
+
+// #9543 lane B (§28.9, v0.361): the same fail-closed walk over a `for` body,
+// for the iteration variable `name`: does the body only INVOKE it (no copy of
+// the value can outlive the iteration)?
+bool stmtsUseNameOnlyByInvocation(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        std::string_view name) {
+    if (name.empty()) return false;
+    FormalInvocationOnlyWalk w{name};
+    w.allowInspection = false;
+    w.stmts(stmts);
+    return w.ok;
+}
+
+// The same walk over the statements of a block that FOLLOW position `from`
+// (a local declared at `from` is visible exactly there).
+bool stmtsAfterUseNameOnlyByInvocation(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts, std::size_t from,
+        std::string_view name) {
+    if (name.empty()) return false;
+    FormalInvocationOnlyWalk w{name};
+    w.allowInspection = false;
+    for (std::size_t i = from + 1; i < stmts.size() && w.ok; ++i)
+        w.stmt(stmts[i].get());
+    return w.ok;
 }
 
 bool calleeBodyUsesFormalOnlyByInvocationOrInspection(
