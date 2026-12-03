@@ -33817,6 +33817,38 @@ bool Emitter::isPrimitiveToStringCG27c(const ast::Expr* expr) const {
 }
 
 
+// fix #10080 (§14.2 / §28.9, v0.361): the ENCLOSING-type twin of
+// `methodReturnsBareTypeParam` (LlvmBackend_impl.hpp) — a member of a GENERIC
+// type whose declared result is that type's OWN bare type parameter. A generic
+// interface's member declares no type parameters of its own, so
+// `methodReturnsBareTypeParam` cannot see the parameter it returns; here the
+// parameter belongs to the ENCLOSING type (`IGet<T>.Get(x: T): T`).
+//
+// The shape test is the one `methodReturnsBareTypeParam` uses, with the
+// enclosing type's parameter list in place of the method's own: the declared
+// result resolves to a bare (no declaration, no type arguments) named type
+// whose name is one of the enclosing type's parameter names. The `owned`
+// marker is excluded for `methodReturnsBareTypeParam`'s reason (§28.3 clause 1
+// excludes an `owned T` return — it is the ordinary ownership-transferring
+// return, §28.8), and an imported method is excluded because its AST is never
+// reconstructed (nothing to read).
+static bool methodReturnsEnclosingTypeParam(const sema::SemaContext& ctx,
+                                             const sema::MethodSymbol* ms) {
+    if (!ms || !ms->parent || ms->parent->genericParams.empty() ||
+        ctx.isImported(ms))
+        return false;
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md || !md->returnType || md->returnOwned) return false;
+    const sema::TypeRef* rt = ctx.resolvedType(*md->returnType);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration ||
+        !rt->genericArgs.empty() || rt->headName().empty())
+        return false;
+    for (const sema::Symbol* gp : ms->parent->genericParams)
+        if (gp && gp->name == rt->headName()) return true;
+    return false;
+}
+
+
 // #429 (RETURN-escape category) / §4.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. Recognize a CallExpr whose resolved callee is a
 // USER-DEFINED, LOCALLY-COMPILED MethodSymbol (backed by an ast::MethodDecl, not
@@ -33911,6 +33943,55 @@ bool Emitter::isUserMethodStringReturnCall(const ast::Expr* init) const {
     // expression type is what keeps the two apart — the same pre-substitution
     // keying the return-side mint resolves through `genericSubstSemaTy_`.
     if (methodReturnsBareTypeParam(ctx_, ms)) {
+        const sema::TypeRef* et = ctx_.exprType(*init);
+        return et && et->kind == sema::TypeRef::Kind::Primitive &&
+               et->primitive == sema::PrimitiveType::String;
+    }
+    // fix #10080 (§14.2 / §28.3 / §28.9, v0.361): the BOUND-MEMBER twin of the
+    // branch above — a member of a GENERIC type, declared with the ENCLOSING
+    // type's own parameter. `where E: IGet<string>` with `interface IGet<T>
+    // { method Get(x: T): T; }` declares `Get`'s result as the INTERFACE's
+    // parameter `T`, not as a `string`; the branch above cannot see it, because
+    // `methodReturnsBareTypeParam` looks for the bare parameter among the
+    // METHOD's OWN type parameters, and a generic interface's member declares
+    // none of its own — the parameter belongs to the enclosing type.
+    //
+    // The DELEGATED member is the case, and only the delegated member: a
+    // member of an INTERFACE is implemented by the concrete type, and it is
+    // the IMPLEMENTATION's own return rules that say what the caller
+    // receives — a concrete `Get(x: string): string` hands its caller exactly
+    // +1 (§28.3's callee-side rule: it either TRANSFERS a fresh mint or
+    // RETAINS a borrow). A member of a CLASS or a RECORD is not delegated:
+    // §28.3's producers table reads a bare-type-parameter return as a BORROW
+    // (row 5), so the consumer must retain it — the shape
+    // `generic_string_field_set_does_not_dangle_4946` and
+    // `generic_indexer_asT_bang_4914` pin, and the branch above must not
+    // reach them.
+    //
+    // So the call was classified as a BORROW, and every consumer (the return
+    // site's own mint, a bind, a field store) minted a SECOND +1 on top of
+    // the callee's: MEASURED on r30-c1, `e.Get("x")` at a RECORD receiver
+    // (devirtualised to the record's own `Get(x: string): string`, whose
+    // ReturnStmt lowering hands the caller exactly +1) leaked ONE string per
+    // call — 7000 B in 400 allocations over 200 iterations. §28: every heap
+    // object is disposed exactly once.
+    //
+    // The call DOES hand the caller exactly +1 here, so the consumer must
+    // TRANSFER that single reference — the same hand-off the non-generic
+    // interface twin (`IB { method Get(s: string): string; }`) already gets.
+    // §14.2 puts the bound's members on `E`'s surface, and the bound member is
+    // devirtualised to the concrete type's own member at a record/enum/choice
+    // instantiation (the #10062 devirtualisation), and THAT member's ReturnStmt
+    // lowering mints the +1 the caller owns (§28.3's callee-side rule).
+    //
+    // The gate is the CALL SITE's result type, exactly as in the branch above:
+    // at `E = IGet<string>` the result is a runtime-managed `string` (the
+    // consumer transfers its +1); at `E = IGet<int>` it is not a pointer at
+    // all, and at `E = IGet<SomeClass>` §28.3's caller-side clause 1 makes the
+    // result a BORROW — neither is this predicate's business.
+    if (ms->parent &&
+        ms->parent->kind == ast::TypeDeclKind::Interface &&
+        methodReturnsEnclosingTypeParam(ctx_, ms)) {
         const sema::TypeRef* et = ctx_.exprType(*init);
         return et && et->kind == sema::TypeRef::Kind::Primitive &&
                et->primitive == sema::PrimitiveType::String;
