@@ -11919,8 +11919,25 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
             // when - that source is a Pattern A task: the one way such a
             // holder comes to carry one is the await arm (or a re-borrow of a
             // holder that did, through this leg). // per §30.5, §28.3
+            //
+            // fix #10006 (§28.3 *Provenance* clause 5, v0.361): "A function
+            // value ... narrowed from `Object` ... by an `as` or a
+            // typed-pattern binding ... carries the empty set". `shape1Core`
+            // is `rhs` with its casts peeled, so `(r as F)!` at a function
+            // type `F` reached this leg as a use of the holder `r` and was
+            // rejected, while the same value through a local (`var g := r as
+            // F;` then `g!`) was admitted. The narrowed function value is not
+            // the task's class-typed result (§28.9: it is runtime-managed), so
+            // it carries no source: the leg follows the holder only where the
+            // expression is still the `Object` read, or narrows to anything
+            // but a function type.
+            const sema::TypeRef* rt = ctx_.exprType(rhs);
+            const bool narrowedToFunction =
+                &rhs != shape1Core && rt &&
+                rt->kind == sema::TypeRef::Kind::Function;
             const sema::TypeRef* ht = ctx_.exprType(*shape1Core);
-            if (ht && ht->kind == sema::TypeRef::Kind::Primitive &&
+            if (!narrowedToFunction && ht &&
+                ht->kind == sema::TypeRef::Kind::Primitive &&
                 ht->primitive == sema::PrimitiveType::Object) {
                 auto it = states_.find(ctx_.exprSymbol(*shape1Core));
                 if (it != states_.end() && it->second.source &&
@@ -12169,6 +12186,21 @@ void MethodOwnership::checkIndirectEscapeOnReturn(const ast::Expr& e) {
         peelTopCastBang(common::peelBindAtomToBody(&e)));
     if (!id) return;
     sema::Symbol* sym = ctx_.exprSymbol(*id);
+    // fix #10006 (§28.3 *Provenance* clause 5, v0.361): the #4948 peel above
+    // reads `(h as W)!` as the holder `h`, which is right where the cast yields
+    // the holder's own instance. A FUNCTION value narrowed from an `Object`
+    // holder is not that: it "carries the empty set", so `return (o as F)!;`
+    // returns no borrow, exactly as `var g := o as F; return g!;` does (see
+    // the twin in borrowSourceForExpr).
+    {
+        const ast::Expr* body = common::peelBindAtomToBody(&e);
+        const sema::TypeRef* rt = body ? ctx_.exprType(*body) : nullptr;
+        const sema::TypeRef* ht = ctx_.exprType(*id);
+        if (body != id && rt && rt->kind == sema::TypeRef::Kind::Function &&
+            ht && ht->kind == sema::TypeRef::Kind::Primitive &&
+            ht->primitive == sema::PrimitiveType::Object)
+            return;
+    }
 
     // A holder bound from a producer that carries a borrow attaches its source
     // set into recordBorrowLocalSource_ (NOT st->source), so the single-source
