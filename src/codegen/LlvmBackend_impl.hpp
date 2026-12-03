@@ -32293,6 +32293,52 @@ private:
     // the type carried by a lazy LINQ operator result?
     static bool isLazyEnumerableType(const sema::TypeRef* rt);
 
+    // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): is argument `ai` of
+    // `call` the CALLBACK of a LAZY LINQ operator — one whose returned QUERY
+    // VALUE retains the callback until enumeration?
+    //
+    // stdlib §5 (*Callback retention*): "A predicate/selector/key/combiner
+    // passed to a **lazy** operator that takes one — `Where`, `Select`,
+    // `SelectMany`, `TakeWhile`, `SkipWhile`, `OrderBy`, `OrderByDescending`,
+    // `ThenBy`, `ThenByDescending`, `GroupBy`, `Zip` — is **retained by the
+    // returned query value until enumeration**, not just for the duration of
+    // the call." That is the normative instance of §28.14's *Call-bounded ×
+    // deferred activation* frame-residence rule (a lazy query operator's
+    // query value is a deferred-activation frame). So the query value holds a
+    // REFERENCE OF ITS OWN on the callback, and the callback's source (a
+    // bound local) keeps its own reference and gives it back at its scope
+    // end.
+    //
+    // The test is the OPERATOR NAME plus the RESULT TYPE: the §5 operator
+    // typing gives every lazy operator a lazy-enumerable sentinel result
+    // (`makeLazyEnumerable`), so a USER class that happens to declare a
+    // `Select` / `Where` member (whose result is the user's own type) is
+    // excluded — the conservative direction (the position stays an escape, a
+    // leak, never an early release).
+    bool isLazyLinqCallbackArg(const ast::CallExpr& call, std::size_t ai) const;
+
+    // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): is argument `i` of
+    // `call` a FRESH +1 closure CELL — a cell the reference site MINTS (an
+    // inline lambda literal, a method reference, a type-qualified property
+    // reference)?  A fresh cell's +1 belongs to the site that minted it; a
+    // BORROWED callback (a bound local, a field, a parameter) is the other
+    // shape, and the two are discharged differently.
+    //
+    // §27.6 (v0.184, #1758): a bare primitive-intrinsic method reference
+    // (`Where(char.IsDigit)`) is also a fresh +1 cell; fix #9811: a
+    // type-qualified property reference (`Select(DateTime.Year)`) is its
+    // getter lambda — also fresh; fix #7160: an ordinary method reference
+    // (`Select(Identity)`) is a fresh +1 cell too; fix #9292: a BARE
+    // identifier naming an INSTANCE method (`Select(Conv)`) mints the same
+    // cell. All four are the "produced" shapes `isPlusOneClosureProducer`
+    // recognizes.
+    //
+    // This is the ONE test the lazy lowering's ownership decision asks, so
+    // the owned set matches the produced set exactly (the #422 convention:
+    // "release the operator's closure only when it was an inline lambda
+    // literal we own" — a BORROW is not ours to release).
+    bool isFreshClosureCellArg(const ast::CallExpr& call, std::size_t i) const;
+
     // issue #995 / stdlib §5 / §29.11: is `rt` a VTABLE-BACKED IEnumerable<T> /
     // IOwningEnumerable<T> — an interface-typed local/param/field or a yield-method
     // result whose runtime value is the iterator-vtable object (not a bz_lazy_t*

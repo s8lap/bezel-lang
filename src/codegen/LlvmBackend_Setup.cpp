@@ -48709,6 +48709,25 @@ struct ClosureSlotPolicy {
     // the callee's release-old / retain-new store cannot drift apart. Null
     // on the walks that do not consult it.
     std::function<bool(const ast::CallExpr&, std::size_t)> outArgSlotOwns;
+    // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): the SEVENTH slot fact
+    // — "is argument `ai` of this call the CALLBACK of a LAZY LINQ operator?".
+    //
+    // stdlib §5 (*Callback retention*): the callback passed to a lazy
+    // operator "is retained by the returned query value until enumeration" —
+    // the normative instance of §28.14's *Call-bounded × deferred activation*
+    // frame-residence rule. So the query value holds a REFERENCE OF ITS OWN on
+    // the callback: the argument position is a REFERENCE-TAKING site (like
+    // #9104's built-in `Array` element store), the callback's SOURCE keeps its
+    // own reference and releases it at its scope end, and the node gives its
+    // own reference back at its dispose.
+    //
+    // The Emitter answers it with `isLazyLinqCallbackArg` — the SAME
+    // predicate the lazy lowering's node-ownership helper asks — so the
+    // walker's relief (the local's scope-end release is armed) and the
+    // lowering's retain (the node takes a reference of its own) are driven by
+    // ONE question and cannot drift apart. Null on the walks that do not
+    // consult it.
+    std::function<bool(const ast::CallExpr&, std::size_t)> lazyLinqCallbackArg;
 };
 
 struct ClosureEscapeWalker {
@@ -50403,6 +50422,43 @@ struct ClosureEscapeWalker {
                 // conservative escape.
                 if (!safeArg && argIsTarget(c->args[ai].value.get()) &&
                     isBuiltinArrayFunctionElementStore(c->callee.get(), ai, ctx)) {
+                    inReferenceTakingSite_ = true;
+                    storedIntoSharedRefSlot_ = true;
+                }
+                // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): the
+                // CALLBACK of a LAZY LINQ operator. stdlib §5 (*Callback
+                // retention*): "A predicate/selector/key/combiner passed to a
+                // **lazy** operator that takes one … is **retained by the
+                // returned query value until enumeration**, not just for the
+                // duration of the call." That is the normative instance of
+                // §28.14's *Call-bounded × deferred activation*
+                // frame-residence rule (a lazy query operator's query value
+                // is a deferred-activation frame), so the query value holds a
+                // REFERENCE OF ITS OWN on the callback — the argument position
+                // is a REFERENCE-TAKING site, exactly like #9104's built-in
+                // `Array` element store.
+                //
+                // So the LOCAL keeps its own reference and releases it at its
+                // scope end, while the node's own reference keeps the closure
+                // alive past that (until the query's single-consumption point,
+                // §29.11). Read as a plain ESCAPE — which is what the
+                // position was before this relief — the local's scope-end
+                // release was never armed AND the node took no reference of
+                // its own, so the 64 B closure cell leaked once per call
+                // (issue #10158's own repro: `ws.Select(f)` over 200 calls →
+                // "12800 byte(s) leaked in 200 allocation(s)"; the `Where`
+                // twin leaks identically).
+                //
+                // The verdict is per-callee AND per-argument: the predicate
+                // (`isLazyLinqCallbackArg`) names the ten callback-taking lazy
+                // operators, the callback's argument index in each, and
+                // requires the call's RESULT to be the §5 lazy-enumerable
+                // sentinel — so a USER class that declares its own `Select` /
+                // `Where` member keeps the conservative escape (a leak, never
+                // an early release).
+                if (!safeArg && argIsTarget(c->args[ai].value.get()) &&
+                    slotPolicy && slotPolicy->lazyLinqCallbackArg &&
+                    slotPolicy->lazyLinqCallbackArg(*c, ai)) {
                     inReferenceTakingSite_ = true;
                     storedIntoSharedRefSlot_ = true;
                 }
@@ -52903,6 +52959,15 @@ void Emitter::collectClosureReleaseEligible(
         if (!pt || pt->kind != sema::TypeRef::Kind::Function) return false;
         return ctx_.isImported(ms) ? importedClosureRefParamStoreFires(ms, ai)
                                    : closureRefParamStoreDisciplineFires(ms, ai);
+    };
+    // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): the SEVENTH slot fact
+    // — "is argument `ai` of this call the CALLBACK of a LAZY LINQ operator?".
+    // The Emitter answers it with `isLazyLinqCallbackArg`, the SAME predicate
+    // the lazy lowering's node-ownership helper asks, so the walker's relief
+    // and the lowering's retain are driven by one question.
+    slotPolicy.lazyLinqCallbackArg = [this](const ast::CallExpr& call,
+                                            std::size_t ai) {
+        return isLazyLinqCallbackArg(call, ai);
     };
     // fix #4434 (§27.5 / §28.9, v0.298): `closureLocalCapturedCell_` and
     // `closureLocalCapturedCellReassigned_` are NOT cleared here — those

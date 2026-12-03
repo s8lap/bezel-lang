@@ -98,6 +98,103 @@ bool Emitter::isLazyEnumerableType(const sema::TypeRef* rt) {
            !rt->astNode && !rt->genericArgs.empty() && rt->importedName.empty();
 }
 
+// fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): is argument `ai` of `call`
+// the CALLBACK of a LAZY LINQ operator — one whose returned QUERY VALUE
+// retains the callback until enumeration?
+//
+// stdlib §5 (*Callback retention*): "A predicate/selector/key/combiner passed
+// to a **lazy** operator that takes one — `Where`, `Select`, `SelectMany`,
+// `TakeWhile`, `SkipWhile`, `OrderBy`, `OrderByDescending`, `ThenBy`,
+// `ThenByDescending`, `GroupBy`, `Zip` — is **retained by the returned query
+// value until enumeration**, not just for the duration of the call." That is
+// the normative instance of §28.14's *Call-bounded × deferred activation*
+// frame-residence rule (a lazy query operator's query value is a
+// deferred-activation frame). So the query value holds a REFERENCE OF ITS OWN
+// on the callback, and the callback's SOURCE (a bound local) keeps its own
+// reference and gives it back at its scope end.
+//
+// THE LIST IS THE LAZY LOWERING'S OWN LIST: the eleven names below are
+// exactly the operators whose callback the lazy lowering hands to a node
+// (`bz_lazy_where` / `bz_lazy_select` / `bz_lazy_orderby_key` /
+// `bz_lazy_takewhile` / `bz_lazy_skipwhile` / `bz_lazy_selectmany` /
+// `bz_lazy_zip` / `bz_lazy_thenby_key` / `bz_lazy_groupby`).
+//
+// `GroupBy` is in the list, but its node is built by a DIFFERENT path
+// (`lowerGroupByMaterialize`, which threads the closure through
+// `bz_lazy_groupby`'s own `own_closure` argument). So for `GroupBy` the two
+// halves of this fix are asked at two different places: the escape walk asks
+// THIS predicate (the callback position is a reference-taking site), and the
+// lowering asks the node's own path — which knows whether the node is the
+// DEFERRED one (the node outlives the call: it takes a reference of its own)
+// or the EAGER one (the materialization runs inside the call: the local's
+// scope-end release is the only discharge). Both halves agree on the same
+// question — "does the node outlive the call?" — so the reference counts
+// balance.
+//
+// The RESULT TYPE is the discriminator: the §5 operator typing gives every
+// lazy operator a lazy-enumerable sentinel result (`makeLazyEnumerable`), so a
+// USER class that declares its own `Select` / `Where` member — whose result
+// is the user's own type — is excluded. That is the conservative direction
+// (the position stays an escape: a leak, never an early release).
+bool Emitter::isLazyLinqCallbackArg(const ast::CallExpr& call,
+                                    std::size_t ai) const {
+    if (!call.callee) return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+    if (!ma || !ma->target) return false;
+    const std::string_view m = ma->member;
+    // The callback's argument index: `Zip`'s COMBINER is the second
+    // argument; every other operator's callback is the first.
+    std::size_t cbIndex = 0;
+    if (m == "Zip") {
+        cbIndex = 1;
+    } else if (m == "Where" || m == "Select" || m == "SelectMany" ||
+               m == "TakeWhile" || m == "SkipWhile" || m == "OrderBy" ||
+               m == "OrderByDescending" || m == "ThenBy" ||
+               m == "ThenByDescending" || m == "GroupBy") {
+        cbIndex = 0;
+    } else {
+        return false;
+    }
+    if (ai != cbIndex) return false;
+    return isLazyEnumerableType(ctx_.exprType(call));
+}
+
+// fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): is argument `i` of `call`
+// a FRESH +1 closure CELL — a cell the reference site MINTS (an inline lambda
+// literal, a method reference, a type-qualified property reference)?
+//
+// §27.6 (v0.184, #1758): a bare primitive-intrinsic method reference
+// (`Where(char.IsDigit)`) is ALSO a fresh +1 cell; fix #9811: a
+// type-qualified property reference (`Select(DateTime.Year)`) is its getter
+// lambda — also fresh; fix #7160: an ordinary method reference
+// (`Select(Identity)`) is a fresh +1 cell too; fix #9292: a BARE identifier
+// naming an INSTANCE method (`Select(Conv)`) mints the same cell. All four
+// are the "produced" shapes `isPlusOneClosureProducer` recognizes.
+//
+// A fresh cell's +1 belongs to the site that minted it; a BORROWED callback
+// (a bound local, a field, a parameter) is the other shape, and the two are
+// discharged differently: a fresh cell's +1 is TRANSFERRED into the lazy
+// node (the node owns it and gives it back at its dispose), while a borrowed
+// callback's reference is RETAINED by the node (the node takes a reference of
+// its own) and the SOURCE keeps its own reference until its scope end.
+//
+// This is the ONE test the lazy lowering's ownership decision asks, so the
+// owned set matches the produced set exactly (the #422 convention: "release
+// the operator's closure only when it was an inline lambda literal we own" —
+// a BORROW is not ours to release).
+bool Emitter::isFreshClosureCellArg(const ast::CallExpr& call,
+                                     std::size_t i) const {
+    if (i >= call.args.size() || !call.args[i].value) return false;
+    const ast::Expr* a = call.args[i].value.get();
+    if (dynamic_cast<const ast::LambdaExpr*>(a)) return true;
+    if (isPrimIntrinsicMethodRef(a)) return true;
+    if (ctx_.typeQualifiedPropertyRef(a)) return true;
+    // A function-typed PROPERTY read is a borrow here (as before); only a
+    // METHOD symbol can be a fresh producer.
+    if (!dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*a))) return false;
+    return isPlusOneClosureProducer(a);
+}
+
 // issue #995 / stdlib §5 / §29: a VTABLE-BACKED `IEnumerable<T>` receiver — an
 // interface-typed local/param/field (`var e: IEnumerable<int> := …`) or a
 // yield-method result bound to such a type. Unlike the lazy-LINQ sentinel
@@ -2793,6 +2890,21 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
         (dynamic_cast<const ast::LambdaExpr*>(srcCall.args[0].value.get()) != nullptr ||
          isPrimIntrinsicMethodRef(srcCall.args[0].value.get()) ||
          ctx_.typeQualifiedPropertyRef(srcCall.args[0].value.get()));  // #9811
+    // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): the BORROWED key
+    // selector — a bound local (or a field / parameter), NOT a fresh +1 cell
+    // the reference site minted. The shared "is this argument a fresh cell?"
+    // test (`isFreshClosureCellArg`) answers it, so the borrowed set is
+    // exactly the complement of the produced set (the #422 convention: "release
+    // the operator's closure only when it was an inline lambda literal we
+    // own" — a BORROW is not ours to release).
+    //
+    // `relCl` is a SUBSET of the fresh producers (it predates the ordinary
+    // method reference, #7160, and the bare instance method group, #9292), so
+    // the borrowed test asks the shared predicate, not `relCl`: a method
+    // reference is a FRESH cell (fresh, but not `relCl`'s) and must keep its
+    // current shape (the node does not own it — #7213's shape, untouched).
+    const bool borrowedCl =
+        srcCall.args[0].value && !isFreshClosureCellArg(srcCall, 0);
     llvm::Value* closure = nullptr;
     {
         auto* funcRef = ctx_.makeTypeRef();
@@ -2831,11 +2943,33 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
         // an ordinary lazy node: whichever consumer spends it frees it, in
         // whatever frame that consumer runs (a caller, a closure, an owner).
         const bool owned = scopeOwned && !disposeStack_.empty();
+        // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): the DEFERRED node
+        // outlives the call — it keeps the key closure until its first
+        // `MoveNext` — so it holds a REFERENCE OF ITS OWN on a BORROWED
+        // callback (stdlib §5 *Callback retention*: the callback "is retained
+        // by the returned query value until enumeration"). The node takes that
+        // reference here (`bz_closure_retain`) and gives it back at its
+        // dispose (`own_closure`), while the callback's SOURCE (the local)
+        // keeps its own reference and gives it back at its scope end — the
+        // escape walk's #10158 relief arms that release.
+        //
+        // The EAGER path (the materialization runs inside the call) needs NO
+        // node reference: the local's scope-end release is the only discharge,
+        // and a call-site release would free a cell the local still points at.
+        //
+        // A FRESH producer (an inline lambda) is unchanged: its +1 is
+        // TRANSFERRED into the node (`relCl`), no retain.
+        if (borrowedCl && closure) {
+            auto* retFn = declareC("bz_closure_retain",
+                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            builder_.CreateCall(retFn, {closure});
+        }
         auto* lzFn = declareC("bz_lazy_groupby", ptrTy(),
             {ptrTy(), i64(), i64(), ptrTy(), ptrTy(), ptrTy(), i32(), i32()});
         llvm::Value* node = builder_.CreateCall(lzFn,
             {srcLazy, builder_.getInt64(val_esz), builder_.getInt64(key_esz),
-             closure, keyTramp, keyEq, builder_.getInt32(relCl ? 1 : 0),
+             closure, keyTramp, keyEq,
+             builder_.getInt32((relCl || borrowedCl) ? 1 : 0),
              builder_.getInt32(owned ? 1 : 0)},
             "linq.groupby.stored");
         if (groupKeyIsStr) {  // fix #7215 / narrow #6626
@@ -5954,48 +6088,88 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
     // enumerator dispose (NOT here — a call-site release would be a
     // use-after-free). A closure arriving via a variable/field is a BORROW and
     // is left untouched. Mirrors the GetOrAdd/eager factoryIsInlineLambda guard.
+    // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): the ONE "is this
+    // argument a FRESH +1 closure cell?" test — an inline lambda literal, a
+    // method reference, a type-qualified property reference. A fresh cell's
+    // +1 belongs to the reference site that minted it; a BORROWED callback (a
+    // bound local / field / parameter) is the other shape.
+    //
+    // §27.6 (v0.184, #1758): a bare primitive-intrinsic method reference
+    // (`Select(int.Parse)`, `Where(char.IsDigit)`) is ALSO a fresh +1 closure
+    // cell (makePrimIntrinsicThunk) the enumerator must own and release on
+    // dispose — the same inline-producer shape isPlusOneClosureProducer
+    // recognizes for the bound-local path. Without this the cell leaked
+    // (40 bytes; #1758 pre-gate review). Keyed off the shared predicate so
+    // the owned set matches the produced set exactly.
+    // fix #9811 (§27.6, v0.360): a type-qualified property reference
+    // (`Select(DateTime.Year)`, `Select(Person.Name)`) lowers as its
+    // getter lambda — the same fresh +1 cell as a lambda literal.
+    // fix #7160 (§27.6 / stdlib §5, v0.343): an ORDINARY method reference
+    // (`Select(Identity)`, `Select(c.Identity)`) is a fresh +1 closure cell
+    // too — `makeMethodThunk` -> `buildMethodClosureCell` callocs one cell
+    // PER REFERENCE (§27.6 / #1170), exactly like an inline lambda literal.
+    // The enumerator must own it and release it at dispose; without that
+    // the cell leaked (64 B per operator call) — the leak the §5
+    // method-reference selector family carried.
+    // fix #9292 (§27.6 / §28.9, v0.359): a BARE identifier naming an
+    // INSTANCE method (`Select(Conv)`) mints the same cell as the
+    // qualified spelling (#9216 made `isPlusOneClosureProducer` admit the
+    // bare identifier whatever the method's staticness). This site used to
+    // mirror the old static-only predicate, so the bare instance group's
+    // 72 B cell (64 B + the 8 B receiver capture) was never owned. Ask the
+    // SHARED predicate, restricted to a method symbol (a function-typed
+    // property read is a borrow here, as before), so the owned set cannot
+    // drift from the produced set again.
     auto argIsFreshClosureCell = [&](size_t i) -> bool {
-        if (i >= call.args.size() || !call.args[i].value) return false;
-        const ast::Expr* a = call.args[i].value.get();
-        if (dynamic_cast<const ast::LambdaExpr*>(a)) return true;
-        // §27.6 (v0.184, #1758): a bare primitive-intrinsic method reference
-        // (`Select(int.Parse)`, `Where(char.IsDigit)`) is ALSO a fresh +1
-        // closure cell (makePrimIntrinsicThunk) the enumerator must own and
-        // release on dispose — the same inline-producer shape isPlusOne-
-        // ClosureProducer recognizes for the bound-local path. Without this the
-        // cell leaked (40 bytes; #1758 pre-gate review). Keyed off the shared
-        // predicate so the owned set matches the produced set exactly.
-        if (isPrimIntrinsicMethodRef(a)) return true;
-        // fix #9811 (§27.6, v0.360): a type-qualified property reference
-        // (`Select(DateTime.Year)`, `Select(Person.Name)`) lowers as its
-        // getter lambda — the same fresh +1 cell as a lambda literal.
-        if (ctx_.typeQualifiedPropertyRef(a)) return true;
-        // fix #7160 (§27.6 / stdlib §5, v0.343): an ORDINARY method reference
-        // (`Select(Identity)`, `Select(c.Identity)`) is a fresh +1 closure cell
-        // too — `makeMethodThunk` -> `buildMethodClosureCell` callocs one cell
-        // PER REFERENCE (§27.6 / #1170), exactly like an inline lambda literal.
-        // The enumerator must own it and release it at dispose; without that
-        // the cell leaked (64 B per operator call) — the leak the §5
-        // method-reference selector family carried.
-        //
-        // fix #9292 (§27.6 / §28.9, v0.359): a BARE identifier naming an
-        // INSTANCE method (`Select(Conv)`) mints the same cell as the
-        // qualified spelling (#9216 made `isPlusOneClosureProducer` admit the
-        // bare identifier whatever the method's staticness). This site used to
-        // mirror the old static-only predicate, so the bare instance group's
-        // 72 B cell (64 B + the 8 B receiver capture) was never owned. Ask the
-        // SHARED predicate, restricted to a method symbol (a function-typed
-        // property read is a borrow here, as before), so the owned set cannot
-        // drift from the produced set again.
-        if (!dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*a)))
-            return false;
-        return isPlusOneClosureProducer(a);
+        return isFreshClosureCellArg(call, i);
     };
     // Thread the enumerator pointer through bz_lazy_own_closure(e) iff the
     // operator's closure arg was a fresh +1 closure cell (an inline lambda or
     // a method reference); otherwise return it unchanged.
-    auto ownClosureIf = [&](llvm::Value* e, bool inlineLambda) -> llvm::Value* {
-        if (!inlineLambda || !e) return e;
+    //
+    // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): the BORROWED callback
+    // takes a reference of its OWN. stdlib §5 (*Callback retention*): the
+    // callback passed to a lazy operator "is retained by the returned query
+    // value until enumeration" — the normative instance of §28.14's
+    // *Call-bounded × deferred activation* frame-residence rule. So the node
+    // holds a reference of its own on the callback, and the callback's
+    // SOURCE keeps its own reference and gives it back at its scope end.
+    //
+    // The two shapes differ in where the node's reference comes from:
+    //   * an INLINE producer (a lambda literal, a method reference) MINTS a
+    //     fresh +1 cell at the reference site; that reference is TRANSFERRED
+    //     into the node, which gives it back at its dispose (#422's
+    //     `bz_lazy_own_closure`) — unchanged;
+    //   * a BORROWED callback (a bound local / field / parameter) is RETAINED
+    //     by the node: the node takes a +1 of its own (`bz_closure_retain`)
+    //     and gives that reference back at its dispose (`bz_lazy_own_closure`,
+    //     the same flag — the node owns a reference to release), while the
+    //     source keeps its own reference and releases it at its scope end
+    //     (the escape walk's #10158 relief arms that release).
+    //
+    // Before this the node took NO reference on a borrowed callback and the
+    // source's scope-end release was never armed either, so the 64 B cell
+    // leaked once per call (issue #10158's own repro: `ws.Select(f)` over
+    // 200 calls → "12800 byte(s) leaked in 200 allocation(s)").
+    //
+    // THE PREDICATE IS SHARED with the escape walk
+    // (`isLazyLinqCallbackArg`): the node's retain and the walker's relief
+    // are driven by ONE question, so they cannot drift apart. A call the
+    // predicate declines keeps the old behaviour (the node borrows, the
+    // source's release stays disarmed): a leak, never an early release.
+    auto ownClosureFor = [&](llvm::Value* e, llvm::Value* closure,
+                              std::size_t cbIndex) -> llvm::Value* {
+        if (!e) return e;
+        if (isLazyLinqCallbackArg(call, cbIndex)) {
+            if (!argIsFreshClosureCell(cbIndex) && closure) {
+                auto* retFn = declareC("bz_closure_retain",
+                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                builder_.CreateCall(retFn, {closure});
+            }
+            auto* fn = declareC("bz_lazy_own_closure", ptrTy(), {ptrTy()});
+            return builder_.CreateCall(fn, {e}, "linq.owncl");
+        }
+        if (!argIsFreshClosureCell(cbIndex)) return e;
         auto* fn = declareC("bz_lazy_own_closure", ptrTy(), {ptrTy()});
         return builder_.CreateCall(fn, {e}, "linq.owncl");
     };
@@ -6065,7 +6239,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         llvm::Function* tramp = buildLinqTrampoline(0, elemTy, nullptr);
         auto* whereFn = declareC("bz_lazy_where", ptrTy(), {ptrTy(), ptrTy(), ptrTy()});
         llvm::Value* e = builder_.CreateCall(whereFn, {src, closure, tramp}, "linq.where");
-        return ownClosureIf(e, argIsFreshClosureCell(0));  // #422: release on dispose
+        return ownClosureFor(e, closure, 0);  // #422 / #10158: release on dispose
     }
     if (m == "Select" && call.args.size() == 1 && call.args[0].value) {
         // fix #7160 (§27.6 / stdlib §5, v0.343): the projection's RESULT type
@@ -6106,7 +6280,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         llvm::Value* e = builder_.CreateCall(selFn,
             {src, builder_.getInt64(outEsz), closure, tramp}, "linq.select");
         e = ownResultsIfString(e, retSemaType);  // fix #7170
-        return ownClosureIf(e, argIsFreshClosureCell(0));  // #422: release on dispose
+        return ownClosureFor(e, closure, 0);  // #422 / #10158: release on dispose
     }
     if (m == "Take" && call.args.size() == 1 && call.args[0].value) {
         llvm::Value* nV = lowerExpr(*call.args[0].value);
@@ -6541,7 +6715,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         llvm::Value* e = builder_.CreateCall(obFn,
             {src, k.closure, k.keysel, builder_.getInt64(k.ksz), k.cmp, k.drop,
              builder_.getInt32(desc)}, "linq.orderby");
-        return ownClosureIf(e, argIsFreshClosureCell(0));  // #422: release on dispose
+        return ownClosureFor(e, k.closure, 0);  // #422 / #10158: release on dispose
     }
     // stdlib §5 Combination: Concat(other) — yield all of self, then all of
     // `other`. Lower `other` (an Array<T> or lazy IEnumerable<T>) to its own lazy
@@ -6568,7 +6742,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         llvm::Value* e = builder_.CreateCall(fn, {src, closure, tramp},
                                    m == "TakeWhile" ? "linq.takewhile"
                                                     : "linq.skipwhile");
-        return ownClosureIf(e, argIsFreshClosureCell(0));  // #422: release on dispose
+        return ownClosureFor(e, closure, 0);  // #422 / #10158: release on dispose
     }
     // stdlib §5 Projection: SelectMany(selector: (T)->IEnumerable<U>) — flatten.
     // The selector returns an inner collection; the trampoline wraps it as a lazy
@@ -6644,7 +6818,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
                               {ptrTy(), i64(), ptrTy(), ptrTy()});
         llvm::Value* e = builder_.CreateCall(smFn,
             {src, builder_.getInt64(innerEsz), closure, tramp}, "linq.selectmany");
-        return ownClosureIf(e, argIsFreshClosureCell(0));  // #422: release on dispose
+        return ownClosureFor(e, closure, 0);  // #422 / #10158: release on dispose
     }
     // stdlib §5 Combination: Zip<U,R>(other, combine: (T,U)->R) — pair positionally.
     if (m == "Zip" && call.args.size() == 2 &&
@@ -6700,7 +6874,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         llvm::Value* e = builder_.CreateCall(zipFn,
             {src, down, builder_.getInt64(outEsz), closure, tramp}, "linq.zip");
         e = ownResultsIfString(e, retSemaType);  // fix #7215
-        return ownClosureIf(e, argIsFreshClosureCell(1));  // #422: combine is args[1]
+        return ownClosureFor(e, closure, 1);  // #422 / #10158: combine is args[1]
     }
     // stdlib §5 Set-like lazy: Union/Intersect/Except(other: IEnumerable<T>).
     // Each builds a membership dict from `other` at construction, then yields
@@ -6750,7 +6924,20 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // Mark closure2 as owned by the THENBY enumerator if it was a fresh
         // +1 closure cell (an inline lambda or a method reference) — disposed
         // via own_closure2 at bz_lazy_dispose.
-        if (argIsFreshClosureCell(0) && e) {
+        //
+        // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): the BORROWED
+        // callback twin — the node takes a reference of its OWN (stdlib §5's
+        // *Callback retention*), so the source keeps its own reference and
+        // releases it at its scope end. Same predicate as the other arms
+        // (`isLazyLinqCallbackArg`), so the retain and the escape walk's
+        // relief cannot drift apart.
+        if (e && (argIsFreshClosureCell(0) ||
+                  isLazyLinqCallbackArg(call, 0))) {
+            if (!argIsFreshClosureCell(0) && k2.closure) {
+                auto* retFn = declareC("bz_closure_retain",
+                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                builder_.CreateCall(retFn, {k2.closure});
+            }
             auto* fn = declareC("bz_lazy_own_closure2", ptrTy(), {ptrTy()});
             e = builder_.CreateCall(fn, {e}, "linq.owncl2");
         }
