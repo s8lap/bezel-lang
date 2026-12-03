@@ -32549,11 +32549,37 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // call's method-generic substitution (methodFnType uses lowerType, which
     // honours genericSubst_).  Localized save/restore — the real call below
     // re-installs the same substitution around emitMethodCall.
+    // fix #10222 (§7.5, §26.5 rule 2, §14.1, v0.361): `a?.m(args)` is
+    // `a.m(args)` when `a` is non-null, and the `.` spelling installs the
+    // receiver's binding of a generic EXTENSION block's type parameters
+    // (`E` of `extension Array<E>`) before the call (the `!ms->parent &&
+    // ms->extensionDecl` arm of `lowerCall`, reading the callee's
+    // `exprExtBinding`). Sema records the same binding on the `?.` callee
+    // (#10200); installed here (the result shape below AND the call) so the
+    // block's `E` does not lower at the i32 placeholder.
+    const auto* ncExtBnd = (!ms->parent && ms->extensionDecl &&
+                            !isStaticMethod(ms))
+        ? ctx_.exprExtBinding(nm) : nullptr;
+    auto installNcExtBinding = [&]() {
+        if (!ncExtBnd) return;
+        std::unordered_map<std::string_view, llvm::Type*> extSubst;
+        std::unordered_map<std::string_view, const sema::TypeRef*> extSema;
+        for (const auto& [bn, bty] : *ncExtBnd) {
+            if (!bty) continue;
+            extSubst[bn] = lowerTypeRef(bty);
+            extSema[bn] = bty;
+        }
+        if (!extSubst.empty()) {
+            genericSubst_ = std::move(extSubst);
+            genericSubstSemaTy_ = std::move(extSema);
+        }
+    };
     if (auto* md0 = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
-        if (!md0->genericParams.empty()) {
+        if (!md0->genericParams.empty() || ncExtBnd) {
             auto savedShapeSubst = genericSubst_;
             auto savedShapeSema = genericSubstSemaTy_;
-            applyMethodGenericSubst(call, ms);
+            installNcExtBinding();
+            if (!md0->genericParams.empty()) applyMethodGenericSubst(call, ms);
             if (auto* specFnTy = methodFnType(ms))
                 retTy = specFnTy->getReturnType();
             genericSubst_ = std::move(savedShapeSubst);
@@ -33259,6 +33285,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // discipline so this call's substitution never leaks to sibling code.
     auto savedNcSubst = genericSubst_;
     auto savedNcSemaTy = genericSubstSemaTy_;
+    installNcExtBinding();
     applyMethodGenericSubst(call, ms);
     pendingMethodCallExpr_ = &call;  // fix #6779: see lowerCall
     // fix #7538: the `?.` twin of lowerCallDispatch's call-site zero-store

@@ -13193,6 +13193,21 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             if (gp) bcs.erase(gp->name);
                         if (!bcs.empty()) rt = substituteReturnType(rt, bcs);
                     }
+                    // fix #10222 (§7.5, §26.5 rule 2, v0.361): `a?.m(args)` is
+                    // `a.m(args)` when `a` is non-null, so a generic extension
+                    // member's return type takes the receiver binding that
+                    // #10200 records on the `?.` callee, as the `.` arm above.
+                    if (!ms->parent && ms->extensionDecl) {
+                        if (const auto* bnd = ctx_.exprExtBinding(*ncm)) {
+                            if (!bnd->empty()) {
+                                std::unordered_map<std::string_view,
+                                                   TypeRef*> solved;
+                                for (const auto& [nm, ty] : *bnd)
+                                    solved[nm] = ty;
+                                rt = substituteReturnType(rt, solved);
+                            }
+                        }
+                    }
                 } else if (dynamic_cast<const ast::IdentifierExpr*>(
                                ce.callee.get()) &&
                            ms->parent && !ms->parent->genericParams.empty()) {
