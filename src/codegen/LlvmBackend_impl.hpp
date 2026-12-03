@@ -17125,6 +17125,42 @@ private:
         sema::MethodSymbol* ms, const std::vector<llvm::Value*>& args,
         const std::vector<const ast::Expr*>& argExprs, const ast::CallExpr& call);
 
+    // fix #10256 (§28.3 *Exception-path discharge*, §28.9, v0.361): the #429
+    // ARGUMENT-PRODUCER release — the caller-side discharge of a +1 string
+    // producer passed DIRECTLY as a call argument (`BadS("q" + i.ToString())`).
+    // The producer's rc=1 reference is the CALLER's to drop (§28.9), exactly
+    // once, on EVERY path (§28.3: "every owned value is disposed exactly once
+    // on every path"; the *Exception-path discharge* paragraph: "Exceptions
+    // therefore do not produce leaks").
+    //
+    // ONE IMPLEMENTATION, TWO SPELLINGS. §7.5: "`x?.M` returns null if `x` is
+    // null; otherwise it performs the access" — the `?.` spelling performs the
+    // SAME access as the `.` spelling, so the same argument-pass discharge is
+    // owed. Before #10256 the `?.` spelling (`lowerNullCondCall`) carried NO
+    // producer release at all — neither on the normal edge nor on the
+    // throwing one — so a `?.` call's producer argument leaked once per call.
+    // This function is the ONE implementation both call sites use, so the two
+    // spellings cannot drift.
+    //
+    // THE SET, AND THE TWO EDGES. The SET is computed ONCE, BEFORE the call,
+    // from #429's own predicate (`isPlusOneStringProducer`) and #429's own
+    // gates — the #4322/#4342 call-wide suppression and #8307's
+    // `Object`-formal suppression are UNCHANGED, only the DECISION moved
+    // here — and the EXCEPTION-edge cleanup block is installed as
+    // `unwindTarget_` ON TOP of whatever cleanup is already installed (the
+    // closure cleanup, and in the `.` spelling the borrowed-string PIN
+    // cleanup), so the propagating edge drops the SAME temporaries the normal
+    // edge drops after the call. The returned vector is that SET: the caller
+    // releases it on the normal-return edge.
+    //
+    // `wasRecordCallResultInitOutermost` is the #4342 flag, captured at the
+    // call site's ENTRY (the `.` spelling captures and clears it there; the
+    // `?.` spelling passes the value it read at its own entry).
+    std::vector<llvm::Value*> prepareCallArgProducerRelease(
+        sema::MethodSymbol* ms, const std::vector<llvm::Value*>& args,
+        const std::vector<const ast::Expr*>& argExprs,
+        bool wasRecordCallResultInitOutermost);
+
     // fix #8867 (§28.14 / §28.9 / §30.1, v0.359): does the ASYNC callee's
     // frame hold its own +1 on the function-typed formal at parameter index
     // `pi`? The predicate reads the CALLEE's own parameter symbol — the same

@@ -11554,6 +11554,162 @@ std::vector<const sema::TypeRef*> ifaceReceiverInstArgs(
 
 }  // namespace
 
+// fix #10256 (§28.3 *Exception-path discharge*, §28.9, v0.361): the #429
+// ARGUMENT-PRODUCER release — the caller-side discharge of a +1 string
+// producer passed DIRECTLY as a call argument (`BadS("q" + i.ToString())`).
+//
+// WHAT IT OWES. The producer's rc=1 reference is the CALLER's to drop
+// (§28.9), exactly once, on EVERY path (§28.3: "every owned value is
+// disposed exactly once on every path"; the *Exception-path discharge*
+// paragraph: "Exceptions therefore do not produce leaks"). The callee owns
+// nothing of it: a `string` formal is a BORROW for the call's duration
+// (§28.11 / §9.4), so the caller still holds the only reference the
+// producer minted.
+//
+// ONE IMPLEMENTATION, TWO SPELLINGS. §7.5: "`x?.M` returns null if `x` is
+// null; otherwise it performs the access" — the `?.` spelling performs the
+// SAME access as the `.` spelling, so the same argument-pass discharge is
+// owed. Before #10256 the `?.` spelling (`lowerNullCondCall`) had NO
+// producer release at all — neither on the normal edge nor on the throwing
+// one — so a `?.` call's producer argument leaked once per call (MEASURED,
+// issue #10256: `p?.Consume("q" + i.ToString())` over 200 iterations printed
+// `690` and reported "SUMMARY: AddressSanitizer: 7290 byte(s) leaked in 400
+// allocation(s)", while the `.` spelling of the same program was clean).
+// This function is the ONE implementation both call sites use, so the two
+// spellings cannot drift.
+//
+// THE SET, AND THE TWO EDGES. The SET is computed ONCE, BEFORE the call,
+// from #429's own predicate (`isPlusOneStringProducer`) and #429's own
+// gates — the #4322/#4342 call-wide suppression and #8307's `Object`-formal
+// suppression are UNCHANGED, only the DECISION moved here — and the
+// EXCEPTION-edge cleanup block is installed as `unwindTarget_` ON TOP of
+// whatever cleanup is already installed (the closure cleanup, and in the `.`
+// spelling the borrowed-string PIN cleanup), so the propagating edge drops
+// the SAME temporaries the normal edge drops after the call.
+//
+// EXACTLY-ONCE. The cleanup block's only predecessors are the unwind edges
+// emitted while it is installed — each of them the pending check's
+// `CreateCondBr` whose other side is the `call.cont` continuation carrying
+// the normal-edge release. An exception edge branches out of the expression
+// for good (it ends in a branch to the enclosing catch/propagate boundary
+// and never rejoins `call.cont`), so the producer's reference is dropped on
+// the unwind edge OR after the call on the normal edge, never both. A
+// nested `try` inside an inlined callee body saves and restores
+// `unwindTarget_` around its own catch dispatch, so a HANDLED throw resumes
+// on the normal edge and reaches the normal-edge release exactly as it
+// would without this block.
+//
+// WHY THE SET IS EMPTY FOR EVERY OTHER SHAPE. `isPlusOneStringProducer`
+// is #422's predicate (a string `+`, an interpolation, a normalized
+// producer); a borrow, a literal and a pin are excluded by #429's own
+// predicate, unchanged. The #4322/#4342 suppression (a callee whose
+// return may alias the argument unretained) and the #8307 `Object`-formal
+// suppression are the SAME two gates #429 already applies — this change
+// moves the DECISION earlier, it does not change it. The argument VALUE
+// is not rewritten between the two points either: `emitMethodCall`'s
+// nullable-widening rewrites (`wrapArgForNullableValueFormal`,
+// `coerceExprValueToSlot`) apply to nullable VALUE types and numeric
+// slots, never to a runtime-managed `string` pointer.
+//
+// `wasRecordCallResultInitOutermost` is the #4342 flag, captured at the
+// call site's ENTRY (the `.` spelling captures and clears it there; the `?.`
+// spelling passes the value it read at its own entry).
+std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
+    sema::MethodSymbol* ms, const std::vector<llvm::Value*>& args,
+    const std::vector<const ast::Expr*>& argExprs,
+    bool wasRecordCallResultInitOutermost) {
+    std::vector<llvm::Value*> temps;
+    if (diverged_ || args.empty()) return temps;
+    const std::size_t argOffset = isStaticMethod(ms) ? 0 : 1;
+    const bool calleeMayAliasArg =
+        calleeReturnMayAliasStringArgUnretained(ctx_, ms);
+    // fix #4322 (§9.7 / §28.3 / §28.9, v0.298): the call-wide #4322
+    // suppression — the callee's return type may embed a plain string
+    // argument via a bare, unretained store (a Record/Choice return, or
+    // an InlineArray return of `string`/Record/Choice elements), and
+    // releasing the argument's allocation then freed it while the result
+    // still aliased it (measured, `AddressSanitizer: heap-use-after-free`,
+    // issue #4322). It is call-wide, not per-argument.
+    //
+    // fix #4342 (§9.7 / §28.3 / §28.9, v0.298): the call-wide #4322
+    // suppression is sound ONLY when this call IS the initializer of a
+    // record-typed LocalDecl/LocalConstDecl in
+    // `recordCallResultReleaseEligible_` — captured at entry as
+    // `wasRecordCallResultInitOutermost`. For every other shape
+    // (discarded `Helper.Wrap(...);` statement, inline
+    // `... + Helper.Wrap(...).V.Length` read, an argument passed to
+    // another call, etc.) nothing downstream claims the release, so
+    // suppressing it orphans the +1 producer argument's allocation:
+    // #4342 measured 20390 B / 1000 allocations at 500× loop
+    // amplification on the discarded shape — a regression from the
+    // pre-#4322 unconditional-release behaviour that reclaimed exactly
+    // that temporary. Restoring the unconditional release for those
+    // shapes is the safe default (leak-over-UAF): a UAF here would
+    // require the callee to alias the argument AND the discarded
+    // result to be read after the release — both true for
+    // `var outer := Helper.Wrap(s); outer.V.Length` (where the
+    // LocalDecl IS the init, the suppression stays armed, and the
+    // LocalDecl's scope-end `recordStringFields Disposal` reclaims
+    // the argument), and never true for the discarded/inline/arg
+    // shapes the flag distinguishes.
+    //
+    // fix #4300 (§9.7 / §28.3 / §28.9, v0.298): also suppress for
+    // Class-typed locals (var outer: Widget2) whose call-init or
+    // declare-then-assign result is in classCallResultWithRecordFieldEligible_.
+    // The suppression is sound because the Class's own vtable-driven
+    // disposal (emitOwnedFieldDisposals / emitRecordStringFieldReleases
+    // from the class disposer cascade) reclaims the +1 on the string
+    // argument at the class instance's disposal — the Class twin of
+    // recordStringFields for a record-typed local.
+    const bool suppressForCallResultClaim =
+        calleeMayAliasArg &&
+        (wasRecordCallResultInitOutermost ||
+         recordCallResultInitOutermostClassWithRecordField_);
+    for (std::size_t ai = argOffset; ai < args.size() && ai < argExprs.size();
+         ++ai) {
+        if (!argExprs[ai] || !isPlusOneStringProducer(argExprs[ai]) ||
+            suppressForCallResultClaim)
+            continue;
+        // fix #8307 (§28.9 / §8.6 / §28.3, v0.357): the "the callee's
+        // field store retains" premise is FALSE for an `Object`/interface
+        // formal: the string arrives as its bare pointer and the callee's
+        // store of it (`this.O := o`) is raw — its source type is
+        // `Object`, so `lowerObjectStringFieldStore` cannot retain it.
+        // Releasing the producer here then freed the string under the
+        // field (`h.Put(Make.Str(i))` with `Put(o: Object) this.O := o;`
+        // — measured heap-use-after-free). Release into such a formal
+        // only when the callee provably does not let it outlive the call
+        // — `objectFormalArgNonEscaping`, the SAME predicate
+        // StringEscapeWalker's #1430 relaxation consults for a named
+        // local, so the bound and unbound spellings agree. Otherwise the
+        // producer's +1 is left with the callee's store (a leak, never a
+        // UAF).
+        const std::size_t pos = ai - argOffset;
+        if (formalIsObjectOrInterface(ms, pos) &&
+            !objectFormalArgNonEscaping(ms, pos))
+            continue;
+        temps.push_back(args[ai]);
+    }
+    if (!temps.empty()) {
+        // The cleanup block: the producer's own reference, dropped on the
+        // propagating edge, then the enclosing unwind (the pin cleanup, the
+        // closure cleanup, or the catch/propagate boundary — whatever
+        // `unwindTarget_` names at this point). `unwindBB()` is captured
+        // BEFORE the block is installed, so the chain never loops.
+        auto* savedInsert = builder_.GetInsertBlock();
+        llvm::BasicBlock* enclosingUnwind = unwindBB();
+        auto* cleanupBB = llvm::BasicBlock::Create(
+            llvm_, "argtmp.throw.cleanup", currentFn_);
+        builder_.SetInsertPoint(cleanupBB);
+        for (llvm::Value* t : temps)
+            emitStringRelease(t);  // null-safe (§28.9)
+        builder_.CreateBr(enclosingUnwind);
+        if (savedInsert) builder_.SetInsertPoint(savedInsert);
+        unwindTarget_ = cleanupBB;
+    }
+    return temps;
+}
+
 llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     if (!call.callee) return nullptr;
     // fix #7600 (§22.5, v0.350): the written-order pre-pass runs BEFORE every
@@ -20965,132 +21121,31 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // PIN (#5262-ff) each already install a cleanup block that drops the SAME
     // temporaries on the propagating edge (`closureArgUnwindCleanup`,
     // `stringPinArgUnwindCleanup`), installed as `unwindTarget_` across the
-    // call. This is that twin for the #429 argument-producer release:
+    // call. This is that twin for the #429 argument-producer release, and it
+    // now lives in ONE shared function (`prepareCallArgProducerRelease`) that
+    // the `?.` spelling uses too — see its own comment for the SET's gates,
+    // the EXACTLY-ONCE argument and the edge chain:
     //   * the release SET is computed ONCE, BEFORE the call, from #429's own
-    //     predicate — the normal-edge release below now iterates this very
+    //     predicate — the normal-edge release below iterates this very
     //     vector, so the two edges drop exactly the same values;
     //   * the block is installed ON TOP of the string-pin cleanup, so the
     //     order on a propagating edge is: the producer's own reference, then
     //     the pins, then the closure temporaries, then the enclosing
     //     catch/propagate boundary.
-    //
-    // EXACTLY-ONCE. The block's only predecessors are the unwind edges
-    // emitted while it is installed — each of them the pending check's
-    // `CreateCondBr` whose other side is the `call.cont` continuation
-    // carrying the #429 normal-edge release. An exception edge branches out
-    // of the expression for good (it ends in a branch to the enclosing
-    // catch/propagate boundary and never rejoins `call.cont`), so the
-    // producer's reference is dropped on the unwind edge OR after the call on
-    // the normal edge, never both. A nested `try` inside an inlined callee
-    // body saves and restores `unwindTarget_` around its own catch dispatch,
-    // so a HANDLED throw resumes on the normal edge and reaches the #429
-    // release exactly as it would without this block.
-    //
-    // WHY THE SET IS EMPTY FOR EVERY OTHER SHAPE. `isPlusOneStringProducer`
-    // is #422's predicate (a string `+`, an interpolation, a normalized
-    // producer); a borrow, a literal and a pin are excluded by #429's own
-    // predicate, unchanged. The #4322/#4342 suppression (a callee whose
-    // return may alias the argument unretained) and the #8307 `Object`-formal
-    // suppression are the SAME two gates #429 already applies — this change
-    // moves the DECISION earlier, it does not change it. The argument VALUE
-    // is not rewritten between the two points either: `emitMethodCall`'s
-    // nullable-widening rewrites (`wrapArgForNullableValueFormal`,
-    // `coerceExprValueToSlot`) apply to nullable VALUE types and numeric
-    // slots, never to a runtime-managed `string` pointer.
-    const auto collectArgProducerTemps = [&]() {
-        std::vector<llvm::Value*> temps;
-        if (diverged_ || args.empty()) return temps;
-        const std::size_t argOffset = isStaticMethod(ms) ? 0 : 1;
-        const bool calleeMayAliasArg =
-            calleeReturnMayAliasStringArgUnretained(ctx_, ms);
-        // fix #4322 (§9.7 / §28.3 / §28.9, v0.298): the call-wide #4322
-        // suppression — the callee's return type may embed a plain string
-        // argument via a bare, unretained store (a Record/Choice return, or
-        // an InlineArray return of `string`/Record/Choice elements), and
-        // releasing the argument's allocation then freed it while the result
-        // still aliased it (measured, `AddressSanitizer: heap-use-after-free`,
-        // issue #4322). It is call-wide, not per-argument.
-        //
-        // fix #4342 (§9.7 / §28.3 / §28.9, v0.298): the call-wide #4322
-        // suppression is sound ONLY when this call IS the initializer of a
-        // record-typed LocalDecl/LocalConstDecl in
-        // `recordCallResultReleaseEligible_` — captured at entry as
-        // `wasRecordCallResultInitOutermost` above. For every other shape
-        // (discarded `Helper.Wrap(...);` statement, inline
-        // `... + Helper.Wrap(...).V.Length` read, an argument passed to
-        // another call, etc.) nothing downstream claims the release, so
-        // suppressing it orphans the +1 producer argument's allocation:
-        // #4342 measured 20390 B / 1000 allocations at 500× loop
-        // amplification on the discarded shape — a regression from the
-        // pre-#4322 unconditional-release behaviour that reclaimed exactly
-        // that temporary. Restoring the unconditional release for those
-        // shapes is the safe default (leak-over-UAF): a UAF here would
-        // require the callee to alias the argument AND the discarded
-        // result to be read after the release — both true for
-        // `var outer := Helper.Wrap(s); outer.V.Length` (where the
-        // LocalDecl IS the init, the suppression stays armed, and the
-        // LocalDecl's scope-end `recordStringFields Disposal` reclaims
-        // the argument), and never true for the discarded/inline/arg
-        // shapes the flag distinguishes.
-        //
-        // fix #4300 (§9.7 / §28.3 / §28.9, v0.298): also suppress for
-        // Class-typed locals (var outer: Widget2) whose call-init or
-        // declare-then-assign result is in classCallResultWithRecordFieldEligible_.
-        // The suppression is sound because the Class's own vtable-driven
-        // disposal (emitOwnedFieldDisposals / emitRecordStringFieldReleases
-        // from the class disposer cascade) reclaims the +1 on the string
-        // argument at the class instance's disposal — the Class twin of
-        // recordStringFields for a record-typed local.
-        const bool suppressForCallResultClaim =
-            calleeMayAliasArg &&
-            (wasRecordCallResultInitOutermost ||
-             recordCallResultInitOutermostClassWithRecordField_);
-        for (std::size_t ai = argOffset; ai < args.size() && ai < argExprs.size();
-             ++ai) {
-            if (!argExprs[ai] || !isPlusOneStringProducer(argExprs[ai]) ||
-                suppressForCallResultClaim)
-                continue;
-            // fix #8307 (§28.9 / §8.6 / §28.3, v0.357): the "the callee's
-            // field store retains" premise is FALSE for an `Object`/interface
-            // formal: the string arrives as its bare pointer and the callee's
-            // store of it (`this.O := o`) is raw — its source type is
-            // `Object`, so `lowerObjectStringFieldStore` cannot retain it.
-            // Releasing the producer here then freed the string under the
-            // field (`h.Put(Make.Str(i))` with `Put(o: Object) this.O := o;`
-            // — measured heap-use-after-free). Release into such a formal
-            // only when the callee provably does not let it outlive the call
-            // — `objectFormalArgNonEscaping`, the SAME predicate
-            // StringEscapeWalker's #1430 relaxation consults for a named
-            // local, so the bound and unbound spellings agree. Otherwise the
-            // producer's +1 is left with the callee's store (a leak, never a
-            // UAF).
-            const std::size_t pos = ai - argOffset;
-            if (formalIsObjectOrInterface(ms, pos) &&
-                !objectFormalArgNonEscaping(ms, pos))
-                continue;
-            temps.push_back(args[ai]);
-        }
-        return temps;
-    };
+    // fix #10256 (§28.3 *Exception-path discharge*, §28.9, v0.361): the
+    // ONE implementation of the #429 argument-producer release, shared by
+    // the two spellings of one access (§7.5) — the `.` spelling here and
+    // the `?.` spelling (`lowerNullCondCall`), which before #10256 had NO
+    // producer release at all. It computes the release SET from #429's own
+    // predicate and #429's own gates (unchanged — only the DECISION moved
+    // here), and installs the EXCEPTION-edge cleanup block as
+    // `unwindTarget_` on top of the string-pin cleanup below, so the
+    // propagating edge drops exactly the temporaries the normal-edge
+    // release below drops.
     const std::vector<llvm::Value*> argProducerReleaseTemps =
-        collectArgProducerTemps();
-    if (!argProducerReleaseTemps.empty()) {
-        // The cleanup block: the producer's own reference, dropped on the
-        // propagating edge, then the enclosing unwind (the pin cleanup, the
-        // closure cleanup, or the catch/propagate boundary — whatever
-        // `unwindTarget_` names at this point). `unwindBB()` is captured
-        // BEFORE the block is installed, so the chain never loops.
-        auto* savedInsert = builder_.GetInsertBlock();
-        llvm::BasicBlock* enclosingUnwind = unwindBB();
-        auto* cleanupBB = llvm::BasicBlock::Create(
-            llvm_, "argtmp.throw.cleanup", currentFn_);
-        builder_.SetInsertPoint(cleanupBB);
-        for (llvm::Value* t : argProducerReleaseTemps)
-            emitStringRelease(t);  // null-safe (§28.9)
-        builder_.CreateBr(enclosingUnwind);
-        if (savedInsert) builder_.SetInsertPoint(savedInsert);
-        unwindTarget_ = cleanupBB;
-    }
+        prepareCallArgProducerRelease(ms, args, argExprs,
+                                      wasRecordCallResultInitOutermost);
+
     // fix #7538: the caller's owning-choice argument slots are zeroed HERE, at
     // the "call about to run" point, so the store dominates the callee's throw
     // edge (see `markMoveOnlyChoiceArgsMovedFrom`). Handed the `ms` the call
@@ -21217,7 +21272,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // Release is emitted ONLY when the call was actually lowered (!diverged_).
     // fix #9992 (§28.3 *Exception-path discharge*, §28.9, v0.361): the
     // EXCEPTION edge is no longer a leak — the release SET is computed BEFORE
-    // the call (the `collectArgProducerTemps` lambda above) and an unwind
+    // the call (`prepareCallArgProducerRelease` above) and an unwind
     // cleanup block drops the SAME temporaries on the propagating edge, so
     // the producer's reference is released exactly once on either edge. The
     // old wording here ("on an exception path the temporary leaks, which is
@@ -21292,7 +21347,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         std::size_t argOffset = isStaticMethod(ms) ? 0 : 1;
         // fix #9992 (§28.3 *Exception-path discharge*, §28.9, v0.361): the
         // #429 argument-producer release. The SET was computed BEFORE the
-        // call — the `collectArgProducerTemps` lambda above carries #429's own
+        // call — `prepareCallArgProducerRelease` above carries #429's own
         // gates unchanged (the #4322/#4342 call-wide suppression and #8307's
         // `Object`-formal suppression) — so the unwind-edge cleanup installed
         // there and this normal-edge release drop exactly the same values,
@@ -31728,6 +31783,20 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
 
 llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                                const ast::NullCondMemberExpr& nm) {
+    // fix #10256 (§9.7 / §28.3 / §28.9, v0.361): the #4342 flag, captured at
+    // THIS call site's entry — exactly as `lowerCallDispatch` captures it
+    // (`wasRecordCallResultInitOutermost` there) — so the `?.` spelling's
+    // #429 argument-producer release reads ONE fact about "this call is the
+    // initializer of a record-typed local" and the two spellings agree.
+    //
+    // It is captured, NOT cleared: the `.` spelling clears it so that a
+    // NESTED call reached through the argument list is not seen as "the init"
+    // (and so releases its own producer arguments). Clearing it here would
+    // change that nested shape's behaviour, which is not this lane's to
+    // change; the capture keeps the `?.` spelling's own decision identical
+    // to the `.` spelling's for the SAME call.
+    const bool wasRecordCallResultInitOutermost =
+        recordCallResultInitOutermost_;
     // fix #8026 (§8.1 / §8.2 / §7.5 / #487, v0.350): the `?.` spelling of the
     // universal `Object.GetType` — the SAME refusal the `.` spelling gets in
     // lowerCallDispatch, for the reason §7.5 gives ("`x?.M` resolves `M` as
@@ -33536,6 +33605,54 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // argument at all and registers nothing, exactly as §7.5 requires.
     CallClosureArgRelease clRel =
         prepareCallClosureArgRelease(ms, args, argExprs, call);
+    // fix #10256 (§28.3 *Exception-path discharge*, §28.9, v0.361): the #429
+    // ARGUMENT-PRODUCER release — the `?.` twin of the `.` spelling's own
+    // release (lowerCallDispatch's).
+    //
+    // WHAT LEAKSED. A +1 string producer passed DIRECTLY as an argument of a
+    // `?.`-spelled call (`p?.Consume("q" + i.ToString())`) holds an
+    // independent rc=1 reference that the CALLER owns; nothing dropped it.
+    // The `?.` spelling had NO producer release at all — neither on the
+    // normal edge nor on the throwing one — so every `?.` call leaked one
+    // string per call. MEASURED on this tree's base (issue #10256):
+    // `p?.Consume("q" + i.ToString())` over 200 iterations printed `690` (the
+    // right answer) and reported "SUMMARY: AddressSanitizer: 7290 byte(s)
+    // leaked in 400 allocation(s)" — the producer's 32-byte header plus its
+    // data buffer, once per iteration — while the `.` spelling of the SAME
+    // program (`p!.Consume("q" + i.ToString())`) was clean. The throwing
+    // callee leaked identically.
+    //
+    // §7.5: "`x?.M` returns null if `x` is null; otherwise it performs the
+    // access" — the `?.` spelling performs the SAME access as the `.`
+    // spelling, so the same argument-pass discharge is owed. §28.3's
+    // *Exception-path discharge* is the rule the throwing edge violates
+    // ("Exceptions therefore do not produce leaks"); §28.9's runtime-managed
+    // tier is the tier the released value belongs to.
+    //
+    // THE TWO EDGES. `prepareCallArgProducerRelease` computes the release SET
+    // from #429's own predicate and #429's own gates (unchanged) and installs
+    // the EXCEPTION-edge cleanup block as `unwindTarget_` — ON TOP of the
+    // closure cleanup the block above installed, so a propagating edge runs
+    // producer-release -> closure temporaries -> the enclosing
+    // catch/propagate boundary. The normal-edge release below iterates that
+    // very vector, so the two edges drop exactly the same values, each
+    // exactly once (§28.3, §28.9).
+    //
+    // THE SHORT-CIRCUIT EDGE OWES NOTHING. §7.5's Evaluation paragraph: "if
+    // it is null the access does not occur and nothing to its right in the
+    // chain is evaluated — no member is read, no call is performed, and the
+    // argument and index expressions of the skipped suffixes are not
+    // evaluated either". This path evaluates the ARGUMENTS INSIDE `callBB`
+    // — the non-null arm — so a null receiver never evaluates an argument
+    // expression at all, never produces a producer, and owes no release.
+    //
+    // The block is installed only for the duration of the call: the existing
+    // `unwindTarget_ = clRel.savedUnwindTarget;` below restores the target
+    // the closure cleanup replaced, exactly as the `.` spelling's own
+    // `unwindTarget_ = clRel.savedUnwindTarget;` does.
+    const std::vector<llvm::Value*> argProducerReleaseTemps =
+        prepareCallArgProducerRelease(ms, args, argExprs,
+                                      wasRecordCallResultInitOutermost);
     // fix #7722 (§15.3 *Parameter passing*, §28.1 clause 1, v0.359): the `?.`
     // twin of the ordinary path's PLAIN move-only mark. This path has NO
     // post-dispatch sweep (the ordinary path's runs in `lowerCall`, AFTER the
@@ -33598,6 +33715,18 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // form gates its own: a `throw` argument branched the current BB to
     // `unwindBB_`, and the exception edge is the unwind cleanup's job.
     if (!diverged_) releaseCallClosureArgs(clRel);
+    // fix #10256 (§28.3 *Exception-path discharge*, §28.9, v0.361): the
+    // NORMAL-return edge of the #429 argument-producer release — the `?.`
+    // twin of the `.` form's own release (lowerCallDispatch's). The SET was
+    // computed BEFORE the call (`prepareCallArgProducerRelease`, which also
+    // installed the exception-edge cleanup), so this edge and the throwing
+    // edge drop exactly the same values, each exactly once (§28.3, §28.9).
+    //
+    // Gated on `!diverged_` exactly as the `.` form gates its own: a `throw`
+    // argument branched the current BB to `unwindBB_`, and the exception
+    // edge is the unwind cleanup's job.
+    if (!diverged_)
+        for (llvm::Value* t : argProducerReleaseTemps) emitStringRelease(t);
     genericSubst_ = std::move(savedNcSubst);
     genericSubstSemaTy_ = std::move(savedNcSemaTy);
     // fix #1302 / §22.3: the copy-OUT half of every accessor-mediated
