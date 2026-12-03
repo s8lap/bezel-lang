@@ -13716,13 +13716,60 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         {
                             std::unordered_set<std::string_view> unbound;
                             std::vector<TypeRef*> nullBodyReturnSlots;
-                            for (std::size_t pi = 0;
-                                 pi < md->params.size() && pi < ce.args.size();
+                            // fix #10049 (§22.5 / §14.5 phase 1 + phase 3,
+                            // v0.361): the loop runs over the §22.5
+                            // CORRESPONDENCE — the argument bound to each
+                            // PARAMETER — and not over the argument's
+                            // written position. §22.5: "Named arguments may
+                            // appear in any order after positional
+                            // arguments. Each supplied argument binds exactly
+                            // one parameter"; §14.5, *Inputs and phases*:
+                            // "Inference runs after arity filtering and
+                            // named-argument binding (§22.5) fix the
+                            // argument-to-parameter correspondence".
+                            //
+                            // MEASURED (#10049): `G.F(key := lambda(v) =>
+                            // null, xs := [1])` over `F<T, K>(xs: Array<T>,
+                            // key: (T) -> K)` bound `key := lambda(v) =>
+                            // null` to the formal `key`, but the pre-fix
+                            // index pairing read the formal at the lambda's
+                            // WRITTEN index — `xs: Array<T>`, not a function
+                            // type, so the check was SKIPPED — and paired
+                            // the formal `key: (T) -> K` with the argument
+                            // `[1]`, not a lambda, so that was skipped too.
+                            // `K` was never seen to be unbound, so NO
+                            // diagnostic was raised at all and the program
+                            // was accepted. The same call in order (`xs :=
+                            // [1], key := lambda(v) => null`) is rejected by
+                            // §14.5 phase 3 naming `K` — the two spellings
+                            // are the SAME call (§22.5) and must get the
+                            // same verdict.
+                            //
+                            // A call that does NOT bind at all (§22.5
+                            // reports it below) keeps the positional pairing
+                            // it always had, so a REJECTED program's
+                            // diagnostics are unchanged.
+                            for (std::size_t pi = 0; pi < md->params.size();
                                  ++pi) {
+                                int ai = -1;
+                                if (callBindingOk) {
+                                    ai = callBinding[pi];
+                                } else {
+                                    // The call does not bind at all (§22.5
+                                    // reports it below): keep the positional
+                                    // pairing.
+                                    if (pi >= ce.args.size()) break;
+                                    ai = static_cast<int>(pi);
+                                }
+                                // A parameter no argument binds (a DEFAULTED
+                                // one) contributes nothing (§14.5).
+                                if (ai < 0) continue;
+                                const ast::CallArgument& cArg =
+                                    ce.args[static_cast<std::size_t>(ai)];
                                 const ast::Param& p = md->params[pi];
-                                if (!p.type || !ce.args[pi].value) continue;
-                                TypeRef* argTy = ctx_.exprType(*ce.args[pi].value);
-                                if (!lambdaBodyIsBareNull(ce.args[pi].value.get(),
+                                if (!p.type || !cArg.value) continue;
+                                TypeRef* argTy = ctx_.exprType(*cArg.value);
+                                if (!lambdaBodyIsBareNull(cArg.value.get(),
                                                           argTy))
                                     continue;
                                 TypeRef* pty = ctx_.resolvedType(*p.type);
