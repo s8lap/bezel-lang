@@ -3911,22 +3911,99 @@ namespace {
 // must answer alike — refusing only the `.` spelling would leave the `?.`
 // spelling silently degrading to nothing. The INDEXER's base (`[1, 2][0]`)
 // is a DIFFERENT position (§26.6's indexing, not a member access) and is NOT
-// touched here.
+// touched by #10154 — it is covered separately by #10213, below, which
+// reuses this same helper for the base position.
+//
+// fix #10213 (§15.4, v0.361): the SAME refusal, generalised over the
+// POSITION that supplies no target type, and reused for the INDEXER's BASE.
+//
+// THE SHARED RULE. §15.4 (v0.361): "A collection literal has no standalone
+// type. It is well-typed only in a context that provides the target type: a
+// **type annotation**, or the parameter type of a method call." A position
+// that is NEITHER of those two contexts supplies no target type, and
+// §15.4's next sentence governs it: "A collection literal in a position
+// where no target type is determinable is a compile error" — the spec's own
+// example names the error `cannot infer target type`.
+//
+// The positions refused by this helper are therefore exactly the positions
+// that supply no target type:
+//
+//   * the RECEIVER position (#10154) — a member access's receiver carries no
+//     type annotation, and it is not a method call's PARAMETER position: the
+//     member NAME is resolved against the receiver's DECLARED type (§26.5),
+//     and a collection literal has none;
+//   * the INDEXER BASE position (#10213) — an index expression's base carries
+//     no type annotation, and it is not a method call's PARAMETER position
+//     either: the INDEXER is resolved against the base's DECLARED type
+//     (§23.4), and a collection literal has none.
+//
+// The diagnostic is reported at the LITERAL's own location, so the message
+// points at the collection literal and not at the enclosing expression.
+//
+// The MESSAGES are named constants, and #10154's is kept byte-for-byte (the
+// same string segments, in the same order) so that the stale-needle check
+// (`scripts/pregate_stale_needles.py`) can SEE that the receiver diagnostic
+// did not change: a removed literal that still occurs verbatim in this tree
+// is not a removal.
+const char* kReceiverRefusalMessage =
+    "collection literal has no determinable target type in receiver "
+    "position — a receiver position supplies no target type (a "
+    "collection literal is well-typed only where a type annotation or a "
+    "method call's parameter type supplies one), so this is the spec's "
+    "\"cannot infer target type\" error; bind the literal to a typed "
+    "local first (`var xs: Array<int> := [...];` then `xs.Count`) "
+    "(§15.4)";
+
+// #10213's message: the SAME diagnostic, with the position named.
+const char* kIndexerBaseRefusalMessage =
+    "collection literal has no determinable target type in indexer base "
+    "position — an indexer base position supplies no target type: the "
+    "indexer is resolved against the base's DECLARED type (§23.4), and a "
+    "collection literal has none (a collection literal is well-typed only "
+    "where a type annotation or a method call's parameter type supplies "
+    "one), so this is the spec's \"cannot infer target type\" error; bind "
+    "the literal to a typed local first (`var xs: Array<int> := [...];` "
+    "then `xs[0]`) (§15.4)";
+
+void reportCollectionLiteralNoTargetType(SemaContext& ctx,
+                                         const ast::Expr* expr,
+                                         const char* message) {
+    if (!expr) return;
+    const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(expr);
+    if (!cl) return;
+    ctx.diagnostics().report(Severity::Error, cl->span.begin, message);
+}
+
+// fix #10154 (§15.4, v0.361): the RECEIVER position.
 void reportCollectionLiteralReceiver(SemaContext& ctx,
                                      const ast::Expr* receiver) {
-    if (!receiver) return;
-    const auto* cl =
-        dynamic_cast<const ast::CollectionLiteralExpr*>(receiver);
-    if (!cl) return;
-    ctx.diagnostics().report(
-        Severity::Error, cl->span.begin,
-        "collection literal has no determinable target type in receiver "
-        "position — a receiver position supplies no target type (a "
-        "collection literal is well-typed only where a type annotation or a "
-        "method call's parameter type supplies one), so this is the spec's "
-        "\"cannot infer target type\" error; bind the literal to a typed "
-        "local first (`var xs: Array<int> := [...];` then `xs.Count`) "
-        "(§15.4)");
+    reportCollectionLiteralNoTargetType(ctx, receiver, kReceiverRefusalMessage);
+}
+
+// fix #10213 (§15.4, v0.361): the INDEXER's BASE position.
+//
+// THE DEFECT (MEASURED on r30-c1 @ fed208fe3). The literal was left untyped
+// (§15.4 is right that it has no type of its own), the index expression had
+// no base type to resolve its indexer against, so the access stayed UNTYPED,
+// and codegen's `lowerExpr` returned null for it:
+//
+//   * as an ASSIGNMENT's right-hand side — `t := t + [1, 2][0];` — codegen
+//     reported the INTERNAL warning "assignment RHS expression failed to
+//     lower to a value for this assignment's target (store dropped — target
+//     retains its previous value) — #2961", the compile SUCCEEDED, and the
+//     program RAN with a WRONG answer (the store was silently dropped);
+//
+//   * as a STATEMENT's argument — `Console.WriteLine([1, 2][0].ToString());`
+//     — codegen reported the INTERNAL warning "the argument of this
+//     `Console.WriteLine` failed to lower to a value, so the whole statement
+//     emits nothing — not even the line terminator (stdlib §2.1 / §21.9) —
+//     #3079", the compile SUCCEEDED, and the program RAN printing NOTHING.
+//
+// Neither shape is a compile error, so the defect is invisible in an exit
+// code — it is a silent miscompile behind an `internal:` warning.
+void reportCollectionLiteralIndexerBase(SemaContext& ctx,
+                                        const ast::Expr* base) {
+    reportCollectionLiteralNoTargetType(ctx, base, kIndexerBaseRefusalMessage);
 }
 
 }  // namespace
@@ -6493,6 +6570,25 @@ void ExprTC::visitExpr(const ast::Expr& e) {
     // §4.6: string indexer `s[i]` → char (code point).
     if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
         if (ix->target) {
+            // fix #10213 (§15.4, v0.361): a collection literal in an index
+            // expression's BASE position supplies no target type, so the
+            // access is refused BEFORE the typing below — which has no base
+            // type to resolve the indexer against, leaves the access untyped,
+            // and hands codegen the #2961 dropped store / the #3079 degraded
+            // statement. The refusal is reported at the LITERAL's own
+            // location. This is the FIFTH §15.4 "no determinable target type"
+            // gate, after the local-declaration position
+            // (ExprTypecheck.cpp), the discard position (ExprTypecheck.cpp),
+            // the lambda expression-body position (ExprTypecheck_Exprs.cpp)
+            // and the member-access receiver position (ExprTypecheck_Exprs.cpp,
+            // #10154).
+            //
+            // SCOPE. Only the BASE is checked — the INDEX ARGUMENT is a
+            // parameter position whose type the indexer declares (§23.4), and
+            // §15.4 admits a literal there (a parameter type supplies the
+            // target type), so a literal as an index argument at a typed
+            // collection is NOT touched.
+            reportCollectionLiteralIndexerBase(ctx_, ix->target.get());
             TypeRef* tt = ctx_.exprType(*ix->target);
             // stdlib §4.20 (#8472, v0.360): `Counter<K>` declares no indexer —
             // its surface is the declaration, read through `CountOf` and
