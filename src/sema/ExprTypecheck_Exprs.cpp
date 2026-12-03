@@ -3795,6 +3795,69 @@ bool builtinStubHeadHasDeclaredSurface(std::string_view head) {
            common::isConcreteCollectionSurfaceHead(head);
 }
 
+namespace {
+
+// fix #10154 (§15.4, v0.361): a collection literal in a RECEIVER position.
+//
+// THE RULE. §15.4 (v0.361): "A collection literal has no standalone type. It
+// is well-typed only in a context that provides the target type: a **type
+// annotation**, or the parameter type of a method call." A RECEIVER position
+// is NEITHER of those two contexts: a member access's receiver carries no
+// type annotation, and it is not a method call's PARAMETER position — the
+// member NAME is resolved against the receiver's DECLARED type (§26.5), and a
+// collection literal has none. So the literal in a receiver position has no
+// determinable target type, and §15.4's next sentence governs it: "A
+// collection literal in a position where no target type is determinable is a
+// compile error" — the spec's own example names the error `cannot infer
+// target type`.
+//
+// THE DEFECT (MEASURED on r30-c1 @ 315d0300a). The literal was left untyped
+// (§15.4 is right that it has no type of its own), the member access on it
+// had no receiver type to resolve against, so the access stayed UNTYPED, and
+// codegen's `lowerExpr` returned null for it:
+//
+//   * as a CALL ARGUMENT — `new PlainBox([500, 7].Count)` — codegen's
+//     `buildOrderedArgs` reported the INTERNAL error "lowerExpr returned null
+//     for call argument in buildOrderedArgs — #1386" and the compile failed
+//     with no user-facing diagnostic and no remedy (#10154);
+//
+//   * as a STATEMENT ARGUMENT — `[1, 2].Contains(1)` — the access lowered to
+//     NOTHING, and codegen's #3079 warning ("the argument of this
+//     `Console.WriteLine` failed to lower to a value, so the whole statement
+//     emits nothing") let the program RUN with a wrong answer.
+//
+// THE FIX. The receiver position is refused HERE, in sema, with §15.4's
+// diagnostic, at the LITERAL's own location. This is the FOURTH §15.4 "no
+// determinable target type" gate, after the local-declaration position
+// (ExprTypecheck.cpp), the discard position (ExprTypecheck.cpp) and the
+// lambda expression-body position (ExprTypecheck_Exprs.cpp) — each of them a
+// position that supplies no target type, and none of them a receiver.
+//
+// SCOPE. The `.` spelling and the `?.` spelling: §7.5 rule 2 (v0.359) says
+// "`x?.M` resolves `M` as `x.M` does", so the two spellings of ONE member
+// must answer alike — refusing only the `.` spelling would leave the `?.`
+// spelling silently degrading to nothing. The INDEXER's base (`[1, 2][0]`)
+// is a DIFFERENT position (§26.6's indexing, not a member access) and is NOT
+// touched here.
+void reportCollectionLiteralReceiver(SemaContext& ctx,
+                                     const ast::Expr* receiver) {
+    if (!receiver) return;
+    const auto* cl =
+        dynamic_cast<const ast::CollectionLiteralExpr*>(receiver);
+    if (!cl) return;
+    ctx.diagnostics().report(
+        Severity::Error, cl->span.begin,
+        "collection literal has no determinable target type in receiver "
+        "position — a receiver position supplies no target type (a "
+        "collection literal is well-typed only where a type annotation or a "
+        "method call's parameter type supplies one), so this is the spec's "
+        "\"cannot infer target type\" error; bind the literal to a typed "
+        "local first (`var xs: Array<int> := [...];` then `xs.Count`) "
+        "(§15.4)");
+}
+
+}  // namespace
+
 // fix #7970 (§26.5 rule 1, §22.6, stdlib §2.5-§2.7, v0.350): the
 // member-access resolution with §26.5 rule 1 committed for the built-in
 // value records, and the rule-1 "the committed instance lookup then fails"
@@ -8214,6 +8277,11 @@ void ExprTC::visitExpr(const ast::Expr& e) {
     // resolved member symbol and field/property type.
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
         const std::size_t errorsBeforeMa = ctx_.diagnostics().errorCount();
+        // fix #10154 (§15.4, v0.361): a collection literal RECEIVER supplies no
+        // target type, so the access is refused BEFORE the resolution — which
+        // has no receiver type to resolve against, leaves the access untyped,
+        // and hands codegen the #1386 ICE / the #3079 degraded statement.
+        reportCollectionLiteralReceiver(ctx_, ma->target.get());
         resolveMemberAccessWithRule1(*ma);
         // fix #7661 (stdlib §2.5-§2.7, §3.1, v0.350): a member outside a
         // by-name built-in's closed surface, whatever arm resolved it.
@@ -8316,6 +8384,10 @@ void ExprTC::visitExpr(const ast::Expr& e) {
     }
     // §17.5 null-conditional member access `x?.M`.
     if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(&e)) {
+        // fix #10154 (§15.4, v0.361): the `?.` spelling of the same refusal.
+        // §7.5 rule 2: "`x?.M` resolves `M` as `x.M` does" — the two
+        // spellings of ONE member must answer alike.
+        reportCollectionLiteralReceiver(ctx_, nm->target.get());
         // fix #8047 (§26.5 rule 1, §22.6, stdlib §2.5-§2.7 / §9.6, v0.350):
         // the rule-1 commitment for the `?.` spelling. A name the receiver's
         // DECLARED type declares as an instance member commits the lookup, so
