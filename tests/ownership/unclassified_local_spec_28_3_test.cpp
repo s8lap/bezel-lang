@@ -64,20 +64,26 @@
 //         var o: Object := new Res(1);
 //                    o := new Res(2);                rc=0   (SECOND assignment)
 //         var o: Object := 7;
-//                    o := new Res(1);                rc=1   (BOX then assign)
+//                    o := new Res(1);                rc=0   (BOX then assign)
 //         var o: Object := "s";
-//                    o := new Res(1);                rc=1   (STRING then assign)
+//                    o := new Res(1);                rc=0   (STRING then assign)
 //
-//     rc=1 carries `:6:5: owned value in 'o' would be dropped here without
-//     disposal (§28.3 …)`. Direct init and a second owned-to-owned assignment
-//     are both silent — the first is adopted straight from the initializer, the
-//     second disposes the displaced value per §28.7's drop-on-overwrite. Only
-//     the box/string-then-assign sequence flips, because only there does the
-//     local hold NO classified value at the assignment, so the assignment
-//     ADOPTS instead of discharging — and the adopted owned value then owes a
-//     disposal nothing supplies. The two rc=0 rows are the control that makes
-//     the two rc=1 rows mean "the box is what did it" rather than "an
-//     `Object`-typed local is under-discharged".
+//     §28.3 (v0.339) made the last two REJECTED (`rc=1`, `:6:5: owned value in
+//     'o' would be dropped here without disposal (§28.3 …)`), and that was the
+//     measurement this file was written for: only there does the local hold NO
+//     classified value at the assignment, so the assignment ADOPTS instead of
+//     discharging. §28.3.10's affine AUTO-DROP (v0.361) now supplies the
+//     disposal the adopted value owes — "If it does not, the compiler disposes
+//     the value at the end of its scope" — so the two rows are ACCEPTED and the
+//     adopted instance is DISPOSED at the scope end (fix #10100). Their
+//     measurement is therefore the DESTRUCTOR COUNT (1 = the adopted instance
+//     was disposed), not the verdict: a verdict-only row would be
+//     indistinguishable from the never-classified row below, which accepts
+//     too. Direct init and a second owned-to-owned assignment stay rc=0 and
+//     stay silent — the first is adopted straight from the initializer, the
+//     second disposes the displaced value per §28.7's drop-on-overwrite — so
+//     the four rows still mean "the runtime-managed initializer is what did
+//     it" rather than "an `Object`-typed local is under-discharged".
 //
 //   * §30.5's named example `var o: Object := 7; return o;` under `Task<Object>`
 //     is ACCEPTED (rc=0), but NO ROW HERE ASSERTS IT. The §30.5 kind-1 check is
@@ -161,13 +167,51 @@ std::string program(const std::string& body) {
     return std::string(kTypes) + "  " + body + kMainTail;
 }
 
-// Accepted, with zero diagnostics of any severity, and it RUNS.
-void expectCleanRun(const std::string& src) {
+// Accepted, with zero diagnostics of any severity, it RUNS, and it prints
+// `out`. The `out` form is for a row whose MEASUREMENT is a runtime effect
+// (a destructor count) rather than only the verdict — a verdict-only
+// acceptance row would also be satisfied by a program that never disposed
+// anything, and would say nothing about the adoption.
+void expectCleanRunPrinting(const std::string& src, const std::string& out) {
     JitResult r = runAot(src);
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, std::string("0\n"));
+    BEZEL_EXPECT_EQ(r.stdoutText, out);
+}
+
+// Accepted, with zero diagnostics of any severity, and it RUNS.
+void expectCleanRun(const std::string& src) {
+    expectCleanRunPrinting(src, std::string("0\n"));
+}
+
+// fix #10100 (§28.3 *Auto-drop (affine)*, v0.361): the ADOPTED owned value is
+// disposed at the scope end, so the row can MEASURE that disposal. `Counted`
+// counts its own destructions in a static field, and `Main` prints the count
+// after `Run` returns — 1 when the affine auto-drop disposed the adopted
+// instance, 0 when nothing was adopted (the never-classified row's shape).
+// The `Object` spelling and the runtime-managed initializer are the row's
+// subject, unchanged from the v0.339 rows.
+std::string countedProgram(const std::string& init) {
+    return std::string("module MC; "
+        "public class Counted "
+        "  public tag: int; "
+        "  public static D: int := 0; "
+        "  public constructor(t: int) this.tag := t; end constructor; "
+        "  destructor Counted.D := Counted.D + 1; end destructor; "
+        "end Counted; "
+        "public class Program "
+        "  public static method Run(): int "
+        "    var o: Object := ") + init + "; "
+        "    o := new Counted(1); "
+        "    return 0; "
+        "  end Run; "
+        "  public static method Main(): int "
+        "    _ := Run(); "
+        "    Console.WriteLine(Counted.D); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
 }
 
 // Rejected at a real source location with a named §28.3 discharge diagnostic.
@@ -195,12 +239,12 @@ void expectDischargeError(const JitResult& r) {
 // from outside; no enumerator is named anywhere in this file.
 BEZEL_TEST(unclassified_local_spec_28_3,
            unclassified_box_local_adopts_owned_28_3) {
-    expectDischargeError(runAot(program(
-        "public static method Run(): int "
-        "  var o: Object := 7; "
-        "  o := new Res(1); "
-        "  return 0; "
-        "end Run; ")));
+    // fix #10100 (§28.3 *Auto-drop (affine)*, v0.361): ACCEPTED, and the
+    // adopted instance is DISPOSED at the scope end — the count is 1. The
+    // row measured the REJECTION of this shape at v0.339 (the adopted owned
+    // value owed a disposal nothing supplied); §28.3.10's affine auto-drop
+    // supplies it, so the shape is now the class-initialised twin's shape.
+    expectCleanRunPrinting(countedProgram("7"), "1\n");
 }
 
 // ── Rule 2, half 1, the control arm: PARSES, and discharges cleanly ───────
@@ -250,12 +294,13 @@ BEZEL_TEST(unclassified_local_spec_28_3,
 // still pass it.
 BEZEL_TEST(unclassified_local_spec_28_3,
            unclassified_string_local_adopts_owned_28_3) {
-    expectDischargeError(runAot(program(
-        "public static method Run(): int "
-        "  var o: Object := \"s\"; "
-        "  o := new Res(1); "
-        "  return 0; "
-        "end Run; ")));
+    // The `string` twin — §28.3 names `var o: Object := "s";` beside
+    // `var o: Object := 7;` as the two spellings of the same runtime-managed
+    // production, so the two must behave identically. fix #10100 (§28.3
+    // *Auto-drop (affine)*, v0.361): ACCEPTED, and the adopted instance is
+    // DISPOSED at the scope end — the count is 1, exactly as the box row
+    // above.
+    expectCleanRunPrinting(countedProgram("\"s\""), "1\n");
 }
 
 // The `string` twin, ACCEPTED arm — the same program with the adopted owned

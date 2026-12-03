@@ -26524,6 +26524,31 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
         disposeStack_.back().push_back(d);
         return;
     }
+    // fix #10100 (§28.3 *Adoption*, §28.7, v0.361): an `Object`/INTERFACE-
+    // typed local the ownership pass armed for the affine auto-drop
+    // (`autoDropAtScopeEnd`) whose INITIALIZER was not a class instance
+    // (`var o: Object? := 3;` — a §8.6 box, an enum, a record, a `string`, or
+    // `null`). It ADOPTS the owned state of a later `o := new Foo(k);`
+    // (§28.3 *Adoption*), so at scope end it holds an instance it owns.
+    //
+    // The arm above missed it: `classOfLocal` returns null — the DECLARED type
+    // is `Object`, a primitive, and the initializer is not a `new` — so no
+    // scope-end discharge was registered and the ADOPTED instance leaked at
+    // every scope end.
+    //
+    // The discharge runs through the run-time DISCRIMINATOR
+    // (`objectSlotDispose`): a class instance is disposed and reclaimed, a
+    // §8.6 box or a `string` is left to its own rule (§28.9) — the same
+    // protocol the class-initialised `Object?` twin above uses. The
+    // `autoDropAtScopeEnd` gate keeps the arm to the affine auto-drop: a
+    // `using var` local has its own rules and reaches the arms below.
+    // // per §28.3, §28.7, §8.6, §28.9, v0.361, #10100
+    if (ld->autoDropAtScopeEnd && ownedClassLocalSlotIsObjectTyped(ld)) {
+        Disposal d{it->second, nullptr};
+        d.objectSlotDispose = true;
+        disposeStack_.back().push_back(d);
+        return;
+    }
     // #405 / §28.10 / §31.1: a `using var` whose type is a BUILTIN exception
     // (e.g. `using var e := new InvalidOperationException("x");`). Built-in
     // exceptions have no user TypeSymbol, so classOfLocal returns null and the

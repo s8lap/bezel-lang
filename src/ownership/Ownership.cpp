@@ -509,6 +509,24 @@ static std::string outRecipientAdoptionRemedy(const sema::LocalSymbol& ls,
 // (analyzeBareBorrowCall) that runs earlier in the file. // per §28.3 v0.194
 static bool bareReturnTypeMentionsParam(const ast::Type& t, std::string_view name);
 
+// fix #10100 (§28.3 *Adoption*, §28.7, v0.361): the `Object` / INTERFACE slot
+// type — the slot a RUNTIME-MANAGED value may occupy. `Object` is a primitive
+// type (§28.1), not a class/interface declaration, so `isClassOrInterfaceResult`
+// (defined below) declines it; an interface-typed slot is
+// `isClassOrInterfaceResult`-true but is still an OBJECT slot (a §8.6 box or a
+// `string` may be stored in it, §5.1 / §28.9).
+//
+// This mirrors codegen's `Emitter::isObjectOrInterfaceTarget`
+// (LlvmBackend_Setup.cpp) — the predicate that decides whether a slot's
+// discharge runs through the run-time discriminator (`emitObjectSlotDisposal`)
+// — so the two sides cannot drift.
+//
+// Defined below (next to `isClassOrInterfaceResult`); forward-declared here for
+// the auto-drop coverage loop in `run()` that uses it.
+//
+// // per §28.3, §28.7, §8.6, §28.9, v0.361, #10100
+static bool isObjectOrInterfaceSlotType(const sema::TypeRef* rt);
+
 void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
          const std::vector<sema::Symbol*>* paramSyms, bool isAsync,
          bool isDestructor, const ast::Type* returnType, bool returnOwned,
@@ -980,9 +998,44 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
     // Owning collections / wrappers / tasks stay excluded (their overwrite does
     // not dispose the displaced value), keeping the discharge error for them.
     reassignedDropCovered_.clear();
-    for (const sema::Symbol* sym : reassignedLocals)
-        if (localDropOnOverwriteCovered(sym))
+    for (const sema::Symbol* sym : reassignedLocals) {
+        if (localDropOnOverwriteCovered(sym)) {
             reassignedDropCovered_.insert(sym);
+            continue;
+        }
+        // fix #10100 (§28.3 *Adoption*, §28.7, v0.361): an `Object`/INTERFACE-
+        // typed local whose initializer was NOT a class instance (`var o: Object?
+        // := 3;` — a §8.6 box, an enum, a record, a `string`, or `null`) ADOPTS
+        // the owned state of a later `o := new Foo(k);`. §28.3 *Adoption*: "a
+        // location holding no classified value — an uninitialized, polymorphic-
+        // null, or unclassified (runtime-managed) one — adopts the state of the
+        // first classified assignment".
+        //
+        // Codegen implements that drop-on-overwrite (the `adoptedOwned` arm of
+        // `disposeDisplacedOwnedClassLocal`, #10087): at a store that displaces
+        // an OWNED value the slot's content is discharged through the run-time
+        // discriminator, and a store that displaces a LOAN or a box / string
+        // leaves it alone. So the FINAL value is exactly-once-safe to auto-drop
+        // at scope end — the same affine auto-drop (K3.14) the class-initialised
+        // and `Foo?`-null-initialised twins get.
+        //
+        // Without this the local kept the §28.3 hard "would be dropped here
+        // without disposal" error, so the program was REJECTED even though the
+        // ownership pass tracks the local as owning the adopted instance.
+        //
+        // The check is made HERE, in the auto-drop coverage set, and NOT in
+        // `localDropOnOverwriteCovered`: that predicate is also the §28.3 K7.4
+        // "cannot reassign `x`: it may have already been consumed on another
+        // branch" diagnostic's gate, and widening it would turn ACCEPTED
+        // programs into REJECTED ones (a program must never get worse).
+        // // per §28.3, §28.7, §8.6, §28.9, v0.361, #10100
+        auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym);
+        auto* ld =
+            ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl) : nullptr;
+        if (ld && ld->type &&
+            isObjectOrInterfaceSlotType(ctx_.resolvedType(*ld->type)))
+            reassignedDropCovered_.insert(sym);
+    }
     for (const auto& [sym, st] : endState) {
         if (st.state == OwnershipState::Owned && !st.implicitDischarge) {
             // narrow #7980 (§28.3.3 / §28.3.4 / §15.4, v0.357): an OWNED-STATE
@@ -6020,6 +6073,28 @@ static bool isClassOrInterfaceResult(const sema::TypeRef* rt) {
     if (rt->declaration->isValueBuiltin) return false;
     return rt->declaration->kind == ast::TypeDeclKind::Class ||
            rt->declaration->kind == ast::TypeDeclKind::Interface;
+}
+
+// fix #10100 (§28.3 *Adoption*, §28.7, v0.361): the `Object` / INTERFACE
+// slot type — the slot a RUNTIME-MANAGED value may occupy. `Object` is a
+// primitive type (§28.1), not a class/interface declaration, so
+// `isClassOrInterfaceResult` declines it; an interface-typed slot is
+// `isClassOrInterfaceResult`-true but is still an OBJECT slot (a §8.6 box or
+// a `string` may be stored in it, §5.1 / §28.9).
+//
+// This mirrors codegen's `Emitter::isObjectOrInterfaceTarget`
+// (LlvmBackend_Setup.cpp) — the predicate that decides whether a slot's
+// discharge runs through the run-time discriminator (`emitObjectSlotDisposal`)
+// — so the two sides cannot drift.
+//
+// // per §28.3, §28.7, §8.6, §28.9, v0.361, #10100
+static bool isObjectOrInterfaceSlotType(const sema::TypeRef* rt) {
+    if (!rt) return false;
+    if (rt->kind == sema::TypeRef::Kind::Primitive)
+        return rt->primitive == sema::PrimitiveType::Object;
+    if (rt->kind == sema::TypeRef::Kind::Named && rt->declaration)
+        return rt->declaration->kind == ast::TypeDeclKind::Interface;
+    return false;
 }
 
 // fix #5421 (§28.7 / §28.9, v0.315): the COLLECTION counterpart of
