@@ -189,10 +189,28 @@ bool Emitter::isFreshClosureCellArg(const ast::CallExpr& call,
     if (dynamic_cast<const ast::LambdaExpr*>(a)) return true;
     if (isPrimIntrinsicMethodRef(a)) return true;
     if (ctx_.typeQualifiedPropertyRef(a)) return true;
-    // A function-typed PROPERTY read is a borrow here (as before); only a
-    // METHOD symbol can be a fresh producer.
-    if (!dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*a))) return false;
-    return isPlusOneClosureProducer(a);
+    // A function-typed PROPERTY read is a borrow here (as before): what a
+    // function-typed getter hands over is not uniform (a stored value is a
+    // borrow, a fresh lambda a +1 — #8481's open seam), so retaining it is the
+    // conservative side (a leak, never an early release).
+    sema::Symbol* sym = ctx_.exprSymbol(*a);
+    if (dynamic_cast<sema::PropertySymbol*>(sym)) return false;
+    if (dynamic_cast<sema::MethodSymbol*>(sym)) return isPlusOneClosureProducer(a);
+    // #9543 lane F (§28.9, stdlib §5 *Callback retention*, v0.361): every
+    // OTHER expression that owns a +1 closure reference of its own — a call
+    // to a user method or a function-typed local that returns a closure
+    // (`xs.Where(Make(k))`, `xs.Where(mk())`), an awaited closure return, a
+    // conditional / `case` merge whose arms are producers or whose single
+    // borrow arm the lowering retains (`isMixedArmClosureConditional`) — is
+    // the producer leg of the S37 sink. Its single reference is TRANSFERRED
+    // into the query value exactly as `emitFnSlotTake` transfers it into an
+    // `Array` element slot (`isClosureSlotProducer`, the shared steal test,
+    // asked of the same `lowerExpr` value). Before this the node RETAINED
+    // such a value as if it were a borrow and nobody gave the producer's own
+    // reference back: the whole closure leaked once per call (MEASURED, r30-c1:
+    // `xs.Where(Program.Mk(k))` over 200 calls -> 15200 B / 600 allocations;
+    // the `(if c then lambda… else lambda…)` and `mk()` spellings the same).
+    return isClosureSlotProducer(a);
 }
 
 // issue #995 / stdlib §5 / §29: a VTABLE-BACKED `IEnumerable<T>` receiver — an
@@ -2969,7 +2987,13 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
         llvm::Value* node = builder_.CreateCall(lzFn,
             {srcLazy, builder_.getInt64(val_esz), builder_.getInt64(key_esz),
              closure, keyTramp, keyEq,
-             builder_.getInt32((relCl || borrowedCl) ? 1 : 0),
+             // #9543 lane F: a FRESH producer that is not an inline cell (a
+             // closure-returning call, a method reference, a producer merge)
+             // is transferred into the node too, so the node owns a
+             // reference on EVERY shape: the borrowed one it retained above,
+             // the fresh one it was handed.
+             builder_.getInt32((relCl || borrowedCl ||
+                                isFreshClosureCellArg(srcCall, 0)) ? 1 : 0),
              builder_.getInt32(owned ? 1 : 0)},
             "linq.groupby.stored");
         if (groupKeyIsStr) {  // fix #7215 / narrow #6626
@@ -2999,7 +3023,12 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
     llvm::Value* groups = builder_.CreateCall(gbFn,
         {srcLazy, builder_.getInt64(val_esz), builder_.getInt64(key_esz),
          closure, keyTramp, keyEq}, "linq.groupby");
-    if (relCl && closure) emitClosureRelease(closure);
+    // #9543 lane F (§28.9, stdlib §5, v0.361): the EAGER materialization ran
+    // inside the call, so the call site gives back a FRESH producer's +1 —
+    // every fresh shape (`isFreshClosureCellArg`), not only the inline ones
+    // `relCl` names: a closure-returning call or a method reference minted a
+    // reference nobody else releases. A borrowed key selector is not ours.
+    if ((relCl || !borrowedCl) && closure) emitClosureRelease(closure);
     return groups;
 }
 
