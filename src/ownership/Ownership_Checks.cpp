@@ -2113,6 +2113,48 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
                 }
             }
         }
+        // fix #10007 (stdlib §4.9, v0.361): `new DrainedEntry<K, V>(key,
+        // owned value: V)` — the §4.9 entry CLASS's DECLARED constructor takes
+        // its VALUE by ownership ("ownership of value transfers in", stdlib
+        // §4.9, verbatim). So the argument bound to the `value` parameter is
+        // an OWNED SINK: the entry takes the value's ownership (§22.3, §28.8),
+        // the binding passed there is left moved-from, and the entry disposes
+        // the value (§28.5's owned-field cascade — the `drainedEntry`
+        // scope-end disposal and the explicit `.Dispose()` arm both discharge
+        // the `Value` field).
+        //
+        // The sink is the SECOND declared parameter, and the binding is BY
+        // NAME (§22.5): `new DrainedEntry<string, R>(value := r, key := "a")`
+        // binds `r` to the `value` parameter wherever it is written. So the
+        // question "is this argument the value?" is asked by the §22.5
+        // BINDING, not by the source position — the same rule
+        // `boundParamIndex` applies to a user constructor's formals, and the
+        // reason that rule exists (a source-position mapping "OVER-REJECTS a
+        // sound borrow … AND MISSES a consume").
+        bool isDrainedEntryNew = false;
+        if (ne->type) {
+            if (auto* rt = ctx_.resolvedType(*ne->type)) {
+                if (!rt->declaration && rt->astNode && rt->astNode->name &&
+                    rt->astNode->name->parts.size() == 1 &&
+                    rt->headName() == "DrainedEntry" &&
+                    rt->genericArgs.size() >= 2) {
+                    isDrainedEntryNew = true;
+                }
+            }
+        }
+        // The parameter the argument at `argIdx` binds to, for the §4.9
+        // `DrainedEntry` constructor: parameter 0 is `key`, parameter 1 is
+        // `value`. A positional argument fills the Nth parameter; a named one
+        // fills the parameter it NAMES (§22.5).
+        auto drainedEntryBoundParam = [&](std::size_t argIdx) -> std::size_t {
+            if (argIdx >= ne->args.size()) return 2;
+            const ast::CallArgument& a = ne->args[argIdx];
+            if (!a.name.empty()) return a.name == "value" ? 1 : 0;
+            std::size_t slot = 0;
+            for (std::size_t k = 0; k < argIdx; ++k)
+                if (ne->args[k].name.empty()) ++slot;
+            return slot;
+        };
         std::size_t pos = 0;
         for (const auto& a : ne->args) {
             if (!a.value) { ++pos; continue; }
@@ -2170,8 +2212,16 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
             const bool ctorOwnedSink =
                 ctorParams.valid() && boundPos < ctorParams.size() &&
                 ctorParams.modifier(boundPos) == "owned";
+            // fix #10007 (stdlib §4.9, v0.361): the §4.9 `DrainedEntry`
+            // constructor's `owned value: V` parameter — the same owned-SINK
+            // question, asked on the §22.5 binding instead of on a user
+            // constructor's formal list (the type has no user TypeDecl, so
+            // `ctorParams` is empty for it).
+            const bool drainedEntryOwnedSink =
+                isDrainedEntryNew && drainedEntryBoundParam(pos) == 1;
             const bool ownedSink =
-                ctorOwnedSink || (isSharedNew && pos == 0);
+                ctorOwnedSink || (isSharedNew && pos == 0) ||
+                drainedEntryOwnedSink;
             // fix-forward #8118 (stdlib §6.10, v0.355; #5657): the ctor twin of
             // recordMovesInArgs' owned-sink TaskScope rejection (a `Shared<T>`
             // payload included — §6.10 names it).
@@ -20059,6 +20109,21 @@ static bool sec154StoreArgIsClassTyped(const sema::TypeRef* t) {
                 t->declaration->kind == ast::TypeDeclKind::Interface) &&
                !t->declaration->isValueBuiltin;
     const std::string_view head = t->headName();
+    // fix #10007 (stdlib §4.9, v0.361): `DrainedEntry<K, V>` is a
+    // standard-library CLASS — stdlib §4.9, verbatim: "public class
+    // DrainedEntry<K, V>: IDisposable where V: class" — and it OWNS a heap
+    // object (its `public owned Value: V` field), so §15.4's fresh-store rule
+    // applies to it exactly as it applies to a user class: a fresh one stored
+    // into a borrowing-family collection slot is a temporary whose owned value
+    // dies with it.
+    //
+    // The `isHeapPointerReferenceBuiltin` disjunct below cannot name it: that
+    // set is the reserved built-ins whose RUNTIME VALUE is a heap pointer, and
+    // `DrainedEntry`'s value is the `{K, V}` struct the §4.9 entry already is
+    // everywhere else in the compiler (the drain path, the `.Key` / `.Value`
+    // reads, the disposal). What §15.4 asks is whether the argument's TYPE is
+    // class-typed — and stdlib §4.9 declares it a class.
+    if (head == "DrainedEntry") return true;
     return !head.empty() && common::isHeapPointerReferenceBuiltin(head);
 }
 

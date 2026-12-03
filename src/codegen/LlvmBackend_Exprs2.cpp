@@ -11017,6 +11017,160 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // declining here leaves every OTHER shape exactly where it was.
                 return nullptr;
             }
+            // fix #10007 (stdlib §4.9, v0.361): `DrainedEntry<K, V>` — the
+            // §4.9 entry CLASS of `OwningDictionary<K, V>.Drain()`, whose
+            // DECLARED constructor stdlib §4.9 writes, verbatim:
+            //
+            //     public class DrainedEntry<K, V>: IDisposable where V: class
+            //       public constructor(key: K, owned value: V);  // ownership of value transfers in
+            //       public readonly property Key: K;             // borrow / value copy of the key
+            //       public owned Value: V;                        // owned — DrainedEntry is a class,
+            //                                                     //   so it may own its Value field
+            //     end DrainedEntry;
+            //
+            // §17.7: "the constructor surface is exactly what that document
+            // declares — `new T(...)` resolves only against a declared
+            // constructor, never against a compiler-supplied fallback." The
+            // declared surface is exactly `(key: K, owned value: V)` — arity 2,
+            // both parameters required — so this arm builds THAT shape and
+            // declines every other one (sema's `checkBuiltinClosedConstructorSurface`
+            // rejects the others first).
+            //
+            // THE LAYOUT is the one the type ALREADY has: `lowerTypeRef`
+            // gives `DrainedEntry<K, V>` the `{K, V}` struct
+            // (LlvmBackend_Layout.cpp) — the SAME layout `lowerDictDrainFor`
+            // builds and the `.Key` / `.Value` read path
+            // (LlvmBackend_Exprs.cpp) GEPs into, and the SAME layout the
+            // `drainedEntry` scope-end disposal and the explicit `.Dispose()`
+            // arm discharge. So this arm builds that struct and nothing else:
+            // no heap object, no vtable. The type's representation is settled
+            // elsewhere, and a second representation for the same type would
+            // make the two disagree on every read and every disposal.
+            //
+            // THE OWNERSHIP, as the DECLARATION states it.
+            //
+            //   * `owned value: V` — the value's ownership TRANSFERS IN
+            //     (§22.3, §28.8). The entry's `Value` field holds the value's
+            //     single reference; the entry disposes it (the `drainedEntry`
+            //     scope-end arm and the explicit `.Dispose()` arm both
+            //     discharge field[1] through `emitDisposeAndReclaim`), so the
+            //     argument is NOT retained here and the source keeps nothing.
+            //   * `key: K` — NOT marked owned, so it is a BORROW ("borrow /
+            //     value copy of the key", stdlib §4.9). For a `string` key the
+            //     entry holds its OWN reference on it (§28.9's owner model,
+            //     "every owner holds its own reference") — the retain below —
+            //     and gives it back at the entry's disposal; the SOURCE keeps
+            //     its own reference and its own scope-end release. A +1
+            //     PRODUCER (a fresh concatenation / interpolation) instead
+            //     TRANSFERS its single reference into the entry, the same rule
+            //     `lowerStringFieldStore` applies to a class field store.
+            //
+            //     The mint's predicate is the RESOLVED key's (§14.1) "is a
+            //     `string`" question — the SAME one the disposal registration
+            //     answers (`drainedEntryKeyIsString`), so the mint and the
+            //     discharge are keyed on the same spelling and cannot
+            //     disagree: the entry retains exactly the keys it releases at
+            //     its disposal. The NULLABLE `string?` form is INCLUDED,
+            //     because §8.3/§9.1 lower a nullable REFERENCE type to a plain
+            //     `ptr` whose null is a real null pointer — the slot IS the
+            //     string pointer, so it is the reference the discharge gives
+            //     back.
+            if (colName == "DrainedEntry") {
+                if (rt->genericArgs.size() < 2 || !rt->genericArgs[0] ||
+                    !rt->genericArgs[1])
+                    return nullptr;
+                if (ne.args.size() != 2) return nullptr;
+                // §22.5: the parameters bind BY NAME — the names stdlib §4.9
+                // declares (`key`, `value`). Resolve each WRITTEN argument to
+                // its slot BY NAME, exactly as the `ExceptionInfo` /
+                // `ReadOnlyStringSpan` / `DictionaryEntry` arm above resolves
+                // its field names: reading the arguments POSITIONALLY would
+                // silently PERMUTE the two fields on the named spelling
+                // (`new DrainedEntry<string, R>(value := r, key := "a")` would
+                // build `Key: r, Value: "a"`) — the defect class the by-name
+                // resolution exists to remove. (MEASURED: the permuted build
+                // stored the `R*` into the Key slot and the `bz_string_t*`
+                // into the Value slot; reading `e.Value.V` then dereferenced
+                // the string pointer as an object header — an ASan
+                // out-of-memory abort in malloc.)
+                static const char* const kDEFields[2] = {"key", "value"};
+                std::size_t slotOf[2] = {2, 2};
+                bool claimed[2] = {false, false};
+                std::size_t pos = 0;
+                bool ok = true;
+                for (std::size_t ai = 0; ai < 2; ++ai) {
+                    const auto& a = ne.args[ai];
+                    if (!a.value) { ok = false; break; }
+                    std::size_t slot = 2;
+                    if (a.name.empty()) {
+                        slot = pos++;
+                    } else {
+                        for (std::size_t j = 0; j < 2; ++j)
+                            if (a.name == kDEFields[j]) { slot = j; break; }
+                    }
+                    if (slot >= 2 || claimed[slot]) { ok = false; break; }
+                    claimed[slot] = true;
+                    slotOf[ai] = slot;
+                }
+                if (!ok) return nullptr;
+                // §22.5 "Evaluation order": "A call's supplied argument
+                // expressions are evaluated in call-site textual order — left
+                // to right as written, for positional and named arguments
+                // alike" — so each argument is lowered in the order it is
+                // WRITTEN and placed in its own slot.
+                llvm::Value* vals[2] = {nullptr, nullptr};
+                const ast::Expr* valExprs[2] = {nullptr, nullptr};
+                for (std::size_t ai = 0; ai < 2; ++ai) {
+                    llvm::Value* av = lowerExpr(*ne.args[ai].value);
+                    if (!av) { ok = false; break; }
+                    vals[slotOf[ai]] = av;
+                    valExprs[slotOf[ai]] = &*ne.args[ai].value;
+                }
+                if (!ok || !vals[0] || !vals[1]) return nullptr;
+                llvm::Value* keyVal = vals[0];
+                llvm::Value* valVal = vals[1];
+                llvm::Type* kTy = lowerTypeRef(rt->genericArgs[0]);
+                llvm::Type* vTy = lowerTypeRef(rt->genericArgs[1]);
+                if (!kTy || !vTy) return nullptr;
+                // §5.1: an `int` argument to a `long` K (or the reverse) is a
+                // legal widening / narrowing — the argument's OWN value is an
+                // i32 while the field slot is an i64 — so the value is
+                // converted to the FIELD's type, the same `ctorIntTo` the
+                // span arm above uses.
+                if (kTy->isIntegerTy() && keyVal->getType()->isIntegerTy())
+                    keyVal = ctorIntTo(keyVal, *valExprs[0], kTy);
+                if (keyVal->getType() != kTy) return nullptr;
+                // The VALUE field is the owned class instance: the `V` slot is
+                // a pointer (§4.9's `where V: class`), so the argument must
+                // lower to one.
+                if (!vTy->isPointerTy() || valVal->getType() != vTy)
+                    return nullptr;
+                // §28.9: the entry's OWN reference on a `string` key. A +1
+                // producer hands its single reference over instead.
+                //
+                // The predicate is the RESOLVED key's (§14.1) "is a `string`"
+                // question — the SAME one the disposal registration answers
+                // (`drainedEntryKeyIsString`), so the mint and the discharge
+                // are keyed on the same spelling and cannot disagree: the
+                // entry retains exactly the keys it releases at its disposal.
+                // The NULLABLE `string?` form is INCLUDED, because §8.3/§9.1
+                // lower a nullable REFERENCE type to a plain `ptr` whose null
+                // is a real null pointer — the slot IS the string pointer, so
+                // it is the reference the discharge gives back.
+                const sema::TypeRef* kCls = resolveTypeParamRef(rt->genericArgs[0]);
+                const bool keyIsString =
+                    kCls && kCls->kind == sema::TypeRef::Kind::Primitive &&
+                    kCls->primitive == sema::PrimitiveType::String;
+                if (keyIsString &&
+                    !isPlusOneStringProducer(valExprs[0]))
+                    emitStringRetain(keyVal);
+                llvm::StructType* entryStTy =
+                    llvm::StructType::get(llvm_, {kTy, vTy});
+                llvm::Value* v = llvm::UndefValue::get(entryStTy);
+                v = builder_.CreateInsertValue(v, keyVal, {0}, "dde.ctor");
+                v = builder_.CreateInsertValue(v, valVal, {1}, "dde.ctor");
+                return v;
+            }
             // issues #343 / D8 / §4.10: a Set<T> (or OwningSet<T>) is backed by
             // the generic-key hash table so equality and hashing follow T's
             // contract (§8.3) — real set semantics (dedup by content). This

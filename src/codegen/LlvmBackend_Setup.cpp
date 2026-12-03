@@ -26347,12 +26347,26 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
     // loop variable). Recognition: initializer's exprType has importedName
     // "DrainedEntry" (synthetic TypeRef set by sema for OwningDictionary.Drain
     // in ExprTypecheck_Calls.cpp).
+    //
+    // fix #10007 (stdlib §4.9, v0.361): the RECOGNITION is widened from
+    // `importedName` to `headName()`, so the WRITTEN form is recognized too —
+    // `var e := new DrainedEntry<string, R>(key, value)` (the §4.9 class's own
+    // declared constructor). The written form's TypeRef carries an astNode (and
+    // an EMPTY importedName), so the old test missed it: the entry's owned
+    // `Value` was never discharged at scope end and the value LEAKED
+    // (MEASURED under ASan/LSan: 16 B in 1 allocation for a single
+    // `new DrainedEntry<string, R>("a", new R(1))` the program never disposed).
+    //
+    // `headName()` reads the syntactic head from the astNode for a WRITTEN ref
+    // and falls back to importedName for the synthetic one — the same
+    // written-vs-synthetic carve-out LlvmBackend_Layout.cpp's
+    // `DictionaryEntry` / `DrainedEntry` layout branch uses.
     {
         const sema::TypeRef* iniTy = ld->initializer
             ? ctx_.exprType(*ld->initializer) : nullptr;
         bool isDrainedEntry =
             iniTy && iniTy->kind == sema::TypeRef::Kind::Named &&
-            !iniTy->declaration && iniTy->importedName == "DrainedEntry" &&
+            !iniTy->declaration && iniTy->headName() == "DrainedEntry" &&
             iniTy->genericArgs.size() >= 2 &&
             iniTy->genericArgs[0] && iniTy->genericArgs[1];
         if (isDrainedEntry) {
@@ -40813,6 +40827,69 @@ struct StringEscapeWalker {
                 const sema::TypeRef* ct =
                     (slot < 2) ? rt->genericArgs[slot] : nullptr;
                 bool safeArg = ct && !ct->nullable &&
+                    ct->kind == sema::TypeRef::Kind::Primitive &&
+                    ct->primitive == sema::PrimitiveType::String &&
+                    a.modifier.empty() && !a.isDiscard;
+                expr(a.value.get(), safeArg);
+            }
+            return;
+        }
+        // fix #10007 (stdlib §4.9, v0.361): the `DrainedEntry<K, V>` twin of
+        // the §4.8 entry-record relaxation above — the §4.9 entry CLASS's own
+        // DECLARED constructor, `new DrainedEntry<K, V>(key: K, owned value:
+        // V)`.
+        //
+        // THE MODEL is the same one the §4.8 record uses, because the §4.9
+        // declaration says the same thing about its key: stdlib §4.9,
+        // verbatim, "public readonly property Key: K;   // borrow / value
+        // copy of the key". §28.9's owner model is "every owner holds its
+        // own reference": the construction RETAINS a borrow key into the
+        // entry's own field slot (the `lowerNew` arm), so the SOURCE keeps
+        // its own +1 and its own scope-end release, and the ENTRY's own
+        // reference is given back at the entry's disposal (the
+        // `drainedEntry` scope-end arm, which releases field[0]).
+        //
+        // WITHOUT this the walker conservatively tainted the source local, its
+        // scope-end release was never armed, and the source's +1 was orphaned
+        // — a per-construction leak (MEASURED under ASan/LSan: 7 200 B in 400
+        // allocations over 200 iterations of `var k := "ab" + "c"; var e :=
+        // new DrainedEntry<string, R>(k, new R(i));`).
+        //
+        // NARROW, in the same ways the §4.8 arm is:
+        //   * only the KEY slot is relaxed — the §4.9 declaration's `owned
+        //     value: V` takes its value by OWNERSHIP, so the value argument is
+        //     NOT a borrow; and `V: class` (§4.9) means the value is never a
+        //     `string` anyway;
+        //   * only a plain argument position (no modifier, no discard) — the
+        //     §22.5 named spelling (`key := …`) is admitted too, since it
+        //     binds the same declared parameter;
+        //   * gated on stringReleaseMode, like the §31.4 arm, so the shared
+        //     dict-materializer / grouping / borrowing-Array walks keep their
+        //     conservative escape.
+        //
+        // THE NULLABLE `string?` key is INCLUDED, unlike the §4.8 arm: §8.3/§9.1
+        // lower a nullable REFERENCE type to a plain `ptr` whose null is a
+        // real null pointer, so the slot IS the string pointer — and the
+        // `lowerNew` arm retains it (the mint) exactly when the `drainedEntry`
+        // disposal releases it (the discharge), nullable forms included. The
+        // mint and the discharge are keyed on the SAME predicate, so the two
+        // cannot disagree.
+        if (stringReleaseMode && rt && rt->kind == sema::TypeRef::Kind::Named &&
+            !rt->declaration && rt->headName() == "DrainedEntry" &&
+            rt->genericArgs.size() >= 2) {
+            static const char* const kDEFields[2] = {"key", "value"};
+            std::size_t pos = 0;
+            for (auto& a : ne->args) {
+                std::size_t slot = 2;
+                if (a.name.empty()) {
+                    slot = pos++;
+                } else {
+                    for (std::size_t j = 0; j < 2; ++j)
+                        if (a.name == kDEFields[j]) { slot = j; break; }
+                }
+                const sema::TypeRef* ct =
+                    (slot < 2) ? rt->genericArgs[slot] : nullptr;
+                bool safeArg = slot == 0 && ct &&
                     ct->kind == sema::TypeRef::Kind::Primitive &&
                     ct->primitive == sema::PrimitiveType::String &&
                     a.modifier.empty() && !a.isDiscard;

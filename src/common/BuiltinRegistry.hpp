@@ -432,6 +432,44 @@ bool isPositionalCtorOnlyBuiltinRecord(std::string_view n);
 // per §17.7 / §31.4 / stdlib §3.3 / stdlib §4.8
 std::size_t positionalCtorArityOfBuiltinRecord(std::string_view n);
 
+// fix #10007 (stdlib §4.9, v0.361): ARM 3 — the builtin CLASSES whose only
+// declared constructor takes NAMED parameters: `DrainedEntry<K, V>`, stdlib
+// §4.9, verbatim:
+//
+//     public class DrainedEntry<K, V>: IDisposable where V: class
+//       public constructor(key: K, owned value: V);  // ownership of value transfers in
+//       public readonly property Key: K;             // borrow / value copy of the key
+//       public owned Value: V;                        // owned — DrainedEntry is a class,
+//                                                     //   so it may own its Value field
+//     end DrainedEntry;
+//
+// WHY A THIRD SET. Arm 2 (`isPositionalCtorOnlyBuiltinRecord`) is the
+// population whose only declared constructor is a POSITIONAL PRIMARY one —
+// §9.1's generated constructor over a record's positional fields — and its
+// members are RECORDS (§9: "A record is a value type"), so the ownership pass
+// reads the set as "value-shaped" and the §17.7 rejection quotes the
+// positional-primary wording. `DrainedEntry<K, V>` is a CLASS (stdlib §4.9)
+// with an `owned` field, and its constructor is an ORDINARY named-parameter
+// one (`key: K`, `owned value: V`), NOT a positional primary: quoting arm 2's
+// wording for it would misdescribe the declaration. So it carries its own set,
+// its own arity table and its own §17.7 rejection wording.
+//
+// The set is ALSO the authority for "this builtin's constructor takes its
+// VALUE by ownership" — the `owned value: V` parameter of stdlib §4.9 — which
+// the ownership pass needs (the argument is an owned SINK: the entry takes
+// the value's ownership) and which no other builtin's declaration carries in
+// this shape.
+//
+// per §17.7 / stdlib §4.9
+bool isSingleNamedCtorBuiltinClass(std::string_view n);
+
+// fix #10007 (stdlib §4.9, v0.361): the DECLARED arity of each arm-3 class's
+// one constructor — `DrainedEntry<K, V>`'s `(key: K, owned value: V)` is TWO
+// parameters, both required — or 0 when `n` is not in the arm-3 set (the same
+// 0-sentinel contract `positionalCtorArityOfBuiltinRecord` carries).
+// per §17.7 / stdlib §4.9
+std::size_t singleNamedCtorArityOfBuiltinClass(std::string_view n);
+
 // #2921 / #2923 / §8.1 / §8.5 / §28.2 / §28.9: is `n` a reserved built-in
 // **class** whose runtime value carries NO Bezel vtable at word 0?
 //

@@ -12531,16 +12531,34 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // DictionaryEntry: field 0 = Key, field 1 = Value (owned ptr).
                 // fix #2794: headName() rather than importedName — same
                 // written-vs-synthetic carve-out as DictionaryEntry above.
+                //
+                // fix #10007 (stdlib §4.9, v0.361): the NON-LOCAL twin of the
+                // DictionaryEntry arm's fallback (the arm above) is added
+                // here — the target need not be a local. The §4.9 class's own
+                // declared CONSTRUCTOR (`new DrainedEntry<K, V>(key, value)`)
+                // produces the SAME {K, V} value, and that value can sit
+                // anywhere a value can: in a collection element
+                // (`list[0].Key`), in a call's argument, in a field. Without
+                // the fallback the read reached the permissive-acceptance
+                // fall-through and degraded to zero (the #3079
+                // "failed to lower to a value" warning) — MEASURED on
+                // `list.Add(new DrainedEntry<string, R>("a", new R(1)));
+                // list[0].Key`.
+                //
+                // The fallback is the DictionaryEntry arm's, verbatim in
+                // shape: lower the target to its VALUE and spill it to a
+                // fresh alloca, so `CreateStructGEP` has an addressable slot
+                // (a struct SSA value must be spilled first).
                 if (tt->kind == sema::TypeRef::Kind::Named &&
                     !tt->declaration &&
                     tt->headName() == "DrainedEntry" &&
                     tt->genericArgs.size() >= 2) {
+                    unsigned fi = ma->member == "Key" ? 0 : 1;
+                    llvm::Type* kTy = lowerTypeRef(tt->genericArgs[0]);
+                    llvm::Type* vTy = lowerTypeRef(tt->genericArgs[1]);
+                    llvm::StructType* entryStTy =
+                        llvm::StructType::get(llvm_, {kTy, vTy});
                     if (llvm::AllocaInst* slot = localSlot(*ma->target)) {
-                        unsigned fi = ma->member == "Key" ? 0 : 1;
-                        llvm::Type* kTy = lowerTypeRef(tt->genericArgs[0]);
-                        llvm::Type* vTy = lowerTypeRef(tt->genericArgs[1]);
-                        llvm::StructType* entryStTy =
-                            llvm::StructType::get(llvm_, {kTy, vTy});
                         // fix #3876 (§27.5 / stdlib §4.9, v0.295): same
                         // capture-cell-holder-vs-heap-cell defect as the
                         // DictionaryEntry arm above — see its comment. Route
@@ -12553,6 +12571,17 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             entryStTy, base, fi, "dde.fld");
                         return builder_.CreateLoad(
                             entryStTy->getElementType(fi), fieldPtr, "dde.load");
+                    }
+                    if (llvm::Value* v = lowerExpr(*ma->target)) {
+                        if (v->getType()->isStructTy()) {
+                            llvm::AllocaInst* tmp = entryAlloca(entryStTy);
+                            builder_.CreateStore(v, tmp);
+                            llvm::Value* fieldPtr = builder_.CreateStructGEP(
+                                entryStTy, tmp, fi, "dde.fld");
+                            return builder_.CreateLoad(
+                                entryStTy->getElementType(fi), fieldPtr,
+                                "dde.load");
+                        }
                     }
                 }
             }

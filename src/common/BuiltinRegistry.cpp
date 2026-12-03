@@ -463,7 +463,10 @@ constexpr std::array<std::string_view, 73> kHeapPointerReferenceBuiltins = {
 //
 // `DrainedEntry<K, V>` remains outside BOTH sets: stdlib §4.9 declares it a
 // CLASS (with a `where V: class` constraint), not a record, so it has no
-// positional primary constructor and is not value-shaped.
+// positional primary constructor and is not value-shaped. Its OWN declared
+// constructor surface lives in the third set below
+// (`kSingleNamedCtorBuiltinClasses`, fix #10007) — a named-parameter
+// constructor, not a positional primary one.
 constexpr std::array<std::string_view, 18> kNonHeapReservedBuiltins = {
     // §32.5 / §32.7 / stdlib §10: FFI-boundary types (i64 / opaque ptr).
     "IntPtr", "UIntPtr", "CString", "WString", "RawBytes",
@@ -555,6 +558,55 @@ kPositionalCtorOnlyBuiltinRecordArities = {{
     // arity is per-record, not a constant, precisely so this one (2) does not
     // have to agree with the two 3-field records above.
     {"DictionaryEntry", 2},
+}};
+
+// fix #10007 (stdlib §4.9, v0.361): the builtin CLASSES that declare exactly
+// ONE constructor, whose parameters are NAMED — `DrainedEntry<K, V>`, stdlib
+// §4.9, verbatim:
+//
+//     public class DrainedEntry<K, V>: IDisposable where V: class
+//       public constructor(key: K, owned value: V);  // ownership of value transfers in
+//       public readonly property Key: K;             // borrow / value copy of the key
+//       public owned Value: V;                        // owned — DrainedEntry is a class,
+//                                                     //   so it may own its Value field
+//     end DrainedEntry;
+//
+// WHY A THIRD SET, and not arm 2. Arm 2 (`kPositionalCtorOnlyBuiltinRecords`)
+// is the population whose ONLY declared constructor is a POSITIONAL PRIMARY
+// one — §9.1's generated constructor over a record's positional fields. Its
+// members are RECORDS (§9: "A record is a value type"), so the ownership pass
+// reads the set as "value-shaped" and the §17.7 rejection quotes the
+// positional-primary wording. `DrainedEntry<K, V>` is a CLASS (stdlib §4.9)
+// with an `owned` field, and its constructor is an ORDINARY named-parameter
+// one (`key: K`, `owned value: V`), NOT a positional primary: quoting the
+// arm-2 wording for it would misdescribe the declaration. So it needs its own
+// set — and its own §17.7 rejection wording, which names the declared
+// constructor's arity instead.
+//
+// The set is also the authority for "this builtin's constructor takes its
+// VALUE by ownership" — the `owned value: V` parameter — which the ownership
+// pass needs (the `owned` sink of the argument) and which no other builtin's
+// declaration carries in this shape.
+//
+// per §17.7 / stdlib §4.9
+constexpr std::array<std::string_view, 1> kSingleNamedCtorBuiltinClasses = {
+    // stdlib §4.9: `public constructor(key: K, owned value: V);` — the
+    // `OwningDictionary<K, V>.Drain()` entry type's declared constructor.
+    "DrainedEntry",
+};
+
+// The DECLARED ARITY of each arm-3 class's one constructor. `DrainedEntry`'s
+// is `(key: K, owned value: V)` — TWO parameters, both required.
+// per §17.7 / stdlib §4.9
+struct SingleNamedCtorBuiltinClass {
+    std::string_view name;
+    std::size_t arity;
+};
+constexpr std::array<SingleNamedCtorBuiltinClass, 1>
+kSingleNamedCtorBuiltinClassArities = {{
+    // stdlib §4.9: `public constructor(key: K, owned value: V);` — two
+    // declared parameters.
+    {"DrainedEntry", 2},
 }};
 
 // #2921 / #2923: the reserved built-in INTERFACE heads — the subset of
@@ -701,7 +753,7 @@ struct BuiltinParamRow {
     std::string_view sig;
 };
 
-constexpr std::array<BuiltinParamRow, 389> kBuiltinParams = {{
+constexpr std::array<BuiltinParamRow, 390> kBuiltinParams = {{
     // fix #7421 (stdlib §9.6, §5.1, §7.3, v0.345): the §9.6 `String` head's
     // DECLARED PARAMETER TYPES, transcribed from the standard library's own
     // listing.
@@ -1012,6 +1064,20 @@ constexpr std::array<BuiltinParamRow, 389> kBuiltinParams = {{
     // "a missing row costs a rejection that does not fire, never a false one"
     // discipline the table's own header states.
     {"DictionaryEntry", "", 2, 2, 0x00, {"Key", "Value", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, ""},
+    // fix #10007 (stdlib §4.9, v0.361): `public constructor(key: K, owned
+    // value: V);` — the §4.9 `DrainedEntry<K, V>` constructor. The NAMES are
+    // the DECLARED parameter names (stdlib §4.9 spells them `key` and
+    // `value`), so the §22.5 binder binds `key :=` / `value :=` to them
+    // instead of binding positionally behind the caller's back.
+    //
+    // The `kinds` column carries NO opinion (0, 0): the two parameter types
+    // are the type's own TYPE PARAMETERS (`K` and `V`), which the table's
+    // fixed vocabulary cannot express. The argument types are therefore
+    // checked by the dedicated per-class check in `checkBuiltinCtorArgTypes`,
+    // against the CONCRETE K and V of the construction's own target type —
+    // the same "a missing row costs a rejection that does not fire, never a
+    // false one" discipline the table's own header states.
+    {"DrainedEntry", "", 2, 2, 0x00, {"key", "value", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, ""},
     {"Span", "", 3, 3, 0x00, {"Buffer", "Start", "Length", "", "", "", "", ""}, {0, kBPTInt, kBPTInt, 0, 0, 0, 0, 0}, ""},
     {"ReadOnlySpan", "", 3, 3, 0x00, {"Buffer", "Start", "Length", "", "", "", "", ""}, {0, kBPTInt, kBPTInt, 0, 0, 0, 0, 0}, ""},
     {"ArraySpan", "", 3, 3, 0x00, {"Source", "Start", "Length", "", "", "", "", ""}, {0, kBPTInt, kBPTInt, 0, 0, 0, 0, 0}, ""},
@@ -1548,8 +1614,14 @@ constexpr std::array<BuiltinParamRow, 389> kBuiltinParams = {{
 // same `lowerNew` arm shape, the same by-name resolution, the same §22.5
 // named-argument spelling (`new DictionaryEntry<string, int>(Value := 5, Key
 // := "ab")`).
-constexpr std::array<std::string_view, 3> kBuiltinCtorLoweredByNameHeads = {
-    "ExceptionInfo", "ReadOnlyStringSpan", "DictionaryEntry",
+//
+// fix #10007 (stdlib §4.9, v0.361): `DrainedEntry<K, V>` joins them too — its
+// declared constructor's parameter NAMES are `key` and `value` (stdlib §4.9),
+// and its `lowerNew` arm resolves each argument to its FIELD SLOT BY NAME
+// before lowering, so the §22.5 named-argument spelling
+// (`new DrainedEntry<string, R>(value := r, key := "a")`) is honoured.
+constexpr std::array<std::string_view, 4> kBuiltinCtorLoweredByNameHeads = {
+    "ExceptionInfo", "ReadOnlyStringSpan", "DictionaryEntry", "DrainedEntry",
 };
 
 // fix #7502: the heads whose constructor rows are the complete §2.5
@@ -2071,6 +2143,22 @@ std::size_t positionalCtorArityOfBuiltinRecord(std::string_view n) {
         if (r.name == n) return r.arity;
     return 0;
 }  // per §17.7 / §31.4 / stdlib §3.3
+
+// fix #10007 (stdlib §4.9, v0.361): the arm-3 set — the builtin CLASSES whose
+// only declared constructor takes NAMED parameters. See the header for the
+// contract; the comment here names it only.
+bool isSingleNamedCtorBuiltinClass(std::string_view n) {
+    return contains(kSingleNamedCtorBuiltinClasses, n);
+}  // per §17.7 / stdlib §4.9
+
+// fix #10007 (stdlib §4.9, v0.361): the DECLARED arity of each arm-3 class's
+// one constructor, or 0 when `n` is not in the set (the same 0-sentinel
+// contract `positionalCtorArityOfBuiltinRecord` carries).
+std::size_t singleNamedCtorArityOfBuiltinClass(std::string_view n) {
+    for (const auto& r : kSingleNamedCtorBuiltinClassArities)
+        if (r.name == n) return r.arity;
+    return 0;
+}  // per §17.7 / stdlib §4.9
 
 // #2921 / #2923 / §8.1 / §8.5 / §28.2 / §28.9: the reserved built-in CLASSES —
 // every reserved name that is not an interface head. Their runtime values are

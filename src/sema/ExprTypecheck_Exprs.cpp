@@ -2125,6 +2125,56 @@ void ExprTC::checkBuiltinClosedConstructorSurface(const ast::NewExpr& ne) {
         }
     }
 
+    // fix #10007 (stdlib §4.9, v0.361): ARM 3 — the builtin CLASSES whose
+    // only declared constructor takes NAMED parameters. `DrainedEntry<K, V>`
+    // (stdlib §4.9) declares exactly one constructor, verbatim:
+    //
+    //     public constructor(key: K, owned value: V);  // ownership of value transfers in
+    //
+    // so the declared constructor surface of the type is exactly
+    // `new DrainedEntry<K, V>(key, value)` — arity 2, both parameters
+    // required. §17.7: "the constructor surface is exactly what that document
+    // declares — `new T(...)` resolves only against a declared constructor,
+    // never against a compiler-supplied fallback." So the parameterless form
+    // and every other arity are compile errors.
+    //
+    // BEFORE this arm the type had NO surface at all: `lowerNew` had no arm
+    // for it, so the construction produced no value and the #2974 codegen
+    // gate reported the generic "`new DrainedEntry(…)` produced no value, so
+    // it cannot initialize this local … either `DrainedEntry` may not be
+    // instantiated at all … or this argument list matches no documented
+    // constructor (#2974)" — a diagnostic that names NEITHER of the two
+    // possibilities, and refused the DECLARED argument list along with the
+    // undeclared ones.
+    //
+    // THE WORDING quotes the standard library's own declaration (the house
+    // rule for a builtin's declared surface, §17.7 / #2935's lesson: a
+    // diagnostic that says only "no constructor" leaves the reader to find
+    // the spelling that does exist), and it is the ARM-3 wording — the
+    // arm-2 wording ("its only declared constructor is its positional primary
+    // constructor") would MISDESCRIBE this declaration, which is an ordinary
+    // named-parameter constructor, not a positional primary one.
+    if (common::isSingleNamedCtorBuiltinClass(n)) {
+        const std::size_t arity =
+            common::singleNamedCtorArityOfBuiltinClass(n);
+        if (ne.args.size() != arity) {
+            ctx_.diagnostics().report(
+                Severity::Error, ne.span.begin,
+                "`new " + n + "(...)` is not a declared constructor of `" + n +
+                    "` — its only declared constructor is `(key: K, owned value: "
+                    "V)`, which takes " + std::to_string(arity) +
+                    " arguments, so the supplied " +
+                    std::to_string(ne.args.size()) +
+                    (ne.args.size() == 1 ? " argument does" : " arguments do") +
+                    " not match it (rejected exactly as it would be for an "
+                    "identically-shaped user class; supply both the key and "
+                    "the value) (\xC2\xA7""17.7)");
+            // The arity is already wrong, so binding names against the
+            // declared list would only cascade. One diagnostic per `new`.
+            return;
+        }
+    }
+
     // fix #3261 (§17.7 / §31.4, v0.357): the built-in exception types'
     // CONSTRUCTOR SURFACE is closed — §17.7: "the constructor surface is
     // exactly what that document declares — `new T(...)` resolves only against
@@ -2419,9 +2469,22 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
     // `ReadOnlyStringSpan` (arity 3, one generic argument) do not satisfy it,
     // so their table rows (which DO carry kinds) keep answering for them
     // exactly as before.
-    if (common::isPositionalCtorOnlyBuiltinRecord(head)) {
-        const std::size_t arity =
-            common::positionalCtorArityOfBuiltinRecord(head);
+    //
+    // fix #10007 (stdlib §4.9, v0.361): ARM 3 joins the same arm — the
+    // builtin CLASSES whose only declared constructor takes NAMED parameters.
+    // `DrainedEntry<K, V>` (stdlib §4.9) declares
+    // `public constructor(key: K, owned value: V);`, whose parameter types
+    // are the type's own TYPE PARAMETERS (`K` and `V`) — exactly like arm 2's
+    // positional-primary records — so the same arithmetic selects it: the
+    // declared arity (2) equals the count of the target's generic arguments
+    // (K and V).
+    std::size_t genericCtorArity = 0;
+    if (common::isPositionalCtorOnlyBuiltinRecord(head))
+        genericCtorArity = common::positionalCtorArityOfBuiltinRecord(head);
+    else if (common::isSingleNamedCtorBuiltinClass(head))
+        genericCtorArity = common::singleNamedCtorArityOfBuiltinClass(head);
+    if (genericCtorArity >= 1) {
+        const std::size_t arity = genericCtorArity;
         const sema::TypeRef* tgt = ne.type ? ctx_.resolvedType(*ne.type)
                                             : ctx_.exprType(ne);
         if (tgt && tgt->kind == TypeRef::Kind::Named && !tgt->declaration &&
@@ -2992,9 +3055,19 @@ void ExprTC::checkBuiltinCtorNamedArgs(const ast::NewExpr& ne,
     // exists to remove. The two records already in the reserved set
     // (`ExceptionInfo`, `ReadOnlyStringSpan`) are unaffected by the added
     // disjunct — their `isReservedBuiltinTypeName` answer is already true.
+    //
+    // fix #10007 (stdlib §4.9, v0.361): ARM 3 — `DrainedEntry<K, V>` is the
+    // same shape for the same reason: a declaration-less stdlib CLASS whose
+    // name is not in the reserved-name registry, whose declared constructor
+    // HAS named parameters (`key: K`, `owned value: V` — stdlib §4.9), which
+    // the parameter table now carries (the `{"key", "value"}` row). Without
+    // this disjunct the name would be silently ignored and the argument bound
+    // POSITIONALLY — the same silent permutation, and this time on an
+    // `owned` parameter, so the permutation would also move the wrong value.
     if (!common::isReservedBuiltinTypeName(head) &&
         !common::isBuiltinExceptionName(head) &&
-        !common::isPositionalCtorOnlyBuiltinRecord(head))
+        !common::isPositionalCtorOnlyBuiltinRecord(head) &&
+        !common::isSingleNamedCtorBuiltinClass(head))
         return;
 
     const std::string desc = "constructor of built-in `" + head + "`";
