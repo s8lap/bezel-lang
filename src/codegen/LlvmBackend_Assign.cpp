@@ -1225,8 +1225,18 @@ void Emitter::retainCoOwnedArrayCopyOutForReturn(const ast::Expr* src,
         // pass.
         const sema::TypeRef* recvTy = ctx_.exprType(*recvExpr);
         if (!recvTy) return;
-        if (!isCollectionTypeName(recvTy) && !isListInterfaceName(recvTy))
+        // `isCollectionTypeName` ALSO accepts `Set` / `OwningSet` /
+        // `SortedSet` (bz_dict_t, not bz_array_t): handing one to
+        // `bz_array_coown_copy_out` reads dict fields as array fields (a
+        // layout-dependent segfault). Only the bz_array_t-backed heads pass
+        // (per stdlib §4.4–§4.5, §4.11, §4.14, §4.19).
+        if (isCollectionTypeName(recvTy)) {
+            if (!common::isArrayEnumeratorWrapSourceName(
+                    builtinTypeName(recvTy)))
+                return;
+        } else if (!isListInterfaceName(recvTy)) {
             return;
+        }
         if (recvTy->genericArgs.empty() || !recvTy->genericArgs[0]) return;
         elemTy = resolveTypeParamRef(recvTy->genericArgs[0]);
         if (!arrayElemEmbedsCoOwnedStrings(elemTy)) return;
