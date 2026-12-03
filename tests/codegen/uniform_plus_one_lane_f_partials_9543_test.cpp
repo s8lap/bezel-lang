@@ -1,5 +1,5 @@
 // FROZEN tests-first contract for #9543 (R44 campaign `uniform-plus-one`).
-// Lane F - PARTIAL sinks: FrozenArray copy and lazy selector over a local function value (S06, S37).
+// Lane F - PARTIAL sink: lazy selector over a function value (S37). The S06 FrozenArray row was dropped as spec-inadmissible and the S36 `ref` store row is green on base (see below).
 //
 // STATUS: every row below is RED on r30-c1 BY DESIGN (milestone step 1, CLAUDE.md
 // "Per-milestone workflow"). This file is NOT picked before gate 2; the R44 lane
