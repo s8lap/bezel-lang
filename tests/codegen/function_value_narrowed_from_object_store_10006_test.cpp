@@ -70,3 +70,39 @@ BEZEL_TEST(function_value_narrowed_from_object_store_10006,
            direct_as_cast_of_a_task_object_result_is_stored_in_a_queue_spec_28_3_provenance_clause_5_v0_361) {
     BEZEL_EXPECT_EQ(runOut(program("        q.Enqueue((o as Fn)!);\n")), "19900\n");
 }
+
+// #10006 fix-forward (§28.9 / §28.11 / §30.5, v0.361): the same store into a
+// stamped `Stack<F>` (#9543 lane B). The slot takes a reference of its own,
+// so the reader's reference to the `Task<Object>` result must be released at
+// `o`'s scope end. RED before the fix-forward: the reader DISOWNED the task's
+// reference and nothing released it (LSan: 15200 B / 600 allocations; the
+// output is right). A fix keyed on `Enqueue` alone leaves this row red.
+BEZEL_TEST(function_value_narrowed_from_object_store_10006,
+           direct_as_cast_of_a_task_object_result_is_pushed_on_a_stack_spec_28_9_spec_30_5_v0_361) {
+    const std::string prog = R"BZL(
+module M;
+import System;
+import System.Collections;
+type Fn := () -> int;
+public class Program
+  static async method A(k: int): Task<Object>
+    return lambda() => k;
+  end A;
+  public static async method Main(): Task<int>
+    var t := 0;
+    var s := new Stack<Fn>();
+    for var i in 0 ..< 200 do
+      do
+        using var tk := Program.A(i);
+        var o := await tk;
+        s.Push((o as Fn)!);
+      end;
+      t := t + s.Pop()();
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+    BEZEL_EXPECT_EQ(runOut(prog), "19900\n");
+}

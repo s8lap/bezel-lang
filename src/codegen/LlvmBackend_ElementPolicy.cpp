@@ -745,6 +745,43 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
         emitSeqFnValueAdopt(coll, v, collTy);
         return;
     }
+    // #10006 fix-forward (§28.9 / §28.11 / §30.5, v0.361): `(o as F)!` of a
+    // `var o := await <task>` whose read SHARES (`collectSharedObjectAwaitReads`
+    // admitted this store): the reader releases its own reference at `o`'s
+    // scope end, so the slot's reference is re-counted as one the value always
+    // had, the closure local's rule below. Only while the reader holds one: a
+    // read that found no reference to share (its slot null) re-counts nothing
+    // and the slot keeps the store's extra reference.
+    {
+        const ast::Expr* x = arg;
+        while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(x))
+            x = pb->operand.get();
+        auto* tt = dynamic_cast<const ast::TypeTestExpr*>(x);
+        auto* oid = (tt && tt->op == "as")
+                        ? dynamic_cast<const ast::IdentifierExpr*>(tt->operand.get())
+                        : nullptr;
+        auto* ols = oid ? dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*oid))
+                        : nullptr;
+        auto it = ols ? sharedObjectAwaitPinSlots_.find(ols->decl)
+                      : sharedObjectAwaitPinSlots_.end();
+        if (it != sharedObjectAwaitPinSlots_.end()) {
+            llvm::AllocaInst* held = it->second;
+            if (!held || held->getFunction() != currentFn_ || !coll || !v ||
+                !coll->getType()->isPointerTy() || !v->getType()->isPointerTy())
+                return;
+            llvm::Value* ref = builder_.CreateLoad(ptrTy(), held);
+            llvm::Value* nul = llvm::ConstantPointerNull::get(ptrTy());
+            llvm::Value* rv = builder_.CreateSelect(
+                builder_.CreateICmpEQ(ref, nul), nul, v);
+            const bool llist = collTy->headName() == "LinkedList";
+            builder_.CreateCall(
+                declareC(llist ? "bz_llist_fnval_relieved"
+                               : "bz_seq_fnval_relieved",
+                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+                {coll, rv});
+            return;
+        }
+    }
     // A bare closure LOCAL that owns a reference it releases at its scope end
     // (the escape walk relieved it through `isBuiltinArrayFunctionElementStore`'s
     // sequence row, LlvmBackend_Setup.cpp, or it was release-eligible anyway):

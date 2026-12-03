@@ -71085,11 +71085,16 @@ void Emitter::collectValueLikeChoiceFieldOwners() {
 //                 the callee of a call (`(x as F)!(a)`).
 //   StoreRhs   -- the right side of `:=` (`aux` is the assignment target).
 //   Return     -- a `return` value outside any lambda.
+//   SinkStore  -- the operand of an `as` to a FUNCTION type that is itself
+//                 (behind any `!`) argument `i` of a call `c` the caller's
+//                 `storeArgTakes(c, i)` names: a store into a slot that takes
+//                 a reference of its own. Only a walk that sets
+//                 `storeArgTakes` ever sees it.
 //   Other      -- anything else.
 // `inLambda` is set for a read inside a lambda body (a capture).
 namespace {
 struct DynFnvalUseWalk {
-    enum class Use { Other, Inspect, CastCallee, StoreRhs, Return };
+    enum class Use { Other, Inspect, CastCallee, StoreRhs, Return, SinkStore };
     std::function<bool(const ast::Expr*)> tracked;
     // An `as` / compare target type a function value cannot have.
     std::function<bool(const ast::TypeTestExpr*)> castCannotYieldFnval;
@@ -71098,10 +71103,12 @@ struct DynFnvalUseWalk {
                        bool inLambda)> onUse;
     std::function<void(const ast::Expr* value)> onReturn;   // may be empty
     std::function<void(const ast::LocalDecl*, bool inLambda)> onLocal;  // may be empty
+    std::function<bool(const ast::CallExpr*, std::size_t)> storeArgTakes;  // may be empty
     bool incomplete = false;
     bool sawYield = false;
     int lambdaDepth = 0;
     const ast::TypeTestExpr* calleeCast = nullptr;
+    const ast::TypeTestExpr* storeArgCast = nullptr;
 
     void report(const ast::Expr* e, Use u, const ast::Node* aux) {
         if (tracked && tracked(e)) onUse(e, u, aux, lambdaDepth > 0);
@@ -71158,7 +71165,20 @@ struct DynFnvalUseWalk {
             calleeCast = dynamic_cast<const ast::TypeTestExpr*>(c);
             expr(ce->callee.get(), o);
             calleeCast = saved;
-            args(ce->args);
+            if (!storeArgTakes) { args(ce->args); return; }
+            for (std::size_t i = 0; i < ce->args.size(); ++i) {
+                const ast::CallArgument& a = ce->args[i];
+                const ast::Expr* v = a.value.get();
+                while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(v))
+                    v = pb->operand.get();
+                const ast::TypeTestExpr* savedStore = storeArgCast;
+                storeArgCast = (a.modifier.empty() && a.name.empty() &&
+                                storeArgTakes(ce, i))
+                                   ? dynamic_cast<const ast::TypeTestExpr*>(v)
+                                   : nullptr;
+                expr(a.value.get(), o);
+                storeArgCast = savedStore;
+            }
             return;
         }
         if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
@@ -71186,10 +71206,15 @@ struct DynFnvalUseWalk {
                 u = Use::Inspect;
             else if (tt->op == "as" && tt == calleeCast && castToFunction(tt))
                 u = Use::CastCallee;
+            else if (tt->op == "as" && tt == storeArgCast && castToFunction(tt))
+                u = Use::SinkStore;
             const ast::TypeTestExpr* saved = calleeCast;
+            const ast::TypeTestExpr* savedStore = storeArgCast;
             calleeCast = nullptr;
+            storeArgCast = nullptr;
             expr(tt->operand.get(), u, tt);
             calleeCast = saved;
+            storeArgCast = savedStore;
             return;
         }
         if (auto* co = dynamic_cast<const ast::ConditionalExpr*>(e)) {
@@ -71781,6 +71806,19 @@ void Emitter::armDynFnvalMintPin(const ast::LocalDecl* ld,
 // of it, a capture of it by another frame, its storage in a field or a
 // collection are all irrelevant, because the reader never uses the task's
 // reference (§28.2: disposing the borrowed-from task stays permitted).
+//
+// #10006 fix-forward (§28.9 / §28.11 / §30.5, v0.361): one store keeps
+// nothing on the READER's reference either: `q.Enqueue((o as F)!)` into a
+// stamped `Queue<F>` / `Stack<F>` / `LinkedList<F>` (#9543 lane B,
+// `fnSlotSinkForSequenceStore`). The runtime takes the slot's own reference
+// at the store, and the store's hand-off re-counts it as one the value always
+// had (`emitSeqFnValueStoreHandoff`, `bz_seq_fnval_relieved`), exactly as for
+// a closure local that releases its own reference at its scope end; an
+// unstamped container takes one there instead (a leak, never a release). So
+// the reader may release its reference at `o`'s scope end. Before lane B the
+// slot took nothing and the DISOWNED reference was the one the slot lived on
+// (balanced by accident); once the slot took its own, the disowned one was
+// never released (15200 B / 200 reads).
 void Emitter::collectSharedObjectAwaitReads(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     if (!isFnSlotSinkPaired(FnSlotSink::TaskResult)) return;
@@ -71850,6 +71888,9 @@ void Emitter::collectSharedObjectAwaitReads(
             using U = DynFnvalUseWalk::Use;
             if (inLambda) { safe = false; return; }
             if (u == U::Inspect) return;
+            // #10006 fix-forward: a store into a stamped sequence slot (see
+            // above; `storeArgTakes` names it).
+            if (u == U::SinkStore) return;
             // A callee cast keeps nothing only when the CALL's result cannot
             // go on running the function value after it returns. A value
             // result (a number, `bool`, `char`) or none cannot; a `Task` or an
@@ -71874,6 +71915,17 @@ void Emitter::collectSharedObjectAwaitReads(
         };
         w.onLocal = [&](const ast::LocalDecl* d, bool inLambda) {
             if (d == ld) { found = true; if (inLambda) safe = false; }
+        };
+        // #10006 fix-forward: the stamped-sequence store spellings, keyed as
+        // the hand-off that relieves them (`emitSeqFnValueStoreHandoff`
+        // gates on `isSeqFnValueSlotPaired` of the same receiver type).
+        w.storeArgTakes = [&](const ast::CallExpr* ce, std::size_t i) {
+            auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(ce->callee.get());
+            if (!ma || !ma->target) return false;
+            const sema::TypeRef* rt = ctx_.exprType(*ma->target);
+            if (!isSeqFnValueSlotPaired(rt)) return false;
+            return isFnSlotSinkPairedByStamp(
+                fnSlotSinkForSequenceStore(rt->headName(), ma->member, i));
         };
         for (const auto& s : body) w.stmt(s.get());
         if (found && safe && !w.incomplete && !w.sawYield)

@@ -2502,6 +2502,12 @@ private:
     std::unordered_set<const ast::UnaryExpr*> sharedObjectAwaitReads_;
     std::unordered_map<const ast::UnaryExpr*, llvm::AllocaInst*>
         sharedObjectAwaitSlots_;
+    // #10006 fix-forward: the same slot, keyed on the DECLARATION it was
+    // armed for (`armSharedObjectAwaitPin`), so a stamped-sequence store of
+    // `(o as F)!` can re-count the slot's reference while the reader holds
+    // its own (`emitSeqFnValueStoreHandoff`).
+    std::unordered_map<const ast::Node*, llvm::AllocaInst*>
+        sharedObjectAwaitPinSlots_;
     llvm::AllocaInst* pendingObjectAwaitShareSlot_ = nullptr;
     void collectSharedObjectAwaitReads(
         const std::vector<std::unique_ptr<ast::Stmt>>& body);

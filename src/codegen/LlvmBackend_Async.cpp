@@ -1171,6 +1171,7 @@ void Emitter::armSharedObjectAwaitPin(const ast::Node* declNode,
     if (!slot || disposeStack_.empty() || !currentFn_ ||
         slot->getFunction() != currentFn_)
         return;
+    sharedObjectAwaitPinSlots_[declNode] = slot;  // #10006 fix-forward
     Disposal d{slot, nullptr};
     d.objectFnvalRelease = true;
     disposeStack_.back().push_back(d);
