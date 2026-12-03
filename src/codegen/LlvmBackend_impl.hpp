@@ -17745,8 +17745,38 @@ private:
     // `Equals`): a function-value `item` reaching a user `Equals` lends the
     // container first (`bz_seq_objfn_scan_guard`). No-op for a non-pointer
     // pair or an unstamped `coll`.
-    void emitSeqObjFnScanGuard(llvm::Value* coll, llvm::Value* existing,
+    // Returns whether the guard was emitted.
+    bool emitSeqObjFnScanGuard(llvm::Value* coll, llvm::Value* existing,
                                llvm::Value* item, const sema::TypeRef* collTy);
+    // #9543 lane C (§28.9 / §9.6, v0.361): the CALL-SITE KEEP of a scanned
+    // argument. A closure local the escape walk relieved at a built-in that
+    // compares it against `Object` occupants (`closureObjScanRelieved_`)
+    // releases its own reference at its scope end, yet the occupant's
+    // `Equals` is user code that may keep the value. So the call holds a
+    // reference of its own (`emitObjFnScanKeepBegin`, runtime
+    // `bz_objfn_scan_begin`) and gives it back after the call only if no
+    // user `Equals` saw a function value meanwhile (`emitObjFnScanKeepEnd`,
+    // `bz_objfn_scan_end`); otherwise the reference stays with whatever the
+    // `Equals` kept (the leak the argument was before the relief).
+    //   - `objFnScanKeptLocalArg`: the argument of `call` the keep covers
+    //     (null: none). Defined in LlvmBackend_Setup.cpp, beside the
+    //     predicate the walk asks (`isBuiltinObjectFunctionScannedArg`).
+    //   - The give-back is emitted only for a call whose lowering said every
+    //     compare it emits is guarded (`noteObjFnScanGuarded`: the scan arms
+    //     that emit `bz_seq_objfn_scan_guard`, and the generic-key dictionary
+    //     entry points, whose probe is `dict_find_gen`). A lowering that
+    //     says nothing keeps the reference: the safe default for a path
+    //     nobody enumerated.
+    const ast::Expr* objFnScanKeptLocalArg(const ast::CallExpr& call);
+    llvm::Value* emitObjFnScanKeepBegin(const ast::CallExpr& call,
+                                        llvm::Value*& seenOut);
+    void emitObjFnScanKeepEnd(const ast::CallExpr& call, llvm::Value* fn,
+                              llvm::Value* seen);
+    void noteObjFnScanGuarded(const ast::CallExpr& call, llvm::Value* dict);
+    const ast::CallExpr* objFnScanKeepCall_ = nullptr;
+    const ast::CallExpr* objFnScanGuardedCall_ = nullptr;
+    // Set by `emitArrayBackedSetInsert` when its dedup scan emitted the guard.
+    bool objFnScanGuardEmitted_ = false;
     // #9543 lane C: the OBJECT pairing of a built-in `Dictionary` /
     // `SortedDictionary` whose value (`vals`) and/or key (`keys`) type is
     // `Object` (runtime `bz_dict_objfn_pair`, stamped while EMPTY). Returns
@@ -26197,6 +26227,13 @@ private:
     // `collectClosureReleaseEligible` walks the declaring body, and a nested
     // lambda's own re-scan leaves the enclosing body's entries alone.
     std::unordered_set<const void*> closureEscapingScopeEndRelease_;
+    // #9543 lane C (§28.9 / §9.6, v0.361): the closure locals whose escape
+    // walk took a scanned-argument relief (`ClosureEscapeWalker::
+    // objScanRelief`): the local keeps its scope-end release although a
+    // built-in handed it to its occupants' `Equals`. Each such call site
+    // holds the call-site keep (`emitObjFnScanKeepBegin`). Keyed and
+    // rewritten like `closureEscapingScopeEndRelease_`.
+    std::unordered_set<const void*> closureObjScanRelieved_;
     // fix #9824 (§27.5, §28.9, v0.360): a `string` local an escaping lambda
     // captures (not cellFreeEligible_) has its declaration store the frame's
     // reference into an entry slot kept here, so the #9774 / #9736 arm of

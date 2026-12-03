@@ -839,16 +839,55 @@ void Emitter::emitSeqObjFnStamp(llvm::Value* coll,
 // #9543 lane C (§28.9 / §9.6, v0.361): see the declaration. The occupant's
 // `Equals` may be user code that keeps its argument, where the slot pairing
 // never sees it.
-void Emitter::emitSeqObjFnScanGuard(llvm::Value* coll, llvm::Value* existing,
+bool Emitter::emitSeqObjFnScanGuard(llvm::Value* coll, llvm::Value* existing,
                                     llvm::Value* item,
                                     const sema::TypeRef* collTy) {
     if (!coll || !existing || !item || !existing->getType()->isPointerTy() ||
         !item->getType()->isPointerTy() || !isSeqObjFnSlotPaired(collTy))
-        return;
+        return false;
     builder_.CreateCall(
         declareC("bz_seq_objfn_scan_guard", llvm::Type::getVoidTy(llvm_),
                  {ptrTy(), ptrTy(), ptrTy(), ptrTy()}),
         {coll, existing, item, vtableTablePtr()});
+    return true;
+}
+
+// #9543 lane C (§28.9 / §9.6, v0.361): the call-site keep of a scanned
+// argument; see the declarations.
+llvm::Value* Emitter::emitObjFnScanKeepBegin(const ast::CallExpr& call,
+                                             llvm::Value*& seenOut) {
+    seenOut = nullptr;
+    const ast::Expr* arg = objFnScanKeptLocalArg(call);
+    if (!arg) return nullptr;
+    llvm::Value* fn = lowerExpr(*arg);
+    if (!fn || !fn->getType()->isPointerTy()) return nullptr;
+    seenOut = builder_.CreateCall(
+        declareC("bz_objfn_scan_begin", i64(), {ptrTy()}), {fn}, "objscan.seen");
+    return fn;
+}
+
+void Emitter::emitObjFnScanKeepEnd(const ast::CallExpr& call, llvm::Value* fn,
+                                   llvm::Value* seen) {
+    const bool guarded = objFnScanGuardedCall_ == &call;
+    if (guarded) objFnScanGuardedCall_ = nullptr;
+    if (!fn || !seen || !guarded || !builder_.GetInsertBlock()) return;
+    builder_.CreateCall(
+        declareC("bz_objfn_scan_end", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy(), i64()}),
+        {fn, seen});
+}
+
+void Emitter::noteObjFnScanGuarded(const ast::CallExpr& call,
+                                   llvm::Value* dict) {
+    if (objFnScanKeepCall_ != &call) return;
+    // A dictionary's probe is guarded only on a key-stamped table; the
+    // runtime counts a scan of any other table as a sighting.
+    if (dict && dict->getType()->isPointerTy())
+        builder_.CreateCall(
+            declareC("bz_objfn_scan_dict_note", llvm::Type::getVoidTy(llvm_),
+                     {ptrTy()}),
+            {dict});
+    objFnScanGuardedCall_ = &call;
 }
 
 void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,

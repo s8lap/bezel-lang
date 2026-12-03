@@ -722,11 +722,30 @@ static inline bool objfn_user_eq_sees_fn(void* recv, void* other,
         return false;
     return !(vtable_table && bz_obj_is_string(recv, vtable_table));
 }
+// The ARGUMENT side of the same hazard (§28.9 / §9.6, v0.361): the scanned
+// item may be a closure LOCAL that releases its own reference at its scope
+// end, and a user `Equals` that kept it then holds a pointer nothing counts.
+// The call site of such a scan holds a reference of its own across the call
+// (`bz_objfn_scan_begin`) and gives it back afterwards only if no user
+// `Equals` saw a function value meanwhile (`bz_objfn_scan_end`); otherwise
+// the reference stays with whatever the `Equals` kept (a leak, never a
+// release). `bz_objfn_scan_seen` counts those sightings, per thread; every
+// guarded compare (`bz_seq_objfn_scan_guard`, `dict_find_gen`) bumps it, on
+// a stamped container or not.
+static thread_local uint64_t bz_objfn_scan_seen = 0;
+extern "C" int64_t bz_objfn_scan_begin(void* fn) {
+    bz_closure_retain(fn);
+    return (int64_t)bz_objfn_scan_seen;
+}
+extern "C" void bz_objfn_scan_end(void* fn, int64_t seen) {
+    if ((uint64_t)seen == bz_objfn_scan_seen) bz_closure_release(fn);
+}
 extern "C" void bz_seq_objfn_scan_guard(void* arrp, void* existing, void* item,
                                         void** vtable_table) {
     auto* a = (bz_array_t*)arrp;
-    if (!a || a->fn_paired != BZ_SEQ_OBJFN_PAIRED) return;
-    if (objfn_user_eq_sees_fn(existing, item, vtable_table)) seq_lend(a);
+    if (!objfn_user_eq_sees_fn(existing, item, vtable_table)) return;
+    ++bz_objfn_scan_seen;
+    if (a && a->fn_paired == BZ_SEQ_OBJFN_PAIRED) seq_lend(a);
 }
 extern "C" void bz_seq_objfn_pair(void* arrp) {
     auto* a = (bz_array_t*)arrp;
@@ -2336,6 +2355,14 @@ extern "C" void bz_dict_objfn_pair(void* dp, int32_t vals, int32_t keys) {
 // `dp` as a value (`_val`) or a key (`_key`): the store counted an extra
 // reference; the producer's own becomes the slot's. Nothing if nothing was
 // counted, and nothing for an unstamped side (its store took nothing).
+// A scan of table `dp` by a call site that holds `bz_objfn_scan_begin`'s
+// reference: only a key-stamped table's probes are guarded (`dict_find_gen`),
+// so a scan of any other table counts as a sighting (the call site keeps its
+// reference: a leak, never a release).
+extern "C" void bz_objfn_scan_dict_note(void* dp) {
+    auto* d = (bz_dict_t*)dp;
+    if (!d || !d->fn_obj_keys) ++bz_objfn_scan_seen;
+}
 extern "C" void bz_dict_objfn_adopt_val(void* dp, void* v) {
     if (dict_objval_paired((bz_dict_t*)dp, v)) seq_fnval_adopt(v);
 }
@@ -2843,8 +2870,10 @@ static int64_t dict_find_gen(bz_dict_t* d, const void* k, uint32_t h) {
         // probe seen by a user `Equals` lends the key column first (see
         // bz_seq_objfn_scan_guard).
         if (d->fn_obj_keys &&
-            objfn_user_eq_sees_fn(*(void* const*)e.key, *(void* const*)k, nullptr))
+            objfn_user_eq_sees_fn(*(void* const*)e.key, *(void* const*)k, nullptr)) {
+            ++bz_objfn_scan_seen;
             dict_lend_keys(d);
+        }
         if (d->eq_fn(e.key, k))
             return i; // found
     }

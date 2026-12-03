@@ -37552,6 +37552,27 @@ static bool isBuiltinObjectFunctionCompareOnlyArg(const ast::Expr* callee,
     return false;
 }
 
+// #9543 lane C (§28.9 / §9.6, v0.361): is argument `i` a function value one of
+// the two reliefs above hands to a built-in that COMPARES it against its
+// occupants? The comparison is the occupant's `Equals` (`lowerObjectEquals(
+// existing, item)`), and with `Object` slots that is user code, which may keep
+// its argument anywhere (a field, a static, a capture), out of the slot
+// pairing's sight. The rows: every compare-only row (`Remove` / `Contains` /
+// `ContainsKey`), the `Set` stores (the dedup scan) and the KEY of the
+// dictionary stores (the bucket probe). The `Array` stores and a dictionary
+// VALUE compare nothing. A relief on a scanned argument is sound only with the
+// call-site keep (`Emitter::objFnScanKeptLocalArg`,
+// `Emitter::emitObjFnScanKeepBegin`).
+static bool isBuiltinObjectFunctionScannedArg(const ast::Expr* callee, size_t i,
+                                              const ast::Expr* arg,
+                                              const sema::SemaContext& ctx) {
+    if (isBuiltinObjectFunctionCompareOnlyArg(callee, i, arg, ctx)) return true;
+    if (!isBuiltinObjectFunctionElementStore(callee, i, arg, ctx)) return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    const sema::TypeRef* rt = ma && ma->target ? ctx.exprType(*ma->target) : nullptr;
+    return rt && rt->headName() != "Array" && i == 0;
+}
+
 // fix #9839 (§28.9 / §28.11 / §27.5, v0.360): is a store into `t` one that
 // TAKES a reference of its own to a borrowed function value? The ONE
 // predicate the closure escape walk (`ClosureEscapeWalker::
@@ -48977,6 +48998,13 @@ struct ClosureSlotPolicy {
     // ONE question and cannot drift apart. Null on the walks that do not
     // consult it.
     std::function<bool(const ast::CallExpr&, std::size_t)> lazyLinqCallbackArg;
+    // #9543 lane C (§28.9 / §9.6, v0.361): the closure locals
+    // collectClosureReleaseEligible decided may take the scanned-argument
+    // reliefs (see `ClosureEscapeWalker::objScanRelief`). Every walk over
+    // such a local (the candidate walk, the field-store twin) takes the same
+    // reliefs, so the passes agree on the one local the call-site keep
+    // covers.
+    std::unordered_set<const void*> objScanRelieved;
 };
 
 struct ClosureEscapeWalker {
@@ -49186,6 +49214,24 @@ struct ClosureEscapeWalker {
     // so the post-walk override arms the local through
     // `closureEscapingScopeEndRelease_` rather than `closureReleaseEligible_`.
     bool storedIntoSharedRefSlot_ = false;
+    // #9543 lane C (§28.9 / §9.6, v0.361): the SCANNED-argument reliefs
+    // (`isBuiltinObjectFunctionScannedArg`). A built-in that compares the
+    // target against `Object` occupants dispatches a user `Equals`, which may
+    // keep the value where no slot pairing sees it, so on such an argument the
+    // local may be released only where the call site can take that release
+    // back at run time (`Emitter::emitObjFnScanKeepBegin`: the call holds a
+    // reference of its own and gives it back only if no user `Equals` saw a
+    // function value). A walk takes the reliefs for a target in
+    // `ClosureSlotPolicy::objScanRelieved`: the locals
+    // collectClosureReleaseEligible can vouch for (never assigned to, no
+    // owned alias, not captured, not returned), whose one release is the
+    // scope-end one. `objScanRelief` opts in the one walk that DECIDES that
+    // membership. Every other target, and every other spelling of the
+    // argument (`f ?? g`, `f as F`, a `move`), reads a scanned argument as the
+    // ESCAPE it was before the lane (the reference leaks: the safe
+    // direction). `objScanReliefFired_` records that a relief was taken.
+    bool objScanRelief = false;
+    bool objScanReliefFired_ = false;
     // fix #9143 / #9757 (§28.9 / §27.5, v0.360): set when the bare target
     // was stored, outside any lambda, into a function-typed INSTANCE field
     // or auto-property of a class (`h.F := target;`,
@@ -50669,18 +50715,38 @@ struct ClosureEscapeWalker {
                 // receiver (a user class, a Stack, a Dictionary, a generic
                 // `Array<T>` whose instantiation is unknown here) keeps the
                 // conservative escape.
-                // #9543 lane C (§28.9, v0.361): a compare-only argument of an
-                // `Object`-element built-in (isBuiltinObjectFunctionCompareOnlyArg).
-                if (!safeArg && c->args[ai].modifier.empty() &&
+                // #9543 lane C (§28.9 / §9.6, v0.361): an argument an
+                // `Object`-slot built-in COMPARES against its occupants
+                // (isBuiltinObjectFunctionScannedArg) is relieved only for the
+                // bare target of a local that takes them (see `objScanRelief`);
+                // anywhere else it stays the escape it was. A relieved one may
+                // outlive the scope (a user `Equals` may keep it, and the call
+                // site then keeps its reference), so its capture cells stay
+                // with its env destructor (`mayOutliveScope_`).
+                const bool objScanned =
+                    !safeArg && argIsTarget(c->args[ai].value.get()) &&
+                    isBuiltinObjectFunctionScannedArg(
+                        c->callee.get(), ai, c->args[ai].value.get(), ctx);
+                const bool objScanRelieved =
+                    objScanned &&
+                    (objScanRelief ||
+                     (slotPolicy && slotPolicy->objScanRelieved.count(target))) &&
+                    c->args[ai].modifier.empty() &&
                     c->args[ai].name.empty() &&
-                    argIsTarget(c->args[ai].value.get()) &&
-                    isBuiltinObjectFunctionCompareOnlyArg(
-                        c->callee.get(), ai, c->args[ai].value.get(), ctx))
-                    safeArg = true;
+                    isTargetIdent(c->args[ai].value.get());
+                if (objScanRelieved) {
+                    objScanReliefFired_ = true;
+                    mayOutliveScope_ = true;
+                    // a compare-only row (`Remove` / `Contains` / `ContainsKey`)
+                    if (isBuiltinObjectFunctionCompareOnlyArg(
+                            c->callee.get(), ai, c->args[ai].value.get(), ctx))
+                        safeArg = true;
+                }
                 if (!safeArg && argIsTarget(c->args[ai].value.get()) &&
                     (isBuiltinArrayFunctionElementStore(c->callee.get(), ai, ctx) ||
-                     isBuiltinObjectFunctionElementStore(  // #9543 lane C
-                         c->callee.get(), ai, c->args[ai].value.get(), ctx))) {
+                     (isBuiltinObjectFunctionElementStore(  // #9543 lane C
+                          c->callee.get(), ai, c->args[ai].value.get(), ctx) &&
+                      (!objScanned || objScanRelieved)))) {
                     inReferenceTakingSite_ = true;
                     storedIntoSharedRefSlot_ = true;
                 }
@@ -53106,6 +53172,33 @@ bool bareReturnUnderBranchOf(
 }  // namespace
 
 
+// #9543 lane C (§28.9 / §9.6, v0.361): the argument of `call` its call-site
+// keep covers (see the declaration): the bare, unmodified closure LOCAL the
+// escape walk relieved at a scanned-argument position
+// (`closureObjScanRelieved_`) and whose scope-end release is armed. Any other
+// argument has no release the keep would have to outlast.
+const ast::Expr* Emitter::objFnScanKeptLocalArg(const ast::CallExpr& call) {
+    if (closureObjScanRelieved_.empty() ||
+        currentFn_ != closureReleaseEligibleFn_ || call.args.empty())
+        return nullptr;
+    const auto& a = call.args[0];  // every scanned row is argument 0
+    if (!a.value || !a.modifier.empty() || !a.name.empty()) return nullptr;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(a.value.get());
+    if (!id) return nullptr;
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!loc || !loc->decl) return nullptr;
+    const void* key = static_cast<const void*>(loc->decl);
+    if (!closureObjScanRelieved_.count(key) ||
+        (!closureEscapingScopeEndRelease_.count(key) &&
+         !closureReleaseEligible_.count(key)))
+        return nullptr;
+    return isBuiltinObjectFunctionScannedArg(call.callee.get(), 0,
+                                             a.value.get(), ctx_)
+               ? a.value.get()
+               : nullptr;
+}
+
+
 void Emitter::collectClosureReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     collectSharedObjectAwaitReads(body);  // #9543 lane D
@@ -54455,6 +54548,36 @@ void Emitter::collectClosureReleaseEligible(
 
     std::unordered_set<const void*> returnedByName;
     for (const ast::Node* ld : candidates) {
+        // #9543 lane C (§28.9 / §9.6, v0.361): decide FIRST whether this
+        // local takes the scanned-argument reliefs (`objScanRelief`), with a
+        // whole-body walk of its own: a local the body never assigns to, that
+        // owns no alias reference, and that the walk finds neither captured
+        // nor returned. Only then is it one the call-site keep vouches for
+        // (`closureObjScanRelieved_`), and every walk below reads its scanned
+        // arguments alike (`ClosureSlotPolicy::objScanRelieved`). Any other
+        // local keeps the verdict it had before the lane (the escape).
+        {
+            const void* key = static_cast<const void*>(ld);
+            closureObjScanRelieved_.erase(key);
+            slotPolicy.objScanRelieved.erase(key);
+            if (!assignedLocals.count(key) && !closureAliasOwned_.count(key) &&
+                !closureLocalCapturedCell_.count(key)) {
+                ClosureEscapeWalker pw{ctx_, key, &slotPolicy};
+                pw.coalesceReturnTransfers = coalesceReturnTransfers;
+                pw.ownedAliasDecls = &sourceSafeAliases;
+                pw.assignBinds = &assignBinds;
+                pw.scrutineeBorrowMode = true;
+                pw.reassignedLocals = &assignedLocals;
+                pw.walkWholeBody = true;
+                pw.objScanRelief = true;
+                for (auto& s : body) pw.stmt(s.get());
+                if (pw.objScanReliefFired_ && !pw.isCapturedCellSlot_ &&
+                    !pw.isReturned_) {
+                    closureObjScanRelieved_.insert(key);
+                    slotPolicy.objScanRelieved.insert(key);
+                }
+            }
+        }
         ClosureEscapeWalker w{ctx_, static_cast<const void*>(ld), &slotPolicy};
         w.coalesceReturnTransfers = coalesceReturnTransfers;  // #6176
         // fix #8440: a bind into an alias that takes its own reference does

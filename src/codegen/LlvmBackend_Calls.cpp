@@ -3009,11 +3009,13 @@ bool Emitter::emitArrayBackedSetInsert(llvm::Value* setArr, llvm::Value* item,
     // `item`; a user one may keep a function-value item, so the runtime lends
     // the set first (a no-op for an unstamped array).
     if (objElem && existing->getType()->isPointerTy() &&
-        item->getType()->isPointerTy())
+        item->getType()->isPointerTy()) {
         builder_.CreateCall(
             declareC("bz_seq_objfn_scan_guard", llvm::Type::getVoidTy(llvm_),
                      {ptrTy(), ptrTy(), ptrTy(), ptrTy()}),
             {setArr, existing, item, vtableTablePtr()});
+        objFnScanGuardEmitted_ = true;
+    }
     // fix #9277: the equality dispatch reads the §28.11 element
     // classification, so a NULLABLE element compares by the UNDERLYING type's
     // value equality through §8.4's null-safe wrapper (emitRemoveElement-
@@ -11797,8 +11799,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Function* appendRetain = nullptr;
             setStringSlotThunks(call.args[0].value.get(), &dupDisposer,
                                  &appendRetain);
+            objFnScanGuardEmitted_ = false;
             if (!emitSetDedupInsert(item, dupDisposer, appendRetain))
                 return nullptr;
+            if (objFnScanGuardEmitted_)  // #9543 lane C: the scan is guarded
+                noteObjFnScanGuarded(call, nullptr);
             // #9543 lane C (§28.9 / §8.1, v0.361): a stamped `Set<Object>`
             // took a reference of its own on a function value it appended; a
             // fresh producer's reference is handed over to the slot.
@@ -12408,7 +12413,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* ep = builder_.CreateCall(
                 ptrFn, {recv, curIdx, builder_.getInt64(esz)}, "ta.ep");
             llvm::Value* existing = builder_.CreateLoad(elemLlTy, ep, "ta.ex");
-            emitSeqObjFnScanGuard(recv, existing, item, recvTy);  // #9543 lane C
+            if (emitSeqObjFnScanGuard(recv, existing, item, recvTy))  // #9543 lane C
+                noteObjFnScanGuarded(call, nullptr);
             // §8.3 / §4.10 (#837): match by the element's equality contract — a
             // user `Equals` override is dispatched (so a content-equal element is
             // a duplicate), else reference identity (the §8.3 class default).
@@ -13126,7 +13132,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
-            emitSeqObjFnScanGuard(recv, el, target, recvTy);  // #9543 lane C
+            if (emitSeqObjFnScanGuard(recv, el, target, recvTy))  // #9543 lane C
+                noteObjFnScanGuarded(call, nullptr);
             llvm::Value* eq =
                 emitRemoveElementEquality(el, target, elemRef, arrElemIsClass);
             if (!eq) return nullptr;
@@ -13786,7 +13793,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
-            emitSeqObjFnScanGuard(recv, el, target, recvTy);  // #9543 lane C
+            if (emitSeqObjFnScanGuard(recv, el, target, recvTy))  // #9543 lane C
+                noteObjFnScanGuarded(call, nullptr);
             llvm::Value* eq =
                 emitRemoveElementEquality(el, target, elemRef, arrElemIsClass);
             if (!eq) return nullptr;
@@ -14073,6 +14081,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // surface at the site that defines the encoding.
             if (keyExpr)
                 k = coerceDictKeyToKeyType(k, keyTy, keyExpr);
+            // #9543 lane C (§28.9 / §9.6, v0.361): every generic-key entry
+            // point probes through the runtime's guarded `dict_find_gen`, so
+            // a kept scanned key (`emitObjFnScanKeepBegin`) may be given back.
+            if (keyExpr && !call.args.empty() &&
+                keyExpr == call.args[0].value.get())
+                noteObjFnScanGuarded(call, recv);
             if (keyIsRecord && k->getType()->isPointerTy())
                 return k;  // record already spilled to an address
             llvm::AllocaInst* slot = entryAlloca(k->getType());

@@ -10468,7 +10468,18 @@ llvm::Value* Emitter::lowerCall(const ast::CallExpr& call) {
     // fix #5943 (§27.7.1, v0.338): `Object`'s members on a function-typed
     // receiver, decided before the dispatch (no arm there knows the kind).
     llvm::Value* v = lowerFnValObjectMemberCall(call);
-    if (!v) v = lowerCallDispatch(call);
+    if (!v) {
+        // #9543 lane C (§28.9 / §9.6, v0.361): the call-site keep of a
+        // closure local a built-in hands to its occupants' `Equals` (see
+        // `emitObjFnScanKeepBegin`'s declaration).
+        llvm::Value* scanSeen = nullptr;
+        llvm::Value* scanKept = emitObjFnScanKeepBegin(call, scanSeen);
+        const ast::CallExpr* const outerKeepCall = objFnScanKeepCall_;
+        if (scanKept) objFnScanKeepCall_ = &call;
+        v = lowerCallDispatch(call);
+        objFnScanKeepCall_ = outerKeepCall;
+        emitObjFnScanKeepEnd(call, scanKept, scanSeen);
+    }
     // #9543 lane E (§28.9 / §35.3, v0.361): the GIVE-BACK of a planned
     // callee's take (LlvmBackend_FnSlotSink.hpp, "Lane E").
     laneETakeCallResult(call, v);
