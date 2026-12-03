@@ -2420,6 +2420,60 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                                          fnDisp});
                 return true;
             }
+            // fix #10220 (§28.9 / §28.11 / §9.7, v0.361): the T-ERASED twin
+            // of the `string`-element row above, for the INDEXER-SET store.
+            //
+            // §28.11's element-slot policy classifies a slot by the collection
+            // family and the DECLARED element type's category, so an `Object`
+            // element type is classified by the class/interface row — a BORROW
+            // slot: the collection disposes nothing through it and gives no
+            // reference back. The VALUE the slot holds may still be a
+            // runtime-managed reference (§28.9: `string`), and a runtime-
+            // managed value has UNBOUNDED lifetime by construction (§9.7:
+            // runtime-managed fields "do not make the record borrow-bearing
+            // because runtime-managed values have unbounded lifetime by
+            // construction"; §28.3: a `string` contributes no borrow source),
+            // so no borrow-lifetime rule constrains where such a value may
+            // sit — and the SLOT must keep it alive itself.
+            //
+            // Before this the `Object`-element indexer-set took the value RAW:
+            // the `string`-element row's rule is keyed on the DECLARED element
+            // type (`arrPol.cat == RuntimeManaged`), which an `Object` element
+            // type is not, so the slot aliased the source's pointer while the
+            // SOURCE's own reference was released at its scope end (a
+            // `string` local's release is armed — the #1430 relaxation). The
+            // element read afterwards was a heap-use-after-free (issue #10220,
+            // MEASURED `heap-use-after-free` over 200 iterations —
+            // `Put(x: string, l: Array<Object>)` with `l[0] := x`).
+            //
+            // This is the INDEXER-SET twin of #10185 (the `Add` / `Insert`
+            // element store) and of #8214 (the FIELD store): the slot holds a
+            // reference of its OWN — a fresh +1 producer's reference is
+            // TRANSFERRED, anything else is RETAINED, exactly the rule the
+            // `string`-element row already applies. The SOURCE'S STATIC TYPE
+            // decides, and it is read through #8214's own predicate
+            // (`objectStringSourceIsString`), so the `x as Object` spelling of
+            // a `string` source is admitted too (§17.4: the `as` result is a
+            // BORROW of `x`, so the value the cast carries IS `x`'s string).
+            //
+            // A CLASS-typed source is NOT runtime-managed (§28.9: a class
+            // instance is freed by compiler-inserted code at a statically-known
+            // point, never by a reference count), so the class row's store
+            // keeps its BORROW and this arm does not fire for it (issue
+            // #10203).
+            //
+            // The GIVE-BACK half is NOT here, for the reason #8214 gives: an
+            // `Object` slot may hold a class instance, a box, a function value
+            // or a string, and no runtime type discriminator says which
+            // (#5059), so no release keyed on the slot is sound. The reference
+            // this store takes is therefore the conservative leak direction
+            // #10185 already records for the `Add` twin (and #8648 tracks the
+            // same slot's leak). A leak is the safe direction; a use-after-free
+            // is not.
+            if (isObjectOrInterfaceTarget(arrEl) &&
+                objectStringSourceIsString(valueExpr) &&
+                !isPlusOneStringProducer(valueExpr))
+                emitStringRetain(val);
         }
         llvm::AllocaInst* slot = entryAlloca(val->getType());
         builder_.CreateStore(val, slot);

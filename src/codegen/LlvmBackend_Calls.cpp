@@ -12203,11 +12203,23 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // generic twin of this shape already has (#8648 tracks the same
             // slot's leak). A leak is the safe direction; a use-after-free is
             // not.
+            //
+            // fix #10220 (§28.9 / §28.11 / §9.7 / §17.4, v0.361): the
+            // `as Object` SPELLING of the source. The rule above reads the
+            // SOURCE'S STATIC TYPE at the store, and `x as Object` has the
+            // static type `Object` THERE (§17.4: the `as` result is a BORROW
+            // of `x`, typed `Object`), so the rule never fired for it: the
+            // slot took the string RAW and the source's own scope-end
+            // release freed the string under it (issue #10220, MEASURED
+            // `heap-use-after-free` over 200 iterations).
+            //
+            // The VALUE the cast carries IS `x`'s string, so the predicate
+            // that decides it is #8214's `objectStringSourceIsString` — the
+            // FIELD store's own predicate ("a `string`-typed expression — or
+            // `x as Object` whose OPERAND `x` is a `string`"), which reads
+            // the cast's OPERAND. The same helper, no parallel mechanism.
             if (isObjectOrInterfaceTarget(arrElemRef)) {
-                const sema::TypeRef* srcTy =
-                    ctx_.exprType(*call.args[0].value.get());
-                if (srcTy && srcTy->kind == sema::TypeRef::Kind::Primitive &&
-                    srcTy->primitive == sema::PrimitiveType::String &&
+                if (objectStringSourceIsString(call.args[0].value.get()) &&
                     !isPlusOneStringProducer(call.args[0].value.get()))
                     emitStringRetain(v);
             }
@@ -12811,11 +12823,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // one holds a reference of its own); before this the store took
             // the value RAW and the source's own release freed the string
             // under the slot (issue #10185, MEASURED heap-use-after-free).
+            // fix #10220 (§28.9 / §28.11 / §9.7 / §17.4, v0.361): the
+            // `as Object` SPELLING of the source — the same extension the
+            // Add arm above got (the cast's RESULT is typed `Object`, so
+            // #10185's static-type test could not see the string; the cast's
+            // OPERAND is `x`, and #8214's `objectStringSourceIsString` reads
+            // it). The Insert arm and the Add arm are the same store.
             if (isObjectOrInterfaceTarget(arrElemRef)) {
-                const sema::TypeRef* srcTy =
-                    ctx_.exprType(*call.args[1].value.get());
-                if (srcTy && srcTy->kind == sema::TypeRef::Kind::Primitive &&
-                    srcTy->primitive == sema::PrimitiveType::String &&
+                if (objectStringSourceIsString(call.args[1].value.get()) &&
                     !isPlusOneStringProducer(call.args[1].value.get()))
                     emitStringRetain(v);
             }
