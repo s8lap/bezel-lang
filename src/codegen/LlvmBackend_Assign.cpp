@@ -21315,16 +21315,95 @@ bool Emitter::fillOmittedParamDefaults(
                 // The HEAP-collection targets (Array/LinkedList/Set/Stack/Queue/
                 // Dictionary/… — the whole §15.4 family) take the argument
                 // path's materializer, the same one the EXPLICIT-argument arm
-                // of `buildOrderedArgs` uses. An INLINE-array target
-                // (`[3]int`, a §15.1 VALUE type) has no heap materializer —
-                // it is built in place as an aggregate, which is a different
-                // conversion (the explicit-argument arm's own
-                // `coerceToNullableSlot` element conversion, not the shared
-                // "materialize against this target type" helper's) — so it is
-                // DECLINED here, exactly as the primary-constructor default
-                // path declines it. Filed as #10214.
-                ordered[j] = materializeCollectionLiteralForArg(cl, formalTy);
-                if (!ordered[j]) return false;  // unrecognised target — decline
+                // of `buildOrderedArgs` uses.
+                if (formalTy->kind == sema::TypeRef::Kind::InlineArray &&
+                    !cl->isDict) {
+                    // fix #10214 (§15.4 / §22.5 / §15.1, v0.361): an
+                    // INLINE-array target (`xs: [3]int`, a §15.1 VALUE type)
+                    // is built IN PLACE — a `[N x T]` AGGREGATE, not a heap
+                    // object — so the heap materializer declines it, this
+                    // fill declined the WHOLE call, the callee's body never
+                    // ran and the call yielded 0 (with the #2434 note at the
+                    // call's own local declaration). Build the aggregate the
+                    // way the EXPLICIT-argument arm of `buildOrderedArgs`
+                    // builds it (#1382): element by element into a stack
+                    // alloca, then load the aggregate BY VALUE. §15.4 makes
+                    // the PARAMETER's declared type the literal's target
+                    // type, and §22.5 *Evaluation timing* makes the default a
+                    // FRESH materialization per call — a value type has no
+                    // allocation, so there is nothing for the caller to
+                    // release (the disposal clause below skips it).
+                    auto* aty = llvm::dyn_cast<llvm::ArrayType>(
+                        lowerTypeRef(formalTy));
+                    // fix #4514 (§15.1 / §2.8.3 rule 3, v0.306): sema says
+                    // the formal IS an inline array, but `lowerTypeRef`
+                    // answered something other than an `llvm::ArrayType` —
+                    // which it does for exactly one shape, an extent that is
+                    // neither an AST literal nor a folded
+                    // `arraySizeValue >= 0`, where it returns the bare `i32`
+                    // placeholder. Decline the call cleanly, exactly as the
+                    // explicit-argument arm's own shape does.
+                    if (!aty) return false;
+                    llvm::AllocaInst* aslot = entryAlloca(aty);
+                    // The aggregate is zeroed FIRST: §15.4 requires the
+                    // literal to carry EXACTLY N elements ("The list must
+                    // contain exactly N elements; mismatch is a compile
+                    // error"), but sema checks that only at the
+                    // local-declaration position, so a SHORTER literal can
+                    // still reach here — its tail then holds the zero
+                    // default, exactly as the explicit-argument arm's
+                    // zeroed slot holds it (#1382).
+                    builder_.CreateStore(
+                        llvm::ConstantAggregateZero::get(aty), aslot);
+                    llvm::Type* elTy = aty->getElementType();
+                    // The loop is bounded by the declared extent, so an
+                    // OVER-long literal cannot write past the aggregate
+                    // (the explicit-argument arm's own bound, #1382).
+                    for (std::size_t k = 0;
+                         k < cl->elements.size() &&
+                         k < aty->getNumElements(); ++k) {
+                        if (!cl->elements[k]) continue;
+                        llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                        if (!ev) {
+                            // #1386: ICE — lowerExpr returned null for an
+                            // inline-array element of an omitted default;
+                            // the expression kind is not yet handled by
+                            // codegen.
+                            ctx_.diagnostics().report(
+                                Severity::Error,
+                                cl->elements[k]->span.begin,
+                                "internal: lowerExpr returned null for "
+                                "inline-array element in an omitted default — "
+                                "#1386");
+                            continue;
+                        }
+                        if (ev->getType() != elTy &&
+                            ev->getType()->isIntegerTy() &&
+                            elTy->isIntegerTy()) {
+                            unsigned eb = ev->getType()->getIntegerBitWidth();
+                            unsigned db = elTy->getIntegerBitWidth();
+                            ev = db > eb ? builder_.CreateSExt(ev, elTy)
+                                         : builder_.CreateTrunc(ev, elTy);
+                        }
+                        // §15.1: an element of NULLABLE-VALUE type (`[3]int?`)
+                        // occupies the tagged `{hasValue, T}` slot, so the
+                        // element is wrapped into it — the EXPLICIT-argument
+                        // arm's own conversion (#1382), which is also the one
+                        // the shared "materialize against this target type"
+                        // helper does NOT do (it stores the element
+                        // unconverted — #10215).
+                        builder_.CreateStore(
+                            coerceToNullableSlot(elTy, ev),
+                            builder_.CreateGEP(
+                                aty, aslot,
+                                {builder_.getInt32(0),
+                                 builder_.getInt32(static_cast<unsigned>(k))}));
+                    }
+                    ordered[j] = builder_.CreateLoad(aty, aslot);
+                } else {
+                    ordered[j] = materializeCollectionLiteralForArg(cl, formalTy);
+                    if (!ordered[j]) return false;  // unrecognised target — decline
+                }
                 // §22.5 *Evaluation timing* / §28.3: the materialized default
                 // is a FRESH owned production on the CALLER's side of the
                 // call, so a plain (borrowing) parameter leaves the caller
@@ -21334,8 +21413,8 @@ bool Emitter::fillOmittedParamDefaults(
                 // ownership (§22.3 / §28.8) and the callee discharges it, so
                 // no caller-side disposal; an INLINE-array target is a value
                 // type with no allocation to release (§15.1), so it has none
-                // either (and `materializeCollectionLiteralForArg` declines
-                // it, as it does for the explicit-argument arm).
+                // either (fix #10214 — it is materialized now, but as an
+                // aggregate, not as an owned heap object).
                 if (params[j].modifier != "owned" &&
                     formalTy->kind != sema::TypeRef::Kind::InlineArray &&
                     !disposeStack_.empty()) {

@@ -8601,9 +8601,10 @@ llvm::Value* Emitter::positionalParamDefaultValue(
         // fix #7046: a collection-literal default (`ys: Array<int> := [7, 8]`)
         // is materialized against the parameter's declared type, resolved
         // under the constructed type's own substitution (active on entry).
-        const bool defaultIsLit =
+        const auto* defaultLit =
             dynamic_cast<const ast::CollectionLiteralExpr*>(
-                fs.posParam->defaultValue.get()) != nullptr;
+                fs.posParam->defaultValue.get());
+        const bool defaultIsLit = defaultLit != nullptr;
         const sema::TypeRef* litFldTy =
             defaultIsLit ? recordMemberTypeResolved(&fs) : nullptr;
         llvm::Value* savedThisForArg = currentThis_;
@@ -8612,11 +8613,99 @@ llvm::Value* Emitter::positionalParamDefaultValue(
         auto posSemaTy = genericSubstSemaTy_;
         genericSubst_ = outerSubst;
         genericSubstSemaTy_ = outerSemaTy;
-        llvm::Value* defaultV =
-            defaultIsLit
-                ? lowerPositionalSlotLiteral(*fs.posParam->defaultValue, &fs,
-                                             litFldTy)
-                : lowerExpr(*fs.posParam->defaultValue);
+        llvm::Value* defaultV = nullptr;
+        if (!defaultIsLit) {
+            defaultV = lowerExpr(*fs.posParam->defaultValue);
+        } else if (litFldTy &&
+                   litFldTy->kind == sema::TypeRef::Kind::InlineArray &&
+                   !defaultLit->isDict) {
+            // fix #10214 (§15.4 / §22.5 / §15.1, v0.361): an INLINE-array
+            // target (`xs: [3]int`, a §15.1 VALUE type) is built IN PLACE —
+            // a `[N x T]` AGGREGATE, not a heap object — so the heap
+            // materializer declines it and this default was NEVER
+            // materialized: the slot kept its zero default, so the primary
+            // constructor produced a ZERO-FILLED array — the extent was right
+            // (a property of the type) and the CONTENT was zeros, a SILENT
+            // wrong value. Build the aggregate the way the EXPLICIT-
+            // argument arm of `buildOrderedArgs` builds it (#1382): element
+            // by element into a stack alloca, then load the aggregate BY
+            // VALUE. §15.4 makes the PARAMETER's declared type the literal's
+            // target type, and §22.5 *Evaluation timing* makes the default a
+            // FRESH materialization per construction. A value type has no
+            // allocation, so there is no disposal to register — which is why
+            // this arm does not go through `lowerPositionalSlotLiteral` (that
+            // helper registers a scope-end disposal for the heap case, and
+            // its two other callers are the EXPLICIT base-clause argument
+            // paths, which this fix does not touch).
+            auto* cl = defaultLit;
+            auto* aty = llvm::dyn_cast<llvm::ArrayType>(
+                lowerTypeRef(litFldTy));
+            // fix #4514 (§15.1 / §2.8.3 rule 3, v0.306): sema says the
+            // parameter IS an inline array, but `lowerTypeRef` answered
+            // something other than an `llvm::ArrayType` — which it does for
+            // exactly one shape, an extent that is neither an AST literal nor
+            // a folded `arraySizeValue >= 0`, where it returns the bare `i32`
+            // placeholder. Leave the slot alone (the caller keeps the
+            // zero default), as the helper's own decline does.
+            if (aty) {
+                llvm::AllocaInst* aslot = entryAlloca(aty);
+                // The aggregate is zeroed FIRST: §15.4 requires the literal
+                // to carry EXACTLY N elements ("The list must contain exactly
+                // N elements; mismatch is a compile error"), but sema checks
+                // that only at the local-declaration position, so a SHORTER
+                // literal can still reach here — its tail then holds the zero
+                // default, exactly as the explicit-argument arm's zeroed slot
+                // holds it (#1382).
+                builder_.CreateStore(
+                    llvm::ConstantAggregateZero::get(aty), aslot);
+                llvm::Type* elTy = aty->getElementType();
+                // The loop is bounded by the declared extent, so an OVER-long
+                // literal cannot write past the aggregate (the explicit-
+                // argument arm's own bound, #1382).
+                for (std::size_t k = 0;
+                     k < cl->elements.size() &&
+                     k < aty->getNumElements(); ++k) {
+                    if (!cl->elements[k]) continue;
+                    llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                    if (!ev) {
+                        // #1386: ICE — lowerExpr returned null for an
+                        // inline-array element of an omitted default; the
+                        // expression kind is not yet handled by codegen.
+                        ctx_.diagnostics().report(
+                            Severity::Error, cl->elements[k]->span.begin,
+                            "internal: lowerExpr returned null for "
+                            "inline-array element in an omitted default — "
+                            "#1386");
+                        continue;
+                    }
+                    if (ev->getType() != elTy &&
+                        ev->getType()->isIntegerTy() &&
+                        elTy->isIntegerTy()) {
+                        unsigned eb = ev->getType()->getIntegerBitWidth();
+                        unsigned db = elTy->getIntegerBitWidth();
+                        ev = db > eb ? builder_.CreateSExt(ev, elTy)
+                                     : builder_.CreateTrunc(ev, elTy);
+                    }
+                    // §15.1: an element of NULLABLE-VALUE type (`[3]int?`)
+                    // occupies the tagged `{hasValue, T}` slot, so the
+                    // element is wrapped into it — the EXPLICIT-argument
+                    // arm's own conversion (#1382), which is also the one the
+                    // shared "materialize against this target type" helper
+                    // does NOT do (it stores the element unconverted —
+                    // #10215).
+                    builder_.CreateStore(
+                        coerceToNullableSlot(elTy, ev),
+                        builder_.CreateGEP(
+                            aty, aslot,
+                            {builder_.getInt32(0),
+                             builder_.getInt32(static_cast<unsigned>(k))}));
+                }
+                defaultV = builder_.CreateLoad(aty, aslot);
+            }
+        } else {
+            defaultV = lowerPositionalSlotLiteral(*fs.posParam->defaultValue, &fs,
+                                                  litFldTy);
+        }
         genericSubst_ = std::move(posSubst);
         genericSubstSemaTy_ = std::move(posSemaTy);
         currentThis_ = savedThisForArg;
