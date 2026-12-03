@@ -777,6 +777,67 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
         // fix #9851: the store is inside the assignment's full expression.
         K8BoundaryHold k8Hold(*this, as->value.get());
+        // fix #10202 (§28.9 / §14.1 / §8.6, v0.361): the TYPE-PARAMETER source
+        // twin of the OBJECT-STRING STORAGE FIELD store (the #8214 row,
+        // `lowerObjectStringFieldStore`).
+        //
+        // THE DEFECT (issue #10202, MEASURED on r30-c1 with `bezelc
+        // --sanitize=address`, 200 iterations): `h.O := l[l.Count - 1]` inside
+        // `Grab<T>(h: OH, l: Array<T>)` took NO reference of the field's own.
+        // The #8214 store's gate reads the SOURCE's static type, and inside a
+        // generic body that is the FORMAL's own declared type (`T`) — never
+        // `string` — so the store fell through to the dynamic-box discipline
+        // (`lowerDynBoxFieldStore`), which retains only a BOX and leaves a
+        // runtime-managed value RAW. The `Array<T>`'s element slot released
+        // the string at the array's disposal (`bz$strElemRelease`) and the
+        // field still named it: a measured heap-use-after-free on the later
+        // read.
+        //
+        // §14.1 (v0.361): an instantiation of a generic declaration is the
+        // constructed member obtained by SUBSTITUTING the type arguments for
+        // its type parameters, and §3.6's rule 2 evaluates a derived type
+        // property per INSTANTIATION, after the substitution — so at
+        // `T = string` the element read IS a `string`, a runtime-managed value
+        // (§28.9: "`string` — pervasive … the type's lifetime is managed by
+        // the runtime without user involvement"), and a runtime-managed value
+        // stored into an `Object` slot takes a reference of its own. The
+        // ACTIVE monomorphization binding is what says `string` — the same
+        // substitution `isTypeParamBoundToString` reads for the TARGET-side
+        // twin (`isTypeParamStringFieldLvalue`, fix #4965).
+        //
+        // THE GATE, in two halves (the #8214 store keeps them together in
+        // `isObjectStringFieldLvalue`; the fix splits them, because the
+        // SOURCE half is the one it replaces):
+        //   * the SOURCE's static type is a bare type parameter the ACTIVE
+        //     substitution binds to `string`;
+        //   * the TARGET is an Object/interface-typed CLASS instance field /
+        //     auto-property — the same location set as the #8214 store, read
+        //     through the SAME shared helpers (`isClassFieldStorageLvalue`,
+        //     the one `isStringFieldLvalue` / `isTypeParamStringFieldLvalue`
+        //     use, plus the object-string storage membership
+        //     `isObjectStringStorageMember` / `collectObjectStringStorageFields`),
+        //     so the two stores cannot disagree about WHICH locations are
+        //     class field storage.
+        //
+        // A lambda, not a member, to keep LlvmBackend_impl.hpp (160 includers)
+        // untouched — the house pattern (see `fillOmittedParamDefaults`'s own
+        // `widenNullableArgPayload`).
+        auto typeParamStringObjectSlot =
+            [this](const ast::Expr* valueExpr, const ast::Expr& target) -> bool {
+            if (!valueExpr) return false;
+            // The SOURCE must be a bare type parameter the ACTIVE
+            // substitution binds to `string` (§14.1 / §3.6 rule 2).
+            if (!isTypeParamBoundToString(ctx_.exprType(*valueExpr)))
+                return false;
+            // The TARGET must be an Object/interface-typed CLASS instance
+            // field / auto-property (NOT a local / parameter / ref-out alias /
+            // static field, NOT a record field) — `isObjectStringFieldLvalue`'s
+            // own target classification, taken from the shared helpers so the
+            // two stores cannot drift apart.
+            if (!isClassFieldStorageLvalue(target)) return false;
+            sema::Symbol* sym = ctx_.exprSymbol(target);
+            return sym && isObjectStringStorageMember(sym);
+        };
         // fix #5017 (§5.1 "Nullable conversions", v0.307): the lifted
         // `S? → T?` conversion at an assignment into a nullable-VALUE slot.
         // `rhs` is a `{i8 hasValue; S}` struct and `slotTy` the `{i8; T}`
@@ -2209,6 +2270,28 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 else if (isTypeParamStringFieldLvalue(*as->target) &&
                          rhs->getType()->isPointerTy())
                     emitStringRetain(rhs);
+                // fix #10202 (§28.9 / §14.1 / §8.6, v0.361): the `??=` twin
+                // of the TYPE-PARAMETER source store — a source whose static
+                // type is a bare type parameter that the ACTIVE substitution
+                // binds to `string`, stored into a class Object/interface
+                // field. The slot is null here (the `??=` fires only when it
+                // is — §6.6), so there is no displaced value to release; the
+                // field still takes its own +1, or the array's element
+                // release frees the string under the field.
+                else if (rhs->getType()->isPointerTy() &&
+                         typeParamStringObjectSlot(as->value.get(),
+                                                   *as->target)) {
+                    bool producer = isPlusOneStringProducer(as->value.get());
+                    if (!producer) {
+                        if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(
+                                as->value.get())) {
+                            if (tt->op == "as" && tt->operand)
+                                producer =
+                                    isPlusOneStringProducer(tt->operand.get());
+                        }
+                    }
+                    if (!producer) emitStringRetain(rhs);
+                }
                 // narrow #8214 (§28.9 / §6.6 / §8.6, v0.355): the `??=` twin
                 // of lowerObjectStringFieldStore — a string-typed source
                 // stored into a class Object/interface field takes its own +1
@@ -2649,6 +2732,59 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // `Object`-typed value never reaches here. Mutually exclusive
                 // with the box arm above (a string source is not a boxable
                 // value type), so the order between them does not matter.
+                //
+                // fix #10202 (§28.9 / §14.1 / §8.6, v0.361): the
+                // TYPE-PARAMETER source twin of that store — a source whose
+                // STATIC TYPE is a bare type parameter that the ACTIVE
+                // substitution binds to `string`. Inside a generic body the
+                // source's static type is the FORMAL's declared type (`T`),
+                // so the store above's source test never fires at
+                // `T = string`: the field took NO reference of its own, the
+                // array's element release freed the string under it, and the
+                // later read was a heap-use-after-free (issue #10202). This
+                // arm gives the field the same independent +1 the
+                // concrete-string store gives it — a +1 producer's reference
+                // is TRANSFERRED, anything else is RETAINED.
+                //
+                // Placed IMMEDIATELY BEFORE that store, so the two can never
+                // both fire, and so the dynamic-box discipline below (which
+                // retains only a BOX and leaves a runtime-managed value RAW)
+                // is reached only when neither string store applies.
+                if (!handled &&
+                    typeParamStringObjectSlot(as->value.get(), *as->target) &&
+                    rhs->getType()->isPointerTy()) {
+                    bool producer = isPlusOneStringProducer(as->value.get());
+                    if (!producer) {
+                        if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(
+                                as->value.get())) {
+                            if (tt->op == "as" && tt->operand)
+                                producer =
+                                    isPlusOneStringProducer(tt->operand.get());
+                        }
+                    }
+                    if (!producer) emitStringRetain(rhs);
+                    // The DISPLACED value keeps the discipline the base's store
+                    // had (the dynamic-box / dynamic-fnval arms): a displaced
+                    // box is released under the run-time box test, a displaced
+                    // function value under the run-time fnval test, and a
+                    // displaced string or class instance is left alone (the
+                    // slot may hold a class instance, a box, a function value or
+                    // a string, and no runtime discriminator says which —
+                    // #8215 / #5059). The NEW value is a string here, so the
+                    // run-time box / fnval tests on it would not fire.
+                    sema::Symbol* dynSym = ctx_.exprSymbol(*as->target);
+                    const bool dynBox = isDynBoxStorageMember(dynSym);
+                    const bool dynFnval = isDynFnvalStorageMember(dynSym);
+                    llvm::Value* dynOld =
+                        (dynBox || dynFnval)
+                            ? builder_.CreateLoad(ptrTy(), addr, "slot.old")
+                            : nullptr;
+                    builder_.CreateStore(rhs, addr);
+                    if (dynBox) emitObjectSlotBoxOp(dynOld, /*retain=*/false);
+                    if (dynFnval)
+                        emitObjectSlotFnvalOp(dynOld, /*retain=*/false);
+                    handled = true;
+                }
                 if (!handled)
                     handled = lowerObjectStringFieldStore(*as->target, addr,
                                                           rhs, as->value.get());
