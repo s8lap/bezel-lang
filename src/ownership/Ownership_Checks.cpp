@@ -21,6 +21,8 @@
 #include "common/DisposalKind.hpp"     // #7406: isRuntimeManagedValue
 #include "common/OwnershipFacts.hpp"  // #1801: bare-type-parameter source set
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767
+#include "sema/SubstArgs.hpp"  // fix #10181: instantiation substitution
+#include <unordered_map>
 #include "common/PatternAResultCollection.hpp"  // fix #3638: the both-sides
                                                 // §30.5 Pattern A
                                                 // intrinsic-collection result
@@ -27722,10 +27724,28 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
     // Positional records (§9.1): argument i binds to positional field i.
     const std::vector<const sema::Symbol*> fields =
         sema::recordPositionalFieldSymbols(ts);
+    // fix #10181 (§9.7, §3.6 rule 2, v0.361): a field is classified "by the
+    // type its declaration gives it, after substitution at the instantiation".
+    // For a generic record the declared field type is the bare parameter `T`,
+    // which is never borrow-carrying, so `new R<Array<int>>([500, 7])` was
+    // admitted where the non-generic twin is refused. Substitute the
+    // construction site's type arguments first. A parameter bound to another
+    // type parameter (inside a generic body, #5649) substitutes to itself and
+    // keeps today's behaviour.
+    std::unordered_map<std::string_view, sema::TypeRef*> instSubst;
+    if (!rt->genericArgs.empty() &&
+        rt->genericArgs.size() == ts->genericParams.size()) {
+        for (std::size_t gi = 0; gi < ts->genericParams.size(); ++gi)
+            if (ts->genericParams[gi] && rt->genericArgs[gi])
+                instSubst[ts->genericParams[gi]->name] = rt->genericArgs[gi];
+    }
     for (std::size_t i = 0; i < ne.args.size() && i < fields.size(); ++i) {
         const sema::Symbol* f = fields[i];
         const sema::TypeRef* ft = sema::storageComponentType(f, ctx_);
         if (!ft) continue;
+        if (!instSubst.empty())
+            ft = sema::substituteGenericArgs(
+                const_cast<sema::TypeRef*>(ft), {ctx_, instSubst});
         if (!fieldTypeIsBorrowCarrying(ft)) continue;
         const ast::Expr* arg = ne.args[i].value.get();
         if (!arg || !exprIsTemporary(*arg)) continue;
