@@ -104,9 +104,22 @@ end C;
 // rejected with the #1386 internal error; the arm declines them, so they are
 // still a compile-time rejection with a real location, never a run.
 //
+// (fix #10224 moved the FIRST of these — the wrong-length literal — out of
+// this group: sema now rejects it with §15.4's own located arity diagnostic,
+// so it never reaches codegen at all. The two nullable-element rows below
+// still decline with the #1386 backstop.)
+//
 // Wrong-length literal: sema has no length check for a FIELD initializer (a
 // local `var a: [2]int := [1,2,3]` gets §15.4's located error), so an
 // over-long literal used to write past the slot (ASan stack-buffer-overflow).
+//
+// BEHAVIOUR FLIP (fix #10224, §15.4, v0.361): the arity rule moved into
+// `checkCollectionLiteralElementAssignability` — the ONE funnel every
+// collection-literal position runs — so the FIELD INITIALIZER position now
+// gets §15.4's own located rejection instead of reaching codegen and hitting
+// the #1386 backstop. The program is still rejected and still never a run;
+// the diagnostic now NAMES THE RULE rather than an internal codegen marker,
+// so this row's expectation moves from "#1386" to §15.4's arity text.
 BEZEL_TEST(codegen_record_field_inline_array_default_init_4096, wrong_length_literal_declined_not_ub) {
     auto r = runAot(R"(module M;
 record R(x: int)
@@ -122,7 +135,9 @@ class C
 end C;
 )");
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "#1386"));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "inline-array initializer has 5 element(s) but the type requires "
+           "exactly 2"));
 }
 
 // Nullable-value elements need `{hasValue, T}` wrapping the arm does not do

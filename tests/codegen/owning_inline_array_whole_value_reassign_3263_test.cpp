@@ -61,6 +61,7 @@
 #include "support/Diagnostic.hpp"
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "support/codegen_support.hpp"
 #include "native_test_harness.hpp"
@@ -173,34 +174,39 @@ BEZEL_TEST(owning_inline_array_whole_value_reassign_3263,
     BEZEL_EXPECT_EQ(run(src), 0);
 }
 
-// §28.7 v0.260: a literal RHS whose element arity < N. Pre-fix: slots
-// N-1..arity were disposed by the pass and then never re-stored, leaving
-// the LHS alloca with stale (disposed) pointers and a length-N shape that
-// is not the literal's. Post-fix: trailing slots are first evaluated as
-// null (no element expression to evaluate), then the pass runs, then the
-// single temporary is stored — the trailing nulls are stored as nulls,
-// the LHS's "new value" is a partially-populated array.
+// BEHAVIOUR FLIP (fix #10224, §15.1/§15.4, v0.361): a literal RHS whose
+// element arity is LESS than N is a COMPILE ERROR. §15.1 *Initialization*:
+// "The list must contain exactly N elements; mismatch is a compile error."
+// §15.4's target list names the nullable owning form explicitly — "Inline
+// arrays `[N]T`, `[N]T?`, `[N owned]T`, `[N owned]T?` (the literal must have
+// exactly N elements; …)" — so the nullable-element form has NO shorter-
+// literal carve-out.
+//
+// Before that fix the rule was enforced ONLY at the local-declaration
+// position, so the shorter literal reached codegen HERE and the row pinned
+// the codegen handling (the trailing slots evaluated as null). The sema
+// rejection removes the shape outright, so this row's expectation moves from
+// "runs with the trailing slots null" to "rejected at compile time with
+// §15.4's arity diagnostic".
+//
+// #3263's OWN ordering fix (D1: the literal's elements are evaluated into
+// temporaries FIRST, then the disposal pass runs, then the temporaries are
+// stored) stays pinned by the EQUAL-arity rows above and below — this was
+// the only shorter-arity shape in the file, and after #10224 it cannot
+// reach codegen at all.
 BEZEL_TEST(owning_inline_array_whole_value_reassign_3263,
-           literal_rhs_shorter_arity_trailing_slots_handled_spec_28_7) {
-    // a := [new Cell()]: element 0 evaluates, pass disposes both old slots,
-    // then the single new Cell is stored in slot 0 (slot 1 is never
-    // touched). The nullable form `[N owned]Cell?` accepts the shorter
-    // literal (each missing slot is null).
-    // Final Cell.n: 2 (start) + 1 (new) - 2 (pass) - 1 (using-var) = 0.
-    std::string src = progWithCellBody(
-        std::string("do ") +
-        "  var a: [2 owned]Cell? := [new Cell(), new Cell()]; " +
-        "  if Cell.n <> 2 then return 101; end; " +
-        "  a := [new Cell()]; " +
-        "  if Cell.n <> 1 then return 102; end; " +
-        "  do " +
-        "    using var c := move a[0]; " +
-        "    if Cell.n <> 1 then return 103; end; " +
-        "  end; " +
-        "  if Cell.n <> 0 then return 104; end; " +
-        "end; " +
-        "return Cell.n; ");
-    BEZEL_EXPECT_EQ(run(src), 0);
+           literal_rhs_shorter_arity_rejected_spec_15_1_15_4) {
+    auto r = runAot(
+        std::string(kCellHdr) +
+        "class C public static method Main(): int "
+        "  var a: [2 owned]Cell? := [new Cell(), new Cell()]; "
+        "  a := [new Cell()]; "
+        "  return 0; "
+        " end Main; end C;");
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "inline-array initializer has 1 element(s) but the type requires "
+           "exactly 2"));
 }
 
 // ===========================================================================

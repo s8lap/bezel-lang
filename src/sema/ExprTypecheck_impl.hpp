@@ -1768,6 +1768,17 @@ private:
     // `freeTypeParamNames` (narrow #4915): at a generic call's argument, the
     // callee's own unsubstituted method type parameters, forwarded to each
     // element's `checkAssignable` exactly as the argument-level check does.
+    //
+    // fix #10224 (§15.4, v0.361): this funnel is ALSO where §15.4's
+    // INLINE-ARRAY ARITY rule now lives — "The list must contain exactly N
+    // elements; mismatch is a compile error" — for a target of the form
+    // `[N]T` whose extent is folded. The rule used to sit only in the
+    // local-declaration arm of `visitStmt` (the position #950 fixed), so
+    // every other position that binds a collection literal to an inline-array
+    // target (call-argument, default-parameter-value, return, field/property
+    // initializer, assignment, constructor-argument) admitted a mismatched
+    // literal. Deciding it here makes the rule uniform, because every one of
+    // those positions already runs this function.
     void checkCollectionLiteralElementAssignability(
         const ast::CollectionLiteralExpr& cl, TypeRef* target,
         const std::unordered_set<std::string_view>* freeTypeParamNames =

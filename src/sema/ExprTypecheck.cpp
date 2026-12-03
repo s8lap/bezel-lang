@@ -29421,6 +29421,44 @@ void ExprTC::checkCollectionLiteralElementAssignability(
     const ast::CollectionLiteralExpr& cl, TypeRef* target,
     const std::unordered_set<std::string_view>* freeTypeParamNames) {
     if (!target) return;
+    // §15.4 (v0.361), verbatim: "The list must contain exactly N elements;
+    // mismatch is a compile error." An INLINE-ARRAY target (`[N]T`) has a
+    // FIXED extent, so a sequence literal bound to it must carry exactly N
+    // elements: too FEW leaves the tail slots undefined (a garbage read),
+    // too MANY writes past the aggregate at codegen.
+    //
+    // fix #10224 (§15.4, v0.361): the rule used to sit ONLY in the
+    // local-declaration arm of `visitStmt` — the one position #950 fixed —
+    // so every OTHER position that binds a collection literal to an
+    // inline-array target (the call-argument, the default-parameter-value,
+    // the return, the field/property initializer, the assignment and the
+    // constructor-argument positions) admitted a mismatched literal, and the
+    // program compiled and ran. The check now lives in the ONE funnel every
+    // one of those positions already runs, so the rule is decided once and
+    // applies uniformly — the same place #4351 put §15.1's borrow-only
+    // contract. The local-declaration arm's own copy is GONE (it reported
+    // the same text at the same place, and keeping both would double-report
+    // there).
+    //
+    // SCOPE: the extent must be FOLDED (`arraySizeValue >= 0`) — an inline
+    // array whose size is not a compile-time constant (`[N]int` with a
+    // generic `N`) has no known extent to compare against, and §15.4's
+    // sentence cannot be decided there. The DICT form is not the sequence
+    // form an inline array takes (the §15.4 admissibility gate rejects it
+    // separately, with its own diagnostic), so it is skipped here too.
+    if (target->kind == TypeRef::Kind::InlineArray &&
+        target->arraySizeValue >= 0 && !cl.isDict) {
+        const long long n = target->arraySizeValue;
+        const long long got = static_cast<long long>(cl.elements.size());
+        if (got != n) {
+            ctx_.diagnostics().report(
+                Severity::Error, cl.span.begin,
+                "inline-array initializer has " + std::to_string(got) +
+                " element(s) but the " "type requires exactly " +
+                std::to_string(n) + " (`[" + std::to_string(n) +
+                "]…`) (§15.4)");
+        }
+    }
     auto checkOne = [&](const ast::Expr* el, TypeRef* elemTarget,
                         const char* position) {
         if (!el || !elemTarget) return;
@@ -31835,30 +31873,16 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                 // N elements; mismatch is a compile error" (§15.4). Too few left
                 // uninitialized slots (garbage reads); too many overran the slot
                 // storage at codegen (SIGSEGV). Both compiled silently before
-                // this gate. Checked once N is folded (>= 0).
-                if (ld->initializer && lsym->declType &&
-                    lsym->declType->kind == TypeRef::Kind::InlineArray &&
-                    lsym->declType->arraySizeValue >= 0) {
-                    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
-                            ld->initializer.get())) {
-                        if (!cl->isDict) {
-                            long long n = lsym->declType->arraySizeValue;
-                            long long got =
-                                static_cast<long long>(cl->elements.size());
-                            if (got != n) {
-                                ctx_.diagnostics().report(
-                                    Severity::Error,
-                                    ld->initializer->span.begin,
-                                    "inline-array initializer has " +
-                                    std::to_string(got) + " element(s) but the "
-                                    "type requires exactly " +
-                                    std::to_string(n) +
-                                    " (`[" + std::to_string(n) +
-                                    "]…`) (§15.4)");
-                            }
-                        }
-                    }
-                }
+                // this gate.
+                //
+                // fix #10224 (§15.4, v0.361): the rule now lives in the ONE
+                // funnel every collection-literal position runs —
+                // `checkCollectionLiteralElementAssignability` — so it applies
+                // here AND at the call-argument, default-parameter-value,
+                // return, field/property initializer, assignment and
+                // constructor-argument positions alike. This arm's own copy is
+                // GONE: it reported the same text at the same place, and
+                // keeping both would double-report at this position.
                 // per §15.4 (#1866): a collection literal whose declared target
                 // is a collection INTERFACE (`IEnumerable<T>`/`IList<T>`/
                 // `ICollection<T>`/`IReadOnly*`/`ISet`/`IDictionary`/…) is not
