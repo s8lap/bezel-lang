@@ -21516,7 +21516,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // fix #10186 (spec §5.1, §8.6, §14.5, stdlib §2.2, v0.361): the
         // ORDER of two operands converted to the explicit interface T.
         //
-        // stdlib §2.2: "Ordering throughout is `T`'s `CompareTo` (§2.8)", and
+        // the stdlib's Min/Max/Clamp rule: "Ordering throughout is `T`'s `CompareTo` (§2.8)", and
         // `T` here is the INTERFACE the call is typed at — so the comparison
         // is the interface's own `CompareTo`, dispatched through the §13
         // itable of the operand's OBJECT: the box's `itmap$box$C` for a value
