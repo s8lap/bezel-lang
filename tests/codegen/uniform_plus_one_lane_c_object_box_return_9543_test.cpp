@@ -415,3 +415,969 @@ BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
            set_obj_fresh_function_value_is_released_with_the_container_spec_28_9_v0_360) {
     BEZEL_EXPECT_EQ(runOut(k_set_obj_fresh_function_value_is_released_with_the_container), "19900\n");
 }
+
+// S08 asymmetric arm: the `Array<Object>` INDEXER SET (`lowerCollectionIndexerSet`, a separate arm from Add) stores a BORROWED function value boxed at Object into an occupied slot. The slot must take its own reference. RED on base: heap-use-after-free.
+static const char* k_arr_obj_indexer_set_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Array<Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Array<Object>, k: int)
+    var h := new H(k);
+    s.Add(0);
+    s[0] := h.cb;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Array<Object> := new Array<Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           arr_obj_indexer_set_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_arr_obj_indexer_set_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S08 asymmetric arm: the `Array<Object>` indexer set stores a FRESH lambda boxed at Object; the container's teardown must release it. RED on base: LeakSanitizer (800 allocations over 200 iterations).
+static const char* k_arr_obj_indexer_set_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Array<Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Array<Object>, k: int)
+    s.Add(0);
+    s[0] := lambda() => k;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Array<Object> := new Array<Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           arr_obj_indexer_set_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_arr_obj_indexer_set_fresh_function_value_is_released_with_the_container), "19900\n");
+}
+
+// S08 give-back: an `Array<Object>` slot holding a function value is overwritten (`s[0] := other`); the slot must release the DISPLACED lambda. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_arr_obj_indexer_overwrite_releases_the_displaced_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Array<Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Array<Object>, k: int)
+    s.Add(lambda() => k);
+    s[0] := lambda() => k + 1;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Array<Object> := new Array<Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           arr_obj_indexer_overwrite_releases_the_displaced_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_arr_obj_indexer_overwrite_releases_the_displaced_function_value), "20100\n");
+}
+
+// S08 give-back: `Array<Object>.RemoveAt` must release the removed slot's function value; the survivor is released with the container. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_arr_obj_remove_at_releases_the_removed_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Array<Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Array<Object>, k: int)
+    s.Add(lambda() => k);
+    s.Add(lambda() => k + 1);
+    s.RemoveAt(0);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Array<Object> := new Array<Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           arr_obj_remove_at_releases_the_removed_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_arr_obj_remove_at_releases_the_removed_function_value), "20100\n");
+}
+
+// S08 give-back: `Array<Object>.Clear` must release every stored function value. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_arr_obj_clear_releases_every_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Array<Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Array<Object>, k: int)
+    s.Add(lambda() => k);
+    s.Clear();
+    s.Add(lambda() => k);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Array<Object> := new Array<Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           arr_obj_clear_releases_every_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_arr_obj_clear_releases_every_function_value), "19900\n");
+}
+
+// S13 asymmetric arm: `Dictionary<int, Object>.Add` (the census row used the indexer set) stores a BORROWED function value boxed at Object. The dictionary must take its own reference. RED on base: heap-use-after-free.
+static const char* k_dict_obj_add_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<int, Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Dictionary<int, Object>, k: int)
+    var h := new H(k);
+    s.Add(0, h.cb);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<int, Object> := new Dictionary<int, Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_obj_add_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_obj_add_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S13 asymmetric arm: `Dictionary<int, Object>.Add` stores a FRESH lambda boxed at Object; the container's teardown must release it. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_dict_obj_add_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<int, Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Dictionary<int, Object>, k: int)
+    s.Add(0, lambda() => k);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<int, Object> := new Dictionary<int, Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_obj_add_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_obj_add_fresh_function_value_is_released_with_the_container), "19900\n");
+}
+
+// S13 asymmetric arm: `Dictionary<int, Object>.TryAdd` stores a BORROWED function value boxed at Object. RED on base: heap-use-after-free.
+static const char* k_dict_obj_try_add_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<int, Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Dictionary<int, Object>, k: int)
+    var h := new H(k);
+    if s.TryAdd(0, h.cb) then end if;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<int, Object> := new Dictionary<int, Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_obj_try_add_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_obj_try_add_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S13 asymmetric arm: `Dictionary<int, Object>.TryAdd` stores a FRESH lambda boxed at Object. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_dict_obj_try_add_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<int, Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Dictionary<int, Object>, k: int)
+    if s.TryAdd(0, lambda() => k) then end if;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<int, Object> := new Dictionary<int, Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_obj_try_add_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_obj_try_add_fresh_function_value_is_released_with_the_container), "19900\n");
+}
+
+// S13 give-back: `Dictionary<int, Object>` indexer set over an occupied key must release the DISPLACED function value boxed at Object. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_dict_obj_indexer_overwrite_releases_the_displaced_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<int, Object>): int
+    return (s[0] as Fn)!();
+  end Read;
+  static method Fill(s: Dictionary<int, Object>, k: int)
+    s.Add(0, lambda() => k);
+    s[0] := lambda() => k + 1;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<int, Object> := new Dictionary<int, Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_obj_indexer_overwrite_releases_the_displaced_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_obj_indexer_overwrite_releases_the_displaced_function_value), "20100\n");
+}
+
+// S13 give-back: `Dictionary<int, Object>.Remove` must release the removed value's function value boxed at Object. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_dict_obj_remove_releases_the_removed_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<int, Object>): int
+    return (s[1] as Fn)!();
+  end Read;
+  static method Fill(s: Dictionary<int, Object>, k: int)
+    s.Add(0, lambda() => k);
+    s.Add(1, lambda() => k + 1);
+    if s.Remove(0) then end if;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<int, Object> := new Dictionary<int, Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_obj_remove_releases_the_removed_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_obj_remove_releases_the_removed_function_value), "20100\n");
+}
+
+// S12 asymmetric arm: the `Dictionary<Object, int>` INDEXER SET with a BORROWED function value as the KEY (boxed at Object, §3.1). The dictionary must take its own reference to the key. RED on base: heap-use-after-free.
+static const char* k_dict_objkey_indexer_set_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<Object, int>): int
+    var t := 0;
+    for var e in s do t := t + (e.Key as Fn)!(); end for;
+    return t;
+  end Read;
+  static method Fill(s: Dictionary<Object, int>, k: int)
+    var h := new H(k);
+    s[h.cb] := 0;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<Object, int> := new Dictionary<Object, int>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_objkey_indexer_set_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_objkey_indexer_set_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S12 asymmetric arm: the `Dictionary<Object, int>` indexer set with a FRESH lambda as the KEY; teardown must release it. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_dict_objkey_indexer_set_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<Object, int>): int
+    var t := 0;
+    for var e in s do t := t + (e.Key as Fn)!(); end for;
+    return t;
+  end Read;
+  static method Fill(s: Dictionary<Object, int>, k: int)
+    s[lambda() => k] := 0;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<Object, int> := new Dictionary<Object, int>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_objkey_indexer_set_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_objkey_indexer_set_fresh_function_value_is_released_with_the_container), "19900\n");
+}
+
+// S12 asymmetric arm: `Dictionary<Object, int>.TryAdd` with a BORROWED function value as the KEY. RED on base: heap-use-after-free.
+static const char* k_dict_objkey_try_add_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<Object, int>): int
+    var t := 0;
+    for var e in s do t := t + (e.Key as Fn)!(); end for;
+    return t;
+  end Read;
+  static method Fill(s: Dictionary<Object, int>, k: int)
+    var h := new H(k);
+    if s.TryAdd(h.cb, 0) then end if;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<Object, int> := new Dictionary<Object, int>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_objkey_try_add_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_objkey_try_add_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S12 asymmetric arm: `Dictionary<Object, int>.TryAdd` with a FRESH lambda as the KEY. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_dict_objkey_try_add_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<Object, int>): int
+    var t := 0;
+    for var e in s do t := t + (e.Key as Fn)!(); end for;
+    return t;
+  end Read;
+  static method Fill(s: Dictionary<Object, int>, k: int)
+    if s.TryAdd(lambda() => k, 0) then end if;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<Object, int> := new Dictionary<Object, int>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_objkey_try_add_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_objkey_try_add_fresh_function_value_is_released_with_the_container), "19900\n");
+}
+
+// S12 give-back: `Dictionary<Object, int>.Remove` must release the removed KEY's function value (boxed at Object); the survivor is released with the container. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_dict_objkey_remove_releases_the_removed_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Dictionary<Object, int>): int
+    var t := 0;
+    for var e in s do t := t + (e.Key as Fn)!(); end for;
+    return t;
+  end Read;
+  static method Fill(s: Dictionary<Object, int>, k: int)
+    var a: Fn := lambda() => k;
+    s.Add(a, 0);
+    s.Add(lambda() => k + 1, 1);
+    if s.Remove(a) then end if;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Dictionary<Object, int> := new Dictionary<Object, int>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_objkey_remove_releases_the_removed_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_objkey_remove_releases_the_removed_function_value), "20100\n");
+}
+
+// S15 asymmetric arm: `Set<Object>.TryAdd` stores a BORROWED function value boxed at Object. RED on base: heap-use-after-free.
+static const char* k_set_obj_try_add_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Set<Object>): int
+    var t := 0;
+    for var e in s do t := t + (e as Fn)!(); end for;
+    return t;
+  end Read;
+  static method Fill(s: Set<Object>, k: int)
+    var h := new H(k);
+    if s.TryAdd(h.cb) then end if;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Set<Object> := new Set<Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           set_obj_try_add_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_set_obj_try_add_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S15 asymmetric arm: `Set<Object>.TryAdd` stores a FRESH lambda boxed at Object. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_set_obj_try_add_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Set<Object>): int
+    var t := 0;
+    for var e in s do t := t + (e as Fn)!(); end for;
+    return t;
+  end Read;
+  static method Fill(s: Set<Object>, k: int)
+    if s.TryAdd(lambda() => k) then end if;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Set<Object> := new Set<Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           set_obj_try_add_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_set_obj_try_add_fresh_function_value_is_released_with_the_container), "19900\n");
+}
+
+// S15 give-back: `Set<Object>.Remove` must release the removed element's function value (boxed at Object); the survivor is released with the container. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_set_obj_remove_releases_the_removed_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Set<Object>): int
+    var t := 0;
+    for var e in s do t := t + (e as Fn)!(); end for;
+    return t;
+  end Read;
+  static method Fill(s: Set<Object>, k: int)
+    var a: Fn := lambda() => k;
+    s.Add(a);
+    s.Add(lambda() => k + 1);
+    if s.Remove(a) then end if;
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Set<Object> := new Set<Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           set_obj_remove_releases_the_removed_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_set_obj_remove_releases_the_removed_function_value), "20100\n");
+}
+
+// S15 give-back: `Set<Object>.Clear` must release every stored element's function value. RED on base: LeakSanitizer (1000 allocations over 200 iterations).
+static const char* k_set_obj_clear_releases_every_function_value = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Read(s: Set<Object>): int
+    var t := 0;
+    for var e in s do t := t + (e as Fn)!(); end for;
+    return t;
+  end Read;
+  static method Fill(s: Set<Object>, k: int)
+    s.Add(lambda() => k);
+    s.Clear();
+    s.Add(lambda() => k);
+  end Fill;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s: Set<Object> := new Set<Object>();
+      Program.Fill(s, i);
+      t := t + Program.Read(s);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           set_obj_clear_releases_every_function_value_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_set_obj_clear_releases_every_function_value), "19900\n");
+}
+
+// S15 asymmetric arm: a `Set<Object>` literal `[v]` returned from a method (`materializeHeapSetLiteral`, a separate insert arm from Add/TryAdd) stores a BORROWED function value (the field of a holder `h` that dies at the end of `Make`). The container must take its own reference. RED on base: heap-use-after-free.
+static const char* k_set_obj_literal_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Make(k: int): owned Set<Object>
+    var h := new H(k);
+    return [h.cb];
+  end Make;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s := Program.Make(i);
+      for var e in s do t := t + (e as Fn)!(); end for;
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           set_obj_literal_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_set_obj_literal_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S15 asymmetric arm: a `Set<Object>` literal `[v]` returned from a method (`materializeHeapSetLiteral`, a separate insert arm from Add/TryAdd) stores a FRESH lambda (a +1 temporary). The container's teardown must release it. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_set_obj_literal_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Make(k: int): owned Set<Object>
+    return [lambda() => k];
+  end Make;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s := Program.Make(i);
+      for var e in s do t := t + (e as Fn)!(); end for;
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           set_obj_literal_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_set_obj_literal_fresh_function_value_is_released_with_the_container), "19900\n");
+}
+
+// S08 asymmetric arm: a `Array<Object>` literal `[v]` returned from a method (`materializeHeapCollectionLiteral`, a separate insert arm from Add) stores a BORROWED function value (the field of a holder `h` that dies at the end of `Make`). The container must take its own reference. RED on base: heap-use-after-free.
+static const char* k_arr_obj_literal_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Make(k: int): owned Array<Object>
+    var h := new H(k);
+    return [h.cb];
+  end Make;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s := Program.Make(i);
+      t := t + (s[0] as Fn)!();
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           arr_obj_literal_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_arr_obj_literal_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S08 asymmetric arm: a `Array<Object>` literal `[v]` returned from a method (`materializeHeapCollectionLiteral`, a separate insert arm from Add) stores a FRESH lambda (a +1 temporary). The container's teardown must release it. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_arr_obj_literal_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Make(k: int): owned Array<Object>
+    return [lambda() => k];
+  end Make;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s := Program.Make(i);
+      t := t + (s[0] as Fn)!();
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           arr_obj_literal_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_arr_obj_literal_fresh_function_value_is_released_with_the_container), "19900\n");
+}
+
+// S13 asymmetric arm: a `Dictionary<int, Object>` literal `[0: v]` returned from a method (`materializeHeapDictLiteral`) stores a BORROWED function value (the field of a holder `h` that dies at the end of `Make`). The container must take its own reference. RED on base: heap-use-after-free.
+static const char* k_dict_obj_literal_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Make(k: int): owned Dictionary<int, Object>
+    var h := new H(k);
+    return [0: h.cb];
+  end Make;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s := Program.Make(i);
+      t := t + (s[0] as Fn)!();
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_obj_literal_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_obj_literal_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S13 asymmetric arm: a `Dictionary<int, Object>` literal `[0: v]` returned from a method (`materializeHeapDictLiteral`) stores a FRESH lambda (a +1 temporary). The container's teardown must release it. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_dict_obj_literal_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Make(k: int): owned Dictionary<int, Object>
+    return [0: lambda() => k];
+  end Make;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s := Program.Make(i);
+      t := t + (s[0] as Fn)!();
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_obj_literal_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_obj_literal_fresh_function_value_is_released_with_the_container), "19900\n");
+}
+
+// S12 asymmetric arm: a `Dictionary<Object, int>` literal `[v: 0]` returned from a method, the function value is the KEY (`materializeHeapDictLiteral`) stores a BORROWED function value (the field of a holder `h` that dies at the end of `Make`). The container must take its own reference. RED on base: heap-use-after-free.
+static const char* k_dict_objkey_literal_borrowed_function_value_stays_callable_after_its_holder_dies = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Make(k: int): owned Dictionary<Object, int>
+    var h := new H(k);
+    return [h.cb: 0];
+  end Make;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s := Program.Make(i);
+      for var e in s do t := t + (e.Key as Fn)!(); end for;
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_objkey_literal_borrowed_function_value_stays_callable_after_its_holder_dies_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_objkey_literal_borrowed_function_value_stays_callable_after_its_holder_dies), "20100\n");
+}
+
+// S12 asymmetric arm: a `Dictionary<Object, int>` literal `[v: 0]` returned from a method, the function value is the KEY (`materializeHeapDictLiteral`) stores a FRESH lambda (a +1 temporary). The container's teardown must release it. RED on base: LeakSanitizer (600 allocations over 200 iterations).
+static const char* k_dict_objkey_literal_fresh_function_value_is_released_with_the_container = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class H
+  public cb: Fn;
+  public constructor(k: int) this.cb := lambda() => k + 1; end constructor;
+end H;
+public class Program
+  static method Make(k: int): owned Dictionary<Object, int>
+    return [lambda() => k: 0];
+  end Make;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var s := Program.Make(i);
+      for var e in s do t := t + (e.Key as Fn)!(); end for;
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_c_object_box_return_9543,
+           dict_objkey_literal_fresh_function_value_is_released_with_the_container_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_dict_objkey_literal_fresh_function_value_is_released_with_the_container), "19900\n");
+}
