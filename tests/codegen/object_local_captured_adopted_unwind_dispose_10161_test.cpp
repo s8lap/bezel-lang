@@ -51,6 +51,15 @@
 // the exact stdout (the destructor count and the accumulated count) and that
 // neither an AddressSanitizer report nor a leak was seen. Every row is RED
 // on r30-c1 (destructor count 0, 3200 B leaked) and GREEN with the fix.
+//
+// fix #10161 fix-forward (§27.5 / §28.9, v0.361): the exclusion is KEPT for a
+// captured local whose capture CELL may hold a §8.6 box or a `string` — the
+// §27.5 env destructor owns that value's release, so the enclosing scope must
+// not discharge the slot as well (row 6 below is that shape: RED on the #10161
+// commit with the runtime's §28.9 over-release check, GREEN with the
+// fix-forward). Rows 1-5 — the closure READS the captured local, so the cell
+// holds the adopted instance, which the env destructor leaves alone — are
+// unchanged.
 
 #include <iostream>
 #include <string>
@@ -155,6 +164,52 @@ JitResult runCapturedAdoptedUnwind(const std::string& init) {
         "  end Main;\nend Program;\n");
 }
 
+// fix #10161 fix-forward (§27.5 / §28.9, v0.361): the CLOSURE-WRITE shape —
+// the closure puts a §8.6 box into the CAPTURED local, so the capture cell's
+// content is a runtime-managed value whose release belongs to the §27.5 env
+// destructor (the envdtor releases the cell's content when the run-time value
+// IS a box — #10120's discriminated release). The enclosing scope must not
+// discharge that slot as well: one owner per value.
+//
+// MEASURED on the fix-forward's PARENT commit (the #10161 commit): the program
+// ABORTS — "bezel: fatal: refcount over-release (box) — two releases for one
+// reference; terminating per §28.9" (exit 134) — while the lane's BASE runs it
+// clean (exit 0, the destructor count 200, the accumulated count 19900). With
+// the fix-forward the program runs clean again: the destructor count 200 (the
+// adopted instance disposed by the §28.7 drop-on-overwrite that displaced it)
+// and the accumulated count 19900.
+JitResult runClosureWritesBox() {
+    return runAotChecked(
+        "module P10161CW;\nimport System;\n"
+        "public class Foo\n"
+        "  public V: int;\n"
+        "  public static D: int := 0;\n"
+        "  public constructor(v: int) V := v; end constructor;\n"
+        "  destructor\n"
+        "    Foo.D := Foo.D + 1;\n"
+        "  end destructor;\n"
+        "end Foo;\n"
+        "public class Program\n"
+        "  public static method Work(k: int): int\n"
+        "    var o: Object? := 3;\n"
+        "    o := new Foo(k);\n"
+        "    o := 4;\n"
+        "    var f := lambda() => do o := 5; end;\n"
+        "    f();\n"
+        "    return k;\n"
+        "  end Work;\n"
+        "  public static method Main(): int\n"
+        "    var n := 0;\n"
+        "    for var k in 0..<200 do\n"
+        "      n := n + Work(k);\n"
+        "    end for;\n"
+        "    Console.WriteLine(Foo.D);\n"
+        "    Console.WriteLine(n);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+}
+
 }  // namespace
 
 // 1. the `null` initializer — the issue's literal repro.
@@ -162,7 +217,6 @@ BEZEL_TEST(object_local_captured_adopted_unwind_dispose_10161,
            null_initialized_captured_object_local_adopted_instance_disposed_on_unwind) {
     expectClean(runCapturedAdoptedUnwind("null"), "200\n200\n");
 }
-
 // 2. a §8.6 box (`3`) initializer.
 BEZEL_TEST(object_local_captured_adopted_unwind_dispose_10161,
            box_initialized_captured_object_local_adopted_instance_disposed_on_unwind) {
@@ -185,4 +239,14 @@ BEZEL_TEST(object_local_captured_adopted_unwind_dispose_10161,
 BEZEL_TEST(object_local_captured_adopted_unwind_dispose_10161,
            string_initialized_captured_object_local_adopted_instance_disposed_on_unwind) {
     expectClean(runCapturedAdoptedUnwind("\"s\""), "200\n200\n");
+}
+
+// 6. fix #10161 fix-forward (§27.5 / §28.9, v0.361): the CLOSURE-WRITE shape —
+// the closure puts a §8.6 box into the captured local, so the capture cell's
+// content is released by the §27.5 env destructor. RED on the #10161 commit
+// (the program ABORTS with the runtime's §28.9 over-release check), GREEN on
+// the base and with the fix-forward.
+BEZEL_TEST(object_local_captured_adopted_unwind_dispose_10161,
+           closure_written_captured_object_local_cell_box_released_once) {
+    expectClean(runClosureWritesBox(), "200\n19900\n");
 }

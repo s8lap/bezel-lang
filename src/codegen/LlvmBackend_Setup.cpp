@@ -30914,7 +30914,11 @@ void Emitter::collectUnwindIneligible(
         auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
         return loc ? static_cast<const void*>(loc->decl) : nullptr;
     };
-    w.onLocalStore = [this, localDeclOf](const ast::AssignmentStmt& as) {
+    // fix #10161 fix-forward (§27.5 / §28.3 / §28.9, v0.361): the locals whose
+    // slot receives a RUNTIME-MANAGED value (§8.6 box / `string`) from some
+    // store. Collected here so the capture-cell rule below can ask about it.
+    std::unordered_set<const void*> boxStoreLocals;
+    w.onLocalStore = [this, localDeclOf, &boxStoreLocals](const ast::AssignmentStmt& as) {
         const void* d = localDeclOf(as.target.get());
         if (!d) return;
         if (as.op == ":=" && as.rhsOwnedAtStore)
@@ -30922,6 +30926,15 @@ void Emitter::collectUnwindIneligible(
         else if (as.op != ":=" ||
                  !adoptedObjectSafeStoreSource(as.value.get()))
             adoptedObjectUnwindBad_.insert(d);
+        // fix #10161 fix-forward (§27.5 / §28.3 / §28.9, v0.361): a store
+        // that puts a §8.6 BOX or a `string` into the slot. When the slot is a
+        // CAPTURE CELL, that value's release belongs to the §27.5 env
+        // destructor (the envdtor releases the cell's content when the
+        // run-time value IS a box — #10120's discriminated release), so the
+        // enclosing scope must not discharge that slot as well. Recorded for
+        // the capture-cell rule below.
+        if (as.op == ":=" && adoptedObjectBoxStoreSource(as.value.get()))
+            boxStoreLocals.insert(d);
         // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): a store that puts a
         // LOAN into the slot. The ownership pass's converged per-store fact
         // `rhsBorrowedAtStore` says the store hands the local a BORROW, so the
@@ -30982,7 +30995,72 @@ void Emitter::collectUnwindIneligible(
     // exactly once, by this discharge. The cell itself is freed in
     // `emitDisposals`' SECOND pass (after every main-loop entry), so the
     // discharge reads a live cell.
+    //
+    // fix #10161 fix-forward (§27.5 / §28.3 / §28.9, v0.361): THE ONE
+    // OVERLAP THAT WAS LEFT — the captured local whose CELL MAY HOLD A BOX.
+    //
+    // MEASURED by the non-author review (rev-m152) on this commit: a program
+    // the BASE runs clean ABORTED with "bezel: fatal: refcount over-release
+    // (box) — two releases for one reference; terminating per §28.9" (exit
+    // 134): `var o: Object? := 1; o := new Foo(k); o := 3; var f := lambda()
+    // => do o := 4; end; f(); return k;` — the closure WRITES a §8.6 box into
+    // the captured local.
+    //
+    // WHY. Two releases of one box, and neither of them is the discharge
+    // itself (the discriminator leaves a box alone). The cell's content is
+    // released by the §27.5 ENV DESTRUCTOR (#10120's discriminated release:
+    // the envdtor releases the cell's content when the run-time value IS a
+    // box), and the SCOPE's own `boxRelease` entry for that local released it
+    // a second time. The second release is the LOCAL's entry reading the
+    // local's slot — which, for a captured local, holds the CELL POINTER, not
+    // the box — and it was harmless on the base only by ORDER: the base's
+    // capture-cell free ran BEFORE the `boxRelease` entry and NULLed the slot,
+    // so the entry read null and skipped.
+    //
+    // The ORDER changed here because the discharge this commit added IS a
+    // reads-through-the-cell disposal, and `consumeLastLambdaCapturedCells`
+    // DEFERS the capture-cell free to the owner's scope whenever such a
+    // disposal exists (the cell must outlive the owner's read of it —
+    // LlvmBackend_Setup.cpp's `hasOwnerDisposal`). The deferred free runs in
+    // `emitDisposals`' SECOND pass, i.e. AFTER the `boxRelease` entry — and
+    // the entry, no longer reading a nulled slot, released the cell pointer
+    // as if it were a box.
+    //
+    // THE RULE. A captured local whose cell may hold a §8.6 box or a `string`
+    // keeps the exclusion: the envdtor owns that value's release (§27.5), so
+    // the enclosing scope must not discharge the slot as well — one owner per
+    // value. The cell may hold one when ANY store into the local puts a box
+    // or a `string` there (`boxStoreLocals` above): a closure that writes one
+    // (`o := 4`), or a store before the capture that the cell inherits. A
+    // captured local whose stores are only the ADOPTING store (an owned
+    // instance) or `null` keeps the admission: its cell holds the adopted
+    // instance, the envdtor leaves a class instance alone (#10120), and the
+    // discharge is that instance's one and only release.
+    std::vector<const ast::LambdaExpr*> lambdas;
+    collectAllLambdas(body, lambdas);
+    for (const ast::LambdaExpr* lam : lambdas) {
+        std::unordered_set<const sema::Symbol*> caps;
+        collectCapturedSyms(*lam, caps);
+        for (const sema::Symbol* c : caps) {
+            auto* loc = dynamic_cast<const sema::LocalSymbol*>(c);
+            if (!loc || !loc->decl) continue;
+            const void* d = static_cast<const void*>(loc->decl);
+            if (boxStoreLocals.count(d))
+                adoptedObjectUnwindBad_.insert(d);
+        }
+    }
     // // per §28.3, §27.5, §28.9, v0.361, #10161
+}
+
+// fix #10161 fix-forward (§27.5 / §28.3 / §28.9, v0.361): the sibling of
+// `adoptedObjectSafeStoreSource` — a store source that is a §8.6 BOX or a
+// `string`, i.e. a RUNTIME-MANAGED value (§28.1) whose release belongs to the
+// §27.5 capture env destructor when the slot is a capture cell. `null` is not
+// one (it holds no value at all), so it answers false.
+bool Emitter::adoptedObjectBoxStoreSource(const ast::Expr* e) {
+    if (!e) return false;
+    if (dynamic_cast<const ast::NullLiteralExpr*>(e)) return false;
+    return adoptedObjectSafeStoreSource(e);
 }
 
 // fix #10087 (§28.3 *Adoption*, §8.6, §28.9, v0.361): a store source that

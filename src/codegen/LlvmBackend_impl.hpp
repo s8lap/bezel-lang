@@ -24424,6 +24424,15 @@ private:
     std::unordered_set<const void*> adoptedObjectUnwindBad_;
     bool adoptedObjectSafeStoreSource(const ast::Expr* e);
 
+    // fix #10161 fix-forward (§27.5 / §28.3 / §28.9, v0.361): a store source
+    // that is a §8.6 BOX or a `string` — a runtime-managed value (§28.1) whose
+    // release belongs to the §27.5 capture ENV DESTRUCTOR when the slot is a
+    // capture cell. The sibling of `adoptedObjectSafeStoreSource` (which
+    // admits null / box / string); this one answers "may the slot hold a
+    // runtime-managed value?", which is what decides whether the enclosing
+    // scope may ALSO discharge that slot. See collectUnwindIneligible.
+    bool adoptedObjectBoxStoreSource(const ast::Expr* e);
+
     // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the locals of the
     // function under emission whose slot can hold a LOAN — a store hands them
     // a BORROW (the ownership pass's converged per-store fact
