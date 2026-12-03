@@ -14057,14 +14057,61 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             for (const auto& gp : md->genericParams)
                                 if (!inferredNames.count(gp.name))
                                     freeNames.insert(gp.name);
-                            for (std::size_t pi = 0;
-                                 pi < md->params.size() && pi < ce.args.size();
+                            // fix #10048 (§22.5 / §14.5 / §15.4 / §5.1,
+                            // v0.361): the loop runs over the §22.5
+                            // CORRESPONDENCE — the argument bound to each
+                            // PARAMETER — and not over the argument's
+                            // written position. §22.5: "Named arguments may
+                            // appear in any order after positional
+                            // arguments. Each supplied argument binds exactly
+                            // one parameter"; §14.5, *Inputs and phases*:
+                            // "Inference runs after arity filtering and
+                            // named-argument binding (§22.5) fix the
+                            // argument-to-parameter correspondence".
+                            //
+                            // MEASURED (#10048): `G.Take(b := true, first :=
+                            // 1, xs := [true])` over `Take<T>(xs: Array<T>,
+                            // first: T, b: bool)` bound `T := int` (from
+                            // `first := 1`) and the literal sat at the
+                            // argument index 2, so the pre-fix index pairing
+                            // read the formal `b: bool` there — a type that
+                            // mentions no inferred type parameter — and SKIPPED
+                            // the check. The `bool` element was then built
+                            // into an `Array<int>` and the program was
+                            // ACCEPTED (under ASan: a stack-buffer-overflow
+                            // in `bz_array_add`, the runtime copying 4 bytes
+                            // out of the 1-byte `bool` element slot). The
+                            // same call in order (`xs := [true]`) was rejected
+                            // by the §5.1 element check — the two spellings
+                            // are the SAME call (§22.5) and must get the same
+                            // verdict.
+                            //
+                            // A call that does NOT bind at all (§22.5
+                            // reports it below) keeps the positional pairing
+                            // it always had, so a REJECTED program's
+                            // diagnostics are unchanged.
+                            for (std::size_t pi = 0; pi < md->params.size();
                                  ++pi) {
+                                int ai = -1;
+                                if (callBindingOk) {
+                                    ai = callBinding[pi];
+                                } else {
+                                    // The call does not bind at all (§22.5
+                                    // reports it below): keep the positional
+                                    // pairing.
+                                    if (pi >= ce.args.size()) break;
+                                    ai = static_cast<int>(pi);
+                                }
+                                // A parameter no argument binds (a DEFAULTED
+                                // one) contributes nothing (§14.5).
+                                if (ai < 0) continue;
+                                const ast::CallArgument& cArg =
+                                    ce.args[static_cast<std::size_t>(ai)];
                                 const ast::Param& p = md->params[pi];
-                                if (!p.type || !ce.args[pi].value) continue;
+                                if (!p.type || !cArg.value) continue;
                                 auto* cl = dynamic_cast<
                                     const ast::CollectionLiteralExpr*>(
-                                    ce.args[pi].value.get());
+                                    cArg.value.get());
                                 if (!cl) continue;
                                 TypeRef* pty = ctx_.resolvedType(*p.type);
                                 if (!pty) continue;
