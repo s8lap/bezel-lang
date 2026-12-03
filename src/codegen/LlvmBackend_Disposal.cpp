@@ -12152,15 +12152,24 @@ bool Emitter::deferExtStringReceiverReleaseToK8(llvm::Value* recvStr) {
 // the retain is not made; collectDynFnvalReadSides declines every read in a
 // body where that can happen (a destructor, a lambda, an async or iterator
 // body), so this never meets a kept field there.
-void Emitter::deferDynFnvalCastCalleeRetainToK8(llvm::Value* obj) {
-    if (!obj || !obj->getType()->isPointerTy()) return;
+// #9543 lane C (§28.9, v0.361): can the deferral below be made here? Asked
+// BEFORE a lent read is confirmed, so a confirmed read always has its taker.
+bool Emitter::canDeferDynFnvalCastCalleeRetainToK8() {
     if (disposeStack_.empty() || emittingDisposerBody_ || !currentFn_ ||
         smStateStruct_)
-        return;
+        return false;
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
-    if (!bb || terminatorOrNull(bb)) return;
+    return bb && !terminatorOrNull(bb);
+}
+
+void Emitter::deferDynFnvalCastCalleeRetainToK8(llvm::Value* obj,
+                                                bool retain) {
+    if (!obj || !obj->getType()->isPointerTy()) return;
+    if (!canDeferDynFnvalCastCalleeRetainToK8()) return;
     llvm::AllocaInst* slot = entryAllocaNullPtr();
-    emitObjectSlotFnvalOp(obj, /*retain=*/true);
+    // #9543 lane C: `retain == false` ADOPTS a reference the value already
+    // carries (a boxed-return minter's call result).
+    if (retain) emitObjectSlotFnvalOp(obj, /*retain=*/true);
     builder_.CreateStore(obj, slot);
     Disposal d{slot, nullptr};
     d.objectFnvalRelease = true;

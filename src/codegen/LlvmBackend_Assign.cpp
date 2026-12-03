@@ -1694,9 +1694,17 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         llvm::AllocaInst* out = entryAlloca(retTy);
         auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
                                {ptrTy(), i64(), ptrTy(), i64()});
-        builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
+        llvm::CallInst* ixGet = builder_.CreateCall(
+            getFn, {recv, idx, out, builder_.getInt64(esz)});
         noteArrayElemRead(ix, recv, recvTy, esz);  // fix #6566
-        return builder_.CreateLoad(retTy, out, "ix.elem");
+        llvm::Value* ixElem = builder_.CreateLoad(retTy, out, "ix.elem");
+        // #9543 lane C (§28.9 / §8.1, v0.361): an element of a stamped
+        // `Array<Object>` is LENT by the read unless its consumer takes a
+        // reference of its own right here (the cast-callee `(a[i] as F)!()`,
+        // which confirms it through the `_tracked` twin).
+        if (esz == 8 && isSeqObjFnSlotPaired(recvTy))
+            noteFnSlotLentRead(ixElem, ixGet);
+        return ixElem;
     }
 
     // --- Dictionary<K,V> / OwningDictionary<K,V> indexer get (§4.8 / §4.9) --
@@ -2690,6 +2698,12 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         auto* fn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
                             {ptrTy(), i64(), ptrTy(), i64()});
         builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz)});
+        // #9543 lane C (§28.9 / §8.1, v0.361): a stamped `Array<Object>` took
+        // a reference of its own on a function value's object view; a fresh
+        // producer's reference is handed over to the slot.
+        if (esz == 8 && isSeqObjFnSlotPaired(recvTy))
+            emitSeqObjFnStoreHandoff(
+                recv, builder_.CreateLoad(ptrTy(), slot), recvTy, valueExpr);
         // fix #2204 / §28.3 Unbound owned temporaries / §28.11 "Storing a
         // borrow": the SAME fresh-producer argument leak the #1881 Add/Push/
         // Enqueue fix disposes exists here for the borrowing (no-disposer)
@@ -3035,6 +3049,13 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             if (!dictIsOwning2 && isFreshOwnedClassProducer(valueExpr))
                 emitDisposeAndReclaim(val);
         }
+        // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value / key column
+        // of a stamped table.
+        if (!dictIsOwning2) {
+            emitDictObjFnStoreHandoff(recv, val, recvTy, valueExpr, false);
+            emitDictObjFnStoreHandoff(recv, k, recvTy,
+                                      ix.indices[0].value.get(), true);
+        }
         return true;
     }
     // fix #6540 (§8.4 / §3.6, v0.338): `d[null] := v` is admitted at
@@ -3083,6 +3104,8 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // both branches have already consumed kd/kl) is safe and covers both.
     if (isPlusOneStringProducer(ix.indices[0].value.get()))
         emitStringRelease(k);
+    if (!dictIsOwning2)  // #9543 lane C: an `Object` value column
+        emitDictObjFnStoreHandoff(recv, val, recvTy, valueExpr, false);
     return true;
 }
 

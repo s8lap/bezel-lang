@@ -4360,6 +4360,19 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             const bool opIsFn = fnOpTy->kind == sema::TypeRef::Kind::Function;
             const bool opIsRefLocation = isObjectOrInterfaceTarget(fnOpTy);
             if (opIsFn || opIsRefLocation) {
+                // #9543 lane C (§28.9 / §8.1, v0.361): the callee cast of an
+                // element a paired container just LENT (`(a[i] as F)!(x)`,
+                // `(d[k] as F)!(x)`) takes a reference of its own until the
+                // full expression ends -- confirmed BEFORE anything else is
+                // emitted, so the read goes through its `_tracked` twin and
+                // the container keeps giving its function values back.
+                bool laneCCastTaken = false;
+                if (!opIsFn && te.op == "as" && objCastCallee_ == &te &&
+                    canDeferDynFnvalCastCalleeRetainToK8() &&
+                    confirmFnSlotReadTaken(obj)) {
+                    deferDynFnvalCastCalleeRetainToK8(obj);
+                    laneCCastTaken = true;
+                }
                 llvm::Value* view = opIsFn ? fnValToObjectView(obj) : obj;
                 llvm::Value* hit = builder_.CreateICmpNE(
                     builder_.CreateCall(
@@ -4377,9 +4390,17 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
                 // its own reference to the occupant until the full
                 // expression ends, so a call that displaces the field while
                 // the closure runs cannot free the running cell.
-                if (!opIsFn && !dynFnvalCastCallees_.empty() &&
+                if (!opIsFn && !laneCCastTaken &&
+                    !dynFnvalCastCallees_.empty() &&
                     dynFnvalCastCallees_.count(te.operand.get()))
                     deferDynFnvalCastCalleeRetainToK8(obj);
+                // #9543 lane C (§28.9, v0.361): the callee cast of a minting
+                // call's result (`(M(k) as F)!(a)`) adopts the reference the
+                // call handed out and releases it at the K8 boundary.
+                else if (!opIsFn && !laneCCastTaken &&
+                         objCastCallee_ == &te &&
+                         isDynFnvalMintCall(te.operand.get()))
+                    deferDynFnvalCastCalleeRetainToK8(obj, /*retain=*/false);
                 llvm::Value* cell = opIsFn ? obj : fnValFromObjectView(obj);
                 return builder_.CreateSelect(
                     hit, cell, llvm::ConstantPointerNull::get(ptrTy()),
@@ -5949,6 +5970,9 @@ void Emitter::stampErasedDisposalRecord(llvm::Value* h,
         if (kp.disposerThunk && kp.cat == ElementPolicy::Category::ClassOwned)
             keyDisposer = kp.disposerThunk;
     }
+    // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value / key column is
+    // paired by occupant (the runtime stamps only an EMPTY table).
+    emitDictObjFnStamp(h, rt);
     builder_.CreateCall(
         declareC("bz_dict_set_dyn_disposers", llvm::Type::getVoidTy(llvm_),
                  {ptrTy(), ptrTy(), ptrTy(), builder_.getInt8Ty(), ptrTy(),

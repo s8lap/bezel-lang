@@ -658,16 +658,62 @@ static inline bool seq_is_lent(const bz_array_t* a) {
 static void seq_slot_giveback(bool containerLent, void* v) {
     dict_fnval_giveback(containerLent, v);
 }
+// #9543 lane C (§28.9 / §8.1, v0.361): the OBJECT pairing of an
+// `Array<Object>` / `Set<Object>` (stamp value 2, `bz_seq_objfn_pair`). An
+// `Object` slot may hold anything -- a class instance, a string, a box, or a
+// function value's OBJECT VIEW (`bz_fnval_as_object`) -- and only the last
+// holds a reference the slot can pair: every take and give-back of such a
+// container tests the occupant (`bz_obj_is_fnval`), and every other occupant
+// is handled exactly as on an unstamped array. Stamp 1 (lane B's function
+// element) pairs every non-null occupant, as before.
+static const int8_t BZ_SEQ_OBJFN_PAIRED = 2;
+static inline bool seq_slot_paired(const bz_array_t* a, void* v) {
+    if (!a || !v || !a->fn_paired) return false;
+    if (a->fn_paired == BZ_SEQ_OBJFN_PAIRED) return bz_obj_is_fnval(v) != 0;
+    return true;
+}
+static inline void seq_slot_take(bz_array_t* a, void* v) {
+    if (seq_slot_paired(a, v)) bz_dict_fnval_take(v);
+}
 // Give every slot of a paired array back (the container lets them all go).
+// An Object-paired array also NULLS each slot it gave back, so a disposer the
+// caller runs over the remaining occupants (never a function value's) cannot
+// reach it.
 static void seq_giveback_all(bz_array_t* a) {
     if (!a->data) return;
     const bool lent = seq_is_lent(a);
+    const bool objMode = a->fn_paired == BZ_SEQ_OBJFN_PAIRED;
     for (int64_t i = a->count - 1; i >= 0; --i) {
         void* v = ((void**)a->data)[i];
-        if (v) seq_slot_giveback(lent, v);
+        if (!seq_slot_paired(a, v)) continue;
+        seq_slot_giveback(lent, v);
+        if (objMode) ((void**)a->data)[i] = nullptr;
     }
 }
+// #9543 lane C: an Object-paired array hands out a SLOT ADDRESS
+// (`bz_array_ptr_at`), which the caller may write through as well as read
+// (a span, an in-place fill, a swap) -- a store the pairing never sees. The
+// array therefore stops pairing first: every slot is given back as a lent
+// one (an extra reference is released, a reference the value always had is
+// kept), which leaves each cell with exactly the references it would have
+// had if the array had never been paired, and the array is unstamped for
+// good.
+static void seq_objfn_unpair(bz_array_t* a) {
+    if (!a || a->fn_paired != BZ_SEQ_OBJFN_PAIRED) return;
+    if (a->data)
+        for (int64_t i = a->count - 1; i >= 0; --i) {
+            void* v = ((void**)a->data)[i];
+            if (seq_slot_paired(a, v)) seq_slot_giveback(true, v);
+        }
+    a->fn_paired = 0;
+}
 
+extern "C" void bz_seq_objfn_pair(void* arrp) {
+    auto* a = (bz_array_t*)arrp;
+    if (!a || a->count != 0 || a->fn_paired) return;  // EMPTY and unstamped
+    if (bz_array_is_canonical_empty(arrp)) return;
+    a->fn_paired = BZ_SEQ_OBJFN_PAIRED;
+}
 extern "C" void bz_seq_fnval_pair(void* arrp) {
     auto* a = (bz_array_t*)arrp;
     if (!a || a->count != 0) return;  // only an EMPTY container is stamped
@@ -692,7 +738,7 @@ static void seq_fnval_adopt(void* v) {
     }
 }
 extern "C" void bz_seq_fnval_adopt(void* arrp, void* v) {
-    if (!seq_fn_paired((bz_array_t*)arrp) || !v) return;
+    if (!seq_slot_paired((bz_array_t*)arrp, v)) return;
     seq_fnval_adopt(v);
 }
 // The store of a closure LOCAL that releases its own reference at its scope
@@ -720,6 +766,10 @@ static void seq_fnval_relieved(bool paired, void* v) {
 }
 extern "C" void bz_seq_fnval_relieved(void* arrp, void* v) {
     if (!arrp || !v) return;
+    // #9543 lane C: an Object-paired array's non-function occupant: nothing.
+    if (((bz_array_t*)arrp)->fn_paired == BZ_SEQ_OBJFN_PAIRED &&
+        !bz_obj_is_fnval(v))
+        return;
     seq_fnval_relieved(seq_fn_paired((bz_array_t*)arrp), v);
 }
 // `v` was just read out of slot `arrp` (by a `_tracked` read) and the slot is
@@ -813,7 +863,8 @@ void bz_array_add(void* arrp, const void* elem, int64_t elem_size) {
     // walk released it once per stamped array — the §28.9 over-release abort.
     if (arr->str_key_esz > 0) bz_array_take_str_dict_key(arrp, arr->count - 1, elem_size);
     // #9543 lane B: a paired container's slot takes a reference of its own.
-    if (arr->fn_paired && elem) bz_dict_fnval_take(*(void* const*)elem);
+    // (fn_paired first: an unpaired array's element may be narrower than a pointer)
+    if (arr->fn_paired && elem) seq_slot_take(arr, *(void* const*)elem);
     arr->mod_count++;  // §29.12 / #1232: structural mutation
 }
 
@@ -860,9 +911,9 @@ void bz_array_set(void* arrp, int64_t idx, const void* elem, int64_t elem_size) 
     if (arr->fn_paired && idx >= 0 && idx < arr->count && elem) {
         void* prev = ((void**)arr->data)[idx];
         void* next = *(void* const*)elem;
-        if (next) bz_dict_fnval_take(next);
+        seq_slot_take(arr, next);  // lane C: an Object slot tests the occupant
         memcpy((char*)arr->data + idx * elem_size, elem, (size_t)elem_size);
-        if (prev) seq_slot_giveback(seq_is_lent(arr), prev);
+        if (seq_slot_paired(arr, prev)) seq_slot_giveback(seq_is_lent(arr), prev);
         return;
     }
     memcpy((char*)arr->data + idx * elem_size, elem, (size_t)elem_size);
@@ -912,7 +963,12 @@ void bz_array_remove_at(void* arrp, int64_t idx, int64_t elem_size) {
     if (arr && arr->fn_paired && idx >= 0 && idx < arr->count && arr->data &&
         !(bz_sort_in_progress_arr == arr && bz_sort_jmp_buf)) {
         void* v = ((void**)arr->data)[idx];
-        if (v) seq_slot_giveback(true, v);
+        // #9543 lane C: an Object-paired array's `RemoveAt` / `Remove` keeps
+        // no copy of the element (every copy that was made LENT the array),
+        // so its slot goes back by the container's own lent state.
+        if (seq_slot_paired(arr, v))
+            seq_slot_giveback(arr->fn_paired == BZ_SEQ_OBJFN_PAIRED
+                                  ? seq_is_lent(arr) : true, v);
     }
     array_remove_at_raw(arrp, idx, elem_size);
 }
@@ -972,7 +1028,8 @@ void bz_array_insert_at(void* arrp, int64_t idx, const void* elem,
     // fix #6560: the inserted slot joins the population — take its reference.
     if (arr->str_key_esz > 0) bz_array_take_str_dict_key(arrp, idx, elem_size);
     // #9543 lane B: a paired container's slot takes a reference of its own.
-    if (arr->fn_paired && elem) bz_dict_fnval_take(*(void* const*)elem);
+    // (fn_paired first: an unpaired array's element may be narrower than a pointer)
+    if (arr->fn_paired && elem) seq_slot_take(arr, *(void* const*)elem);
     arr->mod_count++;  // §29.12 / #1232: structural mutation
 }
 
@@ -1020,7 +1077,9 @@ void bz_array_clear_disposing(void* arrp, void (*dispose_elem)(void*)) {
     // whatever disposer the caller passed.
     if (arr->fn_paired) {
         seq_giveback_all(arr);
-        dispose_elem = nullptr;
+        // lane C: an Object-paired array nulled the slots it gave back; any
+        // other occupant keeps the caller's disposer.
+        if (arr->fn_paired != BZ_SEQ_OBJFN_PAIRED) dispose_elem = nullptr;
     }
     // fix #4748 / stdlib §4.4: structural mutation during sort callback.
     // Dispose elements FIRST (before any jump), then signal the mutation.
@@ -1056,8 +1115,14 @@ void bz_array_remove_at_disposing(void* arrp, int64_t idx, int64_t elem_size,
     if (idx < 0 || idx >= arr->count) return;
     if (arr->fn_paired) {  // #9543 lane B: the slot goes back by the rule
         void* v = arr->data ? ((void**)arr->data)[idx] : nullptr;
-        if (v) seq_slot_giveback(seq_is_lent(arr), v);
-        dispose_elem = nullptr;
+        // lane C: an Object-paired array pairs only a function occupant; any
+        // other one keeps the caller's disposer.
+        if (seq_slot_paired(arr, v)) {
+            seq_slot_giveback(seq_is_lent(arr), v);
+            dispose_elem = nullptr;
+        } else if (arr->fn_paired != BZ_SEQ_OBJFN_PAIRED) {
+            dispose_elem = nullptr;
+        }
     }
     if (dispose_elem && arr->data) {
         void* elem_ptr = ((void**)arr->data)[idx];
@@ -1401,7 +1466,9 @@ void bz_array_free(void* arrp, void (*dispose_elem)(void*)) {
     bz_array_release_str_dict_keys(arr);
     if (arr->fn_paired) {  // #9543 lane B: every slot goes back by the rule
         seq_giveback_all(arr);
-        dispose_elem = nullptr;
+        // lane C: an Object-paired array nulled the slots it gave back; any
+        // other occupant keeps the caller's disposer.
+        if (arr->fn_paired != BZ_SEQ_OBJFN_PAIRED) dispose_elem = nullptr;
     }
     if (dispose_elem && arr->data) {
         // Dispose elements in REVERSE insertion order per §28.11: ordered owning
@@ -1443,7 +1510,9 @@ void bz_array_mark_disposed(void* arrp, void (*dispose_elem)(void*)) {
     bz_array_release_str_dict_keys(arr);
     if (arr->fn_paired) {  // #9543 lane B: every slot goes back by the rule
         seq_giveback_all(arr);
-        dispose_elem = nullptr;
+        // lane C: an Object-paired array nulled the slots it gave back; any
+        // other occupant keeps the caller's disposer.
+        if (arr->fn_paired != BZ_SEQ_OBJFN_PAIRED) dispose_elem = nullptr;
     }
     if (dispose_elem && arr->data) {
         for (int64_t i = arr->count - 1; i >= 0; --i) {
@@ -1714,6 +1783,9 @@ void bz_array_retain_closures(void* arrp) {
 
 void* bz_array_ptr_at(void* arrp, int64_t idx, int64_t elem_size) {
     auto* arr = (bz_array_t*)arrp;
+    // #9543 lane C: a slot ADDRESS of an Object-paired array may be written
+    // through -- the array stops pairing (seq_objfn_unpair).
+    if (arr && arr->fn_paired == BZ_SEQ_OBJFN_PAIRED) seq_objfn_unpair(arr);
     seq_lend(arr);  // #9543 lane B: a hand-out of a paired slot
     return (char*)arr->data + idx * elem_size;
 }
@@ -1827,6 +1899,19 @@ struct bz_dict_t {
     // which was a reference-taking one. Consulted only by the function-value
     // give-back (`dict_val_giveback`); never cleared.
     int8_t      fn_vals_lent;
+    // #9543 lane C (spec §28.9 / §8.1, v0.361): the OBJECT pairing of a
+    // `Dictionary<_, Object>` value / `Dictionary<Object, _>` key slot
+    // (`bz_dict_objfn_pair`, stamped by the compiler while the table is
+    // EMPTY). Every take and give-back of a stamped side tests the occupant
+    // (`bz_obj_is_fnval`) and pairs a function value's object view by lane
+    // A's rule; every other occupant is left exactly as on an unstamped
+    // table. `fn_keys_lent` is the key side's `fn_vals_lent`; `fn_pins`
+    // counts the reference-free reads in progress (a pinned `for`), during
+    // which both sides read as lent. Zero (calloc) for every other table.
+    int8_t      fn_obj_vals;
+    int8_t      fn_obj_keys;
+    int8_t      fn_keys_lent;
+    int32_t     fn_pins;
 };
 
 // fix #9376: one `Keys` view snapshot (see bz_dict_t::keys_views). `arr` is
@@ -2176,10 +2261,105 @@ static void dict_fnval_giveback(bool lent, void* v) {
     bz_closure_release(c);
 }
 
+
+// A fresh producer's reference that a store did NOT put in a slot (`TryAdd`
+// on a key that is present): dropped under the same rule as a slot's.
+extern "C" void bz_dict_fnval_drop(void* v) { dict_fnval_giveback(false, v); }
+
+// #9543 lane C (spec §28.9 / §8.1, v0.361): the Object-slot pairing of a
+// stamped table (bz_dict_t::fn_obj_vals / fn_obj_keys). An Object KEY is the
+// 8-byte pointer stored in the key copy.
+static inline bool dict_vals_read_lent(bz_dict_t* d) {
+    return __atomic_load_n(&d->fn_vals_lent, __ATOMIC_RELAXED) != 0 ||
+           __atomic_load_n(&d->fn_pins, __ATOMIC_RELAXED) > 0;
+}
+static inline bool dict_keys_read_lent(bz_dict_t* d) {
+    return __atomic_load_n(&d->fn_keys_lent, __ATOMIC_RELAXED) != 0 ||
+           __atomic_load_n(&d->fn_pins, __ATOMIC_RELAXED) > 0;
+}
+static inline bool dict_objval_paired(const bz_dict_t* d, void* v) {
+    return d && d->fn_obj_vals && v && bz_obj_is_fnval(v);
+}
+static inline void* dict_objkey_of(const bz_dict_t* d, const void* key) {
+    if (!d || !d->fn_obj_keys || !key || d->key_size != 8) return nullptr;
+    void* k = *(void* const*)key;
+    return (k && bz_obj_is_fnval(k)) ? k : nullptr;
+}
+static inline void dict_objval_take(bz_dict_t* d, void* v) {
+    if (dict_objval_paired(d, v)) bz_dict_fnval_take(v);
+}
+static inline void dict_objval_giveback(bz_dict_t* d, void* v) {
+    if (dict_objval_paired(d, v)) dict_fnval_giveback(dict_vals_read_lent(d), v);
+}
+static inline void dict_objkey_take(bz_dict_t* d, const void* key) {
+    if (void* k = dict_objkey_of(d, key)) bz_dict_fnval_take(k);
+}
+static inline void dict_objkey_giveback(bz_dict_t* d, const void* key,
+                                        bool lent) {
+    if (void* k = dict_objkey_of(d, key))
+        dict_fnval_giveback(lent || dict_keys_read_lent(d), k);
+}
+static inline void dict_lend_keys(bz_dict_t* d) {
+    if (d && d->fn_obj_keys &&
+        !__atomic_load_n(&d->fn_keys_lent, __ATOMIC_RELAXED))
+        __atomic_store_n(&d->fn_keys_lent, (int8_t)1, __ATOMIC_RELAXED);
+}
+// Stamp an EMPTY table (`vals`: its values are Object slots; `keys`: its
+// 8-byte keys are). A table that already holds entries is left unstamped.
+extern "C" void bz_dict_objfn_pair(void* dp, int32_t vals, int32_t keys) {
+    auto* d = (bz_dict_t*)dp;
+    if (!d || d->count != 0 || d->disposed) return;
+    if (vals) d->fn_obj_vals = 1;
+    if (keys && d->key_size == 8) d->fn_obj_keys = 1;
+}
+// A FRESH producer's function value `v` was just stored into stamped table
+// `dp` as a value (`_val`) or a key (`_key`): the store counted an extra
+// reference; the producer's own becomes the slot's. Nothing if nothing was
+// counted, and nothing for an unstamped side (its store took nothing).
+extern "C" void bz_dict_objfn_adopt_val(void* dp, void* v) {
+    if (dict_objval_paired((bz_dict_t*)dp, v)) seq_fnval_adopt(v);
+}
+extern "C" void bz_dict_objfn_adopt_key(void* dp, void* v) {
+    auto* d = (bz_dict_t*)dp;
+    if (d && d->fn_obj_keys && v && bz_obj_is_fnval(v)) seq_fnval_adopt(v);
+}
+// The store of a closure LOCAL that releases its own reference at its scope
+// end (`seq_fnval_relieved`): a stamped side re-counts the store's extra
+// reference as one the value always had; an unstamped side took nothing, so
+// the slot takes one here that it never gives back (a leak, never a release).
+extern "C" void bz_dict_objfn_relieved_val(void* dp, void* v) {
+    auto* d = (bz_dict_t*)dp;
+    if (!d || !v || !bz_obj_is_fnval(v)) return;
+    seq_fnval_relieved(d->fn_obj_vals != 0, v);
+}
+extern "C" void bz_dict_objfn_relieved_key(void* dp, void* v) {
+    auto* d = (bz_dict_t*)dp;
+    if (!d || !v || !bz_obj_is_fnval(v)) return;
+    seq_fnval_relieved(d->fn_obj_keys != 0, v);
+}
+extern "C" void bz_dict_objfn_pin(void* dp) {
+    auto* d = (bz_dict_t*)dp;
+    if (d && (d->fn_obj_vals || d->fn_obj_keys))
+        __atomic_add_fetch(&d->fn_pins, 1, __ATOMIC_RELAXED);
+}
+extern "C" void bz_dict_objfn_unpin(void* dp) {
+    auto* d = (bz_dict_t*)dp;
+    if (d && (d->fn_obj_vals || d->fn_obj_keys) &&
+        __atomic_load_n(&d->fn_pins, __ATOMIC_RELAXED) > 0)
+        __atomic_sub_fetch(&d->fn_pins, 1, __ATOMIC_RELAXED);
+}
+
 // Let the value `v` of table `d` go: the function-value give-back when the
 // disposer is `bz_dict_fnval_release`, every other disposer unchanged.
 static inline void dict_val_giveback(bz_dict_t* d, void (*dispose_val)(void*),
                                      void* v) {
+    // #9543 lane C: a stamped table's function-value occupant goes back by
+    // the rule whatever disposer the caller passed (an `Object` value has
+    // none); every other occupant keeps the caller's.
+    if (dict_objval_paired(d, v)) {
+        dict_objval_giveback(d, v);
+        return;
+    }
     if (!dispose_val || !v) return;
     if (dispose_val == bz_dict_fnval_release) {
         dict_fnval_giveback(
@@ -2188,10 +2368,6 @@ static inline void dict_val_giveback(bz_dict_t* d, void (*dispose_val)(void*),
     }
     dispose_val(v);
 }
-
-// A fresh producer's reference that a store did NOT put in a slot (`TryAdd`
-// on a key that is present): dropped under the same rule as a slot's.
-extern "C" void bz_dict_fnval_drop(void* v) { dict_fnval_giveback(false, v); }
 
 // fix #2239 / stdlib §4.8 / spec §31.4: OOM-harden the string-key Dictionary
 // ctor. Pre-fix called calloc(1, sizeof(bz_dict_t)) and calloc(8,
@@ -2227,6 +2403,7 @@ void bz_dict_free(void* dp, void (*dispose_val)(void*)) {
     for (int64_t i = 0; i < d->capacity; i++) {
         bz_entry_t& e = d->buckets[i];
         if (e.key && !e.deleted) {
+            dict_objkey_giveback(d, e.key, false);  // #9543 lane C
             free(e.key);
             dict_val_giveback(d, dispose_val, e.val);
         }
@@ -2250,6 +2427,7 @@ void bz_dict_mark_disposed(void* dp, void (*dispose_val)(void*)) {
     for (int64_t i = 0; i < d->capacity; i++) {
         bz_entry_t& e = d->buckets[i];
         if (e.key && !e.deleted) {
+            dict_objkey_giveback(d, e.key, false);  // #9543 lane C
             free(e.key);
             dict_val_giveback(d, dispose_val, e.val);
         }
@@ -2490,7 +2668,12 @@ void bz_dict_set_str(void* dp, const char* k, int64_t k_len, int8_t k_w,
         // fix #4606 / §29.12, v0.307: an element-level write to a present key
         // is NOT structural ("dict[existingKey] := v updating a present key
         // ... leaves the enumerator valid") — do not bump mod_count here.
+        // #9543 lane C: a stamped table takes the new value's reference
+        // first (a self-overwrite still holds it) and gives the old one back.
+        void* prev = d->buckets[idx].val;
+        dict_objval_take(d, val);
         d->buckets[idx].val = val;
+        dict_objval_giveback(d, prev);
         return;
     }
     // Fresh insertion: record slot in insertion order (§4.8 / issue #622).
@@ -2498,6 +2681,7 @@ void bz_dict_set_str(void* dp, const char* k, int64_t k_len, int8_t k_w,
     d->buckets[ins].key = bz_key_dup(k, k_len, k_w);   // fix #4499 (was strndup)
     d->buckets[ins].key_len = k_len;
     d->buckets[ins].key_w = k_w;                       // fix #4499
+    dict_objval_take(d, val);  // #9543 lane C
     d->buckets[ins].val = val;
     d->buckets[ins].hash = h;
     d->buckets[ins].deleted = false;
@@ -2519,6 +2703,7 @@ void bz_dict_set_str_disposing(void* dp, const char* k, int64_t k_len,
     if (idx >= 0) {
         // fix #4606 / §29.12, v0.307: value update of a present key is not
         // structural — no mod_count bump (see bz_dict_set_str above).
+        dict_objval_take(d, val);  // #9543 lane C (before the give-back)
         dict_val_giveback(d, dispose_val, d->buckets[idx].val);
         d->buckets[idx].val = val;
         return;
@@ -2532,6 +2717,7 @@ bool bz_dict_remove_str(void* dp, const char* k, int64_t k_len, int8_t k_w) {
     int64_t idx = dict_find(d, k, k_len, k_w, h);
     if (idx < 0) return false;
     dict_order_remove(d, idx);  // issue #622: untrack this slot from insertion order
+    dict_objval_giveback(d, d->buckets[idx].val);  // #9543 lane C
     free(d->buckets[idx].key);
     d->buckets[idx].key = nullptr;
     d->buckets[idx].deleted = true;
@@ -2552,6 +2738,7 @@ bool bz_dict_remove_str_disposing(void* dp, const char* k, int64_t k_len,
     if (idx < 0) return false;
     dict_order_remove(d, idx);  // issue #622: untrack this slot from insertion order
     dict_val_giveback(d, dispose_val, d->buckets[idx].val);
+    dict_objkey_giveback(d, d->buckets[idx].key, false);  // #9543 lane C
     free(d->buckets[idx].key);
     d->buckets[idx].key = nullptr;
     d->buckets[idx].val = nullptr;
@@ -2685,13 +2872,19 @@ void bz_dict_set_gen(void* dp, const void* key, void* val) {
         // Key already present: update value, no order change (§4.8).
         // fix #4606 / §29.12, v0.307: element-level write to a present key is
         // not structural — do not bump mod_count here.
+        // #9543 lane C: as bz_dict_set_str (the stored key stays).
+        void* prev = d->buckets[idx].val;
+        dict_objval_take(d, val);
         d->buckets[idx].val = val;
+        dict_objval_giveback(d, prev);
         return;
     }
     // Fresh insertion: record slot in insertion order (§4.8 / issue #622).
     int64_t ins = -(idx + 1);
     char* kc = (char*)malloc((size_t)d->key_size);
     memcpy(kc, key, (size_t)d->key_size);
+    dict_objkey_take(d, kc);   // #9543 lane C
+    dict_objval_take(d, val);
     d->buckets[ins].key = kc;
     d->buckets[ins].key_len = d->key_size;
     d->buckets[ins].val = val;
@@ -2714,6 +2907,7 @@ void bz_dict_set_gen_disposing(void* dp, const void* key, void* val,
     if (idx >= 0) {
         // fix #4606 / §29.12, v0.307: value update of a present key is not
         // structural — no mod_count bump (see bz_dict_set_gen above).
+        dict_objval_take(d, val);  // #9543 lane C (before the give-back)
         dict_val_giveback(d, dispose_val, d->buckets[idx].val);
         d->buckets[idx].val = val;
         return;
@@ -2728,6 +2922,8 @@ bool bz_dict_remove_gen(void* dp, const void* key) {
     int64_t idx = dict_find_gen(d, key, h);
     if (idx < 0) return false;
     dict_order_remove(d, idx);  // issue #622: untrack this slot from insertion order
+    dict_objval_giveback(d, d->buckets[idx].val);  // #9543 lane C
+    dict_objkey_giveback(d, d->buckets[idx].key, false);
     free(d->buckets[idx].key);
     d->buckets[idx].key = nullptr;
     d->buckets[idx].deleted = true;
@@ -2749,6 +2945,7 @@ bool bz_dict_remove_gen_disposing(void* dp, const void* key,
     if (idx < 0) return false;
     dict_order_remove(d, idx);  // issue #622: untrack this slot from insertion order
     dict_val_giveback(d, dispose_val, d->buckets[idx].val);
+    dict_objkey_giveback(d, d->buckets[idx].key, false);  // #9543 lane C
     free(d->buckets[idx].key);
     d->buckets[idx].key = nullptr;
     d->buckets[idx].val = nullptr;
@@ -2774,6 +2971,11 @@ bool bz_dict_pop_value_str(void* dp, const char* k, int64_t k_len, int8_t k_w,
     int64_t idx = dict_find(d, k, k_len, k_w, h);
     if (idx < 0) return false;
     if (out) *out = d->buckets[idx].val;
+    // #9543 lane C: the caller keeps a plain copy of the value -- its slot
+    // goes back as a lent one; a key goes back by the rule.
+    if (dict_objval_paired(d, d->buckets[idx].val))
+        dict_fnval_giveback(true, d->buckets[idx].val);
+    dict_objkey_giveback(d, d->buckets[idx].key, false);
     dict_order_remove(d, idx);
     free(d->buckets[idx].key);
     d->buckets[idx].key = nullptr;
@@ -2792,6 +2994,11 @@ bool bz_dict_pop_value_gen(void* dp, const void* key, void** out) {
     int64_t idx = dict_find_gen(d, key, h);
     if (idx < 0) return false;
     if (out) *out = d->buckets[idx].val;
+    // #9543 lane C: the caller keeps a plain copy of the value -- its slot
+    // goes back as a lent one; a key goes back by the rule.
+    if (dict_objval_paired(d, d->buckets[idx].val))
+        dict_fnval_giveback(true, d->buckets[idx].val);
+    dict_objkey_giveback(d, d->buckets[idx].key, false);
     dict_order_remove(d, idx);
     free(d->buckets[idx].key);
     d->buckets[idx].key = nullptr;
@@ -2815,6 +3022,7 @@ void bz_dict_clear(void* dp, void (*dispose_val)(void*)) {
     for (int64_t i = 0; i < d->capacity; i++) {
         bz_entry_t& e = d->buckets[i];
         if (e.key && !e.deleted) {
+            dict_objkey_giveback(d, e.key, false);  // #9543 lane C
             free(e.key);
             dict_val_giveback(d, dispose_val, e.val);
         }
@@ -2833,7 +3041,16 @@ void bz_dict_clear(void* dp, void (*dispose_val)(void*)) {
 // (which strdup's string keys) but copies the raw key blob instead, so it
 // serves int/enum/string/record keys uniformly.
 // issue #622 / stdlib §4.8: iteration is now in insertion order via order[].
+// #9543 lane C: the reference-free read of a stamped table's keys (a reader
+// that takes a reference of its own, or reads under a pin).
+extern "C" void bz_dict_keys_gen_tracked(void* dp, void*** keys_out,
+                                         int64_t* n_out);
 void bz_dict_keys_gen(void* dp, void*** keys_out, int64_t* n_out) {
+    dict_lend_keys((bz_dict_t*)dp);  // #9543 lane C: a lending read
+    bz_dict_keys_gen_tracked(dp, keys_out, n_out);
+}
+extern "C" void bz_dict_keys_gen_tracked(void* dp, void*** keys_out,
+                                         int64_t* n_out) {
     auto* d = (bz_dict_t*)dp;
     int64_t n = d ? d->count : 0;
     auto** keys = (void**)malloc((size_t)(n > 0 ? n : 1) * sizeof(void*));
@@ -2958,6 +3175,7 @@ void bz_dict_entry_snapshot_free(void* arrp, int64_t esz,
 void* bz_dict_min_key_gen(void* dp,
                            int (*cmp)(const void* a, const void* b)) {
     auto* d = (bz_dict_t*)dp;
+    dict_lend_keys(d);  // #9543 lane C: a key handed out
     if (!d || d->count == 0 || d->key_size <= 0) return nullptr;
     const void* best = nullptr;
     for (int64_t oi = 0; oi < d->order_count; oi++) {
@@ -2976,6 +3194,7 @@ void* bz_dict_min_key_gen(void* dp,
 void* bz_dict_max_key_gen(void* dp,
                            int (*cmp)(const void* a, const void* b)) {
     auto* d = (bz_dict_t*)dp;
+    dict_lend_keys(d);  // #9543 lane C: a key handed out
     if (!d || d->count == 0 || d->key_size <= 0) return nullptr;
     const void* best = nullptr;
     for (int64_t oi = 0; oi < d->order_count; oi++) {
@@ -3190,6 +3409,8 @@ bool bz_dict_drain_next_str(void* dp, int64_t* cursor,
         // the drain — same reason as bz_dict_keys_str above.
         if (key_w_out)   *key_w_out   = e.key_w;
         if (val_out)     *val_out     = e.val;
+        // #9543 lane C: the caller keeps a plain copy of the value.
+        if (dict_objval_paired(d, e.val)) dict_fnval_giveback(true, e.val);
         // Remove from the bucket (mark deleted, free key storage, nil val).
         free(e.key);
         e.key     = nullptr;
@@ -3221,6 +3442,9 @@ bool bz_dict_drain_next_gen(void* dp, int64_t* cursor,
             *key_out = kc;
         }
         if (val_out) *val_out = e.val;
+        // #9543 lane C: the caller keeps plain copies of the key and value.
+        if (dict_objval_paired(d, e.val)) dict_fnval_giveback(true, e.val);
+        dict_objkey_giveback(d, e.key, key_out != nullptr);
         free(e.key);
         e.key     = nullptr;
         e.val     = nullptr;

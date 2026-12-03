@@ -2994,7 +2994,13 @@ bool Emitter::emitArrayBackedSetInsert(llvm::Value* setArr, llvm::Value* item,
     builder_.CreateCondBr(
         builder_.CreateICmpSLT(curIdx, arrLen), bodyBB, newBB);
     builder_.SetInsertPoint(bodyBB);
-    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
+    // #9543 lane C (§28.9, v0.361): the dedup scan only COMPARES, so an
+    // `Object` element set (stamped, `bz_seq_objfn_pair`) is read without
+    // unpairing it; on an unstamped array the twin is the same read.
+    const bool objElem = elemRef && !elemRef->nullable &&
+        elemRef->kind == sema::TypeRef::Kind::Primitive &&
+        elemRef->primitive == sema::PrimitiveType::Object;
+    auto* ptrFn = declareC(objElem ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(),
                            {ptrTy(), i64(), i64()});
     llvm::Value* ep = builder_.CreateCall(
         ptrFn, {setArr, curIdx, builder_.getInt64(esz)}, "sa.ep");
@@ -11784,6 +11790,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                  &appendRetain);
             if (!emitSetDedupInsert(item, dupDisposer, appendRetain))
                 return nullptr;
+            // #9543 lane C (§28.9 / §8.1, v0.361): a stamped `Set<Object>`
+            // took a reference of its own on a function value it appended; a
+            // fresh producer's reference is handed over to the slot.
+            emitSeqObjFnStoreHandoff(recv, item, recvTy,
+                                     call.args[0].value.get());
             if (isFreshOwnedClassProducer(call.args[0].value.get()))
                 emitDisposeAndReclaim(item);
             return llvm::ConstantInt::get(i32(), 0);  // unit
@@ -12247,6 +12258,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* fn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
                                 {ptrTy(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, slot, builder_.getInt64(esz)});
+            // #9543 lane C (§28.9 / §8.1, v0.361): a stamped `Array<Object>`
+            // took a reference of its own on a function value's object view;
+            // a fresh producer's reference is handed over to the slot.
+            emitSeqObjFnStoreHandoff(recv, v, recvTy, call.args[0].value.get());
             // #9543 lane B (§28.9 / §28.11, v0.361): a stamped `Queue<F>` /
             // `Stack<F>` took a reference of its own in the runtime; a fresh
             // producer's value hands its reference over to the slot.
@@ -12377,7 +12392,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateICmpSLT(curIdx, arrLen), bodyBB, newBB);
             // bodyBB: compare element pointer at curIdx with item.
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
+            // #9543 lane C (§28.9, v0.361): a compare-only scan of a stamped
+            // `Array<Object>` / `Set<Object>` reads without unpairing it.
+            auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(),
                                    {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(
                 ptrFn, {recv, curIdx, builder_.getInt64(esz)}, "ta.ep");
@@ -12419,6 +12436,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 auto* addFn = declareC("bz_array_add",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), i64()});
                 builder_.CreateCall(addFn, {recv, slot, builder_.getInt64(esz)});
+                // #9543 lane C (§28.9, v0.361): see the borrowing `Add` arm.
+                emitSeqObjFnStoreHandoff(recv, item, recvTy,
+                                         call.args[0].value.get());
             }
             builder_.CreateBr(endBB);
             // endBB: PHI for bool result.
@@ -12851,6 +12871,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* fn = declareC("bz_array_insert_at", llvm::Type::getVoidTy(llvm_),
                                 {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz)});
+            // #9543 lane C (§28.9, v0.361): see the `Add` arm.
+            emitSeqObjFnStoreHandoff(recv, v, recvTy, call.args[1].value.get());
             // fix #2204 / §28.3 Unbound owned temporaries / §28.11 "Storing a
             // borrow": the SAME fresh-producer argument leak the #1881 Add/
             // Push/Enqueue fix disposes exists here for a BORROWING array's
@@ -12998,6 +13020,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* fn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
                                 {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz)});
+            // #9543 lane C (§28.9, v0.361): see the `Add` arm.
+            emitSeqObjFnStoreHandoff(recv, v, recvTy, call.args[1].value.get());
             return llvm::ConstantInt::get(i32(), 0);
         }
         // .RemoveAt(i) / .Pop(): T / .Dequeue(): T
@@ -13087,7 +13111,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            // #9543 lane C (§28.9, v0.361): a compare-only scan of a stamped
+            // `Array<Object>` / `Set<Object>` reads without unpairing it.
+            auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* eq =
@@ -13744,7 +13770,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            // #9543 lane C (§28.9, v0.361): a compare-only scan of a stamped
+            // `Array<Object>` / `Set<Object>` reads without unpairing it.
+            auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* eq =
@@ -15757,6 +15785,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                     {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 builder_.CreateCall(fn, {recv, kd, kl, kw, vPtr});
             }
+            // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value / key
+            // column of a stamped table.
+            emitDictObjFnStoreHandoff(recv, v, recvTy,
+                                      call.args[1].value.get(), false);
+            emitDictObjFnStoreHandoff(recv, k, recvTy,
+                                      call.args[0].value.get(), true);
             llvm::BasicBlock* insEnd = builder_.GetInsertBlock();
             builder_.CreateBr(endBB);
             builder_.SetInsertPoint(endBB);
@@ -15923,6 +15957,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
                                     {ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {recv, genKeyPtr(k, keyExpr), vPtr});
+                // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value /
+                // key column of a stamped table.
+                emitDictObjFnStoreHandoff(recv, v, recvTy, valExpr, false);
+                emitDictObjFnStoreHandoff(recv, k, recvTy, keyExpr, true);
                 // fix #1970 / §28.4 / §28.6: for OwningDictionary<K,V>.Add the
                 // value parameter is `owned` and has just been stored into the
                 // dict's table (the duplicate-key branch above already disposed
@@ -15950,6 +15988,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* fn = declareC("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
                                 {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
             builder_.CreateCall(fn, {recv, kd, kl, kw, vPtr});
+            emitDictObjFnStoreHandoff(recv, v, recvTy, valExpr,
+                                      false);  // #9543 lane C
             // fix #1970 / §28.4 / §28.6: see the gen-key branch above — for
             // OwningDictionary<K,V> with a string key, the value (arg 1) has
             // just been transferred. Null the caller's bare owned local/param

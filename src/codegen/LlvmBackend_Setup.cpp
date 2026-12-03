@@ -21864,6 +21864,10 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // value carries (`var g := h.Get();`).
     // LOCALDECL-DEBT: #9061 the mint-pin arm reads a LocalDecl only; a `const` local over a minting call is not handled here (§21.1)
     armDynFnvalMintPin(dynamic_cast<const ast::LocalDecl*>(declNode), init, v);
+    // #9543 lane C (§28.9, v0.361): `var o: Object := <function value>`.
+    // LOCALDECL-DEBT: #9543 a `const` local keeps the base behaviour (no pin): never a release, only the pre-existing leak/borrow (§21.1)
+    armObjectFnvalLocalPin(dynamic_cast<const ast::LocalDecl*>(declNode),
+                           declType, init, v);
     // #9543 lane D (§28.9 / §30.5, v0.361): the scope-end release of the
     // reference a sharing `await` read took for this local.
     armSharedObjectAwaitPin(declNode, init);
@@ -37472,6 +37476,82 @@ static bool isBuiltinArrayFunctionElementStore(const ast::Expr* callee, size_t i
     return rt->genericArgs[slotArg]->kind == sema::TypeRef::Kind::Function;
 }
 
+// #9543 lane C (§28.9 / §28.11 / §8.1, v0.361): the OBJECT twin of
+// `isBuiltinArrayFunctionElementStore` — is argument `i` of a built-in
+// `Array<Object>` (`Add` / `Insert` / `Set`) or `Set<Object>` (`Add` /
+// `TryAdd`) store a FUNCTION-typed value boxed at the slot? Such a container
+// is stamped at construction (`bz_seq_objfn_pair`): its store takes a
+// reference of its own on a function value's object view, and the store's
+// hand-off (`emitSeqObjFnStoreHandoff`) re-counts it for a released local
+// (`bz_seq_fnval_relieved`). An unstamped or unpaired container's relief
+// retains a reference it never gives back (a leak, never a release).
+static bool isBuiltinObjectFunctionElementStore(const ast::Expr* callee,
+                                                size_t i,
+                                                const ast::Expr* arg,
+                                                const sema::SemaContext& ctx) {
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    if (!ma || !ma->target || !arg) return false;
+    const sema::TypeRef* rt = ctx.exprType(*ma->target);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    auto isObj = [](const sema::TypeRef* t) {
+        return t && t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive == sema::PrimitiveType::Object;
+    };
+    const std::string_view head = rt->headName();
+    const std::string_view m = ma->member;
+    const sema::TypeRef* at = ctx.exprType(*arg);
+    if (!at || at->kind != sema::TypeRef::Kind::Function || at->nullable)
+        return false;
+    // The dictionary rows (`emitDictObjFnStoreHandoff`): `Add` / `TryAdd` of
+    // a built-in `Dictionary` / `SortedDictionary` whose key (argument 0) or
+    // value (argument 1) column is `Object`.
+    if ((head == "Dictionary" || head == "SortedDictionary") &&
+        rt->genericArgs.size() == 2 && (m == "Add" || m == "TryAdd"))
+        return i < 2 && isObj(rt->genericArgs[i]) &&
+               !(i == 0 && rt->genericArgs[0]->nullable);
+    if (rt->genericArgs.size() != 1 || !isObj(rt->genericArgs[0]))
+        return false;
+    bool row = false;
+    if (head == "Array")
+        row = (m == "Add" && i == 0) || (m == "Insert" && i == 1) ||
+              (m == "Set" && i == 1);
+    else if (head == "Set")
+        row = (m == "Add" || m == "TryAdd") && i == 0;
+    return row;
+}
+
+// #9543 lane C (§28.9 / §28.11, v0.361): the COMPARE-ONLY twin — is argument
+// `i` a FUNCTION-typed value a built-in `Array<Object>` / `Set<Object>`
+// (`Remove` / `Contains`) or an `Object`-keyed `Dictionary` /
+// `SortedDictionary` (`Remove` / `ContainsKey`) only compares against its
+// slots? No reference is kept, so the local keeps (and releases) its own.
+static bool isBuiltinObjectFunctionCompareOnlyArg(const ast::Expr* callee,
+                                                  size_t i,
+                                                  const ast::Expr* arg,
+                                                  const sema::SemaContext& ctx) {
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    if (!ma || !ma->target || !arg || i != 0) return false;
+    const sema::TypeRef* rt = ctx.exprType(*ma->target);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    const sema::TypeRef* at = ctx.exprType(*arg);
+    if (!at || at->kind != sema::TypeRef::Kind::Function) return false;
+    auto isObj = [](const sema::TypeRef* t) {
+        return t && t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive == sema::PrimitiveType::Object;
+    };
+    const std::string_view head = rt->headName();
+    const std::string_view m = ma->member;
+    if (rt->genericArgs.empty() || !isObj(rt->genericArgs[0])) return false;
+    if ((head == "Array" || head == "Set") && rt->genericArgs.size() == 1)
+        return m == "Remove" || m == "Contains";
+    if ((head == "Dictionary" || head == "SortedDictionary") &&
+        rt->genericArgs.size() == 2)
+        return m == "Remove" || m == "ContainsKey";
+    return false;
+}
+
 // fix #9839 (§28.9 / §28.11 / §27.5, v0.360): is a store into `t` one that
 // TAKES a reference of its own to a borrowed function value? The ONE
 // predicate the closure escape walk (`ClosureEscapeWalker::
@@ -50589,8 +50669,18 @@ struct ClosureEscapeWalker {
                 // receiver (a user class, a Stack, a Dictionary, a generic
                 // `Array<T>` whose instantiation is unknown here) keeps the
                 // conservative escape.
+                // #9543 lane C (§28.9, v0.361): a compare-only argument of an
+                // `Object`-element built-in (isBuiltinObjectFunctionCompareOnlyArg).
+                if (!safeArg && c->args[ai].modifier.empty() &&
+                    c->args[ai].name.empty() &&
+                    argIsTarget(c->args[ai].value.get()) &&
+                    isBuiltinObjectFunctionCompareOnlyArg(
+                        c->callee.get(), ai, c->args[ai].value.get(), ctx))
+                    safeArg = true;
                 if (!safeArg && argIsTarget(c->args[ai].value.get()) &&
-                    isBuiltinArrayFunctionElementStore(c->callee.get(), ai, ctx)) {
+                    (isBuiltinArrayFunctionElementStore(c->callee.get(), ai, ctx) ||
+                     isBuiltinObjectFunctionElementStore(  // #9543 lane C
+                         c->callee.get(), ai, c->args[ai].value.get(), ctx))) {
                     inReferenceTakingSite_ = true;
                     storedIntoSharedRefSlot_ = true;
                 }
@@ -66368,8 +66458,10 @@ void Emitter::collectBoxCaptureLocals(
                     // (isBuiltinArrayFunctionElementStore), exactly like the
                     // class-field store below.
                     if (c->args[ai].modifier.empty() && bareLocal(av) &&
-                        isBuiltinArrayFunctionElementStore(c->callee.get(), ai,
-                                                           ctx_)) {
+                        (isBuiltinArrayFunctionElementStore(c->callee.get(), ai,
+                                                            ctx_) ||
+                         isBuiltinObjectFunctionElementStore(  // #9543 lane C
+                             c->callee.get(), ai, av, ctx_))) {
                         noteFieldStored(av);
                         continue;
                     }
@@ -69914,7 +70006,12 @@ void Emitter::collectBoxStorageFields() {
             ok[m] = true;   // "box only" until a store says otherwise
         }
     }
-    if (ok.empty()) return;
+    if (ok.empty()) {
+        // #9543 lane C (§28.9, v0.361): the boxed-return minters need no
+        // field (collectDynFnvalReadSides seeds them on its own).
+        collectDynFnvalReadSides();
+        return;
+    }
 
     // fix #8215 (§28.9 / §8.6, v0.357): the DYNAMIC classification's two
     // facts per candidate field. `sawBox`: some write (a store or the
@@ -71175,7 +71272,12 @@ void Emitter::collectValueLikeChoiceFieldOwners() {
 // `inLambda` is set for a read inside a lambda body (a capture).
 namespace {
 struct DynFnvalUseWalk {
-    enum class Use { Other, Inspect, CastCallee, StoreRhs, Return, SinkStore };
+    // #9543 lane C: Discard (the value of an expression statement or of
+    // `_ := e`) and LocalInit (a `var` initializer; `aux` is the LocalDecl)
+    // are told apart from Other only for a call of a boxed-return minter;
+    // every other client treats them as Other.
+    enum class Use { Other, Inspect, CastCallee, StoreRhs, Return, SinkStore,
+                     Discard, LocalInit };
     std::function<bool(const ast::Expr*)> tracked;
     // An `as` / compare target type a function value cannot have.
     std::function<bool(const ast::TypeTestExpr*)> castCannotYieldFnval;
@@ -71337,7 +71439,7 @@ struct DynFnvalUseWalk {
         const Use o = Use::Other;
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
             if (onLocal) onLocal(ld, lambdaDepth > 0);
-            expr(ld->initializer.get(), o); return; }
+            expr(ld->initializer.get(), Use::LocalInit, ld); return; }
         if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
             expr(lc->value.get(), o); return; }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
@@ -71362,11 +71464,11 @@ struct DynFnvalUseWalk {
             expr(rs->value.get(), lambdaDepth == 0 ? Use::Return : o);
             return; }
         if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
-            expr(es->expr.get(), o); return; }
+            expr(es->expr.get(), Use::Discard); return; }
         if (auto* th = dynamic_cast<const ast::ThrowStmt*>(s)) {
             expr(th->value.get(), o); return; }
         if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
-            expr(ds->value.get(), o); return; }
+            expr(ds->value.get(), Use::Discard); return; }
         if (auto* ys = dynamic_cast<const ast::YieldStmt*>(s)) {
             if (lambdaDepth == 0) sawYield = true;
             expr(ys->value.get(), o); return; }
@@ -71435,7 +71537,9 @@ struct DynFnvalUseWalk {
 void Emitter::collectDynFnvalReadSides() {
     dynFnvalCastCallees_.clear();
     fnvalMintMethods_.clear();
-    if (dynFnvalStorageFields_.empty()) return;
+    // #9543 lane C (§28.9, v0.361): the walk also seeds the methods that
+    // return a FUNCTION value boxed at `Object` (boxMintSeeds below), so it
+    // runs even when no field is a candidate.
     std::unordered_set<const sema::Symbol*> cand;
     for (const void* p : dynFnvalStorageFields_)
         cand.insert(static_cast<const sema::Symbol*>(p));
@@ -71519,8 +71623,38 @@ void Emitter::collectDynFnvalReadSides() {
             ctx_.exprSymbol(*ce->callee));
     };
 
+    // #9543 lane C (§28.9, v0.361): every call of a mint-eligible method,
+    // with the context its value is used in, so a boxed-return minter
+    // (boxMintSeeds) mints only when EVERY call discharges the reference it
+    // hands out (see the selection after the fixpoint).
+    struct MintCallUse {
+        const sema::MethodSymbol* m;
+        const ast::Expr* call;
+        DynFnvalUseWalk::Use use;
+        const ast::Node* aux;
+        bool inLambda;
+        bool unsupported;
+        const ast::MethodDecl* inDecl;          // the walked method body
+        const sema::MethodSymbol* inMethod;     // its symbol
+        const sema::MethodSymbol* inMint;       // its symbol iff mint-eligible
+        bool inYieldingBody = false;
+    };
+    std::vector<MintCallUse> mintCallUses;
+    const ast::MethodDecl* curDecl = nullptr;
+    const sema::MethodSymbol* curDeclSym = nullptr;
+    std::unordered_map<const sema::MethodSymbol*, bool> eligibleCache;
+    auto mintCandidateCall = [&](const ast::Expr* e) -> const sema::MethodSymbol* {
+        const sema::MethodSymbol* m = calleeMethod(e);
+        if (!m) return nullptr;
+        auto it = eligibleCache.find(m);
+        if (it == eligibleCache.end())
+            it = eligibleCache.emplace(m, mintEligible(m) != nullptr).first;
+        return it->second ? m : nullptr;
+    };
     DynFnvalUseWalk w;
-    w.tracked = [&](const ast::Expr* e) { return fieldOf(e) != nullptr; };
+    w.tracked = [&](const ast::Expr* e) {
+        return fieldOf(e) != nullptr || mintCandidateCall(e) != nullptr;
+    };
     w.castCannotYieldFnval = [&](const ast::TypeTestExpr* tt) {
         if (!tt->testType) return false;
         const sema::TypeRef* t = ctx_.resolvedType(*tt->testType);
@@ -71544,6 +71678,11 @@ void Emitter::collectDynFnvalReadSides() {
     };
     w.onUse = [&](const ast::Expr* e, DynFnvalUseWalk::Use u,
                   const ast::Node* aux, bool inLambda) {
+        if (const sema::MethodSymbol* cm = mintCandidateCall(e)) {
+            mintCallUses.push_back({cm, e, u, aux, inLambda, bodyUnsupported,
+                                    curDecl, curDeclSym, curMethod});
+            return;
+        }
         const sema::Symbol* f = fieldOf(e);
         if (!f) return;
         touched.push_back(f);
@@ -71575,8 +71714,35 @@ void Emitter::collectDynFnvalReadSides() {
     // transfers), or `null`; anything else keeps the method out.
     std::unordered_set<const sema::MethodSymbol*> badReturn;
     std::unordered_set<const sema::MethodSymbol*> eligibleSeen;
+    // #9543 lane C (§28.9, v0.361): a mint-eligible method one of whose
+    // returns boxes a FUNCTION value at its `Object` return type (the value
+    // is statically a function type, or an `Object` local initialized from
+    // one). Such a method mints at EVERY return (mintDynFnvalReturnRef: a
+    // run-time-tested retain, except a lambda literal's own +1, which
+    // transfers), so its caller owns one reference of a function-value
+    // result: `var o := M(...)` holds it in the scope-end pin when every use
+    // of `o` is one the reference need not outlive (armDynFnvalMintPin), and
+    // leaks it otherwise. Before, the return handed the caller a +0 view: a
+    // fresh lambda leaked and a borrowed one dangled once its holder died.
+    std::unordered_set<const sema::MethodSymbol*> boxMintSeeds;
+    auto isFnTy = [](const sema::TypeRef* t) {
+        return t && t->kind == sema::TypeRef::Kind::Function;
+    };
+    auto returnBoxesFnval = [&](const ast::Expr* value) {
+        if (!value) return false;
+        if (isFnTy(ctx_.exprType(*value))) return true;
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(value);
+        if (!id) return false;
+        auto* loc = dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        // LOCALDECL-DEBT: #9543 a returned `const` local is not a boxed-return seed: its method keeps the base +0 return (§21.1)
+        auto* ld = loc ? dynamic_cast<const ast::LocalDecl*>(loc->decl) : nullptr;
+        return ld && ld->initializer && isObjectTy(ctx_.exprType(*id)) &&
+               isFnTy(ctx_.exprType(*ld->initializer));
+    };
     w.onReturn = [&](const ast::Expr* value) {
         if (!curMethod) return;
+        if (!bodyUnsupported && returnBoxesFnval(value))
+            boxMintSeeds.insert(curMethod);
         if (bodyUnsupported) { badReturn.insert(curMethod); return; }
         if (fieldOf(value)) return;  // recorded by onUse (Use::Return)
         if (dynamic_cast<const ast::NullLiteralExpr*>(value)) return;
@@ -71599,10 +71765,13 @@ void Emitter::collectDynFnvalReadSides() {
         const sema::MethodSymbol* savedM = curMethod;
         bodyUnsupported = unsupported;
         curMethod = mintM;
+        const std::size_t firstCallUse = mintCallUses.size();
         walk();
         if (w.sawYield) {
             for (const sema::Symbol* f : touched) declined.insert(f);
             if (mintM) yieldingMethods.insert(mintM);
+            for (std::size_t k = firstCallUse; k < mintCallUses.size(); ++k)
+                mintCallUses[k].inYieldingBody = true;
         }
         bodyUnsupported = savedU;
         curMethod = savedM;
@@ -71648,6 +71817,10 @@ void Emitter::collectDynFnvalReadSides() {
             const sema::MethodSymbol* mintM =
                 ms && mintEligible(ms) == md ? ms : nullptr;
             if (mintM) eligibleSeen.insert(mintM);
+            const ast::MethodDecl* savedDecl = curDecl;
+            const sema::MethodSymbol* savedDeclSym = curDeclSym;
+            curDecl = md;
+            curDeclSym = ms;
             walkBody(hasMod(md->modifiers, "async"), mintM, [&] {
                 if (md->exprBody) {
                     w.onReturn(md->exprBody.get());
@@ -71658,6 +71831,8 @@ void Emitter::collectDynFnvalReadSides() {
                 for (const ast::Param& p : md->params)
                     w.expr(p.defaultValue.get(), o);
             });
+            curDecl = savedDecl;
+            curDeclSym = savedDeclSym;
             contracts(md->contractClauses);
             return; }
         if (auto* od = dynamic_cast<const ast::OperatorDecl*>(mem)) {
@@ -71706,7 +71881,8 @@ void Emitter::collectDynFnvalReadSides() {
     }
     if (w.incomplete) {
         // Fail closed: a read the walk could not classify may keep the
-        // value, so no field keeps the counted discipline.
+        // value, so no field keeps the counted discipline (and no boxed-
+        // return minter: a call the walk could not see may hold its value).
         dynFnvalStorageFields_.clear();
         return;
     }
@@ -71745,6 +71921,108 @@ void Emitter::collectDynFnvalReadSides() {
     // calls of other such methods: harmless, but pointless; it stays only
     // while it can return a kept field's value through some chain.
     fnvalMintMethods_.insert(mint.begin(), mint.end());
+
+    // #9543 lane C (§28.9, v0.361): the boxed-return minters. A seeded,
+    // non-iterator method mints only while EVERY call of it discharges the
+    // reference it hands out, so no caller that was clean on the +0 return
+    // can be left holding an undropped one:
+    //   * `var g := M(…)` in a method body (not a lambda, async, iterator,
+    //     destructor or accessor body) whose every use of `g` is pin-safe
+    //     -- armDynFnvalMintPin releases it at `g`'s scope end;
+    //   * an expression statement / `_ := M(…)` -- released at once;
+    //   * the callee cast `(M(…) as F)!(…)` outside a lambda -- adopted and
+    //     released at the K8 boundary;
+    //   * `return M(…)` of a minting method -- the reference transfers;
+    //   * `:=` into a kept field -- the store adopts it.
+    // Every reference to the method that is not such a call's callee (a
+    // method reference, a call the walk did not classify) keeps it out.
+    std::unordered_set<const sema::MethodSymbol*> boxMint;
+    // An instance method of a type with a base list may implement an
+    // interface member; a call dispatched through the interface would not
+    // discharge the reference, so only a static method or one of a type
+    // with no base list qualifies.
+    auto boxMintCandidate = [&](const sema::MethodSymbol* m) {
+        if (!m || !eligibleSeen.count(m) || yieldingMethods.count(m) ||
+            mint.count(m))
+            return false;
+        const ast::MethodDecl* md = mintEligible(m);
+        if (!md) return false;
+        if (hasMod(md->modifiers, "static")) return true;
+        // SEAM-ACCESSOR: mintEligible proved the parent is a local TypeDecl. #3152
+        auto* ptd = dynamic_cast<const ast::TypeDecl*>(m->parent->decl);
+        return ptd && ptd->baseTypes.empty();
+    };
+    for (const sema::MethodSymbol* m : boxMintSeeds)
+        if (boxMintCandidate(m)) boxMint.insert(m);
+    // A FORWARDER (`return M(k);` of a candidate) is a candidate too: its
+    // return hands the callee's reference on (mintDynFnvalReturnRef skips
+    // a minting call), so its own callers must discharge it in turn.
+    for (bool grew = !boxMint.empty(); grew;) {
+        grew = false;
+        for (const MintCallUse& u : mintCallUses)
+            if (u.use == DynFnvalUseWalk::Use::Return && !u.inLambda &&
+                boxMint.count(u.m) && boxMintCandidate(u.inMint) &&
+                boxMint.insert(u.inMint).second)
+                grew = true;
+    }
+    if (!boxMint.empty()) {
+        std::unordered_set<const ast::Expr*> seenCallExprs;
+        for (const MintCallUse& u : mintCallUses) {
+            seenCallExprs.insert(u.call);
+            if (auto* ce = dynamic_cast<const ast::CallExpr*>(u.call))
+                if (ce->callee) seenCallExprs.insert(ce->callee.get());
+        }
+        for (const auto& [ex, sym] : ctx_.allExprSymbols()) {
+            auto* ms = dynamic_cast<const sema::MethodSymbol*>(sym);
+            if (ms && boxMint.count(ms) && !seenCallExprs.count(ex))
+                boxMint.erase(ms);
+        }
+        std::unordered_map<const ast::LocalDecl*, bool> pinSafeCache;
+        auto handled = [&](const MintCallUse& u) {
+            using U = DynFnvalUseWalk::Use;
+            switch (u.use) {
+            case U::Discard:
+                return true;
+            case U::CastCallee:
+                return !u.inLambda && !u.unsupported && !u.inYieldingBody;
+            case U::Return:
+                return !u.inLambda && u.inMint &&
+                       (mint.count(u.inMint) || boxMint.count(u.inMint));
+            case U::StoreRhs: {
+                const sema::Symbol* to =
+                    u.aux ? fieldOf(static_cast<const ast::Expr*>(u.aux))
+                          : nullptr;
+                return to && kept.count(to);
+            }
+            case U::LocalInit: {
+                auto* ld = static_cast<const ast::LocalDecl*>(u.aux);
+                if (!ld || u.inLambda || u.unsupported || u.inYieldingBody ||
+                    !u.inDecl || !u.inMethod || ld->isUsing ||
+                    ld->isBindAtomClause)
+                    return false;
+                if (methodFns_.find(const_cast<sema::MethodSymbol*>(
+                        u.inMethod)) == methodFns_.end())
+                    return false;
+                auto pc = pinSafeCache.find(ld);
+                if (pc == pinSafeCache.end())
+                    pc = pinSafeCache.emplace(
+                        ld, dynFnvalMintPinSafeIn(u.inDecl, ld)).first;
+                return pc->second;
+            }
+            default:
+                return false;
+            }
+        };
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (const MintCallUse& u : mintCallUses)
+                if (boxMint.count(u.m) && !handled(u)) {
+                    boxMint.erase(u.m);
+                    changed = true;
+                }
+        }
+        fnvalMintMethods_.insert(boxMint.begin(), boxMint.end());
+    }
     for (const auto& [tt, f] : castCallees)
         if (kept.count(f) && tt && tt->operand)
             dynFnvalCastCallees_.insert(tt->operand.get());
@@ -71779,9 +72057,57 @@ void Emitter::mintDynFnvalReturnRef(llvm::Value* v, const ast::Expr* value) {
     if (it == methodFns_.end() || it->second != currentFn_) return;
     if (dynamic_cast<const ast::NullLiteralExpr*>(value)) return;
     if (isDynFnvalMintCall(value)) return;  // its reference transfers
+    // #9543 lane C (§28.9, v0.361): a lambda literal boxed at the `Object`
+    // return carries its formation's +1, which no scope-end release of the
+    // callee sees: it transfers. Every other function-typed value retains
+    // (a borrow; a +1 the callee kept would leak, never dangle).
+    if (dynamic_cast<const ast::LambdaExpr*>(peelPostfixBang(value))) return;
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
     if (!bb || terminatorOrNull(bb)) return;
     emitObjectSlotFnvalOp(v, /*retain=*/true);
+}
+
+
+// #9543 lane C (§28.9 / §8.1, v0.361): S20, a FUNCTION value bound to an
+// `Object` local (`var o: Object := h.cb;`). The binding stores the value's
+// object view and takes no reference, so a borrowed value dangled once its
+// holder died (`(o as Fn)!()` after `h`'s scope end) and a lambda literal's
+// formation +1 was never released. When every use of `o` is one the
+// reference need not outlive (dynFnvalMintPinSafe: an inspection, a callee
+// cast, a store into a kept field whose store retains, a rebinding of `o`),
+// the local's value gets a reference of its own held in a scope-end pin: the
+// value is retained (a lambda literal is left to the closure-local release
+// the escape walk already arms for it). The pin slot is separate from `o`'s, so a rebinding does not
+// change what it releases. Any other use leaves the base behaviour.
+void Emitter::armObjectFnvalLocalPin(const ast::LocalDecl* ld,
+                                     const ast::Type* declTypeNode,
+                                     const ast::Expr* init, llvm::Value* v) {
+    if (!ld || !init || !v || !v->getType()->isPointerTy()) return;
+    if (ld->isUsing || ld->isBindAtomClause || !declTypeNode) return;
+    const sema::TypeRef* declType = ctx_.resolvedType(*declTypeNode);
+    if (!declType || declType->kind != sema::TypeRef::Kind::Primitive ||
+        declType->primitive != sema::PrimitiveType::Object)
+        return;
+    const sema::TypeRef* it = ctx_.exprType(*init);
+    if (!it || it->kind != sema::TypeRef::Kind::Function) return;
+    if (!currentFn_ || disposeStack_.empty() || smStateStruct_ ||
+        emittingDisposerBody_ || !currentMethod_)
+        return;
+    auto mf = methodFns_.find(currentMethod_);
+    if (mf == methodFns_.end() || mf->second != currentFn_) return;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || terminatorOrNull(bb)) return;
+    // A lambda literal's formation +1 is the closure-local discipline's
+    // (the escape walk arms the local's own scope-end release when it does
+    // not escape): adopting it here as well would release it twice.
+    if (dynamic_cast<const ast::LambdaExpr*>(init)) return;
+    if (!dynFnvalMintPinSafe(ld)) return;
+    emitObjectSlotFnvalOp(v, /*retain=*/true);
+    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    builder_.CreateStore(v, pin);
+    Disposal d{pin, nullptr};
+    d.objectFnvalRelease = true;
+    disposeStack_.back().push_back(d);
 }
 
 
@@ -71797,7 +72123,15 @@ bool Emitter::dynFnvalMintPinSafe(const ast::LocalDecl* ld) {
     if (!ld || !currentMethod_) return false;
     // SEAM-DEBT: #9061 AST-gated read of the current method's decl: null if the method symbol carries no AST decl, so the arm declines; drain onto a sema accessor
     auto* md = dynamic_cast<const ast::MethodDecl*>(currentMethod_->decl);
-    if (!md) return false;
+    return dynFnvalMintPinSafeIn(md, ld);
+}
+
+
+// #9543 lane C (§28.9, v0.361): dynFnvalMintPinSafe over a given method body
+// (the boxed-return minter selection asks it before any body is lowered).
+bool Emitter::dynFnvalMintPinSafeIn(const ast::MethodDecl* md,
+                                    const ast::LocalDecl* ld) {
+    if (!md || !ld) return false;
     bool found = false;
     bool safe = true;
     DynFnvalUseWalk w;
@@ -73267,6 +73601,9 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
     // never borrows.
     stampOwningElemDisposer(arr, elemRef, /*owning=*/common::isOwningPrefixedName(name) ||
                                               collectionLiteralElementsAllFresh(cl));
+    // #9543 lane C (§28.9 / §8.1, v0.361): an `Array<Object>` literal pairs
+    // the function values it holds (stamped while still empty).
+    emitSeqObjFnStamp(arr, collTy);
 
     // fix #5414 (§4.4 / §28.9 / §28.11, v0.315): a non-owning
     // Array<Rec>/Stack<Rec>/Queue<Rec> literal (or interface/Object element)
@@ -73687,6 +74024,9 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         llvm::AllocaInst* slot = entryAlloca(ev->getType());
         builder_.CreateStore(ev, slot);
         builder_.CreateCall(addFn, {arr, slot, builder_.getInt64(esz)});
+        // #9543 lane C (§28.9, v0.361): a fresh producer's reference becomes
+        // the stamped `Array<Object>` slot's.
+        emitSeqObjFnStoreHandoff(arr, ev, collTy, elemPtr.get());
     }
     // #1292: restore the enclosing unwind target now the element evals are done.
     unwindTarget_ = clitSavedUnwind;
@@ -74569,6 +74909,9 @@ llvm::Value* Emitter::materializeArrayBackedSetLiteral(
     // separately probed — same status as the OwningStack/OwningQueue/OwningSet
     // tags #2608 records as inferred. `owning` is the concrete head test.
     stampOwningElemDisposer(arr, elemRef, owning);
+    // #9543 lane C (§28.9 / §8.1, v0.361): a `Set<Object>` literal pairs the
+    // function values it holds (stamped while still empty).
+    emitSeqObjFnStamp(arr, setTy);
 
     // --- 2. #1292 / §15.4 L2170: unwind cleanup around the element evals. ---
     llvm::BasicBlock* savedUnwind = unwindTarget_;
@@ -74617,6 +74960,9 @@ llvm::Value* Emitter::materializeArrayBackedSetLiteral(
                 "Set/OwningSet literal element — #1070");
             break;
         }
+        // #9543 lane C (§28.9, v0.361): a fresh producer's reference becomes
+        // the stamped `Set<Object>` slot's.
+        emitSeqObjFnStoreHandoff(arr, ev, setTy, elemPtr.get());
     }
     unwindTarget_ = savedUnwind;
     unwindScopeDepth_ = savedDepth;
@@ -75029,6 +75375,12 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
             if (isPlusOneStringProducer(cl->keys[i].get()))
                 emitStringRelease(k);
         }
+        // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value / key
+        // column of the (stamped) table.
+        emitDictObjFnStoreHandoff(dict, v, dictTy, cl->elements[i].get(),
+                                  false);
+        if (keyTy)
+            emitDictObjFnStoreHandoff(dict, k, dictTy, cl->keys[i].get(), true);
     }
     return dict;
 }

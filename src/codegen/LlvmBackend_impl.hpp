@@ -1035,6 +1035,11 @@ bool calleeBodyUsesFormalOnlyByInvocation(const ast::MethodDecl& md,
 bool stmtsUseNameOnlyByInvocation(
         const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
         std::string_view name);
+// #9543 lane C: the same, also admitting `(name as F)!(a)` (Object name).
+bool stmtsUseNameOnlyByInvocationOrCastCallee(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        std::string_view name);
+bool stmtsUseEntryNameOnlyByCastCallee(const std::vector<std::unique_ptr<ast::Stmt>>&, std::string_view);
 // The same walk over the statements AFTER index `from` of one block.
 bool stmtsAfterUseNameOnlyByInvocation(
         const std::vector<std::unique_ptr<ast::Stmt>>& stmts, std::size_t from,
@@ -17721,6 +17726,36 @@ private:
     void emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
                                     const sema::TypeRef* collTy,
                                     const ast::Expr* arg);
+    // #9543 lane C (§28.9 / §8.1, v0.361): the OBJECT pairing of a built-in
+    // `Array<Object>` / `Set<Object>` (runtime stamp 2, `bz_seq_objfn_pair`):
+    // every take and give-back of the container tests its occupant, and only
+    // a function value's object view is paired. Like lane B's stamp, the
+    // stamp decides the runtime's take and give-back and these only gate
+    // codegen's precision steps. Defined in LlvmBackend_ElementPolicy.cpp.
+    bool isSeqObjFnSlotPaired(const sema::TypeRef* collTy) const;
+    void emitSeqObjFnStamp(llvm::Value* coll, const sema::TypeRef* collTy);
+    // The hand-off half of a store of `v` (spelled `arg`, a FUNCTION-typed
+    // source boxed at the Object slot) into a stamped `coll`: a fresh
+    // producer's reference becomes the slot's (`bz_seq_fnval_adopt`).
+    void emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
+                                  const sema::TypeRef* collTy,
+                                  const ast::Expr* arg);
+    // #9543 lane C: the OBJECT pairing of a built-in `Dictionary` /
+    // `SortedDictionary` whose value (`vals`) and/or key (`keys`) type is
+    // `Object` (runtime `bz_dict_objfn_pair`, stamped while EMPTY). Returns
+    // false (both out-params false) for every other type.
+    bool isDictObjFnPaired(const sema::TypeRef* dictTy, bool* vals,
+                           bool* keys) const;
+    void emitDictObjFnStamp(llvm::Value* dict, const sema::TypeRef* dictTy);
+    // The hand-off half of a store of `v` (spelled `arg`, a FUNCTION-typed
+    // source boxed at the Object value / key slot) into a stamped `dict`.
+    void emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
+                                   const sema::TypeRef* dictTy,
+                                   const ast::Expr* arg, bool isKey);
+    // The `as`-to-a-function-type TypeTestExpr that is the CALLEE of the call
+    // being lowered (`(o as F)!(a)`), null otherwise (lane C's confirmed
+    // cast-callee read, LlvmBackend_Layout.cpp).
+    const ast::TypeTestExpr* objCastCallee_ = nullptr;
     // The CallExpr whose result the chain arm (`q.Dequeue()()`, Calls2's
     // `!calleeSym` arm) releases right after invoking it, while that callee
     // is being lowered; null otherwise.
@@ -27720,13 +27755,25 @@ private:
     void mintDynFnvalReturnRef(llvm::Value* v, const ast::Expr* value);
     // At `as`-to-function-type over a kept field read in callee position:
     // retain the occupant (iff a function value) until the K8 boundary.
-    void deferDynFnvalCastCalleeRetainToK8(llvm::Value* obj);
+    void deferDynFnvalCastCalleeRetainToK8(llvm::Value* obj,
+                                           bool retain = true);
+    // #9543 lane C (§28.9, v0.361): whether the deferral above can be made
+    // at the current insertion point (asked before a lent read is confirmed).
+    bool canDeferDynFnvalCastCalleeRetainToK8();
     // At `var g := <mint call>;`: adopt the call's reference into a pin slot
     // released at scope end, when every use of `g` is one the reference
     // need not outlive. Otherwise the reference leaks.
     void armDynFnvalMintPin(const ast::LocalDecl* ld, const ast::Expr* init,
                             llvm::Value* v);
     bool dynFnvalMintPinSafe(const ast::LocalDecl* ld);
+    bool dynFnvalMintPinSafeIn(const ast::MethodDecl* md,
+                               const ast::LocalDecl* ld);
+    // #9543 lane C (§28.9, v0.361): `var o: Object := <function value>` --
+    // a scope-end pin of a reference of the local's own, when every use of
+    // `o` is pin-safe (see the definition).
+    void armObjectFnvalLocalPin(const ast::LocalDecl* ld,
+                                const ast::Type* declTypeNode,
+                                const ast::Expr* init, llvm::Value* v);
 
     // fix #8215: `bz_box_retain` (retain=true) / `bz_box_release` (false) on
     // `obj` IFF its runtime value is a genuine §8.6 box -- not null, not a

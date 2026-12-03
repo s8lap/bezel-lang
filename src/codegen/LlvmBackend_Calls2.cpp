@@ -10448,6 +10448,23 @@ llvm::Value* Emitter::lowerCall(const ast::CallExpr& call) {
             : slot(s), saved(s) { slot = v; }
         ~CallSiteLocScope() { slot = saved; }
     } callSiteLocScope(callSiteLoc_, call.span.begin);
+    // #9543 lane C (§28.9, v0.361): the `as`-to-a-function-type CALLEE of
+    // this call (`(o as F)!(a)`), for the confirmed cast-callee read
+    // (LlvmBackend_Layout.cpp); restored for every nested call.
+    struct ObjCastCalleeScope {
+        const ast::TypeTestExpr*& slot;
+        const ast::TypeTestExpr* saved;
+        ObjCastCalleeScope(const ast::TypeTestExpr*& s,
+                           const ast::TypeTestExpr* v)
+            : slot(s), saved(s) { slot = v; }
+        ~ObjCastCalleeScope() { slot = saved; }
+    } objCastCalleeScope(objCastCallee_, [&]() -> const ast::TypeTestExpr* {
+        const ast::Expr* c = call.callee.get();
+        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(c))
+            c = pb->operand.get();
+        auto* tt = dynamic_cast<const ast::TypeTestExpr*>(c);
+        return tt && tt->op == "as" ? tt : nullptr;
+    }());
     // fix #5943 (§27.7.1, v0.338): `Object`'s members on a function-typed
     // receiver, decided before the dispatch (no arm there knows the kind).
     llvm::Value* v = lowerFnValObjectMemberCall(call);
@@ -24038,6 +24055,14 @@ namespace {
 struct FormalInvocationOnlyWalk {
     std::string_view name;
     bool ok = true;
+    // #9543 lane C (§28.9 / §8.1, v0.361): also admit the CAST-CALLEE
+    // invocation of an Object-typed name, `(name as F)!(a)` / `(name as
+    // F)(a)`, at depth 0: the cast's result is called and kept nowhere. Off
+    // by default; see stmtsUseNameOnlyByInvocationOrCastCallee.
+    bool allowCastCallee = false;
+    // ... and the cast-callee invocation of an entry variable's `Key` /
+    // `Value`, `(name.Key as F)!(a)`: the same shape one member down.
+    bool allowEntryCastCallee = false;
     // fix #8743 (§7.7 / §12.7 / §28.14, v0.359): also admit the two
     // INSPECTIONS of the formal that read nothing out of it and keep
     // nothing: a comparison against the `null` literal (`name = null`,
@@ -24800,6 +24825,26 @@ struct FormalInvocationOnlyWalk {
             return;
         }
         if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if ((allowCastCallee || allowEntryCastCallee) && lambdaDepth == 0) {
+                const ast::Expr* cc = c->callee.get();
+                if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(cc))
+                    cc = pb->operand.get();
+                auto* tt = dynamic_cast<const ast::TypeTestExpr*>(cc);
+                if (tt && tt->op == "as" && allowCastCallee &&
+                    isName(tt->operand.get())) {
+                    args(c->args);
+                    return;
+                }
+                if (tt && tt->op == "as" && allowEntryCastCallee) {
+                    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                        tt->operand.get());
+                    if (ma && isName(ma->target.get()) &&
+                        (ma->member == "Key" || ma->member == "Value")) {
+                        args(c->args);
+                        return;
+                    }
+                }
+            }
             // fix-forward #9112 (§28.11 / §28.9 / §14.1, v0.359): the formal
             // stored as an ELEMENT of an `Array<T>` / `IList<T>` field of the
             // class (`items.Add(x)` / `items.Insert(i, x)`). At a function
@@ -25106,6 +25151,34 @@ bool stmtsUseNameOnlyByInvocation(
     if (name.empty()) return false;
     FormalInvocationOnlyWalk w{name};
     w.allowInspection = false;
+    w.stmts(stmts);
+    return w.ok;
+}
+
+// #9543 lane C (§28.9 / §8.1, v0.361): the same walk, also admitting the
+// cast-callee invocation `(name as F)!(a)` of an Object-typed iteration
+// variable (FormalInvocationOnlyWalk::allowCastCallee).
+bool stmtsUseNameOnlyByInvocationOrCastCallee(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        std::string_view name) {
+    if (name.empty()) return false;
+    FormalInvocationOnlyWalk w{name};
+    w.allowInspection = false;
+    w.allowCastCallee = true;
+    w.stmts(stmts);
+    return w.ok;
+}
+
+// #9543 lane C (§28.9 / §8.1, v0.361): the entry-variable twin — every use
+// of `name` is `(name.Key as F)!(a)` / `(name.Value as F)!(a)`
+// (FormalInvocationOnlyWalk::allowEntryCastCallee).
+bool stmtsUseEntryNameOnlyByCastCallee(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        std::string_view name) {
+    if (name.empty()) return false;
+    FormalInvocationOnlyWalk w{name};
+    w.allowInspection = false;
+    w.allowEntryCastCallee = true;
     w.stmts(stmts);
     return w.ok;
 }

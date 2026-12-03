@@ -807,6 +807,139 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
         {coll, v});
 }
 
+// #9543 lane C (§28.9 / §8.1 / §28.11, v0.361): the `Array<Object>` /
+// `Set<Object>` element slot holding a function value's OBJECT VIEW. The
+// slot's static type says nothing about its occupant, so the runtime stamp
+// (2) makes every take and give-back test it (`bz_obj_is_fnval`): a function
+// value is paired by lane A's rule, every other occupant is left exactly as
+// on an unstamped container. A slot ADDRESS handed out untracked
+// (`bz_array_ptr_at`) unpairs the container for good, so a write the pairing
+// cannot see is never under-counted (a leak at worst).
+bool Emitter::isSeqObjFnSlotPaired(const sema::TypeRef* collTy) const {
+    if (!collTy || collTy->kind != sema::TypeRef::Kind::Named ||
+        collTy->declaration || collTy->genericArgs.size() != 1)
+        return false;
+    const std::string_view head = collTy->headName();
+    if (head != "Array" && head != "Set") return false;
+    const sema::TypeRef* el = collTy->genericArgs[0];
+    return el && el->kind == sema::TypeRef::Kind::Primitive &&
+           el->primitive == sema::PrimitiveType::Object;
+}
+
+void Emitter::emitSeqObjFnStamp(llvm::Value* coll,
+                                const sema::TypeRef* collTy) {
+    if (!coll || !coll->getType()->isPointerTy() ||
+        !isSeqObjFnSlotPaired(collTy))
+        return;
+    builder_.CreateCall(declareC("bz_seq_objfn_pair",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                        {coll});
+}
+
+void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
+                                       const sema::TypeRef* collTy,
+                                       const ast::Expr* arg) {
+    if (!arg || !coll || !v || !coll->getType()->isPointerTy() ||
+        !v->getType()->isPointerTy() || !isSeqObjFnSlotPaired(collTy))
+        return;
+    const sema::TypeRef* srcTy = ctx_.exprType(*arg);
+    if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
+    if (isClosureSlotProducer(arg)) {
+        // The runtime adopt is occupant-tested and gives nothing back unless
+        // the store counted an extra reference.
+        builder_.CreateCall(declareC("bz_seq_fnval_adopt",
+                                     llvm::Type::getVoidTy(llvm_),
+                                     {ptrTy(), ptrTy()}),
+                            {coll, v});
+        return;
+    }
+    // A bare closure LOCAL that releases its own reference at its scope end
+    // (the escape walk's relief, `isBuiltinObjectFunctionElementStore` in
+    // LlvmBackend_Setup.cpp): as `emitSeqFnValueStoreHandoff`, the slot's
+    // reference is re-counted as one the value always had; an unpaired
+    // container retains one it never gives back.
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(arg);
+    if (!id) return;
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!loc || !loc->decl || currentFn_ != closureReleaseEligibleFn_) return;
+    const void* key = static_cast<const void*>(loc->decl);
+    if (!closureEscapingScopeEndRelease_.count(key) &&
+        !closureReleaseEligible_.count(key))
+        return;
+    builder_.CreateCall(declareC("bz_seq_fnval_relieved",
+                                 llvm::Type::getVoidTy(llvm_),
+                                 {ptrTy(), ptrTy()}),
+                        {coll, v});
+}
+
+// #9543 lane C (§28.9 / §8.1, v0.361): the dictionary twin of the
+// `Array<Object>` pairing above — an `Object` VALUE or KEY slot of a built-in
+// `Dictionary` / `SortedDictionary`. The runtime stamp tests every occupant
+// it takes or gives back (`bz_obj_is_fnval`); an `OwningDictionary` keeps
+// its own value disposal and is never stamped.
+bool Emitter::isDictObjFnPaired(const sema::TypeRef* dictTy, bool* vals,
+                                bool* keys) const {
+    bool v = false, k = false;
+    if (dictTy && dictTy->kind == sema::TypeRef::Kind::Named &&
+        !dictTy->declaration && dictTy->genericArgs.size() == 2 &&
+        (dictTy->headName() == "Dictionary" ||
+         dictTy->headName() == "SortedDictionary")) {
+        auto isObj = [](const sema::TypeRef* t) {
+            return t && t->kind == sema::TypeRef::Kind::Primitive &&
+                   t->primitive == sema::PrimitiveType::Object;
+        };
+        k = isObj(dictTy->genericArgs[0]) && !dictTy->genericArgs[0]->nullable;
+        v = isObj(dictTy->genericArgs[1]);
+    }
+    if (vals) *vals = v;
+    if (keys) *keys = k;
+    return v || k;
+}
+
+void Emitter::emitDictObjFnStamp(llvm::Value* dict,
+                                 const sema::TypeRef* dictTy) {
+    bool v = false, k = false;
+    if (!dict || !dict->getType()->isPointerTy() ||
+        !isDictObjFnPaired(dictTy, &v, &k))
+        return;
+    builder_.CreateCall(
+        declareC("bz_dict_objfn_pair", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy(), builder_.getInt32Ty(), builder_.getInt32Ty()}),
+        {dict, builder_.getInt32(v ? 1 : 0), builder_.getInt32(k ? 1 : 0)});
+}
+
+void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
+                                        const sema::TypeRef* dictTy,
+                                        const ast::Expr* arg, bool isKey) {
+    bool sv = false, sk = false;
+    if (!arg || !dict || !v || !dict->getType()->isPointerTy() ||
+        !v->getType()->isPointerTy() || !isDictObjFnPaired(dictTy, &sv, &sk) ||
+        !(isKey ? sk : sv))
+        return;
+    const sema::TypeRef* srcTy = ctx_.exprType(*arg);
+    if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
+    const char* fn = nullptr;
+    if (isClosureSlotProducer(arg)) {
+        fn = isKey ? "bz_dict_objfn_adopt_key" : "bz_dict_objfn_adopt_val";
+    } else {
+        // A released bare closure LOCAL (the escape walk's relief,
+        // `isBuiltinObjectFunctionElementStore`): re-count the slot's.
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(arg);
+        if (!id) return;
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        if (!loc || !loc->decl || currentFn_ != closureReleaseEligibleFn_)
+            return;
+        const void* key = static_cast<const void*>(loc->decl);
+        if (!closureEscapingScopeEndRelease_.count(key) &&
+            !closureReleaseEligible_.count(key))
+            return;
+        fn = isKey ? "bz_dict_objfn_relieved_key" : "bz_dict_objfn_relieved_val";
+    }
+    builder_.CreateCall(
+        declareC(fn, llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+        {dict, v});
+}
+
 bool Emitter::isSeqFnMoveOutCall(const ast::Expr* init) const {
     auto* call = dynamic_cast<const ast::CallExpr*>(init);
     if (!call || !call->args.empty()) return false;

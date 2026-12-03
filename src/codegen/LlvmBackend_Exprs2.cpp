@@ -12071,6 +12071,9 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // `Stack<F>` slot holds a reference of its own (stamped
                     // while empty; a no-op for every other type).
                     emitSeqFnValueStamp(arr, rt);
+                    // #9543 lane C (§28.9 / §8.1, v0.361): an `Array<Object>` /
+                    // `Set<Object>` slot pairs a function value it holds.
+                    emitSeqObjFnStamp(arr, rt);
                     return arr;
                 };
                 if (!ne.args.empty() && ne.args[0].value) {

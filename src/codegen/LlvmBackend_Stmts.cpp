@@ -6194,6 +6194,14 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         return true;
     }
     if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
+        // #9543 lane C (§28.9 / §21.9, v0.361): a bare call of a minting
+        // method (fnvalMintMethods_) drops the reference its value carries.
+        if (es->expr && isDynFnvalMintCall(es->expr.get())) {
+            llvm::Value* v = lowerExpr(*es->expr);
+            if (!diverged_ && v && v->getType()->isPointerTy())
+                emitObjectSlotFnvalOp(v, /*retain=*/false);
+            return diverged_;
+        }
         // fix #2655 / §21.9 / §28.3 / §28.9 (v0.237): a BARE owned-producer
         // statement (`new Box();`) is an unbound owned temporary whose K8
         // boundary is the end of this statement (§28.3: "in an expression
@@ -6623,6 +6631,15 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         }
     }
     if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
+        // #9543 lane C (§28.9 / §17.13, v0.361): `_ := M(…)` over a minting
+        // method drops the reference the value carries.
+        if (ds->value && !ds->discardOutOwnedVar &&
+            isDynFnvalMintCall(ds->value.get())) {
+            llvm::Value* v = lowerExpr(*ds->value);
+            if (!diverged_ && v && v->getType()->isPointerTy())
+                emitObjectSlotFnvalOp(v, /*retain=*/false);
+            return diverged_;
+        }
         if (ds->value) {
             // fix #9517 (§28.3 / §28.9 / §17.13, v0.360): the DISCARD's own
             // value-shaped-TEMPORARY classification, computed ONCE here (the
@@ -11570,11 +11587,18 @@ bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
             // every give-back during the loop is then a lent one, so the value
             // being called stays alive. An exit that skips the unpin (a
             // `return`, a throw) leaves the container read as lent: a leak.
+            // #9543 lane C (§28.9 / §8.1, v0.361): the same for a stamped
+            // `Array<Object>` / `Set<Object>` whose body only calls the
+            // variable through a cast (`(e as F)!()`): read without
+            // unpairing it, pinned while the loop runs.
             const bool seqPin =
                 esz == 8 && !fs.isAwait && !fs.withExpr &&
-                isSeqFnValueSlotPaired(iterTy) &&
-                iterTy->headName() != "LinkedList" &&
-                stmtsUseNameOnlyByInvocation(fs.body, fs.varName);
+                ((isSeqFnValueSlotPaired(iterTy) &&
+                  iterTy->headName() != "LinkedList" &&
+                  stmtsUseNameOnlyByInvocation(fs.body, fs.varName)) ||
+                 (isSeqObjFnSlotPaired(iterTy) &&
+                  stmtsUseNameOnlyByInvocationOrCastCallee(fs.body,
+                                                           fs.varName)));
             if (seqPin)
                 builder_.CreateCall(declareC("bz_seq_fnval_pin",
                                              llvm::Type::getVoidTy(llvm_),
@@ -12403,12 +12427,33 @@ bool Emitter::lowerDictEntryFor(const ast::ForStmt& fs) {
     bool isStringKey = keyClsTy->kind == K::Primitive &&
                        keyClsTy->primitive == sema::PrimitiveType::String;
 
+    // #9543 lane C (§28.9 / §8.1, v0.361): iterating a stamped table with an
+    // `Object` key / value column whose body only CALLS the entry's `Key` /
+    // `Value` through a cast (`(e.Key as F)!()`) keeps no copy past the loop:
+    // read the snapshot through the `_tracked` twins (no lend) and PIN the
+    // table while the loop runs, so every give-back during it is a lent one.
+    // An exit that skips the unpin (a `return`, a throw) leaves the table
+    // read as lent: a leak. A function-VALUE column (lane A's) is never
+    // pinned: its give-back reads the lend record alone.
+    const bool dePin =
+        useGen && !fs.isAwait && !fs.withExpr &&
+        isDictObjFnPaired(dictTy, nullptr, nullptr) &&
+        valTy->kind != sema::TypeRef::Kind::Function &&
+        stmtsUseEntryNameOnlyByCastCallee(fs.body, fs.varName);
+    if (dePin)
+        builder_.CreateCall(declareC("bz_dict_objfn_pin",
+                                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                            {dictObj});
     if (useGen) {
         // Generic-key dict: bz_dict_keys_gen(dict, void*** keys_out, int64_t* n)
-        auto* kfn = declareC("bz_dict_keys_gen", llvm::Type::getVoidTy(llvm_),
+        auto* kfn = declareC(dePin ? "bz_dict_keys_gen_tracked"
+                                   : "bz_dict_keys_gen",
+                             llvm::Type::getVoidTy(llvm_),
                              {ptrTy(), ptrTy(), ptrTy()});
         builder_.CreateCall(kfn, {dictObj, keysOutSlot, cntSlot});
-        auto* vfn = declareC("bz_dict_values_gen", llvm::Type::getVoidTy(llvm_),
+        auto* vfn = declareC(dePin ? "bz_dict_values_gen_tracked"
+                                   : "bz_dict_values_gen",
+                             llvm::Type::getVoidTy(llvm_),
                              {ptrTy(), ptrTy(), ptrTy()});
         builder_.CreateCall(vfn, {dictObj, valsOutSlot, entryAlloca(i64())});
     } else {
@@ -12746,6 +12791,10 @@ bool Emitter::lowerDictEntryFor(const ast::ForStmt& fs) {
     // loop measures clean on dc3c8f2a (exit 0, correct stdout, no leak), which
     // is why the gate is `forVarCapturedEscaping` and not unconditional — an
     // unconditional decline would trade that leak-free shape back for a leak.
+    if (dePin)  // #9543 lane C: see the pin above
+        builder_.CreateCall(declareC("bz_dict_objfn_unpin",
+                                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                            {dictObj});
     freeUnboundOwnedBorrowingArrayTemp(fs.iterable.get(), dictObj,
                                        ctx_.exprType(*fs.iterable),
                                        /*dictValueColumnEscapes=*/
