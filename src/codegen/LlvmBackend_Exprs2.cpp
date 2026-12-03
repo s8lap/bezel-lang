@@ -5299,8 +5299,35 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                  // fix #9772: suppressed because the cell owns it.
                  capturedStringReturnedCellOwned(dkey)) &&
                 isStringTypeRefNonNull(ce.semaTy);
+            // #9543 lane F (§27.5 / §28.9, stdlib §5 *Callback retention*,
+            // v0.361): the CLOSURE twin of `lStringLocalCell`. A plain
+            // function-typed local captured by a lambda that escapes without
+            // being the sole definitely-escaping holder (the selector of a
+            // lazy LINQ operator — `xs.Where(lambda(x) => x < f())`, the
+            // query value retains the lambda until enumeration — or an
+            // element stored into a collection) kept its 8 B capture cell in
+            // NO reclaim route: `cellFreeEligible_` refused the scope-end
+            // free (the lambda escapes), and #694's envdtor free arms only
+            // for the sole env of a definitely-escaping capture. MEASURED on
+            // r30-c1: 1600 B / 200 allocations over 200 calls (the frozen
+            // lane F rows). The counted cell is the reclaim that needs no
+            // static order: the env's envdtor drops its reference AFTER the
+            // content release that reads through the cell (the emission
+            // order there), the frame drops its own at the declaring scope's
+            // end, and the cell is freed by whichever lets go last. The
+            // CONTENT's accounting is untouched (the envdtor still gives the
+            // closure reference back exactly as before), so only the cell's
+            // own memory changes hands — never a second release of the
+            // closure. A suppressed content release (a return by name, the
+            // #3752 deferral) still declines, as for the string twin.
+            const bool lClosureLocalCell =
+                !isForVar && !isPatternBinding &&
+                !(declSym && declSym->isCatchBinding) &&
+                !ce.suppressContentRcInEnvdtor && !ce.releaseBoxInEnvdtor &&
+                ce.closureContent;
             const bool lContentsGateOpen =
                 !contentsAlsoManaged ||
+                (lClosureLocalCell && !isInlineOwnedArray) ||
                 ((lLoopSharedCell || lPatternStringCell || lStringLocalCell) &&
                  !isInlineOwnedArray &&
                  !ce.releaseBoxInEnvdtor && !ce.closureContent &&
