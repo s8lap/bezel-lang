@@ -3005,6 +3005,15 @@ bool Emitter::emitArrayBackedSetInsert(llvm::Value* setArr, llvm::Value* item,
     llvm::Value* ep = builder_.CreateCall(
         ptrFn, {setArr, curIdx, builder_.getInt64(esz)}, "sa.ep");
     llvm::Value* existing = builder_.CreateLoad(elemLlTy, ep, "sa.ex");
+    // #9543 lane C (§28.9 / §9.6, v0.361): the occupant's `Equals` runs with
+    // `item`; a user one may keep a function-value item, so the runtime lends
+    // the set first (a no-op for an unstamped array).
+    if (objElem && existing->getType()->isPointerTy() &&
+        item->getType()->isPointerTy())
+        builder_.CreateCall(
+            declareC("bz_seq_objfn_scan_guard", llvm::Type::getVoidTy(llvm_),
+                     {ptrTy(), ptrTy(), ptrTy(), ptrTy()}),
+            {setArr, existing, item, vtableTablePtr()});
     // fix #9277: the equality dispatch reads the §28.11 element
     // classification, so a NULLABLE element compares by the UNDERLYING type's
     // value equality through §8.4's null-safe wrapper (emitRemoveElement-
@@ -12399,6 +12408,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* ep = builder_.CreateCall(
                 ptrFn, {recv, curIdx, builder_.getInt64(esz)}, "ta.ep");
             llvm::Value* existing = builder_.CreateLoad(elemLlTy, ep, "ta.ex");
+            emitSeqObjFnScanGuard(recv, existing, item, recvTy);  // #9543 lane C
             // §8.3 / §4.10 (#837): match by the element's equality contract — a
             // user `Equals` override is dispatched (so a content-equal element is
             // a duplicate), else reference identity (the §8.3 class default).
@@ -13116,6 +13126,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
+            emitSeqObjFnScanGuard(recv, el, target, recvTy);  // #9543 lane C
             llvm::Value* eq =
                 emitRemoveElementEquality(el, target, elemRef, arrElemIsClass);
             if (!eq) return nullptr;
@@ -13775,6 +13786,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
+            emitSeqObjFnScanGuard(recv, el, target, recvTy);  // #9543 lane C
             llvm::Value* eq =
                 emitRemoveElementEquality(el, target, elemRef, arrElemIsClass);
             if (!eq) return nullptr;

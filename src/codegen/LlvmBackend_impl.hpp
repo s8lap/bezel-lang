@@ -17740,6 +17740,13 @@ private:
     void emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
                                   const sema::TypeRef* collTy,
                                   const ast::Expr* arg);
+    // The compare step of a scan of a stamped `coll` (`existing` read
+    // through the `_tracked` twin, compared with `item` by the occupant's
+    // `Equals`): a function-value `item` reaching a user `Equals` lends the
+    // container first (`bz_seq_objfn_scan_guard`). No-op for a non-pointer
+    // pair or an unstamped `coll`.
+    void emitSeqObjFnScanGuard(llvm::Value* coll, llvm::Value* existing,
+                               llvm::Value* item, const sema::TypeRef* collTy);
     // #9543 lane C: the OBJECT pairing of a built-in `Dictionary` /
     // `SortedDictionary` whose value (`vals`) and/or key (`keys`) type is
     // `Object` (runtime `bz_dict_objfn_pair`, stamped while EMPTY). Returns

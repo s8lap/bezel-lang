@@ -836,6 +836,21 @@ void Emitter::emitSeqObjFnStamp(llvm::Value* coll,
                         {coll});
 }
 
+// #9543 lane C (§28.9 / §9.6, v0.361): see the declaration. The occupant's
+// `Equals` may be user code that keeps its argument, where the slot pairing
+// never sees it.
+void Emitter::emitSeqObjFnScanGuard(llvm::Value* coll, llvm::Value* existing,
+                                    llvm::Value* item,
+                                    const sema::TypeRef* collTy) {
+    if (!coll || !existing || !item || !existing->getType()->isPointerTy() ||
+        !item->getType()->isPointerTy() || !isSeqObjFnSlotPaired(collTy))
+        return;
+    builder_.CreateCall(
+        declareC("bz_seq_objfn_scan_guard", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy(), ptrTy(), ptrTy(), ptrTy()}),
+        {coll, existing, item, vtableTablePtr()});
+}
+
 void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
                                        const sema::TypeRef* collTy,
                                        const ast::Expr* arg) {

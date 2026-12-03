@@ -708,6 +708,26 @@ static void seq_objfn_unpair(bz_array_t* a) {
     a->fn_paired = 0;
 }
 
+// #9543 lane C (§28.9 / §9.6, v0.361): a compare scan of an Object-paired
+// container dispatches the OCCUPANT's `Equals` with the scanned item as its
+// argument (`lowerObjectEquals(existing, item)`). A function value passed to a
+// user `Equals` may be kept there (a field store), where the slot pairing never
+// sees it, so the container is LENT first: every slot it gives back from then
+// on keeps a reference the value always had (a leak, never a release). Only a
+// function-value item meeting an occupant whose `Equals` may be user code
+// (neither a function value nor a string) lends.
+static inline bool objfn_user_eq_sees_fn(void* recv, void* other,
+                                         void** vtable_table) {
+    if (!recv || !other || !bz_obj_is_fnval(other) || bz_obj_is_fnval(recv))
+        return false;
+    return !(vtable_table && bz_obj_is_string(recv, vtable_table));
+}
+extern "C" void bz_seq_objfn_scan_guard(void* arrp, void* existing, void* item,
+                                        void** vtable_table) {
+    auto* a = (bz_array_t*)arrp;
+    if (!a || a->fn_paired != BZ_SEQ_OBJFN_PAIRED) return;
+    if (objfn_user_eq_sees_fn(existing, item, vtable_table)) seq_lend(a);
+}
 extern "C" void bz_seq_objfn_pair(void* arrp) {
     auto* a = (bz_array_t*)arrp;
     if (!a || a->count != 0 || a->fn_paired) return;  // EMPTY and unstamped
@@ -2817,7 +2837,15 @@ static int64_t dict_find_gen(bz_dict_t* d, const void* k, uint32_t h) {
         bz_entry_t& e = d->buckets[i];
         if (!e.key && !e.deleted) return -(i + 1); // empty: not found, insert here
         if (e.deleted) continue;
-        if (e.hash == h && d->eq_fn(e.key, k))
+        if (e.hash != h) continue;
+        // #9543 lane C (§28.9, v0.361): an Object-key table's `eq_fn` runs
+        // the stored key's `Equals` with the probed key; a function-value
+        // probe seen by a user `Equals` lends the key column first (see
+        // bz_seq_objfn_scan_guard).
+        if (d->fn_obj_keys &&
+            objfn_user_eq_sees_fn(*(void* const*)e.key, *(void* const*)k, nullptr))
+            dict_lend_keys(d);
+        if (d->eq_fn(e.key, k))
             return i; // found
     }
     return -1; // table full (shouldn't happen with load factor management)
