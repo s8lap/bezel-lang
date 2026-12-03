@@ -12576,6 +12576,24 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         if (v->getType()->isStructTy()) {
                             llvm::AllocaInst* tmp = entryAlloca(entryStTy);
                             builder_.CreateStore(v, tmp);
+                            // fix #10122 (stdlib §4.9, v0.361): the RECEIVER
+                            // of a `.Key` / `.Value` read over a FRESH
+                            // `new DrainedEntry<K, V>(…)` — the §4.9 class's
+                            // own DECLARED constructor — is an UNBOUND OWNED
+                            // TEMPORARY (§28.3.11): the entry OWNS its `V`
+                            // (stdlib §4.9's `public owned Value: V;`) and
+                            // nothing owns the entry. §28.3.11: such a
+                            // temporary "is disposed at the end of the full
+                            // expression in which it is produced, after every
+                            // use of it within that expression has completed".
+                            //
+                            // The spill above IS the temporary's slot, so the
+                            // registration reads the entry out of the very
+                            // storage the read GEPs into — no second copy, no
+                            // second owner.
+                            if (isDrainedEntryOwnedProducer(
+                                    ma->target.get(), tt))
+                                registerDrainedEntryOwnedTemp(tmp, tt);
                             llvm::Value* fieldPtr = builder_.CreateStructGEP(
                                 entryStTy, tmp, fi, "dde.fld");
                             return builder_.CreateLoad(

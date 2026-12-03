@@ -3128,6 +3128,22 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         disposeDisplacedOwnedClassLocal(as->target.get(), addr,
                                                         elemTy, rhs,
                                                         as->lhsOwnedAtStore);
+                    // fix #10122 (§28.7 / stdlib §4.9, v0.361): the §4.9
+                    // `DrainedEntry<K, V>` sibling of the class drop above.
+                    // The §4.9 entry's VALUE is a `{K, V}` aggregate, not a
+                    // heap pointer, so the class helper's vtable dispatch
+                    // cannot serve it — and `unwindOwnedLocalClass` declines
+                    // the local anyway (the type is a declaration-less
+                    // builtin), so the displaced entry was never disposed:
+                    // its owned `V` (stdlib §4.9's `public owned Value: V;`)
+                    // LEAKED. §28.7: "Assignment to an owned field or owned
+                    // local disposes the displaced value" — "if the previous
+                    // value is live (non-null and not moved-from …), it is
+                    // disposed".
+                    if (!as->lhsMovedFromAtStore)
+                        disposeDisplacedDrainedEntryLocal(as->target.get(),
+                                                          addr, elemTy, rhs,
+                                                          as->lhsOwnedAtStore);
                     // fix #4552 / §35.4 *Drop-on-overwrite is defined and
                     // automatic* + §35.9 (v0.306): the owning-CHOICE sibling of
                     // the class drop above. "Whole-value reassignment of an
@@ -6617,6 +6633,17 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             const FreshValueShapedTemp vShape =
                 classifyFreshValueShapedTemp(ds->value.get(),
                                                  ctx_.exprType(*ds->value));
+            // fix #10122 (stdlib §4.9, v0.361): the §4.9 `DrainedEntry<K, V>`
+            // entry's own CONSTRUCTION — the class's DECLARED constructor
+            // `new DrainedEntry<K, V>(key, owned value: V)` — is an unbound
+            // owned temporary whose owned `V` the entry holds. The
+            // classification is the shared one (the same predicate the
+            // member-read position reads), so the two cannot disagree about
+            // which construction owns its value.
+            const sema::TypeRef* deRt =
+                ds->value ? ctx_.exprType(*ds->value) : nullptr;
+            const bool deShape =
+                isDrainedEntryOwnedProducer(ds->value.get(), deRt);
             if (ds->discardOutOwnedVar) {
                 // fix #1892 / §17.13 / §28.5: FIRST, an announced-consume discard
                 // of a named owning-COLLECTION local (OwningArray/OwningDictionary/
@@ -7216,6 +7243,37 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 llvm::Value* v = lowerExpr(*ds->value);
                 if (!diverged_ && v)
                     emitDiscardedValueShapedTempRelease(vShape, v, vkRt);
+            } else if (deShape) {
+                // fix #10122 (§17.13 / §28.3.11 / stdlib §4.9, v0.361): a
+                // DISCARD `_ := new DrainedEntry<K, V>(…)` — the §4.9 class's
+                // own DECLARED constructor — is an unbound owned temporary
+                // (§28.3.11): the entry OWNS its `V` (stdlib §4.9's
+                // `public owned Value: V;`) and — at K = string — a +1 on the
+                // key, and a DISCARDED entry is owned by NOTHING. §17.13: the
+                // discard form `_ := expr;` "disposes the value at the end of
+                // the discard statement".
+                //
+                // MEASURED on this fix's base (r30-c1 + #10007), under
+                // ASan/LSan: the discard printed nothing and leaked 51
+                // byte(s) in 3 allocation(s) — the entry's `V` and the key's
+                // +1, neither of which anything released.
+                //
+                // THE RELEASE is the scope-end `drainedEntry` protocol — the
+                // very one a BOUND entry gets — so the discard and the scope
+                // end cannot drift. The one-entry scope is opened AFTER the
+                // lower, for #3293's reason (opening it first would RE-HOME
+                // every disposal the expression lowering itself pushes onto
+                // `disposeStack_.back()`).
+                llvm::Value* v = lowerExpr(*ds->value);
+                if (!diverged_ && v) {
+                    llvm::AllocaInst* slot = entryAlloca(v->getType());
+                    builder_.CreateStore(v, slot);
+                    disposeStack_.emplace_back();
+                    registerDrainedEntryOwnedTemp(slot, deRt,
+                                                  /*k8Boundary=*/false);
+                    emitDisposals(disposeStack_.back());
+                    disposeStack_.pop_back();
+                }
             } else {
                 // §17.13 / stdlib §5 / §28 (#1015): a discard of a FRESH-ownerless
                 // collection materializer (`_ := items.ToArray()` / `.Sorted()` /

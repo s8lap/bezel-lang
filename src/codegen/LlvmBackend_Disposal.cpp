@@ -9716,6 +9716,227 @@ llvm::Value* Emitter::objectSlotHeldByRuntimeRelease(
     return held;
 }
 
+// fix #10122 (stdlib §4.9, v0.361): the §4.9 `DrainedEntry<K, V>` class's own
+// DECLARED constructor — `new DrainedEntry<K, V>(key, owned value: V)` — and
+// the OWNERSHIP the declaration states.
+//
+// stdlib §4.9 (v0.361) declares the class and its one constructor, verbatim:
+//
+//     public class DrainedEntry<K, V>: IDisposable where V: class
+//       public constructor(key: K, owned value: V);  // ownership of value transfers in
+//       public readonly property Key: K;             // borrow / value copy of the key
+//       public owned Value: V;                        // owned — DrainedEntry is a class,
+//                                                     //   so it may own its Value field
+//     end DrainedEntry;
+//
+// So the CONSTRUCTED ENTRY OWNS its `V` (stdlib §4.9's `public owned Value: V;`
+// — §28.5's owned-field cascade), and — at K = string — a reference of its own
+// on the key: §28.9 exempts `string` from manual disposal ("the type's
+// lifetime is managed by the runtime without user involvement"), and this
+// runtime manages it by reference counting, so the entry's discharge must
+// give back exactly the reference the construction took.
+//
+// THE REPRESENTATION. `DrainedEntry<K, V>` is lowered as the by-value `{K, V}`
+// STRUCT the type ALREADY has (LlvmBackend_Layout.cpp) — the same layout the
+// drain path builds and the `.Key` / `.Value` reads GEP into. So the entry's
+// discharge is NOT a vtable dispatch (the struct has no vtable): it is the
+// `drainedEntry` Disposal arm of `emitDisposals`, which disposes the owned
+// `V` at field[1] and releases the key at field[0]. Every site below REUSES
+// that arm, so the release cannot drift from the scope-end release.
+//
+// THE DEFECT (issue #10122). #10007 admitted the constructor and registered
+// the BOUND position's scope-end discharge (`registerUsingDisposal`'s
+// `drainedEntry` arm). The three UNBOUND positions disposed NOTHING: a
+// reassignment that displaces the old entry (§28.7), a temporary read as a
+// member (§28.3.11) and a discard (§17.13). The entry's owned `V` — and the
+// key's +1 — leaked. MEASURED on r30-c1 + #10007, under ASan/LSan:
+//   the reassignment  → 51 byte(s) leaked in 3 allocation(s), no `disp 1`;
+//   the member read    → 16 byte(s) leaked in 1 allocation(s), no `disp 1`;
+//   the discard        → 51 byte(s) leaked in 3 allocation(s), no `disp 1`.
+//
+// THE CLASSIFIER. `isDrainedEntryOwnedProducer` asks the ONE question every
+// site below asks — "does this expression produce a FRESH OWNED §4.9 entry
+// the caller alone owns?" — so the sites cannot disagree about which
+// construction owns its value.
+bool Emitter::isDrainedEntryOwnedProducer(const ast::Expr* e,
+                                          const sema::TypeRef* rtIn) {
+    if (!e || !rtIn) return false;
+    // THE TWO PRODUCERS. (1) The §4.9 class's own DECLARED constructor — a
+    // `new` expression. (2) A call that ANNOUNCES the owned return (§28.1:
+    // "Return type declarations. … the return value is an owned reference;
+    // the caller assumes responsibility for its disposal."), so the caller
+    // alone owns the entry it gets back. A `move`, a borrow-returning call and
+    // an identifier are never FRESH producers: the first transfers an
+    // existing obligation, the second may return a borrow, and the third
+    // reads a binding somebody else owns. Discharging any of them here would
+    // be a double free.
+    bool freshProducer = false;
+    if (dynamic_cast<const ast::NewExpr*>(e)) {
+        freshProducer = true;
+    } else if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
+        freshProducer = common::calleeReturnsOwned(*call, ctx_);
+    }
+    if (!freshProducer) return false;
+    const sema::TypeRef* rt = resolveTypeParamRef(rtIn);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    // The §4.9 class is a DECLARATION-LESS builtin (no user TypeDecl), so a
+    // USER class of the same name keeps its declaration and is excluded —
+    // the same written-vs-synthetic carve-out every other DrainedEntry site
+    // makes (LlvmBackend_Layout.cpp, `registerUsingDisposal`).
+    if (rt->declaration) return false;
+    if (rt->headName() != "DrainedEntry") return false;
+    if (rt->genericArgs.size() < 2) return false;
+    const sema::TypeRef* vTy = rt->genericArgs[1];
+    if (!vTy) return false;
+    // stdlib §4.9: `where V: class` — the entry's `Value` is a CLASS
+    // reference, and it is OWNED (`public owned Value: V;`), so it is the
+    // value the entry's discharge disposes. A value-typed `V` owns nothing to
+    // dispose (the stdlib's own constraint refuses it anyway).
+    const sema::TypeRef* vCls = resolveTypeParamRef(vTy);
+    if (!vCls || vCls->kind != sema::TypeRef::Kind::Named ||
+        !vCls->declaration)
+        return false;
+    return vCls->declaration->kind == ast::TypeDeclKind::Class ||
+           vCls->declaration->kind == ast::TypeDeclKind::Interface;
+}
+
+
+// fix #10122 (stdlib §4.9, v0.361): register the §4.9 entry's OWNED
+// discharge for the slot that holds it, and queue the §28.3 K8 boundary
+// discharge.
+//
+// THE TWO EDGES. §28.3 K8.1: "Unbound owned temporaries are disposed at their
+// full expression's end, after their uses, in reverse production order — on
+// the normal edge as on the exception edge, where the pass runs during
+// unwinding." So the entry is registered TWICE: an `unwindOnly` entry (the
+// EXCEPTION edge) and a `k8RecvTemps_` queue entry (the NORMAL edge, the
+// §28.3.11 full-expression boundary) — exactly the pair the class family
+// registers (`queueFreshReceiverTempK8` and `deferUnboundOwnedTempToK8`).
+//
+// THE RELEASE travels with the `Disposal` registered for the slot, the same
+// discipline `flushK8RecvTemps`'s collection arm uses: the K8 queue carries a
+// slot and a name, and the §4.9 entry's release needs the LLVM types of its
+// two fields — which the `Disposal` already carries (`drainedEntryKeyType` /
+// `drainedEntryValType` / `drainedEntryKeyIsString` / `drainedEntryValDisposer`,
+// the four fields `registerUsingDisposal` fills for the scope-end arm).
+void Emitter::registerDrainedEntryOwnedTemp(llvm::AllocaInst* slot,
+                                            const sema::TypeRef* entryTy,
+                                            bool k8Boundary) {
+    if (!slot || !entryTy) return;
+    // No enclosing scope to dispose through (a disposer body, or a function
+    // whose scopes are not yet established) — nothing to register against.
+    if (disposeStack_.empty()) return;
+    if (emittingDisposerBody_) return;
+    if (!currentFn_) return;
+    const sema::TypeRef* rt = resolveTypeParamRef(entryTy);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return;
+    if (rt->headName() != "DrainedEntry" || rt->genericArgs.size() < 2)
+        return;
+    const sema::TypeRef* kTy = rt->genericArgs[0];
+    const sema::TypeRef* vTy = rt->genericArgs[1];
+    if (!kTy || !vTy) return;
+    llvm::Type* kLlvm = lowerTypeRef(kTy);
+    llvm::Type* vLlvm = lowerTypeRef(vTy);
+    if (!kLlvm || !vLlvm) return;
+    Disposal d{slot, nullptr};
+    d.drainedEntry = true;
+    // The slot must be NULL on a path that never reached the store that
+    // produced the entry (#2733's discipline, restated by #9530's
+    // `zeroInitEntrySlot`): the zeroed `{K, V}` aggregate owns nothing, so
+    // the discharge reads a null value and a null key — both no-ops.
+    zeroInitEntrySlot(slot);
+    // fix #9050 (F1): classify the RESOLVED key (§14.1) — the same
+    // derivation `registerUsingDisposal` performs.
+    const sema::TypeRef* kCls = resolveTypeParamRef(kTy);
+    d.drainedEntryKeyIsString =
+        kCls && kCls->kind == sema::TypeRef::Kind::Primitive &&
+        kCls->primitive == sema::PrimitiveType::String;
+    d.drainedEntryKeyType = kLlvm;
+    d.drainedEntryValType = vLlvm;
+    d.drainedEntryValDisposer =
+        elementPolicyFor(vTy, /*owning=*/true).disposerThunk;
+    // The EXCEPTION edge — the normal edge is the K8 flush below.
+    d.unwindOnly = k8Boundary;
+    disposeStack_.back().push_back(d);
+    if (!k8Boundary) return;
+    // The NORMAL edge — the §28.3 K8 full-expression boundary.
+    k8RecvTemps_.push_back(K8RecvTemp{slot, currentFn_});
+}
+
+
+// fix #10122 (§28.7 / stdlib §4.9, v0.361): the §28.7 drop-on-overwrite of a
+// `DrainedEntry<K, V>` LOCAL — the sibling of `disposeDisplacedOwnedClassLocal`
+// for the §4.9 entry.
+//
+// §28.7: "Assignment to an owned field or owned local disposes the displaced
+// value" — "if the previous value is live (non-null and not moved-from …), it
+// is disposed". The entry's VALUE is a `{K, V}` aggregate, not a heap
+// pointer, so the class helper's vtable dispatch cannot serve it: the
+// displaced entry is discharged by the `drainedEntry` Disposal arm's own
+// protocol (dispose the owned `V` at field[1], release the key at field[0]).
+//
+// THE GATE. `ownedAtStore` is the ownership pass's converged
+// `AssignmentStmt::lhsOwnedAtStore` fact — the SAME fact the class sibling
+// reads — so the two cannot disagree about whether the displaced value is a
+// definite obligation. `disposeDisplacedOwnedClassLocal` declines this local
+// (`unwindOwnedLocalClass` returns null for a declaration-less builtin), so
+// the sibling is needed.
+void Emitter::disposeDisplacedDrainedEntryLocal(const ast::Expr* target,
+                                                llvm::Value* addr,
+                                                llvm::Type* elemTy,
+                                                llvm::Value* newVal,
+                                                bool ownedAtStore) {
+    if (!addr || !elemTy) return;
+    if (!ownedAtStore) return;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(target);
+    if (!id) return;  // field / index / static target — not a plain local
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!loc) return;  // a parameter (borrow or owned) — excluded
+    auto* ld = dynamic_cast<const ast::LocalDecl*>(loc->decl);
+    if (!ld) return;  // not a plain `var` local
+    // The local must be a §4.9 `DrainedEntry<K, V>` one.
+    const sema::TypeRef* lt = ctx_.exprType(*id);
+    if (!lt) return;
+    const sema::TypeRef* lrt = resolveTypeParamRef(lt);
+    if (!lrt || lrt->kind != sema::TypeRef::Kind::Named || lrt->declaration)
+        return;
+    if (lrt->headName() != "DrainedEntry" || lrt->genericArgs.size() < 2)
+        return;
+    const sema::TypeRef* kTy = lrt->genericArgs[0];
+    const sema::TypeRef* vTy = lrt->genericArgs[1];
+    if (!kTy || !vTy) return;
+    llvm::Type* kLlvm = lowerTypeRef(kTy);
+    llvm::Type* vLlvm = lowerTypeRef(vTy);
+    if (!kLlvm || !vLlvm) return;
+    // The slot holds the `{K, V}` aggregate — the same layout the type has.
+    llvm::StructType* entStTy = llvm::StructType::get(llvm_, {kLlvm, vLlvm});
+    if (elemTy != entStTy) return;
+    // The `Disposal` reads the slot's OWN storage (the `drainedEntry` arm
+    // GEPs into `it->slot`), so the local's alloca is what it needs.
+    llvm::AllocaInst* slot = localSlot(*id);
+    if (!slot || slot->getAllocatedType() != entStTy) return;
+    // The displaced entry is discharged by the `drainedEntry` protocol: the
+    // owned `V` at field[1] is disposed + reclaimed, and the key at field[0]
+    // is released when K is a string.
+    Disposal d{slot, nullptr};
+    d.drainedEntry = true;
+    const sema::TypeRef* kCls = resolveTypeParamRef(kTy);
+    d.drainedEntryKeyIsString =
+        kCls && kCls->kind == sema::TypeRef::Kind::Primitive &&
+        kCls->primitive == sema::PrimitiveType::String;
+    d.drainedEntryKeyType = kLlvm;
+    d.drainedEntryValType = vLlvm;
+    d.drainedEntryValDisposer =
+        elementPolicyFor(vTy, /*owning=*/true).disposerThunk;
+    // The store that follows this call overwrites the slot, so the discharge
+    // of the DISPLACED entry must run FIRST — and it does: the arm nulls
+    // field[1] as it disposes, so the store's new value is unaffected.
+    std::vector<Disposal> oneScope{d};
+    emitDisposals(oneScope, /*isUnwind=*/false);
+}
+
+
 // fix #5421 (§28.7 / §28.9, v0.315): drop-on-overwrite for collection locals.
 // Mirrors `disposeDisplacedOwnedClassLocal` for collection-typed locals. When a
 // Dictionary/Array/LinkedList local is reassigned, the displaced value must be
@@ -12489,6 +12710,48 @@ void Emitter::flushK8RecvTemps() {
             emitDisposals(oneScope, /*isUnwind=*/false);
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                  t.slot);
+            continue;
+        }
+        // fix #10122 (stdlib §4.9, v0.361): the §4.9 `DrainedEntry<K, V>`
+        // entry's OWNED temporary — the same "the release travels with the
+        // `Disposal` registered for this very slot" discipline the collection
+        // arm above uses.
+        //
+        // WHY A SEPARATE ARM. The §4.9 entry is lowered as a by-value `{K, V}`
+        // STRUCT (LlvmBackend_Layout.cpp), so its slot holds an AGGREGATE,
+        // not a pointer: the default path below loads a `ptrTy*` out of the
+        // slot and would be a type error. The entry's release is the
+        // `drainedEntry` Disposal arm's own protocol — dispose the owned `V`
+        // at field[1], release the key at field[0] — and the four fields it
+        // needs travel with that `Disposal` (`drainedEntryKeyType` /
+        // `drainedEntryValType` / `drainedEntryKeyIsString` /
+        // `drainedEntryValDisposer`), exactly as they do for the scope-end
+        // registration.
+        //
+        // EXACTLY ONCE. The arm disposes field[1] and NULLS it, so the
+        // registered (`unwindOnly`) entry's later pass — the exception edge —
+        // reads a null value and skips. The KEY is released by the same arm
+        // and the whole slot is nulled below, so the later pass's key release
+        // reads a null string (`bz_string_release` is null-safe).
+        const Disposal* deDisposal = nullptr;
+        for (const auto& sc : disposeStack_) {
+            for (const auto& d : sc) {
+                if (d.slot == t.slot && d.drainedEntry) {
+                    deDisposal = &d;
+                    break;
+                }
+            }
+            if (deDisposal) break;
+        }
+        if (deDisposal) {
+            Disposal one = *deDisposal;
+            one.unwindOnly = false;
+            one.releaseOnUnwindOnly = false;
+            std::vector<Disposal> oneScope{one};
+            emitDisposals(oneScope, /*isUnwind=*/false);
+            builder_.CreateStore(
+                llvm::Constant::getNullValue(t.slot->getAllocatedType()),
+                t.slot);
             continue;
         }
         llvm::Value* obj = builder_.CreateLoad(ptrTy(), t.slot, "k8recv.load");

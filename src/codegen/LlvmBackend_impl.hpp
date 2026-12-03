@@ -30186,6 +30186,48 @@ private:
                                          llvm::Value* newVal,
                                          bool ownedAtStore = false);
 
+    // fix #10122 (stdlib §4.9, v0.361): the §4.9 `DrainedEntry<K, V>` class's
+    // own DECLARED constructor — `new DrainedEntry<K, V>(key, owned value: V)`
+    // — produces a `{K, V}` STRUCT value that OWNS its `V` (stdlib §4.9's
+    // `public owned Value: V;`) and — at K = string — a reference of its own
+    // on the key (§28.9: the `string`'s lifetime is managed by the runtime;
+    // this runtime manages it by reference counting).
+    //
+    // `isDrainedEntryOwnedProducer` is the ONE classifier: does `e` produce a
+    // FRESH OWNED §4.9 entry the caller alone owns — the class's own
+    // DECLARED constructor (`new DrainedEntry<K, V>(key, owned value: V)`)
+    // or a call that ANNOUNCES the owned return (§28.1) — at an
+    // instantiation whose `V` is an OWNING class (stdlib §4.9's
+    // `where V: class`)? Every site asks this one question, so the sites
+    // cannot disagree about which producer owns its value — the "one fact,
+    // one home" rule the rest of the disposal family already follows.
+    bool isDrainedEntryOwnedProducer(const ast::Expr* e,
+                                     const sema::TypeRef* rt);
+    // `registerDrainedEntryOwnedTemp` — register the §4.9 entry's OWNED
+    // discharge for the slot that holds it (the `drainedEntry` Disposal the
+    // scope-end path already uses) and queue the §28.3 K8 boundary
+    // discharge, so an UNBOUND owned temporary is released at the end of the
+    // full expression in which it is produced.
+    //
+    // `k8Boundary` selects the EDGE: true (the unbound-temporary position)
+    // registers the EXCEPTION edge and queues the §28.3 K8 boundary for the
+    // NORMAL one; false (the discard position, whose own §17.13 rule
+    // discharges at the end of the discard statement) registers an EVERY-edge
+    // disposal instead.
+    void registerDrainedEntryOwnedTemp(llvm::AllocaInst* slot,
+                                       const sema::TypeRef* entryTy,
+                                       bool k8Boundary = true);
+    // `disposeDisplacedDrainedEntryLocal` — §28.7's drop-on-overwrite for a
+    // `DrainedEntry<K, V>` LOCAL: the sibling of
+    // `disposeDisplacedOwnedClassLocal` for the §4.9 entry, whose VALUE is a
+    // struct (a `{K, V}` aggregate) rather than a heap pointer, so the class
+    // helper's vtable dispatch cannot serve it.
+    void disposeDisplacedDrainedEntryLocal(const ast::Expr* target,
+                                           llvm::Value* addr,
+                                           llvm::Type* elemTy,
+                                           llvm::Value* newVal,
+                                           bool ownedAtStore = false);
+
     // fix #5421 (§28.7 / §28.9, v0.315): drop-on-overwrite for collection locals.
     // When a Dictionary/Array/LinkedList local is reassigned, the displaced value
     // must be disposed. `disposeDisplacedOwnedClassLocal` explicitly declines
