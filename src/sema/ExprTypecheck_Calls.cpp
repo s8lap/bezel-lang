@@ -27004,7 +27004,64 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             }
                             return false;
                         };
-                        if (auto* argTy = ctx_.exprType(*ce.args[0].value))
+                        // fix #10199 (spec §12.3, §14.1, §14.5, stdlib §2.2,
+                        // v0.361): the FIRST OPERAND's type — the arm's whole
+                        // subject. The resolver leaves the `this` / `base`
+                        // spellings UNRESOLVED ("Slice 3b ... leave them
+                        // unresolved"), so a `Math.Min(this, other)` operand
+                        // had NO type: the gate below never ran, the CALL was
+                        // left UNTYPED, and every use of it failed —
+                        // `Math.Min(this, other).K` resolved no member at all
+                        // (the receiver had no type to resolve against), and
+                        // `var s := Math.Min(this, other); s.K` had no `s`
+                        // type either, so the whole expression degraded to a
+                        // zero/null value behind the #2491 warning.
+                        //
+                        // The operand's type is the ENCLOSING TYPE (§12.3:
+                        // "`this` is the enclosing class"; §12.3 for `base`),
+                        // at the CURRENT INSTANTIATION (§14.1: "the current
+                        // instantiation is spelled with the type's own
+                        // parameters, `Box<T>`") — the recovery
+                        // `admissibleImplicitReceiverType` makes for the
+                        // built-in call admission gate (#7304), which stands
+                        // down where the SPELLING is itself illegal (a static
+                        // member, §12.3; a field initializer, §22.8) so that
+                        // one mistake does not draw two diagnostics (#8130).
+                        //
+                        // The recovered type is PUBLISHED on the operand,
+                        // because the operand's STATIC TYPE is the ONE channel
+                        // this arm and codegen's comparator lookup
+                        // (`comparableCompareTo`, LlvmBackend_Calls.cpp) both
+                        // read: a `this` operand with no published type has no
+                        // comparator to call, and the call then degrades (or is
+                        // refused by the #2786 guard) whatever this arm types.
+                        TypeRef* argTy = ctx_.exprType(*ce.args[0].value);
+                        if (!argTy) {
+                            if (auto rec = admissibleImplicitReceiverType(
+                                    ce.args[0].value.get())) {
+                                argTy = ctx_.makeTypeRef();
+                                *argTy = *rec;
+                                // §14.1 (v0.361): the current instantiation is
+                                // spelled with the type's OWN parameters
+                                // (`Box<T>`), so a generic class's `this` is
+                                // `C<U>` — the §12.9 walk must see
+                                // `IComparable<C<U>>` reached AT `C<U>`, or the
+                                // instantiation question below reads the bare
+                                // head and refuses the call.
+                                if (argTy->declaration)
+                                    for (Symbol* p :
+                                         argTy->declaration->genericParams) {
+                                        auto* gp = dynamic_cast<
+                                            const GenericParamSymbol*>(p);
+                                        if (!gp) break;
+                                        argTy->genericArgs.push_back(
+                                            typeParamTypeRef(gp->name));
+                                    }
+                                ctx_.setExprType(ce.args[0].value.get(),
+                                                 argTy);
+                            }
+                        }
+                        if (argTy)
                             if (!timeProbe && !guidProbe &&
                                 argTy->kind == TypeRef::Kind::Named &&
                                 argTy->declaration &&
