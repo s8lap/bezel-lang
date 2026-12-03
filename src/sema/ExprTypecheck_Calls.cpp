@@ -25822,6 +25822,45 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             entryParamTypes.push_back(fp.type);
                     }
 
+                    // fix #10205 (stdlib §6.8 / spec §30.14, v0.361): every
+                    // Spawn row takes the entry's PARAMETERS as SEPARATE
+                    // arguments: the row `Spawn(entry: () -> ())` binds a
+                    // ZERO-parameter entry, the row
+                    // `Spawn<A>(entry: (A) -> (), arg: A)` binds a
+                    // ONE-parameter entry AND a matching `arg`. A LAMBDA
+                    // entry whose arity matches no row was admitted on the
+                    // no-parameter row: the entry's parameter was silently
+                    // dropped, and the lowering called the entry's function
+                    // with the wrong arity — "Incorrect number of arguments
+                    // passed to called function!" and "IR verification
+                    // failed (malformed IR emitted; see report above)": the
+                    // program never ran. The entry's arity must therefore
+                    // equal the number of spawn arguments (spec §30.14's
+                    // "Data enters the new domain only through the
+                    // explicit `arg` parameters"). The METHOD-REFERENCE
+                    // entry is a different shape — the static-method
+                    // adapter is not the lambda adapter — and is left to
+                    // its own lowering (the issue's scope).
+                    if (const auto* entryLam =
+                            dynamic_cast<const ast::LambdaExpr*>(entryExpr)) {
+                        const std::size_t entryArity = entryLam->params.size();
+                        const std::size_t spawnArgCount = ce.args.size() - 1;
+                        if (entryArity != spawnArgCount) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, entryLam->span.begin,
+                                "Domain.Spawn entry lambda takes " +
+                                    std::to_string(entryArity) +
+                                    " parameter(s) but the call passes " +
+                                    std::to_string(spawnArgCount) +
+                                    " spawn argument(s): every Domain.Spawn "
+                                    "row binds the entry's parameters as "
+                                    "separate arguments — pass a matching "
+                                    "`arg` for each entry parameter, or "
+                                    "declare the entry with no parameters "
+                                    "(stdlib \xC2\xA7""6.8, \xC2\xA7""30.14)");
+                        }
+                    }
+
                     // Check 2: per-argument sendability (args 1..N match params).
                     // For a static method reference, the entry's params come from the
                     // method symbol. For a lambda, from the lambda type.
