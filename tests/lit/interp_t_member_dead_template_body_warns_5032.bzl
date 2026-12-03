@@ -35,6 +35,17 @@
 // it); with the TYPE-PARAMETER bound the Warning is byte-for-byte the one
 // this row has always pinned.
 //
+// ⚠ THE SHAPE MOVED AGAIN (fix #10134, §14.2, v0.361).  #10134 taught the
+// erased template to walk a TYPE-PARAMETER bound chain to the INTERFACE
+// bounds at its end, so `where T: U` with `U: IShapeN` no longer degrades
+// either (its silence is pinned by
+// tests/lit/generic_tparam_bound_chain_member_no_degrade_10134.bzl).  The
+// (c) branch is still reached by a chain that ends in a CLASS bound
+// (`where T: U` with `U: ShapeB`, `ShapeB` a class): #10134's predicate
+// admits interface bounds only, and the class-bound chain's erased `T` is
+// still the i32 placeholder, so `v.Area()` still has no receiver to dispatch
+// on (tracked as #10172).  The pinned TEXT below is byte-for-byte unchanged.
+//
 // This control pins the new diagnostic text. The gtest sibling
 // (tests/codegen/generic_template_tparam_member_5032_test.cpp) owns the
 // runtime VALUES on stdout for both this shape and the case-arm sibling fix
@@ -47,14 +58,15 @@
 // RUN: %bezelc -c %s 2>&1 | FileCheck %s
 
 module M;
-public interface IShapeN
-  method Area(): int;
-end IShapeN;
-public class SqN: IShapeN
+public class ShapeB
   public constructor() end constructor;
-  public method Area(): int return 7; end Area;
+  public virtual method Area(): int return 1; end Area;
+end ShapeB;
+public class SqN: ShapeB
+  public constructor() end constructor;
+  public override method Area(): int return 7; end Area;
 end SqN;
-public static class GN<U> where U: IShapeN
+public static class GN<U> where U: ShapeB
   public static method Interp<T>(v: T): string where T: U
     return $"{v.Area()}xy";
   end Interp;

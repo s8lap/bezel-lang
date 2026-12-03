@@ -26764,25 +26764,41 @@ static const sema::TypeRef* erasedTemplateBoundCallReturnType(
     // real — the substitution is what makes the receiver a pointer.
     if (genericSubst.count(pname) || genericSubstSemaTy.count(pname))
         return nullptr;
-    // The type parameter that NAMES the receiver: the METHOD's own
-    // parameters first, then the ENCLOSING TYPE's.
-    const sema::GenericParamSymbol* gp = nullptr;
-    if (currentMethod) {
-        auto scan = [&](const std::vector<sema::Symbol*>& ps) {
-            if (gp) return;
+    // The type parameter that NAMES a type-parameter ref: the METHOD's own
+    // parameters first, then the ENCLOSING TYPE's.  `typeLevelOnly` restricts
+    // the search to the enclosing type's list — a bound declared on an
+    // enclosing-type parameter names a parameter of THAT type (§14.2), never
+    // one of a method nested inside it.
+    auto findParam = [&](std::string_view name, bool typeLevelOnly,
+                         bool& foundAtTypeLevel)
+            -> const sema::GenericParamSymbol* {
+        if (!currentMethod) return nullptr;
+        auto scan = [&](const std::vector<sema::Symbol*>& ps)
+                -> const sema::GenericParamSymbol* {
             for (sema::Symbol* s : ps) {
                 auto* cand =
                     dynamic_cast<const sema::GenericParamSymbol*>(s);
-                if (cand && cand->name == pname) {
-                    gp = cand;
-                    return;
-                }
+                if (cand && cand->name == name) return cand;
             }
+            return nullptr;
         };
-        scan(currentMethod->genericParams);
-        if (!gp && currentMethod->parent)
-            scan(currentMethod->parent->genericParams);
-    }
+        if (!typeLevelOnly) {
+            if (auto* g = scan(currentMethod->genericParams)) {
+                foundAtTypeLevel = false;
+                return g;
+            }
+        }
+        if (currentMethod->parent) {
+            if (auto* g = scan(currentMethod->parent->genericParams)) {
+                foundAtTypeLevel = true;
+                return g;
+            }
+        }
+        return nullptr;
+    };
+    bool rootAtTypeLevel = false;
+    const sema::GenericParamSymbol* gp =
+        findParam(pname, /*typeLevelOnly=*/false, rootAtTypeLevel);
     if (!gp) return nullptr;
     // The member must be declared by one of the parameter's BOUNDS (§14.2:
     // "Inside the generic body, T's surface includes IFoo's members") or by
@@ -26790,24 +26806,60 @@ static const sema::TypeRef* erasedTemplateBoundCallReturnType(
     // its ancestors' members too.  EVERY bound is checked: with two bounds
     // declaring same-name members, the member belongs to the bound that
     // DECLARES it, which is not necessarily the first one.
+    //
+    // fix #10134 (§14.2, v0.361): a bound may also name ANOTHER TYPE
+    // PARAMETER ("another type parameter — of the same declaration, or of the
+    // enclosing type"), and it is THAT parameter's own constraints that put
+    // its members on `T`'s surface.  `where T: U` with `U: IFoo` is a bound
+    // CHAIN: the erased template's `T` is the same i32 placeholder as for a
+    // direct interface bound, so the chain is walked — at ANY depth, each
+    // parameter visited once (a cyclic `where T: U, U: T` cannot loop) — and
+    // every interface bound met along it is checked exactly as a direct bound
+    // is.  The chain's parameters are read from their DECLARED constraints,
+    // not from an active substitution: the member surface is the bound's
+    // (§14.2), and the receiver is erased whatever an enclosing-type
+    // parameter is specialised to.
     const sema::TypeSymbol* bound = nullptr;
-    for (const sema::GenericParamConstraint& c : gp->constraints) {
-        if (c.kind != "type") continue;
-        const sema::TypeRef* b = c.importedBound;
-        if (!b && c.astBound) b = ctx.resolvedType(*c.astBound);
-        if (!b || !b->declaration) continue;
-        if (b->declaration->kind != ast::TypeDeclKind::Interface) continue;
-        std::vector<const sema::TypeSymbol*> work{b->declaration};
-        while (!work.empty()) {
-            const sema::TypeSymbol* t = work.back();
-            work.pop_back();
-            if (t == ms->parent) {
-                bound = b->declaration;
-                break;
+    std::vector<std::pair<const sema::GenericParamSymbol*, bool>> chain{
+        {gp, rootAtTypeLevel}};
+    std::unordered_set<const sema::GenericParamSymbol*> visited{gp};
+    while (!chain.empty() && !bound) {
+        auto [cur, atTypeLevel] = chain.back();
+        chain.pop_back();
+        for (const sema::GenericParamConstraint& c : cur->constraints) {
+            if (c.kind != "type") continue;
+            const sema::TypeRef* b = c.importedBound;
+            if (!b && c.astBound) b = ctx.resolvedType(*c.astBound);
+            if (!b) continue;
+            if (!b->declaration) {
+                // A TYPE-PARAMETER bound (#10134): a declaration-less Named
+                // ref with no generic arguments that NAMES a parameter in
+                // scope — the scope, not the spelling, decides (#6870).
+                if (b->kind != sema::TypeRef::Kind::Named ||
+                    !b->genericArgs.empty())
+                    continue;
+                bool nextAtTypeLevel = atTypeLevel;
+                const sema::GenericParamSymbol* next =
+                    findParam(b->headName(), atTypeLevel, nextAtTypeLevel);
+                if (next && visited.insert(next).second)
+                    chain.emplace_back(next, nextAtTypeLevel);
+                continue;
             }
-            for (sema::TypeSymbol* base : t->baseTypes) work.push_back(base);
+            if (b->declaration->kind != ast::TypeDeclKind::Interface)
+                continue;
+            std::vector<const sema::TypeSymbol*> work{b->declaration};
+            while (!work.empty()) {
+                const sema::TypeSymbol* t = work.back();
+                work.pop_back();
+                if (t == ms->parent) {
+                    bound = b->declaration;
+                    break;
+                }
+                for (sema::TypeSymbol* base : t->baseTypes)
+                    work.push_back(base);
+            }
+            if (bound) break;
         }
-        if (bound) break;
     }
     if (!bound) return nullptr;
     // A bound a PRIMITIVE conforms to keeps the template LIVE — see the
