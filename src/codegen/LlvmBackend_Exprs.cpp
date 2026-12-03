@@ -1220,11 +1220,13 @@ void Emitter::canonicalizeTypeQualifiedGetter(const ast::MemberAccessExpr& ma,
     if (!formed || formed->kind != sema::TypeRef::Kind::Function) return;
     // The fresh cell's fn word: lowerLambda's `store fn, cell` (offset 0).
     llvm::Function* fresh = nullptr;
+    llvm::StoreInst* fnStore = nullptr;
     for (llvm::User* u : closure->users()) {
         auto* st = llvm::dyn_cast<llvm::StoreInst>(u);
         if (!st || st->getPointerOperand() != closure) continue;
         if (auto* f = llvm::dyn_cast<llvm::Function>(st->getValueOperand())) {
             fresh = f;
+            fnStore = st;
             break;
         }
     }
@@ -1305,6 +1307,56 @@ void Emitter::canonicalizeTypeQualifiedGetter(const ast::MemberAccessExpr& ma,
         }
     }
     initClosureKind(closure, FVK_FN_ONLY);
+
+    // fix #10167 (§27.7.1, v0.361): the table above is per LLVM MODULE, so an
+    // importer's `Box.Size` and the declaring module's `Box.Size` held two
+    // getter functions, and the runtime's FN_ONLY rule (same fn) called them
+    // UNEQUAL across the module boundary. The cell's fn word is therefore a
+    // FORWARDER to this module's canonical getter, emitted LinkOnceODR under a
+    // symbol that names the reference (`bz$qref$<key>`): every module that
+    // forms the reference defines the same symbol, and the linker folds the
+    // definitions to ONE address (the makeMethodThunk `bz$mref$` rule). The
+    // key draws the same equivalence `key` does, spelled with module-qualified
+    // type names instead of symbol addresses so that the declaring module and
+    // every importer compute one string: the resolved member, the
+    // instantiation a generic declaring type is formed at, and the formed
+    // return; or, with no declared member, the member name and the formed type.
+    if (!fnStore || fnStore->getParent() == nullptr) return;
+    std::string idKey;
+    if (byMember) {
+        idKey = mangledTypeName(member->parent) + "." +
+                std::string(member->name);
+        if (declInst) idKey += "@" + mangleTypeRefForSymbol(declInst);
+        idKey += formed->funcReturnOwned ? "|owned->" : "|->";
+        idKey += mangleTypeRefForSymbol(formed->funcReturn);
+    } else {
+        idKey = std::string(ma.member) + "|";
+        if (formed->funcReturnOwned) idKey += "owned:";
+        idKey += mangleTypeRefForSymbol(formed);
+    }
+    const std::string sym = escapedSymbol("bz$qref$", idKey);
+    auto* target = llvm::dyn_cast<llvm::Function>(fnStore->getValueOperand());
+    if (!target) return;
+    llvm::Function* fwd = module_->getFunction(sym);
+    if (fwd && fwd->getFunctionType() != target->getFunctionType()) return;
+    if (!fwd) {
+        fwd = llvm::Function::Create(target->getFunctionType(),
+                                     llvm::GlobalValue::LinkOnceODRLinkage,
+                                     sym, module_.get());
+        fwd->setCallingConv(target->getCallingConv());
+        fwd->setAttributes(target->getAttributes());
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(llvm_, "entry", fwd));
+        std::vector<llvm::Value*> args;
+        for (llvm::Argument& a : fwd->args()) args.push_back(&a);
+        llvm::CallInst* call = b.CreateCall(target, args);
+        call->setCallingConv(target->getCallingConv());
+        call->setAttributes(target->getAttributes());
+        if (fwd->getReturnType()->isVoidTy())
+            b.CreateRetVoid();
+        else
+            b.CreateRet(call);
+    }
+    fnStore->setOperand(0, fwd);
 }
 
 llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {

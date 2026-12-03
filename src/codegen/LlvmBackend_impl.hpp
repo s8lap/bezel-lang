@@ -7127,6 +7127,51 @@ private:
         // Static / unbound-extension method/property ref: same fn. §27.7.1 second.
         FVK_FN_ONLY = 2,
     };
+    // fix #9883 / #10165 / #10166 / #10167 (§27.7.1, v0.361): a symbol that
+    // is a pure function of `key`, `prefix` + `key` with every byte outside
+    // [0-9A-Za-z_.] hex-escaped as `$hh` (the `btd$builtin$` spelling), so it
+    // is injective in `key` and two modules that compute one key name one
+    // symbol.
+    static std::string escapedSymbol(std::string_view prefix,
+                                     std::string_view key) {
+        std::string sym(prefix);
+        static const char* const hex = "0123456789abcdef";
+        for (unsigned char c : key) {
+            const bool plain = (c >= '0' && c <= '9') ||
+                               (c >= 'a' && c <= 'z') ||
+                               (c >= 'A' && c <= 'Z') || c == '_' || c == '.';
+            if (plain) {
+                sym += static_cast<char>(c);
+            } else {
+                sym += '$';
+                sym += hex[c >> 4];
+                sym += hex[c & 15];
+            }
+        }
+        return sym;
+    }
+
+    // fix #9883 / #10165 / #10166 (§27.7.1, v0.361): the cross-module key of
+    // the METHOD a non-generic method reference denotes — its link symbol
+    // (functionName: the name the declaring module defines and every importer
+    // declares, so both sides compute it alike) plus its formal list (each
+    // formal's modifier and module-qualified mangled type), so two §22.6
+    // overloads sharing one symbol stem stay two keys.
+    std::string methodRefIdentityKey(sema::MethodSymbol* ms) {
+        std::string key = functionName(ms) + "(";
+        for (sema::Symbol* p : ms->params) {
+            auto* ps = dynamic_cast<sema::ParameterSymbol*>(p);
+            if (ps && !ps->modifier.empty()) {
+                key += std::string(ps->modifier);
+                key += ' ';
+            }
+            key += mangleTypeRefForSymbol(paramTypeOf(p));
+            key += ',';
+        }
+        key += ')';
+        return key;
+    }
+
     llvm::StructType* closureCellType() {
         if (!closureCellTy_)
             closureCellTy_ = llvm::StructType::create(

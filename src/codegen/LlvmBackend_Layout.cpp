@@ -9390,8 +9390,57 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
 
     // Create thunk function.
     std::string thunkName = "thunk$" + std::to_string(synthSeq_.methodThunk++);
+    // fix #9883 / #10165 / #10166 (§27.7.1, v0.361): "a method reference
+    // equals another method reference iff both denote the same method and,
+    // for instance references, are bound to the same receiver"; "a reference
+    // that captures no receiver — a static method reference to `M`, or the
+    // extension-method reference to `M` that §27.6 forms type-qualified ... —
+    // equals every other such reference to `M`". The runtime matches a
+    // reference by the cell's fn word (bz_closure_same: same fn, then the
+    // receiver for a class-receiver reference), and the fn word is THIS
+    // thunk. An INTERNAL thunk is one per LLVM module, so a reference formed
+    // in an importer and the same reference formed in the declaring module
+    // held two fn pointers and compared UNEQUAL (and hashed apart).
+    //
+    // The thunk of a plain reference is a pure function of the method it
+    // forwards to, so it is emitted LinkOnceODR under a symbol that names the
+    // method (`bz$mref$<key>`): every module that references the method
+    // defines the same symbol, the linker folds the definitions to ONE address
+    // (the `bz$…$sfinit` / `btd$builtin$` precedent), and the fn word agrees
+    // across the module boundary. Kept INTERNAL (per-module, as before):
+    //   * a §27.6 formation-site ADAPTER (a bridged slot) — its own function
+    //     value (#9885), and its body depends on the formation's target type;
+    //   * a member of a GENERIC type, a generic method or a member of a
+    //     GENERIC extension block — the link symbol names the erased template,
+    //     not the instantiation the reference is formed at (§14.1);
+    //   * a value-shaped receiver (FVK_REF_IDENTITY: equal only to itself);
+    //   * a callee that is not itself shared across modules (an INTERNAL
+    //     origFn, e.g. a synthesized-prelude method, #2047).
+    llvm::GlobalValue::LinkageTypes thunkLinkage =
+        llvm::Function::InternalLinkage;
+    {
+        bool bridged = mrRetPlan.kind != MrSlotAdapt::None;
+        for (const auto& sp : mrParamPlan)
+            if (sp.kind != MrSlotAdapt::None) bridged = true;
+        const bool genericOwner =
+            !ms->genericParams.empty() ||
+            (ms->parent && sema::genericParamCount(ms->parent) != 0) ||
+            genericExtBlockBinding(ctx_, ms, refExpr);
+        const bool sharedCallee =
+            dynamicDispatch || (origFn && !origFn->hasLocalLinkage());
+        if (kind != FVK_REF_IDENTITY && !bridged && !genericOwner &&
+            sharedCallee && thunkSig == methTy) {
+            std::string key = methodRefIdentityKey(ms);
+            key += extRef ? "|unbound" : (instMethod ? "|bound" : "|static");
+            std::string shared = escapedSymbol("bz$mref$", key);
+            if (!module_->getFunction(shared)) {
+                thunkName = std::move(shared);
+                thunkLinkage = llvm::GlobalValue::LinkOnceODRLinkage;
+            }
+        }
+    }
     auto* thunk = llvm::Function::Create(
-        thunkFnTy, llvm::Function::InternalLinkage, thunkName, module_.get());
+        thunkFnTy, thunkLinkage, thunkName, module_.get());
 
     // Save emitter state.
     llvm::Function* savedFn = currentFn_;
@@ -10702,8 +10751,29 @@ llvm::Value* Emitter::makePropertyThunk(sema::PropertySymbol* ps,
     // Thunk fn type: retTy thunk(ptr env). A getter takes no user params.
     auto* thunkFnTy = llvm::FunctionType::get(retTy, {ptrTy()}, false);
     std::string thunkName = "pthunk$" + std::to_string(synthSeq_.propThunk++);
+    // fix #10167 (§27.7.1, v0.361): "property references follow the
+    // method-reference rule (the getter is the method)", so this thunk — the
+    // cell's fn word, which the runtime matches on — is shared across modules
+    // exactly as makeMethodThunk shares a plain method reference's thunk: a
+    // LinkOnceODR symbol naming the property, folded to one address at link
+    // time. A property of a GENERIC type is formed at an instantiation
+    // (§14.1) the declaring type's name does not spell, and a value-shaped
+    // receiver equals only itself; both keep the per-module thunk.
+    llvm::GlobalValue::LinkageTypes thunkLinkage =
+        llvm::Function::InternalLinkage;
+    if (pkind != FVK_REF_IDENTITY && ps->parent && !ps->isIndexer &&
+        sema::genericParamCount(ps->parent) == 0) {
+        std::string shared = escapedSymbol(
+            "bz$pref$", mangledTypeName(ps->parent) + "." +
+                            std::string(ps->name) +
+                            (receiverVal ? "|bound" : "|static"));
+        if (!module_->getFunction(shared)) {
+            thunkName = std::move(shared);
+            thunkLinkage = llvm::GlobalValue::LinkOnceODRLinkage;
+        }
+    }
     auto* thunk = llvm::Function::Create(
-        thunkFnTy, llvm::Function::InternalLinkage, thunkName, module_.get());
+        thunkFnTy, thunkLinkage, thunkName, module_.get());
 
     // fix #4151 / #2702 (§27.6 / §27.7.1, v0.290+): the per-body emitter
     // fields a NESTED body emission must not INHERIT — the
