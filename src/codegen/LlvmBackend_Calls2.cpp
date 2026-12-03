@@ -26819,6 +26819,26 @@ static const sema::TypeRef* erasedTemplateBoundCallReturnType(
     // not from an active substitution: the member surface is the bound's
     // (§14.2), and the receiver is erased whatever an enclosing-type
     // parameter is specialised to.
+    //
+    // fix #10172 (§14.2, v0.361): the same walk reaches a CLASS bound at the
+    // chain's end.  §14.2's `where T: SomeClass` arm admits "non-nullable
+    // subtypes of `SomeClass` (the class itself and its descendants). Class
+    // types only" — so a chain that ends in a class bound admits class
+    // subtypes only, exactly as a USER interface bound admits no primitive,
+    // and the placeholder is unobservable for the same reason: the erased
+    // template's `T` is the i32 placeholder, which no class value fits, so
+    // the chain's template has no reachable substitution and the SPECIALISED
+    // body runs and computes the real value.
+    //
+    // ⚠ THE ROOT `Object` IS EXCLUDED, deliberately: it is the ONE class that
+    // admits a PRIMITIVE (every type reaches it by boxing), so a template
+    // over it is LIVE at `int` and a placeholder there would be an OBSERVABLE
+    // wrong answer — the same reason the synthesized builtin interfaces are
+    // excluded below.  MEASURED: sema refuses an `Object` type bound
+    // outright ("type parameter `T` is constrained to `Object`, the root type
+    // — a where-clause type bound may name only a class or an interface",
+    // §14.2), so the guard is defence in depth; the root's universal members
+    // are refused by sema/codegen anyway (§8.1's contract, #2457 / #5953).
     const sema::TypeSymbol* bound = nullptr;
     std::vector<std::pair<const sema::GenericParamSymbol*, bool>> chain{
         {gp, rootAtTypeLevel}};
@@ -26845,7 +26865,18 @@ static const sema::TypeRef* erasedTemplateBoundCallReturnType(
                     chain.emplace_back(next, nextAtTypeLevel);
                 continue;
             }
-            if (b->declaration->kind != ast::TypeDeclKind::Interface)
+            // fix #10172 (§14.2, v0.361): a CLASS bound at the chain's end is
+            // checked exactly as an INTERFACE bound is — §14.2 puts the
+            // bound's members on `T`'s surface, and that surface includes the
+            // members of the bound's ANCESTORS (so a member declared by a
+            // base class of the bound class is on it too).
+            const bool isClassBound =
+                b->declaration->kind == ast::TypeDeclKind::Class;
+            if (b->declaration->kind != ast::TypeDeclKind::Interface &&
+                !isClassBound)
+                continue;
+            // The root `Object` admits a PRIMITIVE — see the comment above.
+            if (isClassBound && b->declaration == ctx.rootObjectClassSym())
                 continue;
             std::vector<const sema::TypeSymbol*> work{b->declaration};
             while (!work.empty()) {

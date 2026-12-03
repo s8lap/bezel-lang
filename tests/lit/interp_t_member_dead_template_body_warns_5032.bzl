@@ -21,30 +21,39 @@
 // and THIS row keeps the (c) branch's TEXT pin on a shape that still
 // reaches it.
 //
-// The (c) branch is still REACHABLE because §14.2 admits a bound that names
-// ANOTHER TYPE PARAMETER ("another type parameter — of the same
-// declaration, or of the enclosing type"), and it is that bound's own
-// constraints that put `Area` on `T`'s surface.  So `where T: U` with
-// `U: IShapeN` (on the ENCLOSING type) is a bound CHAIN: the erased
-// template's `T` is still the i32 placeholder, `v.Area()` still has no
-// receiver to dispatch on, and the interpolation-part site still takes the
-// (c) branch — the Warning below is the one #5032 introduced, unchanged in
-// wording and severity.
-//
-// MEASURED: with the DIRECT bound the shape is silent (#10103's row pins
-// it); with the TYPE-PARAMETER bound the Warning is byte-for-byte the one
-// this row has always pinned.
-//
 // ⚠ THE SHAPE MOVED AGAIN (fix #10134, §14.2, v0.361).  #10134 taught the
 // erased template to walk a TYPE-PARAMETER bound chain to the INTERFACE
 // bounds at its end, so `where T: U` with `U: IShapeN` no longer degrades
 // either (its silence is pinned by
 // tests/lit/generic_tparam_bound_chain_member_no_degrade_10134.bzl).  The
-// (c) branch is still reached by a chain that ends in a CLASS bound
-// (`where T: U` with `U: ShapeB`, `ShapeB` a class): #10134's predicate
-// admits interface bounds only, and the class-bound chain's erased `T` is
-// still the i32 placeholder, so `v.Area()` still has no receiver to dispatch
-// on (tracked as #10172).  The pinned TEXT below is byte-for-byte unchanged.
+// (c) branch was still reached by a chain that ends in a CLASS bound
+// (`where T: U` with `U: ShapeB`, `ShapeB` a class) — #10134's predicate
+// admits interface bounds only.
+//
+// ⚠ THE SHAPE MOVED A THIRD TIME (fix #10172, §14.2, v0.361).  #10172 taught
+// the erased template to walk the chain to the CLASS bounds at its end too,
+// so the class-bound chain no longer degrades either (its silence is pinned
+// by
+// tests/lit/generic_tparam_class_bound_chain_member_no_degrade_10172.bzl).
+//
+// ⇒⇒ THE (c) BRANCH IS STILL REACHABLE — through a PATTERN BINDING.  Every
+// member-CALL shape on a TYPE PARAMETER is now closed: the DIRECT interface
+// bound (#10103), the interface CHAIN (#10134) and the class CHAIN (#10172)
+// each lower their bound-member call to a value.  A `case` type-pattern arm
+// over the erased type parameter is a DIFFERENT shape: the arm never matches
+// there (the scrutinee is the i32 placeholder), but the arm body is still
+// lowered unconditionally to keep the template's IR complete — and the
+// binding it introduces (`var q: SqN`) HOLDS the placeholder value, so the
+// member call on it has no receiver to dispatch on.  That is the identical
+// mechanism the case-arm sibling row pins (the (c) branch's SIBLING sentence:
+// tests/lit/case_arm_t_member_dead_template_body_warns_5032.bzl) — here it
+// is read through an interpolation hole, so the pinned TEXT below is this
+// row's own.
+//
+// MEASURED: with the member CALL on the type parameter the shape is silent
+// (all three rows above pin that silence); with the member CALL on the
+// pattern binding the Warning is byte-for-byte the one this row has always
+// pinned.
 //
 // This control pins the new diagnostic text. The gtest sibling
 // (tests/codegen/generic_template_tparam_member_5032_test.cpp) owns the
@@ -58,22 +67,18 @@
 // RUN: %bezelc -c %s 2>&1 | FileCheck %s
 
 module M;
-public class ShapeB
+public class SqN
   public constructor() end constructor;
-  public virtual method Area(): int return 1; end Area;
-end ShapeB;
-public class SqN: ShapeB
-  public constructor() end constructor;
-  public override method Area(): int return 7; end Area;
+  public method Area(): int return 7; end Area;
 end SqN;
-public static class GN<U> where U: ShapeB
-  public static method Interp<T>(v: T): string where T: U
-    return $"{v.Area()}xy";
+public static class GN
+  public static method Interp<T>(v: T): string
+    return (case v of var q: SqN => $"{q.Area()}xy", _ => "z");
   end Interp;
 end GN;
 public class Program
   public static method Main()
-    Console.WriteLine(GN<SqN>.Interp(new SqN()));
+    Console.WriteLine(GN.Interp(new SqN()));
   end Main;
 end Program;
 
