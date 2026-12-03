@@ -53738,6 +53738,65 @@ void Emitter::collectClosureReleaseEligible(
         const sema::TypeRef* tt = ctx_.exprType(*ix->target);
         return tt && tt->headName() == "Array";
     };
+    // fix #9998 (§28.9 / §9.7 / §28.11, v0.361): is `e` a BUILTIN
+    // element-access CALL that reads a FUNCTION value out of a PAIRED element
+    // slot — the borrowed read the indexer read `arr[i]` above already is?
+    //
+    // THE READ SIDE OF THE PAIR. §28.11's element-slot policy puts a function
+    // type in the *runtime-managed reference* row: the slot "stores the
+    // reference", and the collection gives it back when the slot goes away
+    // (its `Clear`, an overwrite, its free). §28.9: a function value is
+    // runtime managed "regardless of whether they capture", and §9.7 gives a
+    // runtime-managed value "unbounded lifetime by construction" — so a
+    // READ-OUT COPY has to take a reference of its OWN. That is what the
+    // `string` row's read-out does (#8268) and what the indexer read above
+    // has always done (the local bound from it is an OWNED ALIAS).
+    //
+    // stdlib §5's element-access tier over such a collection reads the
+    // element out of the slot the same way, so its result is a BORROW of the
+    // slot's value: the local that takes it must take a reference of its own.
+    // Before this, the CALL spellings were not classified as borrowed reads,
+    // so the local named the SLOT's reference and the collection's `Clear()`
+    // freed the closure under it (issue #9998: `var q := a.FirstOrNull();
+    // a.Clear(); q!()` — a heap-use-after-free, MEASURED under ASan over 200
+    // iterations).
+    //
+    // THE RECEIVER. It must be the BUILT-IN collection whose slot is paired:
+    // the same `isFunctionElementSlotPaired` the store's take and the
+    // release's give-back read (LlvmBackend_FnSlotSink.hpp), so the read
+    // cannot disagree with them about which slots hold a reference of their
+    // own. A user class with a same-named method is not this table — its head
+    // is not one of the paired ones, so it is excluded.
+    //
+    // NOT IN SCOPE. The `LinkedList<T>` / `Queue<T>` / `Stack<T>` families
+    // are paired by a RUNTIME STAMP (lane B), whose give-back keeps the value
+    // while the container has lent one — their reads are safe by that rule,
+    // and their `Find` hands out a NODE, not the element. The `Dictionary`
+    // value slot is lane A's own rule (`bz_dict_fnval_release` and the
+    // runtime's lend bookkeeping).
+    auto isPairedFnElementCallRead = [&](const ast::Expr* e) -> bool {
+        auto* call = dynamic_cast<const ast::CallExpr*>(e);
+        if (!call || !call->callee) return false;
+        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+            call->callee.get());
+        if (!ma || !ma->target) return false;
+        const std::string_view m = ma->member;
+        const std::size_t nargs = call->args.size();
+        // stdlib §5's element-access tier: the no-argument and the predicate
+        // forms of the three terminals, and the two index forms.
+        const bool terminal =
+            (m == "First" || m == "Last" || m == "Single" ||
+             m == "FirstOrNull" || m == "LastOrNull" || m == "SingleOrNull") &&
+            nargs <= 1;
+        const bool indexed =
+            (m == "ElementAt" || m == "ElementAtOrNull") && nargs == 1;
+        if (!terminal && !indexed) return false;
+        const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
+        if (!recvTy) return false;
+        const sema::TypeRef* el =
+            (!recvTy->genericArgs.empty()) ? recvTy->genericArgs[0] : nullptr;
+        return isFunctionElementSlotPaired(recvTy, el);
+    };
     // fix #9364 (§28.9, v0.360): the `isCapturedByLambda` EXCLUSION is
     // GONE. #9327 kept a captured nullable alias out of the owned-alias
     // admission because the capture machinery classified only a
@@ -53853,6 +53912,22 @@ void Emitter::collectClosureReleaseEligible(
                 if (lt && !lt->nullable &&
                     lt->kind == sema::TypeRef::Kind::Function &&
                     (isBorrowedClosureRead(v.init) ||
+                     // fix #9998 (§28.9 / §9.7 / §28.11, v0.361): a BUILTIN
+                     // element-access CALL that reads a function value out of
+                     // a PAIRED element slot (`a.First()`, `a.Last()`,
+                     // `a.Single()`, `a.ElementAt(i)` over an `Array<F>`) is a
+                     // BORROW of the slot's value — §28.11's
+                     // runtime-managed-reference row gives the slot's
+                     // reference back when the slot goes away, and §9.7 gives
+                     // a runtime-managed value "unbounded lifetime by
+                     // construction" — so the local takes a reference of its
+                     // OWN, exactly as the indexer read `a[i]` above does.
+                     // Without it the local named the SLOT's reference and the
+                     // array's `Clear()` freed the closure under it (issue
+                     // #9998: a heap-use-after-free, MEASURED under ASan over
+                     // 200 iterations of `var q := a.FirstOrNull(); a.Clear();
+                     // q!()`).
+                     isPairedFnElementCallRead(v.init) ||
                      (isSeqFnMoveOutCall(v.init) &&
                       seqMoveOutInvokedOnly.count(static_cast<const void*>(s))))) {
                     // fix #8440 / fix #8479: an alias owns its reference
@@ -53865,6 +53940,22 @@ void Emitter::collectClosureReleaseEligible(
                 } else if (lt && lt->nullable &&
                            lt->kind == sema::TypeRef::Kind::Function &&
                            (isArrayElementRead(v.init) ||
+                            // fix #9998 (§28.9 / §9.7 / §28.11, v0.361): the
+                            // NULLABLE twin of the non-nullable arm above — a
+                            // BUILTIN element-access CALL that reads a function
+                            // value out of a PAIRED element slot
+                            // (`a.FirstOrNull()`, `a.LastOrNull()`,
+                            // `a.SingleOrNull()`, `a.ElementAtOrNull(i)` over an
+                            // `Array<F>`) is a BORROW of the slot's value, so
+                            // the local takes a reference of its OWN at the
+                            // bind — the same admission the `Array` element
+                            // read beside it has. Without it the local named
+                            // the SLOT's reference and the array's `Clear()`
+                            // freed the closure under it (issue #9998: a
+                            // heap-use-after-free, MEASURED under ASan over
+                            // 200 iterations of `var q := a.FirstOrNull();
+                            // a.Clear(); q!()`).
+                            isPairedFnElementCallRead(v.init) ||
                             isBorrowedClosureCaseJoin(v.init) ||
                             isBorrowedClosureRead(v.init))) {
                     // fix-forward #9365 (§28.9, §27.2, v0.360): EVERY
