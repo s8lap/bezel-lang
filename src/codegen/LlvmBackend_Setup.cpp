@@ -38466,6 +38466,30 @@ struct StringEscapeWalker {
     // alias stays unreachable there and this pointer is simply unused.
     const std::vector<std::unique_ptr<ast::Stmt>>* wholeBody = nullptr;
 
+    // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT read-out
+    // detector. Set ONLY on the SECOND walker the dictionary value-store arm
+    // builds — keyed on the DICTIONARY's own local, not on the stored value's
+    // (see `dictValueSlotStoreBorrowSafe`): the walk records whether the
+    // dictionary's VALUE SLOT can ever be READ OUT — an indexer-get on it, or
+    // a member that hands a copy of a stored value out — anywhere in the
+    // enclosing body.
+    //
+    // WHY IT MATTERS (§28.11's shared-reference row, §28.9). The value slot
+    // holds a reference of its OWN ("the collection co-owns a reference of its
+    // own and the source holder keeps its own +1"), and the COPY the
+    // dictionary hands OUT takes NO reference of its own (issue #9203). So a
+    // copy that outlives the slot dangles the moment the slot's reference is
+    // given back — and it is the SOURCE local's scope-end release (the fix's
+    // subject) that makes the string die with the slot. The value-store arm
+    // therefore arms the source's release only where the slot's contents
+    // cannot be read out; where they can, the conservative escape stands (the
+    // leak), which is the direction that never dangles.
+    bool dictSlotReadOutMode = false;
+    bool dictSlotReadOut = false;
+    // the ASSIGNMENT-TARGET visit in progress: an indexer-SET on the tracked
+    // dictionary WRITES its slot; it does not read a value out of it.
+    bool dictSlotWriteVisit = false;
+
     // fix-forward #8964 (§28.9 / §28.3, v0.359): set when the walk sees a READ,
     // rooted at the tracked record local, of a component that may hold a closure
     // cell (a function-typed or other non-primitive component) in any position
@@ -38537,6 +38561,65 @@ struct StringEscapeWalker {
         auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx.exprSymbol(*id));
         return loc && loc->decl &&
                static_cast<const void*>(loc->decl) == target;
+    }
+
+    // fix #10177 (§28.9 / §28.11, v0.361): the members of a built-in
+    // dictionary that provably cannot hand a COPY of a stored VALUE out — the
+    // two stores, the removals, the clear, and the count / contains reads.
+    // Every OTHER member (`GetValueOrDefault`, `TryGetValue`'s out parameter,
+    // `Values`, `First`, ...) may produce one, so the dictionary value-store
+    // arm keeps the conservative escape there.
+    static bool dictSlotSafeMember(std::string_view member) {
+        return member == "Add" || member == "TryAdd" ||
+               member == "Remove" || member == "TryRemove" ||
+               member == "Clear" || member == "ContainsKey" ||
+               member == "Contains" || member == "Count";
+    }
+
+    // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY value-store arm's
+    // BORROW-SAFETY gate — the second half of the store's ownership argument.
+    //
+    // THE STORE (the fix's subject). The dictionary's value slot takes a
+    // reference of its OWN (§28.11's shared-reference row: "the collection
+    // co-owns a reference of its own and the source holder keeps its own
+    // +1"), so the source local keeps its own +1 and releases it at its scope
+    // end. That is the leak fix.
+    //
+    // THE READ SIDE (this gate). The COPY the dictionary hands OUT takes NO
+    // reference of its own (issue #9203): it borrows the slot's reference. So
+    // a copy that outlives the slot dangles as soon as the slot gives its
+    // reference back — and it is the source's scope-end release (the fix) that
+    // makes the string die with the slot. A store whose slot can be read out
+    // is therefore NOT a borrow the source may discharge: it keeps the
+    // conservative escape (the leak), which is the direction that never
+    // dangles.
+    //
+    // THE TEST. The dictionary is a LOCAL (a receiver that is not a plain
+    // identifier cannot be keyed on, so it keeps the conservative escape), and
+    // over the WHOLE enclosing body (`wholeBody`) it must neither
+    //   * ESCAPE — passed to a call, captured by a closure, returned, stored,
+    //     or collected: a callee that holds the dictionary can read a copy of
+    //     its slot out and let it outlive the slot; nor
+    //   * have its VALUE SLOT read out — an indexer-get on it, or a member
+    //     that hands a copy of a stored value out (`dictSlotSafeMember`);
+    // the walker records the second in `dictSlotReadOut`.
+    //
+    // A RECEIVER-ONLY use (`d.Add(k, v)`, `d.Count`, `d.Clear()`) is neither:
+    // it neither lets the dictionary nor a copy of its slot escape, so the
+    // store's borrow is sound and the source's scope-end release is armed.
+    bool dictValueSlotStoreBorrowSafe(const ast::Expr* recv) {
+        if (!wholeBody) return false;
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(recv);
+        if (!id) return false;
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx.exprSymbol(*id));
+        if (!loc || !loc->decl) return false;
+        StringEscapeWalker w3{ctx, static_cast<const void*>(loc->decl)};
+        w3.dictSlotReadOutMode = true;
+        for (auto& s2 : *wholeBody) {
+            w3.stmt(s2.get());
+            if (w3.escaped || w3.dictSlotReadOut) break;
+        }
+        return !w3.escaped && !w3.dictSlotReadOut;
     }
 
     // fix #8307 (§17.4 / §28.9, v0.357): `<target> as T` with `T` an `Object`
@@ -39334,6 +39417,59 @@ struct StringEscapeWalker {
                 }
             }
         }
+        // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT
+        // store of a RECORD value — the TAKE half of that store (the
+        // `encodeValue` box-mint, `boxValueNeedsStringRetain`) RETAINS the
+        // record's string field, so the value slot holds a reference of its
+        // OWN and the SOURCE local keeps its own reference: the source's
+        // scope-end release must fire, or the source's +1 is stranded beside
+        // the slot's (the leak this arm closes).
+        //
+        // THE MODEL is #8278's, unchanged: the borrowing family's value slot
+        // is a SHARED-reference slot (§28.11's element slot policy — "the
+        // collection co-owns a reference of its own and the source holder
+        // keeps its own +1"), so a store into it is a CALL-BOUNDED BORROW of
+        // the SOURCE's reference, not an escape of it. #8278 established that
+        // for a `string` value's INDEXER-SET; this arm is the RECORD-value
+        // twin of it, for the CALL form (`Add` / `TryAdd`).
+        //
+        // GATED ON: the record walk only (`recordFieldReleaseMode` — the
+        // record-call-result eligibility pass, the walk whose scope-end
+        // `recordStringFields` release this arm arms), a BUILT-IN BORROWING
+        // dictionary (`OwningDictionary` TRANSFERS the value — it nulls the
+        // source slot, so the source's +1 must NOT be released again — and a
+        // user class named `Dictionary` is not the built-in), a NON-NULLABLE
+        // RECORD value (a nullable V's box releases without a matching retain
+        // — #9233 — so the source's release must stay suppressed there; a
+        // CHOICE V is #9276's twin, not this arm's), and the source being the
+        // tracked local itself.
+        bool dictRecordValueStoreSafe = false;
+        if (recordFieldReleaseMode && !inLambda && callee) {
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee)) {
+                if (ma->target &&
+                    (ma->member == "Add" || ma->member == "TryAdd")) {
+                    if (const sema::TypeRef* rt = ctx.exprType(*ma->target)) {
+                        const sema::TypeRef* vt =
+                            rt->genericArgs.size() > 1 ? rt->genericArgs[1]
+                                                       : nullptr;
+                        dictRecordValueStoreSafe =
+                            isBuiltinDictionaryTypeRef(rt) &&
+                            rt->headName() != "OwningDictionary" &&
+                            vt && !vt->nullable &&
+                            vt->kind == sema::TypeRef::Kind::Named &&
+                            vt->declaration &&
+                            vt->declaration->kind ==
+                                ast::TypeDeclKind::Record &&
+                            // fix #10177: the READ SIDE of the same store —
+                            // the copy the dictionary hands out takes no
+                            // reference of its own (#9203), so the store is a
+                            // borrow the source may discharge only where the
+                            // slot's contents cannot be read out of it.
+                            dictValueSlotStoreBorrowSafe(ma->target.get());
+                    }
+                }
+            }
+        }
         // fix #9912 (§14.1 / §28.9 / §27.5, v0.361): a scalar-result generic
         // callee is admitted (plainBorrowAnalysisCallee) for a concrete
         // `string` formal only; a `T` formal's store discipline is not
@@ -40088,6 +40224,25 @@ struct StringEscapeWalker {
             // signatures today, but defensive symmetry with every sibling
             // arm above) still falls through to the conservative escape.
             if (!safeArg && dictMethodStrKeySafe && i == 0 &&
+                a.modifier.empty() && a.name.empty() && !a.isDiscard &&
+                isTargetIdent(a.value.get()))
+                safeArg = true;
+            // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT
+            // store's VALUE argument, for a RECORD value — the call-form twin
+            // of #8278's indexer-set arm. The store's TAKE half retains the
+            // record's string field (the box holds a reference of its own and
+            // gives it back at the box's death), so the source local keeps its
+            // own reference and releases it at its scope end; without this the
+            // conservative escape suppressed that release and the source's +1
+            // was stranded beside the slot's (7290 B / 400 allocations over 200
+            // iterations — the issue's own measurement).
+            //
+            // This arm ONLY ARMS: it turns the conservative ESCAPE (a leak)
+            // into the call-bounded borrow; it never turns a borrow into an
+            // escape and never disarms another arm's answer, so a shape that
+            // is clean on the base stays clean (the string-value slot's own
+            // `Add` form is #8372's open leak, untouched here).
+            if (!safeArg && dictRecordValueStoreSafe && i == 1 &&
                 a.modifier.empty() && a.name.empty() && !a.isDiscard &&
                 isTargetIdent(a.value.get()))
                 safeArg = true;
@@ -41023,6 +41178,18 @@ struct StringEscapeWalker {
             // with `this` aliasing the payload cell — an escape.
             if (closureChoiceMode && isTargetIdent(m->target.get()))
                 recSafe = false;
+            // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT
+            // read-out detector (see `dictSlotReadOutMode`): a member of the
+            // tracked dictionary that can hand a COPY of a stored value out
+            // (`GetValueOrDefault`, `TryGetValue`'s out parameter, `Values`,
+            // `First`, ...) makes the slot's contents observable OUTSIDE the
+            // dictionary. The whitelist below is the set of members that
+            // provably cannot: the two STORES, the REMOVALS, the CLEAR, and
+            // the COUNT / CONTAINS / CONTAINSKEY reads — none of which
+            // produces a copy of a stored VALUE.
+            if (dictSlotReadOutMode && isTargetIdent(m->target.get()) &&
+                !dictSlotSafeMember(m->member))
+                dictSlotReadOut = true;
             expr(m->target.get(), /*safeRead=*/recSafe);
             return;
         }
@@ -41179,6 +41346,15 @@ struct StringEscapeWalker {
         // this walker and have no counterpart retain discipline.
         if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
             expr(ix->target.get(), /*safeRead=*/true);
+            // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT
+            // read-out detector (see `dictSlotReadOutMode`): an indexer-GET on
+            // the tracked dictionary hands a COPY of a stored value out, and
+            // that copy takes no reference of its own (#9203) — so it must
+            // not outlive the slot. An indexer-SET is a WRITE (the
+            // `dictSlotWriteVisit` visit) and is not a read-out.
+            if (dictSlotReadOutMode && !dictSlotWriteVisit &&
+                isTargetIdent(ix->target.get()))
+                dictSlotReadOut = true;
             const sema::PropertySymbol* idxPs = nullptr;
             // fix #2717 (round 4): the ELEMENT-TYPE gate, shared verbatim with
             // the producer-release half via indexerElementCannotAliasIndex
@@ -42030,6 +42206,25 @@ struct StringEscapeWalker {
             expr(ts->value.get(), /*safeRead=*/false); return;
         }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT
+            // read-out detector (see `dictSlotReadOutMode`): an indexer-SET on
+            // the tracked dictionary WRITES its slot — it is the store's own
+            // twin, not a read-out of it — so the visit of the assignment
+            // TARGET is marked as a write and the IndexExpr arm does not
+            // count it as a read-out. The generic path below visits the
+            // target as a read.
+            if (dictSlotReadOutMode && as->op == ":=") {
+                if (auto* ix =
+                        dynamic_cast<const ast::IndexExpr*>(as->target.get())) {
+                    if (ix->target && isTargetIdent(ix->target.get())) {
+                        dictSlotWriteVisit = true;
+                        expr(as->target.get(), /*safeRead=*/false);
+                        dictSlotWriteVisit = false;
+                        expr(as->value.get(), /*safeRead=*/false);
+                        return;
+                    }
+                }
+            }
             // §4.6 / §28.9 (#1486): a string compound-assign `X += Y` (the only
             // valid compound on a `string`) is a CONCAT. It borrow-reads Y into a
             // FRESH buffer — it never retains Y into a slot — and maintains the
@@ -42735,6 +42930,75 @@ struct StringEscapeWalker {
                         return;
                     }
                 }
+            }
+            // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT
+            // INDEXER-SET of a RECORD value — the RECORD twin of #8278's
+            // string arm above (same shape, same model, same gate
+            // discipline; #8278's arm sits inside the `stringReleaseMode`
+            // block because its value slot is a `string`).
+            //
+            // WHY THE STORE IS A BORROW. The dict indexer-set lowering
+            // (LlvmBackend_Assign.cpp's `lowerCollectionIndexerSet`, the
+            // `encodeValue` box-mint) RETAINS the stored record's string field
+            // into the box BEFORE the store — `boxValueNeedsStringRetain` fires
+            // for a source that is not a provably-fresh construction, i.e. for
+            // a LOCAL — so the value slot holds a reference of its OWN and the
+            // SOURCE local's own +1 stays in its slot. That is #8278's fact
+            // for a `string` value ("the collection co-owns a reference of its
+            // own and the source holder keeps its own +1", §28.11's
+            // shared-reference row) and §28.11's rule for the borrowing
+            // family. Read as a plain ESCAPE — which is what this arm did
+            // before the fix — the source local lost its scope-end release and
+            // its +1 was orphaned (7290 B / 400 allocations over 200
+            // iterations: the issue's own measurement for the `d[k] := a` twin).
+            //
+            // THE GATES. A built-in BORROWING dictionary only (the
+            // `OwningDictionary` TRANSFERS the value — it nulls the source
+            // slot, so the source's +1 must NOT be released again — and a user
+            // class named `Dictionary` is not the built-in), a NON-NULLABLE
+            // RECORD value (a nullable V's box releases without a matching
+            // retain — #9233 — so the source's release stays suppressed there;
+            // a CHOICE V is #9276's twin), the record walk only
+            // (`recordFieldReleaseMode`), and not inside a lambda body (a
+            // store there outlives the producing scope — the env holds the
+            // captured value — the same `inLambda` clause #8278 uses).
+            //
+            // This arm ONLY ARMS: it turns the conservative ESCAPE (a leak)
+            // into the call-bounded borrow; every other escaping use of the
+            // local still taints it, so nothing that is clean on the base can
+            // become a use-after-free here.
+            bool builtinDictRecValIdxSet = false;
+            if (recordFieldReleaseMode && !inLambda) {
+                if (auto* ix = dynamic_cast<const ast::IndexExpr*>(
+                        as->target.get())) {
+                    if (ix->target) {
+                        if (const sema::TypeRef* rt =
+                                ctx.exprType(*ix->target)) {
+                            const sema::TypeRef* vt =
+                                rt->genericArgs.size() > 1
+                                    ? rt->genericArgs[1] : nullptr;
+                            builtinDictRecValIdxSet =
+                                isBuiltinDictionaryTypeRef(rt) &&
+                                rt->headName() != "OwningDictionary" &&
+                                vt && !vt->nullable &&
+                                vt->kind == sema::TypeRef::Kind::Named &&
+                                vt->declaration &&
+                                vt->declaration->kind ==
+                                    ast::TypeDeclKind::Record &&
+                                // fix #10177: the READ SIDE of the same store
+                                // (see `dictValueSlotStoreBorrowSafe`) — the
+                                // copy the dictionary hands out takes no
+                                // reference of its own (#9203).
+                                dictValueSlotStoreBorrowSafe(
+                                    ix->target.get());
+                        }
+                    }
+                }
+            }
+            if (builtinDictRecValIdxSet) {
+                expr(as->target.get(), /*safeRead=*/false);
+                expr(as->value.get(), /*safeRead=*/true);
+                return;
             }
             // fix #9361 (§28.11 / §28.9, v0.360): a COLLECTION LITERAL
             // assigned to an already-declared local — the literal's TARGET is
