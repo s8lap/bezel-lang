@@ -57,8 +57,18 @@ bool isPlainBuiltinCollectionHead(std::string_view head);
 // `StringBuilder` and `Random` (§28.9). Like a user class they carry no
 // `ast::TypeDecl`, so `isBorrowableType` (which reads `declaration->kind`) cannot
 // see them; the owned-sink classifier (`ownedArgSourceIsBorrow`) asks this
-// predicate for them. Excludes the value builtins, the Task family and the
-// owning wrappers, whose sink contracts differ. // per §28.3 row 4, §28.9, #7825
+// predicate for them.
+//
+// fix #10206 (v0.361): the membership is COMPLETED — every declaration-less
+// built-in heap CLASS is now covered (the owning wrappers `Shared<T>`,
+// `Weak<T>`, `ChannelSender<T>`, `CancellationTokenSource` among them), read
+// off the compiler's own heap-pointer registry, MINUS the mint-announcing
+// families (the Task family and the eight iterator-convention interfaces —
+// §28.3.8's owning-wrapper bullet excludes them) and `CancellationToken` (a
+// record, stdlib §6.1). Excludes the value builtins and the runtime-managed
+// types (§28.9 — "None of them is a class"), which are never borrows.
+// See the definition's header for the full derivation.
+// per §28.3 row 4, §28.9, §28.3.4 producers table (v0.361), #7825, #10206
 bool isBorrowBearingBuiltinClassHead(std::string_view head);
 
 // The Task-family type heads — `Task` and `OwningTask` (§28.3 "Task-family

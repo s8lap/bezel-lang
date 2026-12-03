@@ -1990,10 +1990,65 @@ bool isPlainBuiltinCollectionHead(std::string_view head) {
 // TextReader"), so a read of one is a borrow like any class read and may not
 // reach an `owned` sink. `TextWriter` stays out: the compiler represents it
 // only as `Console.Out` / `Console.Error`.
+//
+// fix #10206 (§28.3.4 producers table, §28.3.8, §28.9, stdlib §2.16, v0.361):
+// the membership is COMPLETED. The predicate answered "is this head a
+// declaration-less built-in CLASS whose place read is a BORROW?", and the
+// hand-list it consulted named only the plain/owning collections,
+// `StringBuilder`, `Random` and `TextReader` — the heads #7825 / #9399
+// needed. Every OTHER declaration-less built-in heap class was therefore
+// unclassified, and §28.3.8's owned-return check stayed silent for it: a
+// static field of such a type read through an `owned` return type was
+// admitted, the caller then disposed a value it does not own (the issue's
+// `Shared<Msg>` repro — ASan SEGV, measured).
+//
+// The spec decides this population type-agnostically. §28.3.4's producers
+// table: "Static field access `T.f` — ... with class- or interface-typed
+// result | Borrowed (source: the declaring type's static storage — K2's
+// always-live source)", and "Field access `obj.f` where `f` is not `owned` |
+// Borrowed (source: `obj`)" — no class-based exception. §28.3.8 then forbids
+// it at an `owned` sink: "A borrowed local may not be returned from a method
+// whose return type is `owned`." §28.9 fixes the OTHER end of the line: the
+// runtime-managed types ("`string`, `Type`, boxed value types, function-typed
+// values ... None of them is a class") are not borrows, so they stay out.
+//
+// The membership is read off the compiler's OWN registry of built-in
+// heap-pointer references (`kHeapPointerReferenceBuiltins` — the same
+// authority `isBuiltinClassTypeRef` reads for §7.9's strictness, and the
+// only table that knows which built-in names are heap references at all),
+// MINUS the two populations the spec does NOT decide this way:
+//
+//   * the mint-announcing families — the Task family (`Task`,
+//     `OwningTask<T>`) and the eight iterator-convention interfaces
+//     (`IEnumerable<T>`, `IEnumerator<T>`, the owning and async variants):
+//     §28.3.8's owning-wrapper bullet names `OwningTask<T>` and the
+//     iterable-family interfaces as EXCLUDED ("not `OwningTask<T>` and not
+//     the iterable-family interfaces, which are mint-announcing"), and a
+//     mint-announcing type's sink contract is §28.3's *Calls mint for the
+//     mint-announcing families* (clauses 5-6, v0.360) — a stored frame
+//     re-exposed through a property, field or slot read — not this one;
+//   * `CancellationToken` — a RECORD (stdlib §6.1), so a read of one is a
+//     copy and not a class borrow (it sits in the heap-pointer table for its
+//     representation only).
+//
+// The owning WRAPPER family the bullet names (`Shared<T>`, `Weak<T>` —
+// stdlib §2.16: "Handles are ordinary owned class instances ... every other
+// language-spec §28 rule apply unchanged" — and the other owning wrappers,
+// `ChannelSender<T>` and `CancellationTokenSource`) is covered by the same
+// table, and the plain/owning collections keep their own membership.
+// per §28.3.4 producers table, §28.3.8, §28.9, §28.3 row 4 (v0.350),
+// stdlib §2.16 (v0.361), fix #9399, fix #10206
 bool isBorrowBearingBuiltinClassHead(std::string_view head) {
-    return isPlainBuiltinCollectionHead(head) || isOwningCollectionHead(head) ||
-           head == "StringBuilder" || head == "Random" || head == "TextReader";
-}  // per §28.3 row 4 (v0.350), §28.9 — declaration-less borrow-bearing builtin classes
+    if (isPlainBuiltinCollectionHead(head) || isOwningCollectionHead(head))
+        return true;
+    if (head == "StringBuilder" || head == "Random" || head == "TextReader")
+        return true;
+    if (!isHeapPointerReferenceBuiltin(head)) return false;
+    // The mint-announcing families and the one non-class heap-pointer
+    // builtin — see the header above.
+    return !isTaskFamilyHead(head) && !isIterableInterfaceHead(head) &&
+           head != "CancellationToken";
+}  // per §28.3 row 4 (v0.350), §28.9, §28.3.4 producers table (v0.361) — declaration-less borrow-bearing builtin classes
 
 bool isOwningTypeHead(std::string_view head) {
     return contains(kOwningTypeHeads, head);
