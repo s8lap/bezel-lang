@@ -12140,6 +12140,63 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (arrIsStringElem &&
                 !isPlusOneStringProducer(call.args[0].value.get()))
                 emitStringRetain(v);
+            // fix #10185 (§28.9 / §28.11 / §9.7, v0.361): the T-ERASED twin
+            // of that rule — the store into an `Object` / interface element
+            // slot of a value whose STATIC SOURCE TYPE is a runtime-managed
+            // reference (`string`).
+            //
+            // §28.11's element-slot policy classifies a slot by the collection
+            // family and the DECLARED element type's category, so an `Object`
+            // element type is classified by the class/interface row — a BORROW
+            // slot: the collection disposes nothing through it and gives no
+            // reference back. The VALUE the slot holds may still be a
+            // runtime-managed reference (§28.9: `string`), and a runtime-
+            // managed value has UNBOUNDED lifetime by construction (§9.7:
+            // runtime-managed fields "do not make the record borrow-bearing
+            // because runtime-managed values have unbounded lifetime by
+            // construction"; §28.3: a `string` contributes no borrow source),
+            // so no borrow-lifetime rule constrains where such a value may
+            // sit — and the SLOT must keep it alive itself.
+            //
+            // Before this the T-ERASED store took the value RAW: the source's
+            // static type AT THE STORE is `Object`, not `string`, so the
+            // `string`-element row's retain never fired, while the SOURCE's
+            // own reference was released at its scope end (a `string` local's
+            // release is armed — the #1430 relaxation). The slot then read a
+            // freed string: a heap-use-after-free (issue #10185, MEASURED with
+            // `--sanitize=address`, 200 iterations — `Put(x: string, l:
+            // Array<Object>)` with `l.Add(x)`).
+            //
+            // This is the ELEMENT-STORE twin of #8214 (the FIELD store: "a
+            // `:=` store of a STRING-typed source (a `string`, or `x as Object`
+            // of one) into a class field whose DECLARED type is `Object`/
+            // interface RETAINS the string, so the field holds its own +1 and
+            // the source's scope-end release no longer frees the string under
+            // it"), and the rule is the same one: the slot holds its own +1.
+            //
+            // THE SOURCE'S STATIC TYPE decides, exactly as the `string`-
+            // element row's store does. A CLASS-typed source is NOT runtime-
+            // managed (§28.9: a class instance is freed by compiler-inserted
+            // code at a statically-known point, never by a reference count),
+            // so the class row's store keeps its BORROW and this arm does not
+            // fire for it.
+            //
+            // The GIVE-BACK half is NOT here, for the reason #8214 gives: an
+            // `Object` slot may hold a class instance, a box, a function value
+            // or a string, and no runtime type discriminator says which
+            // (#5059), so no release keyed on the slot is sound. The reference
+            // this store takes is therefore the conservative leak direction the
+            // generic twin of this shape already has (#8648 tracks the same
+            // slot's leak). A leak is the safe direction; a use-after-free is
+            // not.
+            if (isObjectOrInterfaceTarget(arrElemRef)) {
+                const sema::TypeRef* srcTy =
+                    ctx_.exprType(*call.args[0].value.get());
+                if (srcTy && srcTy->kind == sema::TypeRef::Kind::Primitive &&
+                    srcTy->primitive == sema::PrimitiveType::String &&
+                    !isPlusOneStringProducer(call.args[0].value.get()))
+                    emitStringRetain(v);
+            }
             // fix #9104 / #9112 / §28.11 (v0.359): the FUNCTION-typed twin of
             // that rule. §28.11's element-slot policy puts a function type in
             // the same *runtime-managed reference* row as `string`, whose
@@ -12725,6 +12782,23 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (arrIsStringElem &&
                 !isPlusOneStringProducer(call.args[1].value.get()))
                 emitStringRetain(v);
+            // fix #10185 (§28.9 / §28.11 / §9.7, v0.361): the T-ERASED twin
+            // of that rule — the Insert into an `Object` / interface element
+            // slot of a value whose STATIC SOURCE TYPE is a runtime-managed
+            // reference (`string`). The same store, the same shape and the
+            // same reason as the Add arm above (a runtime-managed value has
+            // unbounded lifetime by construction — §9.7 — so a slot holding
+            // one holds a reference of its own); before this the store took
+            // the value RAW and the source's own release freed the string
+            // under the slot (issue #10185, MEASURED heap-use-after-free).
+            if (isObjectOrInterfaceTarget(arrElemRef)) {
+                const sema::TypeRef* srcTy =
+                    ctx_.exprType(*call.args[1].value.get());
+                if (srcTy && srcTy->kind == sema::TypeRef::Kind::Primitive &&
+                    srcTy->primitive == sema::PrimitiveType::String &&
+                    !isPlusOneStringProducer(call.args[1].value.get()))
+                    emitStringRetain(v);
+            }
             // fix #9104 / #9112 / §28.11 (v0.359): the FUNCTION-typed twin of
             // that rule — a function element is the same §28.11 *runtime-managed
             // reference* row (a shared-reference slot), so Insert takes a
