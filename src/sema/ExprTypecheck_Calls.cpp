@@ -25750,8 +25750,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
 
                     // Determine the entry function's parameter types and return type
                     // from the resolved entry expression's Function TypeRef.
-                    const TypeRef* entryFnTy = entryExpr ? ctx_.exprType(*entryExpr)
-                                                          : nullptr;
+                    TypeRef* entryFnTy = entryExpr ? ctx_.exprType(*entryExpr)
+                                                      : nullptr;
                     // fix #1492: an UNQUALIFIED static method reference (a bare
                     // IdentifierExpr, e.g. `Domain.Spawn(Compute, ...)` from
                     // inside the declaring class) never gets a Function-typed
@@ -25901,6 +25901,150 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 "transfer-closed/sealed owned) "
                                 "(\xC2\xA7""30.14, #600)");
                         }
+                        // fix #10174 (stdlib §6.8 / §28.3.8, v0.361): a LAMBDA
+                        // entry on the `owned R` row binds an OWNED return
+                        // slot, so §28.3.8's borrow-lifetime rule applies to
+                        // its body: "A borrowed local may not be returned
+                        // from a method whose return type is `owned`." The
+                        // two twins of the reported repro are refused with
+                        // "a borrow cannot be returned as an `owned` value" —
+                        // `var f: () -> owned Msg := lambda() => Holder.M;`
+                        // (the TARGET's `owned` marker) and `static method
+                        // Get(): owned Msg return Holder.M;` (the DECLARED
+                        // `owned` return) — while the Spawn LAMBDA entry
+                        // skipped that check: stdlib §6.8 declares the
+                        // `entry` parameter on the builtin `Domain` surface,
+                        // which carries no `TypeSymbol`, so no DECLARED formal
+                        // type ever reached the ownership pass and it never
+                        // learned that this position is an `owned` slot.
+                        // Publish the POSITION's marker on the entry's own
+                        // function type — the same `funcReturnOwned` flag the
+                        // ownership pass's `checkOneLambdaOwnedReturnDirect-
+                        // Borrow` reads for an `owned` target (`var f: () ->
+                        // owned Msg := …`) — so the §28.3 owned-return check
+                        // reaches this entry too. The marker states the ROW
+                        // (`() -> owned R`, stdlib §6.8), NOT a claim about
+                        // the body: the check is what decides whether the
+                        // body delivers an owned value, and it refuses a
+                        // borrow with the twins' diagnostic and location.
+                        // A `Task`-family result is not this row (stdlib
+                        // §6.8's async rows: "Overload resolution prefers
+                        // the async rows for any entry whose return type is
+                        // in the `Task` family"), and it is refused as not
+                        // sendable just above in any case.
+                        const bool entryIsLambda =
+                            dynamic_cast<const ast::LambdaExpr*>(entryExpr) !=
+                            nullptr;
+                        if (entryIsLambda && entryFnTy &&
+                            entryFnTy->kind == TypeRef::Kind::Function) {
+                            const bool entryResultIsClass =
+                                (entryReturnTy->kind == TypeRef::Kind::Named &&
+                                 entryReturnTy->declaration &&
+                                 entryReturnTy->declaration->kind ==
+                                     ast::TypeDeclKind::Class) ||
+                                sema::isDeclarationlessBuiltinClassType(
+                                    entryReturnTy);
+                            const bool entryResultIsTaskFamily =
+                                entryReturnTy->kind == TypeRef::Kind::Named &&
+                                common::isTaskFamilyHead(
+                                    entryReturnTy->headName());
+                            if (entryResultIsClass && !entryResultIsTaskFamily)
+                                entryFnTy->funcReturnOwned = true;
+                            // fix #10174 (spec §28.3 *Producers* / §28.3.8
+                            // clause 2, v0.361): a read of a `static` member
+                            // is a BORROW of the declaring type's always-live
+                            // storage — §28.3's producers table row "Static
+                            // field access `T.f` | Borrowed (source: the
+                            // type's static storage)", and §28.3.8 clause 2
+                            // ("a bare read of a `static` class- or
+                            // interface-typed field ... its source being the
+                            // declaring type's static storage, K2's
+                            // always-live source"). The §28.3 owned-return
+                            // check the marker above reaches refuses the
+                            // USER-class form with its own wording; its
+                            // borrow classifier gates a field read on
+                            // `isBorrowableOwnedSinkType`, which admits a
+                            // USER class always and a BUILT-IN class only for
+                            // the heads `isBorrowBearingBuiltinClassHead`
+                            // lists (the plain and owning collections,
+                            // `StringBuilder`, `Random`, `TextReader`) — and
+                            // `Mutex` (stdlib §6.11) is a heap class that is
+                            // not on that list, so a `static` built-in-class
+                            // read reached this call site unseen and the
+                            // awaiting domain disposed the origin domain's
+                            // still-live object. Refuse that form here, at
+                            // the call site, where the `owned R` row is
+                            // known.
+                            if (entryResultIsClass &&
+                                !entryResultIsTaskFamily) {
+                                const auto* lam =
+                                    static_cast<const ast::LambdaExpr*>(
+                                        entryExpr);
+                                forEachLambdaReturnValue(
+                                    *lam, [&](const ast::Expr* v) {
+                                        if (!v) return;
+                                        // a `move` is a transfer, not a
+                                        // read of the place.
+                                        if (auto* un =
+                                                dynamic_cast<
+                                                    const ast::UnaryExpr*>(
+                                                    v))
+                                            if (un->op == "move") return;
+                                        Symbol* sym = nullptr;
+                                        if (auto* ma = dynamic_cast<
+                                                    const ast::
+                                                        MemberAccessExpr*>(
+                                                v))
+                                            sym = ctx_.exprSymbol(*ma);
+                                        else if (auto* id =
+                                                     dynamic_cast<
+                                                         const ast::
+                                                             IdentifierExpr*>(
+                                                         v))
+                                            sym = ctx_.exprSymbol(*id);
+                                        const auto* ms =
+                                            dynamic_cast<const MemberSymbol*>(
+                                                sym);
+                                        if (!ms) return;
+                                        bool isStatic = false;
+                                        for (std::string_view mod :
+                                             ms->modifiers)
+                                            if (mod == "static") {
+                                                isStatic = true;
+                                                break;
+                                            }
+                                        if (!isStatic) return;
+                                        const TypeRef* mt = ctx_.exprType(*v);
+                                        // A USER class is the §28.3
+                                        // owned-return check's own case (it
+                                        // refuses that read with the twins'
+                                        // wording); a built-in class is the
+                                        // gap closed here.
+                                        if (!sema::
+                                                isDeclarationlessBuiltinClassType(
+                                                    mt))
+                                            return;
+                                        ctx_.diagnostics().report(
+                                            Severity::Error, v->span.begin,
+                                            "a `static` member read is a "
+                                            "borrow of the origin domain's "
+                                            "always-live storage and may not "
+                                            "cross the domain boundary as "
+                                            "the `owned R` row's result: the "
+                                            "awaiting domain would dispose "
+                                            "an object the declaring type "
+                                            "still owns (§28.3 *Producers* — "
+                                            "\"Static field access `T.f` | "
+                                            "Borrowed (source: the type's "
+                                            "static storage)\"; §28.3.8 "
+                                            "clause 2) — return a "
+                                            "freshly-produced value "
+                                            "(`new T(...)`) or a call "
+                                            "returning `owned T` (stdlib "
+                                            "§6.8, §30.14)");
+                                    });
+                            }
+                        }
                         // fix #10137 (stdlib §6.8, v0.361): the plain `R`
                         // result row admits no class type other than
                         // `string` and `Type`; a class result crosses only on
@@ -25915,10 +26059,19 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // owned there and admitted, so its built-in twin
                         // `lambda() => new Mutex()` must not be refused here
                         // on the declared-marker reading a method reference
-                        // has.
-                        const bool entryIsLambda =
-                            dynamic_cast<const ast::LambdaExpr*>(entryExpr) !=
-                            nullptr;
+                        // has. fix #10174 (v0.361): the BORROWING half of the
+                        // `owned R` row is §28.3's owned-return check's job,
+                        // and the marker the fix #10174 block above
+                        // publishes on a lambda entry now reaches it — so
+                        // the exemption stays exactly as #10137 left it. It
+                        // is still LOADED for a `Task`-family entry result:
+                        // stdlib §6.8's async rows are "the twin of a
+                        // synchronous row with a `Task`-family entry
+                        // return", and the task object is not the value `R`
+                        // this row talks about, so this row's "plain `R`
+                        // result" rule does not describe it. (That call is
+                        // refused by the sendable check above in any case;
+                        // §6.8's async rows are #1523's work.)
                         if (!entryIsLambda &&
                             sema::isDeclarationlessBuiltinClassType(
                                 entryReturnTy) &&
