@@ -21277,6 +21277,74 @@ bool Emitter::fillOmittedParamDefaults(
                 // `buildOrderedArgs` substitutes for a null `v`.
                 ordered[j] = llvm::Constant::getNullValue(
                     unitStorageTy(lowerType(params[j].type.get())));
+            } else if (auto* cl =
+                           dynamic_cast<const ast::CollectionLiteralExpr*>(dv)) {
+                // fix #8613 (§15.4 / §22.5 / §17.7, v0.361): a COLLECTION
+                // LITERAL as a default-value expression. §15.4: "A collection
+                // literal has no standalone type. It is well-typed only in a
+                // context that provides the target type" — and a default
+                // parameter value IS one of the written-declared-type
+                // positions (§17.7's own list, (iii) "a default parameter
+                // value"; §14.5's target contexts include it), so the
+                // PARAMETER's declared type is the literal's target type.
+                // `lowerExpr` returns null for a
+                // `CollectionLiteralExpr` (there is nothing to lower it AT),
+                // so the omitted default failed to lower, this fill declined
+                // the WHOLE call, and the call expression degraded to a
+                // zero-filled value — the callee's body never ran and the
+                // call yielded 0 (#8613, with the #2434 note at the call's
+                // own local declaration). Materialize the literal against the
+                // formal's type, exactly as the EXPLICIT-argument arm of
+                // `buildOrderedArgs` does (#999) and as the primary-
+                // constructor default path does (#7046, v0.340) — the two
+                // paths that already answer this shape.
+                const sema::TypeRef* formalTy =
+                    params[j].type ? ctx_.resolvedType(*params[j].type)
+                                    : nullptr;
+                // fix #4813 (§14.1 / §14.5 / §15.4, v0.307): the literal is
+                // built at the FORMAL's type, and a generic callee's own type
+                // parameter in it (`xs: Array<T>`) belongs to the callee — the
+                // active maps are the CALLER's, so lowering it here read an
+                // unbound placeholder. The same substitution the explicit-
+                // argument arm below applies.
+                if (formalTy && calleeFormalSubstParams_ == &params &&
+                    !calleeFormalSemaSubst_.empty())
+                    formalTy = substituteTypeRefLocal(formalTy,
+                                                      calleeFormalSemaSubst_);
+                if (!formalTy) return false;
+                // The HEAP-collection targets (Array/LinkedList/Set/Stack/Queue/
+                // Dictionary/… — the whole §15.4 family) take the argument
+                // path's materializer, the same one the EXPLICIT-argument arm
+                // of `buildOrderedArgs` uses. An INLINE-array target
+                // (`[3]int`, a §15.1 VALUE type) has no heap materializer —
+                // it is built in place as an aggregate, which is a different
+                // conversion (the explicit-argument arm's own
+                // `coerceToNullableSlot` element conversion, not the shared
+                // "materialize against this target type" helper's) — so it is
+                // DECLINED here, exactly as the primary-constructor default
+                // path declines it. Filed as #10214.
+                ordered[j] = materializeCollectionLiteralForArg(cl, formalTy);
+                if (!ordered[j]) return false;  // unrecognised target — decline
+                // §22.5 *Evaluation timing* / §28.3: the materialized default
+                // is a FRESH owned production on the CALLER's side of the
+                // call, so a plain (borrowing) parameter leaves the caller
+                // owning it — register the scope-end disposal the explicit-
+                // argument arm registers (#999) and the primary-constructor
+                // default path registers (#7046). An `owned` parameter takes
+                // ownership (§22.3 / §28.8) and the callee discharges it, so
+                // no caller-side disposal; an INLINE-array target is a value
+                // type with no allocation to release (§15.1), so it has none
+                // either (and `materializeCollectionLiteralForArg` declines
+                // it, as it does for the explicit-argument arm).
+                if (params[j].modifier != "owned" &&
+                    formalTy->kind != sema::TypeRef::Kind::InlineArray &&
+                    !disposeStack_.empty()) {
+                    llvm::AllocaInst* slot = entryAllocaNullPtr();
+                    builder_.CreateStore(ordered[j], slot);
+                    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+                    disposeStack_.back().push_back(
+                        buildCollectionTempDisposal(slot, formalTy));
+                }
             } else {
                 ordered[j] = lowerExpr(*dv);
                 // fix #5978 (§8.1 / §22.5, v0.338): a function-valued
