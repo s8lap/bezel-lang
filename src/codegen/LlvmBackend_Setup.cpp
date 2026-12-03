@@ -55652,12 +55652,14 @@ std::unordered_set<const void*> Emitter::valueLikeChoiceOwnersOfBody(
 //   * a plain `var` LocalDecl (not `using`), non-nullable, non-generic,
 //     value-like choice, annotation-free or annotated, whose initializer is a
 //     POSITIONAL construction of a payload-bearing case (no §22.5 named-arg
-//     reorder, no copy, no call returning a choice);
+//     reorder, no copy), or a call of a method whose #9543 lane E return plan
+//     is FRESH (every payload cell it returns is a +1 only the result holds);
 //   * EVERY non-nullable function-typed payload argument of that case is a
-//     CAPTURE-FREE lambda literal. A capturing lambda's boxed cells are
-//     reclaimed by their own capture machinery (cellFree / env disposer), and
-//     this walk does not model that interplay, so it is declined (the cell
-//     leaks as before). At least one such argument must exist.
+//     +1 lambda literal, capturing or not (#9543 lane E lifted the former
+//     capture-free restriction, mirroring the record twin #8964: the release
+//     drops the cell's own +1; the environment goes with the cell's last
+//     reference and a boxed capture cell keeps its own count). At least one
+//     such argument must exist.
 const sema::TypeRef* Emitter::valueLikeChoiceLocalMintsClosurePayload(
         const ast::Node* ldNode) {
     // LOCALDECL-ONLY: a §21.1 `const` local is not admitted (leak, never a
@@ -55680,6 +55682,10 @@ const sema::TypeRef* Emitter::valueLikeChoiceLocalMintsClosurePayload(
         return nullptr;
     auto* call = dynamic_cast<const ast::CallExpr*>(v.init);
     if (!call || !call->callee) return nullptr;
+    // #9543 lane E (§28.9 / §35.3, v0.361): a call of a method whose return
+    // plan is FRESH hands out payload cells only the result holds
+    // (LlvmBackend_FnSlotSink.hpp, "Lane E"), as a construction below does.
+    if (laneEPlanOfCall(call) == LaneEPlan::Fresh) return rt;
     auto* cc = dynamic_cast<sema::ChoiceCaseSymbol*>(
         ctx_.exprSymbol(*call->callee));
     if (!cc || !cc->caseDecl || cc->parent != choiceDecl) return nullptr;
@@ -55698,35 +55704,11 @@ const sema::TypeRef* Emitter::valueLikeChoiceLocalMintsClosurePayload(
         const ast::Expr* arg = call->args[i].value.get();
         auto* lam = dynamic_cast<const ast::LambdaExpr*>(arg);
         if (!lam || !isPlusOneClosureProducer(arg)) return nullptr;
-        std::unordered_set<const sema::Symbol*> caps;
-        collectCapturedSyms(*lam, caps);
-        // collectCapturedSyms lists EVERY symbol the body names, captured or
-        // not: only a type / module / extern / enum-constant / choice-case
-        // name or one of the lambda's OWN parameters is provably not a capture.
-        // Anything else (a local, an outer parameter, an instance member that
-        // would capture `this`, a lambda-local declaration) declines — the
-        // cell then leaks, as before.
-        for (const sema::Symbol* sy : caps) {
-            if (dynamic_cast<const sema::TypeSymbol*>(sy) ||
-                dynamic_cast<const sema::ModuleSymbol*>(sy) ||
-                dynamic_cast<const sema::ExtensionSymbol*>(sy) ||
-                dynamic_cast<const sema::ExternBlockSymbol*>(sy) ||
-                dynamic_cast<const sema::ExternDeclSymbol*>(sy) ||
-                dynamic_cast<const sema::EnumConstantSymbol*>(sy) ||
-                dynamic_cast<const sema::ChoiceCaseSymbol*>(sy))
-                continue;
-            if (dynamic_cast<const sema::ParameterSymbol*>(sy)) {
-                bool own = false;
-                for (const ast::Param& lp : lam->params)
-                    if (sy->name == lp.name && sy->declLoc.offset == lp.loc.offset &&
-                        sy->declLoc.line == lp.loc.line) {
-                        own = true;
-                        break;
-                    }
-                if (own) continue;
-            }
-            return nullptr;
-        }
+        // #9543 lane E (§28.9 / §28.3, v0.361): a CAPTURING lambda literal is
+        // admitted too, as the record twin (#8964) admits one in a record
+        // component: the release drops the cell's +1 (its environment goes
+        // with its last reference; a boxed capture cell keeps its own count),
+        // and the escape walk is what proves no alias outlives the local.
         anyFn = true;
     }
     return anyFn ? rt : nullptr;
@@ -57956,6 +57938,14 @@ void Emitter::collectRecordCallResultReleaseEligible(
                     const sema::TypeRef* tr = nullptr;
                     if (v.type) tr = ctx_.resolvedType(*v.type);
                     if (!tr) tr = ctx_.exprType(*v.init);
+                    // #9543 lane E (§28.9 / §9.7, v0.361): a call of a
+                    // method whose return plan is FRESH hands out cells only
+                    // the result holds (LlvmBackend_FnSlotSink.hpp, "Lane
+                    // E") — the closure release's candidate, exactly as a
+                    // fresh construction is (the arm below).
+                    if (tr && isRecordWithClosureFieldsTypeRef(tr) &&
+                        laneEPlanOfCall(call) == LaneEPlan::Fresh)
+                        addCandidate(s, 2);
                     // fix #2448 / §9.7 / §28.9: the gate below used to admit
                     // ANY CallExpr returning a record-with-string-fields
                     // type, regardless of the callee's own body — blind to

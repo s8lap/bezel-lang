@@ -322,4 +322,44 @@ constexpr std::size_t fnSlotSinkElementTypeArg(FnSlotSink k) {
     return kFnSlotNoTypeArg;
 }
 
+// LANE E: THE RECORD FIELD AND THE CHOICE PAYLOAD (#9543 lane E, §28.9 / §9.7
+// / §35.3, v0.361; `FnSlotSink::RecordField`, `FnSlotSink::ChoicePayload`).
+// A record or a value-like choice is a VALUE: every copy, field read, `with`,
+// deconstruction and case binding copies the struct, and the function-typed
+// cells inside it are bare aliases (the construction store is a bare store).
+// Nothing a copy does can take or give back a reference, so the pair is
+// placed where the value crosses a FRAME — the one place a record or choice
+// holding a function value meets a lifetime it did not have before — and it
+// is decided per CALLEE, statically, never by a run-time handshake:
+//
+//   1. TAKE AT THE RETURN (`Emitter::laneEEmitReturnTake`). A static,
+//      private, non-generic method whose every `return` hands out cells
+//      PROVEN ALIVE at that return (a +1 producer, a field read of a live
+//      class object, a call to another such method, a traced-fresh local or
+//      a `with` over one) has a KEEP plan (`Emitter::laneEReturnPlan`): each
+//      return takes one reference per cell for the caller. A return that
+//      merely forwards such a call's result (`return P(...)`, `return
+//      P(...) with (...)`) moves that call's reference instead of taking a
+//      second one. A cell whose liveness is not proven (a parameter's
+//      component, a call to a method without a plan) gives the method no
+//      plan at all: it takes nothing, exactly as before pairing.
+//   2. GIVE-BACK AT THE DESTINATION (`Emitter::laneETakeCallResult`). Every
+//      direct call of a KEEP method holds the references it was given in
+//      slots of the calling frame and gives them back when the enclosing
+//      scope ends (on either edge). So whatever the caller does with the
+//      value — keep it, copy it, store it, discard it — the cells are left
+//      with exactly the references they had before pairing, plus one that
+//      lives until the scope ends: no route out of the value can dangle
+//      where it did not before.
+//   3. FRESH. A method whose every return hands out only +1 producers has a
+//      FRESH plan: no take; a caller's local bound from the call is released
+//      by the existing non-escape proof (`recordClosureFields`,
+//      `valueLikeChoiceClosureRelease`), as a construction is.
+// Steps 1-2 are only sound if every call is a direct call the compiler
+// lowers here, so the plan requires the method to be referenced only as a
+// callee (never as a method group) and not exported.
+constexpr bool fnSlotSinkPairedAtReturn(FnSlotSink k) {
+    return k == FnSlotSink::RecordField || k == FnSlotSink::ChoicePayload;
+}
+
 } // namespace bezel::codegen

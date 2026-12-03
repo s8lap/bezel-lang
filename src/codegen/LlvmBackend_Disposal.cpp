@@ -1,6 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 
+#include "common/AwaitScan.hpp"  // #9543 lane E: forEachSyncSubExpr (the return-plan walk)
 #include "common/OwnershipFacts.hpp"  // §28.1 per-instantiation owned-marker erasure (#2047)
 #include "common/PatternAResultCollection.hpp"  // fix #3657/#3658: the ONE both-sides §30.5 Pattern A collection-membership table (§30.5/§28.3, #3638)
 
@@ -15710,6 +15711,748 @@ void Emitter::emitDisposalsInRange(std::size_t lo, std::size_t hi) {
     if (hi > disposeStack_.size()) hi = disposeStack_.size();
     for (std::size_t i = hi; i-- > lo;)
         emitDisposals(disposeStack_[i], /*isUnwind=*/false);
+}
+
+
+// ===========================================================================
+// #9543 lane E (§28.9 / §9.7 / §35.3, v0.361): the RETURN PLAN of a record- or
+// value-like-choice-returning static method, and its two halves — the TAKE at
+// the callee's `return` and the GIVE-BACK at every direct call. The protocol
+// is documented once, in LlvmBackend_FnSlotSink.hpp ("Lane E"); this block is
+// its implementation. Every decline below is the BASE behaviour (no take, no
+// give-back, no release), never a release the plan did not prove.
+// ===========================================================================
+
+namespace {
+
+// Whether a value of type `t` can carry a function-value cell by VALUE (so a
+// struct copy aliases it). A class / interface / builtin reference owns its
+// own fields and is never aliased by a copy of the pointer.
+bool laneETypeMayHoldFn(const sema::TypeRef* t, int depth) {
+    if (!t || depth > 8) return true;
+    switch (t->kind) {
+    case sema::TypeRef::Kind::Function:
+    case sema::TypeRef::Kind::InlineArray:
+    case sema::TypeRef::Kind::Error:
+        return true;
+    case sema::TypeRef::Kind::Primitive:
+    case sema::TypeRef::Kind::Unit:
+        return false;
+    case sema::TypeRef::Kind::Named:
+        break;
+    }
+    const sema::TypeSymbol* ts = t->declaration;
+    if (!ts) return false;
+    if (ts->kind == ast::TypeDeclKind::Record ||
+        ts->kind == ast::TypeDeclKind::Choice)
+        return true;  // a nested value type: judged conservatively
+    return false;
+}
+
+}  // namespace
+
+const sema::TypeRef* Emitter::laneEEligibleReturnType(
+        const sema::MethodSymbol* ms, bool* isChoice) {
+    *isChoice = false;
+    auto it = laneERetTy_.find(ms);
+    if (it != laneERetTy_.end()) {
+        if (it->second && it->second->declaration)
+            *isChoice =
+                it->second->declaration->kind == ast::TypeDeclKind::Choice;
+        return it->second;
+    }
+    laneERetTy_[ms] = nullptr;
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md || !md->returnType || md->returnOwned) return nullptr;
+    const sema::TypeRef* rt = ctx_.resolvedType(*md->returnType);
+    if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
+        !rt->declaration || !rt->genericArgs.empty())
+        return nullptr;
+    const sema::TypeSymbol* ts = rt->declaration;
+    if (!ts->genericParams.empty()) return nullptr;
+    bool anyFn = false;
+    if (ts->kind == ast::TypeDeclKind::Record) {
+        if (!ts->hasPositionalFields) return nullptr;
+        for (const sema::Symbol* m : ts->members)
+            if (dynamic_cast<const sema::ConstructorSymbol*>(m))
+                return nullptr;  // an explicit constructor is opaque
+        recordStruct(ts);  // populates fieldIndex_ for the storage members
+        const std::vector<const sema::Symbol*> pos =
+            sema::recordPositionalFieldSymbols(ts);
+        std::vector<const sema::Symbol*> storage;
+        collectRecordStorage(ts, storage);
+        for (const sema::Symbol* m : storage) {
+            const sema::TypeRef* mty = recordMemberTypeResolved(m);
+            if (!mty) return nullptr;
+            if (mty->kind == sema::TypeRef::Kind::Function) {
+                if (mty->nullable) return nullptr;
+                bool positional = false;
+                for (const sema::Symbol* p : pos)
+                    if (p == m) { positional = true; break; }
+                if (!positional || !fieldIndex_.count(m)) return nullptr;
+                anyFn = true;
+                continue;
+            }
+            if (laneETypeMayHoldFn(mty, 0)) return nullptr;
+        }
+    } else if (ts->kind == ast::TypeDeclKind::Choice) {
+        auto cv = common::classifyChoiceType(rt, ctx_);
+        if (!cv || *cv != common::ChoiceClassification::ValueLike)
+            return nullptr;
+        llvm::StructType* st = choiceStruct(ts);
+        if (!st) return nullptr;
+        auto cases = choiceCasesOf(ts);
+        if (cases.empty() || st->getNumElements() < 1 + cases.size())
+            return nullptr;
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            const sema::ChoiceCaseSymbol* cc = cases[i];
+            if (!cc || !cc->caseDecl) return nullptr;
+            auto* pst = llvm::dyn_cast<llvm::StructType>(
+                st->getElementType(1 + static_cast<unsigned>(i)));
+            for (std::size_t j = 0; j < cc->caseDecl->payload.size(); ++j) {
+                const ast::Param& pf = cc->caseDecl->payload[j];
+                if (!pf.type) return nullptr;
+                const sema::TypeRef* ft =
+                    common::substitutedChoicePayloadType(pf, ts, rt, ctx_);
+                if (!ft) return nullptr;
+                if (ft->kind == sema::TypeRef::Kind::Function) {
+                    if (ft->nullable || !pst || j >= pst->getNumElements() ||
+                        !pst->getElementType(static_cast<unsigned>(j))
+                             ->isPointerTy())
+                        return nullptr;
+                    anyFn = true;
+                    continue;
+                }
+                if (laneETypeMayHoldFn(ft, 0)) return nullptr;
+            }
+        }
+        *isChoice = true;
+    } else {
+        return nullptr;
+    }
+    if (!anyFn) return nullptr;
+    laneERetTy_[ms] = rt;
+    return rt;
+}
+
+void Emitter::laneEBuildRefIndex() {
+    if (laneERefIndexBuilt_) return;
+    laneERefIndexBuilt_ = true;
+    for (const auto& kv : ctx_.allExprTypes())
+        if (auto* call = dynamic_cast<const ast::CallExpr*>(kv.first))
+            if (call->callee) laneECallees_.insert(call->callee.get());
+    for (const auto& kv : ctx_.allExprSymbols()) {
+        if (!kv.first || !kv.second) continue;
+        if (auto* call = dynamic_cast<const ast::CallExpr*>(kv.first))
+            if (call->callee) laneECallees_.insert(call->callee.get());
+        if (dynamic_cast<const sema::MethodSymbol*>(kv.second))
+            laneERefs_[kv.second].push_back(kv.first);
+        else if (auto* ls = dynamic_cast<const sema::LocalSymbol*>(kv.second))
+            if (ls->decl) laneELocalUses_[ls->decl].push_back(kv.first);
+    }
+}
+
+// A read of a FUNCTION-TYPED storage field of a CLASS object reached from a
+// class-typed local or parameter through class-typed storage fields only:
+// the cell is owned by a live object at the `return` (the root outlives the
+// return expression), so taking a reference on it there is a take of a live
+// cell.
+bool Emitter::laneEIsLiveClassFieldRead(const ast::Expr* e) {
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
+    if (!ma || !ma->target) return false;
+    auto* fs = dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*ma));
+    if (!fs || isStaticField(fs)) return false;
+    const ast::Expr* tgt = ma->target.get();
+    for (int depth = 0; depth < 8; ++depth) {
+        const sema::TypeRef* tt = ctx_.exprType(*tgt);
+        if (!tt || tt->nullable || tt->kind != sema::TypeRef::Kind::Named ||
+            !tt->declaration ||
+            tt->declaration->kind != ast::TypeDeclKind::Class)
+            return false;
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(tgt)) {
+            const sema::Symbol* sy = ctx_.exprSymbol(*id);
+            if (dynamic_cast<const sema::LocalSymbol*>(sy)) return true;
+            if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sy))
+                return ps->modifier.empty() || ps->modifier == "owned";
+            return false;
+        }
+        auto* inner = dynamic_cast<const ast::MemberAccessExpr*>(tgt);
+        if (!inner || !inner->target) return false;
+        auto* ifs =
+            dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*inner));
+        if (!ifs || isStaticField(ifs)) return false;
+        tgt = inner->target.get();
+    }
+    return false;
+}
+
+// No call, no assignment, no user operator: evaluating `e` cannot change
+// which cell a class field holds.
+bool Emitter::laneEIsSideEffectFree(const ast::Expr* e) {
+    if (!e) return false;
+    if (dynamic_cast<const ast::IntLiteralExpr*>(e) ||
+        dynamic_cast<const ast::FloatLiteralExpr*>(e) ||
+        dynamic_cast<const ast::CharLiteralExpr*>(e) ||
+        dynamic_cast<const ast::StringLiteralExpr*>(e) ||
+        dynamic_cast<const ast::BoolLiteralExpr*>(e) ||
+        dynamic_cast<const ast::LambdaExpr*>(e))
+        return true;
+    if (dynamic_cast<const ast::IdentifierExpr*>(e)) {
+        const sema::Symbol* sy = ctx_.exprSymbol(*e);
+        return dynamic_cast<const sema::LocalSymbol*>(sy) ||
+               dynamic_cast<const sema::ParameterSymbol*>(sy);
+    }
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+        auto* fs = dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*ma));
+        return fs && !isStaticField(fs) && laneEIsSideEffectFree(ma->target.get());
+    }
+    auto primitive = [&](const ast::Expr* x) {
+        const sema::TypeRef* t = x ? ctx_.exprType(*x) : nullptr;
+        return t && t->kind == sema::TypeRef::Kind::Primitive && !t->nullable &&
+               t->primitive != sema::PrimitiveType::String;
+    };
+    if (auto* be = dynamic_cast<const ast::BinaryExpr*>(e))
+        return primitive(be->left.get()) && primitive(be->right.get()) &&
+               primitive(e) && laneEIsSideEffectFree(be->left.get()) &&
+               laneEIsSideEffectFree(be->right.get());
+    if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(e))
+        return (ue->op == "-" || ue->op == "not" || ue->op == "!") &&
+               primitive(ue->operand.get()) && primitive(e) &&
+               laneEIsSideEffectFree(ue->operand.get());
+    return false;
+}
+
+// A TRACED-FRESH local: `var L := new RT(<every function-typed argument a +1
+// closure producer>)` or `var L := M` for a traced-fresh M. Its cells are
+// owned by nobody but the value (the construction store is a bare store).
+bool Emitter::laneETracedLocalInit(const ast::LocalDecl* ld,
+                                   const sema::TypeSymbol* recTs, int depth) {
+    if (!ld || depth > 8 || ld->isUsing || !ld->initializer) return false;
+    const sema::TypeRef* lt = ld->type ? ctx_.resolvedType(*ld->type)
+                                       : ctx_.exprType(*ld->initializer);
+    if (!lt || lt->nullable || lt->kind != sema::TypeRef::Kind::Named ||
+        lt->declaration != recTs)
+        return false;
+    const ast::Expr* init = ld->initializer.get();
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(init)) {
+        const ast::LocalDecl* src = laneETracedLocalOf(id, recTs);
+        if (!src || src == ld) return false;
+        laneEAllowedUses_.insert(id);
+        return true;
+    }
+    auto* ne = dynamic_cast<const ast::NewExpr*>(init);
+    if (!ne || !ne->type) return false;
+    const sema::TypeRef* nty = ctx_.resolvedType(*ne->type);
+    if (!nty || nty->kind != sema::TypeRef::Kind::Named ||
+        nty->declaration != recTs)
+        return false;
+    const std::vector<const sema::Symbol*> pos =
+        sema::recordPositionalFieldSymbols(recTs);
+    if (ne->args.size() != pos.size()) return false;
+    for (std::size_t i = 0; i < ne->args.size(); ++i) {
+        const ast::CallArgument& a = ne->args[i];
+        if (!a.name.empty() || !a.modifier.empty() || a.isDiscard || !a.value)
+            return false;
+        if (!isClosureStorageMemberResolved(pos[i])) continue;
+        if (!isPlusOneClosureProducer(a.value.get())) return false;
+    }
+    return true;
+}
+
+const ast::LocalDecl* Emitter::laneETracedLocalOf(
+        const ast::Expr* e, const sema::TypeSymbol* recTs) {
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+    if (!id) return nullptr;
+    auto* ls = dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!ls) return nullptr;
+    auto* ld = dynamic_cast<const ast::LocalDecl*>(ls->decl);
+    if (!ld) return nullptr;
+    // Recursion through copies is bounded by the declaration order.
+    static thread_local int depth = 0;
+    if (depth > 8) return nullptr;
+    ++depth;
+    const bool ok = laneETracedLocalInit(ld, recTs, depth);
+    --depth;
+    return ok ? ld : nullptr;
+}
+
+// Every use of a traced-fresh local is one the plan walk admitted (a returned
+// value, a `with` source, the initializer of another traced-fresh local):
+// no other binding can alias its cells.
+bool Emitter::laneETracedLocalUses(const ast::LocalDecl* ld, int) {
+    auto it = laneELocalUses_.find(ld);
+    if (it == laneELocalUses_.end()) return true;
+    for (const ast::Expr* u : it->second)
+        if (!laneEAllowedUses_.count(u)) return false;
+    return true;
+}
+
+Emitter::LaneEPlan Emitter::laneEPlanOfCall(const ast::CallExpr* call,
+                                            const sema::MethodSymbol** msOut) {
+    if (msOut) *msOut = nullptr;
+    if (!call || !call->callee) return LaneEPlan::None;
+    auto* ms =
+        dynamic_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(*call->callee));
+    if (!ms) return LaneEPlan::None;
+    if (msOut) *msOut = ms;
+    return laneEReturnPlan(ms);
+}
+
+Emitter::LaneEPlan Emitter::laneEReturnPlan(const sema::MethodSymbol* ms) {
+    if (!ms) return LaneEPlan::None;
+    if (auto it = laneEPlans_.find(ms); it != laneEPlans_.end())
+        return it->second;
+    laneEPlans_[ms] = LaneEPlan::None;  // in progress: a cycle sees None
+    // ---- eligibility of the method itself ----
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md || ctx_.isImported(ms) || ms->isOperator ||
+        !isStaticMethod(const_cast<sema::MethodSymbol*>(ms)) ||
+        !ms->genericParams.empty() || ms->extensionDecl || !ms->parent ||
+        !ms->parent->genericParams.empty() ||
+        !(ms->visibility == ast::Visibility::Private ||
+          ms->visibility == ast::Visibility::None) ||
+        md->bodyKind != ast::MethodBodyKind::Block ||
+        !md->contractClauses.empty() || !md->genericParams.empty())
+        return LaneEPlan::None;
+    for (std::string_view mod : md->modifiers)
+        if (mod == "async" || mod == "iterator" || mod == "extern" ||
+            mod == "abstract" || mod == "virtual" || mod == "override")
+            return LaneEPlan::None;
+    bool isChoice = false;
+    const sema::TypeRef* rt = laneEEligibleReturnType(ms, &isChoice);
+    if (!rt) return LaneEPlan::None;
+    const sema::TypeSymbol* ts = rt->declaration;
+    laneEBuildRefIndex();
+    // Every reference to the method is the callee of a direct call: no
+    // method group can reach a caller that does not give back.
+    if (auto rit = laneERefs_.find(ms); rit != laneERefs_.end())
+        for (const ast::Expr* r : rit->second)
+            if (!laneECallees_.count(r) &&
+                !dynamic_cast<const ast::CallExpr*>(r))
+                return LaneEPlan::None;
+
+    // ---- the body walk: every `return` of the method is found ----
+    std::vector<const ast::ReturnStmt*> returns;
+    bool ok = true;
+    auto checkExpr = [&](const ast::Expr* e) {
+        if (!e || !ok) return;
+        common::forEachSyncSubExpr(e, [&](const ast::Expr& n) {
+            if (auto* ce = dynamic_cast<const ast::CaseExpr*>(&n))
+                for (const ast::CaseArm& arm : ce->arms)
+                    if (arm.bodyKind == ast::CaseArmBodyKind::Block) ok = false;
+        });
+    };
+    std::function<void(const std::vector<std::unique_ptr<ast::Stmt>>&)> walk =
+        [&](const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+        for (const auto& sp : stmts) {
+            if (!ok) return;
+            const ast::Stmt* s = sp.get();
+            if (!s) continue;
+            if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
+                if (ld->isUsing) { ok = false; return; }
+                checkExpr(ld->initializer.get());
+            } else if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
+                checkExpr(lc->value.get());
+            } else if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
+                checkExpr(es->expr.get());
+            } else if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+                checkExpr(as->target.get());
+                checkExpr(as->value.get());
+            } else if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+                if (!rs->value) { ok = false; return; }
+                checkExpr(rs->value.get());
+                returns.push_back(rs);
+            } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+                checkExpr(is->ifBranch.condition.get());
+                walk(is->ifBranch.body);
+                for (const auto& b : is->elifBranches) {
+                    checkExpr(b.condition.get());
+                    walk(b.body);
+                }
+                walk(is->elseBody);
+            } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+                checkExpr(ws->condition.get());
+                walk(ws->body);
+            } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+                if (fs->isAwait) { ok = false; return; }
+                checkExpr(fs->iterable.get());
+                checkExpr(fs->withExpr.get());
+                walk(fs->body);
+            } else if (auto* db = dynamic_cast<const ast::DoEndBlock*>(s)) {
+                walk(db->body);
+            } else if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
+                checkExpr(inc->target.get());
+            } else if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
+                checkExpr(ds->value.get());
+            } else if (auto* th = dynamic_cast<const ast::ThrowStmt*>(s)) {
+                checkExpr(th->value.get());
+            } else if (dynamic_cast<const ast::BreakStmt*>(s) ||
+                       dynamic_cast<const ast::ContinueStmt*>(s)) {
+            } else {
+                ok = false;  // try / case / yield / using / ... : not modelled
+                return;
+            }
+        }
+    };
+    walk(md->stmts);
+    if (!ok || returns.empty()) return LaneEPlan::None;
+
+    // ---- classify every return path ----
+    // Fn-argument provenance: 0 fresh (+1 producer), 1 live read, -1 unknown.
+    auto fnArg = [&](const ast::Expr* a) -> int {
+        if (!a) return -1;
+        if (isPlusOneClosureProducer(a)) return 0;
+        if (laneEIsLiveClassFieldRead(a)) return 1;
+        return -1;
+    };
+    enum class PathKind { Fresh, Take, Xfer };
+    struct Path {
+        PathKind kind = PathKind::Fresh;
+        const ast::CallExpr* xferCall = nullptr;
+        std::vector<const sema::Symbol*> replaced;  // fn members a with drops
+        const ast::LocalDecl* withSrc = nullptr;
+    };
+    std::vector<const sema::Symbol*> storage;
+    std::vector<const sema::Symbol*> pos;
+    if (!isChoice) {
+        collectRecordStorage(ts, storage);
+        pos = sema::recordPositionalFieldSymbols(ts);
+    }
+    auto memberNamed = [&](std::string_view n) -> const sema::Symbol* {
+        for (const sema::Symbol* m : storage)
+            if (m->name == n) return m;
+        return nullptr;
+    };
+    auto exactType = [&](const ast::Expr* e) {
+        const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
+        return t && !t->nullable && t->kind == sema::TypeRef::Kind::Named &&
+               t->declaration == ts;
+    };
+    // Classify a list of (fn?, value) arguments: Fresh / Take / fail.
+    auto classifyArgs = [&](const std::vector<std::pair<bool, const ast::Expr*>>&
+                                args, PathKind* out) -> bool {
+        bool anyRead = false;
+        for (const auto& [isFn, val] : args) {
+            if (!isFn) continue;
+            const int k = fnArg(val);
+            if (k < 0) return false;
+            if (k == 1) anyRead = true;
+        }
+        if (anyRead)
+            for (const auto& [isFn, val] : args)
+                if (!(isFn && fnArg(val) == 1) && !laneEIsSideEffectFree(val))
+                    return false;
+        *out = anyRead ? PathKind::Take : PathKind::Fresh;
+        return true;
+    };
+    std::vector<std::pair<const ast::ReturnStmt*, Path>> paths;
+    for (const ast::ReturnStmt* rs : returns) {
+        const ast::Expr* e = rs->value.get();
+        Path p;
+        bool good = false;
+        if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
+            const sema::MethodSymbol* callee = nullptr;
+            const LaneEPlan cp = laneEPlanOfCall(call, &callee);
+            if (callee && exactType(call)) {
+                if (cp == LaneEPlan::Keep) {
+                    p.kind = PathKind::Xfer;
+                    p.xferCall = call;
+                    good = true;
+                } else if (cp == LaneEPlan::Fresh) {
+                    p.kind = PathKind::Fresh;
+                    good = true;
+                }
+            } else if (isChoice && call->callee) {
+                auto* cc = dynamic_cast<sema::ChoiceCaseSymbol*>(
+                    ctx_.exprSymbol(*call->callee));
+                if (cc && cc->caseDecl && cc->parent == ts &&
+                    call->args.size() == cc->caseDecl->payload.size()) {
+                    std::vector<std::pair<bool, const ast::Expr*>> args;
+                    bool shape = true;
+                    for (std::size_t j = 0; j < call->args.size(); ++j) {
+                        const ast::CallArgument& a = call->args[j];
+                        if (!a.name.empty() || !a.modifier.empty() ||
+                            a.isDiscard || !a.value)
+                            shape = false;
+                        const ast::Param& pf = cc->caseDecl->payload[j];
+                        const sema::TypeRef* ft =
+                            pf.type ? common::substitutedChoicePayloadType(
+                                          pf, ts, rt, ctx_)
+                                    : nullptr;
+                        if (!ft) shape = false;
+                        args.emplace_back(
+                            ft && ft->kind == sema::TypeRef::Kind::Function,
+                            a.value.get());
+                    }
+                    good = shape && classifyArgs(args, &p.kind);
+                }
+            }
+        } else if (isChoice) {
+            auto* cc =
+                e ? dynamic_cast<sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*e))
+                  : nullptr;
+            if (cc && cc->caseDecl && cc->parent == ts &&
+                cc->caseDecl->payload.empty() &&
+                !dynamic_cast<const ast::CallExpr*>(e)) {
+                p.kind = PathKind::Fresh;
+                good = true;
+            }
+        } else if (auto* ne = dynamic_cast<const ast::NewExpr*>(e)) {
+            const sema::TypeRef* nty =
+                ne->type ? ctx_.resolvedType(*ne->type) : nullptr;
+            if (nty && nty->kind == sema::TypeRef::Kind::Named &&
+                nty->declaration == ts && ne->args.size() == pos.size()) {
+                std::vector<std::pair<bool, const ast::Expr*>> args;
+                bool shape = true;
+                for (std::size_t i = 0; i < ne->args.size(); ++i) {
+                    const ast::CallArgument& a = ne->args[i];
+                    if (!a.name.empty() || !a.modifier.empty() || a.isDiscard ||
+                        !a.value)
+                        shape = false;
+                    args.emplace_back(isClosureStorageMemberResolved(pos[i]),
+                                      a.value.get());
+                }
+                good = shape && classifyArgs(args, &p.kind);
+            }
+        } else if (dynamic_cast<const ast::IdentifierExpr*>(e)) {
+            if (laneETracedLocalOf(e, ts)) {
+                laneEAllowedUses_.insert(e);
+                p.kind = PathKind::Fresh;
+                good = true;
+            }
+        } else if (auto* we = dynamic_cast<const ast::WithExpr*>(e)) {
+            if (exactType(we) && we->source) {
+                std::vector<std::pair<bool, const ast::Expr*>> args;
+                std::vector<const sema::Symbol*> replaced;
+                bool shape = true;
+                for (const auto& as : we->assigns) {
+                    const sema::Symbol* m = memberNamed(as.name);
+                    if (!m || !as.value) { shape = false; break; }
+                    const bool isFn = isClosureStorageMemberResolved(m);
+                    if (isFn) replaced.push_back(m);
+                    args.emplace_back(isFn, as.value.get());
+                }
+                PathKind ak = PathKind::Fresh;
+                if (shape && classifyArgs(args, &ak)) {
+                    if (auto* sc = dynamic_cast<const ast::CallExpr*>(
+                            we->source.get())) {
+                        const sema::MethodSymbol* callee = nullptr;
+                        const LaneEPlan cp = laneEPlanOfCall(sc, &callee);
+                        // A live READ in an assign is evaluated next to a
+                        // call: declined (the call could replace the cell).
+                        if (callee && exactType(sc) && ak == PathKind::Fresh) {
+                            if (cp == LaneEPlan::Keep) {
+                                p.kind = PathKind::Xfer;
+                                p.xferCall = sc;
+                                p.replaced = replaced;
+                                good = true;
+                            } else if (cp == LaneEPlan::Fresh) {
+                                p.kind = PathKind::Fresh;
+                                good = true;
+                            }
+                        }
+                    } else if (const ast::LocalDecl* src = laneETracedLocalOf(
+                                   we->source.get(), ts)) {
+                        laneEAllowedUses_.insert(we->source.get());
+                        p.kind = ak;
+                        p.withSrc = src;
+                        p.replaced = replaced;
+                        good = true;
+                    }
+                }
+            }
+        }
+        if (!good) return LaneEPlan::None;
+        paths.emplace_back(rs, p);
+    }
+    // Every traced-fresh local the paths rely on is used only where admitted.
+    for (const auto& [rs, p] : paths) {
+        (void)rs;
+        const ast::Expr* e = rs->value.get();
+        const ast::LocalDecl* tl = nullptr;
+        if (p.withSrc) tl = p.withSrc;
+        else if (dynamic_cast<const ast::IdentifierExpr*>(e))
+            tl = laneETracedLocalOf(e, ts);
+        // Walk the copy chain: each link's uses must be admitted.
+        for (int d = 0; tl && d < 9; ++d) {
+            if (!laneETracedLocalUses(tl, 0)) return LaneEPlan::None;
+            auto* nid =
+                dynamic_cast<const ast::IdentifierExpr*>(tl->initializer.get());
+            tl = nid ? laneETracedLocalOf(nid, ts) : nullptr;
+        }
+    }
+    bool allFresh = true;
+    for (const auto& [rs, p] : paths)
+        if (p.kind != PathKind::Fresh) allFresh = false;
+    const LaneEPlan plan = allFresh ? LaneEPlan::Fresh : LaneEPlan::Keep;
+    for (const auto& [rs, p] : paths) {
+        LaneEReturnAction act;
+        act.retTy = rt;
+        if (plan == LaneEPlan::Keep) {
+            if (p.kind == PathKind::Xfer) {
+                act.takeMembers = p.replaced;  // the with's new values
+                laneEXferCalls_[p.xferCall] = p.replaced;
+            } else {
+                act.takeAll = true;
+            }
+        }
+        if (p.withSrc) {
+            act.withSrcLocal = p.withSrc;
+            act.withSrcReleaseMembers = p.replaced;
+        }
+        laneEReturnsOfPlanned_.insert(rs);
+        laneEReturnActions_[rs] = std::move(act);
+    }
+    laneEPlans_[ms] = plan;
+    return plan;
+}
+
+// Calls `f(cell)` for every function-typed cell of the by-value record or
+// value-like choice `v` (only the listed record members when `only` is set;
+// a choice's inactive cases contribute null, which retain/release ignore).
+void Emitter::laneEForEachFnCell(llvm::Value* v, const sema::TypeRef* ty,
+                                 const std::vector<const sema::Symbol*>* only,
+                                 const std::function<void(llvm::Value*)>& f) {
+    if (!v || !ty || !ty->declaration || !v->getType()->isStructTy()) return;
+    const sema::TypeSymbol* ts = ty->declaration;
+    if (ts->kind == ast::TypeDeclKind::Record) {
+        llvm::StructType* st = recordStruct(ts);
+        if (!st || v->getType() != st) return;
+        std::vector<const sema::Symbol*> storage;
+        collectRecordStorage(ts, storage);
+        for (const sema::Symbol* m : storage) {
+            if (!isClosureStorageMemberResolved(m)) continue;
+            if (only &&
+                std::find(only->begin(), only->end(), m) == only->end())
+                continue;
+            auto idx = fieldIndex_.find(m);
+            if (idx == fieldIndex_.end()) continue;
+            f(builder_.CreateExtractValue(v, {idx->second}, "lanee.fn"));
+        }
+        return;
+    }
+    if (ts->kind != ast::TypeDeclKind::Choice || only) return;
+    llvm::StructType* st = choiceStruct(ts);
+    if (!st || v->getType() != st) return;
+    auto cases = choiceCasesOf(ts);
+    llvm::Value* tag = builder_.CreateExtractValue(v, {0u}, "lanee.tag");
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const sema::ChoiceCaseSymbol* cc = cases[i];
+        if (!cc || !cc->caseDecl) continue;
+        for (std::size_t j = 0; j < cc->caseDecl->payload.size(); ++j) {
+            const ast::Param& pf = cc->caseDecl->payload[j];
+            const sema::TypeRef* ft =
+                pf.type ? common::substitutedChoicePayloadType(pf, ts, ty, ctx_)
+                        : nullptr;
+            if (!ft || ft->kind != sema::TypeRef::Kind::Function) continue;
+            llvm::Value* cell = builder_.CreateExtractValue(
+                v, {1u + static_cast<unsigned>(i), static_cast<unsigned>(j)},
+                "lanee.cfn");
+            if (!cell->getType()->isPointerTy()) continue;
+            llvm::Value* active = builder_.CreateICmpEQ(
+                tag, llvm::ConstantInt::get(tag->getType(), i), "lanee.act");
+            f(builder_.CreateSelect(
+                active, cell, llvm::ConstantPointerNull::get(ptrTy()),
+                "lanee.cell"));
+        }
+    }
+}
+
+// No live insertion point: no block, or the block already ends in a
+// terminator. Tested on the LAST INSTRUCTION's kind: on this toolchain's LLVM
+// `BasicBlock::getTerminator()` was measured returning a non-terminator last
+// instruction (a `load`) of an open block, so it cannot serve as the guard.
+bool Emitter::laneEInsertionIsDead() {
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    return !bb || (!bb->empty() && bb->back().isTerminator() &&
+                   builder_.GetInsertPoint() == bb->end());
+}
+
+// The TAKE: at a `return` of a method with a KEEP plan, one reference per
+// cell the caller is handed (a forwarded KEEP call's references move instead);
+// and, on any plan, the release of a traced-fresh `with` source's REPLACED
+// cells, which the copy drops and nothing else references.
+void Emitter::laneEEmitReturnTake(const ast::ReturnStmt* rs, llvm::Value* v) {
+    if (!rs || !v || !currentFn_ || laneEInsertionIsDead()) return;
+    // Make sure the enclosing method's plan exists before its first return.
+    if (currentMethod_) (void)laneEReturnPlan(currentMethod_);
+    auto it = laneEReturnActions_.find(rs);
+    if (it == laneEReturnActions_.end()) {
+        // Not one of a planned method's analysed returns. The walk finds every
+        // `return` of the method itself, so this is a lambda's / accessor's;
+        // should it ever be the method's own, a KEEP plan still takes (the
+        // base+1 its callers give back).
+        if (!currentMethod_ || !currentReturnTypeNode_) return;
+        auto* md = dynamic_cast<const ast::MethodDecl*>(currentMethod_->decl);
+        if (!md || currentReturnTypeNode_ != md->returnType.get()) return;
+        if (laneEReturnPlan(currentMethod_) != LaneEPlan::Keep) return;
+        if (const sema::TypeRef* rt = laneERetTy_[currentMethod_])
+            laneEForEachFnCell(v, rt, nullptr,
+                               [&](llvm::Value* c) { emitClosureRetain(c); });
+        return;
+    }
+    const sema::TypeRef* rt = it->second.retTy;
+    if (!rt) return;
+    const LaneEReturnAction& act = it->second;
+    if (act.takeAll)
+        laneEForEachFnCell(v, rt, nullptr,
+                           [&](llvm::Value* c) { emitClosureRetain(c); });
+    else if (!act.takeMembers.empty())
+        laneEForEachFnCell(v, rt, &act.takeMembers,
+                           [&](llvm::Value* c) { emitClosureRetain(c); });
+    if (act.withSrcLocal && !act.withSrcReleaseMembers.empty()) {
+        // The source local's own scope-end release (if the escape walk ever
+        // admitted it) would also drop these cells: then do nothing here.
+        if (currentFn_ == recordClosureReleaseEligibleFn_ &&
+            recordClosureReleaseEligible_.count(
+                static_cast<const void*>(act.withSrcLocal)))
+            return;
+        auto* we = dynamic_cast<const ast::WithExpr*>(rs->value.get());
+        if (!we || !we->source) return;
+        llvm::Value* sv = lowerExpr(*we->source);  // a plain local load
+        if (sv && sv->getType()->isPointerTy())
+            if (llvm::StructType* st = recordStruct(rt->declaration))
+                sv = builder_.CreateLoad(st, sv, "lanee.src");
+        laneEForEachFnCell(sv, rt, &act.withSrcReleaseMembers,
+                           [&](llvm::Value* c) { emitClosureRelease(c); });
+    }
+}
+
+// The GIVE-BACK: a direct call of a KEEP method holds the references the
+// callee took in slots of this frame, released when the enclosing scope ends
+// (normal and unwind edges). A call in TRANSFER position (a KEEP callee's own
+// `return P(...)`) holds only the members its `with` drops.
+void Emitter::laneETakeCallResult(const ast::CallExpr& call, llvm::Value* v) {
+    if (!v || !v->getType()->isStructTy()) return;
+    const sema::MethodSymbol* ms = nullptr;
+    if (laneEPlanOfCall(&call, &ms) != LaneEPlan::Keep || !ms) return;
+    const sema::TypeRef* rt = laneERetTy_[ms];
+    if (!rt) return;
+    if (currentMethod_) (void)laneEReturnPlan(currentMethod_);  // xfer sites
+    const std::vector<const sema::Symbol*>* only = nullptr;
+    if (auto x = laneEXferCalls_.find(&call); x != laneEXferCalls_.end()) {
+        if (x->second.empty()) return;  // every reference moves on
+        only = &x->second;
+    }
+    if (!currentFn_ || laneEInsertionIsDead())
+        return;  // nothing can be emitted: the take leaks, never frees
+    const bool canHold = !disposeStack_.empty() && !emittingDisposerBody_ &&
+                         !smStateStruct_;
+    laneEForEachFnCell(v, rt, only, [&](llvm::Value* c) {
+        if (!canHold) {
+            emitClosureRelease(c);  // the take given straight back: base
+            return;
+        }
+        llvm::AllocaInst* slot = entryAllocaNullPtr();
+        // A slot re-entered (a loop with no scope of its own) gives back the
+        // previous take first.
+        emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "lanee.old"));
+        builder_.CreateStore(c, slot);
+        Disposal d{slot, nullptr};
+        d.closureRelease = true;
+        d.nullSlotAfterRelease = true;
+        disposeStack_.back().push_back(d);
+    });
 }
 
 

@@ -19557,6 +19557,73 @@ private:
     std::unordered_set<const void*> recordClosureReleaseEligible_;
     llvm::Function* recordClosureReleaseEligibleFn_ = nullptr;
 
+    // #9543 lane E (§28.9 / §9.7 / §35.3, v0.361): the RETURN PLAN of a
+    // record- or choice-returning static method whose function-typed fields
+    // reach its caller as by-value copies. See LlvmBackend_FnSlotSink.hpp,
+    // "Lane E", for the protocol; the definitions are at the end of
+    // LlvmBackend_Disposal.cpp.
+    //   None  — the callee does nothing and its callers do nothing (base).
+    //   Fresh — every return path hands out cells only the result holds (+1
+    //           producers); a caller's non-escaping local releases them.
+    //   Keep  — every return path hands out cells proven alive at the return;
+    //           the callee takes a reference for the caller (TAKE) and every
+    //           direct call gives it back at its scope's end (GIVE-BACK).
+    enum class LaneEPlan : std::uint8_t { None, Fresh, Keep };
+    struct LaneEReturnAction {
+        const sema::TypeRef* retTy = nullptr;  // the method's return type
+        // Keep: the members of the returned value the callee takes a
+        // reference on (a record's storage member symbols); `takeAll` takes
+        // every function-typed cell (a choice's active payload, or every
+        // record member).
+        bool takeAll = false;
+        std::vector<const sema::Symbol*> takeMembers;
+        // Fresh or Keep: a traced-fresh `with` SOURCE local whose REPLACED
+        // function-typed members are dropped by the copy, released here.
+        const ast::LocalDecl* withSrcLocal = nullptr;
+        std::vector<const sema::Symbol*> withSrcReleaseMembers;
+    };
+    LaneEPlan laneEReturnPlan(const sema::MethodSymbol* ms);
+    LaneEPlan laneEPlanOfCall(const ast::CallExpr* call,
+                              const sema::MethodSymbol** msOut = nullptr);
+    const sema::TypeRef* laneEEligibleReturnType(const sema::MethodSymbol* ms,
+                                                 bool* isChoice);
+    void laneEBuildRefIndex();
+    bool laneETracedLocalInit(const ast::LocalDecl* ld,
+                              const sema::TypeSymbol* recTs, int depth);
+    bool laneETracedLocalUses(const ast::LocalDecl* ld, int depth);
+    const ast::LocalDecl* laneETracedLocalOf(const ast::Expr* e,
+                                             const sema::TypeSymbol* recTs);
+    bool laneEIsLiveClassFieldRead(const ast::Expr* e);
+    bool laneEIsSideEffectFree(const ast::Expr* e);
+    void laneEForEachFnCell(llvm::Value* v, const sema::TypeRef* ty,
+                            const std::vector<const sema::Symbol*>* only,
+                            const std::function<void(llvm::Value*)>& f);
+    bool laneEInsertionIsDead();
+    void laneEEmitReturnTake(const ast::ReturnStmt* rs, llvm::Value* v);
+    void laneETakeCallResult(const ast::CallExpr& call, llvm::Value* v);
+    std::unordered_map<const sema::MethodSymbol*, LaneEPlan> laneEPlans_;
+    std::unordered_map<const sema::MethodSymbol*, const sema::TypeRef*>
+        laneERetTy_;
+    std::unordered_map<const ast::ReturnStmt*, LaneEReturnAction>
+        laneEReturnActions_;
+    // A call in TRANSFER position (`return P(...)` / `return P(...) with
+    // (...)` inside a Keep callee, P Keep): its taken references move into
+    // the enclosing return, except the listed members, which the copy drops
+    // and the call site still gives back.
+    std::unordered_map<const ast::CallExpr*,
+                       std::vector<const sema::Symbol*>> laneEXferCalls_;
+    std::unordered_set<const ast::ReturnStmt*> laneEReturnsOfPlanned_;
+    bool laneERefIndexBuilt_ = false;
+    std::unordered_map<const sema::Symbol*, std::vector<const ast::Expr*>>
+        laneERefs_;
+    std::unordered_set<const ast::Expr*> laneECallees_;
+    std::unordered_map<const ast::Node*, std::vector<const ast::Expr*>>
+        laneELocalUses_;
+    // The positions the current plan walk admits for a traced local's use.
+    std::unordered_set<const ast::Expr*> laneEAllowedUses_;
+    std::unordered_map<const ast::Expr*, const ast::LocalDecl*>
+        laneECopyInits_;
+
     // fix #8162 (stdlib §3.3, v0.355): the MAP from a `new
     // ReadOnlyStringSpan(source, start, length)` NewExpr node to the
     // LocalDecl node it initializes — populated ONLY for the spans the

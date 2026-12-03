@@ -6099,6 +6099,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // finally body runs (see mode=1 in lowerTry). The pre-v0.182 code ran
         // emitAllDisposals() before the finally, disposing an enclosing
         // `using var` BEFORE a finally that may touch it — a use-after-dispose.
+        // #9543 lane E (§28.9 / §35.3, v0.361): a planned method's TAKE for
+        // its caller (LlvmBackend_FnSlotSink.hpp, "Lane E") — on the final
+        // value, before this edge's cleanups release the objects it reads.
+        laneEEmitReturnTake(rs, v);
         // fix #9864: the operand's K8 boundary — after every mint above (the
         // return slot's reference), before this edge's cleanups.
         flushHeldK8RecvTemps();
