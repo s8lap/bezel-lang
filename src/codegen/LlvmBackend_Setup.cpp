@@ -42981,6 +42981,94 @@ struct StringEscapeWalker {
                     expr(as->value.get(), /*safeRead=*/true);
                     return;
                 }
+                // fix #10188 (§28.9 / §28.11 / §15.4, v0.361): the
+                // ARRAY-FAMILY string ELEMENT-SET — `a[0] := s` on a
+                // borrowing `Array<string>` / `Stack<string>` /
+                // `Queue<string>` / `IList<string>` — the array twin of
+                // #8278's dictionary indexer-set arm above (the same two
+                // halves, the same disagreement, the other store site).
+                //
+                // WHY THE STORE IS A BORROW. The element-set lowering
+                // (LlvmBackend_Assign.cpp's `lowerCollectionIndexerSet`, the
+                // `isStrElemArr` arm) RETAINS the stored value into the slot
+                // BEFORE the store — `bz_string_retain(val)` then
+                // `bz_array_set_disposing(..., bz$strElemRelease)` — so the
+                // COLLECTION takes a reference of its OWN and the SOURCE
+                // local's own +1 stays in its slot. That is §28.11's
+                // shared-reference row for the runtime-managed-reference
+                // element category: "the collection co-owns a reference of its
+                // own and the source holder keeps its own +1" — the store
+                // TAKES a reference of its own and the source keeps its own,
+                // releasing it at its scope end. It is #429's rule for the
+                // overwrite ("transfer a +1 producer, retain anything else")
+                // and #8278's fact for the dictionary's string value slot.
+                //
+                // WHY THE WALKER MUST KNOW. Read as a plain ESCAPE — which is
+                // what this arm did before the fix — the source local lost
+                // its scope-end release and its +1 was ORPHANED beside the
+                // slot's: the string carried TWO +1 and the collection's
+                // release drained ONE, so one string leaked per assignment
+                // (MEASURED on the base, the issue's own numbers: 13000 B /
+                // 400 allocations over 200 iterations).
+                //
+                // THE GATES. The built-in BORROWING array family only — the
+                // head-name list is the take half's OWN list
+                // (`lowerCollectionIndexerSet`'s `isStrElemArr`), so the arm
+                // fires only where the take half RETAINS; the `Owning*` forms
+                // are a different store (they take `owned`), `Set` /
+                // `SortedSet` / `FrozenArray` have no indexer-set, and a USER
+                // class named `Array` is not the built-in (`rt->declaration`
+                // is non-null for it). A `string` ELEMENT type only — the
+                // runtime-managed-reference row of §28.11's element-slot
+                // policy; a function-typed element is the same row with its
+                // own discipline (#9104's arm in the take half) and a
+                // class-typed element is a borrow. The string-release walk
+                // only (`stringReleaseMode` — the dict-materializer /
+                // grouping / borrowing-Array walks release nothing here, so
+                // for them the store genuinely aliases one reference and must
+                // keep tainting the source) and not inside a lambda body (a
+                // store there outlives the producing scope — the env holds
+                // the captured value — the same `inLambda` clause #8278
+                // uses).
+                //
+                // The arm ONLY ARMS: it turns the conservative ESCAPE (the
+                // leak) into the call-bounded borrow. It never turns a
+                // borrow into an escape and never disarms another arm's
+                // answer, so every other escaping use of the local still
+                // taints it and a shape that is clean on the base stays
+                // clean.
+                bool builtinArrayStrElemSet = false;
+                if (stringReleaseMode && !inLambda) {
+                    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(
+                            as->target.get())) {
+                        if (ix->target) {
+                            if (const sema::TypeRef* rt =
+                                    ctx.exprType(*ix->target)) {
+                                const sema::TypeRef* et =
+                                    rt->genericArgs.size() > 0
+                                        ? rt->genericArgs[0] : nullptr;
+                                builtinArrayStrElemSet =
+                                    rt->kind ==
+                                        sema::TypeRef::Kind::Named &&
+                                    !rt->declaration &&
+                                    (rt->headName() == "Array" ||
+                                     rt->headName() == "Stack" ||
+                                     rt->headName() == "Queue" ||
+                                     rt->headName() == "IList") &&
+                                    et &&
+                                    et->kind ==
+                                        sema::TypeRef::Kind::Primitive &&
+                                    et->primitive ==
+                                        sema::PrimitiveType::String;
+                            }
+                        }
+                    }
+                }
+                if (builtinArrayStrElemSet) {
+                    expr(as->target.get(), /*safeRead=*/false);
+                    expr(as->value.get(), /*safeRead=*/true);
+                    return;
+                }
                 // fix #2806 / §4.6 / §28.3 K1.6 / §28.9 (v0.282): the
                 // LOCAL-TO-LOCAL string ASSIGNMENT twin of #2764's
                 // declaration form — `alias := built;` where `alias` is an
