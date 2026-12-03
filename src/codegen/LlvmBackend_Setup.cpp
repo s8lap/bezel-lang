@@ -30936,19 +30936,53 @@ void Emitter::collectUnwindIneligible(
         if (const void* d = localDeclOf(e)) adoptedObjectUnwindBad_.insert(d);
     };
     for (auto& s : body) w.stmt(s.get());
-    // A local a lambda captures is reached through its capture cell, by a
-    // body this function's unwind path cannot see (§27.5): never adopted.
-    std::vector<const ast::LambdaExpr*> lambdas;
-    collectAllLambdas(body, lambdas);
-    for (const ast::LambdaExpr* lam : lambdas) {
-        std::unordered_set<const sema::Symbol*> caps;
-        collectCapturedSyms(*lam, caps);
-        for (const sema::Symbol* c : caps)
-            if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(c))
-                if (loc->decl)
-                    adoptedObjectUnwindBad_.insert(
-                        static_cast<const void*>(loc->decl));
-    }
+    // fix #10161 (§28.3 *Adoption*, §27.5, §28.9, v0.361): a local a LAMBDA
+    // CAPTURES is no longer excluded from the adopted-`Object`-local unwind
+    // admission.
+    //
+    // WHAT THE EXCLUSION PROTECTED. #10087 excluded every captured local,
+    // because "a local a lambda captures is reached through its capture cell,
+    // by a body this function's unwind path cannot see (§27.5)". The first
+    // half is true and harmless — the §28.3 exception-edge discharge reads
+    // the cell correctly: `emitDisposals`' unwind arm goes through
+    // `boxedStorage` (LlvmBackend_Disposal.cpp), which follows the cell
+    // HOLDER to the value, exactly as the normal-exit `objectSlotDispose` arm
+    // does. So the discharge reads the CELL's content, as the issue requires.
+    //
+    // The second half was the real worry, and it is COVERED — three times
+    // over, none of them by this arm:
+    //   * a closure body that STORES into the local is seen by `onLocalStore`
+    //     (the walker descends into every statement form, the lambda arm
+    //     included), whose source test admits only `null`, a §8.6 box or a
+    //     `string` — so a store of a LOAN (or of an owned instance) marks
+    //     the local inadmissible and the discharge can never free a loan;
+    //   * a closure body that CONSUMES, TRANSFERS or DISPOSES the binding
+    //     taints it in `unwindIneligible_` (which `registerUnwindOwnedLocal`
+    //     consults) — and §28.3 (v0.184) makes that a DIAGNOSTIC, not a
+    //     convention: "cannot assign to captured owned binding `o` inside a
+    //     closure — a captured owned binding is borrow-state throughout the
+    //     closure (§28.3, v0.184): the closure may not consume, transfer,
+    //     reassign, or dispose it. The enclosing scope keeps the disposal
+    //     obligation";
+    //   * an `out`-family argument is seen by `onOutArg`.
+    //
+    // So a program that COMPILES has a closure that cannot take the value out
+    // of the cell, cannot write a loan into it, and cannot dispose it — the
+    // enclosing scope keeps the disposal obligation, and the exception-edge
+    // discharge is that obligation being paid. Removing the exclusion is what
+    // makes the adopted instance of a CAPTURED `Object?` local disposed on
+    // the exception path (issue #10161: the adopted `Foo` leaked, 3200 B in
+    // 200 allocations, the destructor never ran).
+    //
+    // EXACTLY ONCE. The discharge runs through the run-time DISCRIMINATOR
+    // (`emitObjectSlotDisposal`): a class instance is disposed and reclaimed,
+    // a §8.6 box or a `string` is left to its own rule (§28.9). #10120's
+    // discriminated envdtor release leaves a class instance alone, so the
+    // envdtor and this discharge do NOT overlap: the instance is disposed
+    // exactly once, by this discharge. The cell itself is freed in
+    // `emitDisposals`' SECOND pass (after every main-loop entry), so the
+    // discharge reads a live cell.
+    // // per §28.3, §27.5, §28.9, v0.361, #10161
 }
 
 // fix #10087 (§28.3 *Adoption*, §8.6, §28.9, v0.361): a store source that
