@@ -87,6 +87,27 @@ inline std::string spellTypeRefWithArgs(const TypeRef* t) {
             return s;
         }
         case TypeRef::Kind::Unit: return "unit";
+        case TypeRef::Kind::Function: {
+            // fix #10149 (§14.2 *Interface conformance*, v0.361): a function
+            // type spells as its §27.1 form — `(int) -> int`, the parameter's
+            // modifier (`ref` / `out` / `owned` / `scoped`) ahead of its
+            // type, `owned` ahead of the return type. The §14.2 constraint
+            // diagnostic at the type-argument CALL site must NAME the
+            // offending argument, and a function type is one of the three
+            // shapes that conform to no interface.
+            std::string s = "(";
+            for (std::size_t i = 0; i < t->funcParams.size(); ++i) {
+                if (i) s += ", ";
+                if (!t->funcParams[i].modifier.empty())
+                    s += std::string(t->funcParams[i].modifier) + " ";
+                s += spellTypeRefWithArgs(t->funcParams[i].type);
+            }
+            s += ") -> ";
+            if (t->funcReturnOwned) s += "owned ";
+            s += spellTypeRefWithArgs(t->funcReturn);
+            if (t->nullable) s += "?";
+            return s;
+        }
         default: return "?";
     }
 }

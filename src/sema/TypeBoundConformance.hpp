@@ -72,4 +72,33 @@ bool isUserDeclaredBoundSym(const TypeSymbol* ts);
 // about a ref the resolver did not stamp.
 bool isConcreteBuiltinGenericRef(const TypeRef* t);
 
+// fix #10149 (§14.2 *Interface conformance*, v0.361): does this type argument
+// conform to NO interface at this bound?
+//
+// §14.2 *Interface conformance* admits a candidate type to an interface
+// exactly by rules 1-4 and 7 (the CANDIDATE's own declaration's inheritance
+// clause, or its extension chain), rule 5 (a PRIMITIVE's standard-library
+// declaration) or rule 6 (a TYPE PARAMETER's own constraints). A FUNCTION
+// TYPE, an INLINE ARRAY and the UNIT type have NO user declaration at all —
+// the compiler knows their shapes intrinsically (§27.1, §15.1, §4.7) — so
+// they list no interface in any inheritance clause and extend none; none of
+// them is a primitive (rule 5) nor a type parameter (rule 6). Each conforms
+// to no interface at all, user-declared or built-in.
+//
+// The BOUND is the second half of the question. A bound naming a TYPE
+// PARAMETER (`where T: U`) is decided by §14.2 *Type-parameter bounds* — by
+// the SUBSTITUTION, not by conformance: a substitution IDENTICAL to U's own
+// satisfies the bound, and any of these three shapes may be U's own
+// substitution. Such a bound is a MARKER (a declaration-less name that is not
+// a built-in type name) and this predicate answers false for it, leaving that
+// question to the bound's own arm.
+//
+// Exposed as a free function so the type NAMING site
+// (`Resolver::checkOneConstraint`, src/sema/TypeResolution_Checks.cpp — the
+// #10104 / #10139 / #10140 arm) and the type-argument CALL site
+// (`ExprTC::typeCall`'s method-generic constraint check,
+// src/sema/ExprTypecheck_Calls.cpp — the #10149 arm) read the SAME answer and
+// the two cannot drift.
+bool typeArgConformsToNoInterface(const TypeRef* arg, const TypeRef* bound);
+
 }  // namespace bezel::sema

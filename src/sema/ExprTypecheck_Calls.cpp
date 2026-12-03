@@ -12258,6 +12258,95 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     openClassArgMarked = true;
                                 }
                             }
+                            // fix #10149 (§14.2 *Interface conformance*,
+                            // v0.361): a FUNCTION TYPE, an INLINE ARRAY or
+                            // the UNIT type as the type argument of a TYPE
+                            // BOUND conforms to nothing, and the CALL is
+                            // refused.
+                            //
+                            // §14.2 *Interface conformance* admits a
+                            // candidate type to an interface exactly by rules
+                            // 1-4 and 7 (the CANDIDATE's own declaration's
+                            // inheritance clause, or its extension chain),
+                            // rule 5 (a PRIMITIVE's standard-library
+                            // declaration) or rule 6 (a TYPE PARAMETER's own
+                            // constraints). A function type, an inline array
+                            // and the unit type have NO user declaration at
+                            // all — the compiler knows their shapes
+                            // intrinsically (§27.1, §15.1, §4.7) — so they
+                            // list no interface in any inheritance clause and
+                            // extend none; none of them is a primitive (rule
+                            // 5) nor a type parameter (rule 6): each conforms
+                            // to no interface, user-declared or built-in.
+                            //
+                            // §14.1: "Wherever a rule of this specification
+                            // fires *at the instantiation site* — §3.6 rule
+                            // 2's per-instantiation property evaluation, this
+                            // section's constraint checks (§14.2), ... — it
+                            // fires at every such site", and §14.2's
+                            // *Type-parameter bounds* is read at the CALL for
+                            // a generic method's own `where` clause (§14.5) —
+                            // so the constraint is checked here as well as at
+                            // the naming.
+                            //
+                            // THE DEFECT. The naming site's arm
+                            // (`Resolver::checkOneConstraint` in
+                            // src/sema/TypeResolution_Checks.cpp) refused these
+                            // three shapes at a TYPE bound — #10104 for a
+                            // function type and an inline array at a USER
+                            // bound, #10139 for the unit type, #10140 for the
+                            // same two shapes at a BUILT-IN / STDLIB bound —
+                            // but THIS path never asked: the argument has no
+                            // DECLARATION, so the arm below deferred it
+                            // (`if (argRef->kind !=
+                            // TypeRef::Kind::Primitive) continue;`), and a
+                            // declaration-less BUILT-IN bound was deferred
+                            // even earlier. `Util.Pick<(int) -> int>(1)`
+                            // against `where T: IEntity` was ADMITTED
+                            // silently.
+                            //
+                            // THE MIRROR, unchanged. A BUILT-IN ARGUMENT keeps
+                            // its admission (`Array<int>` conforms to
+                            // `IEnumerable<int>` by its stdlib declaration),
+                            // a PRIMITIVE argument keeps the §11.8 tables, the
+                            // `value` bound keeps admitting inline arrays and
+                            // the unit type, the `class` bound keeps admitting
+                            // function types, and the `notnull` bound keeps
+                            // admitting all three (§14.2's bounds table
+                            // decides those, not this arm).
+                            //
+                            // A bound naming a TYPE PARAMETER (`where T: U`)
+                            // is a MARKER and is left to §14.2 *Type-parameter
+                            // bounds*, which decides it by the SUBSTITUTION —
+                            // a substitution IDENTICAL to U's own satisfies the
+                            // bound, and any of these three shapes may be U's
+                            // own substitution. The shared predicate
+                            // `typeArgConformsToNoInterface`
+                            // (sema/TypeBoundConformance.hpp) answers false
+                            // for such a bound, so the two sites agree.
+                            if (typeArgConformsToNoInterface(argRef, bound)) {
+                                // The bound as the diagnostic names it: the
+                                // FULL spelling (head and type arguments) when
+                                // the bound was substituted (#9052), the head
+                                // name otherwise — the spelling every other
+                                // §14.2 bound diagnostic at this site uses.
+                                const std::string boundText =
+                                    boundSubstituted
+                                        ? spellTypeRefWithArgs(boundSubst)
+                                        : (bound->declaration
+                                               ? std::string(
+                                                     bound->declaration->name)
+                                               : std::string(
+                                                     bound->headName()));
+                                ctx_.diagnostics().report(
+                                    Severity::Error, ce.span.begin,
+                                    "type argument `" +
+                                        spellTypeRefWithArgs(argRef) +
+                                        "` does not satisfy the constraint "
+                                        "`where " + std::string(gc.typeParam) +
+                                        ": " + boundText + "` (§14.2)");
+                                continue;
+                            }
                             // stdlib §2.14 / §2.15, §14.2 (v0.360, #2349):
                             // the DECLARATION-LESS serialization capability
                             // interfaces. A declared type conforms exactly

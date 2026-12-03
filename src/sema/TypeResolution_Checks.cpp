@@ -12825,6 +12825,33 @@ bool isConcreteBuiltinGenericRef(const TypeRef* t) {
     return !isOpenParamLeaf(t);
 }
 
+// fix #10149 (§14.2 *Interface conformance*, v0.361): does this type argument
+// conform to NO interface at this bound?
+//
+// The full rationale lives at the declaration
+// (sema/TypeBoundConformance.hpp). The shape of the answer is: the ARGUMENT
+// has NO DECLARATION at all — a FUNCTION TYPE, an INLINE ARRAY or the UNIT
+// type, the three shapes the compiler knows intrinsically (§27.1, §15.1,
+// §4.7) — so §14.2's rules 1-4 and 7 (which read the CANDIDATE's own
+// declaration's inheritance clause) cannot apply, and none of them is a
+// primitive (rule 5) nor a type parameter (rule 6): each conforms to no
+// interface, user-declared or built-in.
+//
+// The BOUND's half: a bound naming a TYPE PARAMETER (`where T: U`) is a
+// MARKER (a declaration-less name that is not a built-in type name) and is
+// decided by §14.2 *Type-parameter bounds* — by the SUBSTITUTION, not by
+// conformance — so this predicate answers false for it. That is the same
+// marker test the naming site's arm reads (`isBoundParamMarker`).
+bool typeArgConformsToNoInterface(const TypeRef* arg, const TypeRef* bound) {
+    if (!arg) return false;
+    if (arg->kind != TypeRef::Kind::Function &&
+        arg->kind != TypeRef::Kind::InlineArray &&
+        arg->kind != TypeRef::Kind::Unit)
+        return false;
+    if (!bound || bound->kind != TypeRef::Kind::Named) return false;
+    return !isBoundParamMarker(bound);
+}
+
 // fix #8590 (spec §14.2 *Interface conformance* rule 2, v0.357): do the bound's
 // instantiation argument and the CANDIDATE's own instantiation of the same
 // interface name the SAME type?
@@ -14516,7 +14543,9 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // fix #10104 / #10139 / #10140 (§14.2 *Interface conformance*,
         // v0.361): a FUNCTION TYPE, an INLINE ARRAY or the UNIT type as the
         // type argument of a TYPE BOUND conforms to nothing, and the naming is
-        // refused.
+        // refused. The shape test is the SHARED predicate
+        // `typeArgConformsToNoInterface` (sema/TypeBoundConformance.hpp), so
+        // the type-argument CALL site reads the same answer (#10149).
         //
         // §14.2 *Interface conformance* enumerates the ways a type conforms to
         // an interface: rules 1-4 and 7 read the CANDIDATE's own declaration's
@@ -14551,11 +14580,7 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // SUBSTITUTION rather than by conformance: a substitution IDENTICAL
         // to U's own satisfies the bound, and any of these three shapes may be
         // U's own substitution.
-        if ((arg->kind == TypeRef::Kind::Function ||
-             arg->kind == TypeRef::Kind::InlineArray ||
-             arg->kind == TypeRef::Kind::Unit) &&
-            bound->kind == TypeRef::Kind::Named &&
-            !isBoundParamMarker(bound)) {
+        if (typeArgConformsToNoInterface(arg, bound)) {
             report(boundText());
             return;
         }
