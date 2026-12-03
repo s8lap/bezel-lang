@@ -24424,6 +24424,25 @@ private:
     std::unordered_set<const void*> adoptedObjectUnwindBad_;
     bool adoptedObjectSafeStoreSource(const ast::Expr* e);
 
+    // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the locals of the
+    // function under emission whose slot can hold a LOAN — a store hands them
+    // a BORROW (the ownership pass's converged per-store fact
+    // `AssignmentStmt::rhsBorrowedAtStore`). §28.7 disposes the displaced
+    // value of an OWNED location and the §28.3 exception-edge discharge
+    // disposes what the slot holds; a loan is owned elsewhere, so neither may
+    // dispose it. The shape: a null-initialized local that adopted an owned
+    // instance, dropped it back to the polymorphic-null state (`x := null;`)
+    // and then took a borrow (`x := b;`) — §28.3's state match admits a
+    // borrow into a polymorphic-null location, while the sticky
+    // `LocalDecl::becomesOwnedViaReassign` flag still calls the local an
+    // owned class local.
+    //
+    // A local in this set gets NO exception-edge discharge (the throw may
+    // leave the slot holding the loan). That is the safe direction: the loan
+    // is not this local's to dispose, and the instance the local adopted
+    // earlier is discharged at the §28.7 drop-on-overwrite that displaced it.
+    std::unordered_set<const void*> loanSlotLocals_;
+
     // §28.3 (line 4910): register an `owned` parameter for exception-unwind
     // disposal (same unwindOnly mechanism / eligibility as plain owned locals).
     // An owned param is owned at method entry (§28.8) and must reach a discharge

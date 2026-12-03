@@ -13270,9 +13270,45 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                 !st.maybeConsumed && !st.disposedOnSomePath &&
                 !st.awaitSpent && !st.explicitlyDisposed)
                 const_cast<ast::AssignmentStmt&>(as).lhsOwnedAtStore = true;
+            // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the BORROW half
+            // of the same converged fact. The LHS local held a BORROW at this
+            // store, so the value it displaces is a LOAN — owned elsewhere, and
+            // never an obligation §28.7 discharges. A location holding a
+            // borrow is not an owned location, so the drop-on-overwrite and
+            // the exception-edge discharge must leave the loan alone.
+            //
+            // The shape: a null-initialized local (`var x: T? := null;`) that
+            // adopted an owned instance, dropped it back to the polymorphic-
+            // null state (`x := null;`) and then took a borrow (`x := b;`).
+            // §28.3's state match admits a borrow into a polymorphic-null
+            // location, so the slot's content is a loan — but the sticky
+            // `becomesOwnedViaReassign` flag still calls the local an owned
+            // class local, and codegen would dispose the loan (a
+            // heap-use-after-free at the owner's next read).
+            //
+            // A borrow is never maybe-consumed / disposed-on-some-path /
+            // await-spent / explicitly-disposed (those are Owned-state
+            // markers), so the plain state test is the whole predicate.
+            // Final emit pass only, like the flags above.
+            if (recordOwnedAtStore && st.state == OwnershipState::Borrowed)
+                const_cast<ast::AssignmentStmt&>(as).lhsBorrowedAtStore = true;
             st.state = producerState(*as.value);
             if (recordOwnedAtStore && st.state == OwnershipState::Owned)
                 const_cast<ast::AssignmentStmt&>(as).rhsOwnedAtStore = true;
+            // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the BORROW half of
+            // the stored value's state. The store hands the local a BORROW, so
+            // the local's slot now holds a LOAN — owned elsewhere. The §28.3
+            // exception-edge discharge reloads the slot and disposes what it
+            // finds, so a local whose slot can hold a loan must not be
+            // registered for it (disposing a loan frees a value its owner
+            // still holds).
+            //
+            // The shape: a null-initialized local that adopted an owned
+            // instance, dropped it back to the polymorphic-null state
+            // (`x := null;`) and then took a borrow (`x := b;`) — §28.3's
+            // state match admits a borrow into a polymorphic-null location.
+            if (recordOwnedAtStore && st.state == OwnershipState::Borrowed)
+                const_cast<ast::AssignmentStmt&>(as).rhsBorrowedAtStore = true;
             st.obligationOrigin = &as;
             // §28.3 (#1626): a reassignment writes a fresh value, so any
             // maybe-consumed marker from a prior Owned⊓{MovedFrom,Disposed}

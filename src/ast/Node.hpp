@@ -402,6 +402,39 @@ struct AssignmentStmt : Stmt {
     // adopted instance. Set only on the final emit pass, like the flag above.
     bool lhsOwnedAtStore = false;
     bool rhsOwnedAtStore = false;
+    // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the BORROW half of the
+    // same converged fact. `lhsBorrowedAtStore` — the LHS local held a BORROW
+    // at this store, so the value it displaces is a LOAN (owned elsewhere),
+    // never an obligation §28.7 discharges. §28.7 disposes "the displaced
+    // value" of an OWNED location; a location holding a borrow is not owned,
+    // so disposing the loan would free a value its owner still holds (a
+    // heap-use-after-free at the owner's next read).
+    //
+    // The shape it exists for: a null-INITIALIZED local (`var x: T? := null;`)
+    // that ADOPTED an owned instance, dropped it back to the polymorphic-null
+    // state (`x := null;`) and then took a BORROW (`x := b;`). §28.3's state
+    // match admits a borrow into a polymorphic-null location, so the slot's
+    // content is a loan — but the sticky `LocalDecl::becomesOwnedViaReassign`
+    // flag still calls the local an owned class local, and codegen's §28.7
+    // drop-on-overwrite (and its exception-edge twin) would dispose the loan.
+    //
+    // Set only on the final emit pass, like the flags above.
+    bool lhsBorrowedAtStore = false;
+    // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the BORROW half of the
+    // stored value's state. `rhsBorrowedAtStore` — the store hands the local a
+    // BORROW, so the local's slot now holds a LOAN (owned elsewhere). A local
+    // whose slot can hold a loan must never have its slot disposed as an
+    // owned class local: the §28.3 exception-edge discharge reloads the slot
+    // and disposes what it finds, and disposing a loan frees a value its
+    // owner still holds (a heap-use-after-free at the owner's next read).
+    //
+    // This is the SIBLING of `lhsBorrowedAtStore` above: that one says the
+    // displaced value was a loan (so the §28.7 drop-on-overwrite must leave
+    // it alone); this one says the slot NOW holds a loan (so the
+    // exception-edge discharge must not be registered for the local).
+    //
+    // Set only on the final emit pass, like the flags above.
+    bool rhsBorrowedAtStore = false;
 };
 
 // A.6: `ThrowStmt ::= "throw" Expression? ";"`.

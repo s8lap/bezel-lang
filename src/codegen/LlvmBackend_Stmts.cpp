@@ -3124,7 +3124,23 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // pointer the move's receiver had already freed (measured
                     // heap-use-after-free, straight-line, no diagnostic).
                     // // per §28.7, §28.3 K1.3, v0.294, #3950
-                    if (!as->lhsMovedFromAtStore)
+                    //
+                    // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the same
+                    // exclusion for a BORROW. §28.7 disposes the displaced
+                    // value of an OWNED location; a location holding a loan
+                    // is not owned, so the displaced loan must survive the
+                    // store. The shape: a null-initialized local that adopted
+                    // an owned instance, dropped it back to the polymorphic-
+                    // null state and then took a borrow — §28.3's state match
+                    // admits a borrow there, while the sticky
+                    // `becomesOwnedViaReassign` flag still calls the local an
+                    // owned class local, so the helper disposed the borrow
+                    // (measured heap-use-after-free at the owner's next read).
+                    // The ownership pass's converged per-store fact
+                    // (`lhsBorrowedAtStore`) is the authority, exactly as
+                    // `lhsMovedFromAtStore` is above.
+                    // // per §28.7, §28.3, v0.361, #10099
+                    if (!as->lhsMovedFromAtStore && !as->lhsBorrowedAtStore)
                         disposeDisplacedOwnedClassLocal(as->target.get(), addr,
                                                         elemTy, rhs,
                                                         as->lhsOwnedAtStore);

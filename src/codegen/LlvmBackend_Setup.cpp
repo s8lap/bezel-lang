@@ -27820,6 +27820,18 @@ void Emitter::registerUnwindOwnedLocal(const ast::LocalDecl* ld) {
         !adoptedObjectUnwindBad_.count(static_cast<const void*>(ld)) &&
         adoptedObjectSafeStoreSource(ld->initializer.get());
     if (!cls && !ownsTransferredResult && !adoptedOwned) return;
+    // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): a local whose slot can
+    // hold a LOAN gets NO exception-edge discharge. The discharge reloads the
+    // slot and disposes what it finds; a loan is owned elsewhere, so disposing
+    // it frees a value its owner still holds (measured heap-use-after-free at
+    // the owner's next read). The shape: a null-initialized local that adopted
+    // an owned instance, dropped it back to the polymorphic-null state
+    // (`x := null;`) and then took a borrow (`x := b;`) — §28.3's state match
+    // admits a borrow into a polymorphic-null location, while the sticky
+    // `becomesOwnedViaReassign` flag still calls the local an owned class
+    // local. The adopted instance is discharged at the §28.7 drop-on-overwrite
+    // that displaced it, so nothing is lost.
+    if (cls && loanSlotLocals_.count(static_cast<const void*>(ld))) return;
     auto it = locals_.find(ld);
     if (it == locals_.end()) return;
     Disposal d{it->second, nullptr};
@@ -30865,6 +30877,7 @@ void Emitter::collectUnwindIneligible(
     unwindIneligible_.clear();
     adoptedObjectUnwindOk_.clear();
     adoptedObjectUnwindBad_.clear();
+    loanSlotLocals_.clear();  // fix #10099
     UnwindIneligibleWalker w{ctx_, unwindIneligible_};
     w.ownedFieldStoreNulls = [this](const ast::Expr& t) {
         return isOwnedFieldStoreTarget(t);
@@ -30884,6 +30897,15 @@ void Emitter::collectUnwindIneligible(
         else if (as.op != ":=" ||
                  !adoptedObjectSafeStoreSource(as.value.get()))
             adoptedObjectUnwindBad_.insert(d);
+        // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): a store that puts a
+        // LOAN into the slot. The ownership pass's converged per-store fact
+        // `rhsBorrowedAtStore` says the store hands the local a BORROW, so the
+        // slot's content can be a loan — owned elsewhere. The §28.3
+        // exception-edge discharge reloads the slot and disposes what it
+        // finds, so it must not be registered for such a local (the loan is
+        // not this local's to dispose). See `loanSlotLocals_`.
+        if (as.op == ":=" && as.rhsBorrowedAtStore)
+            loanSlotLocals_.insert(d);
     };
     w.onOutArg = [this, localDeclOf](const ast::Expr* e) {
         if (const void* d = localDeclOf(e)) adoptedObjectUnwindBad_.insert(d);
