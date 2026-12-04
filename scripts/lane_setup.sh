@@ -39,6 +39,20 @@ if [ -n "$OWNER" ]; then
     || echo "[lane_setup] ownership claim failed — continuing without it"
 fi
 
+# #2293: the canonical configure settings (generator, build type, toolchain)
+# live in ONE place — scripts/cmake_configure.sh — which the gate, the lane
+# build, the shared build and the ASan sweep all source, so a lane's tree and
+# the gate's tree cannot be configured differently nor drift from the repo's
+# own CMakePresets.json. This script used to spell its OWN cmake invocation
+# (its own source/build pair and build type), which left a FRESH lane tree on
+# CMake's default generator instead of the preset's — the exact drift #2293
+# exists to prevent.
+#
+# Beside THIS script, not "$WT/scripts": lane_setup.sh configures whatever
+# tree it is run in, which need not be this repo (the #7176 self-test drives
+# it against throwaway trees that have no scripts/ dir at all).
+. "$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/cmake_configure.sh"
+
 # fix #7176: A build/ THAT WAS NEVER CONFIGURED IS A TRAP.
 #
 # This script creates build/ and leaves it UNCONFIGURED, so the first bare
@@ -69,7 +83,11 @@ configure_build() {
     echo "[lane_setup] cmake not found — not configuring $b"; return 1; }
   log="$b/.lane-configure.log"
   echo "[lane_setup] configuring $b (so a bare 'cmake --build build' works — #7176)"
-  if cmake -S "$WT" -B "$b" -DCMAKE_BUILD_TYPE=RelWithDebInfo >"$log" 2>&1; then
+  # #2293: the settings come from scripts/cmake_configure.sh — the ONE place
+  # they are written down — so this tree gets the SAME generator, build type
+  # and toolchain as the gate's and the preset's.
+  bezel_cmake_configure_args "$WT" "$b"
+  if cmake "${BEZEL_CMAKE_CONFIGURE_ARGS[@]}" >"$log" 2>&1; then
     echo "[lane_setup] configured $b"
     rm -f "$log"
     return 0
