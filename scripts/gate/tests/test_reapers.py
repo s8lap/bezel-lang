@@ -848,6 +848,7 @@ class GcLaneBuildsTest(_GcBase):
         r = self.gc_builds(root, "--apply")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("live process cwd inside", r.stdout)
+        self.assertTrue(busy.exists(), r.stdout)
 
 
 class ReapStaleTest(unittest.TestCase):
