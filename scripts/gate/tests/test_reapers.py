@@ -13,14 +13,24 @@ only build/ of dirty ones). These tests pin that behaviour:
                  is backed by keep/ before removal; --idle-builds deletes only
                  build/ and keeps the WIP; --protect FILE is honoured; untracked
                  files keep a tree; a live cwd is still honoured (a regression
-                 guard: the old script already did that).
+                 guard: the old script already did that); a worktree a LIVE
+                 lane claims is never reaped (fix #4668 — the claims ledger is
+                 the liveness marker, not the git index's mtime); a nested
+                 worktree inside the main checkout is not quarantined while a
+                 live lane claims it (fix #10278); the lane build trees on the
+                 fast disk are reaped, and a live lane's tree is kept
+                 (fix #2919, on a synthetic root).
   reap_stale.sh  an idle parent of a working child is exempt; a self-matching
                  `while pgrep -f X` waiter is STALE tier=W at any age; a process
                  cwd'd in a --protect path is exempt.
 
-Every repo is a throwaway; gc_scratch.sh only ever gets worktree scopes here
-(never --builds or --root, which act on machine-wide paths), and reap_stale.sh
-runs as a DRY-RUN (it lists; it never signals).
+Every repo is a throwaway; gc_scratch.sh only ever gets worktree scopes here,
+the one --builds scope that is exercised points BEZEL_LANE_BUILD_ROOT at a
+directory inside the test's own temp dir (never the real /mnt/fast/lane-builds,
+and never with --apply against it), and the --root scope is exercised in a
+DRY-RUN on a throwaway repo (never --apply: it would move the entry into the
+machine-wide quarantine directory). reap_stale.sh runs as a DRY-RUN (it lists;
+it never signals).
 """
 import os
 import pathlib
@@ -718,6 +728,126 @@ class GcRootScopeTest(_GcBase):
         r = self.gc_root(claims=c)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("would quarantine root scratch 'scratch_nested'", r.stdout)
+
+
+class GcLaneBuildsTest(_GcBase):
+    """fix #2919: the lane build trees on the fast disk, and their guards.
+
+    `scripts/lane_setup.sh` symlinks a lane worktree's build/ out to
+    /mnt/fast/lane-builds/<name>; `git worktree remove` then deletes only the
+    SYMLINK and orphans the tree. The scope that reaps those trees lives in
+    gc_scratch.sh --builds.
+
+    ⚠ THE REAL ROOT IS NEVER TOUCHED BY THIS TEST. Every run points
+    BEZEL_LANE_BUILD_ROOT at a directory inside the test's own temp dir, and
+    the script skips the mountpoint check for an explicitly-overridden root
+    (that is what makes the block testable at all). The reaper is NEVER run
+    against /mnt/fast/lane-builds with --apply from a test.
+    """
+
+    def build_root(self):
+        root = self.tmp / "lane-builds"
+        root.mkdir()
+        return root
+
+    def tree(self, root, name, owner=None, cmake=True, hours=240):
+        """A lane build tree, aged past every age floor (the default floor is
+        24 h; 240 h is well past it)."""
+        d = root / name
+        d.mkdir()
+        if cmake:
+            (d / "CMakeCache.txt").write_text("# cache\n")
+        if owner is not None:
+            (d / ".lane-worktree").write_text(str(owner))
+        _old(d, hours)
+        for p in d.rglob("*"):
+            _old(p, hours)
+        return d
+
+    def gc_builds(self, root, *args, claims=None):
+        env = dict(self.env, BEZEL_LANE_BUILD_ROOT=str(root))
+        env["BEZEL_STATUS_CLAIMS"] = str(claims) if claims else str(self.tmp / "no-claims.tsv")
+        return subprocess.run(["bash", str(GC), "--builds"] + list(args), cwd=str(self.repo.root),
+                              env=env, capture_output=True, text=True)
+
+    def claims(self, rows):
+        p = self.tmp / "claims.tsv"
+        p.write_text("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n" + "".join(rows))
+        return p
+
+    def row(self, wt, status):
+        return ("1234\tr44-x\tr44-x\t%s\tscripts/gc_scratch.sh\t2026-12-04T20:54:05+13:00\t%s\n"
+                % (wt, status))
+
+    def test_an_orphaned_lane_build_tree_is_reaped(self):
+        root = self.build_root()
+        dead = self.tree(root, "dead-lane-00000000", owner=self.tmp / "gone" / "lane")
+        r = self.gc_builds(root)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would reap orphaned lane build tree %s" % dead, r.stdout)
+        # and --apply really removes it
+        r = self.gc_builds(root, "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(dead.exists(), r.stdout)
+
+    def test_a_lane_build_tree_of_a_registered_worktree_is_kept(self):
+        root = self.build_root()
+        self.repo.git("branch", "lane-b-ref", "main")
+        self.add_wt("lane-b", "lane-b-ref")
+        live = self.tree(root, "lane-b")
+        r = self.gc_builds(root, "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("would reap orphaned lane build tree %s" % live, r.stdout)
+        self.assertTrue(live.exists(), r.stdout)
+
+    def test_a_lane_build_tree_a_live_lane_claims_is_kept(self):
+        # The lane's worktree is NOT a registered worktree of this repo (a
+        # cross-repo lane) and the tree has NO backref, so the registered-
+        # worktree and backref guards both say "orphan". The claims ledger is
+        # the evidence that the lane is live.
+        root = self.build_root()
+        other_wt = self.tmp / "elsewhere" / "wt"
+        other_wt.mkdir(parents=True)
+        tree = self.tree(root, "wt-deadbeef")
+        c = self.claims([self.row(other_wt, "live:producing")])
+        r = self.gc_builds(root, claims=c)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("KEEP (a LIVE lane claims its worktree): %s" % tree, r.stdout)
+        self.assertNotIn("would reap orphaned lane build tree %s" % tree, r.stdout)
+        # --apply must not remove it either
+        r = self.gc_builds(root, "--apply", claims=c)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(tree.exists(), r.stdout)
+
+    def test_a_lane_build_tree_of_a_finished_lane_is_reaped(self):
+        # The other side of the guard: a `done` claim must not keep a tree
+        # alive, or the fast disk fills up again.
+        root = self.build_root()
+        other_wt = self.tmp / "elsewhere" / "wt"
+        other_wt.mkdir(parents=True)
+        tree = self.tree(root, "wt-deadbeef")
+        c = self.claims([self.row(other_wt, "done")])
+        r = self.gc_builds(root, claims=c)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would reap orphaned lane build tree %s" % tree, r.stdout)
+
+    def test_a_directory_that_is_not_a_build_tree_is_kept(self):
+        # An unrecognised directory is never deleted, whatever its name.
+        root = self.build_root()
+        other = self.tree(root, "not-a-build-tree", cmake=False)
+        r = self.gc_builds(root, "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("not a configured build tree", r.stdout)
+        self.assertTrue(other.exists(), r.stdout)
+
+    def test_a_lane_build_tree_with_a_live_process_in_it_is_kept(self):
+        root = self.build_root()
+        busy = self.tree(root, "busy-lane-12345678")
+        self.procs.append(subprocess.Popen(["sleep", "120"], cwd=str(busy)))
+        time.sleep(0.2)
+        r = self.gc_builds(root, "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("live process cwd inside", r.stdout)
 
 
 class ReapStaleTest(unittest.TestCase):
