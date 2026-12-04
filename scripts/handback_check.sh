@@ -293,6 +293,24 @@ check_ratchets() {
   #     therefore a state of its own: the sweep did not measure, and the row
   #     says what to do about it.
   #
+  # THE CONDITION ON THAT INVARIANT. "A ratchet that cannot run refuses to
+  # report green" is a property of the REPO'S OWN sweep, and this row
+  # DELEGATES to the tree under review's own scripts/ratchet_sweep.sh:
+  # measuring a tree with the tree's own tools is exactly what a gate on that
+  # tree would do, and using the coordinator's copy would be the wrong-tree
+  # measurement. So the row's PASS is only as trustworthy as THAT sweep: a
+  # commit that edits scripts/ratchet_sweep.sh (or a scripts/check_*.py) so an
+  # exit-2 refusal is no longer a RED weakens THIS ROW's verdict too.
+  # MEASURED by rev-n29 on a scratch branch: the row reported "PASS
+  # ratchet-sweep ratchet_sweep: 26/26 PASS" while two ratchets refused to
+  # measure. That is DELIBERATE, not an oversight: the gate has the same
+  # property, and a commit that edits a gate verdict path is out of a lane's
+  # scope and gets its own review. A commit touching those files is therefore
+  # NOT protected by this row and still needs review-contract check 12's
+  # human sweep on the reviewed SHA. The sweep's own fail-closed exit code is
+  # pinned by scripts/gate/tests/test_handback_check_ratchet_row.py, so such
+  # a weakening is caught by the self-test suite instead of by this row.
+  #
   # The tree under review is the branch TIP, and it is measured in the
   # worktree that has the branch checked out: that worktree is the tip's tree
   # (git keeps a branch's worktree at the branch ref) AND it is the only tree

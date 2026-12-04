@@ -22,10 +22,12 @@ ratchets.
 """
 import pathlib
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 
-from orch_tools_support import WANT, Repo, git_env, run
+from orch_tools_support import SCRIPTS, WANT, Repo, git_env, run
 
 # The stub sweep: the table ratchet_sweep.sh prints, and its summary line.
 SWEEP_GREEN = """#!/usr/bin/env bash
@@ -236,6 +238,49 @@ class HandbackCheckRatchetRowTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.repo.out("-C", self.wt, "status", "--porcelain"),
                          before)
+
+
+class RatchetSweepFailClosedTest(unittest.TestCase):
+    """scripts/ratchet_sweep.sh's OWN contract: it fails closed.
+
+    The `ratchet-sweep` row of handback_check.sh DELEGATES to the tree under
+    review's own scripts/ratchet_sweep.sh, so the row's PASS is only as
+    trustworthy as THAT sweep.  MEASURED by rev-n29: on a scratch branch that
+    edits the sweep so an exit-2 refusal is no longer a RED, the row reported
+    "PASS ratchet-sweep ratchet_sweep: 26/26 PASS" while two ratchets
+    refused to measure.  That delegation is DELIBERATE -- a gate on that tree
+    would do exactly the same -- but it makes the sweep's fail-closed exit
+    code a contract worth PINNING, because the row cannot check it itself.
+
+    The sweep is a GATE VERDICT PATH, so this lane must not change it (#10309
+    owns that fix).  The contract is pinned here, next to the row that depends
+    on it, and the sweep itself is left alone.
+    """
+
+    def test_the_sweep_fails_closed_when_a_checker_refuses_to_measure(self):
+        with tempfile.TemporaryDirectory(prefix="ratchet-sweep-") as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            (repo / "scripts").mkdir(parents=True)
+            sweep = repo / "scripts" / "ratchet_sweep.sh"
+            shutil.copy2(SCRIPTS / "ratchet_sweep.sh", sweep)
+            sweep.chmod(0o755)
+            # The sweep DERIVES its check list from the gate, so the stub gate
+            # names the one checker that will run.
+            (repo / "scripts" / "gate_full_cycle.sh").write_text(
+                "# stub gate: the sweep greps its check list out of this file\n"
+                "python3 scripts/check_refuses_to_measure.py --strict\n")
+            (repo / "scripts" / "check_refuses_to_measure.py").write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "sys.stderr.write('check_refuses_to_measure: no usable bezelc "
+                "found.\\n')\n"
+                "sys.exit(2)\n")
+            r = subprocess.run(["bash", "scripts/ratchet_sweep.sh"], cwd=repo,
+                               capture_output=True, text=True, timeout=120)
+            # A checker that CANNOT MEASURE must not leave the sweep green.
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("1 of 1 RED", r.stdout)
+            self.assertNotIn("1/1 PASS", r.stdout)
 
 
 if __name__ == "__main__":
