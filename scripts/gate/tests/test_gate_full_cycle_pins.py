@@ -1579,5 +1579,123 @@ class GateShStoreFsyncOffTest(unittest.TestCase):
         self.assertNotRegex(_STORE_FSYNC_LOG, r"(?i)asan|sanitize")
 
 
+# ---------------------------------------------------------------------------
+# 7. fix #3691: the gate's AOT-miss total must be FIELD-SCOPED.
+# ---------------------------------------------------------------------------
+
+# The issue's own measured line: a future `verify_misses=` field is summed
+# into the gate's reported miss total by an unanchored `grep -aoE
+# 'misses=[0-9]+'`, so the line that says 7 misses was reported as 10.
+_AOT_ISSUE_LINE = ("[aot-cache] hits=101 misses=7 (94% hit) store_failures=0 "
+                    "verify_misses=3 dir=/x")
+
+# The REAL harness line (the [aot-cache] aggregate in
+# tests/support/aot_support.hpp), field for field.
+_AOT_HARNESS_LINE = ("[aot-cache] hits=101 misses=7 (94% hit) exe-key-hits=1 "
+                     "obj-hits=2 link-hits=3 store_failures=0 store_fsyncs=4 "
+                     "store_errno=0 store_fsync_skipped=5 verify_rejects=6 "
+                     "dir=/x")
+
+
+class GateShAotMissesFieldScopedTest(unittest.TestCase):
+    """fix #3691: the gate's AOT-miss total is read with an UNANCHORED grep.
+
+    `grep -aoE 'misses=[0-9]+'` finds the token ANYWHERE on the line, so any
+    field whose name merely ENDS in `misses=` (`verify_misses=`,
+    `cold_misses=`, `obj_misses=`) is silently summed into the reported
+    total: the issue's measured line says 7 misses and the gate reported 10.
+
+    The three extraction assignments are replayed VERBATIM out of gate.sh
+    against a fixture shard log; the gate itself is never run.
+    """
+
+    def _aot_block(self):
+        """The three AOT_* extraction assignments, VERBATIM from gate.sh."""
+        lines = GATE_SH.read_text().splitlines()
+        wanted = ("AOT_HITS=$(", "AOT_MISSES=$(", "AOT_STORE_FAILS=$(")
+        block, depth, seen = [], 0, []
+        for ln in lines:
+            if not block:
+                if not any(ln.startswith("  " + w) for w in wanted):
+                    continue
+            block.append(ln)
+            depth += ln.count("(") - ln.count(")")
+            for w in wanted:
+                if w not in seen and ln.startswith("  " + w):
+                    seen.append(w)
+            if depth <= 0 and len(seen) == len(wanted):
+                break
+        text = "\n".join(block)
+        self.assertEqual(seen, list(wanted),
+                         "guard: the extracted block must carry all three "
+                         "extractions: %r" % (seen,))
+        return text
+
+    def _replay(self, log_text):
+        """Run the extracted block against `log_text`; the three totals."""
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "gate_shard.log").write_text(log_text)
+            script = ("set -u\nS=%s\n%s\nprintf '%%s\\n' \"$AOT_HITS\" "
+                      "\"$AOT_MISSES\" \"$AOT_STORE_FAILS\"\n"
+                      % (shlex.quote(tmp), self._aot_block()))
+            r = _bash(script, tmp, _clean_env(tmp))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            hits, misses, store = r.stdout.splitlines()
+            return hits, misses, store
+
+    def test_the_issue_line_reports_seven_misses_not_ten(self):
+        hits, misses, store = self._replay(_AOT_ISSUE_LINE + "\n")
+        self.assertEqual(hits, "101", hits)
+        self.assertEqual(misses, "7",
+                         "the gate's AOT miss total must not include the "
+                         "`verify_misses=3` field (#3691): %r" % misses)
+        self.assertEqual(store, "0", store)
+
+    def test_the_real_harness_line_reports_its_own_misses(self):
+        hits, misses, store = self._replay(_AOT_HARNESS_LINE + "\n")
+        self.assertEqual(hits, "101", hits)
+        self.assertEqual(misses, "7", misses)
+        self.assertEqual(store, "0", store)
+
+    def test_the_misses_grep_is_field_scoped_in_the_source(self):
+        # The source pin: the misses PATTERN must carry a field boundary. The
+        # functional rows above are the proof; this one says why the shape
+        # matters — a bare `misses=` token is what #3691 measured, and a
+        # spelling that pins only THAT token would not notice the next
+        # variant of the same trap.
+        lines = [ln for ln in GATE_SH.read_text().splitlines()
+                 if "AOT_MISSES=$(grep" in ln]
+        self.assertEqual(len(lines), 1,
+                         "guard: the misses extraction must be one line in "
+                         "gate.sh: %r" % (lines,))
+        m = re.search(r"grep -aoE '([^']*)'", lines[0])
+        self.assertIsNotNone(m, "the misses grep's pattern: %s" % lines[0])
+        pattern = m.group(1)
+        self.assertNotEqual(pattern, "misses=[0-9]+",
+                            "gate.sh's misses grep is a bare `misses=` token "
+                            "again: a field ending in `misses=` is summed into "
+                            "the miss total (#3691)")
+        self.assertTrue(
+            "[[:space:]]" in pattern or "\\b" in pattern
+            or "[^[:alnum:]_]" in pattern,
+            "the misses grep must be FIELD-SCOPED (a whitespace or word "
+            "boundary before `misses=`), not a bare token: %r" % pattern)
+
+    def test_a_log_with_no_plain_misses_field_contributes_nothing(self):
+        # GUARD: the fail-open arm — a log whose ONLY miss-ish field is
+        # `verify_misses=` contributes NOTHING to the miss total.
+        hits, misses, store = self._replay(
+            "[aot-cache] hits=101 verify_misses=3 dir=/x\n")
+        self.assertEqual(hits, "101", hits)
+        self.assertEqual(misses, "", misses)
+        self.assertEqual(store, "", store)
+
+    def test_a_misses_field_at_the_start_of_a_line_is_still_counted(self):
+        # GUARD: the field boundary is a WHITESPACE boundary, not a prefix
+        # requirement: a log line that starts with `misses=` still counts.
+        hits, misses, store = self._replay("misses=4\n")
+        self.assertEqual(misses, "4", misses)
+
+
 if __name__ == "__main__":
     unittest.main()

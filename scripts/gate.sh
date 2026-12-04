@@ -1230,7 +1230,11 @@ if [ -r "$S/gate_shard.log" ]; then
 
   AOT_HITS=$(grep -aoE '\[aot-cache\] hits=[0-9]+' "$S/gate_shard.log" 2>/dev/null \
                | grep -oE '[0-9]+$' | awk '{t+=$1} END{if(NR)print t}')
-  AOT_MISSES=$(grep -aoE 'misses=[0-9]+' "$S/gate_shard.log" 2>/dev/null \
+  # The `misses` field is FIELD-SCOPED, like the two greps above: the match
+  # must start at a field boundary, so a field whose name merely ENDS in
+  # `misses=` (`verify_misses=`, `cold_misses=`, `obj_misses=`) is not summed
+  # into the gate's miss total (#3691). A bare `misses=` would have done it.
+  AOT_MISSES=$(grep -aoE '(^|[[:space:]])misses=[0-9]+' "$S/gate_shard.log" 2>/dev/null \
                | grep -oE '[0-9]+$' | awk '{t+=$1} END{if(NR)print t}')
   AOT_STORE_FAILS=$(grep -aoE 'store_failures=[0-9]+' "$S/gate_shard.log" 2>/dev/null \
                | grep -oE '[0-9]+$' | awk '{t+=$1} END{if(NR)print t}')
