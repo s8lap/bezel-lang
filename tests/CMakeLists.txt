@@ -557,7 +557,8 @@ endif()
 # ADVISORY, not gate-blocking: test-infra migration plan §2 / WS7
 # (/var/tmp/bezel-scratch/impl-run-2026-07-12/aot-plan/ws7-static-analysis.md)
 # measured a ~70-80% false-positive rate among substantive findings on this
-# ASan-hardened codebase, so this target (and the gate.sh stage that calls it)
+# ASan-hardened codebase, so this target (and the advisory tidy phase in
+# scripts/gate_full_cycle.sh that calls it)
 # always exits 0 on findings — see check_tidy.sh's header comment for the
 # promotion-to-blocking plan. This target runs the FULL sweep (all TUs, ~4-5
 # min wall at -j16 per WS7 §2.3 — heavier than a clean build); it's the
@@ -565,9 +566,9 @@ endif()
 # (WS7 §2.2) isn't expressed as a build-system target — a custom target's
 # COMMAND is fixed at configure time and forwarding extra args portably across
 # generators (Ninja per the CMakePresets.json preset, but plain `cmake -B
-# build` falls back to the platform default) isn't clean — so gate.sh instead
-# invokes scripts/check_tidy.sh directly with `--changed`; both paths share
-# the same script and .clang-tidy config.
+# build` falls back to the platform default) isn't clean — so
+# scripts/gate_full_cycle.sh instead invokes scripts/check_tidy.sh directly
+# with `--changed`; both paths share the same script and .clang-tidy config.
 find_program(BEZEL_CLANG_TIDY NAMES clang-tidy)
 find_program(BEZEL_RUN_CLANG_TIDY NAMES run-clang-tidy run-clang-tidy.py)
 if(BEZEL_CLANG_TIDY AND BEZEL_RUN_CLANG_TIDY)
