@@ -779,6 +779,25 @@ std::unique_ptr<ast::Stmt> Parser::parseStatementImpl() {
                                             "expected 'end' to close catch arm 'do' block");
                     }
                     consumePunctuator(";"); // optional: present in statement form, absent in expression form
+                    // #7588 (§28.14, §28.10, v0.361): the block's `span.end` —
+                    // the offset just past the `end` (and past the optional
+                    // `;`) — is the block's SCOPE END, and the ownership
+                    // consumers read it as such: the §28.14
+                    // `scopedBlockEndStack_` (the freeze interval's upper
+                    // bound for a `using var` declared in the block) and the
+                    // #7406 pin scope end (the range over which a
+                    // borrow-initialized `using var` pins its source). The
+                    // plain `do … end` STATEMENT gets this end from
+                    // `stampSpan` in `parseStatement`; this inline block
+                    // never goes through `parseStatement` (its `do` form has
+                    // no trailing `;`), so it must stamp it HERE. Left
+                    // unstamped it carries `span.end == 0`, and both
+                    // consumers then read a zero scope end: the §28.14
+                    // freeze's upper bound becomes 0, which disables the
+                    // freeze for every `using var` in the block, and the
+                    // #7406 pin scope end collapses to the last statement's
+                    // end. // per §28.14, §28.10
+                    blk->span.end = current_.location;
                     arm.body = std::move(blk);
                 } else if (atArmBodyStatementStart()) {
                     // Statement-leading: delegate to parseStatement() as before.
