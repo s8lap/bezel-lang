@@ -5,28 +5,37 @@
 // THE SHAPE is the issue's literal repro. The outer construct is the
 // statement-position case (A.6 `CaseStmt ::= "case" Expression "of" CaseArm
 // ("," CaseArm)* ","? "end" "case"? ";"`); the first arm's body is another
-// `case`, which reaches the retired pre-v0.208 `end`-closed expression
-// spelling.
+// `case`.
 //
-// THE DEFECT. The retired spelling is rejected with ONE targeted diagnostic
-// and the old form is then parsed FOR RECOVERY. The recovery read the arms
-// with the EXPRESSION-position arm parser, whose arm body is an expression
-// only (§19.2: "in expression position it is a parenthesized, self-delimited
-// atom — `(case … of …)`, expression-bodied arms only"). The nested construct
-// is the STATEMENT-position case, whose arms carry statement bodies — a
-// `do … end` block (§19.2 / A.7 `ArmBody`) — so the recovery stopped at the
-// FIRST arm, lost the construct's extent, and every token after it was
-// re-read as the enclosing construct's body: 47 diagnostic lines for one
-// cause (MEASURED on the base; the ergonomics-study program t34-statemachine
-// v2 drew 215).
+// THE DEFECT (as #9953 found it). The arm body was read as an EXPRESSION
+// unless it began with `do` or a statement-leading keyword, so the nested
+// `case` reached the retired pre-v0.208 `end`-closed EXPRESSION spelling.
+// That spelling is rejected with ONE targeted diagnostic and the old form is
+// then parsed FOR RECOVERY. The recovery read the arms with the
+// EXPRESSION-position arm parser, whose arm body is an expression only
+// (§19.2: "in expression position it is a parenthesized, self-delimited
+// atom — `(case … of …)`, expression-bodied arms only"). The nested
+// construct is the STATEMENT-position case, whose arms carry statement
+// bodies — a `do … end` block (§19.2 / A.7 `ArmBody`) — so the recovery
+// stopped at the FIRST arm, lost the construct's extent, and every token
+// after it was re-read as the enclosing construct's body: 47 diagnostic
+// lines for one cause (MEASURED on the base; the ergonomics-study program
+// t34-statemachine v2 drew 215).
 //
-// AFTER THE FIX the retired spelling's recovery reads the arms with the
-// STATEMENT-position arm parser, which admits every arm body A.7 lists, so
-// the nested construct is consumed whole and the parser resumes at the
-// matching `end case` instead of at end of file.
+// fix #9970 (§19.2, A.6, A.7 ArmBody, v0.361) — the nested `case` is no
+// longer read as an expression at all. A.7's ArmBody is "Expression |
+// Statement | "do" Statement* "end"", and A.6's Statement production includes
+// `CaseStmt`, so a statement-position `case` IS a legal arm body — and the
+// arm-body dispatch now reads it as one. The nested construct is consumed
+// whole as a statement, and the retired spelling — with its recovery — is no
+// longer reached from this shape.
 //
-// ⚠ THE VERDICT IS UNCHANGED: the file is still REJECTED, with the same one
-// diagnostic at the same place. This row pins the CASCADE, not the verdict.
+// ⚠ SO THIS ROW NOW PINS A DIFFERENT DIAGNOSTIC. The program is still
+// REJECTED — it omits the `;` that A.6 requires after `end case` — but the
+// one diagnostic is now the one that names the construct and the missing
+// terminator ("expected ';' after 'end' of case statement"), not the
+// retired-spelling note. The row still pins what it was written to pin: ONE
+// cause, ONE diagnostic, and NO cascade.
 //
 // The sibling lit row `tests/lit/case_arm_nested_case_cascade_9953.bzl`
 // pins the same property over the compiler's own output; this row pins it
@@ -40,7 +49,6 @@
 #include "support/aot_support.hpp"   // runAot — the real bezelc AOT oracle
 #include "test_harness.hpp"
 
-using bezel::test::diagnosticMessageContains;
 using bezel::test::runAot;
 
 namespace {
@@ -99,7 +107,9 @@ constexpr std::string_view kCascadeTexts[] = {
 
 }  // namespace
 
-// §19.2 / §19.7, v0.361 — one cause, ONE diagnostic, at the nested `case`.
+// §19.2 / A.6 / A.7 ArmBody, v0.361 — one cause, ONE diagnostic, and the
+// diagnostic names the CONSTRUCT (fix #9970: the nested `case` is an arm-body
+// STATEMENT, and this program omits the `;` A.6 requires after `end case`).
 BEZEL_TEST(parser_case_arm_9953, nested_case_in_arm_body_draws_one_diagnostic) {
     auto r = runAot(kNestedCaseInArmBody);
 
@@ -107,8 +117,6 @@ BEZEL_TEST(parser_case_arm_9953, nested_case_in_arm_body_draws_one_diagnostic) {
     // error (not an infrastructure failure, which leaves hasErrors() false).
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "is the retired pre-v0.208 spelling"));
     if (r.diagnostics.diagnostics().empty()) return;
     const std::string captured = r.diagnostics.diagnostics().front().message;
 
@@ -118,12 +126,12 @@ BEZEL_TEST(parser_case_arm_9953, nested_case_in_arm_body_draws_one_diagnostic) {
     // thirty "expected top-level declaration …" lines to end of file).
     BEZEL_EXPECT_EQ(diagnosticLineCount(captured), std::size_t{1});
 
-    // The one diagnostic is the targeted retired-spelling one, at the nested
-    // `case` (the issue's 10:12).
-    BEZEL_EXPECT_TRUE(captured.find("an expression-position `case") !=
-                      std::string::npos);
-    BEZEL_EXPECT_TRUE(captured.find("is the retired pre-v0.208 spelling") !=
-                      std::string::npos);
+    // The one diagnostic names the CONSTRUCT and the missing terminator — not
+    // the retired expression spelling, which does not apply to a
+    // statement-position `case` in arm-body position (fix #9970).
+    BEZEL_EXPECT_TRUE(
+        captured.find("expected ';' after 'end' of case statement") !=
+        std::string::npos);
 
     // And the cascade is gone.
     for (std::string_view cascade : kCascadeTexts) {

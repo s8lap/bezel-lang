@@ -513,9 +513,26 @@ bool Parser::atArmBodyTerminator() const {
 // `do` is NOT in the set: it is the block form (ArmBody form 3), and each arm
 // dispatches it BEFORE this test. `throw` is not in the set either: A.7's
 // ThrowExpr makes it an EXPRESSION, so the expression path reads it (and a
-// bare `throw` re-raise, §31.2.4, needs no statement dispatch). `case`/`when`
-// are not in the set: a nested case statement in arm-body position is a
-// separate question neither arm admits today.
+// bare `throw` re-raise, §31.2.4, needs no statement dispatch). `when` is not
+// in the set either: it is not a statement at all (A.6's Statement production
+// has no `when`; §19.4's `when` is an arm GUARD, and the `when`-led statement
+// and expression are both retired, v0.289).
+//
+// #9970 (§19.2, A.6, A.7 ArmBody, v0.361): `case` IS in the set. A.7's
+// ArmBody is "Expression | Statement | "do" Statement* "end"", and A.6's
+// Statement production includes `CaseStmt` — so a statement-position `case`
+// is a legal arm body, in a `case` arm (A.6 CaseStmt) and in a catch arm
+// (§31.2.2: "A catch arm's body uses the same shape as a `case` arm body").
+// §19.2 says the same in prose: an arm body is "A single statement … Valid
+// in *statement-position* `case` only. The statement's terminating `;` ends
+// the arm body, and the arm separator `,` follows."
+//
+// The keyword is unambiguous here: the EXPRESSION-position `case` is the
+// parenthesized ATOM `(case … of …)` (§19.7, v0.208), which starts with `(`,
+// so a BARE `case` keyword in arm-body position can only be the A.6
+// statement. (The retired pre-v0.208 bare `end`-closed expression spelling is
+// still rejected wherever it appears — the change only moves the ARM-BODY
+// position off the expression path.)
 bool Parser::atArmBodyStatementStart() const {
     if (current_.kind != TokenKind::Keyword) return false;
     const std::string_view text = current_.text;
@@ -523,7 +540,7 @@ bool Parser::atArmBodyStatementStart() const {
            text == "using"   || text == "for"     || text == "while"  ||
            text == "if"      || text == "break"   || text == "continue" ||
            text == "try"     || text == "yield"   || text == "await"  ||
-           text == "record"  || text == "enum";
+           text == "record"  || text == "enum"    || text == "case";
 }
 
 // #9958 (§19.2, A.7 ArmBody): report a statement's missing terminating `;`.
