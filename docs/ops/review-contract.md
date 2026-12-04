@@ -167,6 +167,15 @@ Run every check that applies, and quote what each one printed.
       **`NO VERDICT`** in place of the summary line, with the reason. It never skips the check
       silently: a report that carries a verdict but no sweep line is an incomplete review, and its
       verdict is a **NO VERDICT** (below), which the coordinator answers with a re-dispatch.
+    - **The same sweep also runs MECHANICALLY, before the review.**
+      `scripts/handback_check.sh`'s `ratchet-sweep` row runs `scripts/ratchet_sweep.sh` on the
+      tree under review — the worktree that has the branch checked out, which is the branch tip's
+      tree — BEFORE a reviewer is dispatched, so a red tree never reaches the review queue. Its
+      outcomes mirror this check's: a RED there is a **FAIL** of the handback, and a sweep that
+      **could not measure** — a ratchet that refused to report green (`exit 2`: a stale or missing
+      `build/bezelc`, no compile database) — is **neither PASS nor FAIL** but a `WARN` that says
+      the sweep did not run and what to do about it. It does not replace this check: the row
+      measures the branch, this check measures the reviewed SHA.
 
 ## Verdict
 

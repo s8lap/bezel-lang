@@ -26,6 +26,12 @@
 # be run from any worktree against any branch. It does look (read-only) for
 # untracked scripts/ files in the worktree that has the branch checked out.
 #
+# The `ratchet-sweep` row runs the build-free ratchet sweep on the tree under
+# review (the worktree that has the branch checked out). It is the mechanical
+# half of review-contract check 12. It costs minutes, not seconds: MEASURED
+# 145-240 s for the sweep alone on a loaded box (its own header says ~70 s).
+# No build, no checkout, no file written.
+#
 # --grant globs are bash patterns matched against repo-relative paths, where
 # `*` also matches `/` (so `src/sema/*` covers subdirectories).
 set -uo pipefail
@@ -259,13 +265,134 @@ check_reverts() {
   fi
 }
 
+check_ratchets() {
+  # #10295: the ratchet sweep, run on the TREE UNDER REVIEW.
+  #
+  # WHY this row exists. The review contract's check 12 tells a reviewer to
+  # run scripts/ratchet_sweep.sh on the tree under review, but prose is
+  # unenforced: in R44 three RED ratchets reached staging through ACCEPT /
+  # ACCEPT-W-NOTES reviews because no reviewer ran the sweep (#10295). This row
+  # is the mechanical half of that check, and it runs BEFORE a reviewer is
+  # dispatched, so a red tree never reaches the review queue. It cannot drift:
+  # ratchet_sweep.sh DERIVES its check list from the gate
+  # (scripts/gate_full_cycle.sh) instead of repeating it here.
+  #
+  # THE THREE OUTCOMES, and why the third is neither PASS nor FAIL.
+  #   PASS - the sweep is green on the tree under review.
+  #   FAIL - a ratchet is RED there. That is a finding, not a note:
+  #     review-contract check 12 says a RED the reviewed commit introduced is a
+  #     REJECT, and a RED that is pre-existing on the base must be MEASURED
+  #     against the base and named in the report.
+  #   WARN - the sweep COULD NOT MEASURE. A ratchet that cannot run refuses
+  #     to report green: check_internal_residual exits 2 with "build/bezelc is
+  #     STALE (...)" when the tree's compiler is older than its newest src/
+  #     file (#5011), and check_dangling_capture exits 2 when there is no
+  #     compile database. The sweep counts every non-zero exit as a RED, so a
+  #     naive "FAIL on non-zero" would manufacture a false red out of a stale
+  #     binary -- which this run has already been fooled by once. A refusal is
+  #     therefore a state of its own: the sweep did not measure, and the row
+  #     says what to do about it.
+  #
+  # The tree under review is the branch TIP, and it is measured in the
+  # worktree that has the branch checked out: that worktree is the tip's tree
+  # (git keeps a branch's worktree at the branch ref) AND it is the only tree
+  # that carries a build/ to measure with. A worktree with uncommitted
+  # changes is a DIFFERENT tree -- measuring it would be the wrong-tree
+  # measurement the runbook warns about (Gate protocol, step 4) -- so the row
+  # reports that it could not measure instead of measuring the wrong tree.
+  local wt head dirty out rc summary reds viol refuse why chk out2 rc2
+  wt="$(g worktree list --porcelain | awk -v b="refs/heads/$BRANCH" '/^worktree /{w=substr($0,10)} $0=="branch " b {print w}')"
+  if [ -z "$wt" ] || [ ! -d "$wt" ]; then
+    row WARN ratchet-sweep "no worktree has $BRANCH checked out - the tree under review could not be swept"
+    return
+  fi
+  if [ ! -r "$wt/scripts/ratchet_sweep.sh" ]; then
+    row WARN ratchet-sweep "$wt/scripts/ratchet_sweep.sh is not there - the tree under review could not be swept"
+    return
+  fi
+  head="$(git -C "$wt" rev-parse --verify --quiet HEAD)"
+  if [ "$head" != "$TIP" ]; then
+    row WARN ratchet-sweep "the worktree with $BRANCH checked out is at ${head:0:10}, not the tip ${TIP:0:10} - the tree under review could not be swept"
+    return
+  fi
+  dirty="$(git -C "$wt" status --porcelain | head -n 10)"
+  if [ -n "$dirty" ]; then
+    row WARN ratchet-sweep "the worktree with $BRANCH checked out has uncommitted changes - the tree under review could not be swept (the tree under review is the TIP: commit, remove or move them aside, then re-run):"
+    printf '%s\n' "$dirty" | indent
+    return
+  fi
+  out="$(cd "$wt" && timeout 900 bash scripts/ratchet_sweep.sh 2>&1)"; rc=$?
+  summary="$(printf '%s\n' "$out" | grep -E '^ratchet_sweep: ' | tail -n 1)"
+  reds="$(printf '%s\n' "$out" | grep -E '^[A-Za-z0-9_.-]+[[:space:]]+FAIL$' | awk '{print $1}')"
+  if [ "$rc" -eq 0 ] && [ -z "$reds" ]; then
+    row PASS ratchet-sweep "${summary:-the sweep is green on the tree under review}"
+    return
+  fi
+  if [ -z "$reds" ]; then
+    if [ "$rc" -eq 124 ]; then
+      # The sweep was still running when the cap hit: it measured PART of the
+      # tree. That is the same state as a refusal -- the tree is not
+      # certified, but nothing was violated.
+      row WARN ratchet-sweep "the sweep did not finish within 900 s - the tree under review is NOT certified; re-run it when the machine is quieter"
+      return
+    fi
+    # The sweep died, or derived no checks: it measured nothing. Fail closed
+    # -- a sweep that measured nothing must never look green.
+    row FAIL ratchet-sweep "the sweep did not run (exit $rc) - the tree under review is NOT certified (${summary:-no summary line}):"
+    printf '%s\n' "$out" | tail -n 6 | indent
+    return
+  fi
+  # Classify every RED. The repo's own convention separates the two cases:
+  # "a ratchet that cannot run must never report green" -> exit 2 (a refusal
+  # to measure), a violation -> exit 1. The sweep counts every non-zero exit
+  # as a RED, so a refusal would be manufactured into a red; re-run each RED
+  # check alone and read its exit code. (The re-run is cheap in the refusal
+  # case: the guards run before any measurement.)
+  viol=""; refuse=""; why=""
+  for chk in $reds; do
+    if [ ! -r "$wt/scripts/$chk.py" ]; then
+      viol="$viol $chk"
+      why="$why
+$chk: the tree has no scripts/$chk.py, so its RED cannot be classified - treated as a violation"
+      continue
+    fi
+    out2="$(cd "$wt" && timeout 600 python3 "scripts/$chk.py" --strict 2>&1)"; rc2=$?
+    if [ "$rc2" -eq 1 ]; then
+      viol="$viol $chk"
+      why="$why
+$chk: VIOLATION (exit 1)
+$(printf '%s\n' "$out2" | head -n 3 | sed 's/^/| /')"
+    else
+      refuse="$refuse $chk"
+      if [ "$rc2" -eq 2 ]; then
+        why="$why
+$chk: refused to measure (exit 2) - it would not report green
+$(printf '%s\n' "$out2" | head -n 3 | sed 's/^/| /')"
+      elif [ "$rc2" -eq 124 ]; then
+        why="$why
+$chk: did not finish within 600 s (the sweep's own per-check budget is 300 s) - NOT certified"
+      else
+        why="$why
+$chk: its sweep RED did not reproduce on a direct re-run (exit $rc2) - NOT certified"
+      fi
+    fi
+  done
+  if [ -z "$viol" ]; then
+    row WARN ratchet-sweep "the sweep could NOT measure: $(printf '%s' "$refuse" | wc -w | tr -d ' ') ratchet(s) refused to measure - do what each names below and re-run; the other ratchet(s) PASSED (${summary})"
+    printf '%s\n' "${why#$'\n'}" | indent
+    return
+  fi
+  row FAIL ratchet-sweep "$(printf '%s' "$viol" | wc -w | tr -d ' ') RED on the tree under review: $(printf '%s' "$viol" | sed 's/^ *//' | paste -sd, -) (${summary}). A RED the commit introduced is a REJECT; a RED that is pre-existing on the base must be MEASURED against the base and named (review-contract check 12)."
+  printf '%s\n' "${why#$'\n'}" | indent
+}
+
 echo "handback_check: $BRANCH vs $BASE  (repo $REPO)"
 if check_branch; then
   check_reported
   check_base
   if check_commits; then
     check_trailers; check_author; check_files; check_grant
-    check_scripts; check_needles; check_named_tests; check_reverts
+    check_scripts; check_needles; check_named_tests; check_reverts; check_ratchets
   fi
 fi
 if [ "$NFAIL" -gt 0 ]; then echo "VERDICT: FAIL ($NFAIL fail, $NWARN warn)"; exit 1; fi
