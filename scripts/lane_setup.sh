@@ -38,6 +38,46 @@ if [ -n "$OWNER" ]; then
   bash "$(dirname -- "${BASH_SOURCE[0]}")/wt_owner.sh" claim "$OWNER" \
     || echo "[lane_setup] ownership claim failed — continuing without it"
 fi
+
+# fix #7176: A build/ THAT WAS NEVER CONFIGURED IS A TRAP.
+#
+# This script creates build/ and leaves it UNCONFIGURED, so the first bare
+# `cmake --build build` a lane ran died with CMake's own one-liner — "Error:
+# not a CMake build directory (missing CMakeCache.txt)" on cmake 4.x, "Error:
+# could not load cache" on cmake 3.x (#7176). That message names neither the
+# CAUSE (this tree was never configured) nor the FIX, and it reads exactly like
+# a real build failure: the reviewer who hit it first blamed ccache, which the
+# message never mentioned. (The ccache state was irrelevant; cmake 4.x here
+# prints no "could not load cache" string at all — `strings /usr/bin/cmake |
+# grep -c "could not load cache"` is 0.)
+#
+# So CONFIGURE the tree here, where build/ is created: after lane_setup.sh a
+# bare `cmake --build build` works. The configure is the one agent_check.sh
+# runs (scripts/agent_check.sh:223), so the two agree on the cache.
+#
+# NOT FATAL: a failed configure must not stop a lane from building (agent_check
+# configures the tree itself, and a lane that only wants the layout does not
+# need a configured tree), so a failure warns and leaves the log behind.
+configure_build() {
+  local b="$1" log
+  [ -e "$b/CMakeCache.txt" ] && return 0
+  if [ ! -f "$WT/CMakeLists.txt" ]; then
+    echo "[lane_setup] no CMakeLists.txt here — not configuring $b"
+    return 0
+  fi
+  command -v cmake >/dev/null 2>&1 || {
+    echo "[lane_setup] cmake not found — not configuring $b"; return 1; }
+  log="$b/.lane-configure.log"
+  echo "[lane_setup] configuring $b (so a bare 'cmake --build build' works — #7176)"
+  if cmake -S "$WT" -B "$b" -DCMAKE_BUILD_TYPE=RelWithDebInfo >"$log" 2>&1; then
+    echo "[lane_setup] configured $b"
+    rm -f "$log"
+    return 0
+  fi
+  echo "[lane_setup] WARNING: the cmake configure of $b FAILED — see $log"
+  tail -n 5 "$log" 2>/dev/null | sed 's/^/[lane_setup]   /'
+  return 1
+}
 # fix #3213: KEY THE BUILD DIR ON THE FULL PATH, NOT THE BASENAME.
 #
 # This was `NAME="$(basename "$WT")"`. Two worktrees whose directories share a
@@ -72,6 +112,8 @@ NAME="$(basename "$WT")-$_wt_digest"
 if ! mountpoint -q "$(dirname "$FAST_ROOT")" 2>/dev/null; then
   echo "[lane_setup] $(dirname "$FAST_ROOT") is NOT a mount point — the fast disk is not mounted."
   echo "[lane_setup] Leaving build/ local rather than silently building on the slow disk."
+  # The tree is still made usable: an unconfigured build/ is the #7176 trap.
+  mkdir -p "$WT/build" 2>/dev/null && configure_build "$WT/build"
   exit 0
 fi
 if [ ! -d "$FAST_ROOT" ]; then
@@ -200,6 +242,8 @@ if [ -L "$WT/build" ]; then
   else
     echo "[lane_setup] build/ already a symlink -> $(readlink "$WT/build")"
     slow_disk_warning
+    # The linked tree may never have been configured (#7176): configure it.
+    configure_build "$WT/build"
     exit 0
   fi
 fi
@@ -212,7 +256,10 @@ if [ -d "$WT/build" ]; then
     exit 0
   fi
   rmdir "$WT/build" 2>/dev/null || {
-    echo "[lane_setup] build/ is a non-empty real dir and not configured; leaving as is"; exit 0; }
+    # A real dir with content but no cache: never configured (or a configure
+    # that died). Configure it rather than leave the #7176 trap in place.
+    echo "[lane_setup] build/ is a non-empty real dir and not configured — configuring it"
+    configure_build "$WT/build"; exit 0; }
 fi
 
 # #5010: A WORKTREE THAT ALREADY LIVES ON THE FAST DISK GETS A REAL build/.
@@ -230,6 +277,9 @@ if [ "$ON_FAST" = 1 ]; then
   mkdir -p "$WT/build" || { echo "[lane_setup] could not create $WT/build"; exit 0; }
   echo "[lane_setup] worktree is on the fast disk — build/ is a REAL in-tree dir" \
        "(cross-worktree ccache hits, #5010)"
+  # A fresh build/ is UNCONFIGURED, and an unconfigured build/ makes the first
+  # bare `cmake --build build` fail with CMake's own one-liner (#7176).
+  configure_build "$WT/build"
   exit 0
 fi
 
@@ -242,3 +292,6 @@ mkdir -p "$TARGET" || { echo "[lane_setup] could not create $TARGET"; exit 0; }
 printf '%s\n' "$WT" > "$TARGET/.lane-worktree" 2>/dev/null || true
 ln -sfn "$TARGET" "$WT/build"
 echo "[lane_setup] build/ -> $TARGET  (NVMe; $(df -h "$FAST_ROOT" | awk 'NR==2{print $4}') free)"
+# The fresh tree is UNCONFIGURED: configure it, or the first bare
+# `cmake --build build` fails with CMake's own one-liner (#7176).
+configure_build "$WT/build"

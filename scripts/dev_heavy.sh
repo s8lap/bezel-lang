@@ -170,6 +170,43 @@ if [ -n "${BEZEL_DEV_HEAVY_DRY_RUN:-}" ]; then
   exit 0
 fi
 
+# fix #7176: NAME THE CAUSE when the build tree was never configured.
+#
+# lane_setup.sh creates build/ and (before this fix) never configured it, so
+# `dev_heavy.sh build cmake --build build` died with CMake's own one-liner —
+# "Error: not a CMake build directory (missing CMakeCache.txt)" on cmake 4.x,
+# "Error: could not load cache" on cmake 3.x. That names neither the CAUSE
+# (this tree was never configured) nor the FIX, and reads exactly like a real
+# build failure: the reviewer who hit it first blamed ccache (#7176), which
+# the message never mentioned — `strings /usr/bin/ccache | grep -c "could not
+# load cache"` is 0.
+#
+# Say it here, where the command is still ours to refuse. A CONFIGURED tree is
+# untouched, so this can never turn a working build into a refusal.
+#
+# ONLY `cmake --build <dir>`: every other shape (make, ninja, a probe, a
+# `cmake -S . -B build` configure) is left exactly as it was.
+_bd=""; _prev=""
+case "$(basename -- "${1:-}" 2>/dev/null)" in
+  cmake|cmake3)
+    for _a in "$@"; do
+      if [ "$_prev" = "--build" ]; then _bd="$_a"; break; fi
+      _prev="$_a"
+    done ;;
+esac
+if [ -n "$_bd" ]; then
+  if [ ! -d "$_bd" ]; then
+    echo "dev_heavy: ABORT — '$_bd' is not a build tree (no such directory); run scripts/lane_setup.sh first (#7176)." >&2
+    echo "  Or configure it: cmake -S . -B $_bd -DCMAKE_BUILD_TYPE=RelWithDebInfo" >&2
+    exit 2
+  fi
+  if [ ! -e "$_bd/CMakeCache.txt" ]; then
+    echo "dev_heavy: ABORT — '$_bd' is not configured (no CMakeCache.txt); run scripts/lane_setup.sh first (#7176)." >&2
+    echo "  Or configure it: cmake -S . -B $_bd -DCMAKE_BUILD_TYPE=RelWithDebInfo" >&2
+    exit 2
+  fi
+fi
+
 exec systemd-run --user --scope -q \
   -p Slice="$SLICE" -p MemoryMax="$mem" -p MemorySwapMax=0 \
   -p CPUWeight="$cw" -p IOWeight="$iw" \
