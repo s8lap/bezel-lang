@@ -252,6 +252,38 @@ build_target() {  # $1 = cmake target ; $2 = binary to verify after the build
   [ -z "$bin" ] || [ -x "$bin" ] || { echo "agent_check: $bin not produced" >&2; exit 1; }
 }
 
+# #2336: the gtest phase may SHELL OUT to build/bezelc. The codegen area's
+# compileAndCaptureIR-style helpers resolve it through /proc/self/exe (the test
+# binary's own directory's parent) and run it as a subprocess — the pattern
+# appears in a dozen tests/codegen files. The `--area` build deliberately does
+# NOT rebuild bezelc (it relinks ONE area's test binary, not the 20 MB
+# compiler), so the binary on disk could predate the sources the test is about:
+# the test then measures a DIFFERENT compiler than the one its own binary was
+# built from — a false negative, or a false green, for the wrong reason. The
+# lit track does rebuild bezelc, but it runs AFTER the gtest phase, so it
+# cannot help. The default (no --area) mode has the same hole: `bezel_tests`
+# does not depend on the bezelc target.
+#
+# The guarantee is made by FORCING a relink, not by comparing timestamps: a
+# stale binary whose mtime is NEWER than its inputs (one left behind by a
+# sibling investigation, or a hand-made placeholder) survives any mtime check,
+# while a MISSING output is always relinked. The relink is cheap (measured
+# 0.43 s with mold on this box) and deterministic (the same sources give the
+# same bytes, so the results cache's bezelc_sha256 key does not move).
+ensure_fresh_bezelc() {  # $1 = the bezelc path (default $BUILD_DIR/bezelc)
+  local bezelc="${1:-$BUILD_DIR/bezelc}"
+  if [ "$SHARED_MODE" = 1 ]; then
+    # --use-shared: the published build is READ-ONLY and was built from REF,
+    # which this script refuses to run against when the tree differs from
+    # REF — so its bezelc IS the one REF produces. Verify only; never touch.
+    build_target bezelc "$bezelc"
+    return 0
+  fi
+  echo "== agent_check: refreshing build/bezelc (a gtest may shell out to it — #2336) =="
+  rm -f "$bezelc"
+  build_target bezelc "$bezelc"
+}
+
 # Build the test suite (all areas, or just --area's) with the same stale-binary
 # guard the single-binary version had: EVERY binary we are about to run is
 # removed first, so a failed/partial build can never leave an old one behind to
@@ -283,6 +315,9 @@ build_tests() {
     fi
   fi
   build_target "$target" ""
+  # #2336: the area's tests may shell out to build/bezelc, so it must be the
+  # binary THIS source tree produces before any test runs.
+  ensure_fresh_bezelc
   [ -r "$MANIFEST" ] || die "build succeeded but the test-binary manifest is missing ($MANIFEST)"
   if [ -n "$AREA" ] && [ -z "$(test_binaries)" ]; then
     die "unknown --area '$AREA'; known areas: $(test_groups)"
@@ -511,7 +546,9 @@ if [ "${1:-}" = "--probe" ]; then
   base="$(basename "${file%.bzl}")"
   BEZELC="$BUILD_DIR/bezelc"
   offer_shared
-  build_target bezelc "$BEZELC"
+  # #2336: a probe compiles with bezelc, so it must not measure a STALE
+  # compiler either — same guarantee as the gtest phase.
+  ensure_fresh_bezelc "$BEZELC"
   if [ "$asan" = 1 ]; then
     out="$SCRATCH/${base}.asan.out"
     echo "== agent_check: probe --asan $file (output -> $out) =="
