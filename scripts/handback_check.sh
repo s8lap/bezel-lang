@@ -37,7 +37,10 @@
 # review (the worktree that has the branch checked out). It is the mechanical
 # half of review-contract check 12. It costs minutes, not seconds: MEASURED
 # 145-240 s for the sweep alone on a loaded box (its own header says ~70 s).
-# No build, no checkout, no file written.
+# No build, no checkout, and NOTHING WRITTEN IN THE TREE UNDER REVIEW: the
+# sweep's own checkers may write scratch OUTSIDE it (a checker's own
+# tempfile -- check_internal_residual compiles the corpus into one), which is
+# the sweep's pre-existing behaviour and not this row's (rev-n29's note N6).
 #
 # --grant globs are bash patterns matched against repo-relative paths, where
 # `*` also matches `/` (so `src/sema/*` covers subdirectories).

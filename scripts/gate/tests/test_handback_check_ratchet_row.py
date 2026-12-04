@@ -218,6 +218,24 @@ class HandbackCheckRatchetRowTest(unittest.TestCase):
         self.assertTrue(row.startswith("WARN"), row)
         self.assertIn("could not be swept", row)
 
+    def test_a_branch_checked_out_nowhere_cannot_measure(self):
+        # The branch exists but NO worktree has it checked out: there is no
+        # tree under review at all, which is a state of its own, not a green.
+        # (The pre-existing test_no_worktree_cannot_measure actually trips the
+        # NEXT guard -- the repo root is itself a worktree, so the row finds
+        # it and complains that the sweep script is not there -- so this arm
+        # of the row had no test at all: rev-n29's note N2.)
+        self.repo.git("switch", "-q", "-c", "lane")
+        self._write("src/sema/a.cpp", "int a;\n")
+        self.repo.commit("fix #10295: the handback check runs the ratchet sweep\n\n"
+                         + WANT, ["src/sema/a.cpp"])
+        self.repo.git("switch", "-q", "main")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("WARN"), row)
+        self.assertIn("no worktree has lane checked out", row)
+
     def test_dirty_worktree_cannot_measure(self):
         # A worktree with uncommitted changes is a DIFFERENT tree; measuring
         # it would be the wrong-tree measurement (runbook, Gate protocol 4).
