@@ -1,8 +1,8 @@
 """Tests for scripts/build_jobserver.py (the machine-wide build token pool).
 
 Pin groups:
-  1. rewrite-args — every -j/--parallel spelling is stripped (an explicit -jN
-     makes GNU make ignore the inherited pool), nothing else is touched.
+  1. parallel-request — the caller's -j/--parallel spelling is DETECTED (and
+     kept: it must reach the build tool), not stripped.
   2. The cap — two real `make` processes joined to a 2-token pool never run
      more than 2 + 2 (implicit) jobs at once, and both finish.
   3. Self-repair — a token lost outside make is restored once the pool is idle;
@@ -49,34 +49,53 @@ def _wait_for(pred, timeout=10.0):
     return pred()
 
 
-class RewriteArgsTest(unittest.TestCase):
-    def test_strips_every_parallel_spelling(self):
+class ParallelRequestTest(unittest.TestCase):
+    """The caller's parallelism request is DETECTED, not stripped.
+
+    `dev_heavy.sh` used to rewrite the caller's argv through a stripper, so
+    `JOBS=4` never reached the build tool: the build ran at the jobserver
+    pool's width instead. The request is now detected and kept, and this
+    class pins the detection (every spelling the build tools accept) and the
+    CLI that reports it.
+    """
+
+    def test_finds_every_parallel_spelling(self):
         self.assertEqual(
-            bj.rewrite_args(["cmake", "--build", "b", "-j16", "--target", "t"]),
-            ["cmake", "--build", "b", "--target", "t"])
-        self.assertEqual(bj.rewrite_args(["cmake", "--build", "b", "-j", "8"]),
-                         ["cmake", "--build", "b"])
-        self.assertEqual(bj.rewrite_args(["cmake", "--build", "b", "--parallel", "4"]),
-                         ["cmake", "--build", "b"])
-        self.assertEqual(bj.rewrite_args(["cmake", "--build", "b", "--parallel=4"]),
-                         ["cmake", "--build", "b"])
-        self.assertEqual(bj.rewrite_args(["make", "--jobs=3", "all"]), ["make", "all"])
-        self.assertEqual(bj.rewrite_args(["cmake", "--build", "b", "--", "-j12"]),
-                         ["cmake", "--build", "b", "--"])
+            bj.parallel_request(["cmake", "--build", "b", "-j16", "--target", "t"]),
+            "16")
+        self.assertEqual(bj.parallel_request(["cmake", "--build", "b", "-j", "8"]), "8")
+        self.assertEqual(bj.parallel_request(["cmake", "--build", "b", "--parallel", "4"]), "4")
+        self.assertEqual(bj.parallel_request(["cmake", "--build", "b", "--parallel=4"]), "4")
+        self.assertEqual(bj.parallel_request(["make", "--jobs=3", "all"]), "3")
+        self.assertEqual(bj.parallel_request(["make", "--jobs", "3", "all"]), "3")
+        # After `--` the flag belongs to the build tool, and is still the request.
+        self.assertEqual(bj.parallel_request(["cmake", "--build", "b", "--", "-j12"]), "12")
 
-    def test_bare_j_does_not_eat_a_non_numeric_next_arg(self):
-        self.assertEqual(bj.rewrite_args(["make", "-j", "all"]), ["make", "all"])
+    def test_bare_j_is_not_a_cap(self):
+        # `-j` with no number asks for UNLIMITED parallelism: the pool sets the width.
+        self.assertEqual(bj.parallel_request(["make", "-j", "all"]), "")
+        self.assertEqual(bj.parallel_request(["make", "-j"]), "")
 
-    def test_leaves_other_arguments_alone(self):
-        args = ["cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
-                "--target", "bezel_tests_sema", "-jobs-like-name"]
-        self.assertEqual(bj.rewrite_args(args), args)
+    def test_no_request_is_no_request(self):
+        self.assertEqual(
+            bj.parallel_request(["cmake", "-S", ".", "-B", "build",
+                                 "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+                                 "--target", "bezel_tests_sema", "-jobs-like-name"]),
+            "")
 
-    def test_cli_is_nul_separated(self):
-        out = subprocess.run([sys.executable, SCRIPT, "rewrite-args", "--",
+    def test_the_last_spelling_wins(self):
+        # How GNU make and cmake resolve a repeated flag.
+        self.assertEqual(bj.parallel_request(["make", "-j4", "-j8"]), "8")
+
+    def test_cli_prints_the_request(self):
+        out = subprocess.run([sys.executable, SCRIPT, "parallel-request", "--",
                               "cmake", "--build", "a b", "-j16"],
                              capture_output=True, check=True).stdout
-        self.assertEqual(out.split(b"\0")[:-1], [b"cmake", b"--build", b"a b"])
+        self.assertEqual(out, b"16")
+        out = subprocess.run([sys.executable, SCRIPT, "parallel-request", "--",
+                              "cmake", "--build", "a b"],
+                             capture_output=True, check=True).stdout
+        self.assertEqual(out, b"")
 
 
 class DaemonTestBase(unittest.TestCase):
@@ -123,6 +142,48 @@ class CapTest(DaemonTestBase):
         self.assertEqual(sum(1 for _, d in events if d == 1), 16)
         self.assertLessEqual(peak, self.TOKENS + 2)
         self.assertGreaterEqual(peak, 2, "the pool never ran jobs in parallel")
+        # Every token came home.
+        self.assertTrue(_wait_for(lambda: _avail(self.dir) == self.TOKENS))
+
+    def test_an_explicit_cap_is_still_pool_bounded(self):
+        """`-j4` on the command line must not uncap the BOX.
+
+        An explicit -jN makes the build tool start a PRIVATE pool, so it stops
+        being a participant in this one; the shared pool then bounds the box
+        through scripts/build_token.sh, the launcher that sits in every
+        generated compile and link command (CMakeLists.txt). Measured
+        2026-12-04: three concurrent `make -j4` builds against a 6-token pool
+        ran at most 6 compiles at once, and each build's own cap held at 4.
+        """
+        log = os.path.join(self.dir, "capped.log")
+        mk = os.path.join(self.dir, "Makefile.capped")
+        launcher = os.path.abspath(os.path.join(HERE, "..", "..", "build_token.sh"))
+        self.assertTrue(os.access(launcher, os.X_OK), launcher)
+        with open(mk, "w") as f:
+            f.write("all: " + " ".join(f"t{i}" for i in range(8)) + "\n"
+                    "t%:\n"
+                    f"\t@{launcher} bash -c 'echo \"+ $$(date +%s.%N)\" >> \"{log}\"; "
+                    f"sleep 0.4; echo \"- $$(date +%s.%N)\" >> \"{log}\"'\n")
+        env = dict(os.environ,
+                   MAKEFLAGS=f"-j --jobserver-auth=fifo:{self.dir}/fifo",
+                   BEZEL_JOBSERVER_DIR=self.dir)
+        ps = [subprocess.Popen(["make", "-s", "-j4", "-f", mk], env=env, cwd=self.dir)
+              for _ in range(2)]
+        for p in ps:
+            self.assertEqual(p.wait(timeout=180), 0)
+        with open(log) as f:
+            events = sorted((float(t), 1 if s == "+" else -1)
+                            for s, t in (line.split() for line in f))
+        running = peak = 0
+        for _, delta in events:
+            running += delta
+            peak = max(peak, running)
+        self.assertEqual(sum(1 for _, d in events if d == 1), 16)
+        self.assertLessEqual(
+            peak, self.TOKENS,
+            "an explicit -jN uncapped the box: the shared pool must still bound "
+            "the number of RUNNING compiles")
+        self.assertGreaterEqual(peak, 1, "no compile ran at all")
         # Every token came home.
         self.assertTrue(_wait_for(lambda: _avail(self.dir) == self.TOKENS))
 

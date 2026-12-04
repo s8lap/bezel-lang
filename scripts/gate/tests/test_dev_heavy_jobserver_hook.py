@@ -2,15 +2,16 @@
 jobserver (scripts/build_jobserver.py, introduced #... "Add an opt-in
 machine-wide build jobserver for lane builds", refined "jobserver: address
 non-author review notes"). scripts/gate/tests/test_build_jobserver.py already
-covers build_jobserver.py itself (rewrite-args, the token pool, self-repair,
+covers build_jobserver.py itself (parallel-request, the token pool, self-repair,
 liveness); this module covers the two OTHER scripts the jobserver design
 depends on, neither of which had a test:
 
-  1. scripts/dev_heavy.sh's jobserver hook must strip -j/--parallel and
-     export MAKEFLAGS with the live daemon's fifo ONLY when ALL of: a live
-     daemon exists, BEZEL_JOBSERVER isn't "off", MAKEFLAGS isn't already set,
-     and the command is one of cmake/make/gmake/ninja — and must leave
-     argv/env untouched in every other case.        -> DevHeavyJobserverHookTest
+  1. scripts/dev_heavy.sh's jobserver hook must KEEP the caller's parallelism
+     request (-j/--parallel) so it reaches the build tool, and export MAKEFLAGS
+     with the live daemon's fifo ONLY when ALL of: a live daemon exists,
+     BEZEL_JOBSERVER isn't "off", MAKEFLAGS isn't already set, and the command
+     is one of cmake/make/gmake/ninja — and must leave argv/env untouched in
+     every other case.                            -> DevHeavyJobserverHookTest
   2. scripts/gate.sh must export BEZEL_JOBSERVER=off before its first heavy
      build: a gate build runs with zero other builders (CLAUDE.md,
      "Concurrency discipline") and must not depend on a daemon's health.
@@ -75,7 +76,7 @@ class DevHeavyJobserverHookTest(unittest.TestCase):
     """dev_heavy.sh build <cmd> …: the jobserver rewrite must fire in exactly
     one configuration and leave argv/env untouched in every other one. One
     shared daemon for the whole class — the hook only ever reads it (`alive`,
-    `rewrite-args`), never mutates its token pool, since BEZEL_DEV_HEAVY_DRY_RUN
+    `parallel-request`), never mutates its token pool, since BEZEL_DEV_HEAVY_DRY_RUN
     exits before any real build would take or return a token."""
 
     @classmethod
@@ -98,9 +99,9 @@ class DevHeavyJobserverHookTest(unittest.TestCase):
             cls.daemon.kill()
         shutil.rmtree(cls.daemon_dir, ignore_errors=True)
 
-    def _run(self, argv, env_extra=None, daemon_dir=None):
+    def _run_raw(self, argv, env_extra=None, daemon_dir=None):
         """Run `dev_heavy.sh build <argv...>` for real, in dry-run mode, and
-        return (final_argv, MAKEFLAGS) as reported by the seam."""
+        return the CompletedProcess (so a row can read stderr too)."""
         env = dict(os.environ)
         env["BEZEL_DEV_HEAVY_DRY_RUN"] = "1"
         env["BEZEL_ALLOW_TMPFS_CCACHE"] = "1"  # unrelated guard, not under test
@@ -115,6 +116,12 @@ class DevHeavyJobserverHookTest(unittest.TestCase):
             r.returncode, 0,
             "dev_heavy.sh build %r: rc=%s\nstdout:\n%s\nstderr:\n%s"
             % (argv, r.returncode, r.stdout, r.stderr))
+        return r
+
+    def _run(self, argv, env_extra=None, daemon_dir=None):
+        """Run `dev_heavy.sh build <argv...>` for real, in dry-run mode, and
+        return (final_argv, MAKEFLAGS) as reported by the seam."""
+        r = self._run_raw(argv, env_extra, daemon_dir)
         lines = r.stdout.splitlines()
         argv_line = next((l for l in lines if l.startswith("DRY_RUN argv:")), None)
         mf_line = next((l for l in lines if l.startswith("DRY_RUN MAKEFLAGS=")), None)
@@ -124,11 +131,44 @@ class DevHeavyJobserverHookTest(unittest.TestCase):
         makeflags = mf_line.split("DRY_RUN MAKEFLAGS=", 1)[1]
         return final_argv, makeflags
 
-    def test_live_daemon_strips_dash_j_and_exports_makeflags(self):
+    def test_live_daemon_keeps_dash_j_and_exports_makeflags(self):
+        """The caller's cap must REACH the build tool.
+
+        It used to be stripped here, so `JOBS=4` was a no-op and the build
+        ran at the pool's width (20 measured). The pool still bounds the box
+        (see test_build_jobserver.CapTest.
+        test_an_explicit_cap_is_still_pool_bounded), so the request is kept.
+        """
         argv, makeflags = self._run(["make", "-j16", "-f", "Makefile", "all"])
-        self.assertEqual(argv, ["make", "-f", "Makefile", "all"],
-                         "-j16 must be stripped when the build joins the shared pool "
-                         "(an explicit -jN makes GNU make ignore an inherited pool)")
+        self.assertEqual(argv, ["make", "-j16", "-f", "Makefile", "all"],
+                         "-j16 must reach the build tool: a lane that asks for a "
+                         "cap must not silently get the pool's width")
+        self.assertEqual(makeflags,
+                         "-j --jobserver-auth=fifo:%s/fifo" % self.daemon_dir)
+
+    def test_every_parallel_spelling_reaches_the_build_tool(self):
+        """Every spelling the build tools accept survives to the argv."""
+        for spelling in (["-j4"], ["-j", "4"], ["--parallel", "4"],
+                         ["--parallel=4"], ["--jobs", "4"], ["--jobs=4"]):
+            argv, _ = self._run(["cmake", "--build", "build"] + spelling +
+                                ["--target", "bezelc"])
+            self.assertEqual(argv,
+                             ["cmake", "--build", "build"] + spelling +
+                             ["--target", "bezelc"],
+                             "%r must reach the build tool" % (spelling,))
+
+    def test_the_kept_cap_is_reported_and_never_silent(self):
+        """A lane must be able to see what parallelism its build got."""
+        argv, makeflags = self._run(["cmake", "--build", "build", "-j4",
+                                     "--target", "bezelc"])
+        self.assertIn("-j4", argv)
+        r = self._run_raw(["cmake", "--build", "build", "-j4", "--target", "bezelc"])
+        self.assertIn("caller asked for 4", r.stderr + r.stdout,
+                      "the kept cap must be reported, not dropped silently")
+
+    def test_no_cap_leaves_the_pool_in_charge(self):
+        argv, makeflags = self._run(["cmake", "--build", "build", "--target", "bezelc"])
+        self.assertEqual(argv, ["cmake", "--build", "build", "--target", "bezelc"])
         self.assertEqual(makeflags,
                          "-j --jobserver-auth=fifo:%s/fifo" % self.daemon_dir)
 
@@ -159,7 +199,7 @@ class DevHeavyJobserverHookTest(unittest.TestCase):
     def test_cmake_gmake_ninja_are_also_recognized(self):
         """The hook keys on basename($1), not a hardcoded 'make'."""
         argv, makeflags = self._run(["cmake", "--build", "build", "-j16", "--target", "t"])
-        self.assertEqual(argv, ["cmake", "--build", "build", "--target", "t"])
+        self.assertEqual(argv, ["cmake", "--build", "build", "-j16", "--target", "t"])
         self.assertNotEqual(makeflags, "<unset>")
 
 

@@ -136,23 +136,43 @@ esac
 # build joins its shared token pool instead of starting a private -jN one: every
 # build keeps one implicit job (no build starves, a one-TU relink never queues
 # behind a cold build) and takes extra jobs from N shared tokens, so the whole
-# box runs <= N + #builds compiles. -j/--parallel are stripped because an
-# explicit -jN makes GNU make ignore an inherited pool. Opt out per call with
-# BEZEL_JOBSERVER=off (gate.sh does: a gate runs with zero other builders, and
-# its build must not depend on a daemon). With no live daemon nothing changes.
+# box runs <= N + #builds compiles. Opt out per call with BEZEL_JOBSERVER=off
+# (gate.sh does: a gate runs with zero other builders, and its build must not
+# depend on a daemon). With no live daemon nothing changes.
 # Not routed: `cmake --build --preset …` (cmake adds the preset's jobs itself,
 # after this rewrite) and a caller that already set MAKEFLAGS.
+#
+# The caller's OWN parallelism request is KEPT and reaches the build tool: `-j 4`
+# must mean four compiles, not the pool's width. It used to be stripped here,
+# which made `JOBS=4` a no-op: a build ran at the pool's parallelism (20
+# measured) and a cold build could be OOM-killed by the 8G producer cage.
+# Dropping it is also unnecessary for the box's safety: an explicit -jN makes
+# the build tool start a PRIVATE pool, so it stops being a jobserver
+# participant, and then every compile takes one SHARED token in
+# scripts/build_token.sh — the launcher that is in every generated compile and
+# link command (CMakeLists.txt). Measured 2026-12-04: three concurrent
+# `make -j4` builds against a 6-token pool ran at most 6 compiles at once, and
+# each build's own cap held at 4. The pool is the ceiling; the caller's number
+# is the request. Which one is binding is printed, so the cap is never lost
+# silently.
 if [ "$kind" = build ] && [ "${BEZEL_JOBSERVER:-on}" != off ] \
    && [ -z "${MAKEFLAGS:-}" ] \
    && case "$(basename "$1")" in cmake|make|gmake|ninja|ninja-build) true;; *) false;; esac; then
   _js="$(dirname "$0")/build_jobserver.py"
   _jsdir="${BEZEL_JOBSERVER_DIR:-/var/tmp/bezel-scratch/jobserver}"
   if [ -f "$_js" ] && python3 "$_js" alive --dir "$_jsdir" 2>/dev/null; then
-    mapfile -d '' _args < <(python3 "$_js" rewrite-args -- "$@")
-    if [ "${#_args[@]}" -gt 0 ]; then
-      set -- "${_args[@]}"
-      export MAKEFLAGS="-j --jobserver-auth=fifo:$_jsdir/fifo"
-      unset CMAKE_BUILD_PARALLEL_LEVEL
+    export MAKEFLAGS="-j --jobserver-auth=fifo:$_jsdir/fifo"
+    # A caller-set CMAKE_BUILD_PARALLEL_LEVEL is a parallelism request too, and
+    # cmake passes it on to the build tool; it is kept, not dropped.
+    _cap="$(python3 "$_js" parallel-request -- "$@" 2>/dev/null)"
+    if [ -z "$_cap" ] && [ -n "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ]; then
+      _cap="$CMAKE_BUILD_PARALLEL_LEVEL"
+    fi
+    _pool="$(cat "$_jsdir/tokens" 2>/dev/null || echo '?')"
+    if [ -n "$_cap" ]; then
+      echo "dev_heavy: build parallelism: caller asked for $_cap (kept); the jobserver pool ($_pool tokens) still bounds the box" >&2
+    else
+      echo "dev_heavy: build parallelism: no caller cap; the jobserver pool ($_pool tokens) sets the width" >&2
     fi
   fi
 fi

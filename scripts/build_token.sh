@@ -27,7 +27,13 @@
 #      implicit slot) itself. Both checks are needed. Probed with make 4.4.1
 #      and ninja 1.13.1: with an explicit -j/-jN on its command line, make
 #      drops the inherited auth and never opens the FIFO. ninja does not open it
-#      either, but still exports the inherited MAKEFLAGS to its jobs.
+#      either, but still exports the inherited MAKEFLAGS to its jobs. Such a
+#      make starts a PRIVATE pool and exports ITS auth in MAKEFLAGS, which the
+#      "that FIFO" check rejects too — so a build with an explicit -jN (the
+#      normal lane shape since 2026-12-04) takes one SHARED token per job here.
+#      That is what keeps the BOX bounded for a capped build: measured, six
+#      concurrent `make -j4` builds against a 20-token pool ran at most 20
+#      compiles at once, each build at its own 4.
 #   3. A launcher-aware daemon is live -> take one token from its FIFO
 #      (blocking), run the job, put the token back. An unbounded `make -j`
 #      then queues here instead of running hundreds of compilers.

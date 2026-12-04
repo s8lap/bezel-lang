@@ -17,9 +17,16 @@ incremental build is never queued behind a cold one) and takes extra slots from
 a shared FIFO of N tokens. Total concurrent jobs <= N + (number of builds).
 
 GNU make >= 4.4 joins an existing FIFO jobserver through
-`MAKEFLAGS="-j --jobserver-auth=fifo:PATH"` (an explicit -jN on the command
-line makes it start a private pool instead, which is why `dev_heavy.sh` strips
--j when it routes a build here). Ninja >= 1.13 honours the same variable.
+`MAKEFLAGS="-j --jobserver-auth=fifo:PATH"`. Ninja >= 1.13 honours the same
+variable. An explicit -jN on the command line makes the build tool start a
+PRIVATE pool instead of joining this one, so the shared pool no longer sets
+that build's WIDTH -- but the shared pool still bounds the BOX: every compile
+and link goes through scripts/build_token.sh, which takes one shared token per
+job whenever the enclosing build tool is not itself a jobserver participant.
+So a caller's -jN is KEPT (it must reach the build tool: -j 4 means four
+compiles, not the pool's width), and the pool keeps governing the box.
+Measured 2026-12-04: three concurrent `make -j4` builds against a 6-token
+pool ran at most 6 compiles at once, and one build's own cap held at 4.
 
 THE ACCOUNTING (r38-i1-jobserver, 2026-11-03).  Two properties the FIFO needs
 that plain `mkfifo` does not give:
@@ -86,7 +93,8 @@ Subcommands:
   serve [--tokens N] [--dir D] [--interval S] [--confirm K]
   status [--dir D]            one line: pool state, holder census, daemon pid
   alive  [--dir D]            exit 0 iff a live daemon serves D (dev_heavy uses it)
-  rewrite-args -- ARGS...     print ARGS minus -j/--parallel forms, NUL-separated
+  parallel-request -- ARGS... print the caller's requested parallelism, or
+                             nothing when it asked for none
 
 State lives in D (default /var/tmp/bezel-scratch/jobserver): `fifo`, `pid`,
 `tokens`, `features`, and `samples.tsv` (one audit row per interval, for
@@ -585,22 +593,31 @@ def status(d: str) -> int:
     return 0
 
 
-def rewrite_args(args: list[str]) -> list[str]:
-    """Drop every -j/--parallel form (cmake's and make's) so the build joins the
-    shared pool instead of creating a private one. A value is consumed only when
-    the next argument is purely numeric."""
-    out: list[str] = []
+def parallel_request(args: list[str]) -> str:
+    """The parallelism the caller asked for, as a number, or "" for none.
+
+    Every spelling the build tools accept: `-j N`, `-jN`, `--jobs N`,
+    `--jobs=N`, `--parallel N`, `--parallel=N`. The LAST spelling wins, which
+    is how GNU make and cmake resolve a repeated flag. A bare `-j` (no
+    number) asks for UNLIMITED parallelism, so it is not a cap: it reports ""
+    and the jobserver pool sets the width instead.
+    """
+    out = ""
     i = 0
     while i < len(args):
         a = args[i]
+        val = ""
         if a in ("-j", "--jobs", "--parallel"):
             if i + 1 < len(args) and args[i + 1].isdigit():
+                val = args[i + 1]
                 i += 1
-        elif (a.startswith("-j") and a[2:].isdigit()) or \
-                a.startswith("--jobs=") or a.startswith("--parallel="):
-            pass
-        else:
-            out.append(a)
+        elif a.startswith("-j") and a[2:].isdigit():
+            val = a[2:]
+        elif a.startswith("--jobs=") or a.startswith("--parallel="):
+            tail = a.partition("=")[2]
+            val = tail if tail.isdigit() else ""
+        if val:
+            out = val
         i += 1
     return out
 
@@ -616,7 +633,7 @@ def main(argv: list[str]) -> int:
     for name in ("status", "alive"):
         x = sub.add_parser(name)
         x.add_argument("--dir", default=DEFAULT_DIR)
-    r = sub.add_parser("rewrite-args")
+    r = sub.add_parser("parallel-request")
     r.add_argument("args", nargs=argparse.REMAINDER)
     ns = ap.parse_args(argv)
     if ns.cmd == "serve":
@@ -628,7 +645,7 @@ def main(argv: list[str]) -> int:
     if ns.cmd == "alive":
         return 0 if alive(ns.dir) else 1
     args = ns.args[1:] if ns.args[:1] == ["--"] else ns.args
-    sys.stdout.write("".join(a + "\0" for a in rewrite_args(args)))
+    sys.stdout.write(parallel_request(args))
     return 0
 
 

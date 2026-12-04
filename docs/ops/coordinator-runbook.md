@@ -157,9 +157,16 @@ put 100+ clang on 18 cores in R20 (134 measured). The optional fix is the
 machine-wide build jobserver: `scripts/jobserver_ctl.sh start` (a systemd
 --user service, default 20 tokens; `status`, `stop`). While it runs, every
 `dev_heavy.sh build cmake|make|gmake|ninja …` joins one shared GNU-make token
-pool (its `-j` is stripped); two exceptions do NOT join: `cmake --build
+pool; two exceptions do NOT join: `cmake --build
 --preset …` (cmake adds the preset's `jobs` itself) and a caller whose
-`MAKEFLAGS` is already set. Each build keeps one implicit job, so none starves and a
+`MAKEFLAGS` is already set. A caller's OWN `-j N` is KEPT and reaches the build
+tool — `-j 4` means four compiles, not the pool's width (it used to be
+stripped, which made `JOBS=4` a no-op: measured 2026-12-04, the base ran a
+`-j4` build 12 compiles wide and the fixed script runs it 4 wide). The pool
+still bounds the BOX: a build with an explicit `-jN` is not a pool participant
+(it runs a private pool), so every compile takes a shared token in the launcher
+(below) and the box-wide count stays at the pool's size. The build prints the
+width it got, so a cap is never lost silently. Each build keeps one implicit job, so none starves and a
 one-TU relink never queues behind a cold build. With no daemon, `dev_heavy.sh`
 joins nothing and the compiles fall back to the launcher's slots (below);
 `gate.sh` always opts out (`BEZEL_JOBSERVER=off`). ⚠ It is
@@ -170,7 +177,10 @@ own "wait until fewer than K builds" gate on top: a hand-rolled gate that other
 lanes ignore starved one lane for 70 min in R20.
 **The cap is `N + #builds`, not `N`** (r38-i1-jobserver): every joined build
 keeps ONE implicit job slot — the slot its first job runs in, without taking
-a token — so the box can run 20 tokens PLUS one job per joined build. That is
+a token — so the box can run 20 tokens PLUS one job per joined build. A build
+that carries an explicit `-jN` is NOT a pool participant (it runs a private
+pool of its own), so it takes one shared token per compile and adds NO implicit
+slot: for those builds the box-wide cap is `N` itself. That is
 why a one-TU relink never queues behind a cold build, and it is why the
 coordinator caps COLD builds at TWO: two cold builds plus 20 tokens is already
 22 concurrent compiles, and every extra cold build adds another implicit slot
