@@ -322,10 +322,10 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
 // #10269 — pre-existing, independent of #10232 (it reproduces with #10232's
 // rule reverted), and still open; the third field `c` keeps this row off that
 // path. `c` is assigned by the constructor (`this.c := b;`) so §7.9's
-// must-initialize rule holds: a field of bare type `T` under an unconstrained
-// parameter is not established defaultable (§14.1, §17.11), and §7.9's screen
-// does not reach such a field today (#10182), so an unassigned `c` would
-// compile now and be rejected once #10182 is fixed.
+// must-initialize rule holds: §7.10 says a field of bare type `T` under an
+// unconstrained parameter is not established defaultable (§17.11 defines
+// "defaultable"), and §7.9's screen does not reach such a field today (#10182),
+// so an unassigned `c` would compile now and be rejected once #10182 is fixed.
 BEZEL_TEST(xmod_generic_record_static_operator_3159,
            imported_generic_record_operator_record_return_spec_25_14_1) {
     auto dir = wtDir3159();
