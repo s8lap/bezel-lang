@@ -3,7 +3,7 @@
 // Ported from tests/sema/send_600_channel_rules_test.cpp
 //   (BEZEL_TEST send_600_channel_rules, owned_task_as_channel_element_rejected_30_14_stdlib).
 //
-// §30.14 stdlib table: OwningTask<T> is domain-local → not sendable.
+// stdlib §1 *Sendability statements*: OwningTask<T> is domain-local → not sendable.
 
 module M; sealed class Result public Val: int := 0; destructor end destructor; end Result; class C public static method Test() using var ch := new Channel<OwningTask<Result>>(); end Test; end C;
 

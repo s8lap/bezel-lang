@@ -3,7 +3,7 @@
 // Ported from tests/sema/send_600_channel_rules_test.cpp
 //   (BEZEL_TEST send_600_channel_rules, array_class_element_as_channel_element_rejected_30_14).
 //
-// §30.14 stdlib table: Array<SomeClass> carries borrows → not sendable.
+// stdlib §1 *Sendability statements*: Array<SomeClass> carries borrows → not sendable.
 
 module M; sealed class Item public Val: int := 0; destructor end destructor; end Item; class C public static method Test() using var ch := new Channel<Array<Item>>(); end Test; end C;
 
