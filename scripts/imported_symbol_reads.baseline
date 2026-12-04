@@ -44,7 +44,7 @@
 3    src/codegen/LlvmBackend_IndexerParams.hpp
 3    src/codegen/LlvmBackend_Layout.cpp
 8    src/codegen/LlvmBackend_Serialization.cpp
-23   src/codegen/LlvmBackend_Setup.cpp
+24   src/codegen/LlvmBackend_Setup.cpp
 5    src/codegen/LlvmBackend_Stmts.cpp
 22   src/codegen/LlvmBackend_impl.hpp
 1    src/common/OwnershipFacts.cpp
