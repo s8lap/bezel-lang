@@ -28,9 +28,10 @@
 //
 // THE FIX (`LlvmBackend_Setup.cpp`, the walker's two new arms). §28.11's
 // element slot policy puts a runtime-managed reference in a borrowing
-// collection's slot in the SHARED-reference row: "the collection co-owns a
-// reference of its own and the source holder keeps its own +1" — the store
-// TAKES a reference of its own and the source keeps its own. So the store is a
+// collection's slot in the SHARED-reference row: its store "stores the
+// reference", so the collection co-owns a reference of its own and the source
+// holder keeps its own +1 — the store TAKES a reference of its own and the
+// source keeps its own. So the store is a
 // CALL-BOUNDED BORROW of the source's reference, not an escape of it, and the
 // source's scope-end release must fire. This is #8278's fact for a `string`
 // value slot's indexer-set; these arms are the RECORD-value twin (the call
