@@ -203,6 +203,35 @@ canon() { realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"; }
 # so a path containing regex metacharacters is safe.
 in_tree() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }
 
+# ── find's EXIT STATUS is evidence ─────────────────────────────────────────
+# A `find` that cannot do its job prints NOTHING and exits NON-ZERO: an
+# unreadable subdirectory, a path that does not exist, a window its date
+# parser rejects. Its OUTPUT alone cannot tell that apart from "nothing
+# matched", and the difference decides whether a directory is DELETED. Reading
+# the empty output as "nothing fresh" is a FAIL-OPEN: the reaper deletes what
+# it can read, leaves the directory half-deleted, and reports it as reaped.
+# Measured 2026-12-04: a kept shard-log run whose only fresh log sat in a
+# mode-000 subdirectory was reaped — the readable logs of that kept run were
+# deleted, the fresh one survived only because `rm` could not read it either,
+# and the summary said "shard-logs reaped=1 kept=0".
+#
+# num_ok above refuses a window find cannot PARSE; this refuses to read a
+# probe that FAILED. The two are different failures and both are failures.
+#
+# find_probe <find-args…> classifies a probe:
+#   0  something MATCHED (the output is non-empty)
+#   1  the probe ran and NOTHING matched
+#   2  THE PROBE FAILED (find exited non-zero) — the caller must NOT read this
+#      as "nothing matched". A failed probe is never "nothing": the caller
+#      keeps the path and says why.
+find_probe() {
+  local out rc
+  out="$(find "$@" 2>/dev/null)"; rc=$?
+  if [ "$rc" != 0 ]; then return 2; fi
+  if [ -n "$out" ]; then return 0; fi
+  return 1
+}
+
 # One pass over /proc for every live process's cwd, and for every live
 # executable. Used by the worktree reaper and by the shard-log reaper to spot a
 # tree a process is actually using. Scanned once and cached: both scopes need
@@ -410,10 +439,24 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ]; then
     #     activity. Conservative by design — a finished worktree is merely
     #     reaped one cycle later. Override with BEZEL_GC_WT_IDLE_MIN=0. An
     #     ACTIVE worktree is not touched at all — --idle-builds included.
-    if [ "$idle_min" != 0 ] &&
-       [ -n "$(find "$(git -C "$wt" rev-parse --git-dir 2>/dev/null || echo /nonexistent)/index" \
-                    -newermt "-${idle_min} minutes" 2>/dev/null)" ]; then
-      N_ACTIVE=$((N_ACTIVE+1)); echo "[gc] KEEP (active within ${idle_min}m): $wt"; continue
+    if [ "$idle_min" != 0 ]; then
+      _idx="$(git -C "$wt" rev-parse --git-dir 2>/dev/null || echo /nonexistent)/index"
+      # A worktree with NO index has nothing that can be fresh, so that is NOT
+      # a failed probe — treating it as one would keep the tree for ever. When
+      # the index IS there, find's exit status decides: a probe that could not
+      # be run must not be read as "no recent activity", because that is how an
+      # ACTIVE worktree gets reaped (measured 2026-12-04: a malformed window
+      # reaped a worktree whose index had just been touched).
+      _rc=1
+      if [ -e "$_idx" ]; then
+        _rc=0; find_probe "$_idx" -newermt "-${idle_min} minutes" || _rc=$?
+      fi
+      if [ "$_rc" = 2 ]; then
+        N_ACTIVE=$((N_ACTIVE+1)); echo "[gc] KEEP (the activity probe FAILED — refusing to guess): $wt"; continue
+      fi
+      if [ "$_rc" = 0 ]; then
+        N_ACTIVE=$((N_ACTIVE+1)); echo "[gc] KEEP (active within ${idle_min}m): $wt"; continue
+      fi
     fi
     br="$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null || echo DETACHED)"
     # ── KEPT: WIP, untracked files, unmerged ────────────────────────────────
@@ -533,7 +576,14 @@ EOF_WTS
       # (3) age floor — shortened when (1b) PROVED the owner is gone
       _floor="$LB_AGE_MIN"
       [ "$_proven_orphan" = 1 ] && _floor="$LB_ORPHAN_MIN"
-      if [ -n "$(find "$d" -maxdepth 0 -mmin "-$_floor" 2>/dev/null)" ]; then continue; fi
+      # find's exit status: rc 0 = the tree was touched within the floor (it
+      # printed the path — KEEP), rc 1 = it is older (reap), rc 2 = the probe
+      # FAILED. A failed probe is not an old tree: keep it and say why.
+      _rc=0; find_probe "$d" -maxdepth 0 -mmin "-$_floor" || _rc=$?
+      if [ "$_rc" = 2 ]; then
+        tag "KEEP (the age probe FAILED — refusing to guess): $d"; continue
+      fi
+      if [ "$_rc" = 0 ]; then continue; fi
       # (4) shaped like a build tree?
       if [ ! -e "$d/CMakeCache.txt" ]; then
         tag "KEEP (not a configured build tree — refusing to guess): $d"; continue
@@ -642,7 +692,19 @@ if [ "$DO_SL" = 1 ] && [ "$SL_OK" = 1 ]; then
         *) N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (not a kept shard-log dir — refusing to guess)"; continue ;;
       esac
       # (2) the retention window: the newest mtime of the dir and its contents.
-      if [ -n "$(find "$d" -newermt "-${SL_AGE_DAYS} days" -print -quit 2>/dev/null)" ]; then
+      #     find's EXIT STATUS is evidence: a probe that could not be run
+      #     prints nothing AND exits non-zero, which its output alone cannot
+      #     tell from "nothing fresh". An unreadable subdirectory is exactly
+      #     that shape, and reading it as "nothing fresh" reaps a kept run
+      #     whose only fresh evidence was in the part find was not allowed to
+      #     read: rm -rf deletes what it CAN read, the dir is left
+      #     half-deleted, and the summary says reaped=1 (measured 2026-12-04).
+      #     A failed probe is KEEP.
+      _rc=0; find_probe "$d" -newermt "-${SL_AGE_DAYS} days" -print -quit || _rc=$?
+      if [ "$_rc" = 2 ]; then
+        N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (the retention probe FAILED — refusing to guess)"; continue
+      fi
+      if [ "$_rc" = 0 ]; then
         N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (written within ${SL_AGE_DAYS}d)"; continue
       fi
       # (3) a live process inside it.

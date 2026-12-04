@@ -383,6 +383,63 @@ class GcShardLogsTest(_GcBase):
                               cwd=str(self.repo.root), env=env,
                               capture_output=True, text=True)
 
+    def make_run_with_unreadable_subdir(self, name):
+        """A kept run whose only FRESH evidence sits in a subdirectory the
+        reaper is not allowed to read (mode 000). The dir, the subdir and the
+        readable log are all OLD; only the log INSIDE the unreadable subdir is
+        fresh — so the retention probe cannot see it, and the probe FAILS.
+
+        Returns (dir, readable_log, fresh_log_inside_the_unreadable_subdir)."""
+        d = self.kept() / name
+        sub = d / "sub"
+        sub.mkdir(parents=True)
+        log = d / "shard.codegen.0.log"
+        log.write_text("[ RUN  ] a.b\n[ FAIL ] a.b (11 ms)\n")
+        fresh = sub / "shard.codegen.1.log"
+        fresh.write_text("[ RUN  ] a.b\n[ FAIL ] a.b (11 ms)\n")
+        _old(log, 20 * 24)
+        _old(d, 20 * 24)
+        _old(sub, 20 * 24)   # the SUBDIR is old too: only the log inside it is fresh
+        os.chmod(sub, 0o000)
+        return d, log, fresh
+
+    def test_an_unreadable_subdirectory_keeps_the_kept_run(self):
+        """fix #10285: `find`'s EXIT STATUS is evidence.
+
+        A `find` that cannot descend into a directory prints NOTHING and exits
+        NON-ZERO, which its output alone cannot tell from "nothing fresh". The
+        retention guard read the empty output as "nothing fresh" and REAPED a
+        kept run whose only fresh evidence was in the part it was not allowed
+        to read: rm -rf deleted the run's READABLE logs, left the dir
+        half-deleted, and the summary said "reaped=1 kept=0". A failed probe
+        is KEEP."""
+        if os.geteuid() == 0:
+            self.skipTest("root can read a mode-000 directory: this row needs an unreadable one")
+        d, log, fresh = self.make_run_with_unreadable_subdir("20260101-000000-rc1")
+        try:
+            r = self.gc_sl("--shard-logs", "--apply")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("shard-logs reaped=0", r.stdout)
+            self.assertIn("the retention probe FAILED", r.stdout)
+            self.assertTrue(d.exists(),
+                            "a kept run whose probe FAILED must not be reaped:\n" + r.stdout)
+            self.assertTrue(log.exists(),
+                            "the kept run's READABLE log must survive:\n" + r.stdout)
+        finally:
+            os.chmod(d / "sub", 0o755)
+        # the fresh log inside the unreadable subdir: whether it is THERE is
+        # exactly what the reaper could not establish, and it can only be
+        # checked once the directory is readable again.
+        self.assertTrue(fresh.exists(),
+                        "the fresh log inside the unreadable subdir must survive:\n" + r.stdout)
+        # and the CONTROL, in the same root: a genuinely old kept run is still
+        # reaped. The fix must not turn every stale dir into a keeper.
+        old = self.make_run("20260809-011922-rc1")
+        r = self.gc_sl("--shard-logs", "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(old.exists(),
+                         "a genuinely old kept run must still be reaped:\n" + r.stdout)
+
     def test_an_old_kept_run_is_reaped(self):
         """THE REGRESSION: the kept root grew without bound because nothing
         reaped it. A kept run nothing has written to for longer than the
