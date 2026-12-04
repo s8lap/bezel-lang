@@ -3104,7 +3104,7 @@ bool exprConsumesBinding(const ast::Expr* e, std::string_view name,
     if (auto* mt = dynamic_cast<const ast::MarkedTransferExpr*>(e))
         return mt->name == name;
     if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
-        // Explicit `x.Dispose()` (K3.10; the `x!.Dispose()` spelling too).
+        // Explicit `x.Dispose()` (K3.9; the `x!.Dispose()` spelling too).
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                 call->callee.get())) {
             if (ma->member == "Dispose" && isBindingIdent(ma->target.get(), name))

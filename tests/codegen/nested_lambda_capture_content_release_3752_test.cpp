@@ -31,7 +31,7 @@
 // flag-setting; in checked disposal mode (§28.2) any later use through any
 // alias faults deterministically as `DisposedAccessException`, and unchecked
 // mode is the same language with the check elided.  This is the runtime backstop
-// every trust admission names." — and the consume table's row K3.10 (explicit
+// every trust admission names." — and the consume table's row K3.9 (explicit
 // `Dispose()`) is marked **unfrozen** precisely because that flag is its safety
 // net.  §28.2 *Use after disposal; checked disposal mode* is the named mode.
 //

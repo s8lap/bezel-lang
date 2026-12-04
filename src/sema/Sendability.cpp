@@ -1,6 +1,6 @@
 // §30.14 / §3.6 (#600, #2050): the sendability derived-type property.
 //
-// Implements the §30.14 sendable-type table for use by both:
+// Implements the §30.14 sendable-type rules for use by both:
 //   - the call-site checks (Domain.Spawn args/result, `new Channel<T>()`,
 //     `new ChannelSender<T>()`) in ExprTypecheck_Calls.cpp /
 //     ExprTypecheck_Exprs.cpp, and
@@ -395,10 +395,11 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                    FrozenArrayElement::Eligible;
         }
 
-        // --- Stdlib-specific overrides (§30.14 stdlib table) ---
+        // --- Stdlib-specific overrides (stdlib §1 *Sendability statements*) ---
         std::string_view bname = builtinTypeName(rt);
         if (!bname.empty()) {
-            // §30.14 stdlib table: NOT sendable (domain-local or borrow-carrying).
+            // stdlib §1 *Sendability statements*: NOT sendable (domain-local
+            // or borrow-carrying).
             //   Task<T>, OwningTask<T>, Task (bare): domain-local.
             //   Weak<T>: v0.140 lifted Shared<T> handles but NOT Weak<T> — a
             //     Weak<T> across domains leaves TryUpgrade racing with the last
@@ -426,8 +427,9 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 bname == "CancellationTokenSource")
                 return false;
             // CancellationToken is a borrow-bearing record per §30.14
-            // ("CancellationToken is a borrow-bearing record and therefore
-            //  not sendable by the value-type rule").
+            // ("`CancellationToken`, a borrow-bearing record, is not
+            //  sendable") — the value-type rule classifies it, and the
+            //  stdlib's own section restates but does not override it.
             if (bname == "CancellationToken") return false;
 
             // §28.13 v0.140 / #689: Shared<T> is sendable iff T is sendable AND
@@ -459,7 +461,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 return false;
             }
 
-            // §30.14 stdlib table: sendable iff element sendable.
+            // stdlib §1 *Sendability statements*: sendable iff element sendable.
             //   OwningArray<T>, OwningStack<T>, OwningQueue<T>, OwningSet<T>,
             //   OwningLinkedList<T>, OwningDictionary<K,V>: owning collections.
             if (bname == "OwningArray" || bname == "OwningStack" ||
@@ -515,7 +517,8 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 return false;
             }
 
-            // §30.14 stdlib table: borrowing collections (Array<T>, Stack<T>, etc.)
+            // stdlib §1 *Sendability statements*: borrowing collections
+            // (Array<T>, Stack<T>, etc.)
             //   sendable iff element is a value-sendable type (primitive or string)
             //   or a sendable class. Per spec: "A borrowing collection of sendable
             //   value/string elements is sendable; a borrowing collection of class
@@ -999,9 +1002,10 @@ std::string typeDisplayName(const TypeRef* rt) {
 }
 
 // True iff `rt` is a builtin stdlib type whose sendability is decided by a
-// §30.14 stdlib-table override (rather than by walking its fields). The
-// component-path walker bails on these — the stdlib rule, not a field, is
-// the structural reason, and the flat diagnostic already names §30.14.
+// stdlib §1 *Sendability statements* override (rather than by walking its
+// fields). The component-path walker bails on these — the stdlib rule, not a
+// field, is the structural reason, and the flat diagnostic already names
+// §30.14.
 bool isStdlibSendabilityOverride(const TypeRef* rt) {
     if (!rt || rt->kind != TypeRef::Kind::Named) return false;
     if (rt->declaration) return false;  // user-declared → walk its fields
@@ -1217,9 +1221,10 @@ std::string sendableFailureComponentPath(const TypeRef* rt, SemaContext& ctx) {
 
     if (rt->kind != TypeRef::Kind::Named) return {};
 
-    // Builtin stdlib type decided by a §30.14 stdlib-table override (Task<T>,
-    // Weak<T>, Channel/atomics, etc.) — the §30.14 stdlib rule, not a field,
-    // is the structural reason. The flat diagnostic already names §30.14.
+    // Builtin stdlib type decided by a stdlib §1 *Sendability statements*
+    // override (Task<T>, Weak<T>, Channel/atomics, etc.) — the stdlib's own
+    // statement, not a field, is the structural reason. The flat diagnostic
+    // already names §30.14.
     if (isStdlibSendabilityOverride(rt)) return {};
 
     const TypeSymbol* decl = rt->declaration;
@@ -1350,7 +1355,7 @@ std::string sendableFailureComponentPath(const TypeRef* rt, SemaContext& ctx) {
 // NOT members: `Span`/`Range`/`Guid`/`DateTime` and the other struct-lowering
 // BUILTINS. Those lower to a struct or array too, but §30.14 does not admit
 // them as sendable (Guid/Span/Range are borrow-bearing or value-builtins the
-// sendability table rejects; `isSendableType` returns false for each, and
+// sendability rules reject; `isSendableType` returns false for each, and
 // `Channel<T>`'s `T: sendable` constraint rejects them at the declaration), so
 // they never reach any of the sites below. That is why this predicate keys on
 // the SEMANTIC type and not on `lowerTypeRef(...)->isAggregateType()`.

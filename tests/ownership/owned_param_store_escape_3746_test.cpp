@@ -53,7 +53,7 @@
 // METHOD-SCOPE LOCAL and then calls `p.Dispose()` before invoking it. That
 // program's owned-LOCAL twin behaves identically on the parent (accepted,
 // SIGSEGV), so it is not a parameter axis at all; and the consume table's row
-// K3.10 marks an explicit `Dispose()` **unfrozen** — a site-announced kill
+// K3.9 marks an explicit `Dispose()` **unfrozen** — a site-announced kill
 // "permitted while borrows of the value live: the announcement is the reader's
 // notice and the flag is the safety net" — with §28.2 checked disposal mode as
 // that net. VERIFIED: under `--checked-disposal` both spellings raise a clean

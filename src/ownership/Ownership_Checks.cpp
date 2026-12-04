@@ -18317,7 +18317,7 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
     // guess — #3707's review lesson.) MEASURED on the parent: the filed #3746
     // repro's own shape (a closure over `p` stored into a METHOD-SCOPE local,
     // then `p.Dispose()`) behaves identically over an owned LOCAL, and is a
-    // [K3.10] site-announced kill the consume table marks **unfrozen** and
+    // [K3.9] site-announced kill the consume table marks **unfrozen** and
     // §28.2's checked mode backstops (verified: `--checked-disposal` turns both
     // into a clean `DisposedAccessException`) — not this rule's business.
     const OwnedSourceKinds srcKinds =
