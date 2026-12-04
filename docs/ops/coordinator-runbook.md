@@ -1795,6 +1795,21 @@ nothing could kill it by session. The reviewer then launched its own sweep of th
 two ran at once, and the kill was refused as not verifiably this session's. Hence `kill -0` on every PID before handback,
 including detached children.
 
+**The ratchet sweep is a REVIEW check, and a RED the commit raised is a REJECT.** R44 (2026-12-05):
+three red ratchets of #10289 reached `r30-c1` through ACCEPT / ACCEPT-W-NOTES reviews — the
+`check_ambiguous_ran_false` 38 → 39 rise from `5f9d6e627` (rev-n04), the
+`check_localdecl_only_walkers` 2 → 3 from `329af518be` (rev-m152), and the
+`check_imported_symbol_reads` 23 → 24 from `c97ea1e3a` (rev-m148) — because
+`review-contract.md` asked a reviewer for eleven checks and **not one of them ran
+`scripts/ratchet_sweep.sh`**. The sweep was a *pre-gate* step (step 4 above), so the cheapest
+remedy — a bank with its evidence, or a marker, or a re-spelled assertion — had to be done as a
+separate lane, after the picks. ⇒ The reviewer now runs the sweep **on the tree under review**
+(its own worktree, with a **fresh `build/bezelc`** — a stale one makes `check_internal_residual`
+refuse to measure, #5011, and its RED is an **artifact, not a defect**), and a RED the commit
+introduced is a **REJECT** unless the commit carries a legitimate baseline bank **with its
+evidence**; a pre-existing RED must be **MEASURED with the commit reverted** and named against
+the base. ⇒ A reviewer who cannot run the sweep writes **NO VERDICT** — never a silent skip.
+
 ### Publishing a static release
 
 *Added 2026-11-02. The release is the owner's side task (asked for in R34, cut in R37), and the

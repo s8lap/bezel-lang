@@ -93,6 +93,40 @@ Run every check that applies, and quote what each one printed.
     check 5. The doc-example corpus (`tests/conformance/`) is a separate track with its own
     manifest: a change to what a program prints breaks its `run:` expectation, and no gtest or lit
     grep finds it.
+12. **The ratchet sweep — the check that catches a ratchet the commit raised.** Run
+    `scripts/ratchet_sweep.sh` **on the tree under review**: the reviewed commit's tree, in a
+    worktree the reviewer controls (its own worktree, checked out at the reviewed SHA), with
+    check 2's temporary revert restored first. The producer's worktree is the producer's to move,
+    and a sweep run there measures the producer's tree, not the commit this report is about. The
+    sweep is build-free and takes ~70 s. **Quote its summary line in the report**:
+    `ratchet_sweep: N/N PASS`, or `ratchet_sweep: R of N RED — do NOT launch a gate`, with every
+    RED's ratchet named. This is the reviewer's own measurement of the tree under review; it does
+    **not** replace the coordinator's pre-gate sweep on the staging tip (runbook, *Gate protocol*,
+    step 4), which is the sweep that certifies the tree a gate runs on.
+    - **The compiler must be FRESH.** `check_internal_residual` refuses to measure against a
+      `build/bezelc` older than the newest `src/` file and exits 2 with
+      `check_internal_residual: build/bezelc is STALE (… s older than …)` (#5011) — that RED is an
+      **artifact, not a defect**: rebuild (`scripts/agent_check.sh` refreshes the compiler) and
+      re-run. A RED that disappears after the rebuild is not a finding.
+    - **A RED the reviewed commit introduced is a REJECT**, unless the commit carries a legitimate
+      baseline bank **with its evidence** — the banked count, the checker's own remedy shape, and
+      the issue the debt is registered under, all in the commit body — or the flagged site carries
+      the checker's documented per-site marker (`// SEAM-DEBT: #N <reason>`,
+      `// LOCALDECL-ONLY: <reason>`, `// AMBIGUOUS-RAN-FALSE-DEBT: #N <reason>`). A commit that
+      raises a ratchet and says nothing about it is a REJECT, however correct the fix it carries
+      is. **The grandfather file is never the remedy on its own**: `scripts/*.grandfather` is a
+      ratchet **exemption**, so a row added to it silences the check that row provoked — make the
+      row sound, or mark the site.
+    - **A RED that is PRE-EXISTING is not the commit's fault — but it must be MEASURED, not
+      asserted.** Re-measure with the commit reverted (`git checkout <base> -- <the files the
+      commit touched>`; never `git stash`) and quote **both** legs. The same count on the base ⇒
+      the RED is pre-existing: the report names it as a finding **against the base**, with its
+      issue, and it is not a REJECT of this commit. A different count ⇒ the commit raised it ⇒
+      the REJECT rule above applies.
+    - **A reviewer that CANNOT run the sweep** (build budget, no compiler, no time) writes
+      **`NO VERDICT`** in place of the summary line, with the reason. It never skips the check
+      silently: a report that carries a verdict but no sweep line is an incomplete review, and its
+      verdict is a **NO VERDICT** (below), which the coordinator answers with a re-dispatch.
 
 ## Verdict
 
@@ -105,6 +139,11 @@ Return exactly one:
   picked. Name the sibling. The coordinator holds it, and it is picked as ACCEPT once the
   sibling is reviewed (`pick_stage.sh` takes only ACCEPT and ACCEPT-W-NOTES).
 - **REJECT**: incorrect, fails its own scope, or weakens a test. Give the reason and the evidence.
+- **NO VERDICT**: the review could not be completed — a required check could not be run (check 12's
+  ratchet sweep, with no compiler; the reason is in the report). The coordinator re-dispatches a
+  reviewer that can run it. A NO VERDICT is never picked (`pick_stage.sh` takes only ACCEPT and
+  ACCEPT-W-NOTES), and it is never a quiet ACCEPT: a review that could not measure does not get
+  to say the work is correct.
 
 Label every claim MEASURED (you ran it), QUOTED (you read it in the handback) or HYPOTHESIS.
 

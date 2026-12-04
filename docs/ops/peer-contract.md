@@ -68,7 +68,10 @@ staging (*runbook, Dual-coordinator runs*).
 4. **Producer hands back.** Run `scripts/handback_check.sh <branch> --base <staging-branch>
    --reported-sha <sha>`. A FAIL goes back to the producer, and the check is run again on its
    next handback. Once it passes, the slot the producer frees goes to
-   **that producer's reviewer first**, ahead of any new producer.
+   **that producer's reviewer first**, ahead of any new producer. The handback carries the lane's
+   **ratchet sweep** result (`lane-contract.md` item 7a): a handback without the sweep's summary
+   line goes back to the producer with the check, because a commit whose ratchet rise was never
+   looked at is how a red ratchet reaches staging.
 5. **Dispatch a non-author reviewer.** It is a fresh agent: never the producer, and never you.
    Set its model explicitly, by your brief's model policy.
    *Your* reading of the handback is not a review. A producer's handback describes its own work.
@@ -99,6 +102,9 @@ One message per pickable item, with these fields in this order:
   discovered-tests count).
 - **ASan**: the `NATIVE SANITIZER` line and the `LeakSanitizer` grep count, when it applies.
 - **Behaviour flips**: the grep result, and every flipped test with its new expectation.
+- **Ratchet sweep**: the `ratchet_sweep:` summary line — the reviewer's (check 12 of
+  `review-contract.md`) or the lane's own — with every RED named. A peer never banks a ratchet
+  (see *Never*), but the integrator picks on this evidence.
 - **Not done**: anything deferred, with its issue number.
 - **Harvest**: the probe directories from the review and the lane, or the harvest commit that
   already added them as cases.

@@ -105,6 +105,7 @@ These are in `CLAUDE.md` / `lane-contract.md` and the lane has read them:
 - the exactly-one-trailer rule and the forbidden second trailer;
 - never weaken a test oracle, and name every flipped test in the commit body;
 - the 19a matrix (what ELSE the change does) and the 19b sweep of embedded test programs;
+- the ratchet sweep (`lane-contract.md` item 7a) and what to do with a RED it reports;
 - the spec-question / spec-defect filing rule for an ambiguous or self-contradictory spec;
 - the handback fields.
 
@@ -121,6 +122,8 @@ These are in `CLAUDE.md` / `lane-contract.md` and the lane has read them:
   coordinator decided on);
 - the **matrix result** (19a) as a table of program → base verdict → tip verdict;
 - the **fail-without / pass-with** counts per row, as the gtest line from the log;
+- the **ratchet sweep**'s summary line (`scripts/ratchet_sweep.sh`, in the lane's own worktree,
+  with a fresh `build/bezelc`), with every RED named and whether this lane raised it;
 - the probe directory's path (the coordinator harvests accepted probes into the corpus).
 
 ## Why this template exists

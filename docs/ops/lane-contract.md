@@ -65,6 +65,22 @@ SPECIFIC to its assignment.*
    **two** gtest boundary controls per suite, only for a check a corpus case cannot express
    (`assertNoLeak` over a loop, an ASan leg), each red under a plausible wrong fix that the commit
    body names (owner, 2026-11-12).
+7a. **The ratchet sweep is part of the lane's evidence.** Before handing back, run
+    `scripts/ratchet_sweep.sh` **in the lane's own worktree** (build-free, ~70 s) and quote its
+    summary line in the handback: `ratchet_sweep: N/N PASS`, or the RED count with every RED's
+    ratchet named. This is the lane's own evidence; it does **not** replace the coordinator's
+    pre-gate sweep on the staging tip (runbook, *Gate protocol*, step 4), which is the sweep that
+    certifies the tree a gate runs on. Run it with a **fresh `build/bezelc`** — `scripts/agent_check.sh` refreshes the
+    compiler, and a `build/bezelc` older than the newest `src/` file makes `check_internal_residual`
+    refuse to measure (#5011), so a stale compiler shows a RED that is an artifact, not a defect.
+    A lane that **raises** a ratchet count banks it **in the same commit, with its evidence** (the
+    banked count, the checker's own remedy shape, and the issue the debt is registered under); a
+    rise the lane says nothing about is a REJECT at review. **Never** silence a check by adding to
+    `scripts/*.grandfather`: that file is a ratchet **exemption**, so the remedy is to make the row
+    sound, or to mark the site with the checker's documented marker (`// SEAM-DEBT: #N <reason>`,
+    `// LOCALDECL-ONLY: <reason>`, `// AMBIGUOUS-RAN-FALSE-DEBT: #N <reason>`). A lane that cannot
+    run the sweep (build budget) writes `NO VERDICT` on this step, with the reason — it never
+    skips it silently.
 8. **A test that cannot fail is worse than no test.** Two known traps: `runAot` fills
    `JitResult::diagnostics` only on a *reject*, so asserting the absence of a Warning on a program
    that COMPILES is vacuous (#3138 — run `scripts/check_vacuous_tests.py`); and a hand-rolled
@@ -158,7 +174,8 @@ SPECIFIC to its assignment.*
     fail-without/pass-with proof per row, filters run with their `N passed, 0 failed` counts (the
     gtest line from the log — NOT `agent_check`'s own `green (N passed)` line, whose N is the number
     of tests that RAN, passed and failed together), the
-    item 19a matrix result, every flipped test, and everything deferred with its issue number.
+    item 19a matrix result, every flipped test, the **ratchet sweep's summary line** (item 7a, with
+    every RED named and whether this lane raised it), and everything deferred with its issue number.
     Name the directory holding your probe programs: an accepted fix's probes are harvested into
     the conformance corpus (runbook, *Harvest review probes into the corpus*).
     Label each claim MEASURED (you ran it), QUOTED (you read it) or HYPOTHESIS.

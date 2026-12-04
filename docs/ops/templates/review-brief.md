@@ -1,8 +1,8 @@
 # Review-lane brief — template
 
 *Added 2026-11-02, from R38. The R38 review briefs re-stated `review-contract.md`'s eleven checks
-in every brief — the same problem `templates/fix-brief.md` fixes for producers. This file is the
-committed copy of the slots.*
+at the time (twelve now — the ratchet sweep is check 12) in every brief — the same problem
+`templates/fix-brief.md` fixes for producers. This file is the committed copy of the slots.*
 
 Copy this file, fill every slot, and dispatch it as the review lane's brief. **Do not restate a
 standing rule here** — `CLAUDE.md` and `docs/ops/review-contract.md` hold them, and the reviewer
@@ -12,7 +12,7 @@ reads both before its first command. If this run overrides a standing rule, say 
 ## Read first, in full
 
 `CLAUDE.md`, then `docs/ops/review-contract.md`, then this brief. `review-contract.md` is binding
-and holds the eleven checks, the verdicts, and what a reviewer never does.
+and holds the twelve checks, the verdicts, and what a reviewer never does.
 
 **BEFORE YOUR FIRST COMMAND, TWO RULES THAT ARE MEASURED, NOT ADVICE.** On 2026-11-03 **this very
 review** was attempted twice and **both attempts died** — one by reading a 1.6 MB file into its
@@ -87,11 +87,12 @@ context (~400 000 tokens), one while assembling an enormous final message. So:
 
 These are in `CLAUDE.md` / `review-contract.md` and the reviewer has read them:
 
-- the eleven checks (diff-not-message, fail-without per row, run the accept rows the base
+- the twelve checks (diff-not-message, fail-without per row, run the accept rows the base
   rejected, deleted/weakened rows are a REJECT, the behaviour-flip grep, soundness probes against
   the base first, re-measure "pre-existing" claims, a conflict claimed as a UNION is not, areas,
-  ASan, corpus rows);
-- the verdicts (`ACCEPT` / `ACCEPT-W-NOTES` / `REJECT`) and what each obliges;
+  ASan, corpus rows, the ratchet sweep);
+- the verdicts (`ACCEPT` / `ACCEPT-W-NOTES` / `ACCEPT-HOLD` / `REJECT` / `NO VERDICT`) and what
+  each obliges;
 - **a reviewer never edits the lane's files** — it reports;
 - a REJECT needs the failing command's output;
 - **"pre-existing" needs a named baseline, and the baseline is `origin/main`**;
@@ -110,6 +111,9 @@ These are in `CLAUDE.md` / `review-contract.md` and the reviewer has read them:
   claims to fix findings and does not is itself a REJECT-level finding**;
 - the **areas** run, with the gtest summary lines quoted from the log;
 - the **corpus** numbers;
+- the **ratchet sweep**'s summary line (`scripts/ratchet_sweep.sh` on the tree under review, with a
+  fresh `build/bezelc`) — `ratchet_sweep: N/N PASS`, or the RED count with every ratchet named —
+  or `NO VERDICT` with the reason it could not be run;
 - the **lane's state at handback**: `git status --short` (must be empty) and `HEAD` — the reviewer
   changed nothing;
 - anything the reviewer could **not** check, and why.
