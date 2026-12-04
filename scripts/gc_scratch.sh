@@ -719,10 +719,19 @@ $_b-$_dg
     done <<EOF_WTS
 $(git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2}')
 EOF_WTS
-    # fix #10299: ONE /proc pass for the whole scope. The old guard (2) ran
-    # `ls -l /proc/*/cwd` again for EVERY tree; live_scan caches one pass and
-    # hands it to every scope that needs it.
-    live_scan; live_cwds="$LIVE_CWDS"
+    # fix #10299 (fix-forward, rev-n30): guard (2) takes its OWN /proc scan,
+    # HERE, for every tree — as the BASE did. The first version of the #10299
+    # fix took the script's CACHED `live_scan` snapshot instead, and in a
+    # default run that snapshot has already been taken by the WORKTREE scope
+    # (line 427), before the whole worktree loop: a process that cd'd into a
+    # lane-build tree AFTER that snapshot was invisible to guard (2), and the
+    # scope deleted a tree a live process was sitting in. That kept FEWER
+    # trees than the base kept — the base re-ran the scan for every tree —
+    # and it is reachable from the gate's own command line, which runs
+    # `--landed-only --builds --root --shard-logs --apply` (the worktree
+    # scope first, so it caches the scan). A guard that cannot be evaluated
+    # must not read as "nothing to protect"; the scan is taken at the point
+    # of use.
     for d in "$LB_ROOT"/*; do
       [ -d "$d" ] || continue
       base="$(basename "$d")"
@@ -767,12 +776,17 @@ EOF_WTS
       #     in it. The guard was then silently inert and the scope deleted a
       #     tree that a live process was sitting in. Compare the CANONICAL
       #     path as well, the way the worktree scope compares both spellings
-      #     (live_cwds holds canonical paths, so both comparisons are against
-      #     canonical ones — the spelled one is kept for the case where a
-      #     process cwd's through the symlink and the kernel reports that).
+      #     (both comparisons are against canonical paths — the spelled one is
+      #     kept for the case where a process cwd's through the symlink and
+      #     the kernel reports that).
+      #     fix-forward (rev-n30): the scan is taken HERE, for THIS tree, not
+      #     from the shared cached snapshot — see the note above the loop. The
+      #     base re-ran `ls -l /proc/*/cwd` for every tree, so a process that
+      #     cd'd in after the earlier snapshot was always seen.
       _dc="$(canon "$d")"
-      if printf '%s\n' "$live_cwds" | grep -qF -- "$d" ||
-         printf '%s\n' "$live_cwds" | grep -qF -- "$_dc"; then
+      _cwds="$(readlink /proc/[0-9]*/cwd 2>/dev/null)"
+      if printf '%s\n' "$_cwds" | grep -qF -- "$d" ||
+         printf '%s\n' "$_cwds" | grep -qF -- "$_dc"; then
         tag "KEEP (live process cwd inside): $d"; continue
       fi
       # (3) age floor — shortened when (1b) PROVED the owner is gone

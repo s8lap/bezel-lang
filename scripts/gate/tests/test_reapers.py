@@ -38,6 +38,8 @@ it never signals).
 """
 import os
 import pathlib
+import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -904,6 +906,88 @@ class GcLaneBuildsTest(_GcBase):
         # --apply must not remove it either
         self.assertTrue(busy.exists(), r.stdout)
 
+    def git_wrapper(self, tree, pidfile):
+        """A `git` on PATH that, when the reaper runs `git worktree prune`
+        (the LAST git call of the worktree scope — i.e. AFTER that scope's
+        /proc snapshot), cds into `tree` and forks a helper THERE. The
+        helper's cwd is therefore the tree, and the helper exists only AFTER
+        the snapshot: exactly the condition guard (2) has to survive.
+
+        Every git call the reaper makes passes `-C <root>`, so the wrapper's
+        own cwd changes nothing any of them sees."""
+        bindir = self.tmp / "fakebin"
+        bindir.mkdir(exist_ok=True)
+        g = bindir / "git"
+        g.write_text(
+            "#!/usr/bin/env bash\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$a\" = prune ]; then\n"
+            "    cd %s || exit 1\n"
+            # the helper must NOT hold the reaper's stdout/stderr: it would
+            # keep the captured pipe open and the caller would wait for it.
+            "    ( exec sleep 60 ) >/dev/null 2>&1 &\n"
+            "    echo $! > %s\n"
+            "  fi\n"
+            "done\n"
+            "exec %s \"$@\"\n"
+            % (shlex.quote(str(tree)), shlex.quote(str(pidfile)),
+               shlex.quote(shutil.which("git") or "/usr/bin/git")))
+        g.chmod(0o755)
+        return bindir
+
+    def kill_pidfile(self, pidfile):
+        """Kill the helper the git wrapper forked — by PID, never by pattern."""
+        try:
+            pid = int(pidfile.read_text().strip())
+        except (OSError, ValueError):
+            return
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    def tearDown(self):
+        # The helper the git wrapper forked is killed BEFORE the temp dir goes
+        # away: its pid lives in a file inside it. (A cleanup registered with
+        # addCleanup would run after tearDown, by which time the file is
+        # gone.)
+        for _pf in self.tmp.glob("helper*.pid"):
+            self.kill_pidfile(_pf)
+        super().tearDown()
+
+    def test_a_lane_build_tree_a_process_cd_into_after_the_worktree_snapshot_is_kept(self):
+        """THE REGRESSION (rev-n30's blocking defect on #10299): guard (2)
+        compared against the script's CACHED `live_scan` snapshot, which the
+        WORKTREE scope had already taken — before the whole worktree loop.
+        A process that cd's into a lane-build tree AFTER that snapshot was
+        invisible to the guard, and --apply deleted the tree the process was
+        sitting in.
+
+        That is FEWER trees kept than the BASE kept (the base re-ran
+        `ls -l /proc/*/cwd` for every tree), and it is reachable from the
+        gate's own push script, which runs `--landed-only --builds --root
+        --shard-logs --apply`: its worktree scope caches the scan before the
+        lane-build scope runs.
+
+        The helper process is started AFTER the worktree scope's snapshot, and
+        DETERMINISTICALLY so: the wrapper above fires on `git worktree prune`,
+        the last git call of the worktree scope."""
+        root = self.build_root()
+        busy = self.tree(root, "zzz-revn30-00000000")
+        pidfile = self.tmp / "helper.pid"
+        bindir = self.git_wrapper(busy, pidfile)
+        env = dict(self.env, BEZEL_LANE_BUILD_ROOT=str(root))
+        env["BEZEL_STATUS_CLAIMS"] = str(self.tmp / "no-claims.tsv")
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+        self.addCleanup(self.kill_pidfile, pidfile)
+        r = subprocess.run(["bash", str(GC), "--worktrees", "--builds", "--apply"],
+                           cwd=str(self.repo.root), env=env,
+                           capture_output=True, text=True, timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("live process cwd inside", r.stdout)
+        self.assertNotIn("would reap orphaned lane build tree %s" % busy, r.stdout)
+        # --apply must not remove it either
+        self.assertTrue(busy.exists(), r.stdout)
 
 class GcClaimsLedgerTest(_GcBase):
     """fix #10302: the claims-ledger READ was FAIL-OPEN for a directory.
