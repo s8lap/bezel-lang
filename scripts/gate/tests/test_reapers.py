@@ -650,6 +650,76 @@ class GcLiveClaimTest(_GcBase):
         self.assertIn("would reap landed worktree %s" % wt, r.stdout)
 
 
+class GcRootScopeTest(_GcBase):
+    """fix #10278: the --root scope consults the claims ledger.
+
+    A git WORKTREE created inside the main checkout is an untracked directory
+    to `git status`, so the root scope's EPHEMERAL-BY-NAME pattern
+    (`scratch_*`, `probe*`, `tmp_*`, ...) matches it and the quarantine MOVES
+    it — while a live lane is working in it. The scope never consulted the
+    claims ledger, so no live-claim evidence could save the tree.
+
+    The scope is exercised in a DRY-RUN only: `--apply` would move the entry
+    into the machine-wide quarantine directory
+    (/var/tmp/bezel-scratch/root-quarantine/<ts>), and the scope's self-purge
+    step reads that directory. A dry-run writes nothing and moves nothing.
+    """
+
+    def nested_wt(self, name="scratch_nested"):
+        """A worktree nested INSIDE the main checkout, aged past the root
+        scope's 48 h window — the shape the scope quarantines."""
+        path = self.repo.root / name
+        self.repo.git("worktree", "add", "-q", "-b", name, str(path), "main")
+        _old(path, 5 * 24)
+        return path
+
+    def claim_file(self, rows):
+        p = self.tmp / "claims.tsv"
+        p.write_text("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n" + "".join(rows))
+        return p
+
+    def row(self, wt, status):
+        return ("1234\tr44-x\tr44-x\t%s\tscripts/gc_scratch.sh\t2026-12-05T00:06:20+13:00\t%s\n"
+                % (wt, status))
+
+    def gc_root(self, *args, claims=None):
+        env = dict(self.env)
+        env.pop("BEZEL_STAGING_REF", None)
+        env["BEZEL_STATUS_CLAIMS"] = str(claims) if claims else str(self.tmp / "no-claims.tsv")
+        return subprocess.run(["bash", str(GC), "--root"] + list(args),
+                              cwd=str(self.repo.root), env=env,
+                              capture_output=True, text=True)
+
+    def test_a_live_lane_claim_keeps_a_nested_worktree(self):
+        """THE REGRESSION (#10278): the root scope quarantined a nested
+        worktree even while a live lane claimed it — the scope never
+        consulted the claims ledger at all, so the claim made no difference
+        (measured: identical output with a live claim, with a done claim and
+        with no claim). A claimed worktree is kept, exactly as the worktree
+        scope keeps it."""
+        wt = self.nested_wt()
+        c = self.claim_file([self.row(wt, "live:producing")])
+        r = self.gc_root(claims=c)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("KEEP (a LIVE lane claims it): %s" % wt, r.stdout)
+        self.assertNotIn("would quarantine root scratch 'scratch_nested'", r.stdout)
+        # and the CONTROL, in the same method: the same shape with NO live
+        # claim is still quarantined — the guard must not disable the scope.
+        r = self.gc_root()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would quarantine root scratch 'scratch_nested'", r.stdout)
+
+    def test_a_done_row_does_not_keep_a_nested_worktree(self):
+        # The other side of the guard: a FINISHED lane's claim must not keep
+        # a nested worktree out of the quarantine for ever, or the root scope
+        # stops reclaiming anything.
+        wt = self.nested_wt()
+        c = self.claim_file([self.row(wt, "done")])
+        r = self.gc_root(claims=c)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would quarantine root scratch 'scratch_nested'", r.stdout)
+
+
 class ReapStaleTest(unittest.TestCase):
     """End to end against the live process table, as a DRY-RUN. The processes
     are this test's own, tagged with a unique marker; anything else the box is

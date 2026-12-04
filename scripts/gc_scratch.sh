@@ -75,7 +75,10 @@
 # heuristic below reads "no git call in 2 h" as "finished", which is exactly
 # wrong for a lane doing read-only analysis. A claim is LIVE when the LAST row
 # for its key (lane, issue) has a status starting with `live` — the ledger is
-# append-only and a claim's CURRENT status is its LAST row.
+# append-only and a claim's CURRENT status is its LAST row. The --root scope
+# honours it too (fix #10278): a git worktree created INSIDE the main checkout
+# is an untracked directory to `git status`, so the root scope's name pattern
+# would otherwise MOVE it into the quarantine while a lane works in it.
 # KEPT (reported; build/ only with --idle-builds): uncommitted TRACKED changes
 # (WIP), untracked files, unmerged commits, and anything whose git index changed
 # within BEZEL_GC_WT_IDLE_MIN minutes (default 120; 0 disables the check — an
@@ -825,6 +828,17 @@ if [ "$DO_ROOT" = 1 ]; then
         *) if [ -f "$p" ] && [ "$(head -c4 "$p" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' ')" = "7f454c46" ]; then keep=0; fi ;;
       esac
       [ "$keep" = 1 ] && continue
+      # A path a LIVE lane claims is never touched — the SAME rule, and the
+      # SAME predicate, the worktree scope applies (fix #4668). A git WORKTREE
+      # created inside the main checkout is an untracked directory to `git
+      # status`, so the name pattern above matches it and the quarantine
+      # MOVES it — out from under a lane that is working in it, with the
+      # worktree's registration left pointing at a path that is no longer
+      # there. Both spellings of the path are offered to the predicate: the
+      # ledger may name the symlinked path and MAIN may be the resolved one.
+      if claimed_by_live_lane "$p" "$(canon "$p")"; then
+        echo "[gc] KEEP (a LIVE lane claims it): $p"; continue
+      fi
       # Age gate: only entries older than the threshold (protect active probes).
       [ -n "$(find "$p" -maxdepth 0 -mmin +$((AGE_H*60)) 2>/dev/null)" ] || continue
       tag "quarantine root scratch '$e' -> $dest/"
