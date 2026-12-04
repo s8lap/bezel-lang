@@ -652,6 +652,10 @@ $_b-$_dg
     done <<EOF_WTS
 $(git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2}')
 EOF_WTS
+    # fix #10299: ONE /proc pass for the whole scope. The old guard (2) ran
+    # `ls -l /proc/*/cwd` again for EVERY tree; live_scan caches one pass and
+    # hands it to every scope that needs it.
+    live_scan; live_cwds="$LIVE_CWDS"
     for d in "$LB_ROOT"/*; do
       [ -d "$d" ] || continue
       base="$(basename "$d")"
@@ -689,7 +693,19 @@ EOF_WTS
       _proven_orphan=0
       [ -n "$_owner" ] && [ ! -d "$_owner" ] && _proven_orphan=1
       # (2) any live process working inside it?
-      if ls -l /proc/*/cwd 2>/dev/null | grep -qF -- "$d"; then
+      #     fix #10299. /proc/<pid>/cwd resolves to CANONICAL paths — the
+      #     kernel resolves every symlink in the path — so comparing the
+      #     SPELLED tree path against them matched NOTHING whenever the two
+      #     differ: a symlinked BEZEL_LANE_BUILD_ROOT, or a symlink anywhere
+      #     in it. The guard was then silently inert and the scope deleted a
+      #     tree that a live process was sitting in. Compare the CANONICAL
+      #     path as well, the way the worktree scope compares both spellings
+      #     (live_cwds holds canonical paths, so both comparisons are against
+      #     canonical ones — the spelled one is kept for the case where a
+      #     process cwd's through the symlink and the kernel reports that).
+      _dc="$(canon "$d")"
+      if printf '%s\n' "$live_cwds" | grep -qF -- "$d" ||
+         printf '%s\n' "$live_cwds" | grep -qF -- "$_dc"; then
         tag "KEEP (live process cwd inside): $d"; continue
       fi
       # (3) age floor — shortened when (1b) PROVED the owner is gone

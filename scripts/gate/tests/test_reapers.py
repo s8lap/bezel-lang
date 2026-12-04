@@ -878,6 +878,29 @@ class GcLaneBuildsTest(_GcBase):
         self.assertIn("live process cwd inside", r.stdout)
         self.assertTrue(busy.exists(), r.stdout)
 
+    def test_a_lane_build_tree_with_a_live_process_in_it_is_kept_through_a_symlinked_root(self):
+        """THE REGRESSION (#10299): guard (2) compared the SPELLED tree path
+        against /proc/*/cwd, and the kernel resolves /proc/<pid>/cwd to a
+        CANONICAL path. A symlinked lane-build root made the two differ, the
+        guard was silently inert, and --apply deleted a tree a live process
+        was sitting in.
+
+        The CONTROL is the row above it: the same tree, the same live
+        process, and a CANONICAL root — the guard holds there. Only the
+        symlinked spelling of the SAME tree defeated it."""
+        root = self.build_root()
+        link_root = self.tmp / "lane-builds-link"
+        link_root.symlink_to(root)
+        busy = self.tree(root, "busy-lane-12345678")
+        self.procs.append(subprocess.Popen(["sleep", "120"], cwd=str(busy)))
+        time.sleep(0.2)
+        r = self.gc_builds(link_root, "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("live process cwd inside", r.stdout)
+        self.assertNotIn("would reap orphaned lane build tree %s" % busy, r.stdout)
+        # --apply must not remove it either
+        self.assertTrue(busy.exists(), r.stdout)
+
 
 class ReapStaleTest(unittest.TestCase):
     """End to end against the live process table, as a DRY-RUN. The processes
