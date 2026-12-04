@@ -99,6 +99,11 @@ _PROBE = _slice(_AGENT_CHECK, _PROBE_START,
 # Under SHARED_MODE=1 it only VERIFIES — the published build is read-only.
 _HARNESS = r'''
 set -uo pipefail
+# #10280: the rm-and-relink primitive now lives in scripts/fresh_bezelc.sh,
+# the ONE implementation shared with scripts/gate.sh — so the harness has to
+# source it, exactly as agent_check.sh does. The ASSERTIONS below are
+# unchanged: they still fail if the guarantee is removed.
+. "$SCRIPTS_DIR/fresh_bezelc.sh"
 die() { echo "DIED: $*" >&2; exit 42; }
 build_target() {
   echo "build_target $1 $2" >> "$REC"
@@ -124,6 +129,7 @@ def _run(block, build_dir, shared_mode, rec, timeout=30):
         "BUILD_DIR": build_dir,
         "SHARED_MODE": str(shared_mode),
         "REC": rec,
+        "SCRIPTS_DIR": str(SCRIPTS),
     })
     proc = subprocess.run(["bash", "-c", script], capture_output=True,
                           text=True, env=env, timeout=timeout)

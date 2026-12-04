@@ -18,6 +18,9 @@
 #      count silently stays flat).
 #   2. BUILD bezel_tests explicitly — run_parallel.sh only RUNS the binary, never
 #      builds it; skipping this re-shards a STALE binary and reports the old count.
+#      The COMPILER is built in the same phase, as a FORCED relink (#10280): the
+#      gtest phases may shell out to build/bezelc, and the `bezel_tests` target
+#      does not depend on the `bezelc` target.
 #   3. LIT diagnostic track — real bezelc + FileCheck, per-process.
 #   4. SHARDED suite via run_parallel.sh — the authoritative correctness net. It
 #      FAILS LOUDLY on a shard crash / undercount / missing-summary (drop
@@ -117,6 +120,11 @@ GATE_REPO="$(pwd -P)"
 # sweep — so the gate's tree and a lane's tree cannot be configured
 # differently.
 . scripts/cmake_configure.sh
+
+# #10280: the ONE implementation of "the compiler on disk is the one THIS tree
+# produces" — shared with scripts/agent_check.sh (#2336), so the gate path and
+# the lane path cannot drift apart. See the file's header for the contract.
+. scripts/fresh_bezelc.sh
 
 # Make scripts/ importable as the `gate` package so `python3 -m gate.serialize`
 # resolves from any cwd. Honor an operator's pre-set PYTHONPATH by appending
@@ -660,9 +668,33 @@ rec_ran configure "$prc"
 # (tests/CMakeLists.txt) — the target name is unchanged, so this phase is too.
 echo "== gate[2/5]: build bezel_tests (all per-area binaries) =="
 PHASE_T0=$(now)
-"$DH" build cmake --build build --target bezel_tests -j16 >"$S/gate_build.log" 2>&1; prc=$?
+# #10280: the gtest phases below — the canary and the authoritative sharded
+# suite — may SHELL OUT to build/bezelc: the codegen area's
+# compileAndCaptureIR-style helpers resolve it through /proc/self/exe and run
+# it as a SUBPROCESS, so the compiler they measure is whatever is ON DISK.
+# The `bezel_tests` aggregate target does NOT depend on the `bezelc` target,
+# so the gate's own build phase left the compiler alone — and the lit phase
+# (which does build bezelc) cannot be relied on for it: it is SKIPPED
+# entirely when lit / FileCheck / not are absent at configure time, and when
+# it does run, its build may decide a stale binary is "up to date". So
+# without the line below the gtest phase could measure a compiler that is NOT
+# this tree's: a false red, or a false green, in the phase that cannot notice.
+#
+# The guarantee is made by FORCING a relink (scripts/fresh_bezelc.sh — the
+# treatment #2336 gave scripts/agent_check.sh, now the ONE shared
+# implementation): a stale binary whose mtime is NEWER than its inputs
+# survives the build system's own up-to-date check, while a MISSING output is
+# always relinked. The relink is cheap (MEASURED 0.31 s warm, no object
+# recompiled) and the link is byte-deterministic (MEASURED: two consecutive
+# relinks of the same objects gave the same sha256).
+bezel_force_fresh build/bezelc "$DH" build cmake --build build --target bezel_tests bezelc -j16 >"$S/gate_build.log" 2>&1; prc=$?
 rec_ran build "$prc"
 [ "$prc" -ne 0 ] && { grep -iE 'error:|FAILED:' "$S/gate_build.log" | head -20; fail "build"; }
+# The compiler the gtest phase will read must EXIST: the guarantee above is
+# "the binary on disk is this tree's", and a missing binary satisfies neither
+# half of it — the gtest helpers would then measure NOTHING and report a
+# failure that names the wrong cause.
+[ -x build/bezelc ] || fail "build produced no compiler binary (build/bezelc)"
 # A missing/empty manifest means the gate has no idea what to run — refuse
 # rather than silently sharding a subset of the suite.
 [ -s build/tests/test_binaries.txt ] || fail "build produced no test-binary manifest (build/tests/test_binaries.txt)"

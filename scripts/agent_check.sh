@@ -117,6 +117,11 @@ JOBS="${JOBS:-16}"
 # from another worktree against a tree that predates the helper — the same
 # reason shared_build.sh is resolved beside this script.
 . "$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/cmake_configure.sh"
+# #2336/#10280: the ONE implementation of "the compiler on disk is the one
+# THIS tree produces" — shared with scripts/gate.sh, so the lane path and the
+# gate path cannot drift apart. Beside THIS script, for the same reason as
+# cmake_configure.sh above.
+. "$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/fresh_bezelc.sh"
 # per #3547: qualify by worktree basename so concurrent lanes (distinct
 # worktrees under /mnt/fast/worktrees/) don't clobber each other's configure/test
 # logs and --probe outputs in one shared directory. BEZEL_AGENT_SCRATCH
@@ -291,8 +296,9 @@ ensure_fresh_bezelc() {  # $1 = the bezelc path (default $BUILD_DIR/bezelc)
     return 0
   fi
   echo "== agent_check: refreshing build/bezelc (a gtest may shell out to it — #2336) =="
-  rm -f "$bezelc"
-  build_target bezelc "$bezelc"
+  # #10280: the rm-and-relink lives in scripts/fresh_bezelc.sh, the ONE
+  # implementation shared with scripts/gate.sh — the two paths must not drift.
+  bezel_force_fresh "$bezelc" build_target bezelc "$bezelc"
 }
 
 # Build the test suite (all areas, or just --area's) with the same stale-binary
