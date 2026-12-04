@@ -66,19 +66,37 @@ SPECIFIC to its assignment.*
    (`assertNoLeak` over a loop, an ASan leg), each red under a plausible wrong fix that the commit
    body names (owner, 2026-11-12).
 7a. **The ratchet sweep is part of the lane's evidence.** Before handing back, run
-    `scripts/ratchet_sweep.sh` **in the lane's own worktree** (build-free, ~70 s) and quote its
-    summary line in the handback: `ratchet_sweep: N/N PASS`, or the RED count with every RED's
+    `scripts/ratchet_sweep.sh` **in the lane's own worktree** (build-free, but not quick: the
+    script's docstring says "~70 s" and a MEASURED full sweep on an idle box took **237 s
+    (3m56s)** — budget minutes, not a minute) and quote its summary line in the handback:
+    `ratchet_sweep: N/N PASS`, or the RED count with every RED's
     ratchet named. This is the lane's own evidence; it does **not** replace the coordinator's
     pre-gate sweep on the staging tip (runbook, *Gate protocol*, step 4), which is the sweep that
-    certifies the tree a gate runs on. Run it with a **fresh `build/bezelc`** — `scripts/agent_check.sh` refreshes the
-    compiler, and a `build/bezelc` older than the newest `src/` file makes `check_internal_residual`
-    refuse to measure (#5011), so a stale compiler shows a RED that is an artifact, not a defect.
+    certifies the tree a gate runs on. Run it with a **fresh `build/bezelc`** — a `build/bezelc`
+    older than the newest `src/` file makes `check_internal_residual` refuse to measure
+    (`build/bezelc is STALE …`, exit 2), and with no `build/` at all it refuses the same way
+    (`no usable bezelc found. Tried: …`, exit 2), so a stale compiler shows a RED that is an
+    artifact, not a defect (#5011). A `src/`-touching lane gets the fresh compiler from its area
+    run; a doc-only lane has no area and refreshes it with `scripts/agent_check.sh --build-only`
+    (which also builds the six test binaries, so it is not free).
     A lane that **raises** a ratchet count banks it **in the same commit, with its evidence** (the
-    banked count, the checker's own remedy shape, and the issue the debt is registered under); a
-    rise the lane says nothing about is a REJECT at review. **Never** silence a check by adding to
+    banked count, the checker's own remedy shape, and the issue the debt is registered under)
+    **and** marks the banked site with the checker's own per-site marker (`// SEAM-DEBT: #N
+    <reason>`, `// LOCALDECL-DEBT: #N <reason>`, `// AMBIGUOUS-RAN-FALSE-DEBT: #N <reason>`),
+    because a bank
+    alone leaves the per-file ceiling unexcused; a rise the lane says nothing about is a REJECT at
+    review. **Never** silence a check by adding to
     `scripts/*.grandfather`: that file is a ratchet **exemption**, so the remedy is to make the row
-    sound, or to mark the site with the checker's documented marker (`// SEAM-DEBT: #N <reason>`,
-    `// LOCALDECL-ONLY: <reason>`, `// AMBIGUOUS-RAN-FALSE-DEBT: #N <reason>`). A lane that cannot
+    sound, or to mark the site with the checker's **count-clearing** marker —
+    `// AMBIGUOUS-RAN-FALSE-OK: <reason>` (`check_ambiguous_ran_false`),
+    `// SEAM-ACCESSOR: <reason>` (`check_imported_symbol_reads`),
+    `// LOCALDECL-ONLY: <reason>` (`check_localdecl_only_walkers`) — **above** the construct it
+    excuses, on its own line: `AMBIGUOUS-RAN-FALSE-OK` attaches to the next `BEZEL_TEST` opener
+    within 8 lines below it, `LOCALDECL-ONLY` to the next cast line within 8,
+    `SEAM-ACCESSOR` to its own line and the next non-blank, non-`//` line within 8. A `-DEBT`
+    marker does **not** remove a site
+    from the count: it justifies only a rise past the per-file ceiling, so on its own it does not
+    clear a count-based RED. A lane that cannot
     run the sweep (build budget) writes `NO VERDICT` on this step, with the reason — it never
     skips it silently.
 8. **A test that cannot fail is worse than no test.** Two known traps: `runAot` fills

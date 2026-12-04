@@ -98,31 +98,71 @@ Run every check that applies, and quote what each one printed.
     worktree the reviewer controls (its own worktree, checked out at the reviewed SHA), with
     check 2's temporary revert restored first. The producer's worktree is the producer's to move,
     and a sweep run there measures the producer's tree, not the commit this report is about. The
-    sweep is build-free and takes ~70 s. **Quote its summary line in the report**:
+    sweep is build-free, but it is not quick: the script's own docstring says "~70 s", and a
+    MEASURED full sweep on an idle box took **237 s (3m56s)** — budget minutes, not a minute.
+    **Quote its summary line in the report**:
     `ratchet_sweep: N/N PASS`, or `ratchet_sweep: R of N RED — do NOT launch a gate`, with every
     RED's ratchet named. This is the reviewer's own measurement of the tree under review; it does
     **not** replace the coordinator's pre-gate sweep on the staging tip (runbook, *Gate protocol*,
     step 4), which is the sweep that certifies the tree a gate runs on.
     - **The compiler must be FRESH.** `check_internal_residual` refuses to measure against a
       `build/bezelc` older than the newest `src/` file and exits 2 with
-      `check_internal_residual: build/bezelc is STALE (… s older than …)` (#5011) — that RED is an
-      **artifact, not a defect**: rebuild (`scripts/agent_check.sh` refreshes the compiler) and
-      re-run. A RED that disappears after the rebuild is not a finding.
+      `check_internal_residual: build/bezelc is STALE (… s older than …)` (#5011); with **no**
+      `build/` at all it exits 2 the same way with
+      `check_internal_residual: no usable bezelc found. Tried: …`. Either way that RED is an
+      **artifact, not a defect**: rebuild and re-run. A RED that disappears after the rebuild is
+      not a finding. A **`src/`-touching** fix gets the fresh compiler from check 9's whole-area
+      run; a **doc-only** fix has no area, so check 9 builds nothing and the reviewer refreshes
+      the compiler separately (`scripts/agent_check.sh --build-only`, which also builds the six
+      test binaries, so it is not free).
     - **A RED the reviewed commit introduced is a REJECT**, unless the commit carries a legitimate
       baseline bank **with its evidence** — the banked count, the checker's own remedy shape, and
-      the issue the debt is registered under, all in the commit body — or the flagged site carries
-      the checker's documented per-site marker (`// SEAM-DEBT: #N <reason>`,
-      `// LOCALDECL-ONLY: <reason>`, `// AMBIGUOUS-RAN-FALSE-DEBT: #N <reason>`). A commit that
-      raises a ratchet and says nothing about it is a REJECT, however correct the fix it carries
-      is. **The grandfather file is never the remedy on its own**: `scripts/*.grandfather` is a
-      ratchet **exemption**, so a row added to it silences the check that row provoked — make the
-      row sound, or mark the site.
+      the issue the debt is registered under, all in the commit body — **and** the banked site
+      carries the checker's own per-site marker (`// SEAM-DEBT: #N <reason>`,
+      `// LOCALDECL-DEBT: #N <reason>`, `// AMBIGUOUS-RAN-FALSE-DEBT: #N <reason>`), which is what
+      excuses the per-file ceiling that a bank alone leaves unexcused — MEASURED:
+      `check_imported_symbol_reads` REFUSES the update outright without it (`REFUSING to update:
+      new debt above the grandfathered ceiling (#3590) needs a per-site marker`), and
+      `check_ambiguous_ran_false` lands the bank and stays RED on the ceiling arm; **or** the
+      flagged site
+      carries the checker's **count-clearing** marker — `// AMBIGUOUS-RAN-FALSE-OK: <reason>`
+      (`check_ambiguous_ran_false`), `// SEAM-ACCESSOR: <reason>` (`check_imported_symbol_reads`),
+      `// LOCALDECL-ONLY: <reason>` (`check_localdecl_only_walkers`). A commit that raises a
+      ratchet and says nothing about it is a REJECT, however correct the fix it carries is. **The
+      grandfather file is never the remedy on its own**: `scripts/*.grandfather` is a ratchet
+      **exemption**, so a row added to it silences the check that row provoked — make the row
+      sound, or mark the site.
+    - **A `-DEBT` marker does NOT clear a count-based RED.** It justifies only a rise past the
+      **per-file ceiling**, and each checker's own docstring says so. MEASURED: with
+      `// AMBIGUOUS-RAN-FALSE-DEBT: #N <reason>` on the flagged row the count arm still reads
+      `ROSE: baseline 38, tree has 39 (+1)`, and with `// SEAM-DEBT: #N <reason>` on the flagged
+      read the count arm still reads `24 read(s), baseline allows 23 (+1)`; only the
+      `AMBIGUOUS-RAN-FALSE-OK` / `SEAM-ACCESSOR` forms drop the count back to the baseline. So a
+      `-DEBT` marker on its own is never a remedy for a RED the commit introduced — it is the
+      second half of the banked remedy, not a substitute for it.
+    - **A marker must sit ABOVE the construct it excuses, on its own line.** The count-clearing
+      forms attach to the construct BELOW them: `AMBIGUOUS-RAN-FALSE-OK` to the next `BEZEL_TEST`
+      opener within 8 lines, `LOCALDECL-ONLY` to the next cast line within 8 lines,
+      `SEAM-ACCESSOR` to its own line and the next non-blank, non-`//` line within 8. A marker
+      placed ON the flagged line, or INSIDE the body it describes, attaches to nothing and the RED
+      stands — MEASURED: the same `AMBIGUOUS-RAN-FALSE-OK` marker placed inside the test body
+      leaves the count RED, and placed above the `BEZEL_TEST` opener it gives `OK (count=38)`.
     - **A RED that is PRE-EXISTING is not the commit's fault — but it must be MEASURED, not
-      asserted.** Re-measure with the commit reverted (`git checkout <base> -- <the files the
-      commit touched>`; never `git stash`) and quote **both** legs. The same count on the base ⇒
-      the RED is pre-existing: the report names it as a finding **against the base**, with its
-      issue, and it is not a REJECT of this commit. A different count ⇒ the commit raised it ⇒
-      the REJECT rule above applies.
+      asserted.** Re-measure with the commit reverted, and quote **both** legs:
+      `git revert -n --no-edit <sha>` in the reviewer's own worktree (never `git stash`), then
+      `git status --short` to **confirm the revert landed** — a revert that changed nothing is
+      not a measurement. `git checkout <base> -- <the files the commit touched>` is **NOT** the
+      procedure: git aborts the whole pathspec list on a path the base does not have, so for a
+      commit that **ADDED** a file it reverts **nothing** — both legs are then the same tree, and
+      the "same count ⇒ pre-existing" rule below would fire on a measurement that never
+      happened. Revert **only the MODIFIED files**
+      (`git checkout <base> -- <the files the commit MODIFIED>`) when a revert is not available.
+      **A revert step that cannot be performed is NOT "the counts match"**: an error, an empty
+      `git status --short`, or two identical trees means the base leg is **unmeasured**, and the
+      report says so instead of quoting a count. The same count on a MEASURED base ⇒ the RED is
+      pre-existing: the report names it as a finding **against the base**, with its issue, and it
+      is not a REJECT of this commit. A different count ⇒ the commit raised it ⇒ the REJECT rule
+      above applies.
     - **A reviewer that CANNOT run the sweep** (build budget, no compiler, no time) writes
       **`NO VERDICT`** in place of the summary line, with the reason. It never skips the check
       silently: a report that carries a verdict but no sweep line is an incomplete review, and its
