@@ -7911,11 +7911,13 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     // §12.9 VARIANT, which `isSubtype` over declarations does
                     // not model; leave those alone rather than guess.
                     // `sema::hasVariantGenericParam`, NOT a hand-rolled walk
-                    // of `declaration->genericParams`: that reads the AST, so
-                    // for an IMPORTED type it answers "" (invariant) and this
-                    // check would reject a call §12.9 admits.
-                    // GenericParams.hpp is the ONE accessor for this fact
-                    // (umbrella #3152, family #3143).
+                    // of `declaration->genericParams`: that walk reads
+                    // `TypeSymbol::genericParams` — the SYMBOL vector, not the
+                    // AST — and `GenericParamSymbol::variance` carries the
+                    // marker for an IMPORTED type too (the metadata exports
+                    // it, the loader imports it), so it would have answered
+                    // the same. GenericParams.hpp is the ONE accessor for
+                    // this fact (umbrella #3152, family #3143).
                     //
                     // THIS GATE IS UNREACHABLE TODAY, and it used to hide that
                     // behind an example §12.9 forbids. §12.9 makes the
@@ -7933,12 +7935,12 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     // variance.
                     //
                     // CONSEQUENCE FOR THE HISTORY: change 3 of 899501ae /
-                    // 9ef7d389 — the swap from the AST-only walk to this
-                    // accessor — was therefore BEHAVIOUR-NEUTRAL. The two
-                    // answers agree on every program §12.9 admits, and the
-                    // only program on which they could differ (an imported
-                    // class or record carrying a variance marker) does not
-                    // compile.
+                    // 9ef7d389 — the swap from the hand-rolled walk to this
+                    // accessor — was therefore BEHAVIOUR-NEUTRAL: the two
+                    // answers agree on EVERY program (the walk read the
+                    // symbol vector, whose `variance` the loader populates
+                    // for an imported type), and the gate is unreachable
+                    // anyway (§12.9).
                     if (sema::hasVariantGenericParam(pt->declaration))
                         continue;
                     if (!reaches(at, pt) && !reaches(pt, at))
