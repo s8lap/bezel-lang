@@ -1099,6 +1099,66 @@ class GcClaimsLedgerTest(_GcBase):
         self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
         self.assertNotIn("would quarantine root scratch 'scratch_nested'", r.stdout)
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file: the shape cannot be built")
+    def test_an_unreadable_claims_ledger_refuses_the_scope(self):
+        """The SECOND shape rev-n30 found for #10302: a mode-000 ledger. The
+        base read it as "none found" — the live-claim guards were silently
+        inert and the scope reaped a live lane's tree. A ledger that cannot be
+        READ must REFUSE."""
+        root = self.build_root()
+        other_wt = self.tmp / "elsewhere" / "wt"
+        other_wt.mkdir(parents=True)
+        tree = root / "wt-deadbeef"
+        tree.mkdir()
+        (tree / "CMakeCache.txt").write_text("# cache\n")
+        _old(tree, 240)
+        c = self.tmp / "claims-mode000.tsv"
+        c.write_text("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n"
+                     + self.row(other_wt, "live:producing"))
+        c.chmod(0o000)
+        # no chmod-back: the temp dir's cleanup unlinks the file with the
+        # DIRECTORY's write permission, which it has.
+        env = dict(self.env, BEZEL_LANE_BUILD_ROOT=str(root))
+        env["BEZEL_STATUS_CLAIMS"] = str(c)
+        r = subprocess.run(["bash", str(GC), "--builds", "--apply"], cwd=str(self.repo.root),
+                           env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("would reap orphaned lane build tree %s" % tree, r.stdout)
+        self.assertTrue(tree.exists(), r.stdout)
+
+    def test_a_fifo_claims_ledger_refuses_the_scope(self):
+        """The THIRD shape rev-n30 found for #10302: a FIFO. The base handed it
+        to awk, which BLOCKS on a FIFO for ever — the reaper HUNG (rc=124
+        under a timeout). A ledger that is not a regular file must be REFUSED,
+        and refused at once."""
+        root = self.build_root()
+        other_wt = self.tmp / "elsewhere" / "wt"
+        other_wt.mkdir(parents=True)
+        tree = root / "wt-deadbeef"
+        tree.mkdir()
+        (tree / "CMakeCache.txt").write_text("# cache\n")
+        _old(tree, 240)
+        c = self.tmp / "claims-fifo.tsv"
+        os.mkfifo(str(c))
+        env = dict(self.env, BEZEL_LANE_BUILD_ROOT=str(root))
+        env["BEZEL_STATUS_CLAIMS"] = str(c)
+        # start_new_session so the whole group can be killed if the reaper
+        # hangs — a leftover reader would block on the FIFO for ever.
+        p = subprocess.Popen(["bash", str(GC), "--builds", "--apply"], cwd=str(self.repo.root),
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
+        try:
+            out, err = p.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+            self.fail("the reaper HUNG on a FIFO ledger — it must refuse it")
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertIn("REFUSED (the claims ledger is unusable)", out)
+        self.assertNotIn("would reap orphaned lane build tree %s" % tree, out)
+        self.assertTrue(tree.exists(), out)
+
 
 class ReapStaleTest(unittest.TestCase):
     """End to end against the live process table, as a DRY-RUN. The processes
