@@ -286,8 +286,9 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
 //     to attach an OperatorDecl (the type the operator parses to) and to
 //     render constructor stubs in the synthetic source (the operator body
 //     uses `new Vec3226<T>(a := …, b := …)` which needs a matching ctor
-//     declaration to typecheck — records have an implicit positional ctor
-//     the metadata does not carry).
+//     declaration to typecheck — the importer renders a stub for every
+//     declared constructor, and the metadata carries no construction of its
+//     own for a record).
 //   * LlvmBackend_Calls2.cpp emitMethodCall HARD route: accept OperatorDecl
 //     (in addition to MethodDecl) so the imported operator goes through
 //     #1059's emitInlineGenericMethod per-instantiation specialization
@@ -298,28 +299,33 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
 //   * `r.a` reads `"p-a"` (from `x.a`); `r.b` reads `"q-b"` (from `y.b`).
 //   * Exits 42 on the OK branch.
 //
-// #10232 (§9.1 / §9.2 / §22.7, v0.361): the record is now POSITIONAL
-// (`record Vec3226<T>(a: T, b: T)`) and the two constructions use §9.1's
-// GENERATED primary constructor (`new Vec3226<T>(x.a, y.b)`), instead of the
-// BODY record + named-arg construction this row used to spell. The reason is
-// the rule #10232 closes: a body-only record declares no constructor, so
-// `new Vec3226<T>(a := x.a, b := y.b)` — which type-checked only through the
-// unspecced "memberwise construction" admission — is rejected. §9.1 gives a
-// POSITIONAL record a generated primary constructor, so the same program with
-// the same expected output is still expressible, and the row keeps its
-// subject (an imported generic record's static operator returning the record
-// type, monomorphized on the importer side).
+// The record is a BODY record (§9.2) with a DECLARED constructor, and the
+// constructions use §22.5's NAMED arguments — `new Vec3226<T>(a := x.a,
+// b := y.b)` — which bind to the declared constructor's parameters `a` and
+// `b`. A body record declares no constructor of its own (#10232), so the
+// declared one is what makes the named-argument construction expressible;
+// §9.1's generated primary constructor belongs to a POSITIONAL record, whose
+// spelling of this shape is pinned by
+// `tests/codegen/imported_record_binary_op_positional_3228_test.cpp` rows
+// (a) and (b) — the same operator, the same consumer and the same expected
+// `p-a / q-b / OK` and exit 42.
 //
-// The body-record spelling is not silently dropped: it is covered by the
-// POSITIONAL-record twin in
-// `tests/codegen/imported_record_binary_op_positional_3228_test.cpp`, and the
-// BODY-record + DECLARED-constructor variant of this shape hits a separate,
-// pre-existing codegen defect (an imported generic record whose declared
-// constructor duplicates the importer's synthesized positional constructor
-// yields two distinct struct types for the same specialization, and the
-// importer-side monomorphization then aborts the LLVM IR verifier). That
-// defect is independent of #10232 — it reproduces with the rule reverted —
-// and is filed separately rather than fixed here.
+// The declared constructor's parameter list is a strict SUBSET of the
+// record's instance-field set — `constructor(a: T, b: T)` beside the fields
+// `a`, `b`, `c` — and that is deliberate. An imported record's synthetic
+// class renders a stub for every DECLARED constructor and, beside it, the
+// synthesized positional constructor over the instance fields; when the two
+// parameter lists coincide, the two constructors drive two separate
+// instantiations of the same specialization, the importer-side
+// monomorphization emits the operator against one of them and the call site
+// uses the other, and the LLVM IR verifier aborts the compilation. That is
+// #10269 — pre-existing, independent of #10232 (it reproduces with #10232's
+// rule reverted), and still open; the third field `c` keeps this row off that
+// path. `c` is assigned by the constructor (`this.c := b;`) so §7.9's
+// must-initialize rule holds: a field of bare type `T` under an unconstrained
+// parameter is not established defaultable (§14.1, §17.11), and §7.9's screen
+// does not reach such a field today (#10182), so an unassigned `c` would
+// compile now and be rejected once #10182 is fixed.
 BEZEL_TEST(xmod_generic_record_static_operator_3159,
            imported_generic_record_operator_record_return_spec_25_14_1) {
     auto dir = wtDir3159();
@@ -331,9 +337,15 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
 
     writeSource(aSrc.path,
         "module OpLib3226; "
-        "public record Vec3226<T>(a: T, b: T) "
+        "public record Vec3226<T> "
+        "  public a: T; "
+        "  public b: T; "
+        "  public c: T; "
+        "  public constructor(a: T, b: T) "
+        "    this.a := a; this.b := b; this.c := b; "
+        "  end constructor; "
         "  public static method operator +(x: Vec3226<T>, y: Vec3226<T>): Vec3226<T> "
-        "    return new Vec3226<T>(x.a, y.b); "
+        "    return new Vec3226<T>(a := x.a, b := y.b); "
         "  end; "
         "end Vec3226; ");
     writeSource(bSrc.path,
@@ -341,8 +353,8 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
         "import OpLib3226; "
         "public class C3226 "
         "  public static method Main(): int "
-        "    var p := new Vec3226<string>(\"p-a\", \"p-b\"); "
-        "    var q := new Vec3226<string>(\"q-a\", \"q-b\"); "
+        "    var p := new Vec3226<string>(a := \"p-a\", b := \"p-b\"); "
+        "    var q := new Vec3226<string>(a := \"q-a\", b := \"q-b\"); "
         "    var r := p + q; "
         "    Console.WriteLine(r.a); "
         "    Console.WriteLine(r.b); "
