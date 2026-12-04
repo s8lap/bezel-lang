@@ -34,12 +34,24 @@
 # #F" DOES close #F (quoting gives no protection). Same #NNN (3+ digits)
 # shape, order and de-duplication as the default mode. The default output is
 # unchanged; the two are reported side by side by pick_ledger.sh.
+# WHITESPACE between the keyword and the reference INCLUDES A NEWLINE: a
+# keyword at the end of a line and the #NNN at the start of the next still
+# close (MEASURED 2026-12-04: commits 8d231fa9c5 and fbe222134d closed
+# #3500 and #3310 that way). The rule itself lives in
+# scripts/pick_github_refs.py, the single source for both modes below.
+#
+# --github-refs prints ONE LINE PER CLOSING REFERENCE instead of the issue
+# set, so a reader can see WHICH keyword carries WHICH issue:
+#   <issue> TAB <keyword> TAB <subject|body> TAB <same-line|newline-split>
 #
 # Usage:  <commit message> | scripts/pick_issues.sh     # prints "#A #B" or ""
 #         scripts/pick_issues.sh <rev>                  # same, for a commit
 #         scripts/pick_issues.sh --infer-kind [<rev>]   # prints fix | other
 #         scripts/pick_issues.sh --github [<rev>]       # issues GitHub would close
+#         scripts/pick_issues.sh --github-refs [<rev>]  # one line per reference
 set -uo pipefail
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 subject() { if [ -n "${1:-}" ]; then git log -1 --format=%s "$1"; else head -n 1; fi; }
 
@@ -58,10 +70,20 @@ if [ "${1:-}" = --infer-kind ]; then
 fi
 
 if [ "${1:-}" = --github ]; then
-  if [ -n "${2:-}" ]; then git log -1 --format=%B "$2"; else cat; fi \
-    | grep -oiP '(?<![A-Za-z0-9_])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t]*:?[ \t]*\K#[0-9]{3,}' \
-    | awk '!seen[$0]++' | paste -sd' '
-  exit 0
+  # The rule lives in scripts/pick_github_refs.py; this is its entry point.
+  if [ -n "${2:-}" ]; then
+    exec "$HERE/pick_github_refs.py" --issues --rev "$2"
+  else
+    exec "$HERE/pick_github_refs.py" --issues --stdin
+  fi
+fi
+
+if [ "${1:-}" = --github-refs ]; then
+  if [ -n "${2:-}" ]; then
+    exec "$HERE/pick_github_refs.py" --rev "$2"
+  else
+    exec "$HERE/pick_github_refs.py" --stdin
+  fi
 fi
 
 subject "${1:-}" | grep -oE '#[0-9]{3,}' | awk '!seen[$0]++' | paste -sd' '

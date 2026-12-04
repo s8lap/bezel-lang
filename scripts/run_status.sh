@@ -243,10 +243,13 @@ probe_staging() {
   # measures the target must use that rule. The subject-only figure is kept
   # as a second number (it counts the narrow commits' issues, which is a
   # different question).
-  banked="$(cd "$STAGING" && "$HERE/pick_ledger.sh" origin/main..HEAD 2>/dev/null \
-              | sed -n 's/^github-closable issues: \([0-9]*\).*/\1/p')"
-  fixes_named="$(cd "$STAGING" && "$HERE/pick_ledger.sh" origin/main..HEAD 2>/dev/null \
-              | sed -n 's/^distinct fix issues: \([0-9]*\).*/\1/p')"
+  # ONE ledger call, TWO figures out of it. The ledger also asks GitHub for
+  # each closable issue's state (the "already closed at push time"
+  # subtraction, #7515), so calling it twice would double that network work
+  # for the same two numbers.
+  ledger_out="$(cd "$STAGING" && "$HERE/pick_ledger.sh" origin/main..HEAD 2>/dev/null)"
+  banked="$(printf '%s\n' "$ledger_out" | sed -n 's/^github-closable issues: \([0-9]*\).*/\1/p')"
+  fixes_named="$(printf '%s\n' "$ledger_out" | sed -n 's/^distinct fix issues: \([0-9]*\).*/\1/p')"
   [ -n "$banked" ] || banked="n/a"
   [ -n "$fixes_named" ] || fixes_named="n/a"
   if [ "$banked" != n/a ] && [ "$banked" -ge "$TARGET" ]; then st=FLAG
