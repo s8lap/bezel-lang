@@ -36,7 +36,10 @@
 #              FLAG: >= 90%, or either is not a symlink.
 #   staging    (with --staging) branch, tip, commits over origin/main, and distinct
 #              fix issues banked (scripts/pick_ledger.sh: kind=fix commits
-#              only, see scripts/pick_issues.sh). FLAG: banked >= --target.
+#              only, see scripts/pick_issues.sh). FLAG: banked >= --target, or
+#              the closure figure is UNKNOWN (the ledger's GitHub-closure
+#              analysis FAILED -- #10287: it used to print 0 there, and the row
+#              read `closable 0/100` with the status OK, a silent zero).
 #   lanes      active lane count from scripts/lane_status.sh, with the live
 #              per-lane build-process count and the box-wide heavy-process count.
 #   pool       live lanes of the firm pool, counted from the run's claims.tsv
@@ -247,12 +250,23 @@ probe_staging() {
   # each closable issue's state (the "already closed at push time"
   # subtraction, #7515), so calling it twice would double that network work
   # for the same two numbers.
+  #
+  # A MISSING FIGURE IS NOT A ZERO (#10287). MEASURED 2026-12-05: when the
+  # ledger's GitHub-closure analysis FAILED, the ledger printed 0 -- and this
+  # row, which discards the ledger's stderr, then read `closable 0/100` with
+  # the status OK: a SILENT ZERO that looked healthy, on the very number the
+  # run's haul target is measured against. The ledger now prints `unknown`
+  # for that case, and a row that cannot measure the haul FLAGS.
   ledger_out="$(cd "$STAGING" && "$HERE/pick_ledger.sh" origin/main..HEAD 2>/dev/null)"
   banked="$(printf '%s\n' "$ledger_out" | sed -n 's/^github-closable issues: \([0-9]*\).*/\1/p')"
   fixes_named="$(printf '%s\n' "$ledger_out" | sed -n 's/^distinct fix issues: \([0-9]*\).*/\1/p')"
-  [ -n "$banked" ] || banked="n/a"
-  [ -n "$fixes_named" ] || fixes_named="n/a"
-  if [ "$banked" != n/a ] && [ "$banked" -ge "$TARGET" ]; then st=FLAG
+  if [ -z "$banked" ]; then
+    banked="unknown"
+    st=FLAG
+    ACTIONS+=("staging: the GitHub-closure figure is UNKNOWN — the ledger's analysis FAILED (scripts/pick_github_refs.py); the haul count is NOT zero")
+  fi
+  [ -n "$fixes_named" ] || fixes_named="unknown"
+  if [ "$banked" != unknown ] && [ "$banked" -ge "$TARGET" ]; then st=FLAG
     ACTIONS+=("staging: $banked issues GitHub would close (target $TARGET) — run scripts/pregate.sh, then gate")
   fi
   row staging "$st" "${br:-(detached)} @ $tip | +$ahead over origin/main | closable $banked/$TARGET | fix-named $fixes_named"

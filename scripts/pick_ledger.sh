@@ -63,6 +63,11 @@
 #     come from `gh api`; a question that cannot be answered is reported as
 #     unknown, never as closed). Set BEZEL_LEDGER_NO_CLOSED=1 (or pass
 #     --no-closed) to skip that step.
+#   * A FAILED ANALYSIS IS `unknown`, NEVER 0 (#10287). If the GitHub-closure
+#     analysis cannot run, the two figures below read `unknown` and a warning
+#     line says why. A zero there would be a SILENT ZERO -- "this range closes
+#     nothing" and "the tool that counts it broke" are different answers, and
+#     only the second one is a broken tool.
 # Read-only. Works from any worktree (notes live in the common git dir).
 set -uo pipefail
 
@@ -204,8 +209,30 @@ fi   # GITHUB_ONLY
 # one. ONE call for the whole range: scripts/pick_github_refs.py owns the
 # rule (a closing keyword closes exactly the ONE reference that follows it,
 # whitespace -- NEWLINES INCLUDED -- and an optional colon between).
+#
+# A FAILED ANALYSIS IS NEVER A ZERO (#10287). MEASURED 2026-12-05: when the
+# analysis failed -- a crash, a missing python3, an unreadable revision --
+# this script printed `github-closable issues: 0` and exited 0, and
+# scripts/run_status.sh (which discards this script's stderr) then read
+# `closable 0/100` with the row's status OK: a SILENT ZERO that looked
+# healthy, on the very number the run's haul target is measured against.
+# So the analysis's EXIT STATUS is read here: a non-zero exit means the
+# analysis did not run, and the figures are then `unknown`, never `0`.
+#
+# THE EXIT CODE of THIS script stays 0: the report WAS produced, and the
+# report says `unknown` loudly. A non-zero exit would be invisible to the
+# one caller that matters (run_status.sh discards this script's stderr) and
+# would say "the ledger broke" when the ledger did not.
+GH_FAILED=0
+GH_WHY=""
 if [ -n "$shas" ]; then
-  gh_refs="$("$HERE/pick_github_refs.py" --revs-stdin <<< "$shas")" || gh_refs=""
+  gh_refs="$("$HERE/pick_github_refs.py" --revs-stdin <<< "$shas")"
+  gh_rc=$?
+  if [ "$gh_rc" -ne 0 ]; then
+    GH_FAILED=1
+    GH_WHY="the GitHub-closure analysis FAILED (pick_github_refs.py exited $gh_rc)"
+    gh_refs=""
+  fi
   while IFS=$'\t' read -r g_sha g_issue g_kw g_where g_shape; do
     [ -n "${g_issue:-}" ] || continue
     GH[$g_issue]=1
@@ -216,14 +243,20 @@ if [ -n "$shas" ]; then
     GHREF[$g_issue]="${GHREF[$g_issue]:-}${g_sha:0:10} $g_kw($g_where$g_shape_s)  "
   done <<< "$gh_refs"
 fi
-echo "distinct issues GitHub would close (keyword rule, subject+body, any kind): ${#GH[@]}"
+if [ "$GH_FAILED" = 1 ]; then
+  gh_count="unknown"
+  echo "$GH_WHY -- the closure figures below are UNKNOWN, not 0"
+else
+  gh_count="${#GH[@]}"
+fi
+echo "distinct issues GitHub would close (keyword rule, subject+body, any kind): $gh_count"
 # THE HAUL FIGURE, machine-readable. MEASURED 2026-11-03 (the R38 run): a
 # `narrow #NNNN:` subject names an issue in PROSE, but `narrow` is NOT a
 # GitHub closing keyword -- so such a commit closes NOTHING when the branch
 # is pushed, while the subject-only rule counts it. A run whose target is
 # "N+ issue CLOSURES" must therefore be measured with GitHub's OWN rule, and
 # this line is that number. run_status.sh's `staging` row reads it.
-echo "github-closable issues: ${#GH[@]}"
+echo "github-closable issues: $gh_count"
 
 # WOULD-CLOSE IS NOT NEWLY-CLOSED (#7515). An issue that was ALREADY CLOSED
 # before the range's base commit is one GitHub will not close again for this
@@ -237,6 +270,8 @@ closed_why=""
 base="${RANGE%%..*}"
 if [ "$NO_CLOSED" = 1 ]; then
   closed_why="skipped (--no-closed)"
+elif [ "$GH_FAILED" = 1 ]; then
+  closed_why="the GitHub-closure analysis failed"
 elif [ "${#GH[@]}" -eq 0 ]; then
   closed_why="no issue to check"
 elif [ "$base" = "$RANGE" ]; then

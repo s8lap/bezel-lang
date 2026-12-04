@@ -58,6 +58,16 @@ comparable with the push's own closed count. `unknown` means the question
 could not be answered (no `gh`, no network, no such issue) -- the caller
 counts those separately and never treats them as closed.
 
+THE EXIT-STATUS CONTRACT (#10287). A zero exit means THE ANALYSIS RAN: every
+revision given was read and every closing reference it holds was printed. A
+non-zero exit means THE ANALYSIS DID NOT RUN -- a revision could not be read,
+no revisions were given, or the tool was misused. The two are DIFFERENT
+ANSWERS and only the second is a broken tool, so a caller MUST read a
+non-zero exit as "the figure is UNKNOWN", never as "0". MEASURED 2026-12-05:
+`messages_for` used to swallow a `git log` failure and return an empty list,
+so the ledger read the failure as "this range closes nothing" and printed
+`github-closable issues: 0` -- a silent zero that looked healthy.
+
 Usage:
     pick_github_refs.py --rev <sha> [--rev <sha>...]   # one line per reference
     pick_github_refs.py --revs-stdin                   # revs on stdin, one per line
@@ -176,15 +186,23 @@ def closed_state(numbers, slug, before, jobs=8):
 
 
 def messages_for(revs):
-    """[(sha, message)] for the given revisions, in the order given."""
+    """(ok, [(sha, message)]) for the given revisions, in the order given.
+
+    `ok` is False when the revisions could NOT be read. That is a DIFFERENT
+    answer from "there are no closing references in them", and the difference
+    matters: the ledger counts the second and must report the first (#10287).
+    So the failure is reported, never swallowed -- a swallowed `git log`
+    failure used to reach the ledger as an empty result and be printed as
+    `github-closable issues: 0`, a silent zero that read healthy.
+    """
     if not revs:
-        return []
+        return True, []
     p = subprocess.run(
         ["git", "log", "--no-walk=unsorted", "--stdin", "--format=%H%x1f%B%x1e"],
         input="\n".join(revs) + "\n", capture_output=True, text=True)
     if p.returncode != 0:
         sys.stderr.write("pick_github_refs: git log failed: %s\n" % p.stderr.strip())
-        return []
+        return False, []
     out = []
     for rec in p.stdout.split("\x1e"):
         rec = rec.strip("\n")
@@ -192,7 +210,7 @@ def messages_for(revs):
             continue
         sha, _, body = rec.partition("\x1f")
         out.append((sha.strip(), body))
-    return out
+    return True, out
 
 
 def main(argv=None):
@@ -253,7 +271,12 @@ def main(argv=None):
         return 2
 
     all_refs = []
-    for sha, body in messages_for(revs):
+    ok, messages = messages_for(revs)
+    if not ok:
+        # THE ANALYSIS DID NOT RUN. A non-zero exit says so, so the caller
+        # reports an UNKNOWN figure instead of a silent 0 (#10287).
+        return 3
+    for sha, body in messages:
         refs = analyse(body)
         all_refs.extend(refs)
         if args.issues:
