@@ -49,6 +49,7 @@ BEZEL_TEST(record_this_value_propagation_1759, field_assign_this_copies_struct) 
         "module M; "
         "record P "
         "  public property K: int; "
+        "  public constructor(K: int) this.K := K; end constructor; "
         "  public method Stash(sink: Sink): int  sink.Held := this; return K; end Stash; "
         "end P; "
         "class Sink "
@@ -74,19 +75,26 @@ BEZEL_TEST(record_this_value_propagation_1759, field_assign_this_copies_struct) 
 // the record no-ctor §7.9 screen now correctly flags a body-only record's
 // non-nullable-string auto-property too — `string` is not defaultable,
 // ExprTypecheck_Exprs.cpp's `defaultIllFormed` — so a bare `property Name:
-// string;` with no constructor is rejected, since the SAME implicit
-// memberwise construction this test's `new P(Name := ..., K := 1)` uses also
-// admits omitting `Name` entirely, e.g. `new P(K := 1)`, which would leave it
-// unset). The initializer is overridden by the named argument at each `new
-// P(...)` call site below (verified: a field initializer's default is used
-// only when a construction omits the corresponding named argument), so this
-// is orthogonal to what the test exercises.
+// string;` with no constructor is rejected). The initializer is overridden by
+// the constructor's parameter at each `new P(...)` call site below (verified:
+// a field initializer's default is used only when a construction omits the
+// corresponding named argument), so this is orthogonal to what the test
+// exercises.
+//
+// #10232 (v0.361): the record now DECLARES a constructor, because a body
+// record's constructors are the ones its body declares — §22.7 hands a
+// record's construction surface to §9.1/§9.2, and neither gives a body-only
+// record one — so `new P(Name := ..., K := 1)` has a constructor to bind.
+// The comment's original rationale for the initializer ("the same implicit
+// memberwise construction ... admits omitting `Name` entirely") described an
+// admission the spec does not state; the constructor removes it.
 BEZEL_TEST(record_this_value_propagation_1759, return_this_copies_struct) {
     BEZEL_EXPECT_EQ(runFull(
         "module M; "
         "record P "
         "  public property Name: string := \"\"; "
         "  public property K: int; "
+        "  public constructor(Name: string, K: int) this.Name := Name; this.K := K; end constructor; "
         "  public method Copy(): P  return this; end Copy; "
         "end P; "
         "class C "

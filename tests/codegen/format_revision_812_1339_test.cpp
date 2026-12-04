@@ -210,7 +210,7 @@ BEZEL_TEST(format_revision_812_1339, iformattable_record_dispatch) {
     BEZEL_EXPECT_EQ(run(R"BZ(
 module M;
 record Money: IFormattable
-  public Amount: int;
+  public Amount: int; public constructor(Amount: int) this.Amount := Amount; end constructor;
   public method ToString(format: string): string
     return $"[{format}:{this.Amount}]";
   end ToString;
@@ -272,7 +272,7 @@ BEZEL_TEST(format_revision_812_1339, sema_ok_iformattable_and_alignment) {
     BEZEL_EXPECT_EQ(run(R"BZ(
 module M;
 record Money: IFormattable
-  public Amount: int;
+  public Amount: int; public constructor(Amount: int) this.Amount := Amount; end constructor;
   public method ToString(format: string): string
     return $"[{this.Amount}]";
   end ToString;

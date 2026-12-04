@@ -208,7 +208,7 @@ BEZEL_TEST(codegen_virtual_property_nullable_set_2927, other_callers_of_the_sett
     BEZEL_EXPECT_EQ(runProg(
         "module V2927d; "
         "public record Pt "
-        "  public x: int; "
+        "  public x: int; public constructor(x: int) this.x := x; end constructor; "
         "end Pt; "
         "public interface IHasQ "
         "  property PP: Pt?; "

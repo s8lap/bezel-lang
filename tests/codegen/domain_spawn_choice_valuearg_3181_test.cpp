@@ -559,7 +559,7 @@ BEZEL_TEST(domain_spawn_choice_valuearg_3181,
         "import System.Threading; "
         "public record Pair "
         "  public x: int; "
-        "  public y: int; "
+        "  public y: int; public constructor(x: int, y: int) this.x := x; this.y := y; end constructor; "
         "end Pair; "
         "class P "
         "  public static method Use(p: Pair): int "

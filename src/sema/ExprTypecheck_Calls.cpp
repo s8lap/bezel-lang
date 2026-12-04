@@ -37011,7 +37011,7 @@ void ExprTC::checkArgsAgainstParams(
 // permitted on this body record. The original #4059 fix measured a
 // SILENT ZERO-FILL defect on a body record that had body fields or
 // auto-properties WITHOUT `:=` initializers and no other supplying
-// channel (no memberwise args, no with-clause). The defect shape is
+// channel (no with-clause). The defect shape is
 // *body fields/properties without initializers*: every body field is
 // zero-filled, the user observes a value that no constructor produced,
 // and the compiler silently let it through. We REJECT only when the
@@ -38277,17 +38277,18 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
         // declared-ctor form) so the fix-validator rows stay green-tick.
         //
         // narrow #4059 (§9.1 / §9.2, v0.295): the SILENT ZERO-FILL defect
-        // the fix measured only occurs when ALL four of:
+        // the fix measured only occurs when ALL FOUR of:
         //   * `ctors.empty()` (no declared instance ctor — already checked)
-        //   * `ne.args.empty()` (no positional / named memberwise args)
+        //   * `ne.args.empty()` (no arguments at all — #10232 rejects the
+        //     argument forms outright, so this is the only form left)
         //   * `!inWithExprSource_` (no `with(...)` construction form, §9.5)
         //   * the body record has body fields/properties WITHOUT initializers
         //     (the `recordAllowsZeroArgNew` predicate returns false ONLY for
         //     the silent-zero-fill defect shape — body fields/properties with
         //     no `:=` inits and no methods to construct via)
-        // Each alternative is a legitimate §9.1/§9.2 memberwise-construction
-        // path that pre-fix code relied on: positional/named args, a `with`
-        // clause, or field initializers on the body. The narrow further-fix
+        // The remaining supplying channels are a `with` clause, which
+        // assigns the fields directly (§9.5), and a field initializer on the
+        // body, which IS the construction; the narrow further-fix
         // (`recordAllowsZeroArgNew`) adds one more allow: a record with NO
         // body fields/properties at all (methods-only body or literally-empty
         // body) — there is nothing to silently zero-fill, so `new T()` is
@@ -38295,6 +38296,58 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
         // CLASS (§22.7) but, for a body-only record, the implicit default is
         // only WRONG when nothing else is supplying values — anything else IS
         // the construction.
+        //
+        // #10232 (§9.1 / §9.2 / §22.7, v0.361) closes the argument forms: a
+        // body record's constructors are the ones its body DECLARES, so a
+        // record that declares none has no constructor for an argument list
+        // to bind to — see that fix's arm above.
+        // fix #10232 (§9.1 / §9.2 / §22.7, v0.361): a body-only RECORD's
+        // constructor surface is EXACTLY what §9.1/§9.2 declare — §22.7's
+        // closing sentence puts it beyond doubt: "The rule is stated for the
+        // class kind: a record's construction surface is §9.1/§9.2's."
+        // §9.1 generates a primary constructor ONLY for a POSITIONAL record
+        // ("For each positional record, the compiler generates: — A primary
+        // constructor whose parameters are the positional fields"); §9.2
+        // gives a body record only its DECLARED constructors (and the
+        // `default(T)` zero value). A body-only record that declares none
+        // therefore has NO constructor at all, so `new T(...)` with
+        // arguments matches none — the same rule §17.7 states for a
+        // builtin: "A builtin declaring no constructor ... admits no
+        // `new T(...)` at any argument list", and "exactly as for an
+        // identically-shaped user record".
+        //
+        // The `narrow #4059` carve-out below assumed a "memberwise
+        // construction" path the spec does not state — `grep -n memberwise
+        // docs/Bezel_Language_Spec.md` returns nothing, and the only
+        // member-replacement form §9.2/§9.5 give a body record is the
+        // `with(...)` clause, which supplies FIELD values, not constructor
+        // arguments. So the arity check was gated OFF for the Record kind
+        // and the call fell through to codegen's storage-level
+        // construction: `new BoxI(42)` against
+        // `record BoxI { public Value: int; } end BoxI;` compiled clean and
+        // stored the 42 (measured: the program printed 42). #10232 closes
+        // that hole.
+        //
+        // The rejection is placed HERE — in the arm that decides the type
+        // has NO constructor — so it covers every call site: positional and
+        // named arguments alike, and the local and the imported mirror
+        // below. The zero-arg form keeps #4059's narrower behaviour (a
+        // record whose fields carry initializers, or a record with no
+        // fields at all, admits `new T()`), and the `with`-clause carve-out
+        // is untouched: `new T() with(F := v)` supplies every field through
+        // the with-clause and needs no constructor (§9.5).
+        if (t->kind == ast::TypeDeclKind::Record && !ne.args.empty()) {
+            ctx_.diagnostics().report(
+                Severity::Error, ne.span.begin,
+                std::string("`new ") + std::string(t->name) +
+                "` requires a declared constructor accepting " +
+                std::to_string(ne.args.size()) +
+                " argument(s) — body records do not synthesize an "
+                "implicit default constructor (§9.1 / §9.2 / §22.7, "
+                "#4059, #10232); declare one, or use `default(" +
+                std::string(t->name) + ")` for the zero value");
+            return;
+        }
         if (t->kind == ast::TypeDeclKind::Record && !inWithExprSource_ &&
             ne.args.empty() && !recordAllowsZeroArgNew(*t)) {
             ctx_.diagnostics().report(
@@ -38315,19 +38368,13 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
         // a zero-parameter constructor.
         //
         // narrow #4059 (§9.1 / §9.2, v0.295): the §22.7 implicit-default
-        // premise applies ONLY to a CLASS — for a body-only RECORD, the
-        // memberwise-construction paths (positional / named args, with-
-        // clause, field initializers) are legitimate §9.1/§9.2 forms whose
-        // binding is the caller's responsibility, NOT the implicit-default
-        // arity check. Pre-#4059 a body-only record with args skipped
-        // `checkNewExprArgs` entirely (`t->hasPositionalFields` gate), so
-        // the `new T(a, b)` and `new T(name := v)` shapes were accepted;
-        // #4059's gate widening brought them here and the implicit-default
-        // arm's "X args but takes 0" message started firing on legitimate
-        // memberwise constructions. Gate the arity check on `Record` so a
-        // body-only record with memberwise args falls through to the
-        // ctors.size() == 1 branch (which is empty here too) and on to
-        // codegen, matching the pre-#4059 memberwise-bind behaviour.
+        // premise applies ONLY to a CLASS — a body-only RECORD has no
+        // implicit default constructor either (§22.7's closing sentence;
+        // §9.1/§9.2 own the record's construction surface), so the
+        // zero-arg form is handled by the two record arms above and the
+        // argument form by #10232's arm. The carve-out that used to sit
+        // here rested on a "memberwise construction" premise the spec does
+        // not state; see #10232's comment above.
         if (t->kind != ast::TypeDeclKind::Record && !ne.args.empty()) {
             ctx_.diagnostics().report(
                 Severity::Error, ne.span.begin,
@@ -38680,7 +38727,31 @@ void ExprTC::checkImportedNewExprArgs(
         // body fields/properties (only methods, or nothing) admits zero-arg
         // construction too. For records WITH positional/named args (the
         // memberwise path), the §22.7 arity check below is also gated on
-        // `kind != Record` (same rationale as the local twin).
+        // `kind != Record` — the local twin's #10232 arm now rejects that
+        // path outright (a body-only record with no declared constructor has
+        // no constructor at all, §22.7's closing sentence; §9.1/§9.2 own
+        // the record's construction surface), and this mirror carries the
+        // same rejection so a module boundary cannot re-admit it.
+        //
+        // fix #10232 (§9.1 / §9.2 / §22.7, v0.361): an IMPORTED body-only
+        // record that declares no constructor has none either — the same
+        // rule the local twin applies, and the same rule §17.7 states for
+        // a builtin ("A builtin declaring no constructor ... admits no
+        // `new T(...)` at any argument list"). Placed here, in the arm
+        // that decides the type has no constructor, so it covers the
+        // positional and the named-argument spellings alike.
+        if (t->kind == ast::TypeDeclKind::Record && !ne.args.empty()) {
+            ctx_.diagnostics().report(
+                Severity::Error, ne.span.begin,
+                std::string("`new ") + std::string(t->name) +
+                "` requires a declared constructor accepting " +
+                std::to_string(ne.args.size()) +
+                " argument(s) — body records do not synthesize an "
+                "implicit default constructor (§9.1 / §9.2 / §22.7, "
+                "#4059, #10232); declare one, or use `default(" +
+                std::string(t->name) + ")` for the zero value");
+            return;
+        }
         if (t->kind == ast::TypeDeclKind::Record && !inWithExprSource_ &&
             ne.args.empty() && !recordAllowsZeroArgNew(*t)) {
             ctx_.diagnostics().report(

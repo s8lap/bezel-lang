@@ -95,7 +95,7 @@ BEZEL_TEST(assigned_identity_hash_2055, within_run_stable_base_gethashcode) {
 BEZEL_TEST(assigned_identity_hash_2055, within_run_stable_boxed_default) {
     BEZEL_EXPECT_EQ(runAotOut(
         "module M; "
-        "record Rec public x: int; end Rec; "
+        "record Rec public x: int; public constructor(x: int) this.x := x; end constructor; end Rec; "
         "class C public static method Main(): int "
         "  var r := new Rec(7); "
         "  var o: Object := r; "            // boxes Rec; uses box-default thunk

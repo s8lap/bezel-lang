@@ -246,7 +246,7 @@ BEZEL_TEST(sema_invariant_predicate_non_bool_value_10057,
     auto r = runAot(R"bzl(module P10057;
 public record Point
   public X: int;
-  public Y: int;
+  public Y: int; public constructor(X: int, Y: int) this.X := X; this.Y := Y; end constructor;
 end Point;
 public class C
   private _p: Point;

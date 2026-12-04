@@ -22,9 +22,19 @@ module M2198;
 class C
   public static method Main(): int
     // §21.10 LocalTypeDecl: local record used after declaration.
+    // #10232 (§9.1 / §9.2 / §22.7, v0.361): the record DECLARES a
+    // constructor, because a body record's constructors are the ones its
+    // body declares — §22.7 hands a record's construction surface to
+    // §9.1/§9.2, and neither gives a body-only record one — so `new Point(1, 2)`
+    // has a constructor to bind. The case's subject (a LOCAL record
+    // declaration is usable in subsequent statements) is untouched.
     record Point
       public X: int;
       public Y: int;
+      public constructor(x: int, y: int)
+        X := x;
+        Y := y;
+      end constructor;
     end Point;
 
     var p := new Point(1, 2);

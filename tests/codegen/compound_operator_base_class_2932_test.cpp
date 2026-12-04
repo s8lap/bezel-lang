@@ -160,7 +160,7 @@ BEZEL_TEST(codegen_compound_operator_base_class_2932, own_type_operator_unchange
     BEZEL_EXPECT_EQ(runProg(
         "module B2932d; "
         "public record Scale "
-        "  public k: int; "
+        "  public k: int; public constructor(k: int) this.k := k; end constructor; "
         "  public static method operator *(x: int, s: Scale): int "
         "    return x * s.k; "
         "  end; "

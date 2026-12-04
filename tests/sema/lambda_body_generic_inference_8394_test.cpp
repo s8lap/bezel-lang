@@ -442,7 +442,7 @@ public class Box
   public constructor(n: string, a: int) Name := n; Age := a; end constructor;
 end Box;
 public record RK: IComparable<RK>
-  public v: int;
+  public v: int; public constructor(v: int) this.v := v; end constructor;
   public method CompareTo(other: RK): int
     return this.v - other.v;
   end CompareTo;

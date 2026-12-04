@@ -278,7 +278,7 @@ BEZEL_TEST(codegen_field_initializer_slot_width_2903, unchanged_shapes_control) 
         "module F2903g; "
         "public record Pt "
         "  public x: int; "
-        "  public y: int; "
+        "  public y: int; public constructor(x: int, y: int) this.x := x; this.y := y; end constructor; "
         "end Pt; "
         "public class Box "
         "  public _l: long?    := 42; "

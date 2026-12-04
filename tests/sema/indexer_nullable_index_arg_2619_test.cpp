@@ -86,7 +86,7 @@ constexpr const char* kDecls =
     "class EnumIdx public property [e: E]: int => 5; end EnumIdx; "
     "class NullIdx public property [i: int?]: int => 9; end NullIdx; "
     "class Box<T> public property [k: T]: int => 3; end Box; "
-    "record Rec public x: int; public property [i: int]: int => i * 2; "
+    "record Rec public x: int; public constructor(x: int) this.x := x; end constructor; public property [i: int]: int => i * 2; "
     "end Rec; ";
 
 // A compilation unit made of kDecls + a class C wrapping `body`. `NI()` is the
@@ -429,7 +429,7 @@ BEZEL_TEST(sema_indexer_nullable_index_arg_2619,
         "class EnumIdx public property [e: E]: int => 5; end EnumIdx; "
         "class NullIdx public property [i: int?]: int => 9; end NullIdx; "
         "class Box<T> public property [k: T]: int => 3; end Box; "
-        "record Rec public x: int; public property [i: int]: int => i * 2; "
+        "record Rec public x: int; public constructor(x: int) this.x := x; end constructor; public property [i: int]: int => i * 2; "
         "end Rec; "
         "class C "
         "  private static method NI(): int? => null; "

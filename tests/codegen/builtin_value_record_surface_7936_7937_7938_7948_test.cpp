@@ -171,7 +171,7 @@ BEZEL_TEST(builtin_value_record_surface, imported_record_named_timespan_keeps_it
     mods.push_back({"Lib", R"BZ(
 module Lib;
 public record TimeSpan: IComparable<TimeSpan>
-  public v: int;
+  public v: int; public constructor(v: int) this.v := v; end constructor;
   public method CompareTo(other: TimeSpan): int
     return this.v - other.v;
   end CompareTo;
@@ -216,7 +216,7 @@ BEZEL_TEST(builtin_value_record_surface, qualified_type_argument_parses_and_bind
     mods.push_back({"Lib", R"BZ(
 module Lib;
 public record DateTime: IComparable<DateTime>
-  public v: int;
+  public v: int; public constructor(v: int) this.v := v; end constructor;
   public method CompareTo(other: DateTime): int
     return this.v - other.v;
   end CompareTo;

@@ -31,6 +31,15 @@ module Conf;
 public record Pt
   public x: int;
   public y: int;
+  // #10232 (§9.1 / §9.2 / §22.7, v0.361): a body record's constructors are
+  // the ones its body DECLARES — §22.7 hands a record's construction surface
+  // to §9.1/§9.2, and neither gives a body-only record a constructor — so
+  // `new Pt(1, 2)` needs a declared one. The case's subject (§21.4's Object
+  // annotation over Array<T> elements) is untouched by the added member.
+  public constructor(px: int, py: int)
+    x := px;
+    y := py;
+  end constructor;
 end Pt;
 
 public class Cls

@@ -105,6 +105,14 @@ std::pair<int, std::string> runCapture(const std::string& exe) {
 //   on `BEZEL_EXPECT_TRUE(rb.success)`.
 // - post-fix: `r` is correctly typed `int` (the operator's return substitutes
 //   to `int`), the executable compiles, runs, prints 7, exits 7.
+//
+// #10232 (§9.1 / §9.2 / §22.7, v0.361): the record now DECLARES a
+// constructor. A body-only record declares no constructor, so
+// `new Vec3159<int>(a := 5, b := 100)` — which type-checked only through the
+// unspecced "memberwise construction" admission — is rejected (§22.7 hands a
+// record's construction surface to §9.1/§9.2, and neither gives a body-only
+// record one). The declared constructor is the one the rule demands; the
+// operator, the substitution and the expected output are unchanged.
 BEZEL_TEST(xmod_generic_record_static_operator_3159,
            imported_generic_record_operator_primitive_return_spec_25_14_1) {
     auto dir = wtDir3159();
@@ -118,7 +126,7 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
         "module OpLib3159; "
         "public record Vec3159<T> "
         "  public a: T; "
-        "  public b: T; "
+        "  public b: T; public constructor(a: T, b: T) this.a := a; this.b := b; end constructor; "
         "  public static method operator +(x: Vec3159<T>, y: Vec3159<T>): T "
         "    return y.a; "
         "  end; "
@@ -155,6 +163,10 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
 
 // The byte-identical control: record + operator + Main all in one module.
 // Already passes today; the fix MUST NOT regress it. Prints 7 / exits 7.
+//
+// #10232 (§9.1 / §9.2 / §22.7, v0.361): same as the imported twin — the
+// record declares the constructor the rule demands, so
+// `new Vec3159<int>(a := 5, b := 100)` binds to it.
 BEZEL_TEST(xmod_generic_record_static_operator_3159,
            same_module_generic_record_operator_control_spec_25_14_1) {
     auto dir = wtDir3159();
@@ -166,7 +178,7 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
         "module OpLib3159; "
         "public record Vec3159<T> "
         "  public a: T; "
-        "  public b: T; "
+        "  public b: T; public constructor(a: T, b: T) this.a := a; this.b := b; end constructor; "
         "  public static method operator +(x: Vec3159<T>, y: Vec3159<T>): T "
         "    return y.a; "
         "  end; "
@@ -197,6 +209,11 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
 // result-type fallback this fix extends). This case proves the imported arm
 // was the right place to grow the substitution — keeping the fallback
 // symmetric, not doubling it. Prints 11 / 22 / exits 11.
+//
+// #10232 (§9.1 / §9.2 / §22.7, v0.361): the non-generic record now DECLARES
+// a constructor, for the same reason as the generic twin: a body-only record
+// declares none, so `new Pair3159(a := …, b := …)` is rejected without one.
+// The operator body and the expected output are unchanged.
 BEZEL_TEST(xmod_generic_record_static_operator_3159,
            imported_non_generic_record_operator_control_spec_25_9) {
     auto dir = wtDir3159();
@@ -210,7 +227,7 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
         "module Op2Lib3159; "
         "public record Pair3159 "
         "  public a: int; "
-        "  public b: int; "
+        "  public b: int; public constructor(a: int, b: int) this.a := a; this.b := b; end constructor; "
         "  public static method operator +(x: Pair3159, y: Pair3159): Pair3159 "
         "    return new Pair3159(a := x.a + y.a, b := x.b + y.b); "
         "  end; "
@@ -280,6 +297,29 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
 //   * The consumer compiles cleanly: no IR-verifier abort.
 //   * `r.a` reads `"p-a"` (from `x.a`); `r.b` reads `"q-b"` (from `y.b`).
 //   * Exits 42 on the OK branch.
+//
+// #10232 (§9.1 / §9.2 / §22.7, v0.361): the record is now POSITIONAL
+// (`record Vec3226<T>(a: T, b: T)`) and the two constructions use §9.1's
+// GENERATED primary constructor (`new Vec3226<T>(x.a, y.b)`), instead of the
+// BODY record + named-arg construction this row used to spell. The reason is
+// the rule #10232 closes: a body-only record declares no constructor, so
+// `new Vec3226<T>(a := x.a, b := y.b)` — which type-checked only through the
+// unspecced "memberwise construction" admission — is rejected. §9.1 gives a
+// POSITIONAL record a generated primary constructor, so the same program with
+// the same expected output is still expressible, and the row keeps its
+// subject (an imported generic record's static operator returning the record
+// type, monomorphized on the importer side).
+//
+// The body-record spelling is not silently dropped: it is covered by the
+// POSITIONAL-record twin in
+// `tests/codegen/imported_record_binary_op_positional_3228_test.cpp`, and the
+// BODY-record + DECLARED-constructor variant of this shape hits a separate,
+// pre-existing codegen defect (an imported generic record whose declared
+// constructor duplicates the importer's synthesized positional constructor
+// yields two distinct struct types for the same specialization, and the
+// importer-side monomorphization then aborts the LLVM IR verifier). That
+// defect is independent of #10232 — it reproduces with the rule reverted —
+// and is filed separately rather than fixed here.
 BEZEL_TEST(xmod_generic_record_static_operator_3159,
            imported_generic_record_operator_record_return_spec_25_14_1) {
     auto dir = wtDir3159();
@@ -291,11 +331,9 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
 
     writeSource(aSrc.path,
         "module OpLib3226; "
-        "public record Vec3226<T> "
-        "  public a: T; "
-        "  public b: T; "
+        "public record Vec3226<T>(a: T, b: T) "
         "  public static method operator +(x: Vec3226<T>, y: Vec3226<T>): Vec3226<T> "
-        "    return new Vec3226<T>(a := x.a, b := y.b); "
+        "    return new Vec3226<T>(x.a, y.b); "
         "  end; "
         "end Vec3226; ");
     writeSource(bSrc.path,
@@ -303,8 +341,8 @@ BEZEL_TEST(xmod_generic_record_static_operator_3159,
         "import OpLib3226; "
         "public class C3226 "
         "  public static method Main(): int "
-        "    var p := new Vec3226<string>(a := \"p-a\", b := \"p-b\"); "
-        "    var q := new Vec3226<string>(a := \"q-a\", b := \"q-b\"); "
+        "    var p := new Vec3226<string>(\"p-a\", \"p-b\"); "
+        "    var q := new Vec3226<string>(\"q-a\", \"q-b\"); "
         "    var r := p + q; "
         "    Console.WriteLine(r.a); "
         "    Console.WriteLine(r.b); "

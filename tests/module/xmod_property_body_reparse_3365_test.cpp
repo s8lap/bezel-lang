@@ -232,7 +232,7 @@ bool has3365(const std::string& hay, const std::string& needle) {
 const char* kPtDef =
     "public record Pt3365 "
     "  public X: int; "
-    "  public Y: int; "
+    "  public Y: int; public constructor(X: int, Y: int) this.X := X; this.Y := Y; end constructor; "
     "end Pt3365; ";
 
 }  // namespace

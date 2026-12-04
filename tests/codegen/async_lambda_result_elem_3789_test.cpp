@@ -60,7 +60,7 @@ BEZEL_TEST(async_lambda_result_elem_3789, no_annotation_record_element) {
         "module M; class C "
         "  public record R5 "
         "    public a: int; public b: int; public c: int; "
-        "    public d: int; public e: int; "
+        "    public d: int; public e: int; public constructor(a: int, b: int, c: int, d: int, e: int) this.a := a; this.b := b; this.c := c; this.d := d; this.e := e; end constructor; "
         "  end R5; "
         "  public static method Main(): int "
         "    var task := async lambda() => new R5(a := 1, b := 2, c := 3, d := 4, e := 5); "

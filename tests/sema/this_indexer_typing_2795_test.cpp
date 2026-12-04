@@ -280,7 +280,7 @@ BEZEL_TEST(sema_this_indexer_typing_2795,
     BEZEL_EXPECT_TRUE(runAotOut(
         "module M; "
         "record RIdx "
-        "  public W: int; "
+        "  public W: int; public constructor(W: int) this.W := W; end constructor; "
         "  public property [i: int]: int => i * W; "
         "  public method Str(i: int): string => this[i].ToString(); "
         "end RIdx; "
@@ -317,7 +317,7 @@ BEZEL_TEST(sema_this_indexer_typing_2795,
            this_index_substitutes_against_the_enclosing_instantiation_14_1) {
     auto r = runAot(
         "module M; "
-        "record Pt public X: int; public Y: int; end Pt; "
+        "record Pt public X: int; public Y: int; public constructor(X: int, Y: int) this.X := X; this.Y := Y; end constructor; end Pt; "
         "class Holder<T> "
         "  public property [i: int]: int => i + 5; "
         "  public method N(i: int): int => this[i].ToString().Length; "

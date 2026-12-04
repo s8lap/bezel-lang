@@ -117,7 +117,7 @@ BEZEL_TEST(codegen_accessor_null_coalescing_assign_2905, accessor_family_6_6) {
     BEZEL_EXPECT_EQ(runProg(
         "module N2905b; "
         "public record Pt "
-        "  public x: int; "
+        "  public x: int; public constructor(x: int) this.x := x; end constructor; "
         "end Pt; "
         "public interface IHasQ "
         "  property IP: int?; "

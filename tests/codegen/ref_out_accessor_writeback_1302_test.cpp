@@ -311,7 +311,7 @@ BEZEL_TEST(ref_out_accessor_writeback_1302, generic_and_concrete_ref_params_slot
 // value — the getter's copy in, the callee's replacement out. 11 + 22 = 33.
 BEZEL_TEST(ref_out_accessor_writeback_1302, ref_to_record_element_writes_back) {
     BEZEL_EXPECT_EQ(run(
-        "module M; record Point public X: int; public Y: int; end Point; "
+        "module M; record Point public X: int; public Y: int; public constructor(X: int, Y: int) this.X := X; this.Y := Y; end constructor; end Point; "
         "class C "
         "  public static method Shift(ref p: Point) "
         "    p := new Point(p.X + 1, p.Y + 2); "

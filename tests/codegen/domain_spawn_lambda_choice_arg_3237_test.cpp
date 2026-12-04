@@ -212,7 +212,7 @@ BEZEL_TEST(domain_spawn_lambda_choice_arg_3237,
         "import System.Threading; "
         "public record Pair "
         "  public x: int; "
-        "  public y: int; "
+        "  public y: int; public constructor(x: int, y: int) this.x := x; this.y := y; end constructor; "
         "end Pair; "
         "class P "
         "  public static async method Main(): Task<int> "

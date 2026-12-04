@@ -629,7 +629,7 @@ BEZEL_TEST(xmod_auto_property_storage_predicate_3152,
         "  public property N: int := 1; "
         "end Res3152PT8; "
         "public record Bad3152PT8 "
-        "  public property R: Res3152PT8; "
+        "  public property R: Res3152PT8; public constructor(R: Res3152PT8) this.R := R; end constructor; "
         "end Bad3152PT8;",
         "module App3152PT8; import Lib3152PT8; "
         "public class C3152PT8 "
@@ -655,7 +655,7 @@ BEZEL_TEST(xmod_auto_property_storage_predicate_3152,
         "  public property N: int := 1; "
         "end ResL3152PT8; "
         "public record BadL3152PT8 "
-        "  public property R: ResL3152PT8; "
+        "  public property R: ResL3152PT8; public constructor(R: ResL3152PT8) this.R := R; end constructor; "
         "end BadL3152PT8; "
         "public class CL3152PT8 "
         "  public static method Main(): int "

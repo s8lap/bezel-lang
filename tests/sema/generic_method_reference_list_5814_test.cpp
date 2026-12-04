@@ -294,7 +294,7 @@ BEZEL_TEST(sema_generic_method_reference_list_5814,
     auto r = runAotChecked(
         "module Conf; "
         "public record Pt: IComparable<Pt> "
-        "  public x: int; "
+        "  public x: int; public constructor(x: int) this.x := x; end constructor; "
         "  public method CompareTo(o: Pt): int => this.x - o.x; "
         "end Pt; "
         "public class Program "

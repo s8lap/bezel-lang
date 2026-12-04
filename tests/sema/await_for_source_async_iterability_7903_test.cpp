@@ -157,7 +157,7 @@ BEZEL_TEST(sema_await_for_source_7903, range_source_rejected_spec_30_7) {
 // §29.13: a record is a value type with no `GetAsyncEnumerator`.
 BEZEL_TEST(sema_await_for_source_7903, record_source_rejected_spec_30_7) {
     auto r = parseSemaAll(
-        "module M; record Pt public X: int; public Y: int; end Pt; "
+        "module M; record Pt public X: int; public Y: int; public constructor(X: int, Y: int) this.X := X; this.Y := Y; end constructor; end Pt; "
         "class C "
         "  public static async method Main(): Task<int> "
         "    var p := new Pt(1, 2); "

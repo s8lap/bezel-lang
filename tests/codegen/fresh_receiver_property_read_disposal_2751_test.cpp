@@ -336,7 +336,7 @@ BEZEL_TEST(fresh_receiver_property_2751, record_result_receiver_not_disposed) {
         prog("  private _p: Pair := new Pair(3, \"abc\"); "
              "  public property Pr: Pair get => _p; end Pr; ",
              "total := total + (new Src()).Pr.A; ",
-             "record Pair public A: int; public S: string := \"\"; end Pair; "),
+             "record Pair public A: int; public S: string := \"\"; public constructor(A: int, S: string) this.A := A; this.S := S; end constructor; end Pair; "),
         88);
 }
 

@@ -95,7 +95,7 @@ void expectClean(const JitResult& r, const std::string& out) {
 const char* kHeader =
     "module P10087;\nimport System;\n"
     "public record Sq\n"
-    "  public S: int;\n"
+    "  public S: int; public constructor(S: int) this.S := S; end constructor;\n"
     "end Sq;\n"
     "public enum Color Red, Green; end Color;\n"
     "public class Foo\n"

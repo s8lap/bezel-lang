@@ -90,7 +90,7 @@ const char* kBoxDecl =
 
 // The record-element shape: a record is a VALUE element (§9.1/§9.2).
 const char* kPointDecl =
-    "record Point public X: int; public Y: int; end Point; ";
+    "record Point public X: int; public Y: int; public constructor(X: int, Y: int) this.X := X; this.Y := Y; end constructor; end Point; ";
 
 }  // namespace
 

@@ -83,7 +83,7 @@ BEZEL_TEST(math_imported_time_name_7900, imported_comparable_timespan_still_admi
     const JitResult r = run(
         "module Lib; "
         "public record TimeSpan: IComparable<TimeSpan> "
-        "  public v: int; "
+        "  public v: int; public constructor(v: int) this.v := v; end constructor; "
         "  public method CompareTo(other: TimeSpan): int return this.v - other.v; end CompareTo; "
         "end TimeSpan; "
         "public class Mk "

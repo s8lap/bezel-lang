@@ -50,6 +50,12 @@
 //                  all four must keep their pre-fix behaviour, proving
 //                  the gate widening did not over-reject.
 //
+// #10232 (v0.361) later closed the ANY-ARG cell this file opened: T2, T2b-3
+// and T2b-5 were ACCEPT rows pinning an unspecced "memberwise construction"
+// admission and are now REJECT rows (their comments carry the spec grounds).
+// The zero-arg, `default`, `with`-clause, field-initializer, methods-only
+// and empty-body cells are unchanged.
+//
 // All reject rows assert BOTH `diagnostics.hasErrors()` and that the
 // diagnostic carries the §9.1/§9.2/`#4059` substrings, so a future spec
 // refinement of the body's exact wording updates these rows deliberately
@@ -162,27 +168,46 @@ BEZEL_TEST(body_only_record_zero_arg_new_4059, zero_arg_new_body_record_rejected
 }
 
 // ============================================================================
-// T2 — narrow #4059 flip (was: REJECT, is: ACCEPT). The original #4059 fix
-// rejected `new Foo(5)` on a body-only record as the "any-arg overload of
-// the headline bug" — but the headline bug is the ZERO-ARG silent zero-fill
-// defect. Any-arg on a body-only record is the §9.1/§9.2 memberwise path
-// the pre-fix codebase relied on (positional / named args supply values
-// even without a positional-field ctor). The narrow four-condition gate
-// admits this shape and lets codegen bind the args. Pin the new behaviour
-// so a future re-tightening of the gate does not silently re-over-reject
-// `new Foo(5)`. (T2b-5 covers the multi-arg `new T(a, b)` variant of the
-// same path; T2 covers the single-arg `new T(v)` variant.)
+// T2 — #10232 flip (was: ACCEPT, is: REJECT). This row used to pin the
+// "memberwise" admission: `new Foo(5)` on a body-only record with no
+// declared constructor, admitted because the `narrow #4059` gate carved the
+// RECORD kind out of the arity check on the premise that a body record has
+// a "§9.1/§9.2 memberwise path" supplying values without a positional-field
+// ctor.
+//
+// THAT PREMISE IS NOT IN THE SPEC. `grep -n memberwise
+// docs/Bezel_Language_Spec.md` (and the changelog, the rationale, the
+// guides) returns nothing. §22.7 (v0.361) closes the question: "The rule is
+// stated for the class kind: a record's construction surface is §9.1/§9.2's."
+// §9.1 generates a primary constructor "For each positional record" only;
+// §9.2 gives a body record only the constructors its body DECLARES. A
+// body-only record that declares none has NO constructor, and `new Foo(5)`
+// matches none. §17.7 states the identical rule for a builtin — "A builtin
+// declaring no constructor ... admits no `new T(...)` at any argument list"
+// — and says it holds "exactly as for an identically-shaped user record".
+// The admitting behaviour was an unspecced codegen path
+// (`buildRecordValue`'s storage-level bind, which fired when the record had
+// no constructor at all), not a language rule.
+//
+// The row now REJECTS, with the diagnostic asserted (not merely "some
+// error"): the §9.1/§9.2 rejection naming both remedies. (T2b-5 covers the
+// multi-arg `new T(a, b)` variant; T2b-3 the named-argument variant.)
 // ============================================================================
-BEZEL_TEST(body_only_record_zero_arg_new_4059, any_arg_new_body_record_accepted_spec_9_2) {
-    BEZEL_EXPECT_EQ(run(
+BEZEL_TEST(body_only_record_zero_arg_new_4059, any_arg_new_body_record_rejected_spec_9_2) {
+    auto r = runAot(
         "module M; "
         "record Foo4059T2 "
         "  public property Bar: int; "
         "end Foo4059T2; "
         "class C public static method Main(): int "
         "  var f := new Foo4059T2(5); "
-        "  return f.Bar; "                      // 5
-        "end Main; end C;"), 5);
+        "  return f.Bar; "
+        "end Main; end C;");
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMsg(r, "requires a declared constructor"));
+    BEZEL_EXPECT_TRUE(hasErrorMsg(r, "implicit default constructor"));
+    BEZEL_EXPECT_TRUE(hasErrorMsg(r, "default("));
+    BEZEL_EXPECT_FALSE(r.ran);
 }
 
 // ============================================================================
@@ -343,33 +368,42 @@ BEZEL_TEST(body_only_record_zero_arg_new_4059,
 }
 
 // ============================================================================
-// T2b — narrow #4059 (§9.1 / §9.2, v0.295) cell. The original #4059 fix
-// over-rejected FOUR legitimate §9.1/§9.2 memberwise-construction paths on
-// body-only records: zero-arg WITH field initializers, `with(...)` clauses,
-// positional args, and named args. The narrow fix gates the §9.1/§9.2
-// rejection on ALL FOUR conditions holding simultaneously:
+// T2b — the §9.1/§9.2 construction-surface cells for a body-only record.
+// #4059 (v0.295) opened this set with FOUR "memberwise-construction paths"
+// on body-only records: zero-arg WITH field initializers, `with(...)`
+// clauses, positional args, and named args. THREE of them survive; the two
+// ARGUMENT paths do not.
+//
+// #10232 (v0.361) closes the two argument paths, on the ground that the
+// "memberwise construction" premise is not in the spec at all — `memberwise`
+// appears in no document (spec, changelog, rationale, guides, the code-
+// generation reference). §22.7 hands a record's construction surface to
+// §9.1/§9.2: §9.1 generates a primary constructor "For each positional
+// record" only, and §9.2 gives a body record only its DECLARED constructors.
+// A body-only record that declares none has NO constructor, so neither the
+// positional nor the named argument spelling of `new` binds to one — the
+// same rule §17.7 states for a builtin and says holds "exactly as for an
+// identically-shaped user record".
+//
+// The four-way gate therefore narrows to three cells:
 //   * `ctors.empty()` (no declared ctor — already)
-//   * `ne.args.empty()` (no positional/named memberwise args)
 //   * `!inWithExprSource_` (no `with(...)` clause)
 //   * `!recordAllowsZeroArgNew` (no field/property `:= ...` inits and the
 //     record has at least one body field/property — the silent-zero-fill
 //     defect shape; a methods-only / empty-body record admits `new T()`)
-// Anything that supplies values via any other channel is a legitimate
-// construction form and is accepted; only the silent zero-fill defect
-// shape (none of the four supplying values) is rejected.
+// and the argument forms are rejected outright wherever the constructor set
+// is empty.
 //
-// T2b-1..T2b-7 exercise every cell of the four-way gate (the
-// further-narrow adds T2b-6/T2b-7 for the methods-only and empty-body
-// allows):
+// T2b-1..T2b-7 exercise every cell:
 //   T2b-1: zero-arg WITH field initializer   → ACCEPT (§9.1 inits supply)
 //   T2b-2: `with(...)` clause (positive T2b)  → ACCEPT (§9.5 IS construction)
-//   T2b-3: named-args                         → ACCEPT (§9.1 memberwise)
+//   T2b-3: named-args                         → REJECT (#10232: no ctor)
 //   T2b-4: zero-arg NO initializer (T1 retest) → REJECT (headline #4059)
-//   T2b-5: positional args                    → ACCEPT (§9.1 memberwise)
+//   T2b-5: positional args                    → REJECT (#10232: no ctor)
 //   T2b-6: methods-only body (no fields/props) → ACCEPT (further-narrow)
 //   T2b-7: literally-empty body                → ACCEPT (further-narrow)
 // Each row is a single-source-of-truth pin so a future widening of the
-// four-way gate does not silently re-over-reject one of these.
+// gate does not silently re-over-reject one of these.
 // ============================================================================
 BEZEL_TEST(body_only_record_zero_arg_new_4059,
            zero_arg_with_field_initializer_accepted_spec_9_1) {
@@ -399,9 +433,17 @@ BEZEL_TEST(body_only_record_zero_arg_new_4059,
         "end Main; end C;"), 13);
 }
 
+// ============================================================================
+// T2b-3 — #10232 flip (was: ACCEPT, is: REJECT). The NAMED-argument
+// spelling of the same unspecced admission: `new Named(A := 3, B := 4)` on
+// a body-only record that declares no constructor. Same rule as T2 — §22.7
+// (v0.361) hands a record's construction surface to §9.1/§9.2, and neither
+// gives a body-only record a constructor; the named-argument spelling is
+// not a second path around it.
+// ============================================================================
 BEZEL_TEST(body_only_record_zero_arg_new_4059,
-           named_args_on_body_record_accepted_spec_9_2) {
-    BEZEL_EXPECT_EQ(run(
+           named_args_on_body_record_rejected_spec_9_2) {
+    auto r = runAot(
         "module M; "
         "record Named4059T2b3 "
         "  public property A: int; "
@@ -409,8 +451,12 @@ BEZEL_TEST(body_only_record_zero_arg_new_4059,
         "end Named4059T2b3; "
         "class C public static method Main(): int "
         "  var n := new Named4059T2b3(A := 3, B := 4); "
-        "  return n.A + n.B; "                 // 7
-        "end Main; end C;"), 7);
+        "  return n.A + n.B; "
+        "end Main; end C;");
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMsg(r, "requires a declared constructor"));
+    BEZEL_EXPECT_TRUE(hasErrorMsg(r, "implicit default constructor"));
+    BEZEL_EXPECT_FALSE(r.ran);
 }
 
 BEZEL_TEST(body_only_record_zero_arg_new_4059,
@@ -432,8 +478,8 @@ BEZEL_TEST(body_only_record_zero_arg_new_4059,
 }
 
 BEZEL_TEST(body_only_record_zero_arg_new_4059,
-           positional_args_on_body_record_accepted_spec_9_2) {
-    BEZEL_EXPECT_EQ(run(
+           positional_args_on_body_record_rejected_spec_9_2) {
+    auto r = runAot(
         "module M; "
         "record Pos4059T2b5 "
         "  public property X: int; "
@@ -441,8 +487,12 @@ BEZEL_TEST(body_only_record_zero_arg_new_4059,
         "end Pos4059T2b5; "
         "class C public static method Main(): int "
         "  var p := new Pos4059T2b5(11, 22); "
-        "  return p.X + p.Y; "                 // 33
-        "end Main; end C;"), 33);
+        "  return p.X + p.Y; "
+        "end Main; end C;");
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMsg(r, "requires a declared constructor"));
+    BEZEL_EXPECT_TRUE(hasErrorMsg(r, "implicit default constructor"));
+    BEZEL_EXPECT_FALSE(r.ran);
 }
 
 // T2b-6 — narrow #4059 FURTHER (§9.1 / §9.2, v0.295) cell: a body

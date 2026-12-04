@@ -201,7 +201,7 @@ BEZEL_TEST(sema_contract_clause_non_bool_value_10037,
     auto r = runAot(R"bzl(module P10037;
 public record Point
   public X: int;
-  public Y: int;
+  public Y: int; public constructor(X: int, Y: int) this.X := X; this.Y := Y; end constructor;
 end Point;
 public class C
   public method M(p: Point)

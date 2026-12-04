@@ -504,6 +504,16 @@ BEZEL_TEST(xmod_record_serialization_3140,
 // off `ast::PropertyDecl::serialized` at four separate places. Same exchange,
 // same reasoning as T3. `305 % 256 == 49`.
 // // per §9.8 / §9.2 (auto-property storage)
+//
+// #10232 (v0.361): the body record is constructed through the §9.5
+// `with`-clause form — `new BodyF2() with(P := 3, Q := 4, R := 5)` — rather
+// than the `new BodyF2(P := 3, Q := 4, R := 5)` memberwise spelling. A body
+// record's constructors are the ones its body DECLARES (§22.7 hands a
+// record's construction surface to §9.1/§9.2, and neither gives a body-only
+// record one), so there is no constructor for an argument list to bind to;
+// the with-clause supplies every field instead, and the constructed value is
+// the same. The record's DECLARATION is untouched, so §9.8's synthesized
+// Serialize / Deserialize are unaffected.
 // ===========================================================================
 BEZEL_TEST(xmod_record_serialization_3140,
            imported_body_record_auto_property_clause_crosses) {
@@ -516,7 +526,7 @@ BEZEL_TEST(xmod_record_serialization_3140,
         "  public property R: int; "
         "end BodyLocalF2; "
         "public class ProgF2 public static method Main(): int "
-        "  var b0 := new BodyF2(P := 3, Q := 4, R := 5); "
+        "  var b0 := new BodyF2() with(P := 3, Q := 4, R := 5); "
         "  using var s := new BinarySerializer(); "
         "  b0.Serialize(s); "
         "  using var by := s.ToBytes(); "
@@ -533,6 +543,9 @@ BEZEL_TEST(xmod_record_serialization_3140,
 
 // The LOCAL twin of T5 — the same exchange with both records in one module.
 // // per §9.8
+//
+// #10232 (v0.361): the same §9.5 `with`-clause construction form as T5 — see
+// that row's note for why.
 BEZEL_TEST(xmod_record_serialization_3140,
            control_local_body_record_clause_exchange) {
     BEZEL_EXPECT_EQ(compileAndRunF2(
@@ -548,7 +561,7 @@ BEZEL_TEST(xmod_record_serialization_3140,
         "  public property R: int; "
         "end BodyLocalF2; "
         "public class ProgF2 public static method Main(): int "
-        "  var b0 := new BodyF2(P := 3, Q := 4, R := 5); "
+        "  var b0 := new BodyF2() with(P := 3, Q := 4, R := 5); "
         "  using var s := new BinarySerializer(); "
         "  b0.Serialize(s); "
         "  using var by := s.ToBytes(); "

@@ -158,7 +158,7 @@ BEZEL_TEST(await_for_non_async_source_7903, range_rejected_spec_30_7) {
 BEZEL_TEST(await_for_non_async_source_7903, record_rejected_spec_30_7) {
     BEZEL_EXPECT_TRUE(rejectsAsNotAsyncIterable(
         "module M; "
-        "record Pt public X: int; public Y: int; end Pt; "
+        "record Pt public X: int; public Y: int; public constructor(X: int, Y: int) this.X := X; this.Y := Y; end constructor; end Pt; "
         "class C "
         "  public static async method Main(): Task<int> "
         "    var p := new Pt(1, 2); "

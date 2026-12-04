@@ -167,6 +167,13 @@ BEZEL_TEST(record_static_class_invariant_4186,
 
 // ACCEPT — a record with ordinary positional fields and a real method, NO
 // invariant member, must keep compiling.
+//
+// #10232 (v0.361): the record now DECLARES a constructor. It did not
+// before, and `new Point4186b(20, 22)` on a body-only record that declares
+// no constructor is a compile error (§22.7 hands a record's construction
+// surface to §9.1/§9.2, and neither gives a body-only record a
+// constructor). Only the constructor the rule demands is added — the
+// fields, their mutability, the method and the call site are unchanged.
 BEZEL_TEST(record_static_class_invariant_4186,
            record_ordinary_members_accepted_control_spec_9) {
     BEZEL_EXPECT_EQ(runProg(
@@ -174,6 +181,7 @@ BEZEL_TEST(record_static_class_invariant_4186,
         "record Point4186b "
         "  public X: int; "
         "  public Y: int; "
+        "  public constructor(x: int, y: int) X := x; Y := y; end constructor; "
         "  public method SumIt(): int => X + Y; "
         "end Point4186b; "
         "class C4186e public static method Main(): int "
@@ -201,11 +209,21 @@ BEZEL_TEST(record_static_class_invariant_4186,
 // ACCEPT — a generic record, no invariant member: this check reads only
 // `t->kind`/modifiers and the raw member list, so it cannot be sensitive to
 // generic parameters.
+//
+// #10232 (v0.361): the record now DECLARES a constructor. It did not
+// before, and `new Box4186<int>(42)` on a body-only record that declares
+// no constructor is a compile error (§22.7 hands a record's construction
+// surface to §9.1/§9.2, and neither gives a body-only record a
+// constructor). The row keeps its subject — a GENERIC record with no
+// invariant member — and only the constructor the rule demands is added, so
+// the control still reads `b.Value` from the constructed value.
 BEZEL_TEST(record_static_class_invariant_4186,
            generic_record_accepted_control_spec_9) {
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
-        "record Box4186<T> public Value: T; end Box4186; "
+        "record Box4186<T> public Value: T; "
+        "  public constructor(v: T) Value := v; end constructor; "
+        "end Box4186; "
         "class C4186g public static method Main(): int "
         "  var b := new Box4186<int>(42); "
         "  return b.Value; "

@@ -52,7 +52,7 @@ std::string genericProgram(const char* param, const char* ret,
                            const char* body) {
     return std::string("module M;\n"
                        "public record Box<T>\n"
-                       "  public V: T;\n"
+                       "  public V: T; public constructor(V: T) this.V := V; end constructor;\n"
                        "end Box;\n"
                        "public class Program\n"
                        "  static method H<T>(a: ") +
@@ -131,7 +131,7 @@ BEZEL_TEST(codegen_linq_selector_sum_result_type_8688,
     JitResult r = runAot(
         "module M;\n"
         "public record Box<T>\n"
-        "  public V: T;\n"
+        "  public V: T; public constructor(V: T) this.V := V; end constructor;\n"
         "end Box;\n"
         "public class Program\n"
         "  static method H<T>(a: Array<Box<T>>): int where T: INumber<T> =>"
