@@ -14,10 +14,12 @@ Bezel builds on Linux with clang and LLVM 23 (C++20). It is developed on Fedora 
 
 ```sh
 sudo dnf install cmake clang llvm llvm-devel
-cmake -B build -DCMAKE_CXX_COMPILER=clang++
+cmake --preset default                            # the repo's declared build
 cmake --build build -j$(nproc)                       # the compiler: build/bezelc
 cmake --build build -j$(nproc) --target bezel_tests  # the test binaries
 ```
+
+`cmake --preset default` is the repo's declared build (`CMakePresets.json`), which `scripts/cmake_configure.sh` mirrors so that a local tree and the gate's tree are the same build. If your `build/` was configured with a different generator, remove it first — CMake cannot change a configured tree's generator.
 
 Use clang, not GCC; the build and CI assume it.
 

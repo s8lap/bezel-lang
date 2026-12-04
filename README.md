@@ -107,9 +107,11 @@ export PATH="$PWD/bezelc-<version>-linux-x86_64/bin:$PATH"
 
 ```sh
 sudo dnf install cmake clang llvm llvm-devel      # LLVM 23
-cmake -B build -DCMAKE_CXX_COMPILER=clang++
+cmake --preset default                            # the repo's declared build
 cmake --build build -j$(nproc)                    # the compiler is build/bezelc
 ```
+
+`cmake --preset default` configures the tree the way the gate builds it, because `CMakePresets.json` is the repo's declared build and `scripts/cmake_configure.sh` mirrors it. If your `build/` was configured with a different generator, remove it first — CMake cannot change a configured tree's generator.
 
 Write `hello.bzl`:
 

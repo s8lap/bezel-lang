@@ -132,14 +132,26 @@ def configure_hint():
     from that helper instead of spelling one here.
 
     The helper is a bash function, so it is sourced under bash — the same
-    shape scripts/gate/tests/test_cmake_configure_determinism.py uses. If that
-    fails for any reason the hint falls back to the operator-facing entry
-    point, which never spells a cmake command of its own.
+    shape scripts/gate/tests/test_cmake_configure_determinism.py uses. If the
+    helper cannot be run AT ALL — bash is missing from PATH, the helper is
+    unreadable, the call times out — the hint falls back to the
+    operator-facing entry point, which never spells a cmake command of its own.
+
+    fix #10297. The fallback used to be claimed to cover "any reason" and it
+    did not: it only covered a helper that RAN and produced nothing. With
+    bash absent from PATH, subprocess.run raises FileNotFoundError, which
+    replaced the friendly rc=2 with a traceback — the operator got a stack
+    trace instead of the friendly message. The claim is now true: every way
+    the call can fail is caught here.
     """
-    proc = subprocess.run(
-        ['bash', '-c', '. "$1"; bezel_cmake_configure_cmd "$2" "$3"',
-         'configure-hint', str(HELPER), str(ROOT), str(ROOT / 'build')],
-        capture_output=True, text=True, timeout=30)
+    try:
+        proc = subprocess.run(
+            ['bash', '-c', '. "$1"; bezel_cmake_configure_cmd "$2" "$3"',
+             'configure-hint', str(HELPER), str(ROOT), str(ROOT / 'build')],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        # FileNotFoundError (no bash), PermissionError, or TimeoutExpired.
+        return 'scripts/lane_setup.sh'
     cmd = proc.stdout.strip()
     return cmd or 'scripts/lane_setup.sh'
 

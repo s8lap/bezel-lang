@@ -9,7 +9,8 @@
 #   "$DH" build cmake "${BEZEL_CMAKE_CONFIGURE_ARGS[@]}"
 #
 # WHY (#2293). Every script that configures a build tree used to spell its own
-# cmake command:
+# cmake command — the RETIRED spelling, quoted here only to say what was
+# retired (it pins the build type and NOT the generator):
 #
 #     cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 #

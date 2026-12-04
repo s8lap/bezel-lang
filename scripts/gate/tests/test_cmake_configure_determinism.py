@@ -3,7 +3,7 @@ command, so a lane's tree and the gate's tree could be configured differently.
 
 THE DEFECT (issue #2293). `scripts/agent_check.sh`, `scripts/gate.sh`,
 `scripts/shared_build.sh` and `scripts/asan_sweep.sh` each configured with
-their own spelling of
+their own spelling of the RETIRED command
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 

@@ -38,14 +38,36 @@ cmake_minimum_required(VERSION 3.20)
 # This is a FATAL_ERROR rather than a silent default on purpose: a default would
 # fix the flags and hide the fact that a caller was not passing them, which is
 # how the split survived unnoticed. Every configure site in this repo passes it.
+#
+# fix #10297: the message names the repo's DECLARED build. It used to spell a
+# configure of its own — the RETIRED spelling, "cmake -S . -B build
+# -DCMAKE_BUILD_TYPE=RelWithDebInfo" — which pins the build type and NOT the
+# generator, so a tree configured from the hint landed on CMake's DEFAULT
+# generator (Unix Makefiles) instead of the repo's declared Ninja: a DIFFERENT
+# build from the gate's. The hint now names the preset, whose settings
+# scripts/cmake_configure.sh mirrors and
+# scripts/gate/tests/test_cmake_configure_determinism.py pins equal to it, so
+# the hint cannot drift from the canonical settings.
+#
+# The removal note is not decoration: this very guard has already poisoned the
+# build directory it was run in — CMake writes CMAKE_GENERATOR into the cache
+# before it reads this file, so the tree is "Unix Makefiles" by the time the
+# message is printed, and CMake REFUSES to change a configured tree's
+# generator. Without the note, the reader follows the hint into a second,
+# worse error ("Error: generator : Ninja / Does not match the generator used
+# previously").
 if(NOT CMAKE_BUILD_TYPE)
     message(FATAL_ERROR
         "CMAKE_BUILD_TYPE is not set.\n"
         "An unpinned build type means no -O2, no -g and no -DNDEBUG, so asserts "
         "are live and this tree would compile a different bezelc than the gate "
         "validates (#3013).\n"
-        "Configure with:  cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo\n"
-        "or use scripts/agent_check.sh / scripts/gate.sh, which pass it for you.")
+        "Configure with:  cmake --preset default\n"
+        "That is the repo's declared build (CMakePresets.json); the settings "
+        "are not written out here, so this message cannot drift from them.\n"
+        "Remove this build directory first if it was configured with another "
+        "generator - CMake cannot change a configured tree's generator.\n"
+        "Or use scripts/agent_check.sh / scripts/gate.sh, which pass it for you.")
 endif()
 
 if(NOT DEFINED CMAKE_C_COMPILER)
