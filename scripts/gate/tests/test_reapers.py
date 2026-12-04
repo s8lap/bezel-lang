@@ -20,7 +20,10 @@ only build/ of dirty ones). These tests pin that behaviour:
                  live lane claims it (fix #10278); the lane build trees on the
                  fast disk are reaped, and a live lane's tree is kept
                  (fix #2919, on a synthetic root), even when the claim names
-                 its worktree through a symlink (fix #10298).
+                 its worktree through a symlink (fix #10298) or the tree is
+                 reached through a symlinked root (fix #10299); a claims ledger
+                 that cannot be READ refuses every scope that depends on it
+                 (fix #10302).
   reap_stale.sh  an idle parent of a working child is exempt; a self-matching
                  `while pgrep -f X` waiter is STALE tier=W at any age; a process
                  cwd'd in a --protect path is exempt.
@@ -900,6 +903,117 @@ class GcLaneBuildsTest(_GcBase):
         self.assertNotIn("would reap orphaned lane build tree %s" % busy, r.stdout)
         # --apply must not remove it either
         self.assertTrue(busy.exists(), r.stdout)
+
+
+class GcClaimsLedgerTest(_GcBase):
+    """fix #10302: the claims-ledger READ was FAIL-OPEN for a directory.
+
+    A ledger is a REGULAR FILE. The old selection tested `[ -r "$path" ]`,
+    which is TRUE for a DIRECTORY: awk cannot read a directory, its error was
+    swallowed by 2>/dev/null, its exit status was thrown away by the process
+    substitution, and the script then printed "claims ledger <dir>: 0 live
+    claim(s)" — a FALSE report of a successful read — with every live-claim
+    guard inert (#4668, #2919, #10278). A live lane's tree was deleted.
+
+    The three states are now kept apart: ABSENT (no ledger at all — the
+    pre-#4668 behaviour, the process-cwd guard is then the only liveness
+    evidence), MALFORMED (a candidate exists but cannot be READ — every scope
+    that depends on the ledger reaps NOTHING and says why) and READ.
+    """
+
+    def row(self, wt, status):
+        return ("1234\tr44-x\tr44-x\t%s\tscripts/gc_scratch.sh\t2026-12-05T10:00:00+13:00\t%s\n"
+                % (wt, status))
+
+    def dir_ledger(self, wt):
+        """A ledger path that is a DIRECTORY — the shape that defeated the old
+        read. The live claim is still there, one level inside it."""
+        d = self.tmp / "claims-dir"
+        d.mkdir()
+        (d / "claims.tsv").write_text(
+            "issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n" + self.row(wt, "live:producing"))
+        return d
+
+    def landed_wt(self, name="lane-a"):
+        """A clean worktree whose branch is landed in origin/main by patch-id,
+        with its git index aged past the idle threshold — the shape the
+        live-claim guard exists for."""
+        sha = self.lane(name, "a.txt", "a\n")
+        self.pick_onto("main", sha)
+        self.repo.git("update-ref", "refs/remotes/origin/main", "main")
+        wt = self.add_wt(name, name)
+        gitdir = pathlib.Path(self.repo.out("-C", str(wt), "rev-parse", "--absolute-git-dir"))
+        old = time.time() - 86400
+        os.utime(gitdir / "index", (old, old))
+        return wt
+
+    def build_root(self):
+        root = self.tmp / "lane-builds"
+        root.mkdir()
+        return root
+
+    def test_a_claims_ledger_that_is_a_directory_refuses_the_worktree_scope(self):
+        """THE REGRESSION (#10302): the read reported "0 live claim(s)" for a
+        directory it had never read, and the scope reaped the tree of a lane
+        that was demonstrably live."""
+        wt = self.landed_wt()
+        c = self.dir_ledger(wt)
+        r = self.gc("--worktrees", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("would reap landed worktree %s" % wt, r.stdout)
+        # --apply must not remove it either
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(wt.exists(), r.stdout)
+
+    def test_a_claims_ledger_that_is_a_directory_refuses_the_lane_build_scope(self):
+        """The same, for the lane-build scope's guard (0) — the one that says
+        "no LIVE lane claims the worktree it belongs to"."""
+        root = self.build_root()
+        other_wt = self.tmp / "elsewhere" / "wt"
+        other_wt.mkdir(parents=True)
+        tree = root / "wt-deadbeef"
+        tree.mkdir()
+        (tree / "CMakeCache.txt").write_text("# cache\n")
+        _old(tree, 240)
+        c = self.dir_ledger(other_wt)
+        env = dict(self.env, BEZEL_LANE_BUILD_ROOT=str(root))
+        env["BEZEL_STATUS_CLAIMS"] = str(c)
+        r = subprocess.run(["bash", str(GC), "--builds", "--apply"], cwd=str(self.repo.root),
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("would reap orphaned lane build tree %s" % tree, r.stdout)
+        self.assertTrue(tree.exists(), r.stdout)
+
+    def test_a_missing_claims_ledger_is_not_a_refusal(self):
+        """The CONTROL: a MISSING ledger keeps the pre-#4668 behaviour — the
+        scope RUNS, and the process-cwd guard is the only liveness evidence.
+        The refusal is for a ledger that cannot be READ, not for one that is
+        not there: refusing on absence would stop the reaper for ever."""
+        wt = self.landed_wt()
+        r = self.gc("--worktrees", idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("REFUSED", r.stdout)
+        self.assertIn("would reap landed worktree %s" % wt, r.stdout)
+
+    def test_a_claims_ledger_that_is_a_directory_refuses_the_root_scope(self):
+        """The --root scope's claim guard (fix #10278) DEPENDS on this read, so
+        a ledger that cannot be read must stop it too: otherwise the scope
+        quarantines the worktree of a lane that is live."""
+        nested = self.repo.root / "scratch_nested"
+        self.repo.git("worktree", "add", "-q", "-b", "scratch_nested", str(nested), "main")
+        _old(nested, 5 * 24)
+        c = self.dir_ledger(nested)
+        env = dict(self.env)
+        env.pop("BEZEL_STAGING_REF", None)
+        env["BEZEL_STATUS_CLAIMS"] = str(c)
+        r = subprocess.run(["bash", str(GC), "--root"], cwd=str(self.repo.root), env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("would quarantine root scratch 'scratch_nested'", r.stdout)
 
 
 class ReapStaleTest(unittest.TestCase):

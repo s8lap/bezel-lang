@@ -189,6 +189,16 @@ refuse_scope() {
   echo "gc: $1 is not $2 — REFUSING to reap $3 (nothing in it is touched)" >&2
   echo "[gc] summary ($_mode): $3 REFUSED ($1 is not $2) reaped=0"
 }
+# refuse_scope_claims <scope> — the claims ledger could not be READ, so the
+# live-lane evidence is UNKNOWN and the scope's guard cannot be honoured:
+# reaping would delete the tree of a lane that is live. Same fail-closed
+# bargain the malformed-window refusal makes (fix #3678), for the same
+# reason: a guard that cannot be evaluated must not be read as "nothing to
+# protect". fix #10302.
+refuse_scope_claims() {
+  echo "gc: $CLAIMS_BAD — REFUSING to reap $1 (nothing in it is touched)" >&2
+  echo "[gc] summary ($_mode): $1 REFUSED (the claims ledger is unusable) reaped=0"
+}
 tag() { [ "$APPLY" = 1 ] && printf '[gc] %s\n' "$*" || printf '[gc dry-run] would %s\n' "$*"; }
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"   # top of THIS invocation's tree
@@ -259,43 +269,96 @@ find_probe() {
 # most recently written /var/tmp/bezel-scratch/*/claims.tsv (the active run's).
 # No ledger found means no live claim is visible — the process-cwd guard below
 # is then the only liveness evidence, exactly as before this fix.
+#
+# fix #10302: the READ was FAIL-OPEN, and the three states are now kept apart:
+#   ABSENT     no candidate exists at all. The pre-#4668 behaviour, above.
+#   MALFORMED  a candidate exists but is not a READABLE REGULAR FILE, or awk
+#              cannot read it. The liveness evidence is UNKNOWN, so every
+#              scope that depends on it reaps NOTHING and says why.
+#   READ       a readable regular file was read; its claims are the evidence.
+#
+# The old selection tested `[ -r "$path" ]`, which is TRUE for a DIRECTORY:
+# a directory was accepted as a ledger, awk cannot read a directory, its error
+# was swallowed by 2>/dev/null, its exit status was thrown away by the process
+# substitution, and the script then printed "claims ledger <dir>: 0 live
+# claim(s)" — a FALSE report of a successful read — with every live-claim
+# guard inert (#4668, #2919, #10278). A live lane's tree was deleted.
+#
+# A ledger is a REGULAR FILE. A candidate that is not one is SKIPPED (and
+# remembered), so a stray directory named claims.tsv cannot stop the chain and
+# hide a real ledger behind it.
 CLAIMS_FILE=""
+CLAIMS_BAD=""
+CLAIMS_OK=1
+_ledger_ok() { [ -f "$1" ] && [ -r "$1" ]; }   # a ledger is a REGULAR FILE
+_ledger_cands=()
 if [ -n "${BEZEL_STATUS_CLAIMS:-}" ]; then
-  CLAIMS_FILE="$BEZEL_STATUS_CLAIMS"
-elif [ -n "${BEZEL_SCRATCH:-}" ] && [ -r "$BEZEL_SCRATCH/claims.tsv" ]; then
-  CLAIMS_FILE="$BEZEL_SCRATCH/claims.tsv"
-elif [ -r /var/tmp/bezel-scratch/claims.tsv ]; then
-  CLAIMS_FILE=/var/tmp/bezel-scratch/claims.tsv
+  # The operator named the ledger: a malformed value is REFUSED, never
+  # silently replaced by another one.
+  _ledger_cands=("$BEZEL_STATUS_CLAIMS")
 else
-  # The newest ledger under the scratch root is the active run's. The path is
+  [ -n "${BEZEL_SCRATCH:-}" ] && _ledger_cands+=("$BEZEL_SCRATCH/claims.tsv")
+  _ledger_cands+=("/var/tmp/bezel-scratch/claims.tsv")
+  # The newest ledgers under the scratch root are the active run's. The path is
   # QUOTED all the way: an unquoted command substitution would split a path
-  # that contains a space, and the guard would then be silently inert.
-  _cl="$(ls -1t /var/tmp/bezel-scratch/*/claims.tsv 2>/dev/null | head -1)"
-  [ -n "$_cl" ] && [ -r "$_cl" ] && CLAIMS_FILE="$_cl"
+  # that contains a space, and the guard would then be silently inert. Twenty
+  # are offered, not one, so a candidate that is not a readable regular file
+  # does not hide the ledger behind it.
+  _cl_list="$(ls -1t /var/tmp/bezel-scratch/*/claims.tsv 2>/dev/null | head -20)"
+  while IFS= read -r _cl; do
+    [ -n "$_cl" ] && _ledger_cands+=("$_cl")
+  done <<< "$_cl_list"
 fi
+for _c in "${_ledger_cands[@]}"; do
+  if _ledger_ok "$_c"; then
+    CLAIMS_FILE="$_c"; break
+  elif [ -e "$_c" ]; then
+    [ -n "$CLAIMS_BAD" ] || CLAIMS_BAD="the claims ledger '$_c' is not a readable file"
+  fi
+done
 LIVE_CLAIMED=()        # raw AND canonical form of every live-claimed worktree
 LIVE_CLAIMED_BASES=()  # their basenames: the lane build trees are keyed by name
-if [ -n "$CLAIMS_FILE" ] && [ -r "$CLAIMS_FILE" ]; then
-  mapfile -t _claimed_wts < <(awk -F'\t' '
+_claimed_wts=()
+if [ -n "$CLAIMS_FILE" ]; then
+  if [ -n "$CLAIMS_BAD" ]; then
+    echo "[gc] claims ledger: $CLAIMS_BAD — using $CLAIMS_FILE instead"
+  fi
+  # awk's EXIT STATUS is the evidence that the ledger was READ: a ledger that
+  # cannot be read must not read as an empty one.
+  _claims_out="$(awk -F'\t' '
       $1 != "issue" { st[$2 SUBSEP $1] = $NF; wt[$2 SUBSEP $1] = $4 }
-      END { for (k in st) if (st[k] ~ /^live/ && wt[k] != "") print wt[k] }' "$CLAIMS_FILE" 2>/dev/null)
-  for _p in "${_claimed_wts[@]}"; do
-    [ -n "$_p" ] || continue
-    _pc="$(canon "$_p")"
-    LIVE_CLAIMED+=("$_p" "$_pc")
-    # fix #10298: BOTH basenames, the way LIVE_CLAIMED holds both paths. The
-    # lane-build tree is keyed on the CANONICAL worktree path — lane_setup.sh
-    # digests `git rev-parse --show-toplevel`, which resolves every symlink —
-    # so a claim that names the worktree through a SYMLINK (a pool path, a
-    # per-lane symlink) spells a basename that is not the one the tree carries.
-    # Keying on the spelled basename alone let the guard miss, and the tree of
-    # a lane that was demonstrably live was reaped. The canonical basename is
-    # the one lane_setup.sh used.
-    LIVE_CLAIMED_BASES+=("$(basename "$_p")" "$(basename "$_pc")")
-  done
-  echo "[gc] claims ledger $CLAIMS_FILE: ${#_claimed_wts[@]} live claim(s)"
+      END { for (k in st) if (st[k] ~ /^live/ && wt[k] != "") print wt[k] }' "$CLAIMS_FILE" 2>/dev/null)"
+  _claims_rc=$?
+  if [ "$_claims_rc" != 0 ]; then
+    CLAIMS_OK=0
+    CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' could not be read (awk exited $_claims_rc)"
+  else
+    [ -n "$_claims_out" ] && mapfile -t _claimed_wts <<< "$_claims_out"
+    for _p in "${_claimed_wts[@]}"; do
+      [ -n "$_p" ] || continue
+      _pc="$(canon "$_p")"
+      LIVE_CLAIMED+=("$_p" "$_pc")
+      # fix #10298: BOTH basenames, the way LIVE_CLAIMED holds both paths. The
+      # lane-build tree is keyed on the CANONICAL worktree path — lane_setup.sh
+      # digests `git rev-parse --show-toplevel`, which resolves every symlink —
+      # so a claim that names the worktree through a SYMLINK (a pool path, a
+      # per-lane symlink) spells a basename that is not the one the tree carries.
+      # Keying on the spelled basename alone let the guard miss, and the tree of
+      # a lane that was demonstrably live was reaped. The canonical basename is
+      # the one lane_setup.sh used.
+      LIVE_CLAIMED_BASES+=("$(basename "$_p")" "$(basename "$_pc")")
+    done
+    echo "[gc] claims ledger $CLAIMS_FILE: ${#_claimed_wts[@]} live claim(s)"
+  fi
+elif [ -n "$CLAIMS_BAD" ]; then
+  # MALFORMED: the ledger path exists but is not a readable regular file.
+  CLAIMS_OK=0
 else
   echo "[gc] claims ledger: none found (a live lane's worktree is then protected only by a process cwd in it)"
+fi
+if [ "$CLAIMS_OK" = 0 ]; then
+  echo "gc: $CLAIMS_BAD — the live-claim guards cannot be honoured: every scope that depends on them reaps NOTHING" >&2
+  echo "[gc] claims ledger: UNUSABLE — refusing to reap with the live-lane evidence disabled"
 fi
 # claimed_by_live_lane <path>… — true when a live lane claims one of these.
 # The candidate may be the claimed path itself or lie beneath it (a worktree
@@ -328,7 +391,7 @@ live_scan() {
 # ── worktrees ────────────────────────────────────────────────────────────
 N_SEEN=0 N_REAP_MAIN=0 N_REAP_STG=0 N_BUILDONLY=0 N_KEEPBR=0 N_PRUNABLE=0
 N_PROT=0 N_INUSE=0 N_ACTIVE=0 N_WIP=0 N_UNTR=0 N_UNM=0 N_NOBUILD=0 N_CLAIMED=0
-if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ]; then
+if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
   git -C "$REPO_ROOT" fetch -q origin main 2>/dev/null || true  # best-effort freshen
   HAVE_MAIN=0
   git -C "$REPO_ROOT" rev-parse -q --verify 'origin/main^{commit}' >/dev/null 2>&1 && HAVE_MAIN=1
@@ -584,6 +647,10 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ]; then
     [ "$APPLY" = 1 ] && git -C "$REPO_ROOT" worktree remove --force "$wt"
   done < <(git -C "$REPO_ROOT" worktree list --porcelain | awk '/^worktree /{print substr($0,10)}')
   [ "$APPLY" = 1 ] && git -C "$REPO_ROOT" worktree prune
+elif [ "$DO_WT" = 1 ] && [ "$CLAIMS_OK" = 0 ]; then
+  # The claims ledger could not be read, so the live-claim guard cannot be
+  # evaluated: reaping would delete the tree of a lane that is live.
+  refuse_scope_claims "worktrees"
 elif [ "$DO_WT" = 1 ]; then
   # The idle window could not be validated, so the "active within Nm" guard
   # could not be honoured: reaping would delete worktrees a lane is using.
@@ -591,7 +658,7 @@ elif [ "$DO_WT" = 1 ]; then
 fi
 
 # ── stale ASan build trees (keep this repo's canonical one) ───────────────
-if [ "$DO_BUILDS" = 1 ] && [ "$BUILDS_OK" = 1 ]; then
+if [ "$DO_BUILDS" = 1 ] && [ "$BUILDS_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
   # ---------------------------------------------------------------------------
   # fix #3005: REAP ORPHANED LANE BUILD TREES on the fast disk.
   #
@@ -772,6 +839,10 @@ EOF_WTS
       fi
     fi
   fi
+elif [ "$DO_BUILDS" = 1 ] && [ "$CLAIMS_OK" = 0 ]; then
+  # The claims ledger could not be read, so guard (0) — "no LIVE lane claims
+  # the worktree it belongs to" — cannot be evaluated.
+  refuse_scope_claims "lane build trees"
 elif [ "$DO_BUILDS" = 1 ]; then
   # The age floor could not be validated, so the "recently touched" guard
   # could not be honoured: reaping would delete a build tree in use.
@@ -867,7 +938,7 @@ fi
 if [ "$DO_ROOT" = 1 ]; then
   ts="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo run)"
   dest="$QUAR/$ts"
-  if [ "$ROOT_OK" = 1 ]; then
+  if [ "$ROOT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
     git -C "$MAIN" status --porcelain --untracked-files=normal | grep '^??' | sed 's/^?? //' | while read -r e; do
       e="${e%/}"
       p="$MAIN/$e"
@@ -894,6 +965,11 @@ if [ "$DO_ROOT" = 1 ]; then
       tag "quarantine root scratch '$e' -> $dest/"
       if [ "$APPLY" = 1 ]; then mkdir -p "$dest"; mv "$p" "$dest/" 2>/dev/null; fi
     done
+  elif [ "$CLAIMS_OK" = 0 ]; then
+    # The claims ledger could not be read, so the live-claim guard (fix
+    # #10278) cannot be evaluated: quarantining would move the tree of a lane
+    # that is live.
+    refuse_scope_claims "root scratch"
   else
     # The quarantine window could not be validated, so the age gate could not
     # be honoured: quarantining would move an ACTIVE probe. Nothing is moved.
