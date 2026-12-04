@@ -281,8 +281,17 @@ if [ -n "$CLAIMS_FILE" ] && [ -r "$CLAIMS_FILE" ]; then
       END { for (k in st) if (st[k] ~ /^live/ && wt[k] != "") print wt[k] }' "$CLAIMS_FILE" 2>/dev/null)
   for _p in "${_claimed_wts[@]}"; do
     [ -n "$_p" ] || continue
-    LIVE_CLAIMED+=("$_p" "$(canon "$_p")")
-    LIVE_CLAIMED_BASES+=("$(basename "$_p")")
+    _pc="$(canon "$_p")"
+    LIVE_CLAIMED+=("$_p" "$_pc")
+    # fix #10298: BOTH basenames, the way LIVE_CLAIMED holds both paths. The
+    # lane-build tree is keyed on the CANONICAL worktree path — lane_setup.sh
+    # digests `git rev-parse --show-toplevel`, which resolves every symlink —
+    # so a claim that names the worktree through a SYMLINK (a pool path, a
+    # per-lane symlink) spells a basename that is not the one the tree carries.
+    # Keying on the spelled basename alone let the guard miss, and the tree of
+    # a lane that was demonstrably live was reaped. The canonical basename is
+    # the one lane_setup.sh used.
+    LIVE_CLAIMED_BASES+=("$(basename "$_p")" "$(basename "$_pc")")
   done
   echo "[gc] claims ledger $CLAIMS_FILE: ${#_claimed_wts[@]} live claim(s)"
 else

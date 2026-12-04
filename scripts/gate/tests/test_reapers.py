@@ -19,7 +19,8 @@ only build/ of dirty ones). These tests pin that behaviour:
                  worktree inside the main checkout is not quarantined while a
                  live lane claims it (fix #10278); the lane build trees on the
                  fast disk are reaped, and a live lane's tree is kept
-                 (fix #2919, on a synthetic root).
+                 (fix #2919, on a synthetic root), even when the claim names
+                 its worktree through a symlink (fix #10298).
   reap_stale.sh  an idle parent of a working child is exempt; a self-matching
                  `while pgrep -f X` waiter is STALE tier=W at any age; a process
                  cwd'd in a --protect path is exempt.
@@ -817,6 +818,33 @@ class GcLaneBuildsTest(_GcBase):
         # --apply must not remove it either
         r = self.gc_builds(root, "--apply", claims=c)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(tree.exists(), r.stdout)
+
+    def test_a_lane_build_tree_a_live_lane_claims_through_a_symlink_is_kept(self):
+        """THE REGRESSION (#10298): the lane-build guard (0) keyed on the
+        CLAIMED PATH's basename, so a claim naming the worktree through a
+        SYMLINK whose basename differs from the worktree's real one escaped
+        the guard — and --apply deleted the tree of a lane that was
+        demonstrably live.
+
+        The tree is keyed on the CANONICAL path: lane_setup.sh digests
+        `git rev-parse --show-toplevel`, which resolves every symlink. The
+        digest below is computed the same way, from the canonical path, so the
+        row reads the data the fix handles rather than a constant name."""
+        root = self.build_root()
+        real = self.tmp / "elsewhere" / "wt-real"
+        real.mkdir(parents=True)
+        link = self.tmp / "elsewhere" / "link-wt"
+        link.symlink_to(real)
+        crc = subprocess.run(["cksum"], input=str(real),
+                             capture_output=True, text=True).stdout.split()[0]
+        tree = self.tree(root, "wt-real-%08x" % int(crc))
+        c = self.claims([self.row(link, "live:producing")])
+        r = self.gc_builds(root, "--apply", claims=c)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("KEEP (a LIVE lane claims its worktree): %s" % tree, r.stdout)
+        self.assertNotIn("would reap orphaned lane build tree %s" % tree, r.stdout)
+        # --apply must not remove it either
         self.assertTrue(tree.exists(), r.stdout)
 
     def test_a_lane_build_tree_of_a_finished_lane_is_reaped(self):
