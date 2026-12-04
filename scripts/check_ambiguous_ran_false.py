@@ -400,9 +400,23 @@ def _skip_constants(text):
 # `.message` through such an alias rather than spelling `.message.find(`
 # directly - e.g. tests/sema/lambda_param_no_target_type_reject_3756_test.cpp's
 # `locatedAt`: `const std::string& m = d.message; ... m.find(tail)`.
+#
+# Issue #10294: the chain before `.message` may contain CALL PARENTHESES,
+# which `[\w.]*` could not cross - so
+# `const std::string captured = r.diagnostics.diagnostics().front().message;`
+# (the shape #10289's picked commit 5f9d6e627 left behind) was NOT
+# recognised, while the simple `= d.message` was. A parenthesised group is
+# matched as a unit with string literals inside it inert, so a needle
+# literal containing a paren cannot desynchronise the group. The group is
+# depth-limited to two nestings: `[\w.]` cannot cross `;`, `+` or
+# whitespace, so a concatenation such as `x + d.message` still is not an
+# alias, exactly as before.
+_CHAIN_ELEMENT = (
+    r'[\w.]'
+    r'|\((?:[^()"]|"(?:[^"\\]|\\.)*"|\((?:[^()"]|"(?:[^"\\]|\\.)*")*\))*\)')
 ALIAS_DECL = re.compile(
     r'\b(?:const\s+)?(?:std::string|std::string_view|auto)\s*&?\s*(\w+)\s*=\s*'
-    r'[\w.]*\.message\b')
+    r'(?:' + _CHAIN_ELEMENT + r')*\.message\b')
 
 
 def _balanced_body(text, open_brace_idx):
@@ -783,6 +797,25 @@ def _message_find_call_args(body):
     for m in call_start.finditer(body):
         args.append(_balanced_paren(body, m.end() - 1).strip())
     return args
+
+
+def _message_find_reads(body, consts):
+    """True iff `body` reads diagnostic message TEXT through a `.find(...)`
+    whose argument is NOT the SKIP bail-out literal.
+
+    Issue #10294. `_protected`'s row-body arm used to accept only the
+    LITERAL `.message.find(` spelling, so a row that read the same text
+    through a local alias of `.message`, or through a `->message` pointer,
+    was counted as unprotected although it pins the rejection exactly as
+    well. This is the alias-aware rule `_is_directly_text_checking` already
+    applies to HELPER bodies, now applied to a ROW body as well - and the
+    same SKIP-literal denial comes with it, because the bail-out marker is
+    not rejection text.
+    """
+    for arg in _message_find_call_args(body):
+        if _resolve_literals(arg, consts) != [_SKIP_CONTENT]:
+            return True
+    return False
 
 
 def _helper_bodies(text):
@@ -1201,8 +1234,21 @@ def _protected(body, var, text_helpers, consts=()):
     protect. The polarity is fail-toward-under-flagging, as everywhere else
     here - an argument text that resolves to NO value (a needle in a local
     variable, an unrecognised spelling) is not skip-only and still
-    protects."""
-    if re.search(r'\.message\s*\.\s*find\s*\(', body):
+    protects.
+
+    THE FIND ARM (issue #10294). It used to be
+    `re.search(r'\\.message\\s*\\.\\s*find\\s*\\(', body)`, which accepted
+    only the LITERAL `.message.find(` spelling. A row that read the same
+    text through a local alias of `.message`
+    (`const std::string& m = d.message; ... m.find(needle)`) or through a
+    `->message` pointer was counted as UNPROTECTED although it pins the
+    rejection exactly as well - the fail-closed direction, so nothing
+    unsafe slipped through, but the count was wrong and the remedy the
+    checker prints forced the author to re-spell a sound assertion. The arm
+    now consults `_message_find_reads`, the alias-aware rule this module
+    already applies to helper bodies.
+    """
+    if _message_find_reads(body, consts):
         return True
     if _name_marker_call(body, var):
         return True
@@ -3152,6 +3198,99 @@ BEZEL_TEST(fixture_suite, bare_ran_false) {
             chk('a missing baseline fails closed', False)
         except SystemExit as e:
             chk('a missing baseline fails closed', e.code == 2)
+
+    # ------------------------------------------------------------------
+    # issue #10294: `_protected`'s ROW-BODY find arm accepted only the
+    # LITERAL `.message.find(` spelling, so a row that pinned the rejection
+    # text through a local alias of `.message`, or through a `->message`
+    # pointer, was counted as UNPROTECTED. Its own fixture tree, so the
+    # counts above are untouched.
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+
+        # (1) cause 1 - a simple local alias, IN THE ROW BODY.
+        _mk(root, 'tests/codegen/n10294_row_simple_alias_test.cpp', '''
+BEZEL_TEST(fixture_suite, n10294_row_simple_alias) {
+    auto r = runAot("module M;");
+    BEZEL_EXPECT_FALSE(r.ran);
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        const std::string& m = d.message;
+        BEZEL_EXPECT_TRUE(m.find("some specific rejection text") !=
+                          std::string::npos);
+    }
+}
+''')
+        # (2) cause 2 - the issue's own repro: an alias whose chain contains
+        # CALL PARENTHESES, which ALIAS_DECL's `[\w.]*` could not cross.
+        _mk(root, 'tests/codegen/n10294_row_chain_call_alias_test.cpp', '''
+BEZEL_TEST(fixture_suite, n10294_row_chain_call_alias) {
+    auto r = runAot("module M;");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    const std::string captured = r.diagnostics.diagnostics().front().message;
+    BEZEL_EXPECT_TRUE(captured.find("expected ';' after 'end' of case statement")
+                      != std::string::npos);
+}
+''')
+        # (3) the shape that is LIVE on r30-c1 (six rows of
+        # tests/sema/in_over_user_receiver_8325_test.cpp): a `->message`
+        # pointer, which the literal `\.message` regex could not see.
+        _mk(root, 'tests/codegen/n10294_row_pointer_message_test.cpp', '''
+BEZEL_TEST(fixture_suite, n10294_row_pointer_message) {
+    auto r = runAot("module M;");
+    BEZEL_EXPECT_FALSE(r.ran);
+    const bezel::Diagnostic* d = firstError(r);
+    BEZEL_EXPECT_TRUE(d != nullptr);
+    if (d) {
+        BEZEL_EXPECT_TRUE(d->message.find("Contains") != std::string::npos);
+    }
+}
+''')
+        # (4) CONTROL (load-bearing): an alias whose ONLY read is the SKIP
+        # bail-out literal must STILL be counted - the alias-awareness must
+        # not become "any alias is automatically protective".
+        _mk(root, 'tests/codegen/n10294_row_alias_skip_only_test.cpp', '''
+BEZEL_TEST(fixture_suite, n10294_row_alias_skip_only) {
+    auto r = runAot("module M;");
+    BEZEL_EXPECT_FALSE(r.ran);
+    const std::string captured = r.diagnostics.diagnostics().front().message;
+    if (captured.find("SKIP") != std::string::npos) return;
+}
+''')
+        # (5) CONTROL (load-bearing): a CONCATENATION is not an alias. The
+        # widened chain still cannot cross `+`, so this row stays counted -
+        # the fail-closed direction for a violation counter.
+        _mk(root, 'tests/codegen/n10294_row_concat_not_alias_test.cpp', '''
+BEZEL_TEST(fixture_suite, n10294_row_concat_not_alias) {
+    auto r = runAot("module M;");
+    BEZEL_EXPECT_FALSE(r.ran);
+    const std::string joined = "prefix " + r.diagnostics.diagnostics().front().message;
+    BEZEL_EXPECT_TRUE(joined.find("needle") != std::string::npos);
+}
+''')
+
+        total, per_file, _ = measure(root)
+        chk('#10294: a row body reading `.message` through a SIMPLE local '
+            'alias is PROTECTED (was counted)',
+            'tests/codegen/n10294_row_simple_alias_test.cpp' not in per_file)
+        chk('#10294: a row body reading `.message` through an alias whose '
+            'chain contains CALL PARENTHESES is PROTECTED (the issue\'s own '
+            'repro; was counted)',
+            'tests/codegen/n10294_row_chain_call_alias_test.cpp'
+            not in per_file)
+        chk('#10294: a row body reading `->message` through a POINTER is '
+            'PROTECTED (the live shape; was counted)',
+            'tests/codegen/n10294_row_pointer_message_test.cpp'
+            not in per_file)
+        chk('#10294 CONTROL: an alias whose only read is the SKIP literal '
+            'is STILL counted',
+            'tests/codegen/n10294_row_alias_skip_only_test.cpp' in per_file)
+        chk('#10294 CONTROL: a concatenation is not an alias, so the row is '
+            'STILL counted',
+            'tests/codegen/n10294_row_concat_not_alias_test.cpp' in per_file)
+        chk('#10294: exactly the 2 CONTROL rows are counted in this tree',
+            total == 2)
 
     print('check_ambiguous_ran_false --self-test: ' + ('PASS' if ok else 'FAIL'))
     return 0 if ok else 1
