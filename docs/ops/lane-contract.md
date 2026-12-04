@@ -54,9 +54,9 @@ SPECIFIC to its assignment.*
    issue's repro may be stale, and issues in this tracker routinely *understate* the defect — measure,
    don't assume.
 7. Every fix ships a **spec-cited regression test that FAILS without it and PASSES with it**, proven
-   mechanically and reported per row: copy the changed `src/` files to scratch, `git checkout
-   <base> -- <those files>`, run the filter (red), restore the copies, run again (green), and
-   confirm `git status --short` is clean. Never `git stash`. New tests use `runAot` /
+   mechanically and reported per row: copy the changed `src/` files to scratch, **revert the fix**
+   (the procedure below), run the filter (red), restore the copies and the index, run again
+   (green), and confirm `git status --short` is clean. Never `git stash`. New tests use `runAot` /
    `runAotChecked`; the in-process JIT harness is deprecated, so port a JIT row when you touch one.
    **Every new gtest row is red on the base.** A program that is green on both arms is not a
    gtest row. If a spec sentence decides its verdict (an admitting twin, a must-still-admit
@@ -65,6 +65,29 @@ SPECIFIC to its assignment.*
    **two** gtest boundary controls per suite, only for a check a corpus case cannot express
    (`assertNoLeak` over a loop, an ASan leg), each red under a plausible wrong fix that the commit
    body names (owner, 2026-11-12).
+   **The revert must be one that CAN land, and you must confirm that it DID.** `git checkout
+   <base> -- <the files the fix touched>` is **NOT** the procedure: git aborts the WHOLE pathspec
+   list on a path the base does not have, so for a fix that **ADDED** a file (a new test file, a
+   new script, a new corpus case) it reverts **nothing** — `git status --short` stays **empty**,
+   the tree is unchanged, the row still passes, and the lane's own "the status is clean" check is
+   satisfied, so NOTHING reports the failure. MEASURED on `cea891ea2` (a commit on `r30-c1` that
+   ADDS `scripts/gate/tests/test_documented_configure_command.py`): `git checkout cea891ea2~1 -- <its
+   eight files>` exits 1 with `error: pathspec 'scripts/gate/tests/test_documented_configure_command.py'
+   did not match any file(s) known to git`, `git status --short` is empty, `git write-tree` is the
+   tip's tree, and `test_the_readme_teaches_the_canonical_command` is **green** — the shape a lane
+   reads as "it passes without the fix".
+   Revert with `git revert -n --no-edit <sha>` (it reverts what the fix **ADDED** as well), or
+   revert **only the files the fix MODIFIED** (`git checkout <base> -- <the files the fix
+   MODIFIED>`) — the pathspec must name only paths that EXIST at the base. **The new row must
+   survive the revert**: a revert that removed it leaves nothing to measure, so put it back
+   (`git checkout <sha> -- <the test files>`) and say so in the handback. Restore the worktree
+   afterwards with `git revert --quit` then `git reset --hard HEAD` (a `git checkout <base> --
+   <paths>` leaves the base content staged, so the copies alone do not make the status clean).
+   **Confirm the revert LANDED**: right after the revert `git status --short` must be **non-empty**
+   and the tree must differ from the tip's (`git write-tree` != `git rev-parse HEAD^{tree}`).
+   **A revert step that cannot be performed is NOT a pass**: an **error**, an **empty** `git status
+   --short`, or two identical trees mean the fail-without leg is **unmeasured** — the handback says
+   so instead of quoting the row's result.
 7a. **The ratchet sweep is part of the lane's evidence.** Before handing back, run
     `scripts/ratchet_sweep.sh` **in the lane's own worktree** (build-free, but not quick: the
     script's docstring says "~70 s" and a MEASURED full sweep on an idle box took **237 s
