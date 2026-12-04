@@ -3,8 +3,10 @@
 // Ported from tests/sema/send_600_channel_rules_test.cpp
 //   (BEZEL_TEST send_600_channel_rules, shared_t_as_channel_element_rejected_28_13_30_14).
 //
-// §30.14 / §28.13: Shared<T> is domain-local (ref-count not synchronized) →
-// not sendable. Channel<Shared<SomeClass>> must be rejected.
+// stdlib §1 *Sendability statements* / stdlib §2.16 (`Shared<T>` and
+// `Weak<T>`): Shared<T> is sendable iff T is in §28.13's Shared-payload
+// synchronized set; Shared<SomeClass> is domain-local → not sendable.
+// Channel<Shared<SomeClass>> must be rejected.
 
 module M; sealed class Obj public Val: int := 0; destructor end destructor; end Obj; class C public static method Test() using var ch := new Channel<Shared<Obj>>(); end Test; end C;
 
