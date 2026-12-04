@@ -16,8 +16,9 @@
 //! notes: Harvested from the #10232 review (rev-n06's
 //!   rev_n06_10232_reject_record_only_static_ctor). A static constructor is
 //!   not an instance constructor, so the record's construction surface is
-//!   still empty. The accepting twin is s9_2_9004's (a body-only record with
-//!   no constructor at all) — the zero-argument form this one also rejects.
+//!   still empty. The accepting twin is s9_2_9005 (the same body record with a
+//!   declared instance constructor). s9_2_9004 is the zero-argument form this
+//!   one also rejects — a REJECT case, so it is not the twin.
 //!   The rule field quotes the cited sentences verbatim;
 //!   ` ... ` marks the join between two of them.
 module Conf;
