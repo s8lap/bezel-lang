@@ -168,6 +168,11 @@ def header_continues(header, nxt):
     ","?` is NOT line-bounded, so the extension clause may start on a
     continuation line (`:` first on the line), the base list may be split
     after a `,`, and a generic parameter list may span lines (#7504).
+
+    The base list may also be split BEFORE a `,` — a continuation line that
+    STARTS with a `,` continues the list (#10279). The `":" in h` guard keeps
+    the "no extension clause yet" shape (a comma with no `:`) out of the
+    join, so it stays a no-base-list declaration.
     """
     h = header.rstrip()
     s = nxt.strip()
@@ -178,6 +183,8 @@ def header_continues(header, nxt):
     if h.endswith(",") or h.endswith(":"):
         return True
     if s.startswith(":"):
+        return True
+    if s.startswith(",") and ":" in h:
         return True
     return False
 
@@ -709,6 +716,20 @@ def self_test():
             "    IDisposable\n  method Dispose();\nend IFakeProbe;\n",
         "G5 trailing comma then a continuation":
             "public interface IFakeProbe: IDisposable,\n    IEquatable<int>\n"
+            "  method Dispose();\nend IFakeProbe;\n",
+        # #10279: the base list split BEFORE a comma — the continuation line
+        # STARTS with a `,`. The compiler admits the spelling (bezelc rc=0)
+        # and reads BOTH bases; a checker that stops at the comma reads the
+        # first base only, so the interface drops out of the disposal family
+        # and the checker says CLEAN — the fail-open of #7504 / #7669.
+        "G8 base list split BEFORE a comma":
+            "public interface IFakeProbe: IEquatable<int>\n  , IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n",
+        # #10279: the same, with an own-line comment between the header and
+        # the comma-leading continuation.
+        "G9 base list split BEFORE a comma, after an own-line comment":
+            "public interface IFakeProbe: IEquatable<int>\n"
+            "  // the disposable base is below\n  , IDisposable\n"
             "  method Dispose();\nend IFakeProbe;\n",
         "G6 generic parameter list split over two lines":
             "public interface IFakeProbe<out T,\n    U>: IDisposable\n"
