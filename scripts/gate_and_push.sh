@@ -614,8 +614,8 @@ if "${GATE_CMD[@]}"; then
     # commit so a log reader sees what "already current" means.
     echo "== gate_and_push: GATE PASSED -> NO-OP (already current on $_push_remote/${_push_ref##refs/heads/} $(git rev-parse --short "$_remote_head")) =="
     if [ "${BEZEL_NO_GC:-0}" != 1 ] && [ -x scripts/gc_scratch.sh ]; then
-      echo "== gate_and_push: auto-GC (landed worktrees + stale builds + root) =="
-      scripts/gc_scratch.sh --landed-only --builds --root --apply || \
+      echo "== gate_and_push: auto-GC (landed worktrees + stale builds + root + kept shard-logs) =="
+      scripts/gc_scratch.sh --landed-only --builds --root --shard-logs --apply || \
         echo "== gate_and_push: GC reported an issue (ignored; already current) =="
     fi
     exit 0
@@ -633,8 +633,8 @@ if "${GATE_CMD[@]}"; then
     # the tree. Reap stale build/root scratch the same way the post-push
     # path does.
     if [ "${BEZEL_NO_GC:-0}" != 1 ] && [ -x scripts/gc_scratch.sh ]; then
-      echo "== gate_and_push: auto-GC (stale builds + root) =="
-      scripts/gc_scratch.sh --builds --root --apply || \
+      echo "== gate_and_push: auto-GC (stale builds + root + kept shard-logs) =="
+      scripts/gc_scratch.sh --builds --root --shard-logs --apply || \
         echo "== gate_and_push: GC reported an issue (ignored; remote advanced) =="
     fi
     exit 0
@@ -670,11 +670,14 @@ if "${GATE_CMD[@]}"; then
     fi
     # Auto-GC on land: reap worktrees whose commits are now in origin/main
     # (branch refs kept; WIP/locked/current worktrees never touched), drop stale
-    # ASan trees, and quarantine >48h root scratch. Best-effort — a GC hiccup
+    # ASan trees, quarantine >48h root scratch, and reap the kept per-shard
+    # logdirs older than the retention window (#3678 — they accumulated
+    # without bound: 249 kept runs, 217 with a [ FAIL ], measured 2026-09-03).
+    # Best-effort — a GC hiccup
     # must never fail a push that already succeeded. Set BEZEL_NO_GC=1 to skip.
     if [ "${BEZEL_NO_GC:-0}" != 1 ] && [ -x scripts/gc_scratch.sh ]; then
-      echo "== gate_and_push: auto-GC (landed worktrees + stale builds + root) =="
-      scripts/gc_scratch.sh --landed-only --builds --root --apply || \
+      echo "== gate_and_push: auto-GC (landed worktrees + stale builds + root + kept shard-logs) =="
+      scripts/gc_scratch.sh --landed-only --builds --root --shard-logs --apply || \
         echo "== gate_and_push: GC reported an issue (ignored; push already landed) =="
     fi
   else

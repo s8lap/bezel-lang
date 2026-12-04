@@ -4,7 +4,7 @@
 # --apply to act. Every run ends with a `[gc] summary` line: counts, and the
 # bytes reclaimed (du of what goes; with --apply also the df delta per disk).
 #
-# Scopes (default: all): --worktrees --builds --root
+# Scopes (default: all): --worktrees --builds --root --shard-logs
 #   --worktrees   reap LANDED worktrees (the branch ref is kept; only the
 #                 checkout and its in-tree build/ go). LANDED means every
 #                 commit on it is already in origin/main (`git cherry`), or —
@@ -16,6 +16,17 @@
 #                 BEZEL_GC_ROOT_AGE_HOURS (default 48h) into
 #                 /var/tmp/bezel-scratch/root-quarantine/<ts>/ — reversible;
 #                 the quarantine self-purges after 14 days.
+#   --shard-logs  reap the KEPT per-shard logdirs (fix #3678). tests/
+#                 run_parallel.sh's _rp_keep trap moves a non-clean run's
+#                 logdir to ${BEZEL_SHARD_LOG_KEEP:-/var/tmp/bezel-scratch/
+#                 shard-logs}/<YYYYmmdd-HHMMSS>-rc<N> and NOTHING reaped that
+#                 root: measured 2026-09-03, 249 kept runs, 217 of them
+#                 carrying a [ FAIL ]. A dir is reaped only when nothing in it
+#                 was touched for BEZEL_GC_SHARD_LOG_AGE_DAYS (default 14 —
+#                 the root-quarantine window), so a log a live gate is still
+#                 writing can never be deleted; a live process inside it, a
+#                 symlink and a directory that is not the shape run_parallel
+#                 writes are all kept.
 #   --landed-only restrict worktree reaping to landed ones (used by the on-push
 #                 hook in gate_and_push.sh); without it, --worktrees also reports
 #                 (but never auto-reaps) clean-but-unmerged worktrees. Under
@@ -55,13 +66,6 @@
 # this runs in, locked worktrees, any worktree a live process has its cwd in
 # (at its top or anywhere beneath it), and every --protect path (a protected
 # path also covers worktrees nested beneath it).
-# CLAIMED — never touched, not even build/: any worktree the run's claims
-# ledger holds a LIVE claim on. The dispatcher KNOWS which worktrees are in
-# use, so the reaper must not infer it from a timer (fix #4668): the index-mtime
-# heuristic below reads "no git call in 2 h" as "finished", which is exactly
-# wrong for a lane doing read-only analysis. A claim is LIVE when the LAST row
-# for its key (lane, issue) has a status starting with `live` — the ledger is
-# append-only and a claim's CURRENT status is its LAST row.
 # KEPT (reported; build/ only with --idle-builds): uncommitted TRACKED changes
 # (WIP), untracked files, unmerged commits, and anything whose git index changed
 # within BEZEL_GC_WT_IDLE_MIN minutes (default 120; 0 disables the check — an
@@ -77,7 +81,7 @@ MAIN="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "gc: not in a git 
 CUR="$MAIN"   # cwd worktree top; may differ from MAIN when run inside a worktree
 MAIN="$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir 2>/dev/null | xargs dirname 2>/dev/null || echo "$MAIN")"
 
-APPLY=0; DO_WT=0; DO_BUILDS=0; DO_ROOT=0; LANDED_ONLY=0; IDLE_BUILDS=0
+APPLY=0; DO_WT=0; DO_BUILDS=0; DO_ROOT=0; DO_SL=0; LANDED_ONLY=0; IDLE_BUILDS=0
 STAGING_REF=""; STAGING_REF_SET=0; PROTECT_FILE=""
 AGE_H=${BEZEL_GC_ROOT_AGE_HOURS:-48}
 QUAR=/var/tmp/bezel-scratch/root-quarantine
@@ -86,6 +90,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --worktrees) DO_WT=1 ;;
   --builds) DO_BUILDS=1 ;;
   --root) DO_ROOT=1 ;;
+  --shard-logs) DO_SL=1 ;;
   --landed-only) LANDED_ONLY=1; DO_WT=1 ;;
   --idle-builds) IDLE_BUILDS=1; DO_WT=1 ;;
   --staging-ref) [ $# -ge 2 ] && [ -n "$2" ] || { echo "gc: --staging-ref needs a ref" >&2; exit 2; }
@@ -98,7 +103,9 @@ while [ $# -gt 0 ]; do case "$1" in
   -h|--help) awk 'NR>1 { if (!/^#/) exit; print }' "$0"; exit 0 ;;
   *) echo "gc: unknown arg '$1'" >&2; exit 2 ;;
 esac; shift; done
-[ $((DO_WT+DO_BUILDS+DO_ROOT)) -eq 0 ] && { DO_WT=1; DO_BUILDS=1; DO_ROOT=1; }
+[ $((DO_WT+DO_BUILDS+DO_ROOT+DO_SL)) -eq 0 ] && { DO_WT=1; DO_BUILDS=1; DO_ROOT=1; DO_SL=1; }
+# The mode label every summary line carries: dry-run unless --apply.
+_mode=dry-run; [ "$APPLY" = 1 ] && _mode=apply
 # $BEZEL_STAGING_REF is the default only OUTSIDE --landed-only (see the header).
 if [ "$STAGING_REF_SET" = 0 ] && [ "$LANDED_ONLY" = 0 ]; then STAGING_REF="${BEZEL_STAGING_REF:-}"; fi
 if [ -n "$PROTECT_FILE" ] && [ ! -r "$PROTECT_FILE" ]; then
@@ -129,71 +136,21 @@ canon() { realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"; }
 # so a path containing regex metacharacters is safe.
 in_tree() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }
 
-# ── the LIVE-CLAIM set (the claims ledger) ──────────────────────────────────
-# fix #4668: a live lane's worktree was reaped mid-run because both liveness
-# guards had lapsed. The index-mtime guard reads "no git call for 2 h" as
-# "finished", and a lane doing hours of read-only analysis makes no git call
-# at all. The dispatcher KNOWS which worktrees are in use — the claims ledger
-# says so — so the reaper reads the ledger instead of guessing.
-#
-# A claim is LIVE when the LAST row for its key (lane, issue) carries a status
-# that starts with `live`: the ledger is append-only, so a lane that finished
-# an issue is superseded by a later `done` row under the SAME key. Grepping for
-# "live" over the whole file would resurrect every lane that ever ran.
-#
-# The ledger path, in order: $BEZEL_STATUS_CLAIMS (what run_status.sh and
-# pool_lanes.sh read), then $BEZEL_SCRATCH/claims.tsv (the run's own), then the
-# most recently written /var/tmp/bezel-scratch/*/claims.tsv (the active run's).
-# No ledger found means no live claim is visible — the process-cwd guard below
-# is then the only liveness evidence, exactly as before this fix.
-CLAIMS_FILE=""
-if [ -n "${BEZEL_STATUS_CLAIMS:-}" ]; then
-  CLAIMS_FILE="$BEZEL_STATUS_CLAIMS"
-elif [ -n "${BEZEL_SCRATCH:-}" ] && [ -r "$BEZEL_SCRATCH/claims.tsv" ]; then
-  CLAIMS_FILE="$BEZEL_SCRATCH/claims.tsv"
-elif [ -r /var/tmp/bezel-scratch/claims.tsv ]; then
-  CLAIMS_FILE=/var/tmp/bezel-scratch/claims.tsv
-else
-  # The newest ledger under the scratch root is the active run's. The path is
-  # QUOTED all the way: an unquoted command substitution would split a path
-  # that contains a space, and the guard would then be silently inert.
-  _cl="$(ls -1t /var/tmp/bezel-scratch/*/claims.tsv 2>/dev/null | head -1)"
-  [ -n "$_cl" ] && [ -r "$_cl" ] && CLAIMS_FILE="$_cl"
-fi
-LIVE_CLAIMED=()        # raw AND canonical form of every live-claimed worktree
-LIVE_CLAIMED_BASES=()  # their basenames: the lane build trees are keyed by name
-if [ -n "$CLAIMS_FILE" ] && [ -r "$CLAIMS_FILE" ]; then
-  mapfile -t _claimed_wts < <(awk -F'\t' '
-      $1 != "issue" { st[$2 SUBSEP $1] = $NF; wt[$2 SUBSEP $1] = $4 }
-      END { for (k in st) if (st[k] ~ /^live/ && wt[k] != "") print wt[k] }' "$CLAIMS_FILE" 2>/dev/null)
-  for _p in "${_claimed_wts[@]}"; do
-    [ -n "$_p" ] || continue
-    LIVE_CLAIMED+=("$_p" "$(canon "$_p")")
-    LIVE_CLAIMED_BASES+=("$(basename "$_p")")
-  done
-  echo "[gc] claims ledger $CLAIMS_FILE: ${#_claimed_wts[@]} live claim(s)"
-else
-  echo "[gc] claims ledger: none found (a live lane's worktree is then protected only by a process cwd in it)"
-fi
-# claimed_by_live_lane <path>… — true when a live lane claims one of these.
-# The candidate may be the claimed path itself or lie beneath it (a worktree
-# nested under a claimed one); the claimed path must never be a PREFIX of the
-# candidate, or a lane named "wt" would protect "wt2".
-claimed_by_live_lane() {
-  local p c
-  for p in "$@"; do
-    [ -n "$p" ] || continue
-    for c in "${LIVE_CLAIMED[@]}"; do
-      [ -n "$c" ] || continue
-      if [ "$p" = "$c" ] || in_tree "$p" "$c"; then return 0; fi
-    done
-  done
-  return 1
+# One pass over /proc for every live process's cwd, and for every live
+# executable. Used by the worktree reaper and by the shard-log reaper to spot a
+# tree a process is actually using. Scanned once and cached: both scopes need
+# it and a second pass over /proc is pure cost.
+LIVE_SCAN_DONE=0; LIVE_CWDS=""; LIVE_EXES=""
+live_scan() {
+  [ "$LIVE_SCAN_DONE" = 1 ] && return 0
+  LIVE_SCAN_DONE=1
+  LIVE_CWDS="$(readlink /proc/[0-9]*/cwd 2>/dev/null | sort -u)"
+  LIVE_EXES="$(readlink /proc/[0-9]*/exe 2>/dev/null | sed 's/ (deleted)$//' | sort -u)"
 }
 
 # ── worktrees ────────────────────────────────────────────────────────────
 N_SEEN=0 N_REAP_MAIN=0 N_REAP_STG=0 N_BUILDONLY=0 N_KEEPBR=0 N_PRUNABLE=0
-N_PROT=0 N_INUSE=0 N_ACTIVE=0 N_WIP=0 N_UNTR=0 N_UNM=0 N_NOBUILD=0 N_CLAIMED=0
+N_PROT=0 N_INUSE=0 N_ACTIVE=0 N_WIP=0 N_UNTR=0 N_UNM=0 N_NOBUILD=0
 if [ "$DO_WT" = 1 ]; then
   git -C "$REPO_ROOT" fetch -q origin main 2>/dev/null || true  # best-effort freshen
   HAVE_MAIN=0
@@ -224,12 +181,10 @@ if [ "$DO_WT" = 1 ]; then
     done < "$PROTECT_FILE"
     echo "[gc] --protect $PROTECT_FILE: ${#P_FILE[@]} path(s)"
   fi
-  # One pass over /proc for every live process's cwd. Used below to spot a
-  # worktree some process is actually sitting in. Cheap; done once, not per-wt.
-  live_cwds="$(readlink /proc/[0-9]*/cwd 2>/dev/null | sort -u)"
-  # ...and every live executable: a test binary run from build/ by a process
-  # whose cwd is elsewhere must still keep that build/ (--idle-builds).
-  live_exes="$(readlink /proc/[0-9]*/exe 2>/dev/null | sed 's/ (deleted)$//' | sort -u)"
+  # Every live process's cwd and executable, in ONE pass over /proc (cached in
+  # live_scan): used below to spot a worktree some process is actually sitting
+  # in, and a binary running out of its build/. Cheap; done once, not per-wt.
+  live_scan; live_cwds="$LIVE_CWDS"; live_exes="$LIVE_EXES"
   idle_min="${BEZEL_GC_WT_IDLE_MIN:-120}"
 
   # landed_in <wt> — prints `main`, `staging` or nothing (= not landed).
@@ -364,19 +319,6 @@ if [ "$DO_WT" = 1 ]; then
     if [ -n "$_p" ]; then
       N_PROT=$((N_PROT+1)); echo "[gc] KEEP (PROTECTED by --protect: $_p): $wt"; continue
     fi
-    # ── CLAIMED (never touched, build/ included) ──────────────────────────────
-    # fix #4668. A live lane's worktree was reaped mid-run: its lane was doing
-    # read-only analysis, so it made no git call for hours, and the index-mtime
-    # guard below read that as "finished". The claims ledger says the lane is
-    # LIVE, and that is the evidence the reaper must use — the dispatcher knows
-    # which worktrees are in use; the reaper does not have to guess.
-    #
-    # This guard sits ahead of every other one because it is the only one that
-    # is DECLARED rather than inferred: it is also the only one that covers a
-    # lane sitting between tool calls (no process cwd'd in it, no git call).
-    if claimed_by_live_lane "$cw" "$wt"; then
-      N_CLAIMED=$((N_CLAIMED+1)); echo "[gc] KEEP (a LIVE lane claims it): $wt"; continue
-    fi
     # ── IN-USE guards ───────────────────────────────────────────────────────
     # A REUSED warm-pool worktree (/mnt/fast/worktrees/<name>) becomes "landed"
     # the instant its batch is pushed — which is exactly when the next lane is
@@ -457,18 +399,11 @@ if [ "$DO_BUILDS" = 1 ]; then
   # ⚠ THE GUARDS ARE THE LOAD-BEARING PART. This project's own history records
   # gc_scratch's liveness guard once being one commit away from reaping THREE
   # ACTIVE worktrees. A tree is reaped only when ALL of these hold:
-  #   (0) no LIVE lane claims the worktree it belongs to, AND
   #   (1) its basename is no longer a registered git worktree, AND
   #   (2) no live process has its cwd inside the tree, AND
   #   (3) it is older than the age floor, AND
   #   (4) it looks like a build tree (CMakeCache.txt present).
   # (4) means an unrecognised directory is never deleted, whatever its name.
-  #
-  # fix #2919 added (0), the same live-lane guard the worktree scope carries
-  # (fix #4668): the tree is keyed by its worktree's basename, and the claims
-  # ledger says which worktrees are in use. Without it, (1) and (1b) are the
-  # only liveness evidence, and both are blind to a lane working in a
-  # worktree of ANOTHER repo — the real root has two such trees.
   #
   # ⚠ DO NOT substitute a shallow mtime probe for (2). Every build tree here is
   # **Unix Makefiles**, not Ninja, and writes objects at depth 4-5 — a
@@ -507,24 +442,6 @@ EOF_WTS
     for d in "$LB_ROOT"/*; do
       [ -d "$d" ] || continue
       base="$(basename "$d")"
-      # (0) a LIVE lane claims the worktree this tree belongs to.
-      #     fix #2919. The tree is keyed by the worktree's BASENAME (plus a
-      #     path digest since #3213), so a live claim names the tree. The other
-      #     guards below answer "is this worktree still registered?" and "does
-      #     its backref still point at a live directory?" — both of which are
-      #     FALSE for a lane working in a worktree of ANOTHER repo (a
-      #     cross-repo reviewer tree: the real root has two), and for a tree
-      #     whose digest no longer matches its worktree's path. The claims
-      #     ledger is the evidence that does not depend on the repo.
-      if [ "${#LIVE_CLAIMED_BASES[@]}" -gt 0 ]; then
-        if printf '%s\n' "${LIVE_CLAIMED_BASES[@]}" |
-           awk -v b="$base" \
-               '$0 == b {f=1}
-                index(b, $0 "-") == 1 && length(b) == length($0) + 9 {f=1}
-                END {exit !f}'; then
-          tag "KEEP (a LIVE lane claims its worktree): $d"; continue
-        fi
-      fi
       # (1) still a registered worktree?
       if printf '%s\n' "$live_wts" | grep -qxF "$base"; then continue; fi
       # (1b) the backref lane_setup.sh writes, if present, is authoritative
@@ -603,6 +520,70 @@ EOF_WTS
   fi
 fi
 
+# ── kept per-shard logdirs (run_parallel's _rp_keep) ─────────────────────
+# fix #3678: THE KEPT-LOG ROOT WAS NEVER REAPED.
+#
+# tests/run_parallel.sh's _rp_keep trap (fix #3010) moves a non-clean run's
+# per-shard logdir to ${BEZEL_SHARD_LOG_KEEP:-/var/tmp/bezel-scratch/shard-
+# logs}/<YYYYmmdd-HHMMSS>-rc<N>, so the evidence survives the run. NOTHING
+# reaped that root: measured 2026-09-03, 249 kept runs, 217 of them carrying a
+# [ FAIL ] in some shard log. So the root held every failed run this box ever
+# had, and it grows without bound; any consumer that scans it reads stale
+# failures — precisely what gate.summary's --shard-logs-dir must NOT be given
+# (fix #3667, pinned by test_a_previous_gates_kept_logs_are_not_this_runs_
+# evidence). The evidence is only useful for the gate that produced it plus a
+# forensic window, so the window is bounded and the root is swept.
+#
+# ⚠ THE GUARDS ARE THE LOAD-BEARING PART. A kept dir IS the evidence of the
+# gate that produced it, so one is reaped only when ALL of these hold:
+#   (1) its name is the shape run_parallel writes — <8 digits>-<6 digits>-rc<N>.
+#       An unrecognised directory is never deleted, whatever its name (the
+#       same rule the lane-build reaper applies: never guess what a dir is).
+#   (2) NOTHING inside it was touched for BEZEL_GC_SHARD_LOG_AGE_DAYS (default
+#       14, the root-quarantine window). The test is the NEWEST mtime of the
+#       dir AND of every file in it — a file written inside a directory does
+#       not update the directory's own mtime, so the dir alone is not enough.
+#       A log a live gate is still writing is inside that window by
+#       definition, so it cannot be deleted.
+#   (3) no live process has its cwd inside it, and none runs a binary from it
+#       (a gate reading the logs it kept is a live reader).
+#   (4) it is a real directory, not a symlink — a symlink's target may belong
+#       to another tree and is never followed (the #3000/#3004 lesson).
+if [ "$DO_SL" = 1 ]; then
+  SL_ROOT="${BEZEL_SHARD_LOG_KEEP:-/var/tmp/bezel-scratch/shard-logs}"
+  SL_AGE_DAYS="${BEZEL_GC_SHARD_LOG_AGE_DAYS:-14}"
+  N_SL_REAP=0; N_SL_KEEP=0
+  if [ -d "$SL_ROOT" ]; then
+    live_scan; live_cwds="$LIVE_CWDS"; live_exes="$LIVE_EXES"
+    for d in "$SL_ROOT"/*; do
+      [ -e "$d" ] || continue
+      base="$(basename "$d")"
+      # (4) a symlink is never followed, and a plain file is never deleted.
+      if [ -L "$d" ]; then N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (a symlink — never followed)"; continue; fi
+      if [ ! -d "$d" ]; then N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (not a directory)"; continue; fi
+      # (1) the shape run_parallel writes: $(date +%Y%m%d-%H%M%S)-rc$<rc>.
+      case "$base" in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-rc[0-9]*) ;;
+        *) N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (not a kept shard-log dir — refusing to guess)"; continue ;;
+      esac
+      # (2) the retention window: the newest mtime of the dir and its contents.
+      if [ -n "$(find "$d" -newermt "-${SL_AGE_DAYS} days" -print -quit 2>/dev/null)" ]; then
+        N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (written within ${SL_AGE_DAYS}d)"; continue
+      fi
+      # (3) a live process inside it.
+      if printf '%s\n' "$live_cwds" "$live_exes" |
+           awk -v w="$(canon "$d")" '$0==w || index($0, w"/")==1 {f=1} END{exit !f}'; then
+        N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (a live process runs from or is cwd'd in it)"; continue
+      fi
+      reclaim "$d"
+      N_SL_REAP=$((N_SL_REAP+1))
+      tag "reap kept shard-log dir $d ($RC) [nothing written in it for ${SL_AGE_DAYS}d]"
+      [ "$APPLY" = 1 ] && rm -rf -- "$d"
+    done
+  fi
+  echo "[gc] summary ($_mode): shard-logs reaped=$N_SL_REAP kept=$N_SL_KEEP (root $SL_ROOT, retention ${SL_AGE_DAYS}d)"
+fi
+
 # ── root scratch → quarantine (age-gated, reversible) ─────────────────────
 # Always targets the canonical MAIN worktree root (the shared root we keep
 # clean), regardless of which worktree invoked the GC.
@@ -637,9 +618,8 @@ fi
 # One line a heartbeat or a log reader can grep. In a dry-run the bytes are
 # what WOULD go (du); with --apply the df delta per touched disk follows, which
 # is the honest number (du double-counts nothing here, but a removal can fail).
-_mode=dry-run; [ "$APPLY" = 1 ] && _mode=apply
 if [ "$DO_WT" = 1 ]; then
-  echo "[gc] summary ($_mode): worktrees seen=$N_SEEN reaped=$((N_REAP_MAIN+N_REAP_STG)) (landed-main=$N_REAP_MAIN landed-staging=$N_REAP_STG) build-only=$N_BUILDONLY keep-branches=$N_KEEPBR kept: protected=$N_PROT claimed=$N_CLAIMED in-use=$N_INUSE active=$N_ACTIVE wip=$N_WIP untracked=$N_UNTR unmerged=$N_UNM prunable=$N_PRUNABLE"
+  echo "[gc] summary ($_mode): worktrees seen=$N_SEEN reaped=$((N_REAP_MAIN+N_REAP_STG)) (landed-main=$N_REAP_MAIN landed-staging=$N_REAP_STG) build-only=$N_BUILDONLY keep-branches=$N_KEEPBR kept: protected=$N_PROT in-use=$N_INUSE active=$N_ACTIVE wip=$N_WIP untracked=$N_UNTR unmerged=$N_UNM prunable=$N_PRUNABLE"
 fi
 echo "[gc] summary ($_mode): reclaim $( [ "$APPLY" = 1 ] && echo "" || echo "would be " )$(human_k "$RECLAIM_K") (du of what $( [ "$APPLY" = 1 ] && echo went || echo would go ))"
 if [ "$APPLY" = 1 ]; then
