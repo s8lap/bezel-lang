@@ -62,7 +62,8 @@
 //           where T: IBar`), which the issue names as the second form: also
 //           REFUSED at the naming site. RED on the base.
 //   Row 3 — the FORWARD-DECLARED bound: the argument parameter's own bound
-//           names a class declared LATER in the module. ADMITTED.
+//           names a class declared LATER in the module. ADMITTED. **MOVED TO
+//           THE CONFORMANCE CORPUS** — see "THE ADMIT CONTROLS" below.
 //   Row 4 — the same, with an INTERFACE bound declared later. ADMITTED.
 //   Row 5 — the same, on an INTERFACE's own base clause (`IRich<T> :
 //           IBase<T> where T: IMid<T>`, with `IMid` declared later).
@@ -102,6 +103,24 @@
 // The admitting twin — the SAME declaration with `where W: IFoo`, which `W`'s
 // own constraint DOES guarantee — is green on the base and lives in the
 // conformance corpus, not here.
+//
+// THE ADMIT CONTROLS (rows 3-5). All three were GREEN on the base — they only
+// guarded the rejected beca73fb3 — so under CLAUDE.md ("a gtest row green on
+// the base pins nothing") and the two-controls-per-suite maximum, the #10126
+// review (rev-m79b) recorded them as corpus material and supplied the
+// candidates. ROW 3 has therefore MOVED to the conformance corpus and is no
+// longer a row here: the corpus carries that shape TWICE already, as a
+// library —
+//   tests/conformance/rules/cases/s14_2_9900.bzl  (rev-m79b / h14)
+//   tests/conformance/rules/cases/s14_2_9963.bzl  (rev-m79)
+// — and the RUN form (the same program with a `Main`, which also links and
+// executes, the part a library case cannot express) is harvested from
+// /var/tmp/bezel-scratch/r44-n07-ratchets/probes/corpus-candidates/
+// s14_2_9986.bzl (candidate id; the harvest lane assigns the final one).
+// ROWS 4 and 5 STAY: no corpus case carries their shapes (row 4's shape is
+// the corpus's s14_2_9902 / s14_2_9964, but row 5's — an INTERFACE's OWN base
+// clause with a GENERIC interface bound declared later — is not in the corpus
+// at all), so they are the two controls this suite is allowed.
 
 #include <string>
 
@@ -157,31 +176,6 @@ const std::string kInterfaceRepro =
     "public class Program\n"
     "  public static method Main()\n"
     "    Console.WriteLine(\"ok\");\n"
-    "  end Main;\n"
-    "end Program;\n";
-
-// The FORWARD-DECLARED bound (row 3): the argument parameter's own bound
-// names a CLASS declared LATER in the module. `Mid : IFoo`, so `Mid`
-// conforms to `IFoo` and `W: Mid` guarantees `W: IFoo` — the naming
-// `Base<W>` is legal and the program is ADMITTED.
-//
-// Module-level forward references are legal (only LOCAL types forbid them),
-// so the DECLARATION ORDER is not what decides this program.
-const std::string kForwardDeclaredClassBound =
-    "module M;\n"
-    "public interface IFoo\n"
-    "  method F();\n"
-    "end IFoo;\n"
-    "public class Base<T> where T: IFoo\n"
-    "end Base;\n"
-    "public class Box<W> : Base<W> where W: Mid\n"
-    "end Box;\n"
-    "public abstract class Mid : IFoo\n"
-    "end Mid;\n"
-    "public class Program\n"
-    "  public static method Main(): int\n"
-    "    Console.WriteLine(\"ok\");\n"
-    "    return 0;\n"
     "  end Main;\n"
     "end Program;\n";
 
@@ -315,22 +309,6 @@ BEZEL_TEST(constraint_open_param_own_base_clause_10126,
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":7:29: "));
     BEZEL_EXPECT_TRUE(r.stdoutText.empty());
     expectCleanRefusal(r);
-}
-
-// ── Row 3 (the FORWARD-DECLARED bound — a CLASS declared later in the
-// module): the argument parameter's own bound names `Mid`, which is declared
-// AFTER `Box`. `Mid : IFoo`, so `Mid` conforms to `IFoo` and `W: Mid`
-// GUARANTEES the bound `W: IFoo` that the naming `Base<W>` states — the
-// program is legal and is ADMITTED. The same program with `Mid` declared
-// BEFORE `Box` is admitted too: the declaration order must not decide it.
-//
-// RED on the intermediate commit that answered "no" when the walk met a
-// declaration whose base list was not resolved yet (an over-rejection of a
-// legal program) — GREEN with the fix.
-BEZEL_TEST(constraint_open_param_own_base_clause_10126,
-           forward_declared_class_bound_is_admitted) {
-    auto r = runAot(kForwardDeclaredClassBound);
-    expectAdmittedAndRan(r);
 }
 
 // ── Row 4 (the same, with an INTERFACE bound declared later): `IExt : IFoo`,
