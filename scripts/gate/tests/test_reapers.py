@@ -1159,6 +1159,57 @@ class GcClaimsLedgerTest(_GcBase):
         self.assertNotIn("would reap orphaned lane build tree %s" % tree, out)
         self.assertTrue(tree.exists(), out)
 
+    # ── fix #10313: the ledger must DECODE before its rows are trusted ──────
+    #
+    # awk reads BYTES and exits 0 on ANY byte sequence, so the exit status the
+    # #10302 fix keys on is evidence that the ledger was READ, never that it
+    # DECODES. A ledger that is not valid UTF-8 was parsed anyway: ONE corrupt
+    # byte in the worktree column mangles the protected path, the mangled path
+    # matches no worktree, and the guard reads that as "no live lane claims
+    # it" — fail-OPEN on a protection lookup — and --apply then DELETES a live
+    # lane's tree. That is the #4668 harm class, from one byte.
+    #
+    # The --apply arm needs the worktree's git INDEX aged past the idle
+    # threshold AND no dry run in between (a dry run refreshes the index, and
+    # the "active within 120m" guard then spares the tree), so `landed_wt`
+    # ages it and each arm builds its OWN root.
+
+    def corrupt_ledger(self, wt):
+        """A ledger with ONE 0xff byte inside the worktree column, so the
+        claimed path no longer names the worktree it protects."""
+        p = self.tmp / "claims-corrupt.tsv"
+        data = ("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n"
+                + self.row(wt, "live:producing")).encode()
+        i = data.index(("/" + wt.name).encode()) + 1
+        p.write_bytes(data[:i] + b"\xff" + data[i:])
+        return p
+
+    def test_a_corrupt_claims_ledger_refuses_the_apply_arm(self):
+        """THE REGRESSION (#10313), on the arm that DESTROYS: with the index
+        aged and no dry run first, the base reaped the tree of a lane that was
+        demonstrably live ("reap landed worktree …", summary `reaped=1 …
+        claimed=0`) and the tree was GONE afterwards."""
+        wt = self.landed_wt("lane-apply")
+        c = self.corrupt_ledger(wt)
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("reap landed worktree %s" % wt, r.stdout)
+        self.assertTrue(wt.exists(), r.stdout + r.stderr)
+
+    def test_a_corrupt_claims_ledger_refuses_the_dry_run_arm(self):
+        """The same shape on the dry-run arm: the base flipped
+        "KEEP (a LIVE lane claims it)" into "would reap landed worktree" while
+        the ledger line still read "1 live claim(s)" — a false report of a
+        successful read, with the guard inert."""
+        wt = self.landed_wt("lane-dry")
+        c = self.corrupt_ledger(wt)
+        r = self.gc("--worktrees", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("would reap landed worktree %s" % wt, r.stdout)
+        self.assertNotIn("KEEP (a LIVE lane claims it)", r.stdout)
+
 
 class ReapStaleTest(unittest.TestCase):
     """End to end against the live process table, as a DRY-RUN. The processes

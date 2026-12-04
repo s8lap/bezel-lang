@@ -273,9 +273,11 @@ find_probe() {
 # fix #10302: the READ was FAIL-OPEN, and the three states are now kept apart:
 #   ABSENT     no candidate exists at all. The pre-#4668 behaviour, above.
 #   MALFORMED  a candidate exists but is not a READABLE REGULAR FILE, or awk
-#              cannot read it. The liveness evidence is UNKNOWN, so every
-#              scope that depends on it reaps NOTHING and says why.
-#   READ       a readable regular file was read; its claims are the evidence.
+#              cannot read it, or (fix #10313) its bytes do not DECODE as
+#              UTF-8. The liveness evidence is UNKNOWN, so every scope that
+#              depends on it reaps NOTHING and says why.
+#   READ       a readable regular file that DECODES was read; its claims are
+#              the evidence.
 #
 # The old selection tested `[ -r "$path" ]`, which is TRUE for a DIRECTORY:
 # a directory was accepted as a ledger, awk cannot read a directory, its error
@@ -291,6 +293,64 @@ CLAIMS_FILE=""
 CLAIMS_BAD=""
 CLAIMS_OK=1
 _ledger_ok() { [ -f "$1" ] && [ -r "$1" ]; }   # a ledger is a REGULAR FILE
+# ledger_decodes <file> — true when the file's bytes are well-formed UTF-8.
+#
+# fix #10313: awk reads BYTES and exits 0 on ANY byte sequence, so awk's exit
+# status is evidence that the ledger was READ, never that it DECODES. A ledger
+# that is not valid UTF-8 was parsed anyway: ONE corrupt byte in the worktree
+# column mangles the protected path, the mangled path matches no worktree, and
+# the guard reads that as "no live lane claims it" — fail-OPEN on a protection
+# lookup — and `--apply` then DELETES a live lane's tree. That is the #4668
+# harm class, so the bytes are checked BEFORE any row is trusted.
+#
+# `od -An -v -tu1` prints DECIMAL BYTE VALUES, so the check never depends on
+# how the local awk treats a byte in the current locale (gawk decodes
+# multi-byte characters in a UTF-8 locale; mawk and busybox awk read bytes).
+# The state machine is Unicode Table 3-7, "well-formed UTF-8 byte sequences":
+# the overlong leads (C0/C1), the surrogates (ED A0..BF) and the > U+10FFFF
+# leads (F4 90..BF, F5..FF) are rejected. That is the SAME strictness as
+# Python's `bytes.decode("utf-8")`, which is what the two sibling ledger
+# readers use — live_lanes.py (#10304) and pool_lanes.sh (#10311) — so the
+# three tools agree about the same bytes. It is STRICTER than glibc's
+# `iconv -f UTF-8 -t UTF-8`, which accepts 362 sequences in the F4 90..BF /
+# F5..FF range that are not well-formed UTF-8; the disagreement is one-way
+# (MEASURED: this validator never ACCEPTS anything iconv rejects), so it can
+# only refuse MORE ledgers, never fewer. Equivalence with Python's strict
+# decoder was MEASURED over every byte string of length <= 2 and a boundary
+# matrix for lengths 3 and 4 (commit body).
+#
+# `od`'s OWN exit status is checked too: a ledger `od` cannot read is NOT
+# decodable. Never "assume it is fine" — that is the fail-open shape again.
+# (MEASURED: with od absent from PATH the function returns 127's failure and
+# the ledger is refused, never trusted.)
+ledger_decodes() {
+  local _od
+  _od="$(od -An -v -tu1 -- "$1" 2>/dev/null)" || return 1
+  printf '%s\n' "$_od" | LC_ALL=C awk '
+    BEGIN { need = 0; lo = 0; hi = 0; bad = 0 }
+    {
+      for (i = 1; i <= NF; i++) {
+        b = $i + 0
+        if (need > 0) {
+          if (b < lo || b > hi) { bad = 1; exit }
+          need--
+          if (need > 0) { lo = 128; hi = 191 }
+          continue
+        }
+        if (b < 128) continue
+        else if (b >= 194 && b <= 223) { need = 1; lo = 128; hi = 191 }
+        else if (b == 224)             { need = 2; lo = 160; hi = 191 }
+        else if (b >= 225 && b <= 236) { need = 2; lo = 128; hi = 191 }
+        else if (b == 237)             { need = 2; lo = 128; hi = 159 }
+        else if (b >= 238 && b <= 239) { need = 2; lo = 128; hi = 191 }
+        else if (b == 240)             { need = 3; lo = 144; hi = 191 }
+        else if (b >= 241 && b <= 243) { need = 3; lo = 128; hi = 191 }
+        else if (b == 244)             { need = 3; lo = 128; hi = 143 }
+        else                           { bad = 1; exit }
+      }
+    }
+    END { if (bad || need > 0) exit 1; exit 0 }'
+}
 _ledger_cands=()
 if [ -n "${BEZEL_STATUS_CLAIMS:-}" ]; then
   # The operator named the ledger: a malformed value is REFUSED, never
@@ -323,32 +383,46 @@ if [ -n "$CLAIMS_FILE" ]; then
   if [ -n "$CLAIMS_BAD" ]; then
     echo "[gc] claims ledger: $CLAIMS_BAD — using $CLAIMS_FILE instead"
   fi
-  # awk's EXIT STATUS is the evidence that the ledger was READ: a ledger that
-  # cannot be read must not read as an empty one.
-  _claims_out="$(awk -F'\t' '
-      $1 != "issue" { st[$2 SUBSEP $1] = $NF; wt[$2 SUBSEP $1] = $4 }
-      END { for (k in st) if (st[k] ~ /^live/ && wt[k] != "") print wt[k] }' "$CLAIMS_FILE" 2>/dev/null)"
-  _claims_rc=$?
-  if [ "$_claims_rc" != 0 ]; then
+  # fix #10313: the ledger must DECODE before any row is trusted. awk reads
+  # BYTES and exits 0 on any byte sequence, so the exit status below is
+  # evidence that the ledger was READ, never that it DECODES — an undecodable
+  # ledger was parsed anyway, and one corrupt byte in the worktree column
+  # mangled the protected path until the guard read "no live lane claims it"
+  # and --apply DELETED a live lane's tree. An undecodable ledger is
+  # UNUSABLE: the same state, and the same refusal, as one that could not be
+  # read at all (fix #10302). A MISSING ledger is untouched by this — it never
+  # reaches here, so the pre-#4668 behaviour for absence still holds.
+  if ! ledger_decodes "$CLAIMS_FILE"; then
     CLAIMS_OK=0
-    CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' could not be read (awk exited $_claims_rc)"
+    CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' is not valid UTF-8 (it does not decode)"
   else
-    [ -n "$_claims_out" ] && mapfile -t _claimed_wts <<< "$_claims_out"
-    for _p in "${_claimed_wts[@]}"; do
-      [ -n "$_p" ] || continue
-      _pc="$(canon "$_p")"
-      LIVE_CLAIMED+=("$_p" "$_pc")
-      # fix #10298: BOTH basenames, the way LIVE_CLAIMED holds both paths. The
-      # lane-build tree is keyed on the CANONICAL worktree path — lane_setup.sh
-      # digests `git rev-parse --show-toplevel`, which resolves every symlink —
-      # so a claim that names the worktree through a SYMLINK (a pool path, a
-      # per-lane symlink) spells a basename that is not the one the tree carries.
-      # Keying on the spelled basename alone let the guard miss, and the tree of
-      # a lane that was demonstrably live was reaped. The canonical basename is
-      # the one lane_setup.sh used.
-      LIVE_CLAIMED_BASES+=("$(basename "$_p")" "$(basename "$_pc")")
-    done
-    echo "[gc] claims ledger $CLAIMS_FILE: ${#_claimed_wts[@]} live claim(s)"
+    # awk's EXIT STATUS is the evidence that the ledger was READ: a ledger that
+    # cannot be read must not read as an empty one.
+    _claims_out="$(awk -F'\t' '
+        $1 != "issue" { st[$2 SUBSEP $1] = $NF; wt[$2 SUBSEP $1] = $4 }
+        END { for (k in st) if (st[k] ~ /^live/ && wt[k] != "") print wt[k] }' "$CLAIMS_FILE" 2>/dev/null)"
+    _claims_rc=$?
+    if [ "$_claims_rc" != 0 ]; then
+      CLAIMS_OK=0
+      CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' could not be read (awk exited $_claims_rc)"
+    else
+      [ -n "$_claims_out" ] && mapfile -t _claimed_wts <<< "$_claims_out"
+      for _p in "${_claimed_wts[@]}"; do
+        [ -n "$_p" ] || continue
+        _pc="$(canon "$_p")"
+        LIVE_CLAIMED+=("$_p" "$_pc")
+        # fix #10298: BOTH basenames, the way LIVE_CLAIMED holds both paths. The
+        # lane-build tree is keyed on the CANONICAL worktree path — lane_setup.sh
+        # digests `git rev-parse --show-toplevel`, which resolves every symlink —
+        # so a claim that names the worktree through a SYMLINK (a pool path, a
+        # per-lane symlink) spells a basename that is not the one the tree carries.
+        # Keying on the spelled basename alone let the guard miss, and the tree of
+        # a lane that was demonstrably live was reaped. The canonical basename is
+        # the one lane_setup.sh used.
+        LIVE_CLAIMED_BASES+=("$(basename "$_p")" "$(basename "$_pc")")
+      done
+      echo "[gc] claims ledger $CLAIMS_FILE: ${#_claimed_wts[@]} live claim(s)"
+    fi
   fi
 elif [ -n "$CLAIMS_BAD" ]; then
   # MALFORMED: the ledger path exists but is not a readable regular file.
