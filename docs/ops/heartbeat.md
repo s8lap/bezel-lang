@@ -206,3 +206,71 @@ IS THE RUN's LAST ACT.** The R41 gate has **NOT** run — the `gate` row still r
 (/mnt/fast/worktrees/r28-staging @ a30bb11d): both oracles trustworthy-green + conformance green`,
 and **`a30bb11d` IS R40's TIP — THE `origin/main` THIS RUN OPENED ON — NOT R41's**. **⇒ THE GATE's
 VERDICT IS NOT YET MEASURED; IT WILL BE RECORDED HERE WHEN IT IS.**
+
+## R44 (2026-12-04 → 2026-12-07) — the MiniMax-only, NO-GATE instance
+
+**This instance differs from the rule at line 158 in four ways, and the next run must
+inherit the differences, not the R38 text.**
+
+1. **The pool is 6 MiniMax agents — producers AND reviewers.** `minimax/MiniMax-M3.1-Flash`
+   for most lanes (`#medium` / `#high` variants), `minimax/MiniMax-M4` for harder work
+   (soundness reviews, fix-forwards). **The owner's directive of 2026-12-04 makes reviewers
+   MiniMax lanes too, which OVERRIDES `CLAUDE.md`'s "OpenCode lanes are PRODUCERS ONLY".**
+   A MiniMax verdict is a pick verdict in this run. **No Claude model or agent is dispatched
+   for anything.**
+2. **THERE IS NO GATE IN THIS RUN.** The owner answered the gate question **"No gate, keep
+   banking"**: never gate, never push, and the haul stays on `r30-c1`. The `staging` row's
+   "closable N/100 — run pregate, then gate" ACTION is therefore **to be ignored**, and
+   "ONE GATE PER RUN, NEAR THE END" does not apply.
+3. **The heartbeat is an OpenCode in-session AUTOMATION, not a CronCreate job and not an
+   `sch_…` schedule:** id **`aut_23f205d3d002WCRb49Eg4od0Vr`**, every **20 minutes**,
+   `Pacific/Auckland`, `expires 2026-12-07T16:36:00+13:00`, targeting this coordinator
+   session. **The run ends 2026-12-07 16:36 NZDT.** It is paused/resumed with
+   `tools.automation.resume` / `.pause` — and it was PAUSED twice in this run, both times
+   because of the token-plan outage below.
+4. **The commit trailer names the model that actually wrote the commit** —
+   `Co-Authored-By: MiniMax-M3.1-Flash <noreply@anthropic.com>` or
+   `Co-Authored-By: MiniMax-M4 <noreply@anthropic.com>` — **one line, nothing else.** This
+   overrides `CLAUDE.md`'s Claude trailer for every lane in this run, the coordinator's own
+   commits included.
+
+### Paths for this instance
+
+- **Staging:** branch `r30-c1` in `/mnt/fast/worktrees/r28-staging`.
+- **Claims ledger:** `/var/tmp/bezel-scratch/r44-coord/claims.tsv` (append-only; a claim's
+  current status is its LAST row).
+- **Coordinator scratch:** `/var/tmp/bezel-scratch/r44-coord/` — `STATE.md` is the
+  authoritative run log, `briefs/RUN.md` carries the facts every lane reads.
+- **Out of scope:** the **#9543** campaign (`campaign:uniform-plus-one`) — no issue, lane,
+  review or pick of a #9543 commit, and **never touch `/mnt/fast/worktrees/r44-w10`**.
+
+### The prompt, verbatim (R44)
+
+```
+HEARTBEAT for the R44 campaign run (continued; MiniMax-only pool of 6). STATUS CHECK, THEN REKINDLE THE POOL.
+
+1. Run: scripts/run_status.sh --staging /mnt/fast/worktrees/r28-staging --claims /var/tmp/bezel-scratch/r44-coord/claims.tsv --pool 6
+2. Report the table (gate, jobserver, builders, memory, disk, staging, lanes, pool, stale).
+3. REKINDLE THE POOL TO 6. If the pool row reads fewer than 6 live lanes, DISPATCH lanes IN THE SAME TURN to fill every empty slot (a lane that dies counts as a slot that freed). A PARTIAL POOL IS A REFILL, NOT A REPORT-AND-STOP. A producer's handback frees its slot for ITS REVIEWER FIRST. Dispatch with scripts/lane_dispatch.sh (never the harness subagent tool), in PAIRS with a stagger, at most TWO cold --area codegen builds machine-wide. Append each new lane to /var/tmp/bezel-scratch/r44-coord/claims.tsv (issue, lane, branch, worktree, hot, start, status; status is the LAST field) BEFORE dispatching it, and record the session id the script prints as live:<role>:ses_...
+4. MODELS: only MiniMax, mostly minimax/MiniMax-M3.1-Flash (#medium/#high); minimax/MiniMax-M4 for harder tasks (soundness reviews, fix-forwards). NEVER dispatch a Claude model or agent.
+5. COMMIT TRAILER: exactly one line naming the model that actually wrote the commit — "Co-Authored-By: MiniMax-M3.1-Flash <noreply@anthropic.com>" for a 3.1 lane, "Co-Authored-By: MiniMax-M4 <noreply@anthropic.com>" for an M4 lane (including the coordinator's own commits). Verify it on every pick.
+6. SCOPE: do NOT work the #9543 campaign (no campaign:uniform-plus-one issue, no #9543 lane, no review/pick of a #9543 commit; never touch /mnt/fast/worktrees/r44-w10). Take mostly EASY issues; defer hard ones (hand back "HARD").
+7. PICK LANDED COMMITS. If a lane has delivered a commit and a NON-AUTHOR review has recorded a verdict, pick it onto the staging branch: scripts/pick_stage.sh --branch r30-c1 --pool r44 --lane <branch> --reviewer <rev> --verdict ACCEPT|ACCEPT-W-NOTES --kind fix|test|bank|infra <sha>. Never pick a commit whose review says REJECT.
+8. DO NOT launch a gate. DO NOT push to origin. DO NOT edit source in the staging worktree.
+9. If the table shows a failed gate, a stale builder, or a full disk, report it loudly and stop that part; the pool refill still happens.
+```
+
+### Three lessons this run paid for — inherit them
+
+- **A token-plan outage (`Token Plan usage limit reached`, error 2056) kills the WHOLE pool at
+  once, twice in this run.** The procedure that worked both times: **pause the heartbeat, close
+  the claims, audit each lane's WIP, probe with ONE `--resume`, and only then refill by
+  `--resume`** (a lane's branch already exists, so a fresh `git switch -c` would fail anyway).
+  Never kill anything and never re-dispatch fresh. Three reviews were cut off mid-write, so
+  every resume brief must demand a real last line (`VERDICT: …` or `NO VERDICT`).
+- **`minimax/MiniMax-M4` takes NO variant** — `minimax/MiniMax-M4#high` fails with
+  `Variant unavailable for minimax/MiniMax-M4: high`. Only `MiniMax-M3.1-Flash` takes
+  `#medium` / `#high`.
+- **Nothing is ever pushed, so a picked commit's closing keyword never fires.** Every
+  `fix #N` issue therefore stays OPEN on GitHub **by design** — do NOT hand-close those, or
+  `pick_ledger`'s `closable` figure moves. Hand-close only an issue that **no** commit names.
