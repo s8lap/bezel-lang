@@ -222,6 +222,42 @@ class GcScratchTest(_GcBase):
         self.assertIn("KEEP (untracked files)", r.stdout)
         self.assertTrue((wt / "new_test.cpp").exists())
 
+    def test_a_malformed_idle_window_reaps_no_worktree(self):
+        """THE SAME SHAPE, in the worktree scope: BEZEL_GC_WT_IDLE_MIN is
+        operator-supplied, and `find -newermt "-120x minutes"` cannot parse the
+        date. The error was swallowed, the probe returned EMPTY, the "active
+        within Nm" guard did not fire, and the reaper reaped an ACTIVE
+        worktree — one whose git index had just been touched. Now the value is
+        validated and the scope is REFUSED."""
+        sha = self.lane("lane-i", "i.txt", "i\n")
+        self.pick_onto("main", sha)
+        self.repo.git("update-ref", "refs/remotes/origin/main", "main")
+        wt = self.add_wt("lane-i", "lane-i")
+        self.repo.git("-C", str(wt), "status", "--porcelain")  # the index is touched NOW
+        r = self.gc("--worktrees", "--apply", idle_min="120x")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(wt.exists(),
+                        "an ACTIVE worktree must never be reaped:\n" + r.stdout + r.stderr)
+        self.assertIn("REFUSING to reap worktrees", r.stderr)
+        self.assertIn("BEZEL_GC_WT_IDLE_MIN='120x'", r.stderr)
+        self.assertIn("worktrees REFUSED", r.stdout)
+
+    def test_the_idle_window_zero_is_still_legal(self):
+        """0 is the DOCUMENTED "disable the check" for BEZEL_GC_WT_IDLE_MIN and
+        it stays legal — unlike 0 for the shard-log retention, where it would
+        make every kept log read as stale. This row is a CONTROL against the
+        validation being over-broad: it passes on the base too, and it must
+        keep passing."""
+        sha = self.lane("lane-z", "z.txt", "z\n")
+        self.pick_onto("main", sha)
+        self.repo.git("update-ref", "refs/remotes/origin/main", "main")
+        wt = self.add_wt("lane-z", "lane-z")
+        r = self.gc("--worktrees", "--apply", idle_min="0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("REFUSED", r.stdout)
+        self.assertNotIn("REFUSING", r.stderr)
+        self.assertFalse(wt.exists(), r.stdout)   # 0 disables the idle check
+
     def _backdate_index(self, wt, hours=5):
         gitdir = pathlib.Path(self.repo.out("-C", str(wt), "rev-parse", "--absolute-git-dir"))
         _old(gitdir / "index", hours)
@@ -337,9 +373,12 @@ class GcShardLogsTest(_GcBase):
             os.utime(log, None)
         return d
 
-    def gc_sl(self, *args):
+    def gc_sl(self, *args, age_days=None):
         env = dict(self.env, BEZEL_SHARD_LOG_KEEP=str(self.kept()))
         env.pop("BEZEL_STAGING_REF", None)
+        env.pop("BEZEL_GC_SHARD_LOG_AGE_DAYS", None)
+        if age_days is not None:
+            env["BEZEL_GC_SHARD_LOG_AGE_DAYS"] = age_days
         return subprocess.run(["bash", str(GC)] + list(args),
                               cwd=str(self.repo.root), env=env,
                               capture_output=True, text=True)
@@ -396,6 +435,68 @@ class GcShardLogsTest(_GcBase):
         self.assertIn("refusing to guess", r.stdout)
         self.assertIn("never followed", r.stdout)
         self.assertIn("shard-logs reaped=0", r.stdout)
+
+    def test_a_malformed_retention_reaps_nothing(self):
+        """THE DEFECT: the retention guard FAILED OPEN on a malformed
+        BEZEL_GC_SHARD_LOG_AGE_DAYS. `find -newermt "-14d days"` cannot parse
+        the date, the error was swallowed by 2>/dev/null, the probe returned
+        EMPTY, and the "written within Nd" guard did not fire — so the reaper
+        DELETED a kept dir whose log had been written seconds earlier. fix
+        #3678's own promise ("a log a live gate is still writing is never
+        deleted") was FALSE on that path. Now the value is validated: a
+        malformed one is REFUSED, the scope reaps NOTHING, and it says why.
+        A GENUINELY STALE dir survives too — a window that cannot be read
+        judges nothing, so nothing is reaped."""
+        fresh = self.make_run("20261204-101010-rc1", log_written_now=True)
+        stale = self.make_run("20260101-020202-rc1", age_days=30)
+        r = self.gc_sl("--shard-logs", "--apply", age_days="14d")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(fresh.exists(),
+                        "a log written now must survive a malformed window:\n"
+                        + r.stdout + r.stderr)
+        self.assertTrue(stale.exists(),
+                        "a malformed window judges nothing, so nothing is reaped:\n"
+                        + r.stdout + r.stderr)
+        self.assertIn("REFUSING to reap shard-logs", r.stderr)
+        self.assertIn("BEZEL_GC_SHARD_LOG_AGE_DAYS='14d'", r.stderr)
+        self.assertIn("shard-logs REFUSED", r.stdout)
+        self.assertIn("reaped=0", r.stdout)
+
+    def test_a_zero_or_signed_retention_is_refused(self):
+        """Neither 0 nor a sign is a retention window. Measured 2026-12-04:
+        `find -newermt "-0 days"` matches NOTHING, so every kept log reads as
+        stale and one written seconds earlier is deleted; and a sign is
+        accepted by BOTH `date -d` and `find -newermt` (it is a valid future
+        date), so the rejection has to be a REGEX and not the date parser.
+        (0 stays LEGAL for BEZEL_GC_WT_IDLE_MIN, whose documented "disable the
+        check" meaning survives it — see the worktree rows.)"""
+        for i, bad in enumerate(("0", "-5", "+5", "14d", "abc", "14 ")):
+            with self.subTest(value=bad):
+                fresh = self.make_run("20261205-1010%02d-rc1" % i,
+                                      log_written_now=True)
+                r = self.gc_sl("--shard-logs", "--apply", age_days=bad)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(fresh.exists(),
+                                "value %r deleted a log written now:\n" % bad
+                                + r.stdout + r.stderr)
+                self.assertIn("shard-logs REFUSED", r.stdout)
+                self.assertIn("is not a bare positive integer of days", r.stderr)
+
+    def test_a_fresh_log_survives_every_retention_value(self):
+        """THE PROMISE, as a matrix: whatever the operator sets, a log a live
+        gate is still writing is NEVER deleted. The default and any sane
+        window keep it because it is inside the window; a malformed, zero or
+        signed value keeps it because the scope refuses to judge anything."""
+        values = (None, "14", "1", "365", "14d", "0", "-5", "abc")
+        for i, value in enumerate(values):
+            with self.subTest(value=value):
+                fresh = self.make_run("20261206-1010%02d-rc1" % i,
+                                      log_written_now=True)
+                r = self.gc_sl("--shard-logs", "--apply", age_days=value)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(fresh.exists(),
+                                "value %r deleted a live log:\n" % (value,)
+                                + r.stdout + r.stderr)
 
 
 class ReapStaleTest(unittest.TestCase):

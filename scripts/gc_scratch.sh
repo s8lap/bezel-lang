@@ -26,7 +26,10 @@
 #                 the root-quarantine window), so a log a live gate is still
 #                 writing can never be deleted; a live process inside it, a
 #                 symlink and a directory that is not the shape run_parallel
-#                 writes are all kept.
+#                 writes are all kept. A retention that is not a bare POSITIVE
+#                 integer of days is REFUSED: that scope then reaps nothing
+#                 and says why (a value find cannot parse would otherwise make
+#                 the "written within Nd" guard read as "nothing fresh").
 #   --landed-only restrict worktree reaping to landed ones (used by the on-push
 #                 hook in gate_and_push.sh); without it, --worktrees also reports
 #                 (but never auto-reaps) clean-but-unmerged worktrees. Under
@@ -71,6 +74,16 @@
 # within BEZEL_GC_WT_IDLE_MIN minutes (default 120; 0 disables the check — an
 # active worktree is never touched at all). A failing `git status` (a corrupt
 # index) keeps the tree too: it proves nothing about WIP.
+#
+# OPERATOR-SUPPLIED NUMBERS — BEZEL_GC_ROOT_AGE_HOURS, BEZEL_GC_WT_IDLE_MIN,
+# BEZEL_LANE_BUILD_AGE_MIN, BEZEL_LANE_BUILD_ORPHAN_AGE_MIN and
+# BEZEL_GC_SHARD_LOG_AGE_DAYS — are validated before any scope runs. One that
+# is not a bare integer is REFUSED: the scope it governs reaps NOTHING and
+# says why on stderr and in its summary line. The reason is the shape of the
+# guard: these values reach `find`, and a value find cannot parse makes the
+# "still fresh" probe return EMPTY, which the guard reads as "nothing fresh"
+# — so an unvalidated value would make the reaper delete what it protects.
+# The other scopes still run.
 # A detached HEAD that no branch, tag or remote ref contains, and every commit
 # reachable ONLY from the worktree's own HEAD reflog (per-worktree, so deleted
 # with it), is backed by a new branch `keep/<basename>-<sha8>` (one per
@@ -83,7 +96,6 @@ MAIN="$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir 2>/dev/
 
 APPLY=0; DO_WT=0; DO_BUILDS=0; DO_ROOT=0; DO_SL=0; LANDED_ONLY=0; IDLE_BUILDS=0
 STAGING_REF=""; STAGING_REF_SET=0; PROTECT_FILE=""
-AGE_H=${BEZEL_GC_ROOT_AGE_HOURS:-48}
 QUAR=/var/tmp/bezel-scratch/root-quarantine
 while [ $# -gt 0 ]; do case "$1" in
   --apply) APPLY=1 ;;
@@ -112,6 +124,61 @@ if [ -n "$PROTECT_FILE" ] && [ ! -r "$PROTECT_FILE" ]; then
   echo "gc: --protect file '$PROTECT_FILE' is not readable — refusing to run with a protected set I cannot read" >&2
   exit 2
 fi
+
+# ── operator-supplied NUMBERS: read and validated ONCE, up front ────────────
+# Every age/threshold this script honours arrives from the environment, and a
+# MALFORMED one must never reach `find`: find's date parser rejects it, the
+# error is swallowed by 2>/dev/null, the probe then returns EMPTY, and the
+# "keep it" guard reads as "nothing fresh" — so a typo in the variable makes
+# the reaper DELETE the very thing it exists to protect. Measured 2026-12-04,
+# against fix #3678's own promise ("a log a live gate is still writing is
+# never deleted"):
+#   BEZEL_GC_SHARD_LOG_AGE_DAYS=14d   deleted a kept shard-log dir whose log
+#                                     had been written seconds earlier;
+#   BEZEL_GC_WT_IDLE_MIN=120x         reaped an ACTIVE worktree (its index
+#                                     had just been touched).
+# So every one of them is validated HERE, before any scope runs, and a scope
+# whose value is not a bare integer is REFUSED: it reaps NOTHING and says why.
+# The other scopes still run — a bad retention window must not stop the rest
+# of the GC.
+#
+# 0 stays legal wherever its meaning survives it (BEZEL_GC_WT_IDLE_MIN=0 is
+# documented as "disable the check"; a 0-hour quarantine window is a 0-hour
+# window). It is ILLEGAL for the shard-log retention: find's "-0 days" window
+# matches NOTHING, so every kept log — including one a live gate is writing —
+# would read as stale and be deleted.
+num_ok() { # <value> <unit> [min] — a bare integer the shell and find can read
+  local v="${1:-}" unit="${2:-days}" min="${3:-0}" n
+  case "$v" in ''|*[!0-9]*) return 1 ;; esac     # no sign, no space, no suffix
+  while [ "${#v}" -gt 1 ] && [ "${v#0}" != "$v" ]; do v="${v#0}"; done
+  [ "${#v}" -le 6 ] || return 1                 # find's parser rejects absurd ages
+  n=$((10#$v))                                  # base 10: "08" is 8, not octal
+  [ "$n" -ge "$min" ] || return 1
+  [ "$n" -le 365000 ] || return 1               # 1000 years is plenty
+  date -u -d "-${n} ${unit}" >/dev/null 2>&1     # the parser find itself uses
+}
+AGE_H=${BEZEL_GC_ROOT_AGE_HOURS:-48}
+idle_min=${BEZEL_GC_WT_IDLE_MIN:-120}
+LB_AGE_MIN=${BEZEL_LANE_BUILD_AGE_MIN:-1440}    # 24h
+LB_ORPHAN_MIN=${BEZEL_LANE_BUILD_ORPHAN_AGE_MIN:-120}
+SL_AGE_DAYS=${BEZEL_GC_SHARD_LOG_AGE_DAYS:-14}
+# One flag per scope, plus the name of the offending variable: a scope whose
+# value is bad reaps NOTHING, the others still run.
+ROOT_OK=1; WT_OK=1; BUILDS_OK=1; SL_OK=1
+ROOT_BAD=""; WT_BAD=""; BUILDS_BAD=""; SL_BAD=""
+num_ok "$AGE_H" hours || { ROOT_OK=0; ROOT_BAD="BEZEL_GC_ROOT_AGE_HOURS='$AGE_H'"; }
+num_ok "$idle_min" minutes || { WT_OK=0; WT_BAD="BEZEL_GC_WT_IDLE_MIN='$idle_min'"; }
+num_ok "$LB_AGE_MIN" minutes || { BUILDS_OK=0; BUILDS_BAD="BEZEL_LANE_BUILD_AGE_MIN='$LB_AGE_MIN'"; }
+num_ok "$LB_ORPHAN_MIN" minutes || { BUILDS_OK=0; BUILDS_BAD="${BUILDS_BAD:+$BUILDS_BAD, }BEZEL_LANE_BUILD_ORPHAN_AGE_MIN='$LB_ORPHAN_MIN'"; }
+num_ok "$SL_AGE_DAYS" days 1 || { SL_OK=0; SL_BAD="BEZEL_GC_SHARD_LOG_AGE_DAYS='$SL_AGE_DAYS'"; }
+# refuse_scope <bad-vars> <expectation> <scope> — the number that governs
+# <scope> could not be validated, so <scope> reaps NOTHING. Said on stderr
+# (the operator set something the script cannot honour) and in the scope's
+# summary line.
+refuse_scope() {
+  echo "gc: $1 is not $2 — REFUSING to reap $3 (nothing in it is touched)" >&2
+  echo "[gc] summary ($_mode): $3 REFUSED ($1 is not $2) reaped=0"
+}
 tag() { [ "$APPLY" = 1 ] && printf '[gc] %s\n' "$*" || printf '[gc dry-run] would %s\n' "$*"; }
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"   # top of THIS invocation's tree
@@ -151,7 +218,7 @@ live_scan() {
 # ── worktrees ────────────────────────────────────────────────────────────
 N_SEEN=0 N_REAP_MAIN=0 N_REAP_STG=0 N_BUILDONLY=0 N_KEEPBR=0 N_PRUNABLE=0
 N_PROT=0 N_INUSE=0 N_ACTIVE=0 N_WIP=0 N_UNTR=0 N_UNM=0 N_NOBUILD=0
-if [ "$DO_WT" = 1 ]; then
+if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ]; then
   git -C "$REPO_ROOT" fetch -q origin main 2>/dev/null || true  # best-effort freshen
   HAVE_MAIN=0
   git -C "$REPO_ROOT" rev-parse -q --verify 'origin/main^{commit}' >/dev/null 2>&1 && HAVE_MAIN=1
@@ -185,7 +252,6 @@ if [ "$DO_WT" = 1 ]; then
   # live_scan): used below to spot a worktree some process is actually sitting
   # in, and a binary running out of its build/. Cheap; done once, not per-wt.
   live_scan; live_cwds="$LIVE_CWDS"; live_exes="$LIVE_EXES"
-  idle_min="${BEZEL_GC_WT_IDLE_MIN:-120}"
 
   # landed_in <wt> — prints `main`, `staging` or nothing (= not landed).
   # main: `git cherry` marks '+' for not-yet-in-main, '-' for already-there.
@@ -381,10 +447,14 @@ if [ "$DO_WT" = 1 ]; then
     [ "$APPLY" = 1 ] && git -C "$REPO_ROOT" worktree remove --force "$wt"
   done < <(git -C "$REPO_ROOT" worktree list --porcelain | awk '/^worktree /{print substr($0,10)}')
   [ "$APPLY" = 1 ] && git -C "$REPO_ROOT" worktree prune
+elif [ "$DO_WT" = 1 ]; then
+  # The idle window could not be validated, so the "active within Nm" guard
+  # could not be honoured: reaping would delete worktrees a lane is using.
+  refuse_scope "$WT_BAD" "a bare non-negative integer of minutes" "worktrees"
 fi
 
 # ── stale ASan build trees (keep this repo's canonical one) ───────────────
-if [ "$DO_BUILDS" = 1 ]; then
+if [ "$DO_BUILDS" = 1 ] && [ "$BUILDS_OK" = 1 ]; then
   # ---------------------------------------------------------------------------
   # fix #3005: REAP ORPHANED LANE BUILD TREES on the fast disk.
   #
@@ -410,7 +480,6 @@ if [ "$DO_BUILDS" = 1 ]; then
   # `-maxdepth 2` mtime check reports "idle" for a lane that is actively
   # compiling. That mistake was proposed and measured wrong.
   LB_ROOT="${BEZEL_LANE_BUILD_ROOT:-/mnt/fast/lane-builds}"
-  LB_AGE_MIN="${BEZEL_LANE_BUILD_AGE_MIN:-1440}"   # 24h
   # The mountpoint check applies to the DEFAULT root only: it exists so an
   # unmounted NVMe cannot make us reap a shadow directory on the slow disk
   # (#3008). An explicitly-overridden root is the caller's business, and
@@ -463,7 +532,7 @@ EOF_WTS
       fi
       # (3) age floor — shortened when (1b) PROVED the owner is gone
       _floor="$LB_AGE_MIN"
-      [ "$_proven_orphan" = 1 ] && _floor="${BEZEL_LANE_BUILD_ORPHAN_AGE_MIN:-120}"
+      [ "$_proven_orphan" = 1 ] && _floor="$LB_ORPHAN_MIN"
       if [ -n "$(find "$d" -maxdepth 0 -mmin "-$_floor" 2>/dev/null)" ]; then continue; fi
       # (4) shaped like a build tree?
       if [ ! -e "$d/CMakeCache.txt" ]; then
@@ -518,6 +587,10 @@ EOF_WTS
       fi
     fi
   fi
+elif [ "$DO_BUILDS" = 1 ]; then
+  # The age floor could not be validated, so the "recently touched" guard
+  # could not be honoured: reaping would delete a build tree in use.
+  refuse_scope "$BUILDS_BAD" "a bare non-negative integer of minutes" "lane build trees"
 fi
 
 # ── kept per-shard logdirs (run_parallel's _rp_keep) ─────────────────────
@@ -544,14 +617,16 @@ fi
 #       dir AND of every file in it — a file written inside a directory does
 #       not update the directory's own mtime, so the dir alone is not enough.
 #       A log a live gate is still writing is inside that window by
-#       definition, so it cannot be deleted.
+#       definition, so it cannot be deleted. The window is VALIDATED before
+#       this scope runs, so it is always a window find can parse: an
+#       unparsable one ("14d") matches nothing, every log would read as
+#       stale, and the guard that must never fail open would fail open.
 #   (3) no live process has its cwd inside it, and none runs a binary from it
 #       (a gate reading the logs it kept is a live reader).
 #   (4) it is a real directory, not a symlink — a symlink's target may belong
 #       to another tree and is never followed (the #3000/#3004 lesson).
-if [ "$DO_SL" = 1 ]; then
+if [ "$DO_SL" = 1 ] && [ "$SL_OK" = 1 ]; then
   SL_ROOT="${BEZEL_SHARD_LOG_KEEP:-/var/tmp/bezel-scratch/shard-logs}"
-  SL_AGE_DAYS="${BEZEL_GC_SHARD_LOG_AGE_DAYS:-14}"
   N_SL_REAP=0; N_SL_KEEP=0
   if [ -d "$SL_ROOT" ]; then
     live_scan; live_cwds="$LIVE_CWDS"; live_exes="$LIVE_EXES"
@@ -582,6 +657,11 @@ if [ "$DO_SL" = 1 ]; then
     done
   fi
   echo "[gc] summary ($_mode): shard-logs reaped=$N_SL_REAP kept=$N_SL_KEEP (root $SL_ROOT, retention ${SL_AGE_DAYS}d)"
+elif [ "$DO_SL" = 1 ]; then
+  # The retention window could not be validated, so the "written within Nd"
+  # guard could not be honoured: reaping would delete a log a live gate is
+  # still writing — the one thing this scope must never do.
+  refuse_scope "$SL_BAD" "a bare positive integer of days" "shard-logs"
 fi
 
 # ── root scratch → quarantine (age-gated, reversible) ─────────────────────
@@ -590,22 +670,30 @@ fi
 if [ "$DO_ROOT" = 1 ]; then
   ts="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo run)"
   dest="$QUAR/$ts"
-  git -C "$MAIN" status --porcelain --untracked-files=normal | grep '^??' | sed 's/^?? //' | while read -r e; do
-    e="${e%/}"
-    p="$MAIN/$e"
-    # Ephemeral by NAME, or a stray ELF executable dropped by a probe compile.
-    keep=1
-    case "$e" in
-      probe*|repro*|sw22_*|p[0-9]*|test_*|*.bz|*.bzl|scratch_*|tmp_*|out_*|hello_*|sanity*) keep=0 ;;
-      *) if [ -f "$p" ] && [ "$(head -c4 "$p" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' ')" = "7f454c46" ]; then keep=0; fi ;;
-    esac
-    [ "$keep" = 1 ] && continue
-    # Age gate: only entries older than the threshold (protect active probes).
-    [ -n "$(find "$p" -maxdepth 0 -mmin +$((AGE_H*60)) 2>/dev/null)" ] || continue
-    tag "quarantine root scratch '$e' -> $dest/"
-    if [ "$APPLY" = 1 ]; then mkdir -p "$dest"; mv "$p" "$dest/" 2>/dev/null; fi
-  done
-  # Self-purge quarantine entries older than 14 days.
+  if [ "$ROOT_OK" = 1 ]; then
+    git -C "$MAIN" status --porcelain --untracked-files=normal | grep '^??' | sed 's/^?? //' | while read -r e; do
+      e="${e%/}"
+      p="$MAIN/$e"
+      # Ephemeral by NAME, or a stray ELF executable dropped by a probe compile.
+      keep=1
+      case "$e" in
+        probe*|repro*|sw22_*|p[0-9]*|test_*|*.bz|*.bzl|scratch_*|tmp_*|out_*|hello_*|sanity*) keep=0 ;;
+        *) if [ -f "$p" ] && [ "$(head -c4 "$p" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' ')" = "7f454c46" ]; then keep=0; fi ;;
+      esac
+      [ "$keep" = 1 ] && continue
+      # Age gate: only entries older than the threshold (protect active probes).
+      [ -n "$(find "$p" -maxdepth 0 -mmin +$((AGE_H*60)) 2>/dev/null)" ] || continue
+      tag "quarantine root scratch '$e' -> $dest/"
+      if [ "$APPLY" = 1 ]; then mkdir -p "$dest"; mv "$p" "$dest/" 2>/dev/null; fi
+    done
+  else
+    # The quarantine window could not be validated, so the age gate could not
+    # be honoured: quarantining would move an ACTIVE probe. Nothing is moved.
+    refuse_scope "$ROOT_BAD" "a bare non-negative integer of hours" "root scratch"
+  fi
+  # Self-purge quarantine entries older than 14 days. The 14 is NOT the
+  # operator's: it is the quarantine's own window, so it runs even when the
+  # quarantine window above was refused.
   if [ -d "$QUAR" ]; then
     find "$QUAR" -maxdepth 1 -mindepth 1 -type d -mtime +14 2>/dev/null | while read -r old; do
       tag "purge old quarantine $old"
