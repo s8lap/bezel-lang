@@ -33,11 +33,21 @@ context (~400 000 tokens), one while assembling an enormous final message. So:
 ### Run
 
 - **Lane:** `<lane-name>` — the reviewer's lane name (the pick ledger's `reviewer` field).
-- **Lane under review:** branch `<branch>`, commit `<sha>` (the FULL sha, and the tip's parent as
-  the base), worktree `<path>` — **read-only for the reviewer**.
-- **Base for every measurement:** the live staging tip `<sha>` on `<staging branch>`. The reviewer
-  must **re-read it** at dispatch and again at the end, and report if it moved — a measurement
-  taken against a base that moved is not a measurement of this commit.
+- **Lane under review:** branch `<branch>`, commit `<sha>` (the FULL sha), worktree `<path>` —
+  **read-only for the reviewer**.
+- **Base for the base leg:** the commit the stack **sits on** — the commit's own parent for a
+  single commit, and for a stack of two or more the **parent of the FIRST reviewed commit**
+  (`git rev-parse <first>^`). It is **NOT** the tip's parent: `git revert A..B` takes the
+  commits *after* A, so a range that starts at the first reviewed commit leaves that commit in
+  the tree — it exits 0, lands a non-empty `git status --short`, and measures a leg that is
+  neither the tip's nor the base's. The reviewer reverts the stack as a **RANGE**,
+  `git revert -n --no-edit <base>..<tip>`, not one commit at a time and not as a list.
+  `review-contract.md` check 12 holds the procedure and what an unmeasured leg means.
+- **Staging tip, for staleness only:** the live staging tip `<sha>` on `<staging branch>`. The
+  reviewer must **re-read it** at dispatch and again at the end, and report if it moved — a
+  measurement taken against a base that moved is not a measurement of this commit. It is **not**
+  the base leg: a range against the live staging tip is empty when the reviewed tip is already
+  an ancestor of it, so the base is the stack's own parent.
 - **Issues:** `<#N, #N, …>` — the ones the commit claims to close.
 - **Model:** `<model id>` — set it explicitly on the dispatch.
 - **Pool name:** `r38`.
