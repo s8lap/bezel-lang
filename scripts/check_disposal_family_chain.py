@@ -49,7 +49,13 @@ EXIT CODES:
      the parser read (#7504); a declaration header is joined across its
      continuation lines (Appendix A.3's `Inheritance` is not line-bounded),
      and across a blank line or an own-line `//` comment between the
-     interface's name and its base list (#7669).
+     interface's name and its base list (#7669). It also includes a document
+     whose block-comment DELIMITERS do not BALANCE — an unterminated `/*` or
+     a `*/` that closes nothing (#10281). The scanner that strips the
+     comments is delimiter-only, so a `/*` that is really the text of a
+     string literal opens a block comment that swallows the declarations
+     after it; rather than read the document with those declarations
+     silently dropped, the checker REFUSES it.
 
 Usage: scripts/check_disposal_family_chain.py [--strict] [--self-test]
 
@@ -189,41 +195,129 @@ def header_continues(header, nxt):
     return False
 
 
-def _line_code(text, inside=False):
-    """`text` with its COMMENTS removed, and the block-comment state after it.
+def _strip_comments(text):
+    """Every line of `text` with its COMMENTS removed, and the block-comment
+    DELIMITER LEDGER.
 
     Spec §1.5 lists THREE comment forms: `// ...` runs to the end of the
     line, `/* ... */` does not nest and MAY SPAN LINES, and `/// ...` is a
-    documentation comment (a `//` comment). The returned state is True when
-    `text` ends inside an open `/* ... */` comment, so the next line is
-    scanned the same way.
+    documentation comment (a `//` comment). A `/* ... */` comment may start on
+    one line and close on another, so the block-comment state is threaded
+    through the whole document: a line inside one carries no code at all.
+
+    The LEDGER records every block-comment delimiter the scanner saw — an
+    "open", a "close", a "stray" (a `*/` that closed nothing) and an
+    "unterminated" (an opener whose comment is still open at the end of the
+    document) — so the caller can check that they BALANCE. The scanner is
+    DELIMITER-ONLY: it does not know about string literals, so a `/*` that is
+    really the text of a string literal opens a block comment that swallows
+    the rest of the document, taking every declaration after it with it. The
+    ledger is what lets the caller REFUSE such a document instead of silently
+    losing those declarations (#10281).
+
+    Returns (codes, ledger): `codes` is one comment-free line per input
+    line, and `ledger` is a list of (kind, line_no) in the order the events
+    happened.
     """
-    out = []
-    i = 0
-    n = len(text)
-    while i < n:
-        if inside:
-            if text.startswith("*/", i):
-                inside = False
+    codes = []
+    ledger = []
+    inside = False
+    open_line = None
+    for line_no, ln in enumerate(text.splitlines(), 1):
+        out = []
+        i = 0
+        n = len(ln)
+        while i < n:
+            if inside:
+                if ln.startswith("*/", i):
+                    inside = False
+                    ledger.append(("close", line_no))
+                    open_line = None
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if ln.startswith("//", i):
+                break
+            if ln.startswith("/*", i):
+                inside = True
+                open_line = line_no
+                ledger.append(("open", line_no))
                 i += 2
-            else:
+                continue
+            if ln.startswith("*/", i):
+                # §1.5's `/* ... */` does not nest, so a `*/` that closes no
+                # open comment is not part of any legal comment form. The two
+                # characters are still emitted as text, exactly as before.
+                ledger.append(("stray", line_no))
+                out.append(ln[i])
                 i += 1
-            continue
-        if text.startswith("//", i):
-            break
-        if text.startswith("/*", i):
-            inside = True
-            i += 2
-            continue
-        out.append(text[i])
-        i += 1
-    return "".join(out), inside
+                continue
+            out.append(ln[i])
+            i += 1
+        codes.append("".join(out))
+    if inside:
+        ledger.append(("unterminated", open_line))
+    return codes, ledger
+
+
+def _require_balanced_comments(ledger, what):
+    """The block-comment DELIMITERS must BALANCE — else FAIL CLOSED.
+
+    WHAT "BALANCED" MEANS, for the three comment forms §1.5 allows:
+
+      * `// ...` — a LINE comment. It runs to the end of the line, so it
+        opens no block comment and closes none: it always balances on its
+        own and contributes nothing to the count.
+      * `/* ... */` on ONE line — a block comment. It does not nest. It
+        contributes one opener and one closer, on that line.
+      * `/* ... */` SPANNING LINES — a block comment. It contributes one
+        opener on the line it opens on and one closer on the line it closes
+        on. The lines it spans carry no code.
+
+    So a document's block comments balance iff every closer has an opener
+    before it AND every opener has a closer after it: the running count of
+    openers minus closers never falls below zero, and it is zero at the end
+    of the document. Anything else is UNBALANCED, and there are exactly two
+    ways to be unbalanced:
+
+      * "stray"       — a `*/` that closes no open comment. §1.5's block
+        comment does not nest, so such a `*/` cannot be part of any legal
+        comment form.
+      * "unterminated" — a `/*` whose comment is still open at the end of
+        the document.
+
+    WHY THE CHECKER FAILS CLOSED HERE. The scanner is delimiter-only, so a
+    `/*` that is really the text of a string literal opens a block comment
+    that swallows the rest of the document, taking every declaration after it
+    with it. The loose-detector cross-check cannot see it either — it counts
+    on the SAME stripped text — so a checker that swallowed a declaration
+    then reported CLEAN: a fail-open, measured on the #10271 tip (#10281).
+    An unbalanced document is therefore REFUSED, never reported clean.
+
+    The compiler holds the same line: an unterminated block comment is an
+    error (src/lexer/Lexer.cpp: "unterminated block comment"), and a `*/`
+    that closes nothing is a parse error.
+    """
+    for kind, line_no in ledger:
+        if kind == "stray":
+            die("the `*/` on line %d closes no block comment — spec §1.5's "
+                "`/* ... */` does not nest, so the comment delimiters do not "
+                "balance in %s — FAIL CLOSED" % (line_no, what))
+        if kind == "unterminated":
+            die("the block comment opened on line %d is never closed (`/*` "
+                "with no `*/` after it) — the comment delimiters do not "
+                "balance in %s — FAIL CLOSED. A `/*` that is the text of a "
+                "string literal is not a comment opener, but this scanner "
+                "cannot tell, so the document is refused rather than read "
+                "with the declarations after it silently dropped"
+                % (line_no, what))
 
 
 def _is_skippable(code):
     """Is `code` WHITESPACE between a declaration's name and its base list?
 
-    `code` is a line with its COMMENTS already removed (`_line_code`): a
+    `code` is a line with its COMMENTS already removed (`_strip_comments`): a
     blank line and an own-line comment are whitespace — Appendix A.3's
     `Inheritance` is not line-bounded, so a header may continue after either
     of them (#7669). Spec §1.5's third form is a `/* ... */` comment, and it
@@ -234,7 +328,7 @@ def _is_skippable(code):
     return not code.strip()
 
 
-def parse_declarations(text):
+def parse_declarations(text, what="the stdlib document"):
     """Every `public interface` declaration in the document.
 
     Returns a list of dicts: name (bare), spelling (as declared), bases
@@ -250,16 +344,19 @@ def parse_declarations(text):
     compiler does not see a declaration that sits inside a comment, so
     neither does this parser — and a trailing comment on the base-list line
     does not hide the rest of the base list (#10271).
+
+    The document's block-comment DELIMITERS must BALANCE, or the document is
+    REFUSED (rc=2, FAIL CLOSED): a scanner that cannot tell a real `/*` from
+    a `/*` inside a string literal would otherwise swallow the declarations
+    after it and report CLEAN (#10281).
     """
     lines = text.splitlines()
     # Each line with its comments removed. A `/* ... */` comment may span
     # lines (§1.5), so the block-comment state is threaded through the whole
-    # document: a line inside one carries no code at all.
-    codes = []
-    inside = False
-    for ln in lines:
-        code, inside = _line_code(ln, inside)
-        codes.append(code)
+    # document: a line inside one carries no code at all. The delimiter
+    # ledger says whether the comments balance (#10281).
+    codes, ledger = _strip_comments(text)
+    _require_balanced_comments(ledger, what)
     decls = []
     section = None
     i = 0
@@ -813,6 +910,73 @@ def self_test():
         if not compare(doc, src, mutated):
             die("SELF-TEST FAILED: %s in the BuiltinRegistry.hpp family "
                 "block was NOT detected" % label)
+    # (h) #10281: a document whose block-comment DELIMITERS do not BALANCE
+    # must FAIL CLOSED (rc=2), never be reported clean. The scanner that
+    # strips the comments is delimiter-only, so a `/*` that is NOT a comment
+    # opener — the text of a string literal — opens a block comment that
+    # swallows the declarations after it. The loose-detector cross-check
+    # cannot see it (it counts on the SAME stripped text), so a checker that
+    # swallowed them reported CLEAN: the fail-open measured on the #10271
+    # tip. Each fixture below must be refused, and refused for the RIGHT
+    # reason (the unbalanced-comment diagnostic), so none of them is a
+    # vacuous pass.
+    unbalanced = {
+        "P1 a `/*` inside a string literal in the prose between two "
+        "declarations":
+            "public interface IFakeProbe: IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n\n"
+            'Some prose with the text "/*" in it.\n\n'
+            "public interface IFakeProbe2: IDisposable\n"
+            "  method Dispose();\nend IFakeProbe2;\n",
+        "P2 an unterminated `/*` at the end of a line":
+            "public interface IFakeProbe: IDisposable\n"
+            "  method Dispose();\n"
+            "  /* a block comment that is never closed\n"
+            "end IFakeProbe;\n",
+        "P3 a `*/` with no opener":
+            "public interface IFakeProbe: IDisposable\n"
+            "  method Dispose();\n"
+            "  */\nend IFakeProbe;\n",
+    }
+    for label, snippet in unbalanced.items():
+        mutated = doc.rstrip("\n") + "\n\n" + snippet
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                parse_declarations(mutated, "the %s fixture" % label)
+        except SystemExit as exc:
+            if exc.code != 2:
+                die("SELF-TEST FAILED: fixture %s exited %r, not 2"
+                    % (label, exc.code))
+        else:
+            die("SELF-TEST FAILED: fixture %s (unbalanced comment delimiters) "
+                "was silently accepted — the declarations after the phantom "
+                "opener were swallowed" % label)
+        if "do not balance" not in err.getvalue():
+            die("SELF-TEST FAILED: fixture %s failed closed, but NOT with the "
+                "unbalanced-comment diagnostic: %r" % (label, err.getvalue()))
+    # (i) the CONTROL for (h): a block comment that SPANS LINES and DOES
+    # balance must still be handled exactly as before — the document parses
+    # and the declaration after the comment is read (spec §1.5's third
+    # comment form). The balance check must not fire on it.
+    balanced = (
+        "public interface IFakeProbe: IDisposable\n"
+        "  method Dispose();\nend IFakeProbe;\n\n"
+        "/* a block comment\n   spanning lines */\n\n"
+        "public interface IFakeProbe2: IDisposable\n"
+        "  method Dispose();\nend IFakeProbe2;\n"
+    )
+    try:
+        got = parse_declarations(doc.rstrip("\n") + "\n\n" + balanced,
+                                 "the balanced-control fixture")
+    except SystemExit as exc:
+        die("SELF-TEST FAILED: a balanced multi-line block comment made the "
+            "parser exit %r — the balance check must not fire on it"
+            % (exc.code,))
+    names = [d["name"] for d in got if d["name"].startswith("IFakeProbe")]
+    if names != ["IFakeProbe", "IFakeProbe2"]:
+        die("SELF-TEST FAILED: a balanced multi-line block comment changed "
+            "the declarations read: %r" % (names,))
     print("check_disposal_family_chain --self-test: OK (the .hpp family block "
           "is compared too: %d rows read; a removed member, a "
           "changed parent, a deleted comment row and a wrong § attribution "
@@ -820,9 +984,14 @@ def self_test():
           "line, split base list, split generic list, a blank line and an "
           "own-line //, /* ... */ or multi-line /* ... */ comment before the "
           "base list, and a trailing // or /* ... */ comment on the base-list "
-          "line) are parsed and detected, and an unreadable header fails "
-          "closed; the real document and the real source agree on %d family "
+          "line) are parsed and detected, an unreadable header fails "
+          "closed, %d unbalanced-comment fixtures (a `/*` inside a string "
+          "literal, an unterminated `/*`, a `*/` with no opener) are REFUSED "
+          "rather than read with the declarations after them swallowed, and a "
+          "balanced multi-line /* ... */ comment is still handled exactly as "
+          "before; the real document and the real source agree on %d family "
           "members out of %d parsed interfaces)" % (len(hrows), len(fixtures),
+                                                     len(unbalanced),
                                                      len(parents), base_n))
     return 0
 
