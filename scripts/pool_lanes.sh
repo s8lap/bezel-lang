@@ -20,19 +20,39 @@
 #   UNCLAIMED a running session with NO `live` claim    (an unrecorded lane)
 #
 # Exit 0 when the two agree; exit 3 when they do not (so a heartbeat can act).
+# Exit 70 when the MEASUREMENT could not be completed at all (the server, the
+# session list, or the claims ledger could not be read).
+#
+# THE LEDGER. `$BEZEL_STATUS_CLAIMS` when it is set, else `$BEZEL_SCRATCH/claims.tsv`
+# (`BEZEL_SCRATCH` defaults to /var/tmp/bezel-scratch) — THE SAME DEFAULT
+# `run_status.sh`'s `pool` row uses, so the two tools that count the pool can
+# never disagree about WHICH file they read. Before this, the default pointed at
+# the R38 run's ledger, so with the variable unset the script reconciled the
+# WRONG RUN's claims against the current server (#10277).
+#
+# A LEDGER THAT CANNOT BE READ IS NOT AN EMPTY POOL. A missing, non-regular or
+# unreadable ledger means the RECONCILIATION DID NOT HAPPEN: the script says so
+# loudly and exits 70 rather than reporting "the ledger and opencode AGREE"
+# (the fail-open shape #10302 measured in gc_scratch.sh — a read that failed
+# must not be indistinguishable from a read of nothing). Point the script at
+# the run's ledger with `--claims <path>` (or `BEZEL_STATUS_CLAIMS`).
 #
 # NOTE: the ledger's last-wins key is (lane, issue) — a lane is cleared by
 # appending a done-row under its ORIGINAL issue key, not a new one.
 
 set -uo pipefail
 
-CLAIMS="${BEZEL_STATUS_CLAIMS:-/var/tmp/bezel-scratch/r38-coord/claims.tsv}"
+# THE LEDGER — the same default `run_status.sh` uses (#10277: the default used
+# to name the R38 run's file, so with BEZEL_STATUS_CLAIMS unset this script
+# counted the WRONG run's lanes).
+SCRATCH="${BEZEL_SCRATCH:-/var/tmp/bezel-scratch}"
+CLAIMS="${BEZEL_STATUS_CLAIMS:-$SCRATCH/claims.tsv}"
 PROJECT="${BEZEL_PROJECT_DIR:-$PWD}"
 SESSIONS=""
 OPENCODE_BIN="${OPENCODE_BIN:-opencode}"
 export PATH="${HOME}/.opencode/bin:${PATH}"
 
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -138,14 +158,40 @@ print(f"pool_lanes: {len(live)} live agent session(s) per opencode")
 
 # The ledger: last-wins per (lane, issue); a lane is live while it holds a
 # `live` claim.
+#
+# A LEDGER THAT CANNOT BE READ IS NOT AN EMPTY LEDGER. The reconciliation
+# exists to compare the ledger with the server; with no ledger there is
+# nothing to compare, and saying "the ledger and opencode AGREE" would be a
+# FAIL-OPEN (the shape #10302 measured in gc_scratch.sh: a read that failed
+# must not be indistinguishable from a read of nothing). So the read is
+# checked, and a ledger that is missing / not a regular file / unreadable
+# ends the run with exit 70 — the status this script already uses for a
+# measurement it could not complete — and a loud line naming the path.
 claims = {}
-if os.path.exists(claims_path):
-    with open(claims_path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 2 or parts[0] == "issue":
-                continue
-            claims[(parts[1], parts[0])] = parts[-1]
+ledger_problem = None
+if not os.path.exists(claims_path):
+    ledger_problem = "no such file"
+elif not os.path.isfile(claims_path):
+    ledger_problem = "not a regular file"
+else:
+    try:
+        with open(claims_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 2 or parts[0] == "issue":
+                    continue
+                claims[(parts[1], parts[0])] = parts[-1]
+    except OSError as exc:
+        ledger_problem = exc.strerror or str(exc)
+
+if ledger_problem is not None:
+    sys.stdout.flush()
+    print(f"pool_lanes: the claims ledger {claims_path} CANNOT BE READ "
+          f"({ledger_problem}) — the reconciliation was NOT performed, so the "
+          "pool is UNKNOWN, not 0; pass --claims <path> (or set "
+          "BEZEL_STATUS_CLAIMS) to point at the run's ledger", file=sys.stderr)
+    sys.exit(70)
+print(f"pool_lanes: claims ledger {claims_path}")
 
 live_claims = {}
 for (lane, issue), status in claims.items():
