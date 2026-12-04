@@ -140,15 +140,19 @@ std::string kind2ChainedProgram(bool neverAwaited) {
     // and a correctly-deferred (post-fix) free both land on `n == 0` there -
     // the row could not discriminate. Mirroring the awaited sibling below,
     // `ChainAsync()`'s whole chain (ChainAsync -> f() -> await C3960.P()) has
-    // no genuine suspension - C3960.P() never awaits anything, so per the
-    // synchronous-prefix rule (spec §30.1, v0.295: "An exception thrown in
-    // the synchronous prefix of an async method (before any await) faults
-    // the returned task, not the immediate caller") the whole chain runs to
-    // completion synchronously before `C3960.ChainAsync()` even returns.
-    // `outer` is therefore already a COMPLETED task holding the chained
-    // Widget3960 the moment it is bound - added intermediate check confirms
-    // the widget is still alive at that point, before `outer`'s own
-    // disposal at `end;`.
+    // no genuine suspension - C3960.P() never awaits anything, so the whole
+    // chain runs to completion synchronously before `C3960.ChainAsync()`
+    // even returns: per §30.1 (v0.361) "If the method completes before
+    // encountering an incomplete `await`, the returned task is already in a
+    // completed state". `outer` is therefore already a COMPLETED task holding
+    // the chained Widget3960 the moment it is bound - added intermediate check
+    // confirms the widget is still alive at that point, before `outer`'s own
+    // disposal at `end;`. (The sibling rule of §30.9, v0.361: "An exception
+    // thrown in the synchronous prefix of an async method (before any await)
+    // faults the returned task, not the immediate caller", is the EXCEPTION
+    // path of that same synchronous prefix - it is why a throw in the prefix
+    // faults the task instead of the caller. It is not the ground of the
+    // completion argument above, which is §30.1's.)
     std::string mainBody = neverAwaited
         ? "  do "
           "    using var outer := C3960.ChainAsync(); "
