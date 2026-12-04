@@ -182,16 +182,49 @@ def header_continues(header, nxt):
     return False
 
 
-def _is_skippable(line):
-    """Is `line` WHITESPACE between a declaration's name and its base list?
+def _line_code(text, inside=False):
+    """`text` with its COMMENTS removed, and the block-comment state after it.
 
-    A blank line and an own-line `//` comment are whitespace: Appendix A.3's
+    Spec §1.5 lists THREE comment forms: `// ...` runs to the end of the
+    line, `/* ... */` does not nest and MAY SPAN LINES, and `/// ...` is a
+    documentation comment (a `//` comment). The returned state is True when
+    `text` ends inside an open `/* ... */` comment, so the next line is
+    scanned the same way.
+    """
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if inside:
+            if text.startswith("*/", i):
+                inside = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if text.startswith("//", i):
+            break
+        if text.startswith("/*", i):
+            inside = True
+            i += 2
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out), inside
+
+
+def _is_skippable(code):
+    """Is `code` WHITESPACE between a declaration's name and its base list?
+
+    `code` is a line with its COMMENTS already removed (`_line_code`): a
+    blank line and an own-line comment are whitespace — Appendix A.3's
     `Inheritance` is not line-bounded, so a header may continue after either
-    of them (#7669). A line that carries text is not skippable — it is either
+    of them (#7669). Spec §1.5's third form is a `/* ... */` comment, and it
+    may span lines, so a line inside one carries no code and is whitespace
+    too (#10271). A line that carries text is not skippable — it is either
     the continuation itself or the end of the declaration.
     """
-    s = line.strip()
-    return not s or s.startswith("//")
+    return not code.strip()
 
 
 def parse_declarations(text):
@@ -201,17 +234,30 @@ def parse_declarations(text):
     (bare names of the EXTENSION CLAUSE), section (the § it is declared
     under), line (1-based). A declaration HEADER is joined across its
     continuation lines before it is parsed (#7504) — and across a blank line
-    or an own-line `//` comment between the name and the base list (#7669) —
+    or an own-line comment between the name and the base list (#7669) —
     and the number of declarations found is cross-checked against a looser
     detector so a shape the parser cannot see FAILS CLOSED instead of being
     skipped.
+
+    Every line is scanned with its COMMENTS removed (spec §1.5): the
+    compiler does not see a declaration that sits inside a comment, so
+    neither does this parser — and a trailing comment on the base-list line
+    does not hide the rest of the base list (#10271).
     """
     lines = text.splitlines()
+    # Each line with its comments removed. A `/* ... */` comment may span
+    # lines (§1.5), so the block-comment state is threaded through the whole
+    # document: a line inside one carries no code at all.
+    codes = []
+    inside = False
+    for ln in lines:
+        code, inside = _line_code(ln, inside)
+        codes.append(code)
     decls = []
     section = None
     i = 0
     while i < len(lines):
-        line = lines[i]
+        line = codes[i]
         m = SECTION_RE.match(line)
         if m:
             section = m.group(1)
@@ -222,20 +268,20 @@ def parse_declarations(text):
         j = i + 1
         # Rebuild the header across its continuation lines. The first line is
         # re-matched after joining so a generic list split over lines works.
-        # A blank line or an own-line `//` comment does NOT end the header:
-        # the extension clause may start after it (#7669).
+        # A blank line or an own-line comment does NOT end the header:
+        # the extension clause may start after it (#7669, #10271).
         joined = line
         while j < len(lines):
-            nxt = lines[j]
+            nxt = codes[j]
             if _is_skippable(nxt):
                 # Look past the blank line / own-line comment and continue
                 # only if the first MEANINGFUL line below them continues the
                 # header; otherwise the declaration ends here.
                 k = j
-                while k < len(lines) and _is_skippable(lines[k]):
+                while k < len(lines) and _is_skippable(codes[k]):
                     k += 1
-                if k < len(lines) and header_continues(joined, lines[k]):
-                    joined = joined.rstrip() + " " + lines[k].strip()
+                if k < len(lines) and header_continues(joined, codes[k]):
+                    joined = joined.rstrip() + " " + codes[k].strip()
                     j = k + 1
                     continue
                 break
@@ -251,7 +297,7 @@ def parse_declarations(text):
         # A `where` clause may continue on the following lines; it is a
         # CONSTRAINT, not an extension clause, so it is dropped — but it must
         # be consumed so that a `where T: X` line is never mistaken for one.
-        while j < len(lines) and WHERE_CONT_RE.match(lines[j]):
+        while j < len(lines) and WHERE_CONT_RE.match(codes[j]):
             j += 1
         header = rest
         wm = re.search(r"\bwhere\b", header)
@@ -280,7 +326,7 @@ def parse_declarations(text):
             "line": i + 1,
         })
         i = j
-    loose = sum(1 for ln in lines if LOOSE_IFACE_RE.match(ln))
+    loose = sum(1 for ln in codes if LOOSE_IFACE_RE.match(ln))
     if loose != len(decls):
         die("the loose interface detector sees %d declarations but the "
             "parser read %d — a declaration shape the parser cannot see "
@@ -676,6 +722,22 @@ def self_test():
         "H3 own-line comment between the name and the base list":
             "public interface IFakeProbe\n  // the extension clause is below\n"
             "  : IDisposable\n  method Dispose();\nend IFakeProbe;\n",
+        # §1.5's third comment form: a `/* ... */` comment, which may also
+        # span lines. #10271: the checker read the declaration WITHOUT its
+        # base list (the fail-open) or refused the document outright.
+        "H8 own-line block comment between the name and the base list":
+            "public interface IFakeProbe\n  /* a block comment */\n"
+            "  : IDisposable\n  method Dispose();\nend IFakeProbe;\n",
+        "H9 a trailing line comment on the base-list line":
+            "public interface IFakeProbe: IDisposable // a trailing comment\n"
+            "  method Dispose();\nend IFakeProbe;\n",
+        "H10 a trailing block comment on the base-list line":
+            "public interface IFakeProbe: IDisposable /* a trailing comment */\n"
+            "  method Dispose();\nend IFakeProbe;\n",
+        "H11 a multi-line block comment between the name and the base list":
+            "public interface IFakeProbe\n  /* a block comment\n"
+            "     spanning lines */\n  : IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n",
     }
     base_n = len(decls)
     for label, snippet in fixtures.items():
@@ -735,11 +797,12 @@ def self_test():
           "changed parent, a deleted comment row and a wrong § attribution "
           "are each detected; %d declaration-header fixtures (continuation "
           "line, split base list, split generic list, a blank line and an "
-          "own-line comment before the base list) are parsed and "
-          "detected, and an unreadable header fails closed; the real "
-          "document and the real source agree on %d family members out of "
-          "%d parsed interfaces)" % (len(hrows), len(fixtures), len(parents),
-                                     base_n))
+          "own-line //, /* ... */ or multi-line /* ... */ comment before the "
+          "base list, and a trailing // or /* ... */ comment on the base-list "
+          "line) are parsed and detected, and an unreadable header fails "
+          "closed; the real document and the real source agree on %d family "
+          "members out of %d parsed interfaces)" % (len(hrows), len(fixtures),
+                                                     len(parents), base_n))
     return 0
 
 
