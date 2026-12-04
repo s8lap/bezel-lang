@@ -190,6 +190,23 @@ if [ -n "${BEZEL_DEV_HEAVY_DRY_RUN:-}" ]; then
   exit 0
 fi
 
+# fix #10292: the "Or configure it" hint must be the REPO'S configure command.
+#
+# It used to spell a cmake configure of its own, pinning the build type only:
+# a lane that followed it in a FRESH tree got CMake's DEFAULT generator
+# (Unix Makefiles on this box) instead of the repo's declared Ninja, and an
+# unpinned toolchain — a different build from the gate's, which is exactly
+# the drift scripts/cmake_configure.sh exists to prevent (#2293). The drift
+# pin could not see it: the spelling sits inside a quoted string, and the
+# pin skipped quoted strings.
+#
+# So the hint is COMPOSED from that helper instead of spelled here. The helper
+# is sourced BESIDE this script (not "$ROOT/scripts"): dev_heavy.sh is run
+# from a worktree's scripts/ directory, and the repo root is one level up.
+_DH_SELF_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+. "$_DH_SELF_DIR/cmake_configure.sh"
+_DH_ROOT="$(cd "$_DH_SELF_DIR/.." && pwd)"
+
 # fix #7176: NAME THE CAUSE when the build tree was never configured.
 #
 # lane_setup.sh creates build/ and (before this fix) never configured it, so
@@ -205,7 +222,7 @@ fi
 # untouched, so this can never turn a working build into a refusal.
 #
 # ONLY `cmake --build <dir>`: every other shape (make, ninja, a probe, a
-# `cmake -S . -B build` configure) is left exactly as it was.
+# configure) is left exactly as it was.
 _bd=""; _prev=""
 case "$(basename -- "${1:-}" 2>/dev/null)" in
   cmake|cmake3)
@@ -217,12 +234,12 @@ esac
 if [ -n "$_bd" ]; then
   if [ ! -d "$_bd" ]; then
     echo "dev_heavy: ABORT — '$_bd' is not a build tree (no such directory); run scripts/lane_setup.sh first (#7176)." >&2
-    echo "  Or configure it: cmake -S . -B $_bd -DCMAKE_BUILD_TYPE=RelWithDebInfo" >&2
+    echo "  Or configure it: $(bezel_cmake_configure_cmd "$_DH_ROOT" "$_bd")" >&2
     exit 2
   fi
   if [ ! -e "$_bd/CMakeCache.txt" ]; then
     echo "dev_heavy: ABORT — '$_bd' is not configured (no CMakeCache.txt); run scripts/lane_setup.sh first (#7176)." >&2
-    echo "  Or configure it: cmake -S . -B $_bd -DCMAKE_BUILD_TYPE=RelWithDebInfo" >&2
+    echo "  Or configure it: $(bezel_cmake_configure_cmd "$_DH_ROOT" "$_bd")" >&2
     exit 2
   fi
 fi

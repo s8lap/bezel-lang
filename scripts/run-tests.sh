@@ -26,6 +26,23 @@
 
 set -euo pipefail
 
+# fix #10292: the "configure first" hint must be the REPO'S configure command.
+#
+# It used to spell a cmake configure of its own, pinning the C++ compiler but
+# NOT the build type, NOT the generator and NOT the C compiler: a tree
+# configured from that hint is CMake's default generator, and CMakeLists.txt
+# REFUSES it outright (CMAKE_BUILD_TYPE is not set, #3013). The drift pin
+# could not see it: the spelling sits inside a quoted string, and the pin
+# skipped quoted strings.
+#
+# So the hint is COMPOSED from scripts/cmake_configure.sh — the ONE place the
+# configure settings are written down (#2293) — instead of spelled here. The
+# helper is sourced BESIDE this script (not "$ROOT/scripts"), and the repo
+# root is one level up.
+_RT_SELF_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+. "$_RT_SELF_DIR/cmake_configure.sh"
+_RT_ROOT="$(cd "$_RT_SELF_DIR/.." && pwd)"
+
 BUILD_DIR="${BUILD_DIR:-build}"
 # Default to -j16 (the build is compile-bound; this machine has many cores and
 # each TU peaks well under the build cage's memory budget). Override by passing
@@ -40,7 +57,7 @@ MANIFEST="${BUILD_DIR}/tests/test_binaries.txt"
 if [[ ! -d "${BUILD_DIR}" ]]; then
   echo "error: build directory '${BUILD_DIR}' does not exist." >&2
   echo "       configure first, e.g.:" >&2
-  echo "       cmake -S . -B ${BUILD_DIR} -DCMAKE_CXX_COMPILER=clang++" >&2
+  echo "       $(bezel_cmake_configure_cmd "$_RT_ROOT" "$BUILD_DIR")" >&2
   exit 2
 fi
 

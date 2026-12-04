@@ -17,7 +17,7 @@ go unnoticed in a worktree — exactly the failure mode gate.sh's explicit
 reconfigure step exists to prevent.
 
 THE FIX: scripts/cmake_configure.sh — ONE place where the configure settings
-are written down (generator, build type, toolchain), sourced by all four
+are written down (generator, build type, toolchain), sourced by all five
 sites. The settings MIRROR CMakePresets.json's `default` configure preset,
 so the preset and the scripts cannot drift.
 
@@ -35,15 +35,49 @@ gate's zero-builders precondition). The rows:
   4. the helper's settings EQUAL CMakePresets.json's `default` preset — the
      drift pin between the preset and the scripts;
   5. NO script configures a build tree outside the helper — the drift pin
-     that keeps (1) true as the tree grows. The two RELEASE scripts are
-     exempt and say why: they build a release tree (Release, a static or musl
-     toolchain), which is a different build by design.
+     that keeps (1) true as the tree grows.
+
+fix #10292 — THE PIN WAS BLIND IN THREE PLACES. Row 5 is the drift pin, and
+it could not see a configure site in either of these shapes:
+
+  a. A QUOTED STRING. The pin skipped a match inside a quoted string, on the
+     reasoning that "scripts/run-tests.sh prints the command as a HINT to the
+     user, and that is not an invocation". But a hint IS the drift: a human
+     copy-pastes it, and the tree they get is then a DIFFERENT build from the
+     gate's. Three live sites taught a stale spelling that way:
+     scripts/dev_heavy.sh's "Or configure it" abort hint (the #10292 site),
+     scripts/run-tests.sh's "configure first" hint, and
+     scripts/check_dangling_capture.py's "no compile database" hint. The
+     exemption is GONE: every literal configure spelling is drift, wherever it
+     sits.
+  b. A NON-SHELL FILE. The scan set was `*.sh`, so a configure site in a
+     PYTHON script was invisible — which is exactly how
+     scripts/check_dangling_capture.py's hint survived. The scan set is now
+     EVERY script under scripts/, whatever its language.
+
+The sites that taught a stale spelling now COMPOSE their command from the
+helper (scripts/cmake_configure.sh grew `bezel_cmake_configure_cmd` for
+exactly that), so no script spells a configure of its own and the pin can be
+total over the scan set.
+
+What the pin still does not see, and why that is not a blind spot:
+  * scripts/gate/tests/ — the gate's own self-test corpus. Its command
+    strings are DATA (the build-guard hook's classifier is FED "cmake -S . -B
+    build" as an input), and the pin itself lives there.
+
+What the pin still does not see, and why that is not a blind spot:
+  * PROSE — a `#` comment and a Python docstring. Neither is a command, and
+    a comment cannot be copy-pasted as one without the reader deliberately
+    lifting it out of its prose. (A runtime string IS a command: a human
+    copy-pastes it. That is the difference, and it is why the quoted-string
+    exemption is gone.)
 
 Stdlib only (json/re/subprocess/tempfile/unittest) — no build, no cmake, no
 bezelc. Runs inside the #3415 gate-selftest phase
 (`python3 -m unittest discover -s scripts/gate/tests`).
 """
 
+import ast
 import json
 import os
 import pathlib
@@ -59,23 +93,45 @@ PRESETS = SCRIPTS.parent / "CMakePresets.json"
 
 # The release trees are a DIFFERENT build by design (Release, a static or musl
 # toolchain), so they configure themselves and are not covered by the shared
-# lane/gate settings.
+# lane/gate settings. Paths are relative to SCRIPTS.
 EXEMPT = {
     "cmake_configure.sh",      # the helper itself
     "release_static.sh",       # a Release tree, static runtime
     "release_musl_bezelc.sh",  # a Release tree, musl toolchain
 }
 
-# A cmake invocation that CONFIGURES a build tree. The match must not sit
-# inside a quoted string: scripts/run-tests.sh prints the command as a HINT
-# to the user, and that is not an invocation.
-_INVOKE = re.compile(r"cmake\s+(?:-S\b|-B\b|--preset\b)")
+# The gate's own self-test corpus. Its command strings are DATA — the
+# build-guard hook's classifier is FED "cmake -S . -B build" as an input, and
+# the pin itself lives here — not configure invocations.
+EXEMPT_DIRS = ("gate/tests",)
 
+# The scan set: EVERY script under scripts/, whatever its language. It used
+# to be `*.sh` only, so a configure site in a PYTHON script was invisible
+# (#10292: scripts/check_dangling_capture.py's hint). A file with no suffix
+# counts as a script when it starts with a shebang (scripts/hooks/*).
+SCRIPT_SUFFIXES = (".sh", ".bash", ".py", ".js", ".mjs", ".pl", ".rb")
 
-def _inside_string(text):
-    """True when `text` ends inside a quoted string (an odd number of
-    quotes). Used to tell an invocation from a quoted HINT."""
-    return text.count('"') % 2 == 1 or text.count("'") % 2 == 1
+# A cmake invocation of any spelling: `cmake`, `cmake3`, `"cmake"`, `$CMAKE`.
+_CMAKE_WORD = re.compile(r"(?<![\w.-])(?:cmake[0-9]*|CMAKE(?:_CMD|_BIN)?)(?![\w-])")
+
+# A CONFIGURE flag. -S/-B/--preset name the source and the build tree; -G
+# names the generator; the -DCMAKE_* spellings are settings this repo pins.
+# Any of them on a line that names a cmake is a CONFIGURE that spells its own
+# settings.
+#
+# The flag need NOT be the first cmake argument: `cmake -G Ninja -S .` is a
+# configure too, and the old regex (which demanded -S/-B/--preset right
+# after `cmake`) could not see it.
+_CONFIGURE_FLAG = re.compile(
+    r"(?:^|\s)(?:"
+    r"-S(?=[\s=\"']|$)"
+    r"|-B(?=[\s=\"']|$)"
+    r"|--preset(?=[\s=\"']|$)"
+    r"|-G(?=[\s=\"']|$)"
+    r"|-DCMAKE_BUILD_TYPE="
+    r"|-DCMAKE_C_COMPILER="
+    r"|-DCMAKE_CXX_COMPILER="
+    r")")
 
 
 def _sh(script, timeout=30):
@@ -110,6 +166,15 @@ def _args(src, bdir):
     return proc.stdout.splitlines()
 
 
+def _cmd(src, bdir):
+    """The one-line configure COMMAND the helper composes for (src, bdir)."""
+    proc = _sh('. "%s"\n'
+               'bezel_cmake_configure_cmd "%s" "%s"\n' % (HELPER, src, bdir))
+    if proc.returncode != 0:
+        raise AssertionError("bezel_cmake_configure_cmd failed: %r" % proc.stderr)
+    return proc.stdout.strip()
+
+
 def _without_paths(args):
     """The argument vector with the source/build paths removed — the part
     that must be identical for every build dir."""
@@ -124,6 +189,102 @@ def _without_paths(args):
             continue
         out.append(a)
     return out
+
+
+def _is_script(path):
+    """True when `path` is a script the pin must look at."""
+    if path.suffix in SCRIPT_SUFFIXES:
+        return True
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def _prose_lines(text):
+    """Line numbers of `text` that are PROSE, not a command.
+
+    PROSE is a `#` comment (shell or Python) and a Python DOCSTRING. Neither
+    is a command, and a comment cannot be copy-pasted as one without the
+    reader deliberately lifting it out of its prose.
+
+    Everything else — a runtime string, a heredoc, a shell array, a Python
+    expression — is a COMMAND the reader might copy, and the pin sees it.
+    """
+    out = set()
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            out.add(i)
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return out
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                                 ast.AsyncFunctionDef)):
+            continue
+        body = getattr(node, "body", None) or []
+        if not body:
+            continue
+        first = body[0]
+        if not isinstance(first, ast.Expr):
+            continue
+        if not isinstance(first.value, (ast.Constant, ast.JoinedStr)):
+            continue
+        if isinstance(first.value, ast.Constant) and \
+                not isinstance(first.value.value, str):
+            continue
+        end = getattr(first, "end_lineno", None) or first.lineno
+        for ln in range(first.lineno, end + 1):
+            out.add(ln)
+    return out
+
+
+def _under(rel, prefix):
+    """True when the relative path `rel` is under the directory `prefix`."""
+    parts = prefix.split("/")
+    return rel.parts[:len(parts)] == tuple(parts)
+
+
+def find_stray_configures(root, exempt_files=(), exempt_dirs=()):
+    """Every script under `root` that spells a configure command of its own.
+
+    Returns one "<path>:<lineno>: <line>" string per offending line, with
+    `path` relative to `root`. `root` is normally SCRIPTS; the parameter
+    exists so the pin's own blindness can be tested on a fixture tree
+    (#10292).
+
+    A line is offending when it names a cmake AND carries a configure flag.
+    The quoted-string exemption the pin used to have is GONE: a hint is a
+    drift, because a human copy-pastes it.
+    """
+    root = pathlib.Path(root)
+    offenders = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or "__pycache__" in p.parts:
+            continue
+        if not _is_script(p):
+            continue
+        rel = p.relative_to(root)
+        if rel.as_posix() in exempt_files:
+            continue
+        if any(_under(rel, d) for d in exempt_dirs):
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        prose = _prose_lines(text)
+        for i, line in enumerate(text.splitlines(), 1):
+            if i in prose:
+                continue        # prose is not a command
+            if not _CMAKE_WORD.search(line):
+                continue
+            if not _CONFIGURE_FLAG.search(line):
+                continue
+            offenders.append("%s:%d: %s" % (rel.as_posix(), i, line.strip()))
+    return offenders
 
 
 class SameSettingsEverywhereTest(unittest.TestCase):
@@ -175,6 +336,46 @@ class SameSettingsEverywhereTest(unittest.TestCase):
                       "the build type must still be pinned: %r" % args)
 
 
+class ComposedCommandTest(unittest.TestCase):
+    """`bezel_cmake_configure_cmd` composes the ONE configure command.
+
+    This is what a script that must TELL A HUMAN how to configure a tree
+    prints, instead of spelling a cmake command of its own (#10292).
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cmake-configure-cmd-")
+        self.src = os.path.join(self.tmp, "src")
+        os.makedirs(self.src)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_a_fresh_tree_composes_the_declared_build(self):
+        """A fresh tree's command carries the generator and the toolchain."""
+        cmd = _cmd(self.src, os.path.join(self.tmp, "fresh"))
+        s = _helper_settings()
+        self.assertTrue(cmd.startswith("cmake "), cmd)
+        self.assertIn("-G %s" % s["generator"], cmd,
+                      "a fresh tree must be configured with the declared "
+                      "generator: %s" % cmd)
+        self.assertIn("-DCMAKE_BUILD_TYPE=%s" % s["build_type"], cmd, cmd)
+        self.assertIn("-DCMAKE_C_COMPILER=%s" % s["c_compiler"], cmd, cmd)
+        self.assertIn("-DCMAKE_CXX_COMPILER=%s" % s["cxx_compiler"], cmd, cmd)
+
+    def test_a_warm_tree_composes_no_generator(self):
+        """A configured tree keeps its generator: no -G in its command."""
+        bdir = os.path.join(self.tmp, "configured")
+        os.makedirs(bdir)
+        with open(os.path.join(bdir, "CMakeCache.txt"), "w") as f:
+            f.write("CMAKE_BUILD_TYPE:STRING=RelWithDebInfo\n")
+        cmd = _cmd(self.src, bdir)
+        self.assertNotIn("-G ", cmd,
+                         "a warm tree must not be re-generated: %s" % cmd)
+        self.assertIn("-DCMAKE_BUILD_TYPE=", cmd, cmd)
+
+
 class PresetAgreementTest(unittest.TestCase):
     """The helper's settings are the preset's settings."""
 
@@ -204,31 +405,68 @@ class PresetAgreementTest(unittest.TestCase):
 class NoStrayConfigureTest(unittest.TestCase):
     """No script configures a build tree outside the helper."""
 
-    def _scripts(self):
-        for p in sorted(SCRIPTS.rglob("*.sh")):
-            if p.name in EXEMPT:
-                continue
-            yield p
-
     def test_no_script_configures_outside_the_helper(self):
         """Every cmake configure goes through scripts/cmake_configure.sh."""
-        offenders = []
-        for p in self._scripts():
-            for i, line in enumerate(p.read_text().splitlines(), 1):
-                stripped = line.lstrip()
-                if stripped.startswith("#"):
-                    continue
-                m = _INVOKE.search(line)
-                if not m:
-                    continue
-                if _inside_string(line[:m.start()]):
-                    continue        # a quoted HINT, not an invocation
-                offenders.append("%s:%d: %s" % (p.name, i, stripped))
+        offenders = find_stray_configures(SCRIPTS, EXEMPT, EXEMPT_DIRS)
         self.assertEqual(offenders, [],
                          "these scripts configure a build tree with their own "
                          "spelling — route them through "
                          "scripts/cmake_configure.sh (#2293):\n  %s"
                          % "\n  ".join(offenders))
+
+    def test_a_quoted_configure_is_still_a_configure(self):
+        """A configure inside a quoted string is a configure (#10292).
+
+        The pin used to skip quoted strings, on the reasoning that a hint is
+        not an invocation. It is: a human copy-pastes the hint, and the tree
+        they get is a different build from the gate's.
+        """
+        with tempfile.TemporaryDirectory(prefix="cmake-quoted-") as tmp:
+            p = pathlib.Path(tmp) / "hint.sh"
+            p.write_text('#!/bin/sh\necho "  Or configure it: cmake -S . -B build '
+                         '-DCMAKE_BUILD_TYPE=RelWithDebInfo"\n')
+            offenders = find_stray_configures(tmp)
+            self.assertEqual(len(offenders), 1,
+                             "a configure inside a quoted string must be "
+                             "reported: %r" % offenders)
+
+    def test_a_configure_in_a_python_script_is_a_configure(self):
+        """A configure in a .py script is a configure (#10292).
+
+        The pin's scan set used to be `*.sh` only, so scripts/
+        check_dangling_capture.py's hint was invisible to it.
+        """
+        with tempfile.TemporaryDirectory(prefix="cmake-python-") as tmp:
+            p = pathlib.Path(tmp) / "checker.py"
+            p.write_text("#!/usr/bin/env python3\n"
+                         "print('run `cmake -S . -B build` first')\n")
+            offenders = find_stray_configures(tmp)
+            self.assertEqual(len(offenders), 1,
+                             "a configure in a .py script must be reported: %r"
+                             % offenders)
+
+    def test_a_configure_in_a_script_without_a_suffix_is_a_configure(self):
+        """A configure in a suffix-less script is a configure (#10292).
+
+        scripts/hooks/post-checkout and scripts/hooks/pre-commit have no file
+        extension; they are scripts because they start with a shebang.
+        """
+        with tempfile.TemporaryDirectory(prefix="cmake-nosuffix-") as tmp:
+            p = pathlib.Path(tmp) / "post-checkout"
+            p.write_text("#!/usr/bin/env bash\necho 'cmake -S . -B build'\n")
+            offenders = find_stray_configures(tmp)
+            self.assertEqual(len(offenders), 1,
+                             "a configure in a suffix-less script must be "
+                             "reported: %r" % offenders)
+
+    def test_a_build_is_not_a_configure(self):
+        """`cmake --build` is a build, not a configure: it must not be flagged."""
+        with tempfile.TemporaryDirectory(prefix="cmake-build-") as tmp:
+            p = pathlib.Path(tmp) / "build.sh"
+            p.write_text('#!/bin/sh\ncmake --build "$BUILD_DIR" -j4 '
+                         '--target bezelc\n')
+            self.assertEqual(find_stray_configures(tmp), [],
+                             "a build is not a configure")
 
 
 if __name__ == "__main__":

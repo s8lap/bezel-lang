@@ -116,6 +116,32 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = pathlib.Path(__file__).with_name('dangling_capture.baseline')
 COMPILE_DB = ROOT / 'build' / 'compile_commands.json'
+HELPER = ROOT / 'scripts' / 'cmake_configure.sh'
+
+
+def configure_hint():
+    """The repo's ONE configure command, composed by scripts/cmake_configure.sh.
+
+    fix #10292. This message used to spell a cmake configure of its own,
+    pinning NOTHING: no generator, no build type, no toolchain. A tree
+    configured from it is CMake's DEFAULT generator, and CMakeLists.txt
+    REFUSES it outright (CMAKE_BUILD_TYPE is not set, #3013) — so the hint
+    could not produce a usable tree. The settings (generator, build type,
+    toolchain) are written down in scripts/cmake_configure.sh and mirrored by
+    CMakePresets.json's `default` preset, so the hint COMPOSES its command
+    from that helper instead of spelling one here.
+
+    The helper is a bash function, so it is sourced under bash — the same
+    shape scripts/gate/tests/test_cmake_configure_determinism.py uses. If that
+    fails for any reason the hint falls back to the operator-facing entry
+    point, which never spells a cmake command of its own.
+    """
+    proc = subprocess.run(
+        ['bash', '-c', '. "$1"; bezel_cmake_configure_cmd "$2" "$3"',
+         'configure-hint', str(HELPER), str(ROOT), str(ROOT / 'build')],
+        capture_output=True, text=True, timeout=30)
+    cmd = proc.stdout.strip()
+    return cmd or 'scripts/lane_setup.sh'
 
 # The scope this script owns. `tests/` is excluded ON PURPOSE and the reason
 # is in the module docstring: every tests/ TU force-includes a PCH that exists
@@ -208,7 +234,7 @@ def scan_one(entry):
 def load_scope():
     if not COMPILE_DB.exists():
         return None, (f'no compile database at {COMPILE_DB.relative_to(ROOT)}; '
-                      'run `cmake -S . -B build` first')
+                      f'configure the tree first: {configure_hint()}')
     with open(COMPILE_DB, encoding='utf-8') as fh:
         db = json.load(fh)
     tus = [e for e in db
