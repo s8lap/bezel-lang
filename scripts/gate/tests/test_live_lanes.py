@@ -175,6 +175,91 @@ class LiveLanesTest(unittest.TestCase):
         r = self.run_tool()
         self.assertEqual(r.returncode, 70)
 
+    # ---- a ledger that CANNOT BE READ is a failure to measure (#10304) ----
+    #
+    # The base returned None from `ledger()` for an unreadable path, and None
+    # also meant "no ledger was requested": the reconciliation was skipped, the
+    # summary line LOST its ledger clause, and the tool exited 0 -- which its
+    # own docstring defines as "the ledger and the measurement AGREE". A failed
+    # read must never be indistinguishable from a read of nothing (#10302's
+    # shape in gc_scratch.sh, #10303's in pool_lanes.sh).
+    #
+    # Exit 70, not 3: 3 is a VERDICT that the ledger and the measurement
+    # DISAGREE, and both were never read. 70 is this script's own
+    # "could not complete the measurement" status (an unreadable /proc) and the
+    # status scripts/pool_lanes.sh chose for the same case (3fedd456b).
+    def assert_unreadable_ledger(self, path, reason):
+        r = self.run_tool("--claims", str(path), "--summary")
+        self.assertEqual(r.returncode, 70, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("CANNOT BE READ", r.stderr)
+        self.assertIn(str(path), r.stderr)
+        self.assertIn(reason, r.stderr)
+        # The summary line is the machine channel run_status.sh parses, so the
+        # failed read is named THERE too: a row that silently lost the ledger
+        # clause is how this defect hid.
+        self.assertIn("ledger UNREADABLE", r.stdout)
+        # The measured half of the measurement is still true, and it is
+        # reported -- but nothing claims agreement.
+        self.assertIn("measured 0 live", r.stdout)
+        self.assertNotIn("phantom", r.stdout)
+        return r
+
+    def test_a_missing_ledger_is_a_failure_to_measure_not_agreement(self):
+        missing = self.d / "nope.tsv"
+        self.assertFalse(missing.exists())
+        self.assert_unreadable_ledger(missing, "no such file")
+
+    def test_a_directory_is_not_a_ledger(self):
+        # `mkdir -p` slip: a directory where a file was expected.
+        d = self.d / "adir"
+        d.mkdir()
+        self.assert_unreadable_ledger(d, "not a regular file")
+
+    def test_an_unreadable_ledger_is_a_failure_to_measure(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads a mode-000 file; the permission shape "
+                          "needs a non-root uid")
+        p = self.d / "unreadable.tsv"
+        p.write_text("issue\tlane\tstatus\n#1\tlaneA\tlive:producing:ses_X\n")
+        p.chmod(0o000)
+        self.assert_unreadable_ledger(p, "permission denied")
+
+    def test_a_ledger_that_is_not_utf8_is_not_a_traceback(self):
+        # The base raised UnicodeDecodeError out of the read: exit 1 with a
+        # Python traceback, where a loud line belongs.
+        p = self.d / "binary.tsv"
+        p.write_bytes(b"issue\tlane\tstatus\n#1\tlaneA\tlive:producing:ses_\xff\n")
+        self.assert_unreadable_ledger(p, "not valid UTF-8")
+
+    def test_the_failure_is_visible_to_a_json_consumer_too(self):
+        missing = self.d / "nope.tsv"
+        r = self.run_tool("--json", "--claims", str(missing))
+        self.assertEqual(r.returncode, 70, r.stdout + r.stderr)
+        j = json.loads(r.stdout)
+        self.assertEqual(j["total"], 0)
+        self.assertIsNone(j["ledger_lanes"])
+        self.assertIn(str(missing), j["ledger_error"])
+
+    # ---- the two readings that stay as they were ------------------------
+    def test_no_ledger_requested_is_still_a_legitimate_skip(self):
+        # "No ledger was requested" is not a failed read: there is nothing to
+        # reconcile, so the tool reports the measured agents and exits 0.
+        r = self.run_tool("--summary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.strip(), "measured 0 live (claude 0, opencode 0)")
+        self.assertEqual(r.stderr, "")
+
+    def test_an_empty_but_readable_ledger_is_a_real_reading(self):
+        # No claims is a real reading, not a failed read.
+        c = self.claims()
+        r = self.run_tool("--claims", c, "--summary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.strip(),
+                         "measured 0 live (claude 0, opencode 0) | ledger 0 lane(s): "
+                         "phantom 0, unrecorded 0, no-id 0")
+        self.assertEqual(r.stderr, "")
+
 
 if __name__ == "__main__":
     unittest.main()

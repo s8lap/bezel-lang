@@ -36,11 +36,24 @@ Reconciliation:
   scripts/live_lanes.py [--claims P] [--stall-min N] [--summary | --json]
 
 Exit 0 when ledger and measurement agree, 3 when they do not, 70 when the
-process table cannot be read. `--summary` prints one line (for run_status).
+MEASUREMENT could not be completed: the process table cannot be read, or the
+claims ledger was NAMED but could not be read. `--summary` prints one line
+(for run_status).
 Overrides for tests: BEZEL_PROC_ROOT (default /proc), BEZEL_CLAUDE_HOME
 (default ~/.claude), BEZEL_NOW (epoch seconds).
+
+NO LEDGER vs UNREADABLE LEDGER (#10304). "No ledger was requested" (no
+`--claims`, no BEZEL_STATUS_CLAIMS) is a legitimate skip: there is nothing to
+reconcile, so the tool reports the measured agents and exits 0. "A ledger WAS
+requested and could not be read" is a FAILURE TO MEASURE and is NOT agreement:
+the reconciliation did not happen, so the tool says so loudly, names the path
+and the reason, and exits 70. A failed read must never be indistinguishable
+from a read of nothing -- that is the fail-open shape #10302 measured in
+gc_scratch.sh and #10303 measured in pool_lanes.sh. An empty but READABLE
+ledger is unchanged (exit 0): no claims is a real reading, not a failed read.
 """
 import argparse
+import errno
 import glob
 import json
 import os
@@ -53,6 +66,28 @@ CLAUDE = os.environ.get("BEZEL_CLAUDE_HOME", os.path.expanduser("~/.claude"))
 NOW = float(os.environ.get("BEZEL_NOW") or time.time())
 INTERRUPTED = "[Request interrupted"
 ID_RE = re.compile(r"^(ses_[A-Za-z0-9]+|a[0-9a-f]{16})$")
+
+# WHY A LEDGER THAT CANNOT BE READ IS A FAILURE, NOT A SKIP (#10304). The
+# reconciliation compares the ledger with the measurement; if the ledger was
+# never read there is nothing to compare, so reporting agreement would assert
+# a comparison that never happened. The reasons name the SHAPE, because the
+# shapes are operator mistakes (a missing file, a `mkdir -p` slip that left a
+# directory where a file was expected, a file the operator cannot read).
+LEDGER_REASONS = {
+    errno.ENOENT: "no such file",
+    errno.EISDIR: "not a regular file",
+    errno.EACCES: "permission denied",
+    errno.ENOTDIR: "not a directory (a path component is not a directory)",
+}
+
+
+class LedgerUnreadable(Exception):
+    """The claims ledger was NAMED but could not be read (#10304).
+
+    A failed read is NOT an empty ledger: the reconciliation would be skipped
+    while the tool still reported agreement (exit 0). The caller turns this
+    into a loud line plus exit 70 -- "the measurement could not be completed".
+    """
 
 
 def pids():
@@ -176,7 +211,14 @@ def claude_lanes(sessions):
 
 
 def ledger(path):
-    """Last row wins per (lane, issue); returns the live rows."""
+    """Last row wins per (lane, issue); returns the live rows.
+
+    Raises LedgerUnreadable when the ledger cannot be read. It used to
+    `except OSError: return None`, and None also meant "no ledger was
+    requested" -- so a ledger that could not be read skipped the
+    reconciliation and still exited 0, i.e. "the ledger and the measurement
+    AGREE" (#10304). A failed read must be loud, not silent.
+    """
     st = {}
     try:
         with open(path, encoding="utf-8") as fh:
@@ -185,8 +227,12 @@ def ledger(path):
                 if len(f) < 2 or f[0] == "issue":
                     continue
                 st[(f[1], f[0])] = f
-    except OSError:
-        return None
+    except UnicodeDecodeError as exc:
+        raise LedgerUnreadable("not valid UTF-8 (%s)" % exc.reason)
+    except OSError as exc:
+        raise LedgerUnreadable(LEDGER_REASONS.get(exc.errno, exc.strerror or str(exc)))
+    except ValueError as exc:
+        raise LedgerUnreadable("not a usable path (%s)" % exc)
     rows = []
     for (lane, issue), f in st.items():
         status = f[-1]
@@ -218,7 +264,29 @@ def main():
     live.update(oc)
     stalled = sorted(k for k, v in cc.items() if v["idle_min"] is not None and v["idle_min"] >= a.stall_min)
 
-    rows = ledger(a.claims) if a.claims else None
+    # THE LEDGER. "No ledger was requested" (no --claims) is a legitimate skip:
+    # there is nothing to reconcile, so the tool reports the measured agents and
+    # exits 0. "A ledger WAS requested and could not be read" is a FAILURE TO
+    # MEASURE: the reconciliation did not happen, so it must not be reported as
+    # agreement (#10304). Keep the two apart.
+    rows = None
+    ledger_problem = None
+    if a.claims:
+        try:
+            rows = ledger(a.claims)
+        except LedgerUnreadable as exc:
+            ledger_problem = str(exc)
+    if ledger_problem is not None:
+        # Loud FIRST, so the reason is the first thing a combined capture shows.
+        # The measured half of the measurement is still true and is printed
+        # below: only the RECONCILIATION is missing.
+        print("live_lanes: the claims ledger %s CANNOT BE READ (%s) -- the "
+              "reconciliation was NOT performed, so the ledger and the "
+              "measurement were NEVER COMPARED: this is neither agreement "
+              "(exit 0) nor a disagreement verdict (exit 3); exit 70 means the "
+              "measurement could not be completed" % (a.claims, ledger_problem),
+              file=sys.stderr)
+        sys.stderr.flush()
     phantom, unverifiable, unrecorded = [], [], []
     if rows is not None:
         ids = {r["id"] for r in rows if r["id"]}
@@ -229,19 +297,30 @@ def main():
                 phantom.append(r)
         unrecorded = sorted(k for k in live if k not in ids)
     ledger_lanes = None if rows is None else len({r["lane"] for r in rows})
-    agree = rows is None or (not phantom and not unrecorded)
+    if ledger_problem is not None:
+        agree = False  # a ledger that was never read cannot AGREE
+    else:
+        agree = rows is None or (not phantom and not unrecorded)
 
     if a.json:
-        print(json.dumps({"claude": len(cc), "opencode": len(oc), "total": len(live),
-                          "lanes": sorted(live.values(), key=lambda v: (v["kind"], v["name"])),
-                          "stalled": stalled, "ledger_lanes": ledger_lanes,
-                          "phantom": phantom, "unverifiable": unverifiable,
-                          "unrecorded": unrecorded}, indent=1))
+        out = {"claude": len(cc), "opencode": len(oc), "total": len(live),
+               "lanes": sorted(live.values(), key=lambda v: (v["kind"], v["name"])),
+               "stalled": stalled, "ledger_lanes": ledger_lanes,
+               "phantom": phantom, "unverifiable": unverifiable,
+               "unrecorded": unrecorded}
+        if ledger_problem is not None:
+            out["ledger_error"] = "%s (%s)" % (a.claims, ledger_problem)
+        print(json.dumps(out, indent=1))
     elif a.summary:
         s = "measured %d live (claude %d, opencode %d)" % (len(live), len(cc), len(oc))
         if rows is not None:
             s += " | ledger %d lane(s): phantom %d, unrecorded %d, no-id %d" % (
                 ledger_lanes, len(phantom), len(unrecorded), len(unverifiable))
+        if ledger_problem is not None:
+            # The summary line is this tool's machine channel (run_status.sh
+            # parses it), so the failed read is named THERE too -- a row that
+            # silently lost the ledger clause is how this defect hid.
+            s += " | ledger UNREADABLE: %s (%s)" % (a.claims, ledger_problem)
         if stalled:
             s += " | stalled %d" % len(stalled)
         print(s)
@@ -261,6 +340,11 @@ def main():
                       % (r["lane"], r["issue"]))
             for k in unrecorded:
                 print("  UNRECORDED  %s %s (%s) runs with no live row" % (live[k]["kind"], k, live[k]["name"][:50]))
+        if ledger_problem is not None:
+            print("ledger: UNREADABLE -- %s (%s); the reconciliation was NOT performed"
+                  % (a.claims, ledger_problem))
+    if ledger_problem is not None:
+        return 70  # the measurement could not be completed
     return 0 if agree else 3
 
 
