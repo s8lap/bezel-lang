@@ -151,7 +151,27 @@ Run every check that applies, and quote what each one printed.
       asserted.** Re-measure with the commit reverted, and quote **both** legs:
       `git revert -n --no-edit <sha>` in the reviewer's own worktree (never `git stash`), then
       `git status --short` to **confirm the revert landed** — a revert that changed nothing is
-      not a measurement. `git checkout <base> -- <the files the commit touched>` is **NOT** the
+      not a measurement. **A stack of two or more commits is reverted as a RANGE, not one commit
+      at a time**: `git revert -n --no-edit <base>..<tip>`, where `<tip>` is the **last**
+      reviewed commit and `<base>` is the commit the stack **sits on** — the **parent of the
+      FIRST reviewed commit** (`git rev-parse <first>^`), which is the tree the base leg must
+      measure. MEASURED: on the two-commit stack `4fb78c93b` + `5d233ef45` the range revert
+      exits 0, lands two paths in `git status --short`, and reaches the base tree exactly
+      (`git write-tree` == `git rev-parse d5c57b739^{tree}` == `080f4b11…`), so the two legs
+      are different trees with different counts (`check_ambiguous_ran_false` 38 OK on the tip,
+      `ROSE: baseline 38, tree has 39 (+1)` on the base leg). **The left endpoint of the range
+      is the FIRST reviewed commit's PARENT, not the first reviewed commit**: `git revert A..B`
+      takes the commits *after* A, so a range that starts AT the first reviewed commit leaves
+      that commit in the tree — MEASURED: `git revert -n --no-edit 4fb78c93b..5d233ef45` exits
+      0, lands ONE path, and yields the tree of `4fb78c93b` (`0dc6e1b2…`), which is neither
+      the tip's nor the base's; that is a measurement of the wrong leg and it does **not** count
+      as one. Take the **range**, not a list of commits: git applies a range newest-first,
+      while an explicit list in the other order CONFLICTs (MEASURED: `git revert -n --no-edit
+      87101a189 9a797fd9c` conflicts; `9a797fd9c 87101a189` does not). Restore the reviewer's
+      worktree afterwards with `git revert --quit` then `git reset --hard <tip>`. A range
+      against the **live staging tip** is empty when the reviewed tip is already an ancestor of
+      it (`error: empty commit set passed`), so the base is the stack's own parent, not the
+      staging tip. `git checkout <base> -- <the files the commit touched>` is **NOT** the
       procedure: git aborts the whole pathspec list on a path the base does not have, so for a
       commit that **ADDED** a file it reverts **nothing** — both legs are then the same tree, and
       the "same count ⇒ pre-existing" rule below would fire on a measurement that never
@@ -159,10 +179,15 @@ Run every check that applies, and quote what each one printed.
       (`git checkout <base> -- <the files the commit MODIFIED>`) when a revert is not available.
       **A revert step that cannot be performed is NOT "the counts match"**: an error, an empty
       `git status --short`, or two identical trees means the base leg is **unmeasured**, and the
-      report says so instead of quoting a count. The same count on a MEASURED base ⇒ the RED is
-      pre-existing: the report names it as a finding **against the base**, with its issue, and it
-      is not a REJECT of this commit. A different count ⇒ the commit raised it ⇒ the REJECT rule
-      above applies.
+      report says so instead of quoting a count. **An unmeasured base leg means the review
+      CANNOT BE COMPLETED**: the reviewer writes **`NO VERDICT`** (below) with the reason, and the
+      coordinator re-dispatches a reviewer who can measure it. The RED is neither excused as
+      pre-existing nor attributed to the commit by that comparison — it is never a quiet ACCEPT,
+      and the comparison itself yields no REJECT (it needs a MEASURED base to compare against);
+      a REJECT on any **other** ground stands on its own. The same count on a MEASURED base ⇒
+      the RED is pre-existing: the report names it as a finding **against the base**, with its
+      issue, and it is not a REJECT of this commit. A different count ⇒ the commit raised it ⇒
+      the REJECT rule above applies.
     - **A reviewer that CANNOT run the sweep** (build budget, no compiler, no time) writes
       **`NO VERDICT`** in place of the summary line, with the reason. It never skips the check
       silently: a report that carries a verdict but no sweep line is an incomplete review, and its
@@ -189,7 +214,8 @@ Return exactly one:
   sibling is reviewed (`pick_stage.sh` takes only ACCEPT and ACCEPT-W-NOTES).
 - **REJECT**: incorrect, fails its own scope, or weakens a test. Give the reason and the evidence.
 - **NO VERDICT**: the review could not be completed — a required check could not be run (check 12's
-  ratchet sweep, with no compiler; the reason is in the report). The coordinator re-dispatches a
+  ratchet sweep, with no compiler; or check 12's base leg left **unmeasured**; the reason is in
+  the report). The coordinator re-dispatches a
   reviewer that can run it. A NO VERDICT is never picked (`pick_stage.sh` takes only ACCEPT and
   ACCEPT-W-NOTES), and it is never a quiet ACCEPT: a review that could not measure does not get
   to say the work is correct.
