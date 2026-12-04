@@ -15,6 +15,7 @@
 module Conf;
 // trace: x is a Stream, a class; `var n: int := x` needs Stream -> int, which no row of 5.1 gives,
 // trace: so the declaration is rejected at that line
+import System.IO;
 
 public class Program
   public static method F(x: Stream): int

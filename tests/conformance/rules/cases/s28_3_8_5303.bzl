@@ -11,6 +11,7 @@
 //!   variable, so the function-typed return is capture-free and `f()` prints 7.
 module M;
 import System;
+import System.Threading;
 public class C
   public static method Clo(c: Channel<int>): () -> int
     return lambda() => 7;

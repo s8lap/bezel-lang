@@ -15,6 +15,7 @@
 module Conf;
 // trace: e2 is e (identity); Id(e2) infers T := Encoding and returns it; the Object locals take
 // trace: each class by the "any type to Object" row; w2 is the console writer, so "hi" prints
+import System.IO;
 
 public class Program
   public static method Id<T>(x: T): T

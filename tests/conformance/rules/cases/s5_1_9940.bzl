@@ -15,6 +15,7 @@
 module Conf;
 // trace: the literal [x] is typed against Array<long>, so its element x (a TextReader) must convert to
 // trace: long; 5.1 gives no class-to-long conversion, so the literal is rejected at that line
+import System.IO;
 
 public class Program
   public static method D(x: TextReader)

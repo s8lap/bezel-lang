@@ -74,7 +74,14 @@ UNIVERSAL_MEMBERS = {
 }
 
 TYPE_POSITION_RES = (
-    re.compile(r':\s*(?:owned\s+|scoped\s+)?\[?\d*\s*(?:owned)?\]?\s*([A-Z]\w*)'),
+    # The type name must not be the SUFFIX of a numeric literal: `1L` is a
+    # long literal (spec Appendix A.1: `DecLiteral ::= Digit ("_"* Digit)*
+    # IntSuffix?`, `IntSuffix ::= "L" | "U" | "UL" | "LU"`), and the `\d*`
+    # below ate the `1`, so the `L` read as a type name. A name is a name — it
+    # does not follow a word character — which is the same guard the generic
+    # form carries.
+    re.compile(r':\s*(?:owned\s+|scoped\s+)?\[?\d*\s*(?:owned)?\]?\s*'
+               r'(?<![.\w])([A-Z]\w*)'),
     re.compile(r'\bnew\s+([A-Z]\w*)'),
     re.compile(r'\b(?:is|as)\s+(?:not\s+)?([A-Z]\w*)'),
     # `Array<int>` binds tight; `a.Kg < b` and `x <> y` are not generics.
@@ -187,11 +194,21 @@ def missing_imports(source, module_of_type):
         code = STRING_RE.sub('""', line.split("//")[0])
         if re.match(r'\s*(module|import)\b', code):
             continue
+        generic_calls = generic_call_names(code)
         for rx in TYPE_POSITION_RES:
             for m in rx.finditer(code):
                 name = m.group(1)
                 module = module_of_type.get(name)
                 if module and module not in imported and name not in declared:
+                    # `App<int>(lambda() => 3)` is a generic METHOD call, not a
+                    # generic type: the name before the angle brackets is the
+                    # member being called, and the case's own member needs no
+                    # import. `new Array<int>()` is the one shape where a
+                    # generic TYPE is applied and parentheses follow it.
+                    if name in generic_calls \
+                            and not re.search(r'\bnew\s+' + re.escape(name),
+                                              code):
+                        continue
                     missing[name] = module
     return sorted(missing.items())
 

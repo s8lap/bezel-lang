@@ -835,6 +835,46 @@ class TestMissingImports(unittest.TestCase):
         source = "module Conf;\n\npublic class Mutex\nend Mutex;\n"
         self.assertEqual(names.missing_imports(source, self.module_of_type), [])
 
+    def test_a_generic_method_call_is_not_a_missing_import(self):
+        # `App<int>(lambda() => 3)` calls the case's OWN generic method `App`.
+        # The stdlib has a static class `App` too (System.Threading), and the
+        # name before the angle brackets is a member, not a type — a member
+        # needs no import. s27_3_9852 and s27_3_9854 (spec §27.3) are the
+        # cases that tripped it.
+        source = ("module Conf;\n\n"
+                  "public class Program\n"
+                  "  public static method App<V>(f: () -> V): V => f();\n"
+                  "  public static method Main()\n"
+                  "    var a: int := App<int>(lambda() => 3);\n"
+                  "  end Main;\n"
+                  "end Program;\n")
+        self.assertEqual(names.missing_imports(source, self.module_of_type), [])
+
+    def test_a_generic_type_construction_is_still_a_missing_import(self):
+        # The anchor that keeps the fix honest: `new Channel<int>(1)` applies a
+        # generic TYPE and parentheses follow it, so the import is still
+        # demanded.
+        source = ("module Conf;\n\n"
+                  "public class Program\n"
+                  "  public static method Main()\n"
+                  "    using var ch := new Channel<int>(1);\n"
+                  "  end Main;\n"
+                  "end Program;\n")
+        self.assertEqual(names.missing_imports(source, self.module_of_type),
+                         [("Channel", "System.Threading")])
+
+    def test_a_generic_type_annotation_is_still_a_missing_import(self):
+        # The shape s28_3_8_5302 has: `Channel<int>` as a parameter type, with
+        # no parentheses after it, is a type use and not a call.
+        source = ("module Conf;\n\n"
+                  "public class Program\n"
+                  "  public static method F(c: Channel<int>): int\n"
+                  "    return c.Count;\n"
+                  "  end F;\n"
+                  "end Program;\n")
+        self.assertEqual(names.missing_imports(source, self.module_of_type),
+                         [("Channel", "System.Threading")])
+
     def test_the_committed_corpus_is_clean(self):
         base = os.path.dirname(os.path.abspath(__file__))
         sections = {r["case-id"]: r["section"] for r in
@@ -1015,6 +1055,31 @@ class TestNamesIndexGaps(unittest.TestCase):
         self.assertEqual(names.reserved_declarations(
             "class Foo public method public(): int => 1; end Foo;\n"),
             ["public"])
+
+    def test_a_long_literal_suffix_is_not_a_type(self):
+        # `["x": 1L]` is a map literal whose value is a long literal (spec
+        # Appendix A.1: `IntSuffix ::= "L" | "U" | "UL" | "LU"`). The `\d*`
+        # in the `:`-anchored type pattern ate the `1`, so the `L` read as a
+        # type name — s15_4_6708 (spec §15.4) is the case that tripped it.
+        body = ("module Conf;\n\n"
+                "public class Program\n"
+                "  public static method Main()\n"
+                "    var d := new Dictionary<string, long>([\"x\": 1L]);\n"
+                "  end Main;\n"
+                "end Program;\n")
+        self.assertEqual(self.types(body), ([], []))
+
+    def test_an_unknown_type_after_a_colon_is_still_reported(self):
+        # The anchor that keeps the fix honest: the guard is about a name that
+        # FOLLOWS a word character, so a real type name in the same `:`-type
+        # position is still reported.
+        body = ("module Conf;\n\n"
+                "public class Program\n"
+                "  public static method F(x: Widget): int\n"
+                "    return 1;\n"
+                "  end F;\n"
+                "end Program;\n")
+        self.assertEqual(self.types(body), (["Widget"], []))
 
     def types(self, body):
         import names

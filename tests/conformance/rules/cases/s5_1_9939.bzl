@@ -15,6 +15,7 @@
 module Conf;
 // trace: the method returns int and x is a TextReader; `return x` needs TextReader -> int, which 5.1
 // trace: does not give, so the return is rejected at that line
+import System.IO;
 
 public class Program
   public static method C(x: TextReader): int
