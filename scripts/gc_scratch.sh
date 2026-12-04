@@ -457,11 +457,18 @@ if [ "$DO_BUILDS" = 1 ]; then
   # ⚠ THE GUARDS ARE THE LOAD-BEARING PART. This project's own history records
   # gc_scratch's liveness guard once being one commit away from reaping THREE
   # ACTIVE worktrees. A tree is reaped only when ALL of these hold:
+  #   (0) no LIVE lane claims the worktree it belongs to, AND
   #   (1) its basename is no longer a registered git worktree, AND
   #   (2) no live process has its cwd inside the tree, AND
   #   (3) it is older than the age floor, AND
   #   (4) it looks like a build tree (CMakeCache.txt present).
   # (4) means an unrecognised directory is never deleted, whatever its name.
+  #
+  # fix #2919 added (0), the same live-lane guard the worktree scope carries
+  # (fix #4668): the tree is keyed by its worktree's basename, and the claims
+  # ledger says which worktrees are in use. Without it, (1) and (1b) are the
+  # only liveness evidence, and both are blind to a lane working in a
+  # worktree of ANOTHER repo — the real root has two such trees.
   #
   # ⚠ DO NOT substitute a shallow mtime probe for (2). Every build tree here is
   # **Unix Makefiles**, not Ninja, and writes objects at depth 4-5 — a
@@ -500,6 +507,24 @@ EOF_WTS
     for d in "$LB_ROOT"/*; do
       [ -d "$d" ] || continue
       base="$(basename "$d")"
+      # (0) a LIVE lane claims the worktree this tree belongs to.
+      #     fix #2919. The tree is keyed by the worktree's BASENAME (plus a
+      #     path digest since #3213), so a live claim names the tree. The other
+      #     guards below answer "is this worktree still registered?" and "does
+      #     its backref still point at a live directory?" — both of which are
+      #     FALSE for a lane working in a worktree of ANOTHER repo (a
+      #     cross-repo reviewer tree: the real root has two), and for a tree
+      #     whose digest no longer matches its worktree's path. The claims
+      #     ledger is the evidence that does not depend on the repo.
+      if [ "${#LIVE_CLAIMED_BASES[@]}" -gt 0 ]; then
+        if printf '%s\n' "${LIVE_CLAIMED_BASES[@]}" |
+           awk -v b="$base" \
+               '$0 == b {f=1}
+                index(b, $0 "-") == 1 && length(b) == length($0) + 9 {f=1}
+                END {exit !f}'; then
+          tag "KEEP (a LIVE lane claims its worktree): $d"; continue
+        fi
+      fi
       # (1) still a registered worktree?
       if printf '%s\n' "$live_wts" | grep -qxF "$base"; then continue; fi
       # (1b) the backref lane_setup.sh writes, if present, is authoritative
