@@ -1029,8 +1029,23 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
         // branch" diagnostic's gate, and widening it would turn ACCEPTED
         // programs into REJECTED ones (a program must never get worse).
         // // per §28.3, §28.7, §8.6, §28.9, v0.361, #10100
+        // `sym` here is always drawn from `reassignedLocals`, which
+        // `scanReassignStmts`/`scanReassignExpr`/`scanReassignArgs` fill ONLY
+        // with ASSIGNMENT TARGETS — an `AssignmentStmt` target identifier, an
+        // `IncrementStmt` target identifier, and a pre-existing local bound to
+        // an `out` argument. §21.1 forbids a `const` local from being any of
+        // the three: "A `const` local of either classification is not an
+        // assignable location: assignment, compound assignment, `++`/`--`, and
+        // binding to a `ref` or `out` parameter are compile errors naming the
+        // declaration." So `ls->decl` is always a `var` LocalDecl in a program
+        // that compiles — a LocalConstDecl can never reach this cast, exactly
+        // as at the sibling site `localDropOnOverwriteCovered` (:8913).
         auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym);
         auto* ld =
+            // LOCALDECL-ONLY: reassignment targets are never `const` (§21.1,
+            // v0.361) — `reassignedLocals` holds assignment targets only, so
+            // `ls->decl` is always a `var` LocalDecl; see the note above.
+            // #3591, #10100
             ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl) : nullptr;
         if (ld && ld->type &&
             isObjectOrInterfaceSlotType(ctx_.resolvedType(*ld->type)))
