@@ -47,7 +47,9 @@ EXIT CODES:
      That includes a declaration the parser cannot see: the number of
      `interface` declarations a LOOSE detector counts must equal the number
      the parser read (#7504); a declaration header is joined across its
-     continuation lines (Appendix A.3's `Inheritance` is not line-bounded).
+     continuation lines (Appendix A.3's `Inheritance` is not line-bounded),
+     and across a blank line or an own-line `//` comment between the
+     interface's name and its base list (#7669).
 
 Usage: scripts/check_disposal_family_chain.py [--strict] [--self-test]
 
@@ -180,15 +182,29 @@ def header_continues(header, nxt):
     return False
 
 
+def _is_skippable(line):
+    """Is `line` WHITESPACE between a declaration's name and its base list?
+
+    A blank line and an own-line `//` comment are whitespace: Appendix A.3's
+    `Inheritance` is not line-bounded, so a header may continue after either
+    of them (#7669). A line that carries text is not skippable — it is either
+    the continuation itself or the end of the declaration.
+    """
+    s = line.strip()
+    return not s or s.startswith("//")
+
+
 def parse_declarations(text):
     """Every `public interface` declaration in the document.
 
     Returns a list of dicts: name (bare), spelling (as declared), bases
     (bare names of the EXTENSION CLAUSE), section (the § it is declared
     under), line (1-based). A declaration HEADER is joined across its
-    continuation lines before it is parsed (#7504), and the number of
-    declarations found is cross-checked against a looser detector so a shape
-    the parser cannot see FAILS CLOSED instead of being skipped.
+    continuation lines before it is parsed (#7504) — and across a blank line
+    or an own-line `//` comment between the name and the base list (#7669) —
+    and the number of declarations found is cross-checked against a looser
+    detector so a shape the parser cannot see FAILS CLOSED instead of being
+    skipped.
     """
     lines = text.splitlines()
     decls = []
@@ -206,9 +222,26 @@ def parse_declarations(text):
         j = i + 1
         # Rebuild the header across its continuation lines. The first line is
         # re-matched after joining so a generic list split over lines works.
+        # A blank line or an own-line `//` comment does NOT end the header:
+        # the extension clause may start after it (#7669).
         joined = line
-        while j < len(lines) and header_continues(joined, lines[j]):
-            joined = joined.rstrip() + " " + lines[j].strip()
+        while j < len(lines):
+            nxt = lines[j]
+            if _is_skippable(nxt):
+                # Look past the blank line / own-line comment and continue
+                # only if the first MEANINGFUL line below them continues the
+                # header; otherwise the declaration ends here.
+                k = j
+                while k < len(lines) and _is_skippable(lines[k]):
+                    k += 1
+                if k < len(lines) and header_continues(joined, lines[k]):
+                    joined = joined.rstrip() + " " + lines[k].strip()
+                    j = k + 1
+                    continue
+                break
+            if not header_continues(joined, nxt):
+                break
+            joined = joined.rstrip() + " " + nxt.strip()
             j += 1
         dm = IFACE_RE.match(joined)
         name = dm.group(1)
@@ -637,6 +670,12 @@ def self_test():
         "G7 single line (control)":
             "public interface IFakeProbe: IDisposable\n"
             "  method Dispose();\nend IFakeProbe;\n",
+        "H2 blank line between the name and the base list":
+            "public interface IFakeProbe\n\n  : IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n",
+        "H3 own-line comment between the name and the base list":
+            "public interface IFakeProbe\n  // the extension clause is below\n"
+            "  : IDisposable\n  method Dispose();\nend IFakeProbe;\n",
     }
     base_n = len(decls)
     for label, snippet in fixtures.items():
@@ -695,7 +734,8 @@ def self_test():
           "is compared too: %d rows read; a removed member, a "
           "changed parent, a deleted comment row and a wrong § attribution "
           "are each detected; %d declaration-header fixtures (continuation "
-          "line, split base list, split generic list) are parsed and "
+          "line, split base list, split generic list, a blank line and an "
+          "own-line comment before the base list) are parsed and "
           "detected, and an unreadable header fails closed; the real "
           "document and the real source agree on %d family members out of "
           "%d parsed interfaces)" % (len(hrows), len(fixtures), len(parents),
