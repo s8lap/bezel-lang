@@ -30,12 +30,22 @@
 # the R38 run's ledger, so with the variable unset the script reconciled the
 # WRONG RUN's claims against the current server (#10277).
 #
-# A LEDGER THAT CANNOT BE READ IS NOT AN EMPTY POOL. A missing, non-regular or
-# unreadable ledger means the RECONCILIATION DID NOT HAPPEN: the script says so
-# loudly and exits 70 rather than reporting "the ledger and opencode AGREE"
-# (the fail-open shape #10302 measured in gc_scratch.sh — a read that failed
-# must not be indistinguishable from a read of nothing). Point the script at
-# the run's ledger with `--claims <path>` (or `BEZEL_STATUS_CLAIMS`).
+# A LEDGER THAT CANNOT BE READ IS NOT AN EMPTY POOL. A missing, non-regular,
+# unreadable or UNDECODABLE ledger means the RECONCILIATION DID NOT HAPPEN:
+# the script says so loudly and exits 70 rather than reporting "the ledger and
+# opencode AGREE" (the fail-open shape #10302 measured in gc_scratch.sh — a
+# read that failed must not be indistinguishable from a read of nothing).
+# Point the script at the run's ledger with `--claims <path>` (or
+# `BEZEL_STATUS_CLAIMS`).
+#
+# THE LEDGER IS READ STRICTLY (#10311). A corrupt byte used to be replaced by
+# U+FFFD, so the session id in a `live` row was MANGLED, the mangled id
+# matched no live session, and a lane that was RUNNING was reported DEAD —
+# a false verdict, on both sides (the real session was reported UNRECORDED),
+# produced from a corrupt file with no loud line anywhere. A reconciliation run
+# on a mangled ledger is not a measurement. The sibling that reconciles the
+# SAME file (live_lanes.py) has read it strictly since #10304, so this one
+# does too: two tools, one ledger, one conclusion.
 #
 # NOTE: the ledger's last-wins key is (lane, issue) — a lane is cleared by
 # appending a done-row under its ORIGINAL issue key, not a new one.
@@ -167,6 +177,14 @@ print(f"pool_lanes: {len(live)} live agent session(s) per opencode")
 # checked, and a ledger that is missing / not a regular file / unreadable
 # ends the run with exit 70 — the status this script already uses for a
 # measurement it could not complete — and a loud line naming the path.
+#
+# AND A LEDGER THAT CANNOT BE DECODED IS IN THE SAME STATE (#10311). The
+# read is STRICT — no errors="replace" — so a corrupt byte is a decode
+# failure rather than a silent U+FFFD. The consequence is the same as an
+# unreadable path: the ledger's claims are NOT AVAILABLE, so the
+# reconciliation did not happen, so the tool must not report a verdict about
+# it. Exit 70, the same status as the other unreadable shapes, with the same
+# loud line naming the path and the reason.
 claims = {}
 ledger_problem = None
 if not os.path.exists(claims_path):
@@ -175,12 +193,18 @@ elif not os.path.isfile(claims_path):
     ledger_problem = "not a regular file"
 else:
     try:
-        with open(claims_path, encoding="utf-8", errors="replace") as fh:
+        with open(claims_path, encoding="utf-8") as fh:
             for line in fh:
                 parts = line.rstrip("\n").split("\t")
                 if len(parts) < 2 or parts[0] == "issue":
                     continue
                 claims[(parts[1], parts[0])] = parts[-1]
+    except UnicodeDecodeError as exc:
+        # The BYTES are readable; the ledger's TEXT is not. Same consequence:
+        # no claims, no reconciliation, no verdict. The reason is named in
+        # live_lanes.py's words, so the two tools name the same reason for the
+        # same file.
+        ledger_problem = "not valid UTF-8 (%s)" % exc.reason
     except OSError as exc:
         ledger_problem = exc.strerror or str(exc)
 
