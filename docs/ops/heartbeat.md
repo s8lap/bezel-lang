@@ -209,8 +209,16 @@ VERDICT IS NOT YET MEASURED; IT WILL BE RECORDED HERE WHEN IT IS.**
 
 ## R44 (2026-12-04 → 2026-12-07) — the MiniMax-only, NO-GATE instance
 
-**This instance differs from the rule at line 158 in four ways, and the next run must
-inherit the differences, not the R38 text.**
+**This instance differs from the inherited R38 instance in four ways — two of them (the pool
+target and the gate cadence) are decisions this run's owner took about the rule the R38 text
+states at line 158, and two of them (the automation instead of a schedule, and the commit
+trailer) are facts the R38 text does not cover.**
+
+**The next run must inherit the differences as its TEMPLATE, not the R38 text — but the
+differences are THIS run's owner's decisions, not a new rule: the pool size, the models and
+the gate cadence belong to the owner of the run they govern, so a LATER run follows the
+STANDING RULE at line 54 (one gate per run, near the end) unless its own owner says
+otherwise.**
 
 1. **The pool is 6 MiniMax agents — producers AND reviewers.** `minimax/MiniMax-M3.1-Flash`
    for most lanes (`#medium` / `#high` variants), `minimax/MiniMax-M4` for harder work
@@ -221,7 +229,8 @@ inherit the differences, not the R38 text.**
 2. **THERE IS NO GATE IN THIS RUN.** The owner answered the gate question **"No gate, keep
    banking"**: never gate, never push, and the haul stays on `r30-c1`. The `staging` row's
    "closable N/100 — run pregate, then gate" ACTION is therefore **to be ignored**, and
-   "ONE GATE PER RUN, NEAR THE END" does not apply.
+   "ONE GATE PER RUN, NEAR THE END" does not apply **in this run** — a later run follows the
+   standing rule at line 54 unless its own owner says otherwise.
 3. **The heartbeat is an OpenCode in-session AUTOMATION, not a CronCreate job and not an
    `sch_…` schedule:** id **`aut_23f205d3d002WCRb49Eg4od0Vr`**, every **20 minutes**,
    `Pacific/Auckland`, `expires 2026-12-07T16:36:00+13:00`, targeting this coordinator
@@ -272,5 +281,10 @@ HEARTBEAT for the R44 campaign run (continued; MiniMax-only pool of 6). STATUS C
   `Variant unavailable for minimax/MiniMax-M4: high`. Only `MiniMax-M3.1-Flash` takes
   `#medium` / `#high`.
 - **Nothing is ever pushed, so a picked commit's closing keyword never fires.** Every
-  `fix #N` issue therefore stays OPEN on GitHub **by design** — do NOT hand-close those, or
-  `pick_ledger`'s `closable` figure moves. Hand-close only an issue that **no** commit names.
+  `fix #N` issue therefore stays OPEN on GitHub **by design** — do NOT hand-close those: a
+  hand-closed issue will not be closed by the eventual push, and `pick_ledger`'s `closable`
+  figure is computed from **COMMIT MESSAGES ONLY**, so hand-closing does **NOT** move it —
+  it makes the figure **OVERSTATE** the push's real closures instead. The ledger's own
+  "already closed at push time" subtraction cannot see a mid-run hand-close either, because
+  its cutoff is the **BASE COMMIT's DATE**, not now. Hand-close only an issue that **no**
+  commit names.
