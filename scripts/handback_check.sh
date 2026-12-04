@@ -13,12 +13,19 @@
 # Usage:
 #   scripts/handback_check.sh <lane-branch> [--base REF]
 #       [--reported-sha SHA] [--grant GLOB[,GLOB...]] [--author 'Name <email>']
-#       [--repo PATH (default: this script's checkout)]
+#       [--handback PATH] [--repo PATH (default: this script's checkout)]
 #
 # --base defaults to $BEZEL_STAGING_REF when set, else origin/main. Mid-batch,
 # pass the STAGING branch (`--base <staging-branch>`, or export
 # BEZEL_STAGING_REF once): "behind origin/main" is not what an integrator
 # picking onto staging needs to know.
+#
+# --handback names the PRODUCER's handback file (the coordinator's
+# logs/<lane>.handback.md); it defaults to $BEZEL_HANDBACK when that is set.
+# The `verdict-token` row reads that ONE file and fails it when it renders a
+# review verdict. A REVIEW report is not a producer handback -- a review
+# report is REQUIRED to end in a verdict line -- so the row warns and does
+# not judge a path that is not named like a producer handback.
 #
 # One PASS / WARN / FAIL / SKIP row per check, then `VERDICT:`.
 # Exit 0 when nothing FAILed (WARNs are for the reviewer to read), 1 on a FAIL,
@@ -39,18 +46,19 @@ set -uo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(git -C "$HERE/.." rev-parse --show-toplevel 2>/dev/null)" || REPO=""
 BRANCH="" BASE="${BEZEL_STAGING_REF:-origin/main}" REPORTED="" GRANT="" AUTHOR=""
+HANDBACK="${BEZEL_HANDBACK:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --base|--reported-sha|--grant|--author|--repo)
+    --base|--reported-sha|--grant|--author|--handback|--repo)
       if [ $# -lt 2 ] || [ -z "$2" ]; then
         echo "handback_check: $1 needs a value" >&2; exit 64
       fi
       case "$1" in
         --base) BASE="$2" ;; --reported-sha) REPORTED="$2" ;; --grant) GRANT="$2" ;;
-        --author) AUTHOR="$2" ;; --repo) REPO="$2" ;;
+        --author) AUTHOR="$2" ;; --handback) HANDBACK="$2" ;; --repo) REPO="$2" ;;
       esac
       shift 2 ;;
-    -h|--help) sed -n '14,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '13,29p' "$0"; exit 0 ;;
     -*) echo "handback_check: unknown flag '$1'" >&2; exit 64 ;;
     *) [ -z "$BRANCH" ] || { echo "handback_check: one branch only" >&2; exit 64; }
        BRANCH="$1"; shift ;;
@@ -265,6 +273,136 @@ check_reverts() {
   fi
 }
 
+verdict_declarations() {
+  # Print the lines of $1 that DECLARE a review verdict.  Exit 1 if there are
+  # any, 0 if there are none, 2 if the file could not be read.
+  python3 - "$1" <<'PY'
+import re
+import sys
+
+# The CLOSED verdict-token set: the review contract's verdict list (ACCEPT,
+# ACCEPT-W-NOTES, ACCEPT-HOLD, REJECT, NO VERDICT) plus this script's own
+# verdicts (PASS, PASS-WITH-WARNINGS, FAIL).  Nothing else is a verdict and
+# nothing is invented here; the alternatives are ordered longest-first so
+# ACCEPT-W-NOTES is not read as ACCEPT.
+TOKENS = ("ACCEPT-W-NOTES", "ACCEPT-HOLD", "PASS-WITH-WARNINGS",
+          "NO VERDICT", "ACCEPT", "PASS", "FAIL", "REJECT")
+_DECL = re.compile(r"^(?:VERDICT:[ \t]*(?:%s)|NO VERDICT)"
+                   % "|".join(re.escape(t) for t in TOKENS))
+_BOUND = re.compile(r"[A-Za-z0-9_-]")
+# The decoration a declaration may carry: leading whitespace, block-quote
+# markers, list markers, bold/italic marks.  Inline code is NOT stripped:
+# a backticked token is a MENTION, not the line's own content.
+_DECOR = re.compile(r"^(?:[ \t]+|>[ \t]*|[-*+][ \t]+|[0-9]+[.)][ \t]+"
+                    r"|\*\*|__|\*)+")
+# A line that is nothing but ONE inline-code span (exactly two backticks),
+# possibly followed by sentence punctuation.
+_CODE_SPAN = re.compile(r"^`(.*)`[ \t]*[.,;:!?]*$", re.S)
+
+
+def strip_decoration(line):
+    prev = None
+    while prev != line:
+        prev = line
+        line = _DECOR.sub("", line, count=1)
+    return line
+
+
+def declares(text):
+    """True when `text` DECLARES a verdict (as opposed to mentioning one)."""
+    match = _DECL.match(text)
+    if match is None:
+        # The line may be ONE inline-code span whose CONTENT declares a
+        # verdict: "`VERDICT: ACCEPT`" on its own is a declaration, while a
+        # line that merely mentions the token inside prose is not.  More than
+        # one span on the line means the tokens are quoted, not declared.
+        if text.count("`") != 2:
+            return False
+        span = _CODE_SPAN.match(text)
+        if span is None:
+            return False
+        text = span.group(1)
+        match = _DECL.match(text)
+        if match is None:
+            return False
+    rest = text[match.end():]
+    return not (rest and _BOUND.match(rest))
+
+
+try:
+    with open(sys.argv[1], "r", errors="replace") as handle:
+        lines = handle.readlines()
+except OSError as exc:
+    sys.stderr.write("verdict-token: cannot read %s: %s\n" % (sys.argv[1], exc))
+    sys.exit(2)
+
+hits = []
+for number, raw in enumerate(lines, 1):
+    text = raw.rstrip("\r\n")
+    if declares(strip_decoration(text)):
+        hits.append("%d: %s" % (number, text.strip()[:100]))
+if hits:
+    sys.stdout.write("\n".join(hits) + "\n")
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
+check_verdict_token() {
+  # A PRODUCER's handback describes work; it does not accept or reject it.
+  #
+  # WHY. In R44 three producer handbacks ended with a verdict line, and two
+  # reviewers flagged it independently (rev-n27, rev-n33). The hazard is
+  # concrete: a coordinator grepping the logs for the LAST "VERDICT:" line
+  # could read a REVIEW verdict for a branch that had NO review at all --
+  # every review report in a run is REQUIRED to end in exactly one verdict
+  # line, so that token is the coordinator's harvest key. Worse, one producer
+  # handback ended with the token "NO VERDICT", which IS a review verdict
+  # (the review contract's escape for a review that could not be completed),
+  # so a grep for that token catches a producer handback spuriously.
+  #
+  # WHAT COUNTS. Only a line that DECLARES a verdict: after the leading
+  # whitespace, the markdown block-quote and list markers and any bold or
+  # italic marks are stripped, the line must BEGIN with "VERDICT:" (or with
+  # the bare "NO VERDICT"); or the line must be ONE inline-code span whose
+  # content declares one ("`VERDICT: ACCEPT`" alone).  Prose that MENTIONS a
+  # verdict -- mid-line, or inside a code span that carries other text -- is
+  # not a declaration and does not fire: a check that flags honest prose gets
+  # disabled, which is worse than the gap (the standing lesson from the
+  # drift-pin broadening).
+  #
+  # WHICH FILE.  Exactly the one --handback names (or $BEZEL_HANDBACK).  A
+  # REVIEW report is REQUIRED to end in a verdict line, so the row refuses to
+  # judge a path that is not named like a producer handback
+  # (<lane>.handback.md): it warns, and says so.
+  local path="$HANDBACK" hits="" rc=0 base
+  if [ -z "$path" ]; then
+    row SKIP verdict-token "no --handback given (BEZEL_HANDBACK unset) - the producer handback's verdict token is not checked"
+    return
+  fi
+  if [ ! -f "$path" ]; then
+    row WARN verdict-token "the handback file is not there: $path - the producer handback's verdict token is not checked"
+    return
+  fi
+  base="$(basename -- "$path")"
+  case "$base" in
+    *.handback.md) : ;;
+    *) row WARN verdict-token "$base is not named like a producer handback (<lane>.handback.md); a REVIEW report is REQUIRED to end in a verdict line, so this row does not judge it"; return ;;
+  esac
+  hits="$(verdict_declarations "$path" 2>&1)" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    row WARN verdict-token "the handback file could not be read - the producer handback's verdict token is not checked:"
+    printf '%s\n' "$hits" | indent
+    return
+  fi
+  if [ "$rc" -eq 0 ]; then
+    row PASS verdict-token "the producer handback declares no review verdict"
+    return
+  fi
+  row FAIL verdict-token "the producer handback DECLARES a review verdict - a coordinator grepping for the last VERDICT: line would read it as a review verdict for a branch that has NO review. Say the verdict in prose instead:"
+  printf '%s\n' "$hits" | indent
+}
+
 check_ratchets() {
   # #10295: the ratchet sweep, run on the TREE UNDER REVIEW.
   #
@@ -410,7 +548,8 @@ if check_branch; then
   check_base
   if check_commits; then
     check_trailers; check_author; check_files; check_grant
-    check_scripts; check_needles; check_named_tests; check_reverts; check_ratchets
+    check_scripts; check_needles; check_named_tests; check_reverts
+    check_verdict_token; check_ratchets
   fi
 fi
 if [ "$NFAIL" -gt 0 ]; then echo "VERDICT: FAIL ($NFAIL fail, $NWARN warn)"; exit 1; fi

@@ -152,5 +152,129 @@ class HandbackCheckTest(unittest.TestCase):
         self.assertIn("VERDICT:", r.stdout)
         self.assertEqual([self._snapshot(self.repo.root), self._snapshot(wt)], before)
 
+
+class HandbackVerdictTokenTest(unittest.TestCase):
+    """The `verdict-token` row: a PRODUCER's handback renders NO review verdict.
+
+    Every review report in a run is REQUIRED to end in exactly one verdict
+    line, so that token is the coordinator's harvest key.  A producer
+    handback that carries one can therefore be read as a review verdict for a
+    branch that had NO review at all (rev-n27's caveat C1, rev-n33).
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="handback-verdict-")
+        self.env = git_env(self._tmp.name)
+        self.repo = Repo(self._tmp.name + "/repo", self.env)
+        self.repo.git("switch", "-q", "-c", "lane")
+        self.repo.change("src/sema/a.cpp", "fix #4100: a\n\n" + WANT)
+        self.dir = pathlib.Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def handback(self, text, name="r44-n45.handback.md"):
+        p = self.dir / name
+        p.write_text(text)
+        return str(p)
+
+    def check(self, *args):
+        return run("handback_check.sh", "lane", "--base", "main",
+                   "--repo", str(self.repo.root), *args,
+                   cwd=self.repo.root, env=self.env)
+
+    def row(self, out, name="verdict-token"):
+        m = re.search(r"^(PASS|WARN|FAIL|SKIP)\s+%s\b.*$" % re.escape(name), out, re.M)
+        self.assertIsNotNone(m, "no %s row in:\n%s" % (name, out))
+        return m.group(0)
+
+    # -- the rule: a DECLARATION fails ------------------------------------
+
+    def test_a_handback_that_declares_a_verdict_fails(self):
+        path = self.handback("# lane\n\nAll good.\n\nVERDICT: ACCEPT\n")
+        r = self.check("--handback", path)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("FAIL"), row)
+        self.assertIn("DECLARES a review verdict", row)
+        self.assertIn("VERDICT: ACCEPT", r.stdout)
+        self.assertIn("VERDICT: FAIL", r.stdout)
+
+    def test_every_verdict_token_in_the_closed_set_fails(self):
+        # The review contract's verdict list (ACCEPT, ACCEPT-W-NOTES,
+        # ACCEPT-HOLD, REJECT, NO VERDICT) plus this script's own verdicts
+        # (PASS, PASS-WITH-WARNINGS, FAIL).  Nothing else is a verdict.
+        for token in ("ACCEPT", "ACCEPT-W-NOTES", "ACCEPT-HOLD", "REJECT",
+                      "NO VERDICT", "PASS", "PASS-WITH-WARNINGS", "FAIL"):
+            with self.subTest(token=token):
+                path = self.handback("# lane\n\nVERDICT: %s\n" % token)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, token)
+                self.assertTrue(self.row(r.stdout).startswith("FAIL"), token)
+
+    def test_a_bare_no_verdict_declaration_fails(self):
+        # "NO VERDICT" is the review contract's escape for a review that could
+        # not be completed, so a producer handback must not carry it either:
+        # a coordinator grepping for that token would catch it spuriously.
+        path = self.handback(
+            "# lane\n\nNO VERDICT - this is a producer handback: it renders no "
+            "review verdict.\n")
+        r = self.check("--handback", path)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(self.row(r.stdout).startswith("FAIL"), r.stdout)
+        self.assertIn("NO VERDICT", r.stdout)
+
+    def test_a_declaration_behind_markdown_decoration_fails(self):
+        for text in ("> VERDICT: ACCEPT\n", "- VERDICT: REJECT\n",
+                     "1. VERDICT: ACCEPT-HOLD\n", "**VERDICT: ACCEPT**\n",
+                     "`VERDICT: ACCEPT`\n", "- `VERDICT: ACCEPT`.\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, text)
+                self.assertTrue(self.row(r.stdout).startswith("FAIL"), text)
+
+    # -- the false positives that must NOT fire --------------------------
+
+    def test_prose_that_mentions_a_verdict_passes(self):
+        # A handback that QUOTES the token list is a mention, not a
+        # declaration: a check that flags honest prose gets disabled, which is
+        # worse than the gap.
+        path = self.handback(
+            "# lane\n\n"
+            "- The contract's verdict list is `VERDICT: ACCEPT`, "
+            "`VERDICT: ACCEPT-W-NOTES`,\n"
+            "  `VERDICT: REJECT`, `VERDICT: NO VERDICT` and `VERDICT: PASS`.\n"
+            "- rev-n29 accepted the row; nothing here renders a verdict.\n"
+            "- A longer word that starts with a token is not one: "
+            "VERDICT: ACCEPTEDISH\n"
+            "- The prose mentions VERDICT: ACCEPT mid-line too.\n")
+        r = self.check("--handback", path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.row(r.stdout).startswith("PASS"), r.stdout)
+
+    def test_a_review_report_is_not_judged(self):
+        # A review report is REQUIRED to end in a verdict line, so the row
+        # refuses to judge a path that is not named like a producer handback.
+        path = self.handback("# review\n\nVERDICT: ACCEPT\n", name="rev-n45.md")
+        r = self.check("--handback", path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("WARN"), row)
+        self.assertIn("not named like a producer handback", row)
+
+    def test_no_handback_given_skips_the_row(self):
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.row(r.stdout).startswith("SKIP"), r.stdout)
+
+    def test_a_missing_handback_file_warns(self):
+        r = self.check("--handback", str(self.dir / "nope.handback.md"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("WARN"), row)
+        self.assertIn("not there", row)
+
+
 if __name__ == "__main__":
     unittest.main()
