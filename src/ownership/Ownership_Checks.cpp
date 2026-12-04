@@ -33850,8 +33850,8 @@ namespace {
 // statement's `span.end` — every point of the using-var's lexical scope lies
 // before it, and no point after the list does — or the construct's own end
 // when the caller passes a later one (`do … end`'s `span.end`, past the
-// `end`; a catch-arm `do` block the parser leaves without a `span.end` keeps
-// the last statement's). See `usingPinScopeEnd_`. // per §28.10
+// `end`; a catch-arm `do` block's own `span.end` likewise, which the parser
+// stamps past the `end` since #7588, §28.14). See `usingPinScopeEnd_`. // per §28.10
 //
 // `blocks`, when given, also records the list's extent [first statement's
 // begin, last statement's end] as a dominance block for the pin loop's
