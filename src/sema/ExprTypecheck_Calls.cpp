@@ -7912,10 +7912,33 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     // not model; leave those alone rather than guess.
                     // `sema::hasVariantGenericParam`, NOT a hand-rolled walk
                     // of `declaration->genericParams`: that reads the AST, so
-                    // for an IMPORTED `Box<out V>` it answers "" (invariant)
-                    // and this check would reject a call §12.9 admits.
+                    // for an IMPORTED type it answers "" (invariant) and this
+                    // check would reject a call §12.9 admits.
                     // GenericParams.hpp is the ONE accessor for this fact
                     // (umbrella #3152, family #3143).
+                    //
+                    // THIS GATE IS UNREACHABLE TODAY, and it used to hide that
+                    // behind an example §12.9 forbids. §12.9 makes the
+                    // variance markers INTERFACE-ONLY syntax: `in`/`out` on a
+                    // class's or a record's type parameter is a compile error
+                    // (enforced by `checkVarianceMarkerScopeForType`), and
+                    // `userClassHead` above admits only a Class or a Record
+                    // head — so no compiling program can carry a variant
+                    // parameter here. The local declaration form (a `record` or
+                    // an `enum` declared as a statement) is no hiding place
+                    // either: §21.10 requires its `GenericParams?` slot to be
+                    // empty. The gate is KEPT as the guard that keeps
+                    // `userClassHead`'s narrowing honest if that predicate ever
+                    // widens: `isSubtype` over declarations does not model
+                    // variance.
+                    //
+                    // CONSEQUENCE FOR THE HISTORY: change 3 of 899501ae /
+                    // 9ef7d389 — the swap from the AST-only walk to this
+                    // accessor — was therefore BEHAVIOUR-NEUTRAL. The two
+                    // answers agree on every program §12.9 admits, and the
+                    // only program on which they could differ (an imported
+                    // class or record carrying a variance marker) does not
+                    // compile.
                     if (sema::hasVariantGenericParam(pt->declaration))
                         continue;
                     if (!reaches(at, pt) && !reaches(pt, at))
