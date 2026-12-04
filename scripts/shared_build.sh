@@ -86,6 +86,10 @@ MIN_TOKENS="${BEZEL_SHARED_BUILD_MIN_TOKENS:-6}"
 DEFAULT_REF="${BEZEL_STAGING_REF:-r30-c1}"
 KEY_PATHS=(src tests CMakeLists.txt cmake)
 
+# #2293: the canonical configure settings (generator, build type, toolchain)
+# live in ONE place, shared with the lane build, the gate and the ASan sweep.
+. "$SELF_DIR/cmake_configure.sh"
+
 die() { echo "shared_build: $*" >&2; exit 2; }
 say() { echo "shared_build: $*" >&2; }
 
@@ -238,7 +242,11 @@ real_build() {  # $1 tree $2 build $3 log
   [ -x "$dh" ] || { say "dev_heavy.sh not found at $dh"; return 1; }
   wait_for_tokens
   say "configure $b (log $log)"
-  "$dh" build cmake -S "$tree" -B "$b" -DCMAKE_BUILD_TYPE=RelWithDebInfo >>"$log" 2>&1 \
+  # #2293: the configure settings come from scripts/cmake_configure.sh (the
+  # ONE place they are written down), so a published build is configured
+  # exactly as a lane's tree is.
+  bezel_cmake_configure_args "$tree" "$b"
+  "$dh" build cmake "${BEZEL_CMAKE_CONFIGURE_ARGS[@]}" >>"$log" 2>&1 \
     || { say "CONFIGURE FAILED — tail of $log:"; tail -20 "$log" >&2; return 1; }
   say "build bezelc + bezel_tests -j$JOBS (dev_heavy, foreground; log $log)"
   "$dh" build cmake --build "$b" -j"$JOBS" --target bezelc bezel_tests >>"$log" 2>&1 \

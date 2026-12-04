@@ -110,6 +110,13 @@ ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
 DH="$ROOT/scripts/dev_heavy.sh"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 JOBS="${JOBS:-16}"
+# #2293: the canonical configure settings (generator, build type, toolchain)
+# live in ONE place, shared with the gate, the shared build and the ASan
+# sweep — so a lane tree and the gate tree cannot be configured differently.
+# Beside THIS script, not "$ROOT/scripts": a lane may run a newer agent_check
+# from another worktree against a tree that predates the helper — the same
+# reason shared_build.sh is resolved beside this script.
+. "$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/cmake_configure.sh"
 # per #3547: qualify by worktree basename so concurrent lanes (distinct
 # worktrees under /mnt/fast/worktrees/) don't clobber each other's configure/test
 # logs and --probe outputs in one shared directory. BEZEL_AGENT_SCRATCH
@@ -217,10 +224,14 @@ reconfigure_needed() {
 reconfigure() {
   reconfigure_needed || return 0
   local sha; sha="$(testlist_sha)"
-  # -DCMAKE_BUILD_TYPE=RelWithDebInfo is REQUIRED (#3013): without it CMake leaves the build type
-  # empty, which drops -DNDEBUG and leaves asserts live — 55 of 59 lane trees
-  # were in that state, validating a different bezelc than the gate accepts.
-  "$DH" build cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=RelWithDebInfo >"$SCRATCH/agent_configure.log" 2>&1 \
+  # #2293: the configure settings (generator, build type, toolchain) come
+  # from scripts/cmake_configure.sh, the ONE place they are written down, so
+  # this tree and the gate's tree are configured the same way. The build type
+  # is REQUIRED (#3013): without it CMake leaves the build type empty, which
+  # drops -DNDEBUG and leaves asserts live — 55 of 59 lane trees were in that
+  # state, validating a different bezelc than the gate accepts.
+  bezel_cmake_configure_args "$ROOT" "$BUILD_DIR"
+  "$DH" build cmake "${BEZEL_CMAKE_CONFIGURE_ARGS[@]}" >"$SCRATCH/agent_configure.log" 2>&1 \
     || { echo "agent_check: CONFIGURE FAILED (see $SCRATCH/agent_configure.log):" >&2
          tail -20 "$SCRATCH/agent_configure.log" >&2; exit 1; }
   printf '%s\n' "$sha" > "$TESTLIST_STAMP"

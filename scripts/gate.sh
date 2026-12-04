@@ -112,6 +112,12 @@ cd "$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "gate: not in a git 
 # grep never reads. The verdict JSON below is not grepped, so it is safe there.
 GATE_REPO="$(pwd -P)"
 
+# #2293: the canonical configure settings (generator, build type, toolchain)
+# live in ONE place, shared with the lane build, the shared build and the ASan
+# sweep — so the gate's tree and a lane's tree cannot be configured
+# differently.
+. scripts/cmake_configure.sh
+
 # Make scripts/ importable as the `gate` package so `python3 -m gate.serialize`
 # resolves from any cwd. Honor an operator's pre-set PYTHONPATH by appending
 # rather than overwriting.
@@ -642,7 +648,11 @@ CORE_MTIME_PRE=$(stat -c %Y build/libbezel_core.a 2>/dev/null || echo 0)
 # see per-test shard phases hitting the 1800s ceiling with runs/OK
 # counts in the 300s, the bincache is the first thing to check.
 PHASE_T0=$(now)
-"$DH" build cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo >"$S/gate_reconf.log" 2>&1; prc=$?
+# #2293: the configure settings come from scripts/cmake_configure.sh (the ONE
+# place they are written down), so the gate's tree is configured exactly as a
+# lane's tree is — same generator, same build type, same toolchain.
+bezel_cmake_configure_args "." "build"
+"$DH" build cmake "${BEZEL_CMAKE_CONFIGURE_ARGS[@]}" >"$S/gate_reconf.log" 2>&1; prc=$?
 rec_ran configure "$prc"
 [ "$prc" -ne 0 ] && { tail -15 "$S/gate_reconf.log"; fail "configure"; }
 

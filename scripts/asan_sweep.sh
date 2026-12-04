@@ -36,14 +36,20 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 shards="${1:-8}"
 build="$repo/build"
 
+# #2293: the canonical configure settings (generator, build type, toolchain)
+# live in ONE place, shared with the lane build, the gate and the shared build.
+. "$repo/scripts/cmake_configure.sh"
+
 # Build bezel_tests with NORMAL flags — NOT -fsanitize=address on the C++. #1822:
 # the generated Bezel PROGRAM is ASan-instrumented per-test by the harness, so the
 # harness + runtime archive stay a plain build (exactly what runAotChecked links
 # against today). Reuse the worktree's own build/ tree: when invoked from gate.sh
 # it is already configured+built, so this is a fast incremental no-op; standalone
-# it configures (matching gate.sh's `cmake -S . -B build`) and builds.
+# it configures (the same way gate.sh does — see scripts/cmake_configure.sh) and
+# builds.
 if [ ! -f "$build/CMakeCache.txt" ]; then
-  "$repo/scripts/dev_heavy.sh" build cmake -S "$repo" -B "$build" -DCMAKE_BUILD_TYPE=RelWithDebInfo > /dev/null 2>&1 || {
+  bezel_cmake_configure_args "$repo" "$build"
+  "$repo/scripts/dev_heavy.sh" build cmake "${BEZEL_CMAKE_CONFIGURE_ARGS[@]}" > /dev/null 2>&1 || {
     echo "asan_sweep: cmake configure FAILED"; exit 2; }
 fi
 "$repo/scripts/dev_heavy.sh" build cmake --build "$build" -j"${ASAN_SWEEP_JOBS:-16}" \
