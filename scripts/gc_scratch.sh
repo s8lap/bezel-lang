@@ -55,6 +55,13 @@
 # this runs in, locked worktrees, any worktree a live process has its cwd in
 # (at its top or anywhere beneath it), and every --protect path (a protected
 # path also covers worktrees nested beneath it).
+# CLAIMED — never touched, not even build/: any worktree the run's claims
+# ledger holds a LIVE claim on. The dispatcher KNOWS which worktrees are in
+# use, so the reaper must not infer it from a timer (fix #4668): the index-mtime
+# heuristic below reads "no git call in 2 h" as "finished", which is exactly
+# wrong for a lane doing read-only analysis. A claim is LIVE when the LAST row
+# for its key (lane, issue) has a status starting with `live` — the ledger is
+# append-only and a claim's CURRENT status is its LAST row.
 # KEPT (reported; build/ only with --idle-builds): uncommitted TRACKED changes
 # (WIP), untracked files, unmerged commits, and anything whose git index changed
 # within BEZEL_GC_WT_IDLE_MIN minutes (default 120; 0 disables the check — an
@@ -122,9 +129,71 @@ canon() { realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"; }
 # so a path containing regex metacharacters is safe.
 in_tree() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }
 
+# ── the LIVE-CLAIM set (the claims ledger) ──────────────────────────────────
+# fix #4668: a live lane's worktree was reaped mid-run because both liveness
+# guards had lapsed. The index-mtime guard reads "no git call for 2 h" as
+# "finished", and a lane doing hours of read-only analysis makes no git call
+# at all. The dispatcher KNOWS which worktrees are in use — the claims ledger
+# says so — so the reaper reads the ledger instead of guessing.
+#
+# A claim is LIVE when the LAST row for its key (lane, issue) carries a status
+# that starts with `live`: the ledger is append-only, so a lane that finished
+# an issue is superseded by a later `done` row under the SAME key. Grepping for
+# "live" over the whole file would resurrect every lane that ever ran.
+#
+# The ledger path, in order: $BEZEL_STATUS_CLAIMS (what run_status.sh and
+# pool_lanes.sh read), then $BEZEL_SCRATCH/claims.tsv (the run's own), then the
+# most recently written /var/tmp/bezel-scratch/*/claims.tsv (the active run's).
+# No ledger found means no live claim is visible — the process-cwd guard below
+# is then the only liveness evidence, exactly as before this fix.
+CLAIMS_FILE=""
+if [ -n "${BEZEL_STATUS_CLAIMS:-}" ]; then
+  CLAIMS_FILE="$BEZEL_STATUS_CLAIMS"
+elif [ -n "${BEZEL_SCRATCH:-}" ] && [ -r "$BEZEL_SCRATCH/claims.tsv" ]; then
+  CLAIMS_FILE="$BEZEL_SCRATCH/claims.tsv"
+elif [ -r /var/tmp/bezel-scratch/claims.tsv ]; then
+  CLAIMS_FILE=/var/tmp/bezel-scratch/claims.tsv
+else
+  # The newest ledger under the scratch root is the active run's. The path is
+  # QUOTED all the way: an unquoted command substitution would split a path
+  # that contains a space, and the guard would then be silently inert.
+  _cl="$(ls -1t /var/tmp/bezel-scratch/*/claims.tsv 2>/dev/null | head -1)"
+  [ -n "$_cl" ] && [ -r "$_cl" ] && CLAIMS_FILE="$_cl"
+fi
+LIVE_CLAIMED=()        # raw AND canonical form of every live-claimed worktree
+LIVE_CLAIMED_BASES=()  # their basenames: the lane build trees are keyed by name
+if [ -n "$CLAIMS_FILE" ] && [ -r "$CLAIMS_FILE" ]; then
+  mapfile -t _claimed_wts < <(awk -F'\t' '
+      $1 != "issue" { st[$2 SUBSEP $1] = $NF; wt[$2 SUBSEP $1] = $4 }
+      END { for (k in st) if (st[k] ~ /^live/ && wt[k] != "") print wt[k] }' "$CLAIMS_FILE" 2>/dev/null)
+  for _p in "${_claimed_wts[@]}"; do
+    [ -n "$_p" ] || continue
+    LIVE_CLAIMED+=("$_p" "$(canon "$_p")")
+    LIVE_CLAIMED_BASES+=("$(basename "$_p")")
+  done
+  echo "[gc] claims ledger $CLAIMS_FILE: ${#_claimed_wts[@]} live claim(s)"
+else
+  echo "[gc] claims ledger: none found (a live lane's worktree is then protected only by a process cwd in it)"
+fi
+# claimed_by_live_lane <path>… — true when a live lane claims one of these.
+# The candidate may be the claimed path itself or lie beneath it (a worktree
+# nested under a claimed one); the claimed path must never be a PREFIX of the
+# candidate, or a lane named "wt" would protect "wt2".
+claimed_by_live_lane() {
+  local p c
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    for c in "${LIVE_CLAIMED[@]}"; do
+      [ -n "$c" ] || continue
+      if [ "$p" = "$c" ] || in_tree "$p" "$c"; then return 0; fi
+    done
+  done
+  return 1
+}
+
 # ── worktrees ────────────────────────────────────────────────────────────
 N_SEEN=0 N_REAP_MAIN=0 N_REAP_STG=0 N_BUILDONLY=0 N_KEEPBR=0 N_PRUNABLE=0
-N_PROT=0 N_INUSE=0 N_ACTIVE=0 N_WIP=0 N_UNTR=0 N_UNM=0 N_NOBUILD=0
+N_PROT=0 N_INUSE=0 N_ACTIVE=0 N_WIP=0 N_UNTR=0 N_UNM=0 N_NOBUILD=0 N_CLAIMED=0
 if [ "$DO_WT" = 1 ]; then
   git -C "$REPO_ROOT" fetch -q origin main 2>/dev/null || true  # best-effort freshen
   HAVE_MAIN=0
@@ -294,6 +363,19 @@ if [ "$DO_WT" = 1 ]; then
     done
     if [ -n "$_p" ]; then
       N_PROT=$((N_PROT+1)); echo "[gc] KEEP (PROTECTED by --protect: $_p): $wt"; continue
+    fi
+    # ── CLAIMED (never touched, build/ included) ──────────────────────────────
+    # fix #4668. A live lane's worktree was reaped mid-run: its lane was doing
+    # read-only analysis, so it made no git call for hours, and the index-mtime
+    # guard below read that as "finished". The claims ledger says the lane is
+    # LIVE, and that is the evidence the reaper must use — the dispatcher knows
+    # which worktrees are in use; the reaper does not have to guess.
+    #
+    # This guard sits ahead of every other one because it is the only one that
+    # is DECLARED rather than inferred: it is also the only one that covers a
+    # lane sitting between tool calls (no process cwd'd in it, no git call).
+    if claimed_by_live_lane "$cw" "$wt"; then
+      N_CLAIMED=$((N_CLAIMED+1)); echo "[gc] KEEP (a LIVE lane claims it): $wt"; continue
     fi
     # ── IN-USE guards ───────────────────────────────────────────────────────
     # A REUSED warm-pool worktree (/mnt/fast/worktrees/<name>) becomes "landed"
@@ -532,7 +614,7 @@ fi
 # is the honest number (du double-counts nothing here, but a removal can fail).
 _mode=dry-run; [ "$APPLY" = 1 ] && _mode=apply
 if [ "$DO_WT" = 1 ]; then
-  echo "[gc] summary ($_mode): worktrees seen=$N_SEEN reaped=$((N_REAP_MAIN+N_REAP_STG)) (landed-main=$N_REAP_MAIN landed-staging=$N_REAP_STG) build-only=$N_BUILDONLY keep-branches=$N_KEEPBR kept: protected=$N_PROT in-use=$N_INUSE active=$N_ACTIVE wip=$N_WIP untracked=$N_UNTR unmerged=$N_UNM prunable=$N_PRUNABLE"
+  echo "[gc] summary ($_mode): worktrees seen=$N_SEEN reaped=$((N_REAP_MAIN+N_REAP_STG)) (landed-main=$N_REAP_MAIN landed-staging=$N_REAP_STG) build-only=$N_BUILDONLY keep-branches=$N_KEEPBR kept: protected=$N_PROT claimed=$N_CLAIMED in-use=$N_INUSE active=$N_ACTIVE wip=$N_WIP untracked=$N_UNTR unmerged=$N_UNM prunable=$N_PRUNABLE"
 fi
 echo "[gc] summary ($_mode): reclaim $( [ "$APPLY" = 1 ] && echo "" || echo "would be " )$(human_k "$RECLAIM_K") (du of what $( [ "$APPLY" = 1 ] && echo went || echo would go ))"
 if [ "$APPLY" = 1 ]; then

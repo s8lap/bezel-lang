@@ -13,7 +13,9 @@ only build/ of dirty ones). These tests pin that behaviour:
                  is backed by keep/ before removal; --idle-builds deletes only
                  build/ and keeps the WIP; --protect FILE is honoured; untracked
                  files keep a tree; a live cwd is still honoured (a regression
-                 guard: the old script already did that).
+                 guard: the old script already did that); a worktree a LIVE
+                 lane claims is never reaped (fix #4668 — the claims ledger is
+                 the liveness marker, not the git index's mtime).
   reap_stale.sh  an idle parent of a working child is exempt; a self-matching
                  `while pgrep -f X` waiter is STALE tier=W at any age; a process
                  cwd'd in a --protect path is exempt.
@@ -80,9 +82,14 @@ class _GcBase(unittest.TestCase):
         self.repo.git(*args)
         return path
 
-    def gc(self, *args, idle_min="0"):
+    def gc(self, *args, idle_min="0", claims=None):
         env = dict(self.env, BEZEL_GC_WT_IDLE_MIN=idle_min)
         env.pop("BEZEL_STAGING_REF", None)
+        # HERMETIC: point the claims ledger at a path inside this test's temp
+        # dir, so the reaper can never read the operator's real ledger
+        # (/var/tmp/bezel-scratch/*/claims.tsv) and let a live lane's claim
+        # decide a test's outcome. `claims` names the ledger to use instead.
+        env["BEZEL_STATUS_CLAIMS"] = str(claims) if claims else str(self.tmp / "no-claims.tsv")
         return subprocess.run(["bash", str(GC)] + list(args), cwd=str(self.repo.root),
                               env=env, capture_output=True, text=True)
 
@@ -304,6 +311,95 @@ class GcScratchTest(_GcBase):
         r = self.gc("--worktrees", "--staging-ref", "staging")
         self.assertIn("[gc] summary (dry-run): worktrees seen=2 reaped=1", r.stdout)
         self.assertIn("[gc] summary (dry-run): reclaim would be ", r.stdout)
+
+
+class GcLiveClaimTest(_GcBase):
+    """fix #4668: a worktree a LIVE lane claims is never reaped.
+
+    MEASURED (2026-10-07): a lane's worktree was reaped mid-run. Both liveness
+    guards had lapsed: no process was cwd'd inside the tree at that instant
+    (a lane sits between tool calls), and the git index's mtime — the guard
+    that says "active" — had not moved for hours, because the lane was doing
+    READ-ONLY ANALYSIS and made no git call at all. "No git call in 2 h" and
+    "working" are indistinguishable to a timer.
+
+    The dispatcher KNOWS which worktrees are in use: the claims ledger says
+    so. The reaper now reads the ledger's live rows instead of guessing.
+    """
+
+    def claim_file(self, rows):
+        p = self.tmp / "claims.tsv"
+        p.write_text("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n" + "".join(rows))
+        return p
+
+    def row(self, wt, status):
+        return ("1234\tr44-x\tr44-x\t%s\tscripts/gc_scratch.sh\t2026-12-04T20:54:05+13:00\t%s\n"
+                % (wt, status))
+
+    def landed_wt(self, name="lane-a"):
+        """The #4668 shape: a clean worktree whose branch is landed in
+        origin/main by patch-id, with its git index aged past the idle
+        threshold, so neither of the two old liveness guards can fire."""
+        sha = self.lane(name, "a.txt", "a\n")
+        picked = self.pick_onto("main", sha)
+        self.assertNotEqual(sha, picked)  # picked = same patch, different commit
+        self.repo.git("update-ref", "refs/remotes/origin/main", "main")
+        wt = self.add_wt(name, name)
+        gitdir = pathlib.Path(self.repo.out("-C", str(wt), "rev-parse", "--absolute-git-dir"))
+        old = time.time() - 86400
+        os.utime(gitdir / "index", (old, old))
+        return wt
+
+    def test_a_live_lane_claim_keeps_a_landed_worktree(self):
+        wt = self.landed_wt()
+        c = self.claim_file([self.row(wt, "live:producing")])
+        r = self.gc("--worktrees", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("KEEP (a LIVE lane claims it): %s" % wt, r.stdout)
+        self.assertNotIn("would reap landed worktree %s" % wt, r.stdout)
+        # --apply must not remove it either
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(wt.exists(), r.stdout)
+        self.assertIn("claimed=1", r.stdout)
+
+    def test_a_live_row_after_a_done_row_keeps_the_worktree(self):
+        # LAST ROW WINS per key (lane, issue): the claim is live again.
+        wt = self.landed_wt()
+        c = self.claim_file([self.row(wt, "done"), self.row(wt, "live:reviewing")])
+        r = self.gc("--worktrees", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("KEEP (a LIVE lane claims it): %s" % wt, r.stdout)
+
+    def test_a_done_row_does_not_keep_a_landed_worktree(self):
+        # The other side of the guard: a finished lane's claim must not keep a
+        # tree alive forever, or the reaper stops reaping anything.
+        wt = self.landed_wt()
+        c = self.claim_file([self.row(wt, "done")])
+        r = self.gc("--worktrees", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would reap landed worktree %s" % wt, r.stdout)
+
+    def test_a_live_row_after_a_done_row_for_the_same_issue_does_not_keep_it(self):
+        # LAST ROW WINS: a `live` row superseded by a `done` row under the SAME
+        # (lane, issue) key is NOT live. Grepping the ledger for "live" would
+        # resurrect every lane that ever ran.
+        wt = self.landed_wt()
+        c = self.claim_file([self.row(wt, "live:producing"), self.row(wt, "done")])
+        r = self.gc("--worktrees", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would reap landed worktree %s" % wt, r.stdout)
+
+    def test_a_live_claim_does_not_keep_a_worktree_it_does_not_name(self):
+        # A claim on "wt" must not protect "wt2": the guard compares whole
+        # paths, it does not match prefixes.
+        wt = self.landed_wt("lane-a")
+        other = self.tmp / "wt" / "lane-a2"
+        self.assertFalse(other.exists())
+        c = self.claim_file([self.row(other, "live:producing")])
+        r = self.gc("--worktrees", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would reap landed worktree %s" % wt, r.stdout)
 
 
 class ReapStaleTest(unittest.TestCase):
