@@ -38,6 +38,15 @@ THREE COUNTS, LIVE + CONTROL PAIR.
                      distinguish "a new absorbing call site" from "a file
                      moved into or out of tests/support/".
 
+  THE EXEMPTION IS READ WITH ITS POLARITY (issue #6510). A site is exempt
+  because a POSITIVE-substring check on the rejection text runs in the body
+  - "a positive-substring check on a REAL rejection is exactly the fix". The
+  check that grants it is the COMPARISON, not the argument: `find(X) != npos`
+  asserts the wording IS there (a positive check), while `find(X) == npos`
+  and `!(find(X) != npos)` assert it is ABSENT and pin nothing of the kind.
+  A predicate that only makes the latter two assertions is SKIP-only for
+  this ratchet's purposes and does NOT exempt the site.
+
 BASELINE IS EXACT, NOT A CEILING. A count below its baseline fails as STALE
 HEADROOM (same rule as every sibling ratchet). absorbing_sites may only fall.
 checked_calls may rise, but only when absorbing_sites did not rise.
@@ -128,7 +137,152 @@ def _count_checked_calls(text):
     return len(CHECKED_CALL_RE.findall(text))
 
 
-def _absorbing_sites_in_body(body, text, text_helpers, bound_vars):
+# ---------------------------------------------------------------------------
+# the POLARITY of a substring check (issue #6510)
+# ---------------------------------------------------------------------------
+# The EXEMPTION this ratchet grants is "a positive-substring check on the
+# rejection text runs in the body" (the module docstring). It is decided on
+# the HELPER the body calls, and the helper is classified by car's DIRECT
+# rule: a helper that reads `.message` through a `.find(...)` whose argument
+# is not the SKIP literal is PROTECTIVE and exempts the site.
+#
+# The DIRECT rule does not look at the COMPARISON, so it cannot tell a
+# presence check from an absence one:
+#
+#     if (d.message.find(REAL_REJECTION) != npos) return true;  // PRESENT
+#     if (d.message.find(REAL_REJECTION) == npos) return true;  // ABSENT
+#     if (!(d.message.find(REAL_REJECTION) != npos)) return true;// ABSENT
+#
+# Only the FIRST pins the rejection wording, which is what the exemption
+# exists to credit. The second and third assert the wording is NOT there,
+# so they pin nothing of the kind and must NOT exempt an absorbing site.
+# #6510 is the `!(...)` spelling of that hole; the `== npos` spelling is
+# the same hole in its plain form and is closed by the same rule.
+#
+# The comparison is read from the text AFTER the call's closing paren, so a
+# `!=` INSIDE the needle literal cannot be mistaken for the comparison, and
+# the `!(` negation is read from the enclosing parenthesised span.
+#
+# THE DIRECTION IS THE SAFE ONE FOR A VIOLATION COUNTER: a spelling this
+# code cannot read (the result handed to a helper, `>= 0`, a bare
+# truthiness test) is treated as ABSENCE, so the site is counted. A site
+# that is wrongly counted is a ratchet complaint to be answered; a site
+# that is wrongly exempted is a violation the ratchet stops reporting.
+
+def _paren_spans(body):
+    """[(open_idx, close_idx, negated)] for every '(' in `body`.
+
+    `negated` is True when the '(' is directly preceded by '!' (modulo
+    whitespace), i.e. the expression inside it is negated. String literals
+    are skipped, so a '(' inside a needle cannot create a span. Character
+    literals are NOT skipped, exactly as in car._balanced_paren (which this
+    mirrors) - a '(' inside a character literal is vanishingly rare in the
+    helper bodies this classifier reads.
+    """
+    spans = []
+    stack = []
+    i, n = 0, len(body)
+    in_str = False
+    while i < n:
+        c = body[i]
+        if in_str:
+            if c == '\\':
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            i += 1
+            continue
+        if c == '(':
+            j = i - 1
+            while j >= 0 and body[j] in ' \t\n\r':
+                j -= 1
+            stack.append((i, j >= 0 and body[j] == '!'))
+        elif c == ')':
+            if stack:
+                o, neg = stack.pop()
+                spans.append((o, i, neg))
+        i += 1
+    # An unbalanced '(' runs to the end of the body, as in car._balanced_paren.
+    for o, neg in stack:
+        spans.append((o, n, neg))
+    return spans
+
+
+def _message_find_calls(body):
+    """[(argument, tail_after_the_call, call_open_idx, negated)] for every
+    `.message`-derived `.find(...)` call in `body`.
+
+    The name set (the literal `message` plus the local aliases car's
+    ALIAS_DECL recognises), the call regex and the paren walk are car's
+    (car._message_find_call_args / car._balanced_paren), so the argument
+    text is byte-identical to car's; the self-test below asserts that
+    equivalence mechanically, because a forked copy of the predicate is
+    exactly the drift the "import, don't fork" rule exists to prevent.
+
+    `tail_after_the_call` is the text after the call's closing paren: only
+    the tail can say whether the body then asks `!= npos` or `== npos`.
+    `negated` is True when the call sits inside a `!( ... )` span.
+    """
+    names = {'message'} | {a.group(1) for a in car.ALIAS_DECL.finditer(body)}
+    call_start = re.compile(
+        r'\b(?:' + '|'.join(re.escape(n) for n in names) + r')\s*\.\s*find\s*\(')
+    spans = _paren_spans(body)
+    out = []
+    for m in call_start.finditer(body):
+        inner = car._balanced_paren(body, m.end() - 1)
+        close = m.end() + len(inner)          # index of the matching ')'
+        open_idx = m.end() - 1                 # index of the find's '('
+        # The ENCLOSING paren is the innermost span that contains the whole
+        # call. Its `negated` flag is the `!(` answer.
+        enclosing = sorted((c - o, neg) for o, c, neg in spans
+                           if o < open_idx and c > close)
+        negated = enclosing[0][1] if enclosing else False
+        out.append((inner.strip(), body[close + 1:close + 61], open_idx, negated))
+    return out
+
+
+def _comparison_is_presence(tail):
+    """True / False / None for the comparison that follows a `.find(...)`.
+
+    True  - `!=` (the substring IS present): a positive check.
+    False - `==` (the substring is ABSENT): an absence check.
+    None  - a spelling this code cannot read; the caller treats it as
+            ABSENCE, the safe direction for a violation counter.
+    """
+    t = tail.lstrip()
+    if t.startswith('!='):
+        return True
+    if t.startswith('=='):
+        return False
+    return None
+
+
+def _body_pins_rejection_text(body):
+    """True iff `body` reads `.message` through a `.find(...)` whose argument
+    is NOT the SKIP literal and whose result is compared in the POSITIVE
+    sense.
+
+    This is the exemption the ratchet grants, decided with the POLARITY the
+    argument alone cannot supply (#6510). The SKIP literal is excluded here
+    because the bail-out marker is not rejection text: a helper that tests
+    only for the marker is SKIP-only by construction and is counted as
+    absorbing (shape (a)) whether or not it compares it positively.
+    """
+    for arg, tail, _open, negated in _message_find_calls(body):
+        if arg == car.SKIP_LITERAL:
+            continue
+        if _comparison_is_presence(tail) and not negated:
+            return True
+    return False
+
+
+def _absorbing_sites_in_body(body, text, text_helpers, bound_vars,
+                             helper_bodies=None):
     """-> number of absorbing sites in one BEZEL_TEST body.
 
     A site is absorbing when a variable bound from one of the checked calls
@@ -154,13 +308,26 @@ def _absorbing_sites_in_body(body, text, text_helpers, bound_vars):
     # reads .message, MINUS the protective set returned by
     # _text_checking_helpers. The remainder is the SKIP-only set that the
     # #3733 spec calls "absorbing".
+    #
+    # #6510: the protective set is NARROWED. car._text_checking_helpers
+    # classifies a helper by its ARGUMENT (a `.find(...)` whose argument is
+    # not the SKIP literal) and cannot see the COMPARISON, so it grants the
+    # exemption to a helper that asserts the needle is ABSENT
+    # (`find(X) == npos`, or `!(find(X) != npos)`) - which pins no rejection
+    # text and therefore pins nothing the exemption is for. A helper that
+    # does not POSITIVELY pin the rejection text is therefore SKIP-only for
+    # the purposes of this ratchet, and the site it guards is counted.
     skip_only_helpers = set()
+    if helper_bodies is None:
+        helper_bodies = car._helper_bodies(text)
     for m in car.HELPER.finditer(text):
         name = m.group(1)
         params = m.group(2)
         if 'JitResult' not in params:
             continue
-        if name in text_helpers:
+        if name in text_helpers and any(
+                _body_pins_rejection_text(b)
+                for b in helper_bodies.get(name, [])):
             continue
         # Helper takes JitResult and is NOT classified as protective → it
         # tests ONLY the SKIP literal. Count it.
@@ -191,6 +358,7 @@ def scan_file(path, text):
     if 'BEZEL_TEST' not in text:
         return []
     text_helpers = car._text_checking_helpers(text)
+    helper_bodies = car._helper_bodies(text)
     marks = [(m.start(), f'{m.group(1)}.{m.group(2)}', m.end())
              for m in car.BEZEL_TEST.finditer(text)]
     out = []
@@ -200,7 +368,8 @@ def scan_file(path, text):
         bound_vars = {m.group(1) for m in BIND.finditer(body)}
         if not bound_vars:
             continue
-        n = _absorbing_sites_in_body(body, text, text_helpers, bound_vars)
+        n = _absorbing_sites_in_body(body, text, text_helpers, bound_vars,
+                                     helper_bodies)
         if n:
             out.append((tname, n))
     return out
@@ -882,6 +1051,124 @@ def self_test():
             not good and any('absorbing_sites ROSE' in m for m in msgs))
         chk('the same rise is ALSO reported as a checked_calls rise',
             any('checked_calls ROSE' in m for m in msgs))
+
+        # ── #6510: the POLARITY of the substring check that grants the
+        # exemption. Its own tree, so the counts above stay untouched.
+        #
+        # The exemption is "a positive-substring check on the rejection text
+        # runs in the body". The three fixtures below differ in EXACTLY ONE
+        # respect - the COMPARISON that follows the real needle's `.find(...)`
+        # - so the pair is falsifiable: a detector that ignores the polarity
+        # cannot tell G from I, and a detector that ignores the needle
+        # cannot tell G from A.
+        pol = root / 'polarity_fixture'
+        _guard = ('namespace { bool wasSkipped(const JitResult& r) {\n'
+                  '  if (r.ran) return false;\n'
+                  '  for (const auto& d : r.diagnostics.diagnostics())\n'
+                  '    if (d.message.find("SKIP") != std::string::npos) '
+                  'return true;\n'
+                  '  %s\n'
+                  '  return false;\n'
+                  '} }\n'
+                  'BEZEL_TEST(codegen_pol, guarded) {\n'
+                  '  auto r = runAotChecked("module M;");\n'
+                  '  if (wasSkipped(r)) return;\n'
+                  '  BEZEL_EXPECT_FALSE(r.ran);\n'
+                  '}\n')
+        # I: the needle IS present (`!= npos`) - a positive check on the
+        # rejection text. The exemption applies: NOT an absorbing site.
+        _mk(pol, 'tests/codegen/i_test.cpp',
+            _guard % 'if (d.message.find("IR verification failed") '
+                     '!= std::string::npos) return false;')
+        # G: the same needle, negated (`!(... != npos)`) - an ABSENCE
+        # assertion. It pins no rejection text, so it must NOT exempt the
+        # site: the row IS counted. This is #6510's shape 1.
+        _mk(pol, 'tests/codegen/g_test.cpp',
+            _guard % 'if (!(d.message.find("IR verification failed") '
+                     '!= std::string::npos)) return false;')
+        # H: the same needle with `== npos` - the same absence assertion in
+        # its plain form. Also counted.
+        _mk(pol, 'tests/codegen/h_test.cpp',
+            _guard % 'if (d.message.find("IR verification failed") '
+                     '== std::string::npos) return false;')
+        # A: no real needle at all - the SKIP-only helper. Counted, as
+        # before (shape (a)).
+        _mk(pol, 'tests/codegen/a_test.cpp',
+            _guard % '')
+        pchk, psup, pabs, pper = measure(pol)
+        chk('a POSITIVE real-needle check keeps the exemption '
+            '(I is not absorbing)',
+            'tests/codegen/i_test.cpp' not in pper)
+        chk('a NEGATED positive check is an absence assertion and is COUNTED '
+            '(G is absorbing, #6510 shape 1)',
+            'tests/codegen/g_test.cpp' in pper)
+        chk('an `== npos` check is an absence assertion and is COUNTED '
+            '(H is absorbing)',
+            'tests/codegen/h_test.cpp' in pper)
+        chk('the SKIP-only helper is still COUNTED (A is absorbing)',
+            'tests/codegen/a_test.cpp' in pper)
+        chk('the polarity fixture counts exactly the three absorbing files',
+            pabs == 3 and set(pper) == {'tests/codegen/g_test.cpp',
+                                         'tests/codegen/h_test.cpp',
+                                         'tests/codegen/a_test.cpp'})
+        # The G/I pair differs in the polarity ALONE: same file, same
+        # needle, same guard, same assertion - only the comparison differs.
+        gtext = (pol / 'tests/codegen/g_test.cpp').read_text()
+        itext = (pol / 'tests/codegen/i_test.cpp').read_text()
+
+        def _unnegate(t):
+            """Remove the first `!( ... )` wrapper and its matching ')'."""
+            i = t.find('!(')
+            if i < 0:
+                return t
+            depth = 0
+            for j in range(i + 1, len(t)):
+                if t[j] == '(':
+                    depth += 1
+                elif t[j] == ')':
+                    depth -= 1
+                    if depth == 0:
+                        return t[:i] + t[i + 2:j] + t[j + 1:]
+            return t
+
+        chk('the G/I fixture pair differs in EXACTLY ONE respect (the `!(` '
+            'negation and its matching close paren)',
+            _unnegate(gtext) == itext)
+        # The mirror of car's argument extraction is byte-identical, so the
+        # forked copy of the PREDICATE cannot drift from car.
+        sample = ('for (const auto& d : r.diagnostics.diagnostics())\n'
+                  '  if (d.message.find("SKIP") != std::string::npos) '
+                  'return true;\n'
+                  '  if (d.message.find("x") != std::string::npos) '
+                  'return false;\n')
+        chk("the argument text is byte-identical to car's own extraction",
+            [a for a, _t, _o, _n in _message_find_calls(sample)]
+            == car._message_find_call_args(sample))
+        # The three polarity verdicts, read directly off the classifier.
+        chk('the classifier reads `!= npos` as a presence check',
+            _comparison_is_presence(' != std::string::npos) return false;')
+            is True)
+        chk('the classifier reads `== npos` as an absence check',
+            _comparison_is_presence(' == std::string::npos) return false;')
+            is False)
+        chk('the classifier reads an unreadable spelling as ABSENCE '
+            '(the safe direction for a violation counter)',
+            _comparison_is_presence(' >= 0) return false;') is None)
+        chk('a body whose only real needle is negated pins NO rejection text',
+            not _body_pins_rejection_text(
+                'for (const auto& d : r.diagnostics.diagnostics())\n'
+                '  if (!(d.message.find("IR verification failed") '
+                '!= std::string::npos)) return false;\n'))
+        chk('a body whose real needle is present DOES pin rejection text',
+            _body_pins_rejection_text(
+                'for (const auto& d : r.diagnostics.diagnostics())\n'
+                '  if (d.message.find("IR verification failed") '
+                '!= std::string::npos) return false;\n'))
+        chk('a body that reads only the SKIP marker pins NO rejection text',
+            not _body_pins_rejection_text(
+                'for (const auto& d : r.diagnostics.diagnostics())\n'
+                '  if (d.message.find("SKIP") != std::string::npos) '
+                'return true;\n'))
 
     print('check_toolchain_skip_surface --self-test: ' +
           ('PASS' if ok else 'FAIL'))
