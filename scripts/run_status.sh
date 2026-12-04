@@ -50,6 +50,10 @@
 #              scripts/live_lanes.py (Claude Code subagents of live sessions +
 #              `opencode run` processes) and the ledger is shown beside it;
 #              FLAG with an ACTION when they disagree (PHANTOM / UNRECORDED).
+#              FLAG with an ACTION when the measurement could not be COMPLETED
+#              at all (scripts/live_lanes.py exits 70: the process table, or
+#              the claims ledger, could not be read) — a pool that was never
+#              reconciled is not a pool that is fine.
 #              Omit the measurement with BEZEL_STATUS_SKIP=agents.
 #   stale      dry-run count of stale dev processes/waiters (scripts/reap_stale.sh).
 #              INFO, never FLAG and never an ACTION line: a non-zero count is
@@ -308,9 +312,16 @@ probe_pool() {
   # because live rows under old (lane, issue) keys are never superseded. So
   # the count that decides a refill is live_lanes.py's, and the ledger count
   # is shown beside it; a disagreement is its own ACTION (fix the ledger).
-  local meas="" mrc=0 mlive=""
+  local meas="" mrc=0 mlive="" lerr="" both=""
   if want agents; then
-    meas="$(python3 "$HERE/live_lanes.py" --claims "$CLAIMS" --summary 2>/dev/null)"; mrc=$?
+    # ONE run, BOTH streams. The summary line is this tool's machine channel
+    # and its stderr says WHY a measurement could not be completed, so both
+    # are captured and split on the summary's own shape: the row stays
+    # byte-identical when the measurement succeeds, and a FAILED run can say
+    # what failed instead of going quiet (#10310).
+    both="$(python3 "$HERE/live_lanes.py" --claims "$CLAIMS" --summary 2>&1)"; mrc=$?
+    meas="$(printf '%s\n' "$both" | sed -n '/^measured [0-9][0-9]* live/p' | head -n 1)"
+    lerr="$(printf '%s\n' "$both" | sed -n '/^measured [0-9][0-9]* live/d;p' | tail -n 1)"
     mlive="$(printf '%s' "$meas" | sed -n 's/^measured \([0-9]*\) live.*/\1/p')"
   fi
   if [ -n "$mlive" ]; then
@@ -320,6 +331,43 @@ probe_pool() {
       st=FLAG
       ACTIONS+=("pool: the ledger disagrees with the measured agents — scripts/live_lanes.py --claims $CLAIMS lists each PHANTOM / UNRECORDED row to close or record")
     fi
+  fi
+  # A MEASUREMENT THAT COULD NOT BE COMPLETED (#10310). scripts/live_lanes.py
+  # exits 3 when the ledger and the measurement DISAGREE -- a verdict on two
+  # things that were BOTH read -- and 70 when it could not complete the
+  # measurement at all (the process table, or the claims ledger, could not be
+  # read). Only the first is a verdict. The second means the pool was NEVER
+  # reconciled, so the row must not read OK: a missing figure is not a zero,
+  # and it is not agreement either (the staging row's rule, #10287). The
+  # count above is then the ledger's CLAIM (or a measurement that was never
+  # compared with the ledger), never a reconciled pool.
+  if [ "$mrc" -ne 0 ] && [ "$mrc" -ne 3 ]; then
+    local why="" rest="" lead note
+    # WHY: the summary's trailing clause names the failed read (a ledger that
+    # could not be read puts `ledger UNREADABLE: <path> (<reason>)` there);
+    # the tool's stderr names it too. Prefer the concise clause.
+    if [ -n "$mlive" ]; then
+      rest="${meas#*\) }"
+      [ "$rest" = "$meas" ] && rest=""
+      rest="${rest#| }"
+    fi
+    if [ -n "$rest" ]; then why="$rest"
+    elif [ -n "$lerr" ]; then why="$lerr"
+    else why="no reason reported"
+    fi
+    if [ -n "$mlive" ]; then
+      lead="the pool was NOT reconciled"
+      note="the measured agents are real, but the claims ledger was NEVER COMPARED with them"
+      detail="$detail | NOT RECONCILED (live_lanes.py exited $mrc)"
+    else
+      lead="the pool could NOT be measured"
+      note="the count above is the ledger's CLAIM only, never compared to a measurement"
+      detail="$detail | NOT MEASURED (live_lanes.py exited $mrc: $why)"
+    fi
+    st=FLAG
+    ACTIONS+=("pool: $lead — scripts/live_lanes.py exited $mrc ($why): $note — fix the measurement and re-check the pool")
+    row pool "$st" "$detail"
+    return 0
   fi
   if [ "$GATE_RUNNING" -eq 1 ]; then
     row pool OK "$detail — a gate is running, and the pool is zero by rule"
