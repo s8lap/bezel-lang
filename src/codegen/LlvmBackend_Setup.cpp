@@ -39062,15 +39062,17 @@ struct StringEscapeWalker {
     // enclosing body.
     //
     // WHY IT MATTERS (§28.11's shared-reference row, §28.9). The value slot
-    // holds a reference of its OWN ("the collection co-owns a reference of its
-    // own and the source holder keeps its own +1"), and the COPY the
-    // dictionary hands OUT takes NO reference of its own (issue #9203). So a
-    // copy that outlives the slot dangles the moment the slot's reference is
-    // given back — and it is the SOURCE local's scope-end release (the fix's
-    // subject) that makes the string die with the slot. The value-store arm
-    // therefore arms the source's release only where the slot's contents
-    // cannot be read out; where they can, the conservative escape stands (the
-    // leak), which is the direction that never dangles.
+    // holds a reference of its OWN — §28.11's element slot policy makes a
+    // runtime-managed reference in a borrowing collection's slot a SHARED
+    // reference, and the store "stores the reference", so the collection
+    // co-owns a reference of its own and the source holder keeps its own +1.
+    // The COPY the dictionary hands OUT takes NO reference of its own (issue
+    // #9203). So a copy that outlives the slot dangles the moment the slot's
+    // reference is given back — and it is the SOURCE local's scope-end
+    // release (the fix's subject) that makes the string die with the slot.
+    // The value-store arm therefore arms the source's release only where the
+    // slot's contents cannot be read out; where they can, the conservative
+    // escape stands (the leak), which is the direction that never dangles.
     bool dictSlotReadOutMode = false;
     bool dictSlotReadOut = false;
     // the ASSIGNMENT-TARGET visit in progress: an indexer-SET on the tracked
@@ -39167,10 +39169,10 @@ struct StringEscapeWalker {
     // BORROW-SAFETY gate — the second half of the store's ownership argument.
     //
     // THE STORE (the fix's subject). The dictionary's value slot takes a
-    // reference of its OWN (§28.11's shared-reference row: "the collection
-    // co-owns a reference of its own and the source holder keeps its own
-    // +1"), so the source local keeps its own +1 and releases it at its scope
-    // end. That is the leak fix.
+    // reference of its OWN (§28.11's shared-reference row: the store "stores
+    // the reference", so the collection co-owns a reference of its own and
+    // the source holder keeps its own +1), so the source local keeps its own
+    // +1 and releases it at its scope end. That is the leak fix.
     //
     // THE READ SIDE (this gate). The COPY the dictionary hands OUT takes NO
     // reference of its own (issue #9203): it borrows the slot's reference. So
@@ -40022,12 +40024,13 @@ struct StringEscapeWalker {
         // the slot's (the leak this arm closes).
         //
         // THE MODEL is #8278's, unchanged: the borrowing family's value slot
-        // is a SHARED-reference slot (§28.11's element slot policy — "the
-        // collection co-owns a reference of its own and the source holder
-        // keeps its own +1"), so a store into it is a CALL-BOUNDED BORROW of
-        // the SOURCE's reference, not an escape of it. #8278 established that
-        // for a `string` value's INDEXER-SET; this arm is the RECORD-value
-        // twin of it, for the CALL form (`Add` / `TryAdd`).
+        // is a SHARED-reference slot (§28.11's element slot policy: the store
+        // "stores the reference", so the collection co-owns a reference of
+        // its own and the source holder keeps its own +1), so a store into it
+        // is a CALL-BOUNDED BORROW of the SOURCE's reference, not an escape
+        // of it. #8278 established that for a `string` value's INDEXER-SET;
+        // this arm is the RECORD-value twin of it, for the CALL form (`Add` /
+        // `TryAdd`).
         //
         // GATED ON: the record walk only (`recordFieldReleaseMode` — the
         // record-call-result eligibility pass, the walk whose scope-end
@@ -43421,12 +43424,13 @@ struct StringEscapeWalker {
                 // COLLECTION takes a reference of its OWN and the SOURCE
                 // local's own +1 stays in its slot. That is §28.11's
                 // shared-reference row for the runtime-managed-reference
-                // element category: "the collection co-owns a reference of its
-                // own and the source holder keeps its own +1" — the store
-                // TAKES a reference of its own and the source keeps its own,
-                // releasing it at its scope end. It is #429's rule for the
-                // overwrite ("transfer a +1 producer, retain anything else")
-                // and #8278's fact for the dictionary's string value slot.
+                // element category: its store "stores the reference", so the
+                // collection co-owns a reference of its own and the source
+                // holder keeps its own +1 — the store TAKES a reference of its
+                // own and the source keeps its own, releasing it at its scope
+                // end. It is #429's rule for the overwrite ("transfer a +1
+                // producer, retain anything else") and #8278's fact for the
+                // dictionary's string value slot.
                 //
                 // WHY THE WALKER MUST KNOW. Read as a plain ESCAPE — which is
                 // what this arm did before the fix — the source local lost
@@ -43705,13 +43709,14 @@ struct StringEscapeWalker {
             // for a source that is not a provably-fresh construction, i.e. for
             // a LOCAL — so the value slot holds a reference of its OWN and the
             // SOURCE local's own +1 stays in its slot. That is #8278's fact
-            // for a `string` value ("the collection co-owns a reference of its
-            // own and the source holder keeps its own +1", §28.11's
-            // shared-reference row) and §28.11's rule for the borrowing
-            // family. Read as a plain ESCAPE — which is what this arm did
-            // before the fix — the source local lost its scope-end release and
-            // its +1 was orphaned (7290 B / 400 allocations over 200
-            // iterations: the issue's own measurement for the `d[k] := a` twin).
+            // for a `string` value (§28.11's shared-reference row: the store
+            // "stores the reference", so the collection co-owns a reference of
+            // its own and the source holder keeps its own +1) and §28.11's
+            // rule for the borrowing family. Read as a plain ESCAPE — which
+            // is what this arm did before the fix — the source local lost its
+            // scope-end release and its +1 was orphaned (7290 B / 400
+            // allocations over 200 iterations: the issue's own measurement for
+            // the `d[k] := a` twin).
             //
             // THE GATES. A built-in BORROWING dictionary only (the
             // `OwningDictionary` TRANSFERS the value — it nulls the source
