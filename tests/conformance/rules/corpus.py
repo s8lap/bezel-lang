@@ -111,6 +111,90 @@ def note_tokens(notes):
     return [t.strip() for t in (notes or "").split(";") if t.strip()]
 
 
+# The corpus's `notes:` fields carry CROSS-REFERENCES to other cases: a note
+# names the accepting twin of a reject case, the reject control it was
+# harvested beside, the sibling one shape over. A note that points the next
+# reader at the WRONG row is a defect no reader can see — #10305 is the
+# instance: a harvest's note named a REJECT case as "the accepting twin", and
+# `lint` reported 0 problems over 11091 cases.
+#
+# The check is deliberately MECHANICAL, because a note is prose and prose has
+# many shapes. Only a reference the linter can resolve is checked:
+#
+#     "accepting twin" + <role word> + <case id>
+#
+# The role word fixes the role the note gives the named case:
+#
+#   "accepting twin IS <id>"   the named case is the ACCEPTING one, so its
+#                              expected verdict must be accept-family
+#                              (accept / quiet / run);
+#   "accepting twin OF <id>"   the named case is the one BEING twinned, so
+#                              its expected verdict must be reject-family
+#                              (reject / warn);
+#   "accepting twin: <id>"     a LABEL form — the named case is the accepting
+#   "accepting twin <id>"      one (accept-family).
+#
+# Everything else is left alone, deliberately:
+#
+#   * PROSE — "the accepting twin is the next case (the same declaration with
+#     a non-null initializer)" names no case, so there is nothing to resolve;
+#   * an id that does NOT resolve — notes legitimately name a review probe or
+#     a draft id (12 such references on this corpus), and a note that points
+#     at a case this corpus does not have is not a wrong-row reference;
+#   * a case id that merely appears in the note — a sibling, a control, a
+#     case the note compares against. Only an id ATTACHED to the phrase
+#     carries a role.
+#
+# The verdict is the case's OWN `expect:` — the verdict the SPEC requires,
+# never the compiler's current behaviour. A case whose expected verdict is
+# `accept` and which the compiler still rejects (a recorded divergence) is
+# still the accepting twin, and is never flagged.
+#
+# The harvest brief's eighth per-case check is the discipline this enforces:
+# "Confirm the diagnostic fires at the single intended site, and that the
+# accepting twin COMPILES" (docs/ops/templates/harvest-brief.md, point 8).
+TWIN_PHRASE_RE = re.compile(r"accepting\s+twin\b", re.IGNORECASE)
+# The role word, with the punctuation and determiner a note may put between
+# the phrase and the id. The determiner alternatives are longest-first, so
+# "an" is not read as "a".
+TWIN_ROLE_RE = re.compile(
+    r"\s*[:\u2013\u2014-]?\s*(is|of)\b\s*(?:the|this|these|those|its|an|a)?\s*",
+    re.IGNORECASE)
+# The label/bare form: no role word, the id straight after the phrase.
+TWIN_LABEL_RE = re.compile(
+    r"\s*[:\u2013\u2014-]?\s*(?:the|this|these|those|its|an|a)?\s*",
+    re.IGNORECASE)
+# A corpus case id, in the corpus's own grammar: s|l<section>_<subsection>_<NNNN>.
+TWIN_ID_RE = re.compile(r"\b[sl]\d+(?:_\d+)*_\d{4}\b")
+
+ACCEPT_FAMILY = ("accept", "quiet", "run")
+REJECT_FAMILY = ("reject", "warn")
+
+
+def twin_references(notes):
+    """Every 'accepting twin' cross-reference in `notes` that the linter can
+    resolve mechanically, as (role, case-id): role is 'accept' when the phrase
+    NAMES the accepting case and 'reject' when it names the case the
+    accepting twin is taken OF."""
+    for m in TWIN_PHRASE_RE.finditer(notes or ""):
+        tail = notes[m.end():]
+        rm = TWIN_ROLE_RE.match(tail)
+        if rm:
+            im = TWIN_ID_RE.match(tail, rm.end())
+            if im:
+                yield ("accept" if rm.group(1).lower() == "is" else "reject",
+                       im.group(0))
+            # A role word with no id after it is PROSE ("the accepting twin is
+            # the next case"): there is nothing to resolve, and the label form
+            # below must not pick up an id from further down the sentence.
+            continue
+        lm = TWIN_LABEL_RE.match(tail)
+        if lm:
+            im = TWIN_ID_RE.match(tail, lm.end())
+            if im:
+                yield "accept", im.group(0)
+
+
 def section_of_case_id(case_id):
     """`s28_3_0010` -> ('spec', '28.3'); `l4_9_0003` -> ('stdlib', '4.9').
     A section with no subsections takes the short form: `s34_0003` -> '34'."""
@@ -351,11 +435,47 @@ def end_label_problems(case_id, body):
     return out
 
 
+def notes_cross_reference_problems(rows, notes_by_case):
+    """A note's cross-reference must name a case that HAS the role the note
+    gives it: a note that calls a case the accepting twin must name a case
+    that admits, and a note that calls a case the one an accepting twin is
+    taken OF must name a case that rejects.
+
+    Returns a list of problem strings — empty when every resolvable reference
+    has the role the note gives it. See `twin_references` for the shapes this
+    resolves and the shapes it deliberately leaves alone."""
+    expect_of = {row["case-id"]: row["expect"] for row in rows}
+    problems = []
+    for row in rows:
+        case_id = row["case-id"]
+        notes = notes_by_case.get(case_id, "")
+        for role, ref in twin_references(notes):
+            target = expect_of.get(ref)
+            if target is None:
+                # A review probe or a draft id — not a case this corpus has,
+                # so there is no verdict to contradict.
+                continue
+            if role == "accept":
+                if target not in ACCEPT_FAMILY:
+                    problems.append(
+                        "{}: notes name {} as the accepting twin, but that case is "
+                        "a {} — an accepting twin admits (accept/quiet/run)"
+                        .format(case_id, ref, target))
+            else:
+                if target not in REJECT_FAMILY:
+                    problems.append(
+                        "{}: notes name {} as the case the accepting twin is taken "
+                        "of, but that case is a {} — the case an accepting twin is "
+                        "taken of rejects (reject/warn)".format(case_id, ref, target))
+    return problems
+
+
 def load_cases(cases_dir):
     """Read every case. Returns (rows, problems); rows are dicts in manifest
     column order, sorted by case id."""
     rows = []
     problems = []
+    notes_by_case = {}
     if not os.path.isdir(cases_dir):
         return rows, ["cases directory not found: " + cases_dir]
     titles = {}
@@ -411,7 +531,12 @@ def load_cases(cases_dir):
             "flags": fields.get("flags", ""),
             "warns": fields.get("warns", ""),
         })
+        notes_by_case[fields["case"]] = fields.get("notes", "")
     rows.sort(key=lambda r: _sort_key(r["case-id"]))
+    # The cross-reference pass runs LAST: it resolves a note's reference
+    # against the corpus's own recorded verdicts, so every case must be read
+    # first.
+    problems.extend(notes_cross_reference_problems(rows, notes_by_case))
     return rows, problems
 
 

@@ -215,6 +215,154 @@ class TestLint(unittest.TestCase):
             self.assertTrue(any("title duplicates" in p for p in problems))
 
 
+class TestNotesCrossReference(unittest.TestCase):
+    """The lint's CROSS-REFERENCE check. A note that names a case must name
+    one that HAS the role the note gives it: the accepting twin admits, and
+    the case an accepting twin is taken of rejects.
+
+    #10305: a harvest's note named a REJECT case as "the accepting twin", and
+    `corpus.py lint` reported 0 problems over 11091 cases — nothing checked a
+    note's cross-references at all. The verdict the check compares against is
+    the case's OWN `expect:`, the verdict the spec requires, never the
+    compiler's current behaviour."""
+
+    ACCEPTING = """//! case: s28_5_0010
+//! doc: spec
+//! section: 28.5
+//! title: an accepting case the notes may name
+//! rule: Owned fields are restricted to class- or interface-typed fields.
+//! expect: accept
+module Conf;
+
+public class C
+end C;
+"""
+
+    REJECTING = """//! case: s28_5_0011
+//! doc: spec
+//! section: 28.5
+//! title: a rejecting case the notes may name
+//! rule: On `string`, `owned` is a compile error.
+//! expect: reject
+//! diagnostic: owned
+module Conf;
+
+public class Holder
+  private owned _n: string := "x";
+end Holder;
+"""
+
+    # An `expect: accept` case whose PROGRAM the compiler still rejects — a
+    # recorded divergence (a class-1 or class-3 counterpart). The corpus's
+    # verdict is still `accept`, so a note may name it the accepting twin.
+    DIVERGENT = """//! case: s28_5_0013
+//! doc: spec
+//! section: 28.5
+//! title: an accepting case the compiler still rejects
+//! rule: Owned fields are restricted to class- or interface-typed fields.
+//! expect: accept
+module Conf;
+
+public class Holder
+  private owned _n: string := "x";
+end Holder;
+"""
+
+    def noted(self, template, case_id, title, notes):
+        """`template` with its id, its title and a `notes:` field replaced."""
+        out = []
+        for line in template.split("\n"):
+            if line.startswith("//! case: "):
+                out.append("//! case: " + case_id)
+            elif line.startswith("//! title: "):
+                out.append("//! title: " + title)
+            elif line.startswith("module "):
+                out.append("//! notes: " + notes)
+                out.append(line)
+            else:
+                out.append(line)
+        return "\n".join(out)
+
+    def lint(self, sources):
+        """The lint problems of a synthetic corpus."""
+        with tempfile.TemporaryDirectory() as base:
+            write_corpus(base, sources)
+            _rows, problems = corpus.load_cases(os.path.join(base, "cases"))
+            return problems
+
+    def twin_note(self, notes, expect="reject", case_id="s28_5_0012"):
+        """A case carrying `notes:`, plus the two cases the note may name."""
+        template = self.REJECTING if expect == "reject" else self.ACCEPTING
+        return [self.ACCEPTING, self.REJECTING,
+                self.noted(template, case_id, "the case carrying the note", notes)]
+
+    def test_a_note_naming_a_reject_as_the_accepting_twin_is_flagged(self):
+        problems = self.lint(self.twin_note(
+            "The accepting twin is s28_5_0011 (the same field with a class type)."))
+        self.assertTrue(any("s28_5_0012" in p and "s28_5_0011" in p
+                            and "accepting twin" in p for p in problems), problems)
+
+    def test_a_note_naming_an_accept_as_the_case_the_twin_is_taken_of_is_flagged(self):
+        problems = self.lint(self.twin_note(
+            "The accepting twin of s28_5_0010 is this case.",
+            expect="accept", case_id="s28_5_0014"))
+        self.assertTrue(any("s28_5_0014" in p and "s28_5_0010" in p
+                            and "taken of" in p for p in problems), problems)
+
+    def test_the_label_form_naming_a_reject_is_flagged(self):
+        for phrase in ("Accepting twin: s28_5_0011 (the same field).",
+                       "Accepting twin s28_5_0011 (the same field)."):
+            problems = self.lint(self.twin_note(phrase))
+            self.assertTrue(any("s28_5_0011" in p and "accepting twin" in p
+                                for p in problems), (phrase, problems))
+
+    def test_a_reject_control_named_as_the_case_the_twin_is_taken_of_is_not_flagged(self):
+        # The legitimate shape: an accepting case's note names the REJECT it
+        # is the accepting twin of.
+        problems = self.lint(self.twin_note(
+            "The accepting twin of s28_5_0011: the same field with a class type.",
+            expect="accept", case_id="s28_5_0014"))
+        self.assertEqual(problems, [])
+
+    def test_an_accepting_twin_named_as_such_is_not_flagged(self):
+        problems = self.lint(self.twin_note(
+            "The accepting twin is s28_5_0010 (the same field with a class type)."))
+        self.assertEqual(problems, [])
+
+    def test_a_sibling_mentioned_in_passing_is_not_flagged(self):
+        problems = self.lint(self.twin_note(
+            "Harvested beside s28_5_0011, which rejects the same field."))
+        self.assertEqual(problems, [])
+
+    def test_prose_with_no_case_id_is_not_flagged(self):
+        problems = self.lint(self.twin_note(
+            "The accepting twin is the next case (the same declaration with a "
+            "non-null initializer)."))
+        self.assertEqual(problems, [])
+
+    def test_a_reference_to_a_case_the_corpus_does_not_have_is_not_flagged(self):
+        # Notes legitimately name a review probe or a draft id.
+        problems = self.lint(self.twin_note(
+            "The accepting twin is s28_5_0099 (a case this corpus does not have)."))
+        self.assertEqual(problems, [])
+
+    def test_a_counterpart_whose_verdict_is_a_recorded_divergence_is_still_a_twin(self):
+        # The twin's verdict is its own `expect:`, never the compiler's: a
+        # case the spec admits and the compiler still rejects is the
+        # accepting twin all the same.
+        noted = self.noted(self.REJECTING, "s28_5_0012",
+                           "the case carrying the note",
+                           "The accepting twin is s28_5_0013 (the same field with "
+                           "a class type).")
+        problems = self.lint([self.ACCEPTING, self.REJECTING, self.DIVERGENT, noted])
+        self.assertEqual(problems, [])
+
+    def test_the_whole_committed_corpus_has_no_wrong_cross_reference(self):
+        base = os.path.dirname(os.path.abspath(__file__))
+        rows, problems = corpus.load_cases(os.path.join(base, "cases"))
+        self.assertEqual([p for p in problems if "notes name" in p], [])
+
+
 WARN = """//! case: s28_3_0002
 //! doc: spec
 //! section: 28.3
