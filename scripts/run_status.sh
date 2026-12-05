@@ -39,7 +39,12 @@
 #              only, see scripts/pick_issues.sh). FLAG: banked >= --target, or
 #              the closure figure is UNKNOWN (the ledger's GitHub-closure
 #              analysis FAILED -- #10287: it used to print 0 there, and the row
-#              read `closable 0/100` with the status OK, a silent zero).
+#              read `closable 0/100` with the status OK, a silent zero), or
+#              some closable issue's state is UNKNOWN. The figure itself is
+#              the HONEST one (#10312): the issues that are OPEN NOW, which
+#              are the closures the push will really produce -- not the raw
+#              count of issues the range names, which includes the ones that
+#              are already closed and will not be closed again.
 #   lanes      active lane count from scripts/lane_status.sh, with the live
 #              per-lane build-process count and the box-wide heavy-process count.
 #   pool       live lanes of the firm pool, counted from the run's claims.tsv
@@ -255,6 +260,17 @@ probe_staging() {
   # subtraction, #7515), so calling it twice would double that network work
   # for the same two numbers.
   #
+  # THE HAUL FIGURE IS THE HONEST ONE (#10312). The ledger's raw
+  # "github-closable issues: N" counts every issue a commit in the range
+  # NAMES with a closing keyword -- including the ones that are ALREADY
+  # CLOSED, which the push will NOT close again. The ledger therefore asks
+  # the same question at a second cutoff, NOW, and prints the count of issues
+  # that are OPEN NOW (`github-closable issues open now (newly closable)`):
+  # those are exactly the closures the push will produce. MEASURED
+  # 2026-12-05: the raw figure was 269 while only 247 of those issues were
+  # open -- the row overstated the run's haul target by 22, and by one more
+  # for every closure that happened since the range's base commit.
+  #
   # A MISSING FIGURE IS NOT A ZERO (#10287). MEASURED 2026-12-05: when the
   # ledger's GitHub-closure analysis FAILED, the ledger printed 0 -- and this
   # row, which discards the ledger's stderr, then read `closable 0/100` with
@@ -262,14 +278,20 @@ probe_staging() {
   # run's haul target is measured against. The ledger now prints `unknown`
   # for that case, and a row that cannot measure the haul FLAGS.
   ledger_out="$(cd "$STAGING" && "$HERE/pick_ledger.sh" origin/main..HEAD 2>/dev/null)"
-  banked="$(printf '%s\n' "$ledger_out" | sed -n 's/^github-closable issues: \([0-9]*\).*/\1/p')"
+  banked="$(printf '%s\n' "$ledger_out" | sed -n 's/^github-closable issues open now (newly closable): \([0-9]*\).*/\1/p')"
+  unknown_states="$(printf '%s\n' "$ledger_out" | sed -n 's/^github-closable issues whose state is unknown: \([0-9]*\).*/\1/p')"
   fixes_named="$(printf '%s\n' "$ledger_out" | sed -n 's/^distinct fix issues: \([0-9]*\).*/\1/p')"
   if [ -z "$banked" ]; then
     banked="unknown"
     st=FLAG
-    ACTIONS+=("staging: the GitHub-closure figure is UNKNOWN — the ledger's analysis FAILED (scripts/pick_github_refs.py); the haul count is NOT zero")
+    ACTIONS+=("staging: the haul figure is UNKNOWN — the ledger's GitHub-closure analysis or its closed-state query FAILED (scripts/pick_github_refs.py); the haul count is NOT zero")
   fi
   [ -n "$fixes_named" ] || fixes_named="unknown"
+  [ -n "$unknown_states" ] || unknown_states=0
+  if [ "$unknown_states" -gt 0 ]; then
+    st=FLAG
+    ACTIONS+=("staging: $unknown_states closable issue(s) have an UNKNOWN state — the haul figure is a LOWER BOUND, not the push's real closures")
+  fi
   if [ "$banked" != unknown ] && [ "$banked" -ge "$TARGET" ]; then st=FLAG
     ACTIONS+=("staging: $banked issues GitHub would close (target $TARGET) — run scripts/pregate.sh, then gate")
   fi

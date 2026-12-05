@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from orch_tools_support import SCRIPTS, WANT, Repo, git_env, run
+from orch_tools_support import SCRIPTS, WANT, Repo, fake_gh_open, git_env, run, with_path
 
 
 def dead_pid():
@@ -42,8 +42,8 @@ class RunStatusTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def status(self, *args):
-        r = run("run_status.sh", *args, cwd=self.d, env=self.env)
+    def status(self, *args, env=None):
+        r = run("run_status.sh", *args, cwd=self.d, env=env or self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -96,16 +96,24 @@ class RunStatusTest(unittest.TestCase):
         # => The second commit therefore carries a REAL closing keyword for its
         # second issue, on its own line, and the row measures the
         # GitHub-closable set.
+        #
+        # THE FIGURE THE ROW READS IS THE HONEST ONE (#10312): the issues that
+        # are OPEN NOW, which are the closures the push will produce. So the
+        # states are canned -- a fake `gh` that reports every issue as open,
+        # and an `origin` remote for the ledger to ask about -- instead of the
+        # REAL state of a real issue on GitHub.
         repo = Repo(self.d / "repo", self.env)
+        repo.git("remote", "add", "origin", "https://github.com/s8lap/bezel-lang.git")
         repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
         repo.change("a", "fix #4200\n\n" + WANT)
         repo.change("b", "fix #4201\n\n" + WANT + "\nFixes #4202\n")
-        out = self.status("--staging", str(repo.root), "--target", "3")
+        env = with_path(self.env, fake_gh_open(self.d))
+        out = self.status("--staging", str(repo.root), "--target", "3", env=env)
         st = self.row(out, "staging")
         self.assertIn("FLAG", st)
         self.assertIn("+2 over origin/main | closable 3/3", st)
         self.assertIn("ACTION: staging: 3 issues GitHub would close", out)
-        self.assertIn(" OK ", self.row(self.status("--staging", str(repo.root)), "staging"))
+        self.assertIn(" OK ", self.row(self.status("--staging", str(repo.root), env=env), "staging"))
 
 
     def test_inactive_jobserver_is_info_without_an_action(self):

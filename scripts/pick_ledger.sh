@@ -63,11 +63,20 @@
 #     come from `gh api`; a question that cannot be answered is reported as
 #     unknown, never as closed). Set BEZEL_LEDGER_NO_CLOSED=1 (or pass
 #     --no-closed) to skip that step.
+#   * WOULD-CLOSE IS NOT NEWLY-CLOSED *NOW* EITHER (#10312). The base-date
+#     cutoff cannot see a closure that happened AFTER the base commit's date
+#     -- a hand-close, a merge -- so the figure still counts issues the push
+#     will not close. The ledger therefore asks the SAME question at a SECOND
+#     cutoff, NOW, and prints the count of issues that are OPEN NOW: those
+#     are exactly the closures the push will produce. "Now" is ONE explicit
+#     instant, captured once with `date -u` and printed in the output -- not
+#     an implicit "the current time" read at two different moments.
 #   * A FAILED ANALYSIS IS `unknown`, NEVER 0 (#10287). If the GitHub-closure
 #     analysis cannot run, the two figures below read `unknown` and a warning
 #     line says why. A zero there would be a SILENT ZERO -- "this range closes
 #     nothing" and "the tool that counts it broke" are different answers, and
-#     only the second one is a broken tool.
+#     only the second one is a broken tool. The same holds for the NOW
+#     figure: when the issue states could not be read, it reads `unknown`.
 # Read-only. Works from any worktree (notes live in the common git dir).
 set -uo pipefail
 
@@ -265,8 +274,24 @@ echo "github-closable issues: $gh_count"
 # state before this range's commits existed -- and the states come from
 # `gh api`. A state that cannot be read is reported as unknown and is NEVER
 # counted as closed.
+#
+# AND IT IS NOT NEWLY-CLOSED *NOW* EITHER (#10312). The base-date cutoff only
+# sees the closures that happened BEFORE the base commit's date. A closure
+# SINCE then -- a hand-close, a merge -- is invisible to it, so the figure
+# above OVERSTATES what the push will really close. The ledger therefore asks
+# the SAME question at a SECOND cutoff, NOW, and prints the count of issues
+# that are OPEN NOW: those are exactly the closures the push will produce.
+#
+# "NOW" IS ONE EXPLICIT INSTANT, NOT AN IMPLICIT ONE. The timestamp below is
+# captured ONCE, with `date -u`, at the moment the state query starts; it is
+# handed to the tool as `--now` and printed in the output. So the figure is
+# anchored to a stated instant instead of to whatever "the current time"
+# each step happened to see, and the reader can tell which instant the
+# number was measured at.
 closed_state="unknown"
 closed_why=""
+now_why=""
+now_iso=""
 base="${RANGE%%..*}"
 if [ "$NO_CLOSED" = 1 ]; then
   closed_why="skipped (--no-closed)"
@@ -281,22 +306,47 @@ else
   if [ -z "$base_date" ]; then
     closed_why="the range's base commit has no date"
   else
-    gh_states="$("$HERE/pick_github_refs.py" --closed-state --before "$base_date" \
-                  <<< "$(printf '%s\n' "${!GH[@]}" | sed 's/^#//' | sort -n)" 2>/dev/null)" \
-      || gh_states=""
-    if [ -z "$gh_states" ]; then
-      closed_why="gh could not be reached"
+    now_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
+    if [ -z "$now_iso" ]; then
+      closed_why="the current time could not be read"
     else
-      already=0; notclosed=0; unknown=0
-      while IFS=$'\t' read -r n st ca verdict; do
-        case "$verdict" in
-          already-closed) already=$((already + 1)) ;;
-          not-closed)     notclosed=$((notclosed + 1)) ;;
-          *)              unknown=$((unknown + 1)) ;;
-        esac
-      done <<< "$gh_states"
-      closed_state="known"
-      closed_why="$base_date"
+      gh_states="$("$HERE/pick_github_refs.py" --closed-state --before "$base_date" \
+                    --now "$now_iso" \
+                  <<< "$(printf '%s\n' "${!GH[@]}" | sed 's/^#//' | sort -n)" 2>/dev/null)" \
+        || gh_states=""
+      if [ -z "$gh_states" ]; then
+        closed_why="gh could not be reached"
+      else
+        already=0; notclosed=0; unknown=0; rows=0
+        closed_now=0; open_now=0; unknown_now=0
+        while IFS=$'\t' read -r n st ca verdict vnow; do
+          [ -n "${n:-}" ] || continue
+          rows=$((rows + 1))
+          case "$verdict" in
+            already-closed) already=$((already + 1)) ;;
+            not-closed)     notclosed=$((notclosed + 1)) ;;
+            *)              unknown=$((unknown + 1)) ;;
+          esac
+          # The NOW verdict: the same rule against the second cutoff. With
+          # no `--now` the tool prints "-", and then the base verdict is the
+          # best answer there is.
+          case "${vnow:-$verdict}" in
+            already-closed) closed_now=$((closed_now + 1)) ;;
+            not-closed)     open_now=$((open_now + 1)) ;;
+            *)              unknown_now=$((unknown_now + 1)) ;;
+          esac
+        done <<< "$gh_states"
+        closed_state="known"
+        closed_why="$base_date"
+        # THE HONEST FIGURE (#10312). It is UNKNOWN -- never 0 -- when the
+        # states could not be read (#10287): a broken tool and an empty haul
+        # are DIFFERENT answers, and only the first one is a broken tool.
+        if [ "$rows" -ne "${#GH[@]}" ]; then
+          now_why="the state query returned $rows of ${#GH[@]} issue(s)"
+        elif [ "$unknown_now" -eq "${#GH[@]}" ]; then
+          now_why="no issue state could be read"
+        fi
+      fi
     fi
   fi
 fi
@@ -304,8 +354,22 @@ if [ "$closed_state" = known ]; then
   echo "github-closable issues already closed at push time (base $closed_why): $already"
   echo "github-closable issues not already closed at push time: $notclosed"
   [ "$unknown" -gt 0 ] && echo "github-closable issues whose state is unknown: $unknown"
+  if [ -z "$now_why" ]; then
+    echo "github-closable issues already closed now ($now_iso): $closed_now"
+    echo "github-closable issues open now (newly closable): $open_now"
+  else
+    echo "github-closable issues already closed now ($now_iso): unknown ($now_why)"
+    echo "github-closable issues open now (newly closable): unknown ($now_why)"
+  fi
 else
   echo "github-closable issues already closed at push time: unknown ($closed_why)"
+  if [ "$closed_why" = "no issue to check" ]; then
+    # A range with no closing reference closes NOTHING. That is a REAL zero,
+    # not an unknown one -- the analysis ran and it found nothing to close.
+    echo "github-closable issues open now (newly closable): 0"
+  else
+    echo "github-closable issues open now (newly closable): unknown ($closed_why)"
+  fi
 fi
 
 # THE PER-REFERENCE ATTRIBUTION: for every issue GitHub would close, the

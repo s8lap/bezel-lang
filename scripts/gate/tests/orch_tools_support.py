@@ -17,6 +17,35 @@ import subprocess
 SCRIPTS = pathlib.Path(__file__).resolve().parent.parent.parent
 WANT = "Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 
+# A `gh api repos/<owner>/<repo>/issues/<n>` that reports EVERY issue as OPEN.
+# The ledger's honest figure (#10312) is the count of the issues that are open
+# NOW, so a test that measures the staging row needs the states to be canned:
+# without this, the row would depend on the REAL state of the real issue on
+# GitHub -- and on the network.
+FAKE_GH_OPEN = """#!/usr/bin/env bash
+# Every issue is OPEN, so the ledger counts it as a closure the push produces.
+n="${2##*/}"
+printf '{"number":%s,"state":"open","closed_at":null}\\n' "$n"
+"""
+
+
+def fake_gh_open(tmp, name="bin-gh"):
+    """A `gh` that reports every issue as OPEN; returns its directory."""
+    d = pathlib.Path(tmp) / name
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / "gh"
+    p.write_text(FAKE_GH_OPEN)
+    p.chmod(0o755)
+    return d
+
+
+def with_path(env, *dirs):
+    """A copy of `env` with `dirs` at the front of PATH."""
+    out = dict(env)
+    for d in dirs:
+        out["PATH"] = str(d) + os.pathsep + out["PATH"]
+    return out
+
 
 def git_env(tmp):
     env = dict(os.environ)

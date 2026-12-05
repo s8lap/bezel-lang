@@ -58,6 +58,24 @@ comparable with the push's own closed count. `unknown` means the question
 could not be answered (no `gh`, no network, no such issue) -- the caller
 counts those separately and never treats them as closed.
 
+THE SECOND CUTOFF (#10312). `--before` alone cannot see a closure that
+happened AFTER the range's base commit -- a hand-close, a merge -- so a figure
+subtracted at the base's date still counts an issue the push will NOT close.
+`--now <ISO8601>` adds a SECOND verdict column, the same question asked at a
+second instant:
+
+    <issue> TAB <state> TAB <closed_at> TAB <verdict-at--before> TAB <verdict-at--now>
+
+The two columns are the SAME rule against TWO cutoffs: an issue was closed at
+a cutoff when GitHub reports it closed AND its `closed_at` is at (or before)
+that instant. The `--now` column is what the honest haul figure is built from:
+the issues that are OPEN NOW are exactly the closures the push will produce.
+
+`--now` is a CUTOFF, not a clock: the tool NEVER reads the current time
+itself, so the caller decides the one instant the whole computation is
+anchored to (the ledger captures it once with `date -u` and passes it in).
+With no `--now`, the fifth column is `-`.
+
 THE EXIT-STATUS CONTRACT (#10287). A zero exit means THE ANALYSIS RAN: every
 revision given was read and every closing reference it holds was printed. A
 non-zero exit means THE ANALYSIS DID NOT RUN -- a revision could not be read,
@@ -73,7 +91,7 @@ Usage:
     pick_github_refs.py --revs-stdin                   # revs on stdin, one per line
     pick_github_refs.py --stdin                        # ONE commit message on stdin
     pick_github_refs.py --issues ...                   # the issue set instead
-    pick_github_refs.py --closed-state --before <ISO>  # states of issues on stdin
+    pick_github_refs.py --closed-state --before <ISO> [--now <ISO>]
 """
 import argparse
 import concurrent.futures
@@ -139,9 +157,38 @@ def _parse_time(s):
         return None
 
 
-def issue_state(num, slug, before):
-    """(state, closed_at, verdict) for one issue number."""
-    unknown = ("unknown", "", "unknown")
+def _verdict(state, closed_at, cutoff, inclusive):
+    """The verdict of one issue against ONE cutoff instant.
+
+    The SAME rule against two cutoffs is the whole point (#10312): an issue
+    was closed at a cutoff when GitHub reports it closed AND its `closed_at`
+    is at (or before) that instant. `inclusive` says whether the cutoff
+    instant itself counts as closed -- the `--now` cutoff is inclusive (the
+    snapshot is taken AT that second, so a closure in that second is already
+    in it), the `--before` cutoff keeps the exclusive rule it always had.
+
+    `already-closed` means GitHub will NOT close the issue again for this
+    push; `not-closed` means it will; `unknown` means the question could not
+    be answered -- never silently "not closed".
+    """
+    if state != "closed":
+        # Still open: this push would close it, so it is not already closed.
+        return "not-closed"
+    ct, bt = _parse_time(closed_at), _parse_time(cutoff)
+    if ct is None or bt is None:
+        return "unknown"
+    if (ct <= bt) if inclusive else (ct < bt):
+        return "already-closed"
+    return "not-closed"
+
+
+def issue_state(num, slug, before, now=None):
+    """(state, closed_at, verdict, verdict_now) for one issue number.
+
+    `verdict` is the verdict at the `--before` cutoff and `verdict_now` the
+    verdict at the `--now` cutoff; with no `--now` the last one is "-".
+    """
+    unknown = ("unknown", "", "unknown", "-" if now is None else "unknown")
     if not slug:
         return unknown
     try:
@@ -158,29 +205,24 @@ def issue_state(num, slug, before):
         return unknown
     state = j.get("state") or "unknown"
     closed_at = j.get("closed_at") or ""
-    if state != "closed":
-        # Still open: this push would close it, so it is not already closed.
-        return (state, closed_at, "not-closed")
-    ct, bt = _parse_time(closed_at), _parse_time(before)
-    if ct is None or bt is None:
-        return (state, closed_at, "unknown")
-    if ct < bt:
-        return (state, closed_at, "already-closed")
-    return (state, closed_at, "not-closed")
+    verdict = _verdict(state, closed_at, before, inclusive=False)
+    verdict_now = _verdict(state, closed_at, now, inclusive=True) if now else "-"
+    return (state, closed_at, verdict, verdict_now)
 
 
-def closed_state(numbers, slug, before, jobs=8):
-    """One row per issue: number, state, closed_at, verdict."""
+def closed_state(numbers, slug, before, now=None, jobs=8):
+    """One row per issue: number, state, closed_at, verdict, verdict_now."""
     rows = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = {pool.submit(issue_state, n, slug, before): n for n in numbers}
+        futures = {pool.submit(issue_state, n, slug, before, now): n for n in numbers}
         for fut in concurrent.futures.as_completed(futures):
             n = futures[fut]
             try:
-                state, closed_at, verdict = fut.result()
+                state, closed_at, verdict, verdict_now = fut.result()
             except Exception:                                  # noqa: BLE001
                 state, closed_at, verdict = "unknown", "", "unknown"
-            rows.append((n, state, closed_at, verdict))
+                verdict_now = "-" if now is None else "unknown"
+            rows.append((n, state, closed_at, verdict, verdict_now))
     rows.sort(key=lambda r: int(r[0]))
     return rows
 
@@ -229,6 +271,11 @@ def main(argv=None):
     ap.add_argument("--before", metavar="ISO8601",
                     help="the cutoff for --closed-state: an issue closed before it "
                          "was ALREADY closed")
+    ap.add_argument("--now", metavar="ISO8601",
+                    help="a SECOND cutoff for --closed-state: the instant the "
+                         "caller snapshotted the states. The verdict at it is "
+                         "the fifth column. It is a CUTOFF, never a clock: "
+                         "this tool does not read the current time")
     ap.add_argument("--repo", metavar="OWNER/NAME",
                     help="the repo to ask (default: this checkout's origin remote)")
     args = ap.parse_args(argv)
@@ -243,11 +290,13 @@ def main(argv=None):
             n = ln.strip().lstrip("#")
             if n.isdigit():
                 numbers.append(n)
-        for num, state, closed_at, verdict in closed_state(numbers, slug, args.before):
+        for num, state, closed_at, verdict, verdict_now in closed_state(
+                numbers, slug, args.before, args.now):
             # The separator is a TAB, and bash's `read` collapses runs of IFS
             # whitespace -- so an empty closed_at would SHIFT the columns. It
             # is printed as "-" instead.
-            print("%s\t%s\t%s\t%s" % (num, state, closed_at or "-", verdict))
+            print("%s\t%s\t%s\t%s\t%s" % (num, state, closed_at or "-", verdict,
+                                          verdict_now))
         return 0
 
     if args.stdin and (args.rev or args.revs_stdin):

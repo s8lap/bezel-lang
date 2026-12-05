@@ -33,7 +33,7 @@ import sys
 import tempfile
 import unittest
 
-from orch_tools_support import SCRIPTS, WANT, Repo, git_env, run
+from orch_tools_support import SCRIPTS, WANT, Repo, fake_gh_open, git_env, run, with_path
 
 # A `python3` that refuses to run scripts/pick_github_refs.py and defers
 # everything else to the real interpreter.
@@ -72,6 +72,11 @@ class _Base(unittest.TestCase):
         # The repo under test: ONE commit that closes an issue, ahead of
         # origin/main, so `origin/main..HEAD` is the range the ledger reads.
         self.repo = Repo(os.path.join(tmp, "repo"), self.env)
+        # The ledger asks GitHub about the repo this checkout tracks, and the
+        # staging row now measures the HONEST figure (#10312): the issues that
+        # are OPEN NOW. So the states are canned -- a fake `gh` that reports
+        # every issue as open -- instead of the REAL state of a real issue.
+        self.repo.git("remote", "add", "origin", "https://github.com/s8lap/bezel-lang.git")
         self.repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.repo.change("a", "fix #4100: a closing keyword\n\n" + WANT)
         # The fake interpreter.
@@ -81,6 +86,9 @@ class _Base(unittest.TestCase):
         with open(p, "w") as f:
             f.write(FAKE_PYTHON % sys.executable)
         os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        # The fake `gh`, on PATH for every call below.
+        self.ghbin = fake_gh_open(tmp)
+        self.env = with_path(self.env, self.ghbin)
 
     def tearDown(self):
         self._tmp.cleanup()
