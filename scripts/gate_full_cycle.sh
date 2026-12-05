@@ -1591,6 +1591,48 @@ if ! python3 scripts/check_src_citations.py >> "$_sc_log" 2>&1; then
 fi
 say "src-citation phase: GREEN (every §-citation in src/ resolves)"
 
+# ── RUN-STATE-COPY PHASE (#10352) ────────────────────────────────────────────
+# A run's state -- its pool size, its end, the id of its heartbeat automation
+# and whether the run gates -- is hand-maintained in FOUR prose copies:
+# CLAUDE.md's heartbeat/Gates/Pools bullets, docs/ops/heartbeat.md's R44
+# section, master-plan.md §6, and the campaign docs' coordinator blocks.
+#
+# #10352 is the measurement of what that costs: the SAME false present-tense
+# "there is NO GATE in this run" sentence and the SAME dead heartbeat
+# automation id survived in FOUR places, and only a reviewer who happened to
+# read the fourth place found it (after #10351 and #10350 fixed the first
+# three). Nothing checked them against each other --
+#
+#     grep -rl 'heartbeat.md' scripts/    -> 0
+#     grep -rl 'master-plan.md' scripts/  -> 0
+#     grep -rl 'CLAUDE.md' scripts/       -> only docstrings and comments
+#
+# and check_docs.sh covers the ten NORMATIVE documents, none of which is one
+# of these files. This phase reads all four copies and requires that they
+# agree with each other, and that the commit they claim for `origin/main` is
+# the live one. Build-free, so it sits here beside the other doc phases.
+#
+# --self-test runs FIRST and is not optional, for the reason recorded in every
+# sibling phase above: a checker that cannot detect a disagreement proves
+# nothing when it reports agreement.
+say "run-state-copy phase: scripts/check_run_state_copies.py"
+_rsc_log="$LOGDIR/${TAG}_run_state_copies.log"
+if ! python3 scripts/check_run_state_copies.py --self-test > "$_rsc_log" 2>&1; then
+  say "CYCLE FAILURE: check_run_state_copies SELF-TEST failed — the checker"
+  say "  that decides whether the run's state copies agree is itself broken."
+  say "  See $_rsc_log"
+  tail -20 "$_rsc_log" 2>/dev/null | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+if ! python3 scripts/check_run_state_copies.py --strict >> "$_rsc_log" 2>&1; then
+  say "CYCLE FAILURE: the copies of the run's state DISAGREE — one of them"
+  say "  says this run does not gate, or names a different heartbeat id, or a"
+  say "  different pool size, than the others (#10352). See $_rsc_log"
+  tail -40 "$_rsc_log" 2>/dev/null | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+say "run-state-copy phase: GREEN (every copy of the run's state agrees)"
+
 # ── STDLIB-CITATION-SECTION PHASE (#8067) ───────────────────────────────────
 # The phase above asks that a §-citation RESOLVES to SOME section, in a
 # namespace pooled across the spec, the stdlib, the rationale and the guides.
