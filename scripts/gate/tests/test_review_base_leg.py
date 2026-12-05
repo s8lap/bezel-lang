@@ -1,0 +1,312 @@
+"""Tests for scripts/review_base_leg.py (check 12's base-leg certification).
+
+`scripts/review_base_leg.py` is the one-command form of check 12's four facts
+(`docs/ops/review-contract.md`).  No sweep check and no gate script calls it -
+the reviewer does, by hand - so THIS file is what keeps it honest: the gate's
+`python3 -m unittest discover -s scripts/gate/tests` runs it.
+
+What is asserted here:
+
+  * the script's own `--self-test` passes, so the detector still fires on every
+    shape that leaves the certified tree;
+  * the two shapes a hand-written KIND WHITELIST missed are detected.  That
+    whitelist is the defect `rev-n62` rejected (issue #10335's fix-forward):
+    `scripts/check_deprecated_jit_oracle.py`'s `bare_grep` control walks
+    `tests/` with `_iter_files(tests_dir, cpp_only=False, skip_support=False)`
+    and counts `runJit(` in EVERY file it finds, so an ignored
+    `tests/**/*.txt` moves a baselined count and reds the sweep while a
+    kind-filtered F4 certified the tree as "the working tree IS the base leg".
+    MEASURED on r30-c1: `bare_grep ROSE: baseline 16, tree has 17 (+1)` with
+    `--strict` rc=1, while the kind-filtered F4 exited 0;
+  * F4 has no kind filter under ANY root, not only under `tests/`, and no
+    exclusion list: an ignored file of an arbitrary suffix under `src/` fails
+    too, and the module carries no kind constant at all;
+  * an ignored file OUTSIDE the four roots does NOT fire - `build/` is ignored
+    in its entirety by design, so the roots are the only scoping F4 has;
+  * no fact is a PASS by default: a git command that FAILS is CANNOT MEASURE,
+    because an empty listing from a failed command is not an empty filesystem;
+  * the four roots still cover every top-level directory the sweep's checks
+    name.  This is the one list the script carries, so it is re-derived here
+    from `scripts/gate_full_cycle.sh` rather than trusted;
+  * the exit codes a reviewer acts on: 0 certified, 1 not certified, 2
+    unmeasured;
+  * the script is not a sweep check, so no gate verdict moves.
+"""
+
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, os.pardir, os.pardir, os.pardir))
+SCRIPT = os.path.join(REPO, 'scripts', 'review_base_leg.py')
+GATE_FULL_CYCLE = os.path.join(REPO, 'scripts', 'gate_full_cycle.sh')
+
+# A quoted literal that could name a repo-relative path.  Deliberately crude:
+# it matches comments and docstrings as well as code, so it OVER-collects.  An
+# over-collecting guard fails in the safe direction - it asks a human to look
+# when a check starts naming a new top-level directory - while an
+# under-collecting one would let a real root escape unnoticed.
+PATH_LITERAL = re.compile(
+    r"""'([A-Za-z_.][\w.*-]*(?:/[\w.*-]+)*)'"""
+    r"""|"([A-Za-z_.][\w.*-]*(?:/[\w.*-]+)*)\"""")
+
+# Top-level directories a sweep check may name that F4 deliberately does NOT
+# scan.  Adding an entry here is a decision with a reason, never a default.
+OUTSIDE_ROOTS = {
+    'build': 'check_dangling_capture.py reads build/compile_commands.json and '
+             'check_internal_residual.py resolves <root>/build/bezelc, both '
+             'by FIXED path; build/ is ignored in its entirety by design (it '
+             'holds the compiler and the compile DB), so no certification '
+             'could require it empty',
+}
+
+# The suffix of the probe that reproduces the rev-n62 residual: it is read by
+# `bare_grep` and it is NOT in the eleven-kind whitelist the rejected revision
+# carried.
+RESIDUAL_TEXT = 'void f() { runJit(src); }\n'
+
+
+def load_script():
+    spec = importlib.util.spec_from_file_location('review_base_leg', SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def sweep_checks():
+    """The check list `scripts/ratchet_sweep.sh` derives from the gate cycle."""
+    with open(GATE_FULL_CYCLE, encoding='utf-8') as f:
+        return sorted(set(re.findall(r'scripts/check_[a-z_0-9]+\.py', f.read())))
+
+
+def tracked_top_level_dirs():
+    """The repo's own top-level directories, read from HEAD.
+
+    Deliberately NOT `os.listdir(REPO)`: a fresh checkout has no `build/` and
+    no `scratch/`, so a filesystem-derived set would make this guard's verdict
+    depend on which checkout it runs in - and would let a root escape
+    unnoticed in exactly the ones where nothing has been built yet.
+    """
+    out = subprocess.run(('git', 'ls-tree', '-d', '--name-only', 'HEAD'),
+                         cwd=REPO, stdout=subprocess.PIPE, text=True,
+                         check=True).stdout
+    return {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+
+def named_top_level_dirs():
+    """-> {first path segment: {checks naming it}} for every quoted literal."""
+    named = {}
+    for rel in sweep_checks():
+        path = os.path.join(REPO, rel)
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        for m in PATH_LITERAL.finditer(text):
+            lit = m.group(1) or m.group(2)
+            named.setdefault(lit.split('/')[0], set()).add(rel)
+    return named
+
+
+class SelfTest(unittest.TestCase):
+    def test_self_test_exits_zero(self):
+        r = subprocess.run([sys.executable, SCRIPT, '--self-test'],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        # A green that matched nothing is the failure mode this guards: require
+        # the self-test to have exercised BOTH ignored shapes, not just the
+        # `.cpp` one the rejected revision's self-test covered.
+        self.assertIn('IGNORED *_test.cpp under tests/', r.stdout)
+        self.assertIn('IGNORED *.txt under tests/', r.stdout)
+
+
+class KindFilterRegression(unittest.TestCase):
+    """F4 must fire on an ignored file of ANY kind, under ANY of the roots."""
+
+    def setUp(self):
+        self.mod = load_script()
+        self._tmp = tempfile.TemporaryDirectory(prefix='review-base-leg-test-')
+        self.td = self._tmp.name
+        self.base = self.mod._seed_repo(self.td)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, rel, text=RESIDUAL_TEXT):
+        path = os.path.join(self.td, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            f.write(text)
+        return path
+
+    def test_clean_base_leg_certifies(self):
+        ok, facts = self.mod.certify(self.td, self.base)
+        self.assertTrue(ok, facts)
+        self.assertEqual([s for _, s, _ in facts], ['PASS'] * 4)
+
+    def test_ignored_txt_under_tests_fails(self):
+        """The rev-n62 residual: a `.txt` under tests/ moves `bare_grep`."""
+        self.write('tests/ignored/artifact.txt')
+        ok, facts = self.mod.certify(self.td, self.base)
+        self.assertFalse(ok, facts)
+        self.assertIn('F4 no ignored file under the roots',
+                      [n for n, s, _ in facts if s == 'FAIL'])
+
+    def test_ignored_arbitrary_suffix_under_src_fails(self):
+        """No kind whitelist anywhere, not only under tests/."""
+        self.write('src/ignored/artifact.zzz')
+        ok, facts = self.mod.certify(self.td, self.base)
+        self.assertFalse(ok, facts)
+
+    def test_ignored_arbitrary_suffix_under_docs_fails(self):
+        self.write('docs/artifact.zzz')
+        ok, facts = self.mod.certify(self.td, self.base)
+        self.assertFalse(ok, facts)
+
+    def test_no_kind_constant_survives(self):
+        """The rejected revision's mechanism, named, so it cannot come back."""
+        self.assertFalse(hasattr(self.mod, 'READ_KINDS'),
+                         'a kind whitelist in review_base_leg.py is the defect '
+                         'rev-n62 rejected: bare_grep reads every file under '
+                         'tests/, so no kind list can be complete')
+
+    def test_ignored_file_outside_the_roots_does_not_fire(self):
+        """build/ is ignored by design; the roots are the only scoping."""
+        self.write('build/artifact.txt')
+        ok, facts = self.mod.certify(self.td, self.base)
+        self.assertTrue(ok, facts)
+
+    def test_unmeasurable_base_ref_is_not_a_pass(self):
+        ok, facts = self.mod.certify(self.td, 'no-such-ref')
+        self.assertFalse(ok)
+        self.assertIn('CANNOT MEASURE', [s for _, s, _ in facts])
+
+    def test_failed_git_listing_is_not_a_pass(self):
+        """An empty listing from a FAILED git command is not an empty tree.
+
+        This is the same false accept #10335 is about, reached by a different
+        road: if F3/F4 read a git failure as "nothing found", the script would
+        print "the working tree IS the base leg" for a leg it never measured.
+        """
+        mod, real = self.mod, self.mod.git
+
+        def flaky(repo, *args):
+            if args and args[0] == 'ls-files':
+                return 128, 'fatal: simulated failure\n'
+            return real(repo, *args)
+
+        mod.git = flaky
+        try:
+            ok, facts = mod.certify(self.td, self.base)
+        finally:
+            mod.git = real
+        self.assertFalse(ok, facts)
+        states = {n: s for n, s, _ in facts}
+        self.assertEqual(states['F3 no untracked file'], 'CANNOT MEASURE')
+        self.assertEqual(states['F4 no ignored file under the roots'],
+                         'CANNOT MEASURE')
+
+
+class ExitCodes(unittest.TestCase):
+    """The three exits a reviewer acts on: 0 certified, 1 not, 2 unmeasured."""
+
+    def setUp(self):
+        self.mod = load_script()
+        self._tmp = tempfile.TemporaryDirectory(prefix='review-base-leg-exit-')
+        self.td = self._tmp.name
+        self.base = self.mod._seed_repo(self.td)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_script(self, *args):
+        return subprocess.run([sys.executable, SCRIPT] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True)
+
+    def test_clean_leg_exits_zero(self):
+        r = self.run_script('--repo', self.td, self.base)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn('the working tree IS the base leg', r.stdout)
+
+    def test_ignored_file_exits_one(self):
+        path = os.path.join(self.td, 'tests', 'ignored', 'artifact.txt')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            f.write(RESIDUAL_TEXT)
+        r = self.run_script('--repo', self.td, self.base)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('NOT CERTIFIED', r.stdout)
+
+    def test_unusable_base_ref_exits_two(self):
+        r = self.run_script('--repo', self.td, 'no-such-ref')
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn('COULD NOT MEASURE', r.stdout)
+
+    def test_not_a_worktree_exits_two(self):
+        with tempfile.TemporaryDirectory() as plain:
+            r = self.run_script('--repo', plain, self.base)
+            self.assertEqual(r.returncode, 2, r.stdout)
+
+
+class RootCoverage(unittest.TestCase):
+    """SCAN_ROOTS must cover every top-level directory the sweep's checks name."""
+
+    def test_scan_roots_cover_every_root_the_checks_name(self):
+        mod = load_script()
+        roots = set(mod.SCAN_ROOTS)
+        # The repo's own top-level dirs plus the documented exceptions: a
+        # directory that is untracked BY DESIGN (`build/`) is still a root a
+        # check may name, and it must be judged, not skipped.
+        top = tracked_top_level_dirs() | set(OUTSIDE_ROOTS)
+        checks = sweep_checks()
+        # The derivation itself must still work; a regex that silently stopped
+        # matching would turn this whole test into a green that means nothing.
+        self.assertGreaterEqual(len(checks), 26)
+        named = named_top_level_dirs()
+        for rel in checks:
+            self.assertTrue(os.path.exists(os.path.join(REPO, rel)),
+                            '%s is named by gate_full_cycle.sh but is missing'
+                            % rel)
+        outside = {first: sorted(v) for first, v in named.items()
+                   if first in top and first not in roots
+                   and first not in OUTSIDE_ROOTS}
+        self.assertEqual(
+            outside, {},
+            'a sweep check names a top-level directory F4 does not scan: extend '
+            'SCAN_ROOTS in scripts/review_base_leg.py, or add the root to '
+            'OUTSIDE_ROOTS here with the reason it cannot be scanned')
+
+    def test_every_documented_exception_is_still_named_by_a_check(self):
+        """A stale exception would silently widen the hole; keep it honest.
+
+        The reason a root is in OUTSIDE_ROOTS is that a check reads a fixed
+        path under it, so the assertion is that a check STILL names it - not
+        that the directory exists on disk: `build/` is untracked by design and
+        a fresh worktree does not have one at all.
+        """
+        named = named_top_level_dirs()
+        for root, reason in OUTSIDE_ROOTS.items():
+            # assertTrue, not assertIn: assertIn would print the whole
+            # literal map as the failure message.
+            self.assertTrue(
+                root in named,
+                'no sweep check names %s/ any more, so this documented '
+                'exception is stale and silently widens the hole: remove it '
+                'from OUTSIDE_ROOTS.  Reason on record: %s' % (root, reason))
+            self.assertTrue(reason.strip())
+
+
+class GateIsolation(unittest.TestCase):
+    def test_script_is_not_a_sweep_check(self):
+        """Not named check_*.py, and not in the sweep's derived list."""
+        self.assertFalse(os.path.basename(SCRIPT).startswith('check_'))
+        self.assertNotIn('scripts/review_base_leg.py', sweep_checks())
+
+
+if __name__ == '__main__':
+    unittest.main()

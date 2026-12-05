@@ -161,20 +161,86 @@ Run every check that applies, and quote what each one printed.
       are different trees with different counts (`check_ambiguous_ran_false` 38 OK on the tip,
       `ROSE: baseline 38, tree has 39 (+1)` on the base leg). **The base leg is MEASURED only when
       the reverted tree IS the base's tree**, so quote that comparison instead of assuming it:
-      `git write-tree` must **equal** `git rev-parse <base>^{tree}`, `git diff --quiet` must exit
-      **0**, and `git status --short` must show **no `??` path** — a clean `git revert -n` satisfies
-      all three (MEASURED on the stack above). The two conditions after the first are not
+      The base leg is certified by **four facts**, and all four must hold: **(i)** `git write-tree`
+      **equals** `git rev-parse <base>^{tree}` — the index IS the base's tree; **(ii)** `git diff
+      --quiet` exits **0** — the working tree agrees with the index, so no tracked file was
+      edited in place; **(iii)** `git status --short` shows **no `??` path** — no untracked file
+      (`git ls-files --others --exclude-standard` must be empty: it is the same set of paths,
+      without `git status`'s `status.showUntrackedFiles` switch, which MEASURED to hide them);
+      **(iv)** `git ls-files --others --ignored --exclude-standard` lists **no file at all under
+      `src/`, `tests/`, `docs/` or `scripts/`** — no **ignored** file, of **any** kind. (iv) has
+      **no kind list and no exclusion list**, and that is deliberate: a kind list is a completeness
+      claim about 26 checks that nobody re-derives, and it was MEASURED false —
+      `check_deprecated_jit_oracle.py`'s `bare_grep` control walks `tests/` with
+      `_iter_files(tests_dir, cpp_only=False, skip_support=False)` and counts `runJit(` in **every**
+      file it finds, so ONE ignored `tests/lit/parser/Output/*.txt` moves that baselined count
+      (`bare_grep ROSE: baseline 16, tree has 17 (+1)`, `--strict` rc=1) and the sweep goes RED on
+      a tree a kind-filtered (iv) certified as "the working tree IS the base leg". An **exclusion
+      list** does not close it either, and that is MEASURED too: an ignored
+      `tests/parser/__pycache__/*.pyc` holding `runJit(` moves the same count (the same
+      `bare_grep ROSE: baseline 16, tree has 17 (+1)`, `--strict` rc=1), so excluding `__pycache__/`
+      or `*.pyc` — the shapes that look most obviously benign — would re-open the hole under
+      `tests/`. An ignored file
+      that is not there cannot be read by any walk, so the condition holds for every kind, every
+      check and every artifact shape, present or future. The four roots are the union of the roots
+      the sweep's checks walk or read a fixed path under, re-derived from the checks by
+      `scripts/gate/tests/test_review_base_leg.py`; `build/` is **not** one of them and (iv) says
+      nothing about it. **So certify BEFORE running the sweep on the base leg** — the sweep's own
+      checks leave ignored `__pycache__` entries under `scripts/` (MEASURED:
+      `check_timeout_satisfiable_negatives.py`, `check_toolchain_skip_surface.py` and
+      `check_uninstrumented_emit_runners.py` each import `check_ambiguous_ran_false`, so one sweep
+      run leaves `scripts/__pycache__/check_ambiguous_ran_false.cpython-*.pyc` and (iv) then fails
+      on a leg that was clean a moment earlier) — or clean first with
+      `git clean -Xdf -- src tests docs scripts` (ignored files only; MEASURED to remove them and
+      no tracked file).
+      A clean `git revert -n` satisfies all four (MEASURED on the stack above). The three facts
+      after (i) are not
       decoration: `git write-tree` writes the **index** while the sweep reads the **working tree**,
       so a stray unstaged edit leaves the comparison equal on a tree the sweep never reads —
       MEASURED: with one unstaged line in `src/ownership/Ownership.cpp`, `git write-tree` is still
       `080f4b11…` == `d5c57b739^{tree}`, `git status --short` shows `MM`, and the working file is
-      24428 lines against the index's 24426. The same divergence has a second form, because the
+      24428 lines against the index's 24426. The same divergence has two further forms, because the
       sweep discovers files by walking the filesystem (`tests_dir.rglob('*_test.cpp')`): an
       **untracked** path is read by the sweep while being in neither the index nor
       `git diff --quiet` — MEASURED: with one untracked `tests/parser/*_test.cpp` carrying a
       counted row, `git write-tree` is still `080f4b11…` and `git diff --quiet` still exits 0,
-      while the sweep reads `ROSE: baseline 38, tree has 40 (+2)` instead of `39 (+1)`.
+      while the sweep reads `ROSE: baseline 38, tree has 40 (+2)` instead of `39 (+1)` — and an
+      **ignored** path is read by the sweep while being in neither the index nor
+      `git diff --quiet` **nor** the `??` listing, so it satisfies (i), (ii) and (iii) while the
+      sweep reads a different count — MEASURED: with one ignored
+      `tests/lit/parser/Output/*_test.cpp` carrying a counted row, `git write-tree` is still
+      `080f4b11…`, `git diff --quiet` still exits 0, and `git status --short` shows **no `??`
+      path** at all, while the sweep reads the same `ROSE: baseline 38, tree has 40 (+2)`
+      instead of `39 (+1)`. **An ignored `*_test.cpp` is reachable today**: `.gitignore:100`
+      ignores `tests/lit/**/Output/`, so a counted row written under a lit `Output/` directory is
+      invisible to `git write-tree`, to `git diff --quiet` and to the `??` listing, while the
+      sweep reads it.
       **A tree that is not `<base>`'s tree is the wrong leg, whatever produced it.**
+      **The four facts are one command.** `scripts/review_base_leg.py <base-ref>` checks all
+      four and prints each one (`F1 index == base tree`, `F2 worktree == index`,
+      `F3 no untracked file`, `F4 no ignored file under the roots`), exits 0 only when all four
+      hold, exits 1 when one FAILS ("the base leg is NOT CERTIFIED; check 12 has no verdict for
+      this leg"), and exits 2 when a fact could not be measured — which is check 12's **NO
+      VERDICT** consequence, not a PASS. **No fact is ever a PASS by default**: (iii) and (iv) read
+      a git listing, and a git command that FAILS returns no lines, so both report CANNOT MEASURE
+      on a non-zero exit instead of PASS — an empty listing from a failed command is not an empty
+      filesystem, and reading it as one would certify a leg that was never measured (MEASURED: with
+      a pathspec git rejects, rc=128, (iv) reports CANNOT MEASURE and the script exits 2). **It is
+      invoked by the reviewer, by hand** — no sweep
+      check and no gate script calls it, and it is deliberately not named `scripts/check_*.py`,
+      so `scripts/ratchet_sweep.sh` does not pick it up and no gate verdict moves. What keeps it
+      honest is `scripts/gate/tests/test_review_base_leg.py`, which the gate's
+      `python3 -m unittest discover -s scripts/gate/tests` runs: it drives `--self-test`,
+      re-checks the ignored-file shapes a kind list missed, re-checks that a failed git listing is
+      not a PASS, and re-derives the four roots from the
+      checks. It is reviewer-side: it runs no gate script, reads no verdict
+      file and changes no gate state, and it neither reverts nor runs the sweep, so the revert
+      procedure and the sweep step above stay exactly as they are. Its `--self-test` builds a
+      synthetic tree and requires the detector to FAIL on each of the four shapes — a wrong
+      tree, an unstaged edit, an untracked file and an **ignored** file (#10335, of any kind,
+      under any of the roots) — and to PASS on the clean base leg and on an ignored file OUTSIDE
+      the roots, so a green that matched nothing cannot certify a base leg that was never
+      measured.
       **The left endpoint of the range
       is the FIRST reviewed commit's PARENT, not the first reviewed commit**: `git revert A..B`
       takes the commits *after* A, so a range that starts AT the first reviewed commit leaves
