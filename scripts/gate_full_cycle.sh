@@ -1436,17 +1436,33 @@ _gs_log="$LOGDIR/${TAG}_gate_selftest.log"
 # for the 6 shared-build hardening tests (r39-infra-sbfix), then 959 -> 968
 # for the 9 binary-freshness tests (r39-infra-stalebin2).
 # Bumped 968 -> 1547 (r44-n76, the #10332 verdict-token work): MEASURED with
-# `python3 -m unittest discover -s scripts/gate/tests` on this tree -- 1528
-# before this lane's 19 new tests (5 in test_handback_check.py, 14 in the new
-# test_verdict_harvest.py), 1547 with them, 2 skipped. The floor had sat at
-# 968 while the directory grew to 1547 tests UNBANKED: the same lapse the
-# 560 -> 824 bump above describes, and the same discipline applies -- the
+# `python3 -m unittest discover -s scripts/gate/tests` on THAT lane's tree --
+# 1528 before that lane's 19 new tests (5 in test_handback_check.py, 14 in
+# the new test_verdict_harvest.py), 1547 with them, 2 skipped. The floor had
+# sat at 968 while the directory grew to 1547 tests UNBANKED: the same lapse
+# the 560 -> 824 bump above describes, and the same discipline applies -- the
 # floor is the harness's current test count, so headroom cannot accumulate
 # unbanked. The count is a property of the tree's test FILES (1544 `def
 # test_` methods, plus the three re-collections of the inherited base-class
 # test in test_repo_identity.py), not of the machine, so the floor is
-# stable across the lanes' worktrees.
-_gs_floor=1547
+# stable across the lanes' worktrees.  (Those figures are THAT lane's; the
+# floor in force and its measurement are the next entry.)
+# Bumped 1547 -> 1570 (r44-n82, the #10363 prose lane): the floor had sat at
+# 1547 while the directory grew to 1570 tests UNBANKED (#10334 added
+# scripts/gate/tests/test_ratchet_identity.py after the 1547 was banked), so
+# the same lapse recurred.  MEASURED with `python3 -m unittest discover -s
+# scripts/gate/tests` on THIS tree (r44-n82-overstating-prose @ 69ab8e7ee):
+# 1570 collected, and 1570 ran.  The arithmetic: 1567 `def test_` methods, plus
+# the three re-collections of the inherited base-class test in
+# test_repo_identity.py.  The count is a property of the tree's test FILES,
+# not of the machine, so the floor is stable across the lanes' worktrees.  The
+# SKIP count is machine-dependent -- it is a property of the TOOLS on the box,
+# not of the test files -- so it is NOT part of the floor: the floor is the
+# COLLECTED count.  The floor is the harness's current test count ON THE TREE
+# NAMED IN THE SAME SENTENCE, and only until the next test module lands --
+# which is why the next bump is another entry here and not an edit of an older
+# one.
+_gs_floor=1570
 # The skip cap is shared with scripts/pregate.sh (scripts/gate/selftest_limits.sh)
 # so the two cannot drift: R39 gate 1 failed here on 6 skips that pregate had
 # accepted as "OK (skipped=6)".

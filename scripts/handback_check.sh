@@ -307,10 +307,16 @@ check_verdict_token() {
   # THE HAZARD, AND WHY THE RULE IS POSITIONAL ON PURPOSE (#10332).  This row
   # used to name a hazard that was NOT positional -- "a coordinator grepping
   # for the LAST VERDICT: line" -- while the rule it enforced WAS positional,
-  # and the issue recorded the mismatch.  MEASURED today on this run's
-  # 357-handback corpus: 19 lines in 17 handbacks whose VALUE is a real
-  # verdict token and that this row does NOT flag -- 15 mid-line, 3 in a table
-  # cell, 1 that closes a bracket it did not open.
+  # and the issue recorded the mismatch.  MEASURED on this run's producer
+  # handbacks -- the run's `logs/*.handback.md` corpus MINUS the #10332 lane's
+  # own handback, a 357-file snapshot: 18 lines in 16 handbacks whose VALUE
+  # is a real verdict token and that this row does NOT flag -- 15 mid-line, 2
+  # in a table cell, 1 that closes a bracket it did not open.  (The corpus
+  # GROWS as lanes land, so this is a snapshot figure and not a standing one.
+  # The figure this comment carried before was measured over the LIVE corpus
+  # instead, which already held the measuring lane's own still-being-written
+  # handback, so it never described this corpus; rev-n81's note N2 re-measured
+  # the 18 / 16 on it.)
   #
   # The mismatch is CLOSED, and it is closed by changing the HARVEST, not the
   # rule.  rev-n57 §6c ruled on the issue's three options and REQUIRED (b):
