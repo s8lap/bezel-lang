@@ -32,19 +32,57 @@ WINDOW_MIN="${BEZEL_LANE_WINDOW_MIN:-240}"
 now=$(date +%s)
 
 # --- collect candidate worktrees -------------------------------------------------
+#
+# RECORD-ORIENTED (#10383).  `git worktree list --porcelain` prints a worktree
+# path RAW -- it does not C-quote it -- so a path carrying a NEWLINE spans TWO
+# LINES.  The line-oriented reads below therefore saw only the PREFIX of such a
+# path: the basename lookup (site 41) compared a truncated last component and
+# reported "no such worktree", and the auto-detect (site 55) handed the
+# truncated path to the `[ -f "$idx" ]` test, which failed, so the worktree
+# was DROPPED from the table -- an UNDER-REPORT of the lane pool, which is
+# what the coordinator and the lanes read to judge lane liveness.
+# `git worktree list --porcelain -z` terminates every field with a NUL, so the
+# WHOLE path stays inside ONE field.
+#
+# GIT'S VERSION FLOOR: `--porcelain -z` needs git >= 2.36.  On an older git the
+# option is rejected, the record-oriented read yields NOTHING (stdout is
+# empty), and the line-oriented read -- the BASE's behaviour -- is used
+# instead, so this fix cannot make the report weaker on an old git.
+worktree_paths() {
+  # Every worktree path, NUL-terminated and VERBATIM.
+  local f n=0
+  while IFS= read -r -d '' f || [ -n "$f" ]; do
+    n=$((n + 1))
+    case "$f" in
+      "worktree "*) printf '%s\0' "${f#worktree }" ;;
+    esac
+  done < <(git -C "$ROOT" worktree list --porcelain -z 2>/dev/null)
+  if [ "$n" -eq 0 ]; then
+    while IFS= read -r f; do
+      case "$f" in
+        "worktree "*) printf '%s\0' "${f#worktree }" ;;
+      esac
+    done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null)
+  fi
+}
+
 declare -a WTS=()
 if [ "$#" -gt 0 ]; then
   for a in "$@"; do
     if [ -d "$a" ]; then WTS+=("$a"); continue; fi
     # A basename: look it up among the registered worktrees, wherever they
     # live (/mnt/fast/worktrees now; .claude/worktrees for older ones).
-    m="$(git -C "$ROOT" worktree list --porcelain | sed -n 's/^worktree //p' |
-         awk -v b="$a" '{n=split($0, p, "/")} p[n]==b')"
-    if [ -n "$m" ]; then while read -r w; do WTS+=("$w"); done <<< "$m"
-    else echo "[lane_status] no such worktree: $a" >&2; fi
+    # The last path component is compared, so a worktree whose path carries a
+    # NEWLINE is found by its own basename -- the whole path is compared, not
+    # the prefix a line-oriented read leaves behind.
+    found=0
+    while IFS= read -r -d '' w; do
+      if [ "${w##*/}" = "$a" ]; then WTS+=("$w"); found=1; fi
+    done < <(worktree_paths)
+    [ "$found" -eq 1 ] || echo "[lane_status] no such worktree: $a" >&2
   done
 else
-  while read -r wt; do
+  while IFS= read -r -d '' wt; do
     [ "$wt" = "$ROOT" ] && continue
     idx="$wt/.git"
     [ -f "$idx" ] && idx="$(sed -n 's/^gitdir: //p' "$wt/.git")/index"
@@ -52,7 +90,7 @@ else
     [ -f "$idx" ] || continue
     age_min=$(( (now - $(stat -c %Y "$idx" 2>/dev/null || echo 0)) / 60 ))
     [ "$age_min" -le "$WINDOW_MIN" ] && WTS+=("$wt")
-  done < <(git -C "$ROOT" worktree list --porcelain | sed -n 's/^worktree //p')
+  done < <(worktree_paths)
 fi
 
 if [ "${#WTS[@]}" -eq 0 ]; then
@@ -93,7 +131,14 @@ proc_hits() { # $1 = worktree path -> count of live build/test procs attributabl
 
 printf '%-26s %-26s %4s %5s %6s %5s  %s\n' WORKTREE BRANCH "+CMT" DIRTY IDLEm PROC LAST-COMMIT
 for wt in "${WTS[@]}"; do
+  # A worktree path may carry a NEWLINE (#10383).  The table is LINE-oriented,
+  # so a raw newline would split one lane's row into two physical lines and
+  # scripts/run_status.sh -- which counts the table's rows -- would then
+  # OVER-report the lane pool.  Control bytes are shown as '?'.  The trailing
+  # newline basename PRINTS is removed first (the command substitution does
+  # that), so an ordinary path is shown exactly as it was.
   name="$(basename "$wt")"
+  name="$(printf '%s' "$name" | tr '\000-\037\177' '?')"
   br="$(git -C "$wt" branch --show-current 2>/dev/null)"; [ -z "$br" ] && br='(detached)'
   ahead="$(git -C "$wt" rev-list --count origin/main..HEAD 2>/dev/null || echo '?')"
   dirty="$(git -C "$wt" status --porcelain 2>/dev/null | wc -l)"

@@ -85,6 +85,50 @@ row() { # status check detail...
 }
 indent() { sed 's/^/                    /'; }
 
+# The worktree that has $1 (a branch REF, e.g. refs/heads/lane) checked out,
+# printed NUL-terminated and VERBATIM; nothing is printed when there is none.
+#
+# RECORD-ORIENTED (#10383).  `git worktree list --porcelain` prints a worktree
+# path RAW -- it does not C-quote it -- so a path carrying a NEWLINE spans TWO
+# LINES and a line-oriented read keeps only the FIRST.  The truncated path is a
+# PREFIX of the real one, so `[ -d "$wt" ]` was false for it and the
+# untracked-scripts scan was SKIPPED: the row printed a PASS it had never
+# earned.  A check that silently does not run is the worst class of this
+# defect -- it reports nothing, so nothing looks wrong.
+# `git worktree list --porcelain -z` terminates every field with a NUL, so the
+# WHOLE path stays inside ONE field.
+#
+# The path is printed NUL-terminated, not newline-terminated, so a path whose
+# LAST byte is a newline survives the read: command substitution strips
+# trailing newlines, so a newline-terminated path would lose that byte.
+#
+# GIT'S VERSION FLOOR: `--porcelain -z` needs git >= 2.36.  On an older git the
+# option is rejected, the record-oriented read yields NOTHING (stdout is
+# empty), and the line-oriented read -- the BASE's behaviour -- is used
+# instead, so this fix cannot make the check weaker on an old git.
+wt_for_branch() {
+  local f path="" n=0
+  while IFS= read -r -d '' f || [ -n "$f" ]; do
+    n=$((n + 1))
+    case "$f" in
+      "worktree "*) path="${f#worktree }" ;;
+      # The `branch` field follows its record's `worktree` field, so the path
+      # is already known when the branch is read.
+      "branch "*)   if [ "${f#branch }" = "$1" ]; then printf '%s\0' "$path"; return 0; fi ;;
+    esac
+  done < <(g worktree list --porcelain -z 2>/dev/null)
+  if [ "$n" -eq 0 ]; then
+    # git < 2.36: the option above is rejected and stdout is empty.
+    while IFS= read -r f; do
+      case "$f" in
+        "worktree "*) path="${f#worktree }" ;;
+        "branch $1")  printf '%s\0' "$path"; return 0 ;;
+      esac
+    done < <(g worktree list --porcelain 2>/dev/null)
+  fi
+  return 0
+}
+
 TIP="" BASESHA="" MB=""
 FILES=""   # changed paths, base...branch
 
@@ -192,12 +236,13 @@ check_grant() {
 check_scripts() {
   # A script that hardcodes an absolute checkout path runs against the wrong
   # tree from any other worktree; ratchet #3413 fails a gate cycle for it.
-  local pat='^[^#]*/home/[A-Za-z0-9_.-]+' f hits="" wt untracked=""
+  local pat='^[^#]*/home/[A-Za-z0-9_.-]+' f hits="" wt wt_disp untracked=""
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     g show "$TIP:$f" 2>/dev/null | grep -qE "$pat" && hits+="$f "
   done < <(g diff --name-only --diff-filter=AM "$MB" "$TIP" -- 'scripts/*.sh' 'scripts/**/*.sh' 'scripts/hooks/*')
-  wt="$(g worktree list --porcelain | awk -v b="refs/heads/$BRANCH" '/^worktree /{w=substr($0,10)} $0=="branch " b {print w}')"
+  wt=""
+  IFS= read -r -d '' wt < <(wt_for_branch "refs/heads/$BRANCH")
   if [ -n "$wt" ] && [ -d "$wt" ]; then
     while IFS= read -r f; do
       [ -n "$f" ] || continue
@@ -205,8 +250,12 @@ check_scripts() {
       case "$f" in *.sh|scripts/hooks/*) grep -qE "$pat" "$wt/$f" 2>/dev/null && hits+="$f(untracked) " ;; esac
     done < <(git -C "$wt" ls-files --others --exclude-standard -- scripts/)
   fi
+  # The worktree path may carry a NEWLINE (#10383).  A row is ONE line, so
+  # the path is shown with its control bytes as '?' -- the row must stay
+  # readable and one line per row, because this tool gates the picks.
+  wt_disp="$(printf '%s' "$wt" | tr '\000-\037\177' '?')"
   if [ -n "$hits" ]; then row FAIL scripts "hardcoded absolute /home path (#3413): $hits"
-  elif [ -n "$untracked" ]; then row WARN scripts "untracked in $wt (not in the handback): $untracked"
+  elif [ -n "$untracked" ]; then row WARN scripts "untracked in $wt_disp (not in the handback): $untracked"
   else row PASS scripts "no new scripts/*.sh or scripts/hooks/* with a hardcoded /home path"; fi
 }
 
@@ -480,6 +529,16 @@ check_ratchets() {
   # measurement the runbook warns about (Gate protocol, step 4) -- so the row
   # reports that it could not measure instead of measuring the wrong tree.
   local wt head dirty out rc summary reds viol refuse why chk out2 rc2
+  # NOT the record-oriented read above, ON PURPOSE (#10383).  This site is
+  # FAIL-CLOSED: a truncated path fails `[ -d "$wt" ]`, so the row REFUSES to
+  # sweep and says so in a WARN ("the tree under review could not be swept")
+  # instead of sweeping a prefix that names no worktree.  That is the RIGHT
+  # outcome, not a lucky one -- sweeping the truncated path would be
+  # strictly WORSE, because `git -C "<prefix>" rev-parse HEAD` searches UP the
+  # directory tree and can return a DIFFERENT repository's HEAD, i.e. exactly
+  # the wrong-tree measurement the runbook warns about.  #10383 owns the
+  # `scripts` row above, whose read was FAIL-OPEN; changing this one would
+  # redefine the ratchet-sweep ROW's behaviour, which that issue does not own.
   wt="$(g worktree list --porcelain | awk -v b="refs/heads/$BRANCH" '/^worktree /{w=substr($0,10)} $0=="branch " b {print w}')"
   if [ -z "$wt" ] || [ ! -d "$wt" ]; then
     row WARN ratchet-sweep "no worktree has $BRANCH checked out - the tree under review could not be swept"
