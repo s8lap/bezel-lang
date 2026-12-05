@@ -270,9 +270,10 @@ def git(repo, *args):
     raised nothing, yet an integer naming an OPEN DIRECTORY fd passes that
     guard and then raises TypeError out of `subprocess.run`, while an
     OUT-OF-RANGE integer (`2**70`) raises OverflowError from `os.path.isdir`.
-    `main()` passes an absolute path, and every argument is a literal or an
-    argv string - an argv string cannot contain a NUL byte, and it is always
-    a `str`, so it is path-like.
+    `main()` passes an absolute path, and every argument is a `str` that is
+    path-like and carries no NUL byte - a literal in this file, a module
+    constant (`SCAN_ROOTS`), an argv string or git's own `rev-parse` sha
+    (`base_ref`, `base`), or a path (`repo`, `td`, `sub`).
     """
     if not os.path.isdir(repo):
         if os.path.exists(repo):
