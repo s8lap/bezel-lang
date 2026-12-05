@@ -293,8 +293,10 @@ proof-must-be-able-to-fail rule, and the 2056 recovery. Read it THERE, not here.
 - **`minimax/MiniMax-M4` takes NO variant** — `minimax/MiniMax-M4#high` fails with
   `Variant unavailable for minimax/MiniMax-M4: high`. Only `MiniMax-M3.1-Flash` takes
   `#medium` / `#high`.
-- **Nothing is pushed until the gate, so a picked commit's closing keyword does not fire until
-  the push.** Every `fix #N` issue therefore stays OPEN on GitHub **until the push**. Hand-close
+- **Nothing was pushed until the gate, so a picked commit's closing keyword does not fire
+  until the push — and R44's gate HAS pushed (2026-12-05 19:59:12 NZDT), so from here on
+  this reads as a statement about a commit picked AFTER that push.** Every `fix #N` issue
+  therefore stays OPEN on GitHub **until the push**. Hand-close
   only an issue that **no** commit names (a bookkeeping or duplicate issue), never a `fix #N`
   one — a hand-closed issue will not be closed by the eventual push. **⇒ R44 (2026-12-05): THE
   GATE PUSHED ON 2026-12-05 (19:59:12 NZDT, `origin/main` = `1c2c61064`) — so the issues its 402
