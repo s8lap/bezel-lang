@@ -436,6 +436,24 @@ check_ratchets() {
   #     therefore a state of its own: the sweep did not measure, and the row
   #     says what to do about it.
   #
+  # THE TWO RED CLASSES, AND WHY THE EXIT CODE ALONE CANNOT TELL THEM APART
+  # (#10375).  The sweep has TWO ways to call a ratchet RED:
+  #   1. the checker exited non-zero -- a finding (exit 1) or a refusal
+  #      (exit 2);
+  #   2. the checker exited ZERO but printed NO ratchet identity, so its
+  #      verdict names no tree and cannot be traced to one (#10365).
+  # Class 2 has rc2 == 0 on a direct re-run, so a row that classified a RED
+  # by its exit code alone read class 2 as "refused to measure" and reported a
+  # WARN -- while the SWEEP reported a RED and scripts/pregate.sh judges the
+  # sweep by its exit code, so the gate refused to launch.  A protection that
+  # reports green-ish to a reviewer and red to the gate is the shape this
+  # family keeps paying for, so the row now re-derives the sweep's OWN
+  # predicate on the bytes the re-run printed (see the classification loop
+  # below).  MEASURED before the change: on the real tree with
+  # scripts/check_coverage_currency.py reverted to the base (md5-proven), the
+  # sweep said "1 of 28 RED" and this row said WARN; after it, the same tree
+  # says FAIL and names the ratchet.
+  #
   # THE CONDITION ON THAT INVARIANT. "A ratchet that cannot run refuses to
   # report green" is a property of the REPO'S OWN sweep, and this row
   # DELEGATES to the tree under review's own scripts/ratchet_sweep.sh:
@@ -518,6 +536,32 @@ $chk: the tree has no scripts/$chk.py, so its RED cannot be classified - treated
       continue
     fi
     out2="$(cd "$wt" && timeout 600 python3 "scripts/$chk.py" --strict 2>&1)"; rc2=$?
+    # #10375: class 2 of the two RED classes -- the checker exited ZERO but
+    # printed NO ratchet identity -- is a VIOLATION here too, and the exit
+    # code alone cannot see it (rc2 == 0).  So the row re-derives the sweep's
+    # OWN predicate on the bytes the re-run printed: a checker that exited 0
+    # and printed no identity is the class the sweep calls RED, and a RED
+    # the row downgrades to a WARN is a protection that reports green-ish to
+    # a reviewer while the gate refuses to launch.
+    #
+    # The predicate is the SWEEP's own regex (scripts/ratchet_sweep.sh), kept
+    # in step with it -- and the step is PINNED, not merely asserted in this
+    # comment: scripts/gate/tests/test_handback_check_ratchet_row.py runs the
+    # REAL sweep and this row over the SAME synthetic tree and requires them
+    # to AGREE (a sweep RED must be a row FAIL; a sweep PASS must be a row
+    # PASS), so a change to one shape and not the other turns that test red.
+    #
+    # ONLY rc2 == 0 is re-classified.  exit 1 stays a violation, exit 2 stays
+    # a refusal, and every other exit code keeps its "did not reproduce"
+    # meaning: this ADDS a class, it does not move an existing one.
+    if [ "$rc2" -eq 0 ] && ! printf '%s\n' "$out2" \
+        | grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no)\]'; then
+      viol="$viol $chk"
+      why="$why
+$chk: VIOLATION (exit 0, but it printed NO ratchet identity) - its verdict names no tree, so it cannot be traced to one (#10365). The sweep calls this RED too, and the gate judges the sweep by its exit code, so no gate may be launched on this tree.
+$(printf '%s\n' "$out2" | head -n 3 | sed 's/^/| /')"
+      continue
+    fi
     if [ "$rc2" -eq 1 ]; then
       viol="$viol $chk"
       why="$why

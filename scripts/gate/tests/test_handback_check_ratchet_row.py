@@ -88,7 +88,21 @@ sys.exit(2)
 # The stub checker for the case where the sweep's RED is not a violation at
 # all: a direct re-run is green, so the sweep's own 300 s per-check timeout
 # (or a flake) is the only thing that produced it.
+#
+# It prints the ratchet identity, and it MUST: #10365 made a checker that
+# exits 0 without an identity a RED in the sweep, so a GREEN checker in this
+# repo carries the identity -- every checker the gate runs does (see
+# scripts/gate/tests/test_ratchet_identity.py).  A stub that printed a green
+# verdict naming no tree was the identity-less class, not "a flake that did
+# not reproduce", and the row now classifies that class as a violation
+# (#10375).  The stub was written before #10365 and is corrected here.
 CHECK_GREEN = """#!/usr/bin/env python3
+print("check_internal_residual: OK (total_internal_lines=0) [tree=/tmp/stub @ abc1234567 checker=0123456789ab dirty=no]")
+"""
+
+# The stub checker for #10365's RED class: it exits 0 but prints NO ratchet
+# identity, so its verdict names no tree.  The sweep calls that RED.
+CHECK_NO_IDENTITY = """#!/usr/bin/env python3
 print("check_internal_residual: OK (total_internal_lines=0)")
 """
 
@@ -256,6 +270,167 @@ class HandbackCheckRatchetRowTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.repo.out("-C", self.wt, "status", "--porcelain"),
                          before)
+
+
+class RatchetIdentityRedClassTest(unittest.TestCase):
+    """#10375: the row must AGREE with the sweep about the identity-less RED.
+
+    The sweep has TWO RED classes: the checker exited non-zero, and the
+    checker exited ZERO but printed NO ratchet identity, so its verdict names
+    no tree (#10365).  The second class has rc2 == 0 on a direct re-run, so a
+    row that classified a RED by its exit code alone read it as "refused to
+    measure" and reported a WARN -- while the SWEEP reported a RED, and
+    scripts/pregate.sh judges the sweep by its exit code, so the gate refused
+    to launch.  A protection that reports green-ish to a reviewer and red to
+    the gate is the shape this family keeps paying for.
+
+    These rows run the REAL sweep and the REAL row over the SAME synthetic
+    tree, so what they pin is the AGREEMENT itself: a sweep RED must be a row
+    FAIL and a sweep PASS must be a row PASS.  A change to the identity shape
+    in one place and not the other turns them red -- which is how the row's
+    copy of the sweep's predicate is kept in step with the sweep's.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="handback-ratchet-id-")
+        self.env = git_env(self._tmp.name)
+        self.repo = Repo(self._tmp.name + "/repo", self.env)
+        self.wt = self._tmp.name + "/lane-wt"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _lane(self, checker_text, gate_text=None, extra=None):
+        """A lane branch whose worktree holds the REAL sweep and one stub checker.
+
+        The sweep DERIVES its check list from the gate, so the stub gate names
+        the one checker that will run.
+        """
+        scripts = self.repo.root / "scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        self.repo.git("switch", "-q", "-c", "lane")
+        shutil.copy2(SCRIPTS / "ratchet_sweep.sh", scripts / "ratchet_sweep.sh")
+        (scripts / "ratchet_sweep.sh").chmod(0o755)
+        (scripts / "gate_full_cycle.sh").write_text(
+            gate_text or
+            ("# stub gate: the sweep greps its check list out of this file\n"
+             "python3 scripts/check_probe.py --strict\n"))
+        (scripts / "check_probe.py").write_text(checker_text)
+        paths = ["scripts/ratchet_sweep.sh", "scripts/gate_full_cycle.sh",
+                 "scripts/check_probe.py"]
+        for name, text in (extra or {}).items():
+            (scripts / name).write_text(text)
+            paths.append("scripts/%s" % name)
+        self.repo.commit(
+            "fix #10375: the row agrees with the sweep about the identity-less RED"
+            "\n\n" + WANT,
+            paths)
+        self.repo.git("switch", "-q", "main")
+        self.repo.git("worktree", "add", "-q", self.wt, "lane")
+
+    def sweep(self):
+        return subprocess.run(["bash", "scripts/ratchet_sweep.sh"], cwd=self.wt,
+                              capture_output=True, text=True, timeout=300)
+
+    def check(self):
+        return run("handback_check.sh", "lane", "--base", "main",
+                   "--repo", str(self.repo.root), cwd=self.repo.root, env=self.env)
+
+    def row(self, out):
+        m = re.search(r"^(PASS|WARN|FAIL|SKIP)\s+ratchet-sweep\b.*$", out, re.M)
+        self.assertIsNotNone(m, "no ratchet-sweep row in:\n%s" % out)
+        return m.group(0)
+
+    def test_a_checker_that_printed_no_identity_is_a_violation_not_a_warning(self):
+        self._lane("#!/usr/bin/env python3\n"
+                   "print('check_probe: OK (count=0)')\n")
+        # The sweep calls it RED ...
+        s = self.sweep()
+        self.assertEqual(s.returncode, 1, s.stdout + s.stderr)
+        self.assertIn("1 of 1 RED", s.stdout)
+        # ... and the row must call it a FAIL, not a WARN.
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("FAIL"), row)
+        self.assertIn("check_probe", row)
+        self.assertIn("NO ratchet identity", r.stdout)
+
+    def test_a_checker_that_printed_the_identity_still_passes(self):
+        # The control row: the row above is not a blanket FAIL.  A checker
+        # that prints the identity in the module's shape is PASS in the sweep
+        # and PASS in the row -- and if the shape ever moves, the sweep REDs
+        # this checker and this row goes red with it.
+        self._lane("#!/usr/bin/env python3\n"
+                   "print('check_probe: OK (count=0) [tree=/tmp/stub @ abc1234567"
+                   " checker=0123456789ab dirty=no]')\n")
+        s = self.sweep()
+        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+        self.assertIn("1/1 PASS", s.stdout)
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("PASS"), row)
+
+    def test_a_checker_that_exited_one_is_still_a_violation(self):
+        # The row's EXISTING violation path, unchanged by #10375.
+        self._lane("#!/usr/bin/env python3\n"
+                   "import sys\n"
+                   "sys.stderr.write('check_probe: ROSE: baseline 38, tree has 39 (+1).\\n')\n"
+                   "sys.exit(1)\n")
+        s = self.sweep()
+        self.assertEqual(s.returncode, 1, s.stdout + s.stderr)
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("FAIL"), row)
+        self.assertIn("VIOLATION (exit 1)", r.stdout)
+
+    def test_a_checker_that_refused_to_measure_is_still_a_warning(self):
+        # The case the "else" branch exists for: a checker that cannot run
+        # exits 2 and refuses to report green.  It must NOT be manufactured
+        # into a red -- and it must not be re-classified by #10375 either,
+        # because #10375 re-classifies ONLY an exit-0 run that printed no
+        # identity.
+        self._lane("#!/usr/bin/env python3\n"
+                   "import sys\n"
+                   "sys.stderr.write('check_probe: build/bezelc is STALE.\\n')\n"
+                   "sys.exit(2)\n")
+        s = self.sweep()
+        self.assertEqual(s.returncode, 1, s.stdout + s.stderr)
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("WARN"), row)
+        self.assertIn("refused to measure", r.stdout)
+
+    def test_the_identity_less_red_does_not_swallow_the_refusal(self):
+        # Two REDs at once: the identity-less one (which #10375 makes a
+        # violation) and a refusal (which stays a refusal).  The row must
+        # FAIL on the first AND still report the second as a refusal -- the
+        # fix must not swallow the class the "else" branch exists for.
+        self._lane("#!/usr/bin/env python3\n"
+                   "print('check_probe: OK (count=0)')\n",
+                   gate_text=("# stub gate: the sweep greps its check list out of "
+                              "this file\n"
+                              "python3 scripts/check_probe.py --strict\n"
+                              "python3 scripts/check_refuses.py --strict\n"),
+                   extra={"check_refuses.py":
+                          "#!/usr/bin/env python3\n"
+                          "import sys\n"
+                          "sys.stderr.write('check_refuses: build/bezelc is STALE.\\n')\n"
+                          "sys.exit(2)\n"})
+        s = self.sweep()
+        self.assertEqual(s.returncode, 1, s.stdout + s.stderr)
+        self.assertIn("2 of 2 RED", s.stdout)
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("FAIL"), row)
+        self.assertIn("check_probe", row)
+        self.assertNotIn("check_refuses", row)
+        self.assertIn("NO ratchet identity", r.stdout)
+        self.assertIn("check_refuses: refused to measure (exit 2)", r.stdout)
 
 
 class RatchetSweepFailClosedTest(unittest.TestCase):
