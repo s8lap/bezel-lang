@@ -281,10 +281,26 @@ HEARTBEAT for the R44 campaign run (continued; MiniMax-only pool of 6). STATUS C
   `Variant unavailable for minimax/MiniMax-M4: high`. Only `MiniMax-M3.1-Flash` takes
   `#medium` / `#high`.
 - **Nothing is ever pushed, so a picked commit's closing keyword never fires.** Every
-  `fix #N` issue therefore stays OPEN on GitHub **by design** — do NOT hand-close those: a
-  hand-closed issue will not be closed by the eventual push, and `pick_ledger`'s `closable`
-  figure is computed from **COMMIT MESSAGES ONLY**, so hand-closing does **NOT** move it —
-  it makes the figure **OVERSTATE** the push's real closures instead. The ledger's own
-  "already closed at push time" subtraction cannot see a mid-run hand-close either, because
-  its cutoff is the **BASE COMMIT's DATE**, not now. Hand-close only an issue that **no**
-  commit names.
+  `fix #N` issue therefore stays OPEN on GitHub **by design**. Hand-close only an issue that
+  **no** commit names (a bookkeeping or duplicate issue), never a `fix #N` one — a
+  hand-closed issue will not be closed by the eventual push.
+  **CORRECTED 2026-12-05 (coordinator, after `fix #10312` landed as `a0b5aca173`).** This
+  paragraph used to say the `closable` figure is computed from **commit messages only** and
+  that hand-closing "does not move it — it makes the figure OVERSTATE", because the
+  already-closed subtraction's cutoff was the **base commit's date**. That is no longer
+  true: the figure is now **the count of issues that are OPEN NOW**, with a **now-cutoff**
+  subtraction, so **a hand-close now REDUCES the figure correctly**. `rev-n47b` measured
+  that with its own fixture (1 -> 0). The advice above (hand-close only what no commit names)
+  survives; the reason does not.
+  **Two operational facts `rev-n47b` measured, both worth inheriting:**
+  1. **The figure depends on WHICH `scripts/` you run.** `scripts/run_status.sh` invoked from
+     the **main checkout** uses that checkout's `pick_ledger`, which is at `origin/main` and
+     does **not** have the now-cutoff — it prints the **RAW** figure. Invoked from the
+     **staging worktree** it prints the honest one. Measured on the same frozen range:
+     main-checkout scripts `closable 275/100`, staging-worktree scripts `closable 253/100`;
+     after this run's later picks the staging figure read `255/100`. **Run the status check
+     from the staging worktree, or the number you report is the raw one.**
+  2. **Precision:** on that range all 22 closed issues were closed *before* the base commit's
+     date (latest `2026-11-29T22:22:05Z` < base `23:16:25Z`), so the 22 came from the
+     raw->subtracted fix, **not** from the new now-cutoff, whose marginal contribution that
+     day was **0**.
