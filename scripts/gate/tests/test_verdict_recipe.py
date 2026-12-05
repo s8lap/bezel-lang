@@ -31,10 +31,28 @@ WHAT IT PINS.
     directory that holds a report — under both interpreters.  These are the
     admitting twins: a fix that made the recipe always fail would pass the
     rows above and be useless.
+  * **THE RECIPE MEASURES THE DIRECTORY THE READER NAMED, EVEN WHEN ITS PATH
+    CONTAINS A SPACE.**  The shipped command line used to substitute
+    `<REPORTS-DIR>` UNQUOTED, so the shell split a substituted path at the
+    space and `sys.argv[1]` became the TRUNCATED PREFIX — a directory that
+    existed and held `rev-*.md` files, so the recipe measured THAT and
+    reported that measurement with EXIT 0: a silent wrong answer, worse than
+    the loud failure it was filed next to.  The placeholder now sits inside
+    double quotes.  The rows below measure a directory whose path contains a
+    space, sitting next to a sibling whose name is that path TRUNCATED at the
+    space and which holds a DIFFERENT report — so the digest the recipe
+    prints says WHICH corpus it measured.
+  * The guard fires on a space-bearing path too, under BOTH interpreters: the
+    empty space-bearing directory is what is measured, not its prefix.
   * The command line pasted VERBATIM — placeholder unsubstituted — never
-    reports a measurement.  `<REPORTS-DIR>` lexes as shell redirections, so
-    bash exits 2 before python starts.  That is why the shipped prose now
-    says the recipe can be copied verbatim *once the directory is substituted*.
+    reports a measurement.  The placeholder now sits inside double quotes, so
+    bash hands python the LITERAL text `<REPORTS-DIR>` as the directory, the
+    glob finds no report there, and the recipe's own guard exits non-zero.
+    (Before the quoting fix the same paste was a shell SYNTAX ERROR —
+    `<REPORTS-DIR>` lexed as redirections and bash exited 2 before python
+    started.  Both fail; what changed is the exit status and the diagnostic.)
+    That is why the shipped prose says the recipe can be copied verbatim
+    *once the directory is substituted*.
 
 THE BYTECODE TRAP.  CPython validates a cached `.pyc` by the source's mtime
 (SECONDS) and size, so a same-length mutation inside the same second leaves
@@ -60,14 +78,27 @@ REPO = HERE.parents[2]
 MODULE = REPO / "scripts" / "verdict_tokens.py"
 TWIN = REPO / "scripts" / "gate" / "tests" / "test_verdict_harvest.py"
 
-# The recipe's first line and its terminator, as they are shipped.
-START = "python3 - <REPORTS-DIR> <<'PY'"
+# The recipe's command line, as it is shipped.  The placeholder sits INSIDE
+# DOUBLE QUOTES, so a substituted path that contains a SPACE reaches
+# `sys.argv[1]` as ONE argument instead of being split by the shell.
+START = """python3 - "<REPORTS-DIR>" <<'PY'"""
+# The PRE-FIX command line (the placeholder unquoted).  The lift accepts it
+# ONLY so that this checker's fail-without arm -- which reverts the two shipped
+# copies and keeps this file -- lifts the recipe as it was BEFORE the quoting
+# fix, so the rows below fail because the recipe measured the WRONG corpus
+# and not because the lift could not find the block at all.  A file carrying
+# neither form raises, loudly.
+LEGACY_START = "python3 - <REPORTS-DIR> <<'PY'"
 END = "PY"
 
 # The one report the success legs measure.  Its bytes are the corpus, so its
 # digest is the corpus digest the recipe must print.
 REPORT_NAME = "rev-synthetic.md"
 REPORT_TEXT = "VERDICT: ACCEPT\n"
+# The report in the space-bearing directory.  Its bytes DIFFER from
+# `REPORT_TEXT`'s, so the digest the recipe prints says WHICH of the two
+# directories it measured.
+SPACED_REPORT_TEXT = "VERDICT: REJECT\n"
 
 
 def lift(path):
@@ -77,15 +108,17 @@ def lift(path):
     is on disk, so what this module runs is what the file ships.
     """
     lines = path.read_text(encoding="utf-8").split("\n")
-    try:
-        first = lines.index(START)
-    except ValueError:
-        raise AssertionError("no recipe block in %s" % path)
-    try:
-        last = lines.index(END, first + 1)
-    except ValueError:
-        raise AssertionError("no PY terminator in %s" % path)
-    return "\n".join(lines[first:last + 1])
+    for start in (START, LEGACY_START):
+        try:
+            first = lines.index(start)
+        except ValueError:
+            continue
+        try:
+            last = lines.index(END, first + 1)
+        except ValueError:
+            raise AssertionError("no PY terminator in %s" % path)
+        return "\n".join(lines[first:last + 1])
+    raise AssertionError("no recipe block in %s" % path)
 
 
 class VerdictRecipeTest(unittest.TestCase):
@@ -104,6 +137,29 @@ class VerdictRecipeTest(unittest.TestCase):
         cls.one.mkdir(parents=True)
         (cls.one / REPORT_NAME).write_text(REPORT_TEXT, encoding="utf-8")
         cls.missing = pathlib.Path(cls._tmp.name) / "not-there"
+
+        # The SPACE-bearing pair.  `spaced` holds a report whose bytes DIFFER
+        # from `trunc`'s, and `trunc` is exactly `spaced`'s name TRUNCATED at
+        # the space -- so a shell that splits the substituted path measures
+        # `trunc` and reports ITS digest.  That is the discriminating pair:
+        # the digest the recipe prints says WHICH corpus it measured.
+        cls.trunc = pathlib.Path(cls._tmp.name) / "with"
+        cls.trunc.mkdir(parents=True)
+        (cls.trunc / REPORT_NAME).write_text(REPORT_TEXT, encoding="utf-8")
+        cls.spaced = pathlib.Path(cls._tmp.name) / "with space"
+        cls.spaced.mkdir(parents=True)
+        (cls.spaced / REPORT_NAME).write_text(SPACED_REPORT_TEXT,
+                                              encoding="utf-8")
+
+        # The same shape, but with the space-bearing directory EMPTY: its
+        # truncated prefix still holds a report, so the UNQUOTED command line
+        # measures the prefix and exits 0.
+        cls.trunc_empty = pathlib.Path(cls._tmp.name) / "void"
+        cls.trunc_empty.mkdir(parents=True)
+        (cls.trunc_empty / REPORT_NAME).write_text(REPORT_TEXT,
+                                                   encoding="utf-8")
+        cls.spaced_empty = pathlib.Path(cls._tmp.name) / "void with space"
+        cls.spaced_empty.mkdir(parents=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -133,7 +189,8 @@ class VerdictRecipeTest(unittest.TestCase):
     def test_the_two_shipped_copies_of_the_recipe_are_byte_identical(self):
         a = lift(MODULE)
         b = lift(TWIN)
-        self.assertTrue(a.startswith(START), "the lifted block is not the recipe")
+        self.assertTrue(a.startswith((START, LEGACY_START)),
+                        "the lifted block is not the recipe")
         self.assertEqual(
             hashlib.md5(a.encode()).hexdigest(),
             hashlib.md5(b.encode()).hexdigest(),
@@ -141,6 +198,17 @@ class VerdictRecipeTest(unittest.TestCase):
             "--- %s\n%s\n--- %s\n%s"
             % (MODULE, a, TWIN, b))
         self.assertEqual(a, b)
+
+    def test_the_shipped_command_line_quotes_the_placeholder(self):
+        # The quoting IS the fix.  Without it the shell splits a substituted
+        # path that contains a space and the recipe measures the truncated
+        # prefix -- silently, with exit 0.
+        self.assertEqual(lift(MODULE).split("\n")[0], START,
+                         "the shipped command line does not quote the "
+                         "placeholder:\n%s" % lift(MODULE).split("\n")[0])
+        self.assertEqual(lift(TWIN).split("\n")[0], START,
+                         "the twin's command line does not quote the "
+                         "placeholder:\n%s" % lift(TWIN).split("\n")[0])
 
     # -- the guard fails when it measures nothing ---------------------------
 
@@ -171,6 +239,39 @@ class VerdictRecipeTest(unittest.TestCase):
         self.assertIn("no rev-*.md", err)
         self.assertNotIn("multi=", out)
 
+    # -- the path that contains a SPACE --------------------------------------
+
+    def test_the_recipe_measures_the_directory_named_when_its_path_has_a_space(self):
+        # THE FIX.  The shipped command line used to substitute
+        # `<REPORTS-DIR>` UNQUOTED, so the shell split the substituted path at
+        # the space: `sys.argv[1]` became the TRUNCATED PREFIX, a directory
+        # that existed and held a report, so the recipe measured THAT and
+        # reported the measurement with EXIT 0.  The digest the recipe prints
+        # says which corpus it measured -- so both digests are checked.
+        rc, out, err = self.run_recipe(self.spaced)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("corpus_md5=%s"
+                      % hashlib.md5(SPACED_REPORT_TEXT.encode()).hexdigest(), out)
+        self.assertNotIn("corpus_md5=%s"
+                         % hashlib.md5(REPORT_TEXT.encode()).hexdigest(), out)
+
+    def test_the_recipe_fails_on_an_empty_directory_whose_path_has_a_space(self):
+        # The guard must fire on the space-bearing directory ITSELF.  Its
+        # truncated prefix still holds a report, so the unquoted command line
+        # measures the prefix and exits 0.
+        rc, out, err = self.run_recipe(self.spaced_empty)
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn("no rev-*.md", err)
+        self.assertNotIn("multi=", out)
+
+    def test_the_recipe_fails_on_an_empty_directory_whose_path_has_a_space_under_pythonoptimize(self):
+        # The `-O` leg of the same guard -- the one that was missing once
+        # already, when the guard was an `assert`.
+        rc, out, err = self.run_recipe(self.spaced_empty, optimize=True)
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn("no rev-*.md", err)
+        self.assertNotIn("multi=", out)
+
     # -- the admitting twins: the recipe still works ------------------------
 
     def test_the_recipe_measures_a_directory_that_holds_a_report(self):
@@ -190,11 +291,23 @@ class VerdictRecipeTest(unittest.TestCase):
     # -- the pasted command line -------------------------------------------
 
     def test_the_command_line_pasted_verbatim_never_reports_a_measurement(self):
-        # `<REPORTS-DIR>` lexes as shell redirections, so bash exits 2 before
-        # python starts.  Whatever the reason, a literal paste must NEVER
-        # report a measurement.
+        # Whatever the reason, a literal paste must NEVER report a
+        # measurement.
         rc, out, err = self.run_recipe(self.one, literal=True)
         self.assertNotEqual(rc, 0, out + err)
+        self.assertNotIn("multi=", out)
+
+    def test_the_command_line_pasted_verbatim_reports_the_recipe_s_own_guard(self):
+        # The quoting changed the literal paste's FAILURE MODE: before, the
+        # placeholder lexed as shell redirections and bash exited 2 with a
+        # syntax error; now the placeholder is inside double quotes, so python
+        # receives the LITERAL text `<REPORTS-DIR>` as the directory, the glob
+        # finds no report there and the recipe's own guard exits non-zero.
+        # Both fail; only the diagnostic changed -- and NEITHER reports a
+        # measurement.
+        rc, out, err = self.run_recipe(self.one, literal=True)
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn("no rev-*.md", err)
         self.assertNotIn("multi=", out)
 
 

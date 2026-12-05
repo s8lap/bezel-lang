@@ -65,12 +65,19 @@ the recipe for this figure.)
 THE RECIPE -- run it from the repository root with the run's `reviews/`
 directory as the argument.  It is written FLUSH LEFT so that it can be copied
 verbatim ONCE THE DIRECTORY IS SUBSTITUTED into the `<REPORTS-DIR>` placeholder
-on the command line -- pasted unsubstituted, the angle brackets are read as
-shell redirections and bash exits 2 with a syntax error before python starts.
-And it FAILS (non-zero exit) when it measures nothing: the guard is a
-`sys.exit`, not an `assert`, so it holds under `PYTHONOPTIMIZE=1` too.
+on the command line -- and that placeholder sits INSIDE DOUBLE QUOTES, so the
+substituted path reaches `sys.argv[1]` as ONE argument even when it contains a
+SPACE (unquoted, the shell SPLIT the path at the space, and the recipe measured
+the truncated prefix and reported that measurement with exit 0).  The shell
+still acts on `$`, a backtick, `"` and `\\` inside double quotes, so a path
+holding one of those has to be escaped by the reader (a backslash before each
+of them).  Pasted unsubstituted the recipe measures nothing -- python takes the
+literal text `<REPORTS-DIR>` as `sys.argv[1]`, the glob finds no report there,
+and the guard below exits non-zero -- so a literal paste never reports a
+measurement.  And it FAILS (non-zero exit) when it measures nothing: the guard
+is a `sys.exit`, not an `assert`, so it holds under `PYTHONOPTIMIZE=1` too.
 
-python3 - <REPORTS-DIR> <<'PY'
+python3 - "<REPORTS-DIR>" <<'PY'
 import glob, hashlib, sys
 sys.path.insert(0, "scripts")
 import verdict_tokens as v
