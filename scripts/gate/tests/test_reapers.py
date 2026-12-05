@@ -888,6 +888,61 @@ class GcLaneBuildsTest(_GcBase):
         self.assertNotIn("would reap orphaned lane build tree %s" % live, r.stdout)
         self.assertTrue(live.exists(), r.stdout)
 
+    def test_a_space_in_the_worktree_path_keeps_its_lane_build_tree(self):
+        """THE REGRESSION (#10342), guard (1) of the lane-builds scope, `--apply`.
+
+        `live_wts` — the list of still-registered worktrees — was built with
+        `awk '/^worktree /{print $2}'`. `$2` is WHITESPACE-SPLIT, so a worktree
+        path containing a space was truncated at the first one, and BOTH values
+        guard (1) derives were computed from the truncated string: the bare
+        basename (`grep -qxF`) and the 8-hex digest. `lane_setup.sh` digests the
+        FULL canonical path, so the tree name the reaper looked for was never
+        the tree name on disk — the guard missed, and `--apply` reaped the lane
+        build tree of a worktree that is still registered. Measured: stderr
+        empty, rc 0.
+
+        The tree is named exactly the way `lane_setup.sh` names it, from the
+        FULL path, so the row reads the data the fix handles rather than a
+        constant name."""
+        root = self.build_root()
+        self.repo.git("branch", "lane-sp-ref", "main")
+        wt = self.add_wt("lane sp", "lane-sp-ref")
+        crc = subprocess.run(["cksum"], input=str(wt),
+                             capture_output=True, text=True).stdout.split()[0]
+        live = self.tree(root, "lane sp-%08x" % int(crc))
+        r = self.gc_builds(root, "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("reap orphaned lane build tree %s" % live, r.stdout)
+        self.assertTrue(live.exists(),
+                        "a REGISTERED worktree's lane build tree must survive a "
+                        "space in its path:\n" + r.stdout)
+
+    def test_a_trailing_space_in_the_worktree_path_keeps_its_lane_build_tree(self):
+        """THE SECOND HALF of #10342 — the token the issue's suggested fix misses.
+
+        `substr($0,10)` alone is NOT enough: the line then goes through
+        `while read -r _wtpath`, and `read` with the DEFAULT IFS strips leading
+        and trailing IFS whitespace. A path ENDING in a space therefore arrived
+        one byte short even with the awk side fixed, so the digest still differed
+        from `lane_setup.sh`'s and `--apply` still reaped the tree. Measured on a
+        scratch copy carrying `substr($0,10)` and nothing else: REAPED.
+
+        So the fix is two tokens — `substr($0,10)` AND `IFS= read -r` — and this
+        row is red on the base, red on a `substr`-only variant, and green only on
+        both together."""
+        root = self.build_root()
+        self.repo.git("branch", "lane-tr-ref", "main")
+        wt = self.add_wt("lane-trail ", "lane-tr-ref")
+        crc = subprocess.run(["cksum"], input=str(wt),
+                             capture_output=True, text=True).stdout.split()[0]
+        live = self.tree(root, "lane-trail -%08x" % int(crc))
+        r = self.gc_builds(root, "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("reap orphaned lane build tree %s" % live, r.stdout)
+        self.assertTrue(live.exists(),
+                        "a REGISTERED worktree's lane build tree must survive a "
+                        "TRAILING space in its path:\n" + r.stdout)
+
     def test_a_lane_build_tree_a_live_lane_claims_is_kept(self):
         # The lane's worktree is NOT a registered worktree of this repo (a
         # cross-repo lane) and the tree has NO backref, so the registered-

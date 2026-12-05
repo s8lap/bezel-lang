@@ -943,8 +943,35 @@ if [ "$DO_BUILDS" = 1 ] && [ "$BUILDS_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
     # from under a running lane. Computed in bash, not inside awk — the awk form
     # needs four levels of nested quoting to shell out for cksum, which is a
     # cost with no benefit here.
+    # fix #10342: TWO byte-losing steps sat between git's porcelain record and
+    # guard (1), and a worktree path with a SPACE went through both.
+    #
+    # (a) `awk '{print $2}'` splits the record on WHITESPACE, so a path with a
+    #     space was truncated at the first one. The porcelain record's keyword
+    #     is a FIXED 9-byte `worktree `, so `substr($0,10)` takes everything
+    #     after it with no field splitting at all — the idiom this script
+    #     already uses for the same git output at the P_LOCKED read and at the
+    #     worktree loop. Measured on real porcelain (gawk 5.4.1): `$2` truncates
+    #     a space, a tab, a leading space and a trailing space; `substr($0,10)`
+    #     returns all four byte-exactly, in `LC_ALL=C` AND `en_US.UTF-8`, and
+    #     for an invalid-UTF-8 path (gawk warns, the bytes still arrive).
+    #     `git worktree list --porcelain` does NOT quote paths, so nothing else
+    #     has to be undone.
+    #
+    # (b) `read -r` with the DEFAULT IFS strips leading and trailing IFS
+    #     whitespace from the line, so a path ENDING in a space still arrived
+    #     one byte short even with (a) fixed — and `lane_setup.sh` digests the
+    #     FULL canonical path, so the digest differed from the tree name on
+    #     disk. `IFS= read -r` carries the line verbatim.
+    #
+    # Both derive the SAME string guard (1) compares against, and both derive it
+    # from the full path: with either one left in place a REGISTERED worktree's
+    # lane-build tree was reaped, silently (empty stderr, rc 0 — measured).
+    # Nothing is refused: the path on disk is exactly the string held here, so
+    # the exact comparison is lossless and a refusal would be a new
+    # over-refusal of a legitimate path.
     live_wts=""
-    while read -r _wtpath; do
+    while IFS= read -r _wtpath; do
       [ -n "$_wtpath" ] || continue
       _b="$(basename "$_wtpath")"
       _dg="$(printf '%s' "$_wtpath" | cksum | awk '{printf "%08x", $1}')"
@@ -952,7 +979,7 @@ if [ "$DO_BUILDS" = 1 ] && [ "$BUILDS_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
 $_b-$_dg
 "
     done <<EOF_WTS
-$(git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2}')
+$(git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0,10)}')
 EOF_WTS
     # fix #10299 (fix-forward, rev-n30): guard (2) takes its OWN /proc scan,
     # HERE, for every tree — as the BASE did. The first version of the #10299
