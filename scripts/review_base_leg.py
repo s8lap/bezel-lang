@@ -245,18 +245,27 @@ GIT_UNRUNNABLE = 127
 
 
 def git(repo, *args):
-    """-> (rc, stdout+stderr text).  Never raises.
+    """-> (rc, stdout+stderr text).  Never raises `OSError`.
 
     `rc` is 0 when the command SUCCEEDED, git's own exit code when it RAN and
     failed, and GIT_UNRUNNABLE when it could not be RUN AT ALL: `git` is
     absent from PATH, or `repo` is not a directory the process can enter.
     `subprocess.run` raises OSError in those cases, and it is caught here, so
-    the function really does never raise - the docstring used to say "Never
+    the function never raises `OSError` - the docstring used to say "Never
     raises" while it raised FileNotFoundError (issue #10353).  An inability
     to run git is an inability to MEASURE, never a measurement, so it is
     reported the way a git command that FAILED is reported: a non-zero rc.
     Every caller already reads a non-zero rc as CANNOT MEASURE - the existing
     exit-2 path - so this needs no new state and no new exit code.
+
+    TWO SHAPES STILL RAISE, and NEITHER is reachable from this script
+    (MEASURED, issue #10366): a `repo` that is not a path raises TypeError
+    from `os.path.isdir` (`repo=None` raised TypeError here, while the
+    pre-#10353 script returned git's own rc - 128 outside a repository -
+    because `subprocess.run(cwd=None)` means "the current directory"), and an
+    ARGUMENT containing a NUL byte raises ValueError from `subprocess.run`.
+    `main()` passes an absolute path, and every argument is a literal or an
+    argv string - and an argv string cannot contain a NUL byte.
     """
     if not os.path.isdir(repo):
         if os.path.exists(repo):
@@ -268,6 +277,17 @@ def git(repo, *args):
         p = subprocess.run(('git',) + args, cwd=repo, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, errors='replace')
     except OSError as exc:
+        # MEASURED (issue #10366): the OSError names the path that FAILED -
+        # the WORKING DIRECTORY when the child could not enter it, and the
+        # PROGRAM (`git`) when the exec itself failed.  The errno NUMBER
+        # cannot tell the two apart (EACCES is "git is not executable" AND
+        # "the directory is not searchable"; ENOENT is "git is absent" AND
+        # "the directory is gone"), so the FILENAME is what discriminates.
+        # Naming git when the DIRECTORY is what failed sends an operator
+        # looking for a missing binary instead of for permissions on a path.
+        if exc.filename is not None and exc.filename == repo:
+            return GIT_UNRUNNABLE, ('the working directory %s could not be '
+                                    'entered: %s' % (repo, exc))
         return GIT_UNRUNNABLE, 'git could not be executed: %s' % exc
     return p.returncode, p.stdout
 

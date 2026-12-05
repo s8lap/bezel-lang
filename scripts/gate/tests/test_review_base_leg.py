@@ -402,8 +402,10 @@ class UnrunnableGit(unittest.TestCase):
     tree that was never measured, and indistinguishable from a real FAIL to
     anything reading the exit code.
 
-    All four rows below are RED on the pre-fix script, which exits 1 (and
-    prints a traceback) where they require 2.
+    The four exit-code rows below are RED on the pre-fix script, which exits 1
+    (and prints a traceback) where they require 2.  The two rows after them
+    are about what the script SAYS rather than what it returns, and they are
+    RED on the pre-#10366 script for the same reason: the text was wrong.
     """
 
     def setUp(self):
@@ -462,6 +464,49 @@ class UnrunnableGit(unittest.TestCase):
     def test_git_docstring_documents_the_unrunnable_rc(self):
         """The docstring must name the rc it reports when git cannot run."""
         self.assertIn('GIT_UNRUNNABLE', self.mod.git.__doc__)
+
+    def test_git_docstring_does_not_claim_to_never_raise(self):
+        """The summary must name the exception class it does NOT raise (#10366).
+
+        `git()` catches OSError and only OSError, so the unqualified "Never
+        raises." was false: a `repo` that is not a path raises TypeError out
+        of `os.path.isdir`, and an ARGUMENT carrying a NUL byte raises
+        ValueError out of `subprocess.run`.  Neither shape is reachable from
+        the script, but a claim that is false where the evidence is next to
+        it is still a false claim, so the summary names the class it does
+        guarantee and the body names the two that still raise.
+        """
+        summary = self.mod.git.__doc__.splitlines()[0]
+        self.assertIn('OSError', summary)
+        self.assertNotIn('Never raises.', summary)
+        self.assertIn('TypeError', self.mod.git.__doc__)
+        self.assertIn('ValueError', self.mod.git.__doc__)
+
+    @unittest.skipIf(os.geteuid() == 0,
+                     'root can enter a mode-000 directory: the shape cannot be '
+                     'built')
+    def test_unsearchable_working_directory_names_the_directory(self):
+        """A path that cannot be ENTERED must not be blamed on git (#10366).
+
+        `subprocess.run` raises OSError naming the path that failed: the
+        WORKING DIRECTORY when the child could not enter it, the PROGRAM
+        (`git`) when the exec itself failed.  The errno number cannot tell
+        the two apart - EACCES is "git is not executable" AND "the directory
+        is not searchable" - so the message has to say which one failed.  An
+        operator told "git could not be executed" goes looking for a missing
+        binary when the real problem is permissions on a path.
+        """
+        blocked = os.path.join(self.td, 'blocked')
+        os.makedirs(blocked, exist_ok=True)
+        os.chmod(blocked, 0)
+        try:
+            rc, out = self.mod.git(blocked, 'rev-parse', '--git-dir')
+        finally:
+            os.chmod(blocked, 0o700)
+        self.assertEqual(rc, self.mod.GIT_UNRUNNABLE, out)
+        self.assertIn('the working directory', out)
+        self.assertIn(blocked, out)
+        self.assertNotIn('git could not be executed', out)
 
 
 class RootCoverage(unittest.TestCase):
