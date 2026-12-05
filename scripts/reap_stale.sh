@@ -59,7 +59,14 @@
 #              readings of it are protected — the legacy one (a `#` starts a
 #              comment, blanks are trimmed) and the line verbatim — so a path
 #              carrying a `#` or a trailing blank is not silently shortened to
-#              a prefix that matches nothing (fix #10346).
+#              a prefix that matches nothing (fix #10346).  A LOCKED
+#              worktree's path is protected under both readings too — the
+#              legacy one and the path exactly as git printed it — so a locked
+#              path carrying an EDGE BLANK is not silently shortened to a
+#              prefix that matches no cwd (fix #10355).  A locked path
+#              carrying a NEWLINE is a DIFFERENT site — that one is truncated
+#              by the RECORD parse, not by the line's blanks, and this fix
+#              does not reach it (Refs: #10364).
 #
 #   TIER W — WAITER-TARGET-SATISFIED, at any age. A waiter loop whose target
 #              is satisfied but which provably cannot see it: its own
@@ -296,12 +303,90 @@ canon() { realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"; }
 in_tree() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }
 PROTECTED=()
 load_protected() {
-  local repo top common l _pf_legacy
+  local repo top common l _pf_legacy _pl_legacy
   repo="$HERE/.."
   top="$(git rev-parse --show-toplevel 2>/dev/null)" && PROTECTED+=("$(canon "$top")")
   common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" &&
     PROTECTED+=("$(canon "$(dirname "$common")")")
-  while read -r l; do [ -n "$l" ] && PROTECTED+=("$(canon "$l")"); done < <(
+  # fix #10355: a LOCKED worktree whose path carries an EDGE BLANK is protected
+  # VERBATIM as well as with the legacy reading — the same UNION the --protect
+  # parser below uses (fix #10346), over the same kind of evidence.
+  #
+  # WHY: `read -r` with the DEFAULT IFS strips a path's leading and trailing
+  # whitespace, so a LOCKED worktree whose path ends in a blank entered
+  # PROTECTED with the blank GONE. The other side of the comparison is NOT
+  # consistent with that: the cwd is read VERBATIM from /proc/<pid>/cwd
+  # (`protected_root`), and the comparison is a PREFIX test (`in_tree`), so a
+  # SHORTENED protected root can never match it. (The sibling site in
+  # scripts/gc_scratch.sh is SAFE: there both sides are stripped and compared
+  # for EQUALITY, so they agree.)
+  #
+  # MEASURED end to end on a throwaway repo with SIX worktrees — LOCKED ones
+  # whose path ends in a SPACE, in a TAB, in neither (the control) and with a
+  # blank in the MIDDLE, plus an UNLOCKED one (the over-protection control) —
+  # and one process cwd'd inside each, DRY RUN (the reaper was never given
+  # --kill):
+  #   cwd '…/wt/locked '   -> STALE tier=B (NOT exempt)   <- the harm
+  #   cwd '…/wt/locked\t'  -> STALE tier=B (NOT exempt)   <- the harm, tab
+  #   cwd '…/wt/locked'    -> protected pid=… (exempt)    <- the control
+  #   cwd '…/wt/mid blank' -> protected pid=… (exempt)    <- the control, middle
+  #   cwd '…/wt/nl\nhere'  -> STALE tier=B (NOT exempt)   <- NOT this fix, see below
+  #   cwd '…/wt/unlocked'  -> STALE tier=B (NOT exempt)   <- the over-protection control
+  # The controls prove the exemption mechanism works, that it is the trailing
+  # whitespace that breaks it, and that a path the operator did not lock is
+  # still listed. Identical on the base.
+  #
+  # BOTH readings are protected, not one: the LEGACY reading (what every
+  # earlier revision protected) and the VERBATIM reading (the path exactly as
+  # git printed it — git prints it RAW, it does not C-quote a trailing blank).
+  # The union cannot LOSE a protection; what it can add is the operator's OWN
+  # tree and the trees under it — the safe direction. A line of nothing but
+  # whitespace names no path (and `canon` would resolve it against the
+  # reaper's OWN cwd), so it is dropped, exactly as the legacy reading drops
+  # it.
+  #
+  # THE GROWTH IS BOUNDED, not open-ended: an extra entry is added ONLY for a
+  # line that differs from its legacy reading, so the LOCKED list contributes
+  # at most TWO entries per locked worktree, and the whole PROTECTED set stays
+  # at (2 for the main checkout and the git-common dir) + (at most 2 x the
+  # locked worktrees) + (the --protect file's own entries). MEASURED on a repo
+  # with SIX locked worktrees, FOUR of them carrying an edge blank: 7 entries
+  # on the base, 11 on this fix (the 4 verbatim readings), 11 <= 2 x 6 = 12.
+  # Every cwd that became exempt is the operator's own edge-blank locked path
+  # or a tree under it; the neighbours that share its prefix (`…/wt/b2`,
+  # `…/wt/bother`) are listed on both arms.
+  #
+  # THE LEGACY READING HERE IS EXACT, NOT APPROXIMATE, and it is `[[:blank:]]`
+  # — NOT the `[[:space:]]` the --protect parser below uses. The base read
+  # THIS line with the DEFAULT IFS, and bash's `read` strips exactly the IFS
+  # whitespace that can survive a line read: SPACE and TAB (the newline
+  # terminates the line, so it cannot be one of them). `[[:blank:]]` is
+  # exactly SPACE and TAB. MEASURED over 16 edge-byte classes: the base's
+  # reading and `[[:blank:]]` agree on ALL 16; `[[:space:]]` differs on
+  # CR/VT/FF, where it would protect a path the base never protected. The
+  # --protect parser is a different site with a different base: it reads with
+  # `IFS= read` and does its own trimming, so `[[:space:]]` IS its base
+  # semantics there.
+  #
+  # ONLY THE TRAILING EDGE IS REACHABLE: git prints a worktree path ABSOLUTE
+  # (MEASURED: `git worktree add` with a RELATIVE path is stored and printed
+  # absolute), so the line's leading edge is `/` and the base's read could
+  # never shorten a worktree path at its front. A blank in the MIDDLE of a
+  # path was therefore never shortened either — MEASURED: such a path was
+  # exempt on the base too.
+  #
+  # WHAT THIS DOES NOT COVER: a locked path carrying a NEWLINE. `git worktree
+  # list --porcelain` prints such a path RAW, so it spans TWO LINES and the
+  # `awk` below keeps only the first — the truncation happens in the RECORD
+  # parse, before any reading of the line exists, so neither reading of the
+  # truncated line can match the cwd. MEASURED: that path is still STALE
+  # tier=B on this fix. Refs: #10364.
+  while IFS= read -r l || [ -n "$l" ]; do
+    _pl_legacy="$(printf '%s' "$l" | sed 's/^[[:blank:]]*//; s/[[:blank:]]*$//')"
+    [ -n "$_pl_legacy" ] || continue
+    PROTECTED+=("$(canon "$_pl_legacy")")
+    [ "$_pl_legacy" != "$l" ] && PROTECTED+=("$(canon "$l")")
+  done < <(
     git -C "$repo" worktree list --porcelain 2>/dev/null |
       awk '/^worktree /{p=substr($0,10)} /^locked/{print p}')
   if [ -n "$PROTECT_FILE" ]; then

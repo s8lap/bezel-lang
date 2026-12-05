@@ -34,7 +34,12 @@ only build/ of dirty ones). These tests pin that behaviour:
   reap_stale.sh  an idle parent of a working child is exempt; a self-matching
                  `while pgrep -f X` waiter is STALE tier=W at any age; a process
                  cwd'd in a --protect path is exempt — including when that
-                 path carries a '#' or ends in a blank (fix #10346).
+                 path carries a '#' or ends in a blank (fix #10346); a process
+                 cwd'd in a LOCKED worktree is exempt — including when that
+                 worktree's path ends in a blank or a tab (fix #10355: the
+                 locked list was read with the DEFAULT IFS, so the path's edge
+                 blank was stripped while the cwd is read VERBATIM from
+                 /proc, and the prefix test could never match).
 
 Every repo is a throwaway; gc_scratch.sh only ever gets worktree scopes here,
 the one --builds scope that is exercised points BEZEL_LANE_BUILD_ROOT at a
@@ -1789,9 +1794,47 @@ class ReapStaleTest(unittest.TestCase):
         cls.live_target = spawn("exec sleep 600")
         cls.kill0 = spawn("while kill -0 %d 2>/dev/null; do sleep 100; done" % cls.live_target.pid)
         cls.until_missing = spawn("until test -f %s/never-%s; do sleep 100; done" % (cls.tmp, mk))
+        # ── fix #10355: a LOCKED worktree whose path ends in a BLANK ───────────
+        #
+        # reap_stale.sh reads the LOCKED-worktree list of the repo the SCRIPT
+        # lives in (`repo="$HERE/.."`), so this needs a COPY of the script in a
+        # throwaway repo: THREE LOCKED worktrees — one whose path ends in a
+        # blank, one whose path ends in a TAB, and one whose path does not
+        # (the control). `read -r` with the DEFAULT IFS strips the path's
+        # trailing blank, so the protected root was SHORTENED while the cwd is
+        # read VERBATIM from /proc — and the comparison is a PREFIX test, so
+        # the two could never match: the process was listed STALE tier=B, i.e.
+        # reapable, and `--kill` would have killed it.
+        #
+        # The NEIGHBOUR of that case is here too — a path that ends in a TAB —
+        # because the base's read strips the IFS whitespace (SPACE and TAB) at
+        # the END of the line, and git prints the worktree path ABSOLUTE, so
+        # the line's leading edge is never whitespace: the trailing edge is
+        # the ONLY edge of a worktree path the base could shorten.
+        cls.locked_root = cls.tmp / "lockedroot"
+        (cls.locked_root / "scripts").mkdir(parents=True)
+        for _f in ("reap_stale.sh", "reap_waiter_target.py"):
+            shutil.copy2(SCRIPTS / _f, cls.locked_root / "scripts" / _f)
+        cls.locked_repo = Repo(cls.locked_root, git_env(cls.tmp))
+        cls.locked_blank = cls.tmp / "lockedwt" / "locked "
+        cls.locked_plain = cls.tmp / "lockedwt" / "locked"
+        cls.locked_tab = cls.tmp / "lockedwt" / "locked\t"
+        cls.locked_blank.parent.mkdir(parents=True, exist_ok=True)
+        for _p, _b in ((cls.locked_blank, "wtblank"), (cls.locked_plain, "wtplain"),
+                       (cls.locked_tab, "wttab")):
+            cls.locked_repo.git("worktree", "add", "-q", str(_p), "-b", _b)
+            cls.locked_repo.git("worktree", "lock", str(_p))
+        cls.locked_blank_proc = spawn(": agent_check.sh %s-lblank; sleep 300 & wait" % mk,
+                                      cwd=str(cls.locked_blank))
+        cls.locked_plain_proc = spawn(": agent_check.sh %s-lplain; sleep 300 & wait" % mk,
+                                      cwd=str(cls.locked_plain))
+        cls.locked_tab_proc = spawn(": agent_check.sh %s-ltab; sleep 300 & wait" % mk,
+                                    cwd=str(cls.locked_tab))
         cls.procs = [cls.busy_parent, cls.idle_parent, cls.protected, cls.blind,
                      cls.live_target, cls.kill0, cls.until_missing,
-                     cls.hash_protected, cls.blank_protected]
+                     cls.hash_protected, cls.blank_protected,
+                     cls.locked_blank_proc, cls.locked_plain_proc,
+                     cls.locked_tab_proc]
         time.sleep(32)  # every candidate must be >= 30 s old
         cls.env = dict(os.environ, BEZEL_GATE_PIDFILE=str(cls.tmp / "no-gate.pid"))
 
@@ -1807,6 +1850,14 @@ class ReapStaleTest(unittest.TestCase):
 
     def reap(self, *args):
         return subprocess.run(["bash", str(REAP), "--settle", "3"] + list(args),
+                              env=self.env, capture_output=True, text=True, timeout=300)
+
+    def reap_locked(self, *args):
+        """The same, against the COPY of the script in the throwaway repo — so
+        `repo="$HERE/.."` is that repo and its LOCKED worktrees are the ones
+        the reaper reads."""
+        return subprocess.run(["bash", str(self.locked_root / "scripts" / "reap_stale.sh"),
+                               "--settle", "3"] + list(args),
                               env=self.env, capture_output=True, text=True, timeout=300)
 
     @staticmethod
@@ -1869,6 +1920,57 @@ class ReapStaleTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIsNone(self.stale_line(r.stdout, self.blank_protected.pid), r.stdout)
         self.assertIn("protected pid=%d " % self.blank_protected.pid, r.stdout)
+
+    def test_a_locked_worktree_whose_path_ends_in_a_blank_is_exempt(self):
+        """THE REGRESSION (#10355): the LOCKED-worktree list is read with the
+        DEFAULT IFS, so a locked path's trailing blank is STRIPPED — while the
+        cwd is read VERBATIM from /proc/<pid>/cwd and the comparison is a
+        PREFIX test, so the two can never match.
+
+        A process whose cwd is inside a LOCKED worktree (the warm pool, the
+        staging tree) is exempt from reaping ONLY if the locked list names it.
+        The exemption was therefore lost and the process was listed STALE
+        tier=B — i.e. reapable — with nothing on stderr, and `--kill` would
+        have SIGTERM/SIGKILLed it.  Harm class #4668.
+
+        The reaper reads the LOCKED list of the repo the SCRIPT lives in
+        (`repo="$HERE/.."`), so this runs a COPY of the script in a throwaway
+        repo whose worktrees are the ones under test.
+        """
+        r = self.reap_locked("--age", "30", "--orphan-age", "30", "--no-exclude-working")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # control: an ordinary locked worktree is exempt
+        self.assertIsNone(self.stale_line(r.stdout, self.locked_plain_proc.pid), r.stdout)
+        self.assertIn("protected pid=%d " % self.locked_plain_proc.pid, r.stdout)
+        # the locked path ends in a BLANK: the operator's tree must be spared
+        self.assertIsNone(self.stale_line(r.stdout, self.locked_blank_proc.pid), r.stdout)
+        self.assertIn("protected pid=%d " % self.locked_blank_proc.pid, r.stdout)
+
+    def test_a_locked_worktree_whose_path_ends_in_a_tab_is_exempt(self):
+        """The NEIGHBOUR of the same defect (#10355): the base's read strips
+        the IFS whitespace at the END of the line — SPACE and TAB — so a locked
+        path that ENDS in a TAB lost its exemption exactly as the trailing
+        blank did.  Two shapes, one mechanism, so the fix covers the class and
+        not just the reported case.
+
+        (A blank in the MIDDLE of a path is NOT a shape of this defect: git
+        prints the worktree path ABSOLUTE, so the line's leading edge is `/`
+        and the base's read never shortened it.  Measured: such a path was
+        exempt on the base too, so it is not asserted here — a row that is
+        green on the base pins nothing.)
+
+        (A NEWLINE inside the path is a DIFFERENT site — the record parse
+        truncates it before any reading of the line exists — and it is NOT
+        covered by this fix.  Refs: #10364.)
+        """
+        r = self.reap_locked("--age", "30", "--orphan-age", "30", "--no-exclude-working")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # control
+        self.assertIsNone(self.stale_line(r.stdout, self.locked_plain_proc.pid), r.stdout)
+        self.assertIn("protected pid=%d " % self.locked_plain_proc.pid, r.stdout)
+        # a locked path that ENDS in a TAB
+        self.assertIsNone(self.stale_line(r.stdout, self.locked_tab_proc.pid), r.stdout)
+        self.assertIn("protected pid=%d " % self.locked_tab_proc.pid, r.stdout)
 
     def test_a_waiter_on_a_live_target_is_never_aged_stale(self):
         r = self.reap("--age", "30", "--orphan-age", "30", "--no-exclude-working")
