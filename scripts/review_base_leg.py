@@ -23,7 +23,8 @@ four, so a reviewer cannot apply it incompletely:
   F1  the INDEX is the base's tree
        `git write-tree` == `git rev-parse <base>^{tree}`
   F2  the WORKING TREE agrees with the index
-       `git diff --quiet` exits 0
+       `git diff --quiet` exits 0, AND no index entry carries
+       `assume-unchanged` or `skip-worktree`
   F3  there is no UNTRACKED file anywhere
        `git ls-files --others --exclude-standard` is empty
        (this is what `git status --short`'s `??` lines report; `ls-files` is
@@ -37,6 +38,47 @@ F2 is what catches a stray UNSTAGED EDIT to a tracked file; F3 catches an
 UNTRACKED file; F4 catches an IGNORED file.  All three shapes leave the
 index and `git diff --quiet` untouched, which is why they need three
 different facts rather than one.
+
+WHY F2 ALSO READS THE INDEX FLAGS.  `git diff --quiet` compares the working
+tree with the index, and git SKIPS a file whose index entry is marked
+`assume-unchanged` or `skip-worktree` - the flag tells git to pretend the
+file has not changed.  So the comparison is not merely incomplete for that
+file: it is SUPPRESSED, and `git status --short` is blind to it as well.
+MEASURED: a tracked file edited in place and then marked
+`assume-unchanged` reads as CLEAN - `git diff --quiet` exits 0,
+`git status --short` is EMPTY, and `git write-tree` still equals the base's
+tree - while the file on disk differs from the index, so F2 certified a leg
+whose working-tree content differs from the base tree: the false accept
+#10335 exists to close, reached by a different road (#10349).  The flag is
+deliberate and is NOT carried by `clone`, `fetch` or `git worktree add`, so
+it is reachable in practice rather than only in theory: a producer sets it
+in its own worktree, and a reviewer certifying another worktree never sees
+it.  `skip-worktree` is the sibling flag and suppresses the same
+comparison (MEASURED: a tracked file edited in place and marked
+`skip-worktree` also reads as clean).
+
+While such a flag stands the comparison is NOT MEASURED, so F2 reports
+CANNOT MEASURE - the existing exit-2 path - and not a FAIL (which would
+claim the tree differs) and not a PASS.  `git ls-files -v` prints the tag
+of every index entry: `H` for a plain cached file, a LOWERCASE tag for
+`assume-unchanged`, and `S` for `skip-worktree` (the two together print
+`s`).  MEASURED on a throwaway repo, git 2.56.1; a symlink and an
+intent-to-add entry both read `H`, so neither is a false positive.
+
+WHY THE CERTIFIED PATH MUST BE THE WORKTREE'S TOP LEVEL.  Every listing
+and every pathspec is resolved against the CURRENT DIRECTORY, so a
+subdirectory narrows the measurement SILENTLY, and each command narrows it
+differently: MEASURED, from a subdirectory `git ls-files --others
+--exclude-standard` reports only the files UNDER it (an untracked file at
+the top level is not listed), the four roots' pathspecs match NOTHING (so
+F4 reads PASS on a tree that has an ignored file), and `git diff --quiet`
+narrows too under `diff.relative=true` (MEASURED: an edit at the top level
+then reads as no difference).  Each of those is a command that SUCCEEDS and
+returns an answer the fact then misreads as a whole-tree answer - the same
+class as the index flags above.  So the certified path must be the top
+level, checked with `git rev-parse --show-prefix` (empty exactly at the top
+level), and a subdirectory is CANNOT MEASURE - the existing exit-2 path -
+and never a PASS.
 
 WHY F4 ADMITS NO KIND FILTER AND NO EXCLUSION LIST.  An earlier revision of
 this script filtered F4 through a hand-written list of eleven file kinds, and
@@ -131,8 +173,10 @@ Usage:
 Exit 0 = every fact holds.  Exit 1 = at least one fact FAILS (the base leg
 is NOT CERTIFIED - check 12 has no verdict for this leg, so do not quote a
 count).  Exit 2 = a fact COULD NOT BE MEASURED (an unusable <base-ref>, an
-unmerged index, or a git command that FAILED): that is neither a PASS nor a
-FAIL, and check 12's NO VERDICT consequence applies.
+unmerged index, an index entry flagged `assume-unchanged`/`skip-worktree`, a
+certified path that is not the worktree's top level, or a git command that
+FAILED): that is neither a PASS nor a FAIL, and check 12's NO VERDICT
+consequence applies.
 
 NO FACT IS EVER A PASS BY DEFAULT.  F3 and F4 read a git listing, and a git
 command that fails returns no lines; an empty list from a failed command is
@@ -140,7 +184,11 @@ not an empty filesystem.  Both facts therefore report CANNOT MEASURE on a
 non-zero exit instead of PASS, and F2 separates `git diff --quiet`'s exit 1
 (a difference) from any other non-zero exit (git failing).  This is MEASURED,
 not assumed: with a pathspec git rejects (rc=128), F4 reports CANNOT MEASURE
-and the script exits 2.
+and the script exits 2.  The same discipline covers the two shapes that
+SUCCEED and report something the fact then misreads: an index entry flagged
+`assume-unchanged`/`skip-worktree` (F2), and a certified path that is not
+the worktree's top level (the whole run).  Both are CANNOT MEASURE, which
+is this script's existing exit-2 path - no new state and no new exit code.
 """
 
 import argparse
@@ -156,6 +204,21 @@ import tempfile
 # `scripts/gate/tests/test_review_base_leg.py` guards this tuple against the
 # 26 checks.
 SCAN_ROOTS = ('src', 'tests', 'docs', 'scripts')
+
+# The index flags that make git IGNORE a file when it compares the working
+# tree with the index.  `git ls-files -v` prints a tag for every index
+# entry: `H` for a plain cached file, a LOWERCASE tag for an entry marked
+# `assume-unchanged`, and `S` for an entry marked `skip-worktree` (the two
+# together print `s`).  MEASURED on a throwaway repo, git 2.56.1.  These are
+# the two flags that SUPPRESS the comparison `git diff --quiet` makes; the
+# other tags git can print (`M` unmerged, `R` removed, `C` update, `K` to be
+# killed, `?` other) do not suppress it - `git diff --quiet` still sees
+# those entries, and it reports a difference (exit 1), which is F2's FAIL.
+SUPPRESSING_TAGS = {
+    'h': 'assume-unchanged',
+    's': 'assume-unchanged + skip-worktree',
+    'S': 'skip-worktree',
+}
 
 
 def git(repo, *args):
@@ -178,6 +241,43 @@ def git_lines(repo, *args):
     if rc != 0:
         return rc, [], out
     return rc, [ln for ln in out.splitlines() if ln.strip()], out
+
+
+def git_zlines(repo, *args):
+    """-> (rc, list of NUL-separated entries, raw output).
+
+    The NUL-separated form is for `git ls-files -v -z`, whose entries carry
+    a TAG character and a path, and a path may contain a newline or a space
+    - so the entries are split on NUL and never on a line.  As with
+    `git_lines`, a non-zero exit returns NO entries, so a fact can tell
+    "git listed NOTHING" from "git FAILED".
+    """
+    rc, out = git(repo, *args)
+    if rc != 0:
+        return rc, [], out
+    return rc, [e for e in out.split('\0') if e], out
+
+
+def top_level_problem(repo):
+    """-> None when `repo` IS the worktree's top level, else the reason.
+
+    `git rev-parse --show-prefix` prints the path of the CURRENT DIRECTORY
+    relative to the worktree's top level, and it is EMPTY exactly at the
+    top level (MEASURED).  It is used instead of comparing paths because
+    every listing and every pathspec is resolved against the current
+    directory, and a subdirectory narrows them all - see the docstring.
+    """
+    rc, out = git(repo, 'rev-parse', '--show-prefix')
+    if rc != 0:
+        return ('git rev-parse --show-prefix exited %d: %s'
+                % (rc, out.strip().splitlines()[:1]))
+    prefix = out.strip()
+    if prefix:
+        return ('%s is %s inside the worktree, not its top level; the facts '
+                'are measured over a WHOLE worktree, and a subdirectory '
+                'narrows every listing and every pathspec - point --repo at '
+                'the top level' % (repo, prefix))
+    return None
 
 
 def certify(repo, base_ref):
@@ -209,16 +309,62 @@ def certify(repo, base_ref):
     # else is git FAILING, which is CANNOT MEASURE, not a FAIL and not a PASS.
     rc, out = git(repo, 'diff', '--quiet')
     if rc == 0:
-        facts.append(('F2 worktree == index', 'PASS',
-                      'git diff --quiet exited 0'))
+        diff_state, diff_detail = 'PASS', 'git diff --quiet exited 0'
     elif rc == 1:
-        facts.append(('F2 worktree == index', 'FAIL',
-                      'git diff --quiet exited 1 (a tracked file is edited '
-                      'in place)'))
+        diff_state, diff_detail = ('FAIL',
+                                   'git diff --quiet exited 1 (a tracked file is '
+                                   'edited in place)')
     else:
-        facts.append(('F2 worktree == index', 'CANNOT MEASURE',
-                      'git diff --quiet exited %d: %s'
-                      % (rc, out.strip().splitlines()[:1])))
+        diff_state, diff_detail = ('CANNOT MEASURE',
+                                   'git diff --quiet exited %d: %s'
+                                   % (rc, out.strip().splitlines()[:1]))
+
+    # ... AND the index must carry no flag that SUPPRESSES that comparison:
+    # `assume-unchanged` and `skip-worktree` tell git to pretend the file
+    # has not changed, so `git diff --quiet` - and `git status --short` -
+    # cannot see it (MEASURED: a tracked file edited in place and then
+    # marked `assume-unchanged` reads as CLEAN, and the certification would
+    # certify a leg whose working-tree content differs from the base tree).
+    # While such a flag stands the comparison is NOT MEASURED, so this is
+    # CANNOT MEASURE - the existing exit-2 path - and not a FAIL (which
+    # would claim the tree differs) and not a PASS.
+    rc, entries, out = git_zlines(repo, 'ls-files', '-v', '-z')
+    if rc != 0:
+        flag_state, flag_detail = ('CANNOT MEASURE',
+                                   'git ls-files -v -z exited %d: %s'
+                                   % (rc, out.strip().splitlines()[:1]))
+    else:
+        flagged = []
+        for entry in entries:
+            tag = entry[:1]
+            if tag in SUPPRESSING_TAGS:
+                path = entry[2:] if entry[1:2] == ' ' else entry[1:]
+                flagged.append('%s (%s) %s' % (tag, SUPPRESSING_TAGS[tag], path))
+        if flagged:
+            flag_state = 'CANNOT MEASURE'
+            flag_detail = ('the index carries %d flagged entr%s: %s - git does '
+                           'not compare those files with the working tree, so '
+                           'the comparison above is not a measurement of the '
+                           'whole tree; clear the flags (e.g. `git update-index '
+                           '--no-assume-unchanged --no-skip-worktree -- <paths>`) '
+                           'and certify again'
+                           % (len(flagged),
+                              'y' if len(flagged) == 1 else 'ies',
+                              ', '.join(flagged[:10])))
+        else:
+            flag_state, flag_detail = None, None
+
+    # A MEASURED difference wins: the leg is not certified either way.
+    details = [diff_detail]
+    if flag_state is not None:
+        details.append(flag_detail)
+    if diff_state == 'FAIL':
+        state = 'FAIL'
+    elif flag_state is not None:
+        state = 'CANNOT MEASURE'
+    else:
+        state = diff_state
+    facts.append(('F2 worktree == index', state, '; and '.join(details)))
 
     # ---- F3: no untracked file anywhere.
     rc, untracked, out = git_lines(repo, 'ls-files', '--others',
@@ -418,6 +564,55 @@ def self_test():
                    want_unmeasured='F4 no ignored file under the roots')
         finally:
             SCAN_ROOTS = saved_roots
+
+        # 11. An index entry flagged `assume-unchanged` is CANNOT MEASURE,
+        #     not a PASS.  The flag tells git to pretend the file has not
+        #     changed, so `git diff --quiet` - and `git status --short` -
+        #     cannot see an edit made in place (MEASURED: the file on disk
+        #     differs from the index and the tree still reads as clean).
+        #     While the flag stands the comparison is not MEASURED, so the
+        #     certification refuses the leg instead of certifying it.
+        with open(os.path.join(td, 'src', 'a.cpp'), 'a') as f:
+            f.write('// edited in place\n')
+        subprocess.run(('git', 'update-index', '--assume-unchanged', 'src/a.cpp'),
+                       cwd=td, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        expect('an assume-unchanged index entry', False, td, base,
+               want_unmeasured='F2 worktree == index')
+        subprocess.run(('git', 'update-index', '--no-assume-unchanged',
+                        'src/a.cpp'), cwd=td, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+        # 12. The sibling flag, `skip-worktree`, suppresses the same
+        #     comparison and is caught the same way.
+        with open(os.path.join(td, 'src', 'a.cpp'), 'a') as f:
+            f.write('// edited in place\n')
+        subprocess.run(('git', 'update-index', '--skip-worktree', 'src/a.cpp'),
+                       cwd=td, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        expect('a skip-worktree index entry', False, td, base,
+               want_unmeasured='F2 worktree == index')
+        subprocess.run(('git', 'update-index', '--no-skip-worktree', 'src/a.cpp'),
+                       cwd=td, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        subprocess.run(('git', 'checkout', '-q', '--', 'src/a.cpp'), cwd=td,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # 13. The certified path must be the worktree's TOP LEVEL.  Every
+        #     listing and every pathspec is resolved against the current
+        #     directory, so a subdirectory narrows F3 and F4 silently (and
+        #     F2 too under `diff.relative=true`).
+        sub = os.path.join(td, 'src')
+        if top_level_problem(td) is not None:
+            print('review_base_leg: SELF-TEST FAILED - the worktree\'s top '
+                  'level was refused', file=sys.stderr)
+            rc = 1
+        if top_level_problem(sub) is None:
+            print('review_base_leg: SELF-TEST FAILED - a subdirectory was '
+                  'accepted as the top level', file=sys.stderr)
+            rc = 1
+        print('self-test: a subdirectory is refused -> CANNOT MEASURE '
+              '(as required)')
     return rc
 
 
@@ -442,6 +637,21 @@ def main(argv):
     rc, _ = git(repo, 'rev-parse', '--git-dir')
     if rc != 0:
         print('review_base_leg: %s is not a git worktree' % repo,
+              file=sys.stderr)
+        return 2
+
+    # The certified path must be the WORKTREE'S TOP LEVEL.  Every listing
+    # and every pathspec is resolved against the current directory, so a
+    # subdirectory narrows the measurement silently: MEASURED, from a
+    # subdirectory `git ls-files --others --exclude-standard` reports only
+    # the files under it, the four roots' pathspecs match nothing, and
+    # `git diff --quiet` narrows too under `diff.relative=true`.  Each of
+    # those is a command that SUCCEEDS and returns an answer the fact then
+    # misreads as a whole-tree answer.  So a subdirectory is CANNOT MEASURE
+    # - the existing exit-2 path - and never a PASS.
+    problem = top_level_problem(repo)
+    if problem is not None:
+        print('review_base_leg: COULD NOT MEASURE - %s' % problem,
               file=sys.stderr)
         return 2
 

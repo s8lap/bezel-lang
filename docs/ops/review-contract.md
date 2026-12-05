@@ -164,7 +164,8 @@ Run every check that applies, and quote what each one printed.
       The base leg is certified by **four facts**, and all four must hold: **(i)** `git write-tree`
       **equals** `git rev-parse <base>^{tree}` — the index IS the base's tree; **(ii)** `git diff
       --quiet` exits **0** — the working tree agrees with the index, so no tracked file was
-      edited in place; **(iii)** `git status --short` shows **no `??` path** — no untracked file
+      edited in place — **and no index entry carries `assume-unchanged` or `skip-worktree`**;
+      **(iii)** `git status --short` shows **no `??` path** — no untracked file
       (`git ls-files --others --exclude-standard` must be empty: it is the same set of paths,
       without `git status`'s `status.showUntrackedFiles` switch, which MEASURED to hide them);
       **(iv)** `git ls-files --others --ignored --exclude-standard` lists **no file at all under
@@ -185,7 +186,24 @@ Run every check that applies, and quote what each one printed.
       check and every artifact shape, present or future. The four roots are the union of the roots
       the sweep's checks walk or read a fixed path under, re-derived from the checks by
       `scripts/gate/tests/test_review_base_leg.py`; `build/` is **not** one of them and (iv) says
-      nothing about it. **So certify BEFORE running the sweep on the base leg** — the sweep's own
+      nothing about it. **(ii) ALSO READS THE INDEX FLAGS**, and that is deliberate: `git diff
+      --quiet` compares the working tree with the index, and git **skips** a file whose index
+      entry is marked `assume-unchanged` or `skip-worktree` — the flag tells git to pretend the
+      file has not changed — so the comparison is **suppressed** for that file, and `git status
+      --short` is blind to it as well. MEASURED: a tracked file edited in place and then marked
+      `assume-unchanged` reads as CLEAN (`git diff --quiet` exits 0, `git status --short` is
+      EMPTY, `git write-tree` still equals the base's tree) while the file on disk differs from
+      the index, so (ii) certified a leg whose working-tree content differs from the base tree —
+      the false accept (iv) exists to close, reached by a different road (#10349). The flag is
+      **deliberate** and is **not** carried by `clone`, `fetch` or `git worktree add`, so it is
+      reachable in practice and not only in theory: a producer sets it in its own worktree, and a
+      reviewer certifying another worktree never sees it. While such a flag stands the
+      comparison is **not measured**, so (ii) reports **CANNOT MEASURE** — the existing exit-2
+      path — and not a FAIL (which would claim the tree differs) and not a PASS.
+      `git ls-files -v` prints the tag of every index entry: `H` for a plain cached file, a
+      **lowercase** tag for `assume-unchanged`, and `S` for `skip-worktree` (the two together
+      print `s`). MEASURED on a throwaway repo, git 2.56.1; a symlink and an intent-to-add entry
+      both read `H`, so neither is a false positive. **So certify BEFORE running the sweep on the base leg** — the sweep's own
       checks leave ignored `__pycache__` entries under `scripts/` (MEASURED:
       `check_timeout_satisfiable_negatives.py`, `check_toolchain_skip_surface.py` and
       `check_uninstrumented_emit_runners.py` each import `check_ambiguous_ran_false`, so one sweep
@@ -225,7 +243,15 @@ Run every check that applies, and quote what each one printed.
       a git listing, and a git command that FAILS returns no lines, so both report CANNOT MEASURE
       on a non-zero exit instead of PASS — an empty listing from a failed command is not an empty
       filesystem, and reading it as one would certify a leg that was never measured (MEASURED: with
-      a pathspec git rejects, rc=128, (iv) reports CANNOT MEASURE and the script exits 2). **It is
+      a pathspec git rejects, rc=128, (iv) reports CANNOT MEASURE and the script exits 2). **The
+      certified path must be the worktree's TOP LEVEL** (`git rev-parse --show-prefix` is empty
+      exactly there), because every listing and every pathspec is resolved against the current
+      directory: MEASURED, from a subdirectory `git ls-files --others --exclude-standard` reports
+      only the files UNDER it and the four roots' pathspecs match nothing, so (iii) and (iv) read
+      PASS on a tree that has neither, and `git diff --quiet` narrows too under
+      `diff.relative=true` (MEASURED: an edit at the top level then reads as no difference). Each
+      of those is a command that SUCCEEDS and reports the wrong thing — the same class as the
+      index flags above — so a subdirectory is CANNOT MEASURE and never a PASS. **It is
       invoked by the reviewer, by hand** — no sweep
       check and no gate script calls it, and it is deliberately not named `scripts/check_*.py`,
       so `scripts/ratchet_sweep.sh` does not pick it up and no gate verdict moves. What keeps it
@@ -240,7 +266,9 @@ Run every check that applies, and quote what each one printed.
       tree, an unstaged edit, an untracked file and an **ignored** file (#10335, of any kind,
       under any of the roots) — and to PASS on the clean base leg and on an ignored file OUTSIDE
       the roots, so a green that matched nothing cannot certify a base leg that was never
-      measured.
+      measured. It also requires the two shapes that SUCCEED while reporting the wrong thing to
+      be refused: an index entry flagged `assume-unchanged`/`skip-worktree` (#10349), and a
+      certified path that is not the worktree's top level.
       **The left endpoint of the range
       is the FIRST reviewed commit's PARENT, not the first reviewed commit**: `git revert A..B`
       takes the commits *after* A, so a range that starts AT the first reviewed commit leaves

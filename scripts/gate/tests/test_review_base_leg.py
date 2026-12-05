@@ -25,6 +25,16 @@ What is asserted here:
     in its entirety by design, so the roots are the only scoping F4 has;
   * no fact is a PASS by default: a git command that FAILS is CANNOT MEASURE,
     because an empty listing from a failed command is not an empty filesystem;
+  * an index entry flagged `assume-unchanged` or `skip-worktree` is CANNOT
+    MEASURE, not a PASS.  `git diff --quiet` skips such a file, so the
+    comparison the fact (ii) names is SUPPRESSED for it: a tracked file
+    edited in place and then flagged reads as CLEAN (issue #10349, the shape
+    `rev-n70` found in the #10335 certification - a command that SUCCEEDS
+    and reports the wrong thing);
+  * the certified path must be the worktree's TOP LEVEL.  Every listing and
+    every pathspec is resolved against the current directory, so a
+    subdirectory narrows F3 and F4 silently - and F2 too under
+    `diff.relative=true` - which is the same "succeeds but wrong" shape;
   * the four roots still cover every top-level directory the sweep's checks
     name.  This is the one list the script carries, so it is re-derived here
     from `scripts/gate_full_cycle.sh` rather than trusted;
@@ -209,6 +219,129 @@ class KindFilterRegression(unittest.TestCase):
         self.assertEqual(states['F3 no untracked file'], 'CANNOT MEASURE')
         self.assertEqual(states['F4 no ignored file under the roots'],
                          'CANNOT MEASURE')
+
+
+class IndexFlags(unittest.TestCase):
+    """An index flag that SUPPRESSES the comparison is CANNOT MEASURE.
+
+    `git diff --quiet` skips a file whose index entry is marked
+    `assume-unchanged` or `skip-worktree` - the flag tells git to pretend
+    the file has not changed - and `git status --short` is blind to it as
+    well.  So a tracked file edited in place and then flagged reads as
+    CLEAN, and the certification would certify a leg whose working-tree
+    content differs from the base tree: the false accept #10335 exists to
+    close, reached by a different road (#10349).
+    """
+
+    def setUp(self):
+        self.mod = load_script()
+        self._tmp = tempfile.TemporaryDirectory(prefix='review-base-leg-flag-')
+        self.td = self._tmp.name
+        self.base = self.mod._seed_repo(self.td)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_script(self, *args):
+        return subprocess.run([sys.executable, SCRIPT] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True)
+
+    def flag(self, path, *flags):
+        """Edit `path` in place and mark its index entry with `flags`."""
+        full = os.path.join(self.td, path)
+        with open(full, 'a') as f:
+            f.write('// edited in place\n')
+        subprocess.run(('git', 'update-index') + flags + (path,), cwd=self.td,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def assert_flagged_edit_is_invisible(self):
+        """The PREMISE of the defect, asserted inside the rows below - so
+        they cannot pass vacuously: the file on disk really differs from
+        the index, and `git diff --quiet` really cannot see it."""
+        r = subprocess.run(('git', 'diff', '--quiet'), cwd=self.td,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0,
+                         'the premise: git diff cannot see the flagged edit')
+        idx = subprocess.run(('git', 'show', ':src/a.cpp'), cwd=self.td,
+                             stdout=subprocess.PIPE, text=True).stdout
+        with open(os.path.join(self.td, 'src', 'a.cpp')) as f:
+            self.assertNotEqual(f.read(), idx,
+                                'the premise: the file on disk really differs')
+
+    def test_assume_unchanged_entry_is_cannot_measure(self):
+        self.flag('src/a.cpp', '--assume-unchanged')
+        self.assert_flagged_edit_is_invisible()
+        ok, facts = self.mod.certify(self.td, self.base)
+        self.assertFalse(ok, facts)
+        states = {n: s for n, s, _ in facts}
+        self.assertEqual(states['F2 worktree == index'], 'CANNOT MEASURE')
+
+    def test_skip_worktree_entry_is_cannot_measure(self):
+        """The sibling flag: it suppresses the same comparison."""
+        self.flag('src/a.cpp', '--skip-worktree')
+        self.assert_flagged_edit_is_invisible()
+        ok, facts = self.mod.certify(self.td, self.base)
+        self.assertFalse(ok, facts)
+        states = {n: s for n, s, _ in facts}
+        self.assertEqual(states['F2 worktree == index'], 'CANNOT MEASURE')
+
+    def test_flagged_index_exits_two(self):
+        """The refusal is routed into the EXISTING exit-2 path."""
+        self.flag('src/a.cpp', '--assume-unchanged')
+        r = self.run_script('--repo', self.td, self.base)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn('COULD NOT MEASURE', r.stdout)
+
+    def test_clearing_the_flag_certifies_again(self):
+        """The refusal is not permanent: the printed remedy works."""
+        self.flag('src/a.cpp', '--assume-unchanged')
+        subprocess.run(('git', 'update-index', '--no-assume-unchanged',
+                        '--no-skip-worktree', 'src/a.cpp'), cwd=self.td,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(('git', 'checkout', '-q', '--', 'src/a.cpp'), cwd=self.td,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ok, facts = self.mod.certify(self.td, self.base)
+        self.assertTrue(ok, facts)
+
+
+class CertifiedTarget(unittest.TestCase):
+    """The certified path must be the worktree's TOP LEVEL.
+
+    Every listing and every pathspec is resolved against the CURRENT
+    DIRECTORY, so a subdirectory narrows the measurement silently: from a
+    subdirectory `git ls-files --others --exclude-standard` reports only the
+    files UNDER it, and the four roots' pathspecs match nothing.  Each of
+    those commands SUCCEEDS and returns an answer the fact then misreads as
+    a whole-tree answer - the same class as the index flags.
+    """
+
+    def setUp(self):
+        self.mod = load_script()
+        self._tmp = tempfile.TemporaryDirectory(prefix='review-base-leg-target-')
+        self.td = self._tmp.name
+        self.base = self.mod._seed_repo(self.td)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_script(self, *args):
+        return subprocess.run([sys.executable, SCRIPT] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True)
+
+    def test_subdirectory_repo_is_not_a_pass(self):
+        """The shape: an untracked file at the TOP level and an ignored file
+        under `tests/` are invisible from a subdirectory."""
+        with open(os.path.join(self.td, 'root_untracked.txt'), 'w') as f:
+            f.write('untracked\n')
+        os.makedirs(os.path.join(self.td, 'tests', 'ignored'), exist_ok=True)
+        with open(os.path.join(self.td, 'tests', 'ignored', 'artifact.txt'),
+                  'w') as f:
+            f.write(RESIDUAL_TEXT)
+        r = self.run_script('--repo', os.path.join(self.td, 'src'), self.base)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn('COULD NOT MEASURE', r.stdout)
 
 
 class ExitCodes(unittest.TestCase):
