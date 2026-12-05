@@ -78,18 +78,32 @@ SPECIFIC to its assignment.*
    reads as "it passes without the fix".
    Revert with `git revert -n --no-edit <sha>` (it reverts what the fix **ADDED** as well), or
    revert **only the files the fix MODIFIED** (`git checkout <base> -- <the files the fix
-   MODIFIED>`) — the pathspec must name only paths that EXIST at the base. **The new row must
+   MODIFIED>`) — the pathspec must name only paths that EXIST at the base, and it must
+   name **files, never a directory**: a directory pathspec (`git checkout <base> -- src/`)
+   reverts the files the fix MODIFIED and **silently keeps** the ones it ADDED, so the tree
+   is neither the base's nor the tip's. **The new row must
    survive the revert**: a revert that removed it leaves nothing to measure, so put it back
    (`git checkout <sha> -- <the test files>`) and say so in the handback. Restore the worktree
    afterwards with `git revert --quit` then `git reset --hard HEAD` (a `git checkout <base> --
    <paths>` leaves the base content staged, so the copies alone do not make the status clean).
    **Confirm the revert LANDED**: right after the revert `git status --short` must be **non-empty**
-   and the tree must differ from the tip's (`git write-tree` != `git rev-parse HEAD^{tree}`).
+   and the tree must differ from the tip's (`git write-tree` != `git rev-parse HEAD^{tree}`) —
+   **and the fix must be GONE from the tree**: the fail-without leg is MEASURED only when the
+   tree IS the base's tree **on the fix's own paths**, so on every path the fix touched,
+   **apart from the test files that carry the new row**, the tree must hold the **base's**
+   content (`git diff --quiet <base> -- <those paths>` exits **0**). A tree that is neither
+   the base's nor the tip's is **unmeasured**, not a pass: MEASURED on `af467d1e0` (which
+   ADDED `src/codegen/LlvmBackend_Serialization.hpp`), `git checkout <base> -- src/` exits
+   **0**, leaves a **non-empty** status and a tree that **differs** from the tip's — both
+   landing checks pass — yet the MODIFIED `LlvmBackend_Setup.cpp` is byte-identical to the
+   base and the ADDED header is byte-identical to the tip, so the fix is only half gone.
    **A revert step that cannot be performed is NOT a pass**: an **error**, an **empty** `git status
-   --short`, or two identical trees mean the fail-without leg is **unmeasured** — the handback says
-   so instead of quoting the row's result. **An unmeasured leg means the proof CANNOT BE
-   COMPLETED**: the lane measures the leg another way (revert **only the files the fix
-   MODIFIED**) rather than handing back a row it did not measure.
+   --short`, two identical trees, or a tree that still holds any of the fix's changes mean
+   the fail-without leg is **unmeasured** — the handback says so instead of quoting the row's
+   result. **An unmeasured leg means the proof CANNOT BE COMPLETED**: the lane measures the
+   leg another way (revert **only the files the fix MODIFIED**, and remove the files the fix
+   **ADDED** apart from the new row's test files) rather than handing back a row it did not
+   measure.
 7a. **The ratchet sweep is part of the lane's evidence.** Before handing back, run
     `scripts/ratchet_sweep.sh` **in the lane's own worktree** (build-free, but not quick: the
     script's docstring says "~70 s" and a MEASURED full sweep on an idle box took **237 s
