@@ -12,14 +12,18 @@ never reads the producer handbacks, so a handback's mid-line verdict token is
 a MENTION the harvest cannot see.
 
 The harvest's rule is "the TERMINAL line", NOT "the only declaring line in
-the file": MEASURED on this run's real review reports -- the run's `rev-*.md`
-reports as of 2026-12-06 -- 19 carry MORE than one declaring line: 24 extra
-declaring lines in all, 13 pasted CHECK verdicts (what `handback_check.sh`
+the file": MEASURED with the detector in `scripts/verdict_tokens.py` over this
+run's real review reports -- the run's `reviews/` directory, pattern `rev-*.md`,
+355 reports as of 2026-12-06 -- 21 carry MORE than one declaring line: 26 extra
+declaring lines in all, 15 pasted CHECK verdicts (what `handback_check.sh`
 prints) and 11 pasted REVIEW verdicts (a review quoting the verdict it is
-answering); 8 of the 19 carry a pasted CHECK verdict and 11 of them a pasted
+answering); 10 of the 21 carry a pasted CHECK verdict and 11 of them a pasted
 REVIEW verdict.  Those lines declare a verdict by the detector, and the CHECK
 ones are not review verdicts.  A harvest that required "exactly one" would
-fail 19 real reports.
+fail 21 real reports.  (The corpus GROWS as reviews land, so this is a dated
+snapshot of the 355 reports named here and NOT a standing figure: the figure
+MOVES with the corpus, so re-derive it over that directory with
+`scripts/verdict_tokens.py --declarations`.)
 
 THE TOKEN SETS ARE DISJOINT.  The review contract's five (ACCEPT,
 ACCEPT-W-NOTES, ACCEPT-HOLD, REJECT, NO VERDICT) are the only tokens a review
@@ -80,11 +84,12 @@ class VerdictHarvestTest(unittest.TestCase):
         self.assertIn("5/5", r.stdout)
 
     def test_a_report_that_pastes_check_output_is_still_harvested(self):
-        # MEASURED: 8 of this run's real review reports (as of 2026-12-06)
-        # carry a pasted CHECK verdict (what handback_check.sh's own output
-        # prints) as an extra declaring line -- 13 such lines.  The harvest
-        # takes the TERMINAL line, so those reports are harvested by their
-        # review verdict and not by the pasted check verdict.
+        # MEASURED: 10 of this run's real review reports (the run's `reviews/`
+        # directory, pattern `rev-*.md`, 355 reports as of 2026-12-06) carry a
+        # pasted CHECK verdict (what handback_check.sh's own output prints) as
+        # an extra declaring line -- 15 such lines.  The harvest takes the
+        # TERMINAL line, so those reports are harvested by their review
+        # verdict and not by the pasted check verdict.
         self.review("rev-n2.md",
                     "# review\n\n"
                     "The producer's own check run:\n\n"

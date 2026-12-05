@@ -1460,9 +1460,11 @@ _gs_log="$LOGDIR/${TAG}_gate_selftest.log"
 # stable across the lanes' worktrees.  (Those figures are THAT lane's; the
 # floor in force and its measurement are the next entry.)
 # Bumped 1547 -> 1570 (r44-n82, the #10363 prose lane): the floor had sat at
-# 1547 while the directory grew to 1570 tests UNBANKED (#10334 added
-# scripts/gate/tests/test_ratchet_identity.py after the 1547 was banked), so
-# the same lapse recurred.  MEASURED with `python3 -m unittest discover -s
+# 1547 while the directory grew to 1570 tests UNBANKED (e.g. #10334 added
+# scripts/gate/tests/test_ratchet_identity.py after the 1547 was banked -- ONE
+# of several picks that added to that directory, so that parenthetical is an
+# EXAMPLE and not the whole gap; the exact attribution is in the next entry),
+# so the same lapse recurred.  MEASURED with `python3 -m unittest discover -s
 # scripts/gate/tests` on THIS tree (r44-n82-overstating-prose @ 69ab8e7ee):
 # 1570 collected, and 1570 ran.  The arithmetic: 1567 `def test_` methods, plus
 # the three re-collections of the inherited base-class test in
@@ -1474,7 +1476,35 @@ _gs_log="$LOGDIR/${TAG}_gate_selftest.log"
 # NAMED IN THE SAME SENTENCE, and only until the next test module lands --
 # which is why the next bump is another entry here and not an edit of an older
 # one.
-_gs_floor=1570
+# Bumped 1570 -> 1574 (r44-n88, the #10372 prose lane): the floor had sat at
+# 1570 while the directory grew to 1574 tests UNBANKED, so the same lapse
+# recurred.  MEASURED with `python3 -m unittest discover -s scripts/gate/tests`
+# on THIS tree (r44-n88-reproduce-figures @ 388d663a3): 1574 collected, and
+# 1574 ran.  The arithmetic: 1571 `def test_` methods, plus the three
+# re-collections of the inherited base-class test in test_repo_identity.py.
+# The 4 tests this entry adds over the 1570 above: #10355 added 2 to
+# scripts/gate/tests/test_reapers.py and #10366 added 2 to
+# scripts/gate/tests/test_review_base_leg.py; #10360, #10368, #10363 and
+# #10370 added none.  The exact attribution of the 23 tests the 1547 -> 1570
+# entry above left unexplained: 12 were ALREADY unbanked when that 1547 was
+# banked (r44-n76 measured 1547 on its OWN lane tree, and the pick that
+# carried its entry, 57abc33f3, landed on a staging tree already collecting
+# 1559 -- its parent 72f9ede2f collected 1540), 6 came from #10334's
+# scripts/gate/tests/test_ratchet_identity.py, and 5 from #10353's
+# scripts/gate/tests/test_review_base_leg.py.  The count is a property of the
+# tree's test FILES, not of the machine, so the floor is stable across the
+# lanes' worktrees.  The SKIP count is machine-dependent and is NOT part of
+# the floor: the floor is the COLLECTED count, and the skip count has its own
+# cap.  AND A STALE-LOW FLOOR IS NOT HARMLESS: the check below is a MINIMUM,
+# so a floor that sits BELOW the harness's real count cannot see tests
+# DISAPPEARING -- at the 1570 this entry replaces, a tree in which 4 of the
+# harness's tests had vanished would still have passed this phase, and a green
+# phase that certifies nothing is worse than an honest gap.  Banking the
+# measured count is what makes the phase constrain what it was written to
+# constrain.  The floor is the harness's current test count ON THE TREE NAMED IN
+# THE SAME SENTENCE, and only until the next test module lands -- which is why
+# the next bump is another entry here and not an edit of an older one.
+_gs_floor=1574
 # The skip cap is shared with scripts/pregate.sh (scripts/gate/selftest_limits.sh)
 # so the two cannot drift: R39 gate 1 failed here on 6 skips that pregate had
 # accepted as "OK (skipped=6)".

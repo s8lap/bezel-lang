@@ -30,8 +30,9 @@ VERDICT) PLUS the check script's own three (PASS, PASS-WITH-WARNINGS, FAIL),
 because BOTH readers of a declaration have to tell a CHECK verdict from a
 review one.  The ROW flags a producer handback that declares ANY of the eight,
 and a producer's pasted `handback_check.sh` output lands in its handback AS A
-DECLARATION (MEASURED: 5 handbacks of this run's 357-handback corpus carry a
-declaring line whose token is a CHECK verdict).  The HARVEST needs the three
+DECLARATION (MEASURED with the detector below: 6 handbacks of this run's
+357-handback corpus carry 8 declaring lines whose token is a CHECK verdict).
+The HARVEST needs the three
 for the other side: a REVIEW report pastes check output too (MEASURED in the
 next paragraph), and the harvest has to call that "a CHECK verdict, not one
 of the review contract's five" instead of "does not declare a verdict".  The
@@ -40,18 +41,22 @@ review report is a review verdict, and a check verdict pasted at the end of a
 report is not one.  That is what makes the name-scoped harvest safe to
 automate.
 
-THE HARVEST RULE IS "THE TERMINAL LINE", NOT "THE ONLY LINE".  MEASURED on
-this run's real review reports -- the run's `rev-*.md` reports as of
-2026-12-06: 19 carry MORE than one declaring line, 24 extra declaring lines in
-all -- 13 pasted CHECK verdicts (9 FAIL, 2 PASS, 2 PASS-WITH-WARNINGS -- what
+THE HARVEST RULE IS "THE TERMINAL LINE", NOT "THE ONLY LINE".  MEASURED with
+the detector below over this run's real review reports -- the run's `reviews/`
+directory, pattern `rev-*.md`, 355 reports as of 2026-12-06: 21 carry MORE
+than one declaring line, 26 extra declaring lines in all -- 15 pasted CHECK
+verdicts (11 FAIL, 2 PASS, 2 PASS-WITH-WARNINGS -- what
 `handback_check.sh` prints) and 11 pasted REVIEW verdicts (7 REJECT,
 3 ACCEPT-W-NOTES, 1 NO VERDICT -- a review quoting the verdict it is answering,
-or the verdict of the review it replaces).  8 of the 19 carry a pasted CHECK
+or the verdict of the review it replaces).  10 of the 21 carry a pasted CHECK
 verdict; 11 of them a pasted REVIEW verdict.  So a harvest that required
-"exactly one declaring line in the file" would fail 19 real reports, and the
+"exactly one declaring line in the file" would fail 21 real reports, and the
 harvest takes the LAST non-blank line and requires it to declare one of the
-five.  (The corpus GROWS as reviews land, so this is a dated snapshot and not
-a standing figure.)
+five.  (The corpus GROWS as reviews land, so this is a dated snapshot of the
+355 reports named here and NOT a standing figure: the figure MOVES with the
+corpus, so re-derive it over that directory with
+`scripts/verdict_tokens.py --declarations`; the harvest depends on the RULE --
+the terminal line -- and not on the count.)
 
 Usage:
   scripts/verdict_tokens.py --declarations FILE   # the row's detector
