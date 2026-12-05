@@ -362,6 +362,58 @@ class GcScratchTest(_GcBase):
         self.assertIn("[gc] summary (dry-run): worktrees seen=2 reaped=1", r.stdout)
         self.assertIn("[gc] summary (dry-run): reclaim would be ", r.stdout)
 
+    def test_a_backslash_in_the_worktree_path_keeps_a_tree_a_live_process_is_cwd_in(self):
+        """THE REGRESSION (#10337): the IN-USE guard handed its needle to awk
+        through `-v`, which PROCESSES ESCAPE SEQUENCES — so a worktree path
+        containing a backslash was REWRITTEN before the comparison, the guard
+        MISSED, and `--apply` deleted a tree a live process was sitting in.
+
+        MEASURED on the pre-fix script: `reap landed worktree …/lane-a\\tb`,
+        `reaped=1 … in-use=0`, an EMPTY stderr, rc 0, and the process's cwd
+        reading `(deleted)` afterwards. The tree needs no corrupt ledger at all
+        — a legitimate path is enough — so none of the ledger guards
+        (#10302/#10313/#10318/#10330) can see it.
+
+        The needle now reaches awk through ENVIRON, which carries the bytes
+        exactly. Exercised on the --apply arm with an AGED index: a dry-run-only
+        row has missed this class three times."""
+        sha = self.lane("lane-a", "a.txt", "a\n")
+        self.pick_onto("main", sha)
+        self.repo.git("update-ref", "refs/remotes/origin/main", "main")
+        wt = self.add_wt("lane-a\\tb", "lane-a")      # a literal backslash + t
+        self._backdate_index(wt, 24)
+        self.procs.append(subprocess.Popen(["sleep", "120"], cwd=str(wt)))
+        time.sleep(0.3)
+        r = self.gc("--worktrees", "--apply", idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("IN USE", r.stdout)
+        self.assertIn("in-use=1", r.stdout)
+        self.assertTrue(wt.exists(),
+                        "a tree a live process is cwd'd in must survive a backslash "
+                        "in its own path:\n" + r.stdout)
+
+    def test_a_backslash_in_the_worktree_path_keeps_a_build_a_live_process_runs_from(self):
+        """The SAME defect on the `build/` in-use guard (fix #10337): its needle
+        is `canon "$t"` — the whole build path — so a backslash anywhere in the
+        worktree path rewrote it and the guard missed. The worktree itself is
+        kept by the WIP guard, so this row isolates the build/ guard: only
+        build/ may be deleted, and it must NOT be while a process runs from it."""
+        self.lane("lane-x", "x.txt", "x\n")
+        wt = self.add_wt("lane-x\\tb", "lane-x")
+        (wt / "x.txt").write_text("wip\n")            # keeps the worktree itself
+        self._old_build(wt / "build")
+        exe = wt / "build" / "obj" / "fake_tests"
+        exe.write_bytes(pathlib.Path("/usr/bin/sleep").read_bytes())
+        exe.chmod(0o755)
+        _old(exe, 5); _old(wt / "build" / "obj", 5)
+        self.procs.append(subprocess.Popen([str(exe), "120"], cwd=str(self.tmp)))
+        time.sleep(0.3)
+        self._backdate_index(wt)
+        r = self.gc("--worktrees", "--idle-builds", "--apply", idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((wt / "build" / "CMakeCache.txt").exists(), r.stdout)
+        self.assertIn("a live process runs from or is cwd'd in it", r.stdout)
+
 
 class GcShardLogsTest(_GcBase):
     """fix #3678: the KEPT per-shard log root is reaped — and a log a live gate
@@ -575,6 +627,36 @@ class GcShardLogsTest(_GcBase):
                 self.assertTrue(fresh.exists(),
                                 "value %r deleted a live log:\n" % (value,)
                                 + r.stdout + r.stderr)
+
+    def test_a_backslash_in_the_shard_log_root_keeps_a_run_a_live_process_sits_in(self):
+        """THE REGRESSION (#10337) on the shard-log in-use guard (3): its needle
+        is `canon "$d"` — the WHOLE path — so a backslash anywhere in the kept
+        root (`BEZEL_SHARD_LOG_KEEP`) was escape-processed by `awk -v` and the
+        guard missed. The run name itself must keep run_parallel's shape, so
+        the backslash can only be in the root, which is exactly what the needle
+        spans. The run is old enough to be reaped on every other ground."""
+        root = self.tmp / "shard\\tlogs"
+        root.mkdir()
+        d = root / "20260809-011922-rc1"
+        d.mkdir()
+        log = d / "shard.codegen.0.log"
+        log.write_text("[ RUN  ] a.b\n[ FAIL ] a.b (11 ms)\n")
+        _old(log, 20 * 24)
+        _old(d, 20 * 24)
+        self.procs.append(subprocess.Popen(["sleep", "120"], cwd=str(d)))
+        time.sleep(0.3)
+        env = dict(self.env, BEZEL_SHARD_LOG_KEEP=str(root))
+        env.pop("BEZEL_STAGING_REF", None)
+        env.pop("BEZEL_GC_SHARD_LOG_AGE_DAYS", None)
+        env["BEZEL_STATUS_CLAIMS"] = str(self.tmp / "no-claims.tsv")
+        r = subprocess.run(["bash", str(GC), "--shard-logs", "--apply"],
+                           cwd=str(self.repo.root), env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("a live process runs from or is cwd'd in it", r.stdout)
+        self.assertTrue(d.exists(),
+                        "a kept run a live process sits in must survive a backslash "
+                        "in the shard-log root:\n" + r.stdout)
 
 
 class GcLiveClaimTest(_GcBase):
@@ -988,6 +1070,29 @@ class GcLaneBuildsTest(_GcBase):
         self.assertNotIn("would reap orphaned lane build tree %s" % busy, r.stdout)
         # --apply must not remove it either
         self.assertTrue(busy.exists(), r.stdout)
+
+    def test_a_backslash_in_the_lane_build_tree_name_keeps_a_tree_a_live_lane_claims(self):
+        """THE REGRESSION (#10337) on the lane-builds live-claim guard (0): its
+        needle is the TREE's basename, handed to awk through `-v`, so a
+        backslash in that basename was escape-processed and the guard missed —
+        `--apply` then reaped a tree a demonstrably live lane claims.
+
+        The claimed path is not a registered worktree of this repo and the tree
+        has no backref, so the registered-worktree and backref guards both say
+        "orphan": the claims ledger is the only evidence, exactly as in
+        test_a_lane_build_tree_a_live_lane_claims_is_kept."""
+        root = self.build_root()
+        other_wt = self.tmp / "elsewhere" / "wt-a\\tb"
+        other_wt.mkdir(parents=True)
+        tree = self.tree(root, "wt-a\\tb")
+        c = self.claims([self.row(other_wt, "live:producing")])
+        r = self.gc_builds(root, "--apply", claims=c)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("KEEP (a LIVE lane claims its worktree): %s" % tree, r.stdout)
+        self.assertNotIn("reap orphaned lane build tree %s" % tree, r.stdout)
+        self.assertTrue(tree.exists(),
+                        "a tree a live lane claims must survive a backslash in its "
+                        "own name:\n" + r.stdout)
 
 class GcClaimsLedgerTest(_GcBase):
     """fix #10302: the claims-ledger READ was FAIL-OPEN for a directory.

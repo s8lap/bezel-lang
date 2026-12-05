@@ -693,8 +693,18 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
     fi
     if [ -z "$t" ]; then N_NOBUILD=$((N_NOBUILD+1)); return 0; fi
     # In use: some live process is cwd'd in it or is RUNNING a binary from it.
+    # fix #10337: the needle reaches awk through ENVIRON, NEVER through `-v`.
+    # `awk -v var=value` PROCESSES ESCAPE SEQUENCES in value (gawk 5.4.1,
+    # measured): a path holding `\t`, `\n`, `\b`, `\f`, `\r`, `\v`, `\a`, `\\`,
+    # an octal `\ddd` or a hex `\xHH` is REWRITTEN before the comparison, and so
+    # is an UNKNOWN escape (`\q` -> `q`, with a warning). Only a backslash in
+    # the LAST byte survives. The guard then MISSES, and --apply deletes a tree
+    # a live process is inside — silently for every recognised escape. ENVIRON
+    # carries the bytes exactly (measured), and needs no extra fd; see the note
+    # above the worktree IN-USE guard for the whole rule.
     if printf '%s\n' "$live_cwds" "$live_exes" |
-         awk -v w="$(canon "$t")" '$0==w || index($0, w"/")==1 {f=1} END{exit !f}'; then
+         GC_NEEDLE="$(canon "$t")" awk \
+           'BEGIN { w = ENVIRON["GC_NEEDLE"] } $0==w || index($0, w"/")==1 {f=1} END{exit !f}'; then
       echo "[gc] KEEP build/ (a live process runs from or is cwd'd in it): $wt"; return 0
     fi
     if [ "$idle_min" != 0 ] && [ -n "$(find "$t" -newermt "-${idle_min} minutes" -print -quit 2>/dev/null)" ]; then
@@ -799,8 +809,20 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
     #     unreliable — a build under dev_heavy.sh does not carry the worktree
     #     path in its argv. String prefix, not regex, so paths containing regex
     #     metacharacters are safe.
+    #
+    #     fix #10337: "string prefix, not regex" is NOT sufficient — the needles
+    #     used to arrive through `awk -v`, which is not a string assignment but
+    #     an ESCAPE-PROCESSED one, so a path containing a backslash was rewritten
+    #     before the comparison and this guard silently missed: MEASURED, a
+    #     worktree named `lane-a\tb` with a live process cwd'd inside it was
+    #     REAPED by --apply with `in-use=0` and an EMPTY stderr. A path is
+    #     compared as BYTES: every needle below goes through ENVIRON, which
+    #     carries them unchanged (gawk 5.4.1, measured). `-v` is fine for the
+    #     numeric `human_k` argument and nowhere else in this script.
     if printf '%s\n' "$live_cwds" |
-         awk -v w="$cw" -v w2="$wt" '$0==w || index($0, w"/")==1 || $0==w2 || index($0, w2"/")==1 {f=1} END{exit !f}'; then
+         GC_NEEDLE="$cw" GC_NEEDLE2="$wt" awk \
+           'BEGIN { w = ENVIRON["GC_NEEDLE"]; w2 = ENVIRON["GC_NEEDLE2"] }
+            $0==w || index($0, w"/")==1 || $0==w2 || index($0, w2"/")==1 {f=1} END{exit !f}'; then
       N_INUSE=$((N_INUSE+1)); echo "[gc] KEEP (IN USE: a live process is cwd'd inside it): $wt"; continue
     fi
     # (2) Recently active. (1) alone is not sufficient: a lane sitting between
@@ -958,9 +980,13 @@ EOF_WTS
       #     whose digest no longer matches its worktree's path. The claims
       #     ledger is the evidence that does not depend on the repo.
       if [ "${#LIVE_CLAIMED_BASES[@]}" -gt 0 ]; then
+        # fix #10337: `$base` is a PATH (the tree's basename), so it reaches awk
+        # through ENVIRON — `-v` would escape-process a backslash in it and the
+        # claim guard would MISS, exactly as the worktree IN-USE guard did.
         if printf '%s\n' "${LIVE_CLAIMED_BASES[@]}" |
-           awk -v b="$base" \
-               '$0 == b {f=1}
+           GC_BASE="$base" awk \
+               'BEGIN { b = ENVIRON["GC_BASE"] }
+                $0 == b {f=1}
                 index(b, $0 "-") == 1 && length(b) == length($0) + 9 {f=1}
                 END {exit !f}'; then
           tag "KEEP (a LIVE lane claims its worktree): $d"; continue
@@ -1141,8 +1167,11 @@ if [ "$DO_SL" = 1 ] && [ "$SL_OK" = 1 ]; then
         N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (written within ${SL_AGE_DAYS}d)"; continue
       fi
       # (3) a live process inside it.
+      #     fix #10337: ENVIRON, never `-v` — `-v` escape-processes the path, so
+      #     a backslash anywhere in the shard-log ROOT made this guard miss.
       if printf '%s\n' "$live_cwds" "$live_exes" |
-           awk -v w="$(canon "$d")" '$0==w || index($0, w"/")==1 {f=1} END{exit !f}'; then
+           GC_NEEDLE="$(canon "$d")" awk \
+             'BEGIN { w = ENVIRON["GC_NEEDLE"] } $0==w || index($0, w"/")==1 {f=1} END{exit !f}'; then
         N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (a live process runs from or is cwd'd in it)"; continue
       fi
       reclaim "$d"
