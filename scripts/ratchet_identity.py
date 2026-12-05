@@ -42,8 +42,8 @@ WHAT THE IDENTITY CONTAINS, and why each field earns its place:
                     different paths, and the stale main checkout sits at
                     muscle-memory ``$HOME``.  It is passed in by the CALLER,
                     because the caller is the only thing that knows — see THE
-                    CALLER PASSES THE ROOT below.  Of the 30 scripts that carry
-                    the identity, 25 root at ``__file__`` and name the
+                    CALLER PASSES THE ROOT below.  Of the 32 scripts that carry
+                    the identity, 27 root at ``__file__`` and name the
                     checkout; four root at the cwd and name the cwd, WHICH MAY
                     BE A SUBDIRECTORY of a checkout; and one
                     (``check_vacuous_tests``, which takes a ``--paths``
@@ -71,7 +71,7 @@ WHAT THE IDENTITY CONTAINS, and why each field earns its place:
                     (or the sources) that were measured, so the identity would
                     be incomplete in exactly the case a bare hand-run reaches.
                     MEASURED cost: ``git status --porcelain`` is 0.01-0.02 s
-                    here, so 26 of them add ~0.5 s to a sweep measured at 237 s.
+                    here, so 28 of them add ~0.5 s to a sweep measured at 237 s.
 
 WHAT IT DELIBERATELY DOES NOT CONTAIN:
 
@@ -84,7 +84,7 @@ WHAT IT DELIBERATELY DOES NOT CONTAIN:
     "two numbers that differ" confusion — the exact class this issue is about.
     Nothing in the identity is time-dependent, so a line is byte-reproducible
     for a given tree state.
-  * NO BASELINE HASH — with ONE STATED EXCEPTION.  For 29 of the 30 checkers the
+  * NO BASELINE HASH — with ONE STATED EXCEPTION.  For 31 of the 32 checkers the
     baseline lives in the tree that was measured, so ``tree=`` + ``@ <sha>`` +
     ``dirty=no`` already determines it, and each checker would have to name its
     own (``.baseline``, ``.grandfather``, both or neither).  THE EXCEPTION is
@@ -117,7 +117,7 @@ it measured, and ``root=None`` is an ERROR (a ``ValueError``), not a
 fallback: a module whose one job is to name a tree must not be allowed to
 invent one.  A fallback that derived the tree from the CHECKER's location
 would be wrong for exactly the five ratchets named above, and one that
-derived it from the cwd would be wrong for the other twenty-five.
+derived it from the cwd would be wrong for the other twenty-seven.
 
 ``check_vacuous_tests`` is the ONE of the five that can be pointed at a tree
 other than the one it was started in (``--paths`` takes any directory), so
@@ -146,7 +146,7 @@ module INVENT a tree:
 A RELATIVE root is refused for the same reason, and the refusal names the
 exception the module used to make: a relative root is resolved against the
 CWD, and the CWD is not the tree the caller measured.  The four checkers
-that root at the cwd pass ``os.getcwd()``, which is absolute; the twenty-five
+that root at the cwd pass ``os.getcwd()``, which is absolute; the twenty-seven
 that root at ``__file__`` pass an absolute path built from ``__file__``.
 
 THE ONE SPELLING (#10365).  ``tree=`` is the tree the caller measured, in the
@@ -177,13 +177,14 @@ CANONICALISE the path the caller passed, without asking anything (see THE ONE
 SPELLING above) — the same tree, in one spelling, and never a DIFFERENT tree.
 A caller that wants the checkout asks for it (``git rev-parse
 --show-toplevel``); the four cwd-rooted checkers name the directory they
-actually scanned, which is the truth, and the twenty-five ``__file__``-rooted
+actually scanned, which is the truth, and the twenty-seven ``__file__``-rooted
 ones already name the checkout.
 
-FAIL-SOFT, AND LOUD WHEN IT FAILS.  Three committed gate tests COPY a checker
+FAIL-SOFT, AND LOUD WHEN IT FAILS.  Four committed gate tests COPY a checker
 into a synthetic tree WITHOUT its neighbours
 (``test_check_internal_residual_stale_bezelc.py``,
-``test_cmake_configure_blindspots.py``, ``test_documented_configure_command.py``)
+``test_cmake_configure_blindspots.py``, ``test_documented_configure_command.py``,
+``test_check_run_state_copies.py``)
 and run it as a subprocess asserting an exact exit code, so a hard
 ``import ratchet_identity`` would turn those rows red.  Callers therefore import
 it under ``try/except ImportError`` and fall back to a suffix that SAYS the
