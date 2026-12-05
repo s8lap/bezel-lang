@@ -32,7 +32,11 @@ NOT the recipe for this figure.)
 
 THE RECIPE -- run it from the repository root with the run's `reviews/`
 directory as the argument.  It is written FLUSH LEFT so that it can be copied
-verbatim, and it FAILS (non-zero exit) when it measures nothing:
+verbatim ONCE THE DIRECTORY IS SUBSTITUTED into the `<REPORTS-DIR>` placeholder
+on the command line -- pasted unsubstituted, the angle brackets are read as
+shell redirections and bash exits 2 with a syntax error before python starts.
+And it FAILS (non-zero exit) when it measures nothing: the guard is a
+`sys.exit`, not an `assert`, so it holds under `PYTHONOPTIMIZE=1` too.
 
 python3 - <REPORTS-DIR> <<'PY'
 import glob, hashlib, sys
@@ -40,7 +44,8 @@ sys.path.insert(0, "scripts")
 import verdict_tokens as v
 C = set(v.TOKENS) - set(v.REVIEW_TOKENS)
 P = sorted(glob.glob(sys.argv[1] + "/rev-*.md"))
-assert P, "no rev-*.md under " + sys.argv[1]
+if not P:
+    sys.exit("no rev-*.md under " + sys.argv[1])
 T = [[t for t in map(v.declaration_token, v._read_lines(p)) if t] for p in P]
 E = [t for d in T for t in d[:-1]]
 cr = {i for i, d in enumerate(T) if any(t in C for t in d[:-1])}
