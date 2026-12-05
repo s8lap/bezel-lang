@@ -95,7 +95,7 @@ These require explicit human direction:
 - **Never run the full suite** (`run_parallel`, `check`, `gate.sh`). That is the coordinator's gate.
 - **Rebuild the test binary, not just `bezelc`.** Tests fork an in-process `Driver::compileFile` linked into `bezel_tests_<area>`, so after any `src/` edit or cherry-pick a `bezelc`-only rebuild tests the OLD compiler. `git checkout <ref>` does not rebuild anything.
 - **At most two concurrent cold `--area codegen` builds on the machine.** A build that dies with zero `error:` lines is almost always the slice or OOM, not the code. Check the clang count before re-running.
-- **Never `git stash`** (refs/stash is shared across worktrees). To prove fail-without, copy the file to scratch, `git checkout -- <file>`, rebuild, run, then restore.
+- **Never `git stash`** (refs/stash is shared across worktrees). To prove fail-without, copy the file to scratch, then **revert the fix** — `git revert -n --no-edit <sha>`, or `git checkout <base> -- <the files the fix MODIFIED>` (only paths that exist at the base) — rebuild, run, then restore with `git revert --quit` then `git reset --hard HEAD`; the **new test row must survive the revert**. **Confirm the revert LANDED**: `git status --short` non-empty and the tree different from the tip's. **A revert step that cannot be performed is NOT a pass**: an error, an empty status or two identical trees leave the leg **unmeasured**.
 - **Never run two `cmake --build` on one build dir.** Never `git add -A` / `.` / `-u`: add explicit paths only. Never run `git config user.*`.
 - Uncommitted WIP inherited from a crashed run is an **unverified hypothesis**. Re-derive the diagnosis from the issue and HEAD.
 

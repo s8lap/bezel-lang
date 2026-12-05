@@ -1034,10 +1034,25 @@ under a named wrong fix. Rows already landed are not pruned retroactively.
   `git status` check.
 - **Never `git stash`.** `refs/stash` is shared across all worktrees of a repo,
   so one lane's `pop` can silently take another lane's uncommitted changes — this
-  happened. To test fail-without, copy the file to `/var/tmp/bezel-scratch`,
-  `git checkout -- <file>`, rebuild, then restore. Same hazard for
-  `git checkout <rev> -- src/` inside a revert-proof script: killing it mid-run
-  leaves the tree at the old revision.
+  happened. To test fail-without, copy the file to `/var/tmp/bezel-scratch`, then
+  **revert the fix** — `git revert -n --no-edit <sha>`, or `git checkout <base> --
+  <the files the fix MODIFIED>` (only paths that exist at the base) — rebuild, run,
+  then restore with `git revert --quit` then `git reset --hard HEAD`. The **new test
+  row must survive the revert**, and **confirm the revert LANDED**: `git status
+  --short` non-empty and the tree different from the tip's. A revert step that
+  cannot be performed — an error, an empty status, two identical trees — is **not a
+  pass**: the leg is **unmeasured**. MEASURED on `r30-c1`: `git checkout -- <file>`
+  restores the file **from the index**, so on a committed fix it reverts NOTHING (the
+  tree comes back identical to the tip's), and `git checkout <base> -- <the files
+  the fix touched>` ABORTS on a path the base does not have (a fix that ADDED a
+  file), so it reverts nothing either. A **directory** pathspec is worse than
+  silent: `git checkout <rev> -- src/` REVERTS the files the fix MODIFIED and
+  SILENTLY KEEPS the one it ADDED — rc 0, a non-empty status, a tree that differs
+  from the tip's, so BOTH landing checks pass on a HALF-reverted tree (MEASURED on
+  `af467d1e0`, which ADDED `src/codegen/LlvmBackend_Serialization.hpp`: the
+  MODIFIED `LlvmBackend_Setup.cpp` comes back to the base, the ADDED header stays).
+  Name the files the fix MODIFIED, never a directory — and killing a revert
+  mid-run inside a revert-proof script leaves the tree at the old revision.
 - **A lane never runs the full suite** (`run_parallel` / `check`) — that is the
   gate's job. Use `scripts/agent_check.sh [--area <group>] <filter>`. Five lanes
   each cold-building their own test group once put 77 concurrent `clang++` in an
@@ -1068,8 +1083,8 @@ under a named wrong fix. Rows already landed are not pruned retroactively.
   5 of 5 inherited WIPs were once defective, and two would have shipped a bug.
   Concretely, after a restart run `git status --short` **and read the diff** in
   EVERY lane worktree, not just the ones you remember: a crashed session can
-  leave a fail-WITHOUT revert in the tree (the `git checkout -- <file>` for the
-  proof, killed before the restore), which inverts the fix under review while
+  leave a fail-WITHOUT revert in the tree (the `git revert -n --no-edit <sha>` for
+  the proof, killed before the restore), which inverts the fix under review while
   the branch still looks correct.
 - **Never wrap `git switch` or `git checkout` in a `timeout`.** A killed
   checkout leaves a HALF-switched tree — some paths updated, others not — and

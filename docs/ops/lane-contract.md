@@ -87,7 +87,9 @@ SPECIFIC to its assignment.*
    and the tree must differ from the tip's (`git write-tree` != `git rev-parse HEAD^{tree}`).
    **A revert step that cannot be performed is NOT a pass**: an **error**, an **empty** `git status
    --short`, or two identical trees mean the fail-without leg is **unmeasured** — the handback says
-   so instead of quoting the row's result.
+   so instead of quoting the row's result. **An unmeasured leg means the proof CANNOT BE
+   COMPLETED**: the lane measures the leg another way (revert **only the files the fix
+   MODIFIED**) rather than handing back a row it did not measure.
 7a. **The ratchet sweep is part of the lane's evidence.** Before handing back, run
     `scripts/ratchet_sweep.sh` **in the lane's own worktree** (build-free, but not quick: the
     script's docstring says "~70 s" and a MEASURED full sweep on an idle box took **237 s

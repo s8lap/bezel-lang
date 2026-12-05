@@ -98,8 +98,12 @@ These are in `CLAUDE.md` / `lane-contract.md` and the lane has read them:
 - rebuild the **test binary**, not just `bezelc`;
 - never `git stash`, never `git add -A`, never `git config user.*`, never two `cmake --build` on
   one build dir;
-- fail-without proven mechanically per row (copy → `git checkout <base> -- <files>` → red →
-  restore → green), and `git status --short` clean at the end;
+- fail-without proven mechanically per row (revert the fix with
+  `git revert -n --no-edit <sha>`, or `git checkout <base> -- <the files the fix MODIFIED>`
+  — only paths that exist at the base — keep the **new row** in the tree, and **confirm the
+  revert LANDED**: a non-empty `git status --short` and a tree different from the tip's; a
+  revert step that cannot be performed — an error, an empty status, two identical trees —
+  leaves the leg **unmeasured**, not a pass), and `git status --short` clean at the end;
 - the subject form `fix #N: <what> (§X.Y, vN)`, one commit per issue, the `narrow` / `test` /
   `fix-forward` variants, and that a subject naming an issue CLOSES it;
 - the exactly-one-trailer rule and the forbidden second trailer;
