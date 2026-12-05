@@ -207,7 +207,7 @@ IS THE RUN's LAST ACT.** The R41 gate has **NOT** run — the `gate` row still r
 and **`a30bb11d` IS R40's TIP — THE `origin/main` THIS RUN OPENED ON — NOT R41's**. **⇒ THE GATE's
 VERDICT IS NOT YET MEASURED; IT WILL BE RECORDED HERE WHEN IT IS.**
 
-## R44 (2026-12-04 → 2026-12-07) — the MiniMax-only, NO-GATE instance
+## R44 (2026-12-04 → 2026-12-07) — the MiniMax-only instance (its gate RAN and PUSHED on 2026-12-05)
 
 **This instance differs from the inherited R38 instance in four ways — two of them (the pool
 target and the gate cadence) are decisions this run's owner took about the rule the R38 text
@@ -220,19 +220,26 @@ the gate cadence belong to the owner of the run they govern, so a LATER run foll
 STANDING RULE at line 54 (one gate per run, near the end) unless its own owner says
 otherwise.**
 
-1. **The pool is 6 MiniMax agents — producers AND reviewers.** `minimax/MiniMax-M3.1-Flash`
+1. **The pool is 4 MiniMax agents — producers AND reviewers.** `minimax/MiniMax-M3.1-Flash`
    for most lanes (`#medium` / `#high` variants), `minimax/MiniMax-M4` for harder work
    (soundness reviews, fix-forwards). **The owner's directive of 2026-12-04 makes reviewers
    MiniMax lanes too, which OVERRIDES `CLAUDE.md`'s "OpenCode lanes are PRODUCERS ONLY".**
    A MiniMax verdict is a pick verdict in this run. **No Claude model or agent is dispatched
-   for anything.**
-2. **THERE IS NO GATE IN THIS RUN.** The owner answered the gate question **"No gate, keep
-   banking"**: never gate, never push, and the haul stays on `r30-c1`. The `staging` row's
-   "closable N/100 — run pregate, then gate" ACTION is therefore **to be ignored**, and
-   "ONE GATE PER RUN, NEAR THE END" does not apply **in this run** — a later run follows the
-   standing rule at line 54 unless its own owner says otherwise.
+   for anything.** **⇒ R44 (2026-12-05, owner directive): THE POOL WAS REDUCED FROM 6 TO 4**
+   (the repeated 2056 token-plan outages correlate with pool size) — **and that is this run's
+   owner directive, not a new rule: the standing pool target of 7 is unchanged.**
+2. **THE GATE ALREADY RAN AND PUSHED.** The owner answered the gate question **"No gate, keep
+   banking"** on 2026-12-04 and **changed that answer on 2026-12-05**: the gate **PASSED both
+   oracles and PUSHED at 2026-12-05 19:59:12 NZDT**, so **`origin/main` IS `1c2c61064`** and
+   the 2026-12-04 answer no longer holds for this run. **THE REMAINING HAUL IS
+   BANKED, NOT GATED: neither a gate nor a push happens again without the owner's say-so**
+   (the live heartbeat's own instruction), so the `staging` row's "closable N/100 — run
+   pregate, then gate" ACTION is **to be ignored** until the owner says otherwise. **LANES
+   STILL NEVER GATE OR PUSH.** THE STANDING "ONE GATE PER RUN, NEAR THE END" CADENCE DOES NOT
+   GOVERN THE REMAINING HAUL — A LATER RUN FOLLOWS THE STANDING RULE AT LINE 54 UNLESS ITS OWN
+   OWNER SAYS OTHERWISE.
 3. **The heartbeat is an OpenCode in-session AUTOMATION, not a CronCreate job and not an
-   `sch_…` schedule:** id **`aut_23f205d3d002WCRb49Eg4od0Vr`**, every **20 minutes**,
+   `sch_…` schedule:** id **`aut_245b6700e001TnKAlB6SmWuLwD`**, every **20 minutes**,
    `Pacific/Auckland`, `expires 2026-12-07T16:36:00+13:00`, targeting this coordinator
    session. **The run ends 2026-12-07 16:36 NZDT.** It is paused/resumed with
    `tools.automation.resume` / `.pause` — and it was PAUSED twice in this run, both times
@@ -256,11 +263,11 @@ otherwise.**
 ### The prompt, verbatim (R44)
 
 ```
-HEARTBEAT for the R44 campaign run (continued; MiniMax-only pool of 6). STATUS CHECK, THEN REKINDLE THE POOL.
+HEARTBEAT for the R44 campaign run (continued; MiniMax-only pool of 4). STATUS CHECK, THEN REKINDLE THE POOL.
 
-1. Run: scripts/run_status.sh --staging /mnt/fast/worktrees/r28-staging --claims /var/tmp/bezel-scratch/r44-coord/claims.tsv --pool 6
+1. Run: scripts/run_status.sh --staging /mnt/fast/worktrees/r28-staging --claims /var/tmp/bezel-scratch/r44-coord/claims.tsv --pool 4
 2. Report the table (gate, jobserver, builders, memory, disk, staging, lanes, pool, stale).
-3. REKINDLE THE POOL TO 6. If the pool row reads fewer than 6 live lanes, DISPATCH lanes IN THE SAME TURN to fill every empty slot (a lane that dies counts as a slot that freed). A PARTIAL POOL IS A REFILL, NOT A REPORT-AND-STOP. A producer's handback frees its slot for ITS REVIEWER FIRST. Dispatch with scripts/lane_dispatch.sh (never the harness subagent tool), in PAIRS with a stagger, at most TWO cold --area codegen builds machine-wide. Append each new lane to /var/tmp/bezel-scratch/r44-coord/claims.tsv (issue, lane, branch, worktree, hot, start, status; status is the LAST field) BEFORE dispatching it, and record the session id the script prints as live:<role>:ses_...
+3. REKINDLE THE POOL TO 4. If the pool row reads fewer than 4 live lanes, DISPATCH lanes IN THE SAME TURN to fill every empty slot (a lane that dies counts as a slot that freed). A PARTIAL POOL IS A REFILL, NOT A REPORT-AND-STOP. A producer's handback frees its slot for ITS REVIEWER FIRST. Dispatch with scripts/lane_dispatch.sh (never the harness subagent tool), in PAIRS with a stagger, at most TWO cold --area codegen builds machine-wide. Append each new lane to /var/tmp/bezel-scratch/r44-coord/claims.tsv (issue, lane, branch, worktree, hot, start, status; status is the LAST field) BEFORE dispatching it, and record the session id the script prints as live:<role>:ses_...
 4. MODELS: only MiniMax, mostly minimax/MiniMax-M3.1-Flash (#medium/#high); minimax/MiniMax-M4 for harder tasks (soundness reviews, fix-forwards). NEVER dispatch a Claude model or agent.
 5. COMMIT TRAILER: exactly one line naming the model that actually wrote the commit — "Co-Authored-By: MiniMax-M3.1-Flash <noreply@anthropic.com>" for a 3.1 lane, "Co-Authored-By: MiniMax-M4 <noreply@anthropic.com>" for an M4 lane (including the coordinator's own commits). Verify it on every pick.
 6. SCOPE: do NOT work the #9543 campaign (no campaign:uniform-plus-one issue, no #9543 lane, no review/pick of a #9543 commit; never touch /mnt/fast/worktrees/r44-w10). Take mostly EASY issues; defer hard ones (hand back "HARD").
@@ -268,6 +275,12 @@ HEARTBEAT for the R44 campaign run (continued; MiniMax-only pool of 6). STATUS C
 8. DO NOT launch a gate. DO NOT push to origin. DO NOT edit source in the staging worktree.
 9. If the table shows a failed gate, a stale builder, or a full disk, report it loudly and stop that part; the pool refill still happens.
 ```
+
+**⇒ R44 (2026-12-05): the block above is the R44 prompt AS CREATED, with its pool figure
+refreshed to the live automation's current one (6 → 4). THE LIVE AUTOMATION IS THE AUTHORITY:
+its prompt has since recorded that the gate already ran and passed (`origin/main` =
+`1c2c61064`), and it carries three further items — the closure hazard, the
+proof-must-be-able-to-fail rule, and the 2056 recovery. Read it THERE, not here.**
 
 ### Three lessons this run paid for — inherit them
 
@@ -280,10 +293,13 @@ HEARTBEAT for the R44 campaign run (continued; MiniMax-only pool of 6). STATUS C
 - **`minimax/MiniMax-M4` takes NO variant** — `minimax/MiniMax-M4#high` fails with
   `Variant unavailable for minimax/MiniMax-M4: high`. Only `MiniMax-M3.1-Flash` takes
   `#medium` / `#high`.
-- **Nothing is ever pushed, so a picked commit's closing keyword never fires.** Every
-  `fix #N` issue therefore stays OPEN on GitHub **by design**. Hand-close only an issue that
-  **no** commit names (a bookkeeping or duplicate issue), never a `fix #N` one — a
-  hand-closed issue will not be closed by the eventual push.
+- **Nothing is pushed until the gate, so a picked commit's closing keyword does not fire until
+  the push.** Every `fix #N` issue therefore stays OPEN on GitHub **until the push**. Hand-close
+  only an issue that **no** commit names (a bookkeeping or duplicate issue), never a `fix #N`
+  one — a hand-closed issue will not be closed by the eventual push. **⇒ R44 (2026-12-05): THE
+  GATE PUSHED ON 2026-12-05 (19:59:12 NZDT, `origin/main` = `1c2c61064`) — so the issues its 402
+  commits name are closing as that push drains (a large push takes about ten minutes), and a
+  commit picked after it stays open until the next push.**
   **CORRECTED 2026-12-05 (coordinator, after `fix #10312` landed as `a0b5aca173`).** This
   paragraph used to say the `closable` figure is computed from **commit messages only** and
   that hand-closing "does not move it — it makes the figure OVERSTATE", because the
