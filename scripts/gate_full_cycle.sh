@@ -540,8 +540,20 @@ if ! python3 scripts/check_vacuous_tests.py --self-test \
     | tee -a "$CYCLE_LOG" >/dev/null
   exit 1
 fi
-if ! python3 scripts/check_vacuous_tests.py --strict \
-      >> "$LOGDIR/${TAG}_vacuous.log" 2>&1; then
+_vac_rc=0
+python3 scripts/check_vacuous_tests.py --strict \
+      >> "$LOGDIR/${TAG}_vacuous.log" 2>&1 || _vac_rc=$?
+if [ "$_vac_rc" -eq 2 ]; then
+  say "CYCLE FAILURE: check_vacuous_tests could not MEASURE — the paths it"
+  say "  scans do not live in ONE tree, so no single tree can be named for"
+  say "  its verdict line (#10365). A verdict line that names the wrong tree"
+  say "  is worse than no verdict line, so the check refused rather than"
+  say "  naming one. See $LOGDIR/${TAG}_vacuous.log"
+  tail -20 "$LOGDIR/${TAG}_vacuous.log" 2>/dev/null | sed 's/^/  | /' \
+    | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+if [ "$_vac_rc" -ne 0 ]; then
   say "CYCLE FAILURE: vacuous assertion(s) found — a test that cannot fail is"
   say "  worse than no test (#3138). See $LOGDIR/${TAG}_vacuous.log"
   sed -n '/VACUOUS/,$p' "$LOGDIR/${TAG}_vacuous.log" 2>/dev/null | head -40 \

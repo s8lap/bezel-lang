@@ -37,17 +37,24 @@ line, so no ``head``-capped or ``tail``-capped window moves.
 WHAT THE IDENTITY CONTAINS, and why each field earns its place:
 
   tree=<abs path>   THE TREE THAT WAS MEASURED — the absolute path of the
-                    directory the checker scanned.  This is the field both
+                    tree the checker measured.  This is the field both
                     incidents turned on: two worktrees of one repository have
                     different paths, and the stale main checkout sits at
                     muscle-memory ``$HOME``.  It is passed in by the CALLER,
                     because the caller is the only thing that knows — see THE
-                    CALLER PASSES THE ROOT below.  For the 25 checkers that
-                    root at ``__file__`` it is the checkout root; for the five
-                    that root at the cwd it is the cwd, WHICH MAY BE A
-                    SUBDIRECTORY of a checkout.  It is exactly the tree that
-                    was measured and never anything else — see THE MODULE NEVER
-                    OVERRIDES THE ROOT below.
+                    CALLER PASSES THE ROOT below.  Of the 30 scripts that carry
+                    the identity, 25 root at ``__file__`` and name the
+                    checkout; four root at the cwd and name the cwd, WHICH MAY
+                    BE A SUBDIRECTORY of a checkout; and one
+                    (``check_vacuous_tests``, which takes a ``--paths``
+                    argument and can therefore be pointed at a tree other than
+                    the one it was started in) names the tree its paths live
+                    in.  It is exactly the tree that was measured and never
+                    anything else: the module never substitutes git's answer
+                    for the caller's tree (see THE MODULE NEVER OVERRIDES THE
+                    ROOT below), it refuses a root it was not given (see THE
+                    CALLER PASSES THE ROOT below), and it prints that tree in
+                    the ONE spelling it has (see THE ONE SPELLING below).
   @ <sha>           WHICH COMMIT that tree is at.  A path alone does not
                     identify a tree: a worktree directory is reused across
                     branches.  It is the commit of the repository the tree
@@ -102,15 +109,59 @@ accept a missing one.  An earlier draft derived the tree from THIS module's own
 (``scan(root='.')``), ``check_vacuous_tests`` (``--paths`` defaults to
 ``['tests']``), ``check_string_view_ownership`` (``ROOTS = ('src', 'tests')``)
 and ``check_commit_trailers`` (runs ``git rev-list`` / ``git log`` with no
-``-C``) all measure the CURRENT WORKING DIRECTORY.  For those five, running
-``python3 /other/tree/scripts/check_x.py`` from ``$PWD`` scans ``$PWD`` while a
-self-derived ``tree=`` would name ``/other/tree`` — the very misreading this
-module exists to prevent.  So every call site passes the root it measured, and
-``root=None`` is an ERROR (a ``ValueError``), not a fallback: a module whose
-one job is to name a tree must not be allowed to invent one.  A fallback that
-derived the tree from the CHECKER's location would be wrong for exactly the
-five ratchets named above, and one that derived it from the cwd would be wrong
-for the other twenty-five.
+``-C``) all measure relative to the CURRENT WORKING DIRECTORY.  For those
+five, running ``python3 /other/tree/scripts/check_x.py`` from ``$PWD`` scans
+``$PWD`` while a self-derived ``tree=`` would name ``/other/tree`` — the very
+misreading this module exists to prevent.  So every call site passes the root
+it measured, and ``root=None`` is an ERROR (a ``ValueError``), not a
+fallback: a module whose one job is to name a tree must not be allowed to
+invent one.  A fallback that derived the tree from the CHECKER's location
+would be wrong for exactly the five ratchets named above, and one that
+derived it from the cwd would be wrong for the other twenty-five.
+
+``check_vacuous_tests`` is the ONE of the five that can be pointed at a tree
+other than the one it was started in (``--paths`` takes any directory), so
+for that one the CWD is not enough: the tree it measured is the tree its
+``--paths`` live in, and that is what it passes (#10365).  MEASURED on the
+tree this landed on: ``--paths <another tree>`` reported a violation found in
+the other tree while ``tree=`` named the tree the checker had been started
+in.
+
+AND IT REFUSES A ROOT IT WAS NOT GIVEN, IN THREE MORE SHAPES (#10365).  The
+sentence above is now TRUE, and it is true because the module raises
+``ValueError`` for a MISSING root, for an EMPTY one, and for a RELATIVE one.
+Each of those is a shape in which ACCEPTING the argument would have let the
+module INVENT a tree:
+
+  * ``root=None``    — the obvious one, above.
+  * ``root=''``      — ``os.path.abspath('')`` is the CURRENT WORKING
+                        DIRECTORY, so the module would have named a tree
+                        nobody passed it.  MEASURED on the tree this landed
+                        on: ``suffix('')`` returned the CWD's identity, with
+                        the CWD's sha and the CWD's dirty flag.
+  * ``root='.'``     — the same, spelled as a relative path, because
+                        ``abspath('.')`` is the CWD as well.  MEASURED: the
+                        same identity.
+
+A RELATIVE root is refused for the same reason, and the refusal names the
+exception the module used to make: a relative root is resolved against the
+CWD, and the CWD is not the tree the caller measured.  The four checkers
+that root at the cwd pass ``os.getcwd()``, which is absolute; the twenty-five
+that root at ``__file__`` pass an absolute path built from ``__file__``.
+
+THE ONE SPELLING (#10365).  ``tree=`` is the tree the caller measured, in the
+ONE spelling that tree has.  The module canonicalises the path it is given
+with ``os.path.realpath``, which resolves symlinks and ``..`` — and it does NOT
+ask git where the tree is, because git's answer is a DIFFERENT question (see
+THE MODULE NEVER OVERRIDES THE ROOT below).  Why this matters: one tree had
+TWO spellings reachable on this box, and an identity that can spell one tree
+two ways cannot be compared across checkers, which is the only comparison the
+field is for.  MEASURED on the tree this landed on, with the tree reached
+through a symlink and ``PWD`` set to the symlink's path: the sweep's summary
+named the SYMLINK path while the checkers in the SAME sweep named the
+PHYSICAL path — one tree, two spellings, one run.  The canonicalisation
+removes the second spelling: the symlink and the path it points at now print
+the same ``tree=``.
 
 THE MODULE NEVER OVERRIDES THE ROOT IT IS GIVEN.  A later draft normalised the
 caller's root with ``git -C <root> rev-parse --show-toplevel``, so that a
@@ -121,10 +172,13 @@ identity then names a tree that was NOT measured.  MEASURED (rev-n64, #10334):
 two different trees, each measured in its own right (each reported its own
 violation), printed the SAME identity naming the enclosing repository, so all
 four fields described the wrong tree, silently.  The normalisation is therefore
-GONE: ``tree=`` is the path the caller passed, full stop.  A caller that wants
-the checkout asks for it (``git rev-parse --show-toplevel``); the five
-cwd-rooted checkers name the directory they actually scanned, which is the
-truth, and the twenty-five ``__file__``-rooted ones already name the checkout.
+GONE: the module never asks git where the tree is.  What it does instead is
+CANONICALISE the path the caller passed, without asking anything (see THE ONE
+SPELLING above) — the same tree, in one spelling, and never a DIFFERENT tree.
+A caller that wants the checkout asks for it (``git rev-parse
+--show-toplevel``); the four cwd-rooted checkers name the directory they
+actually scanned, which is the truth, and the twenty-five ``__file__``-rooted
+ones already name the checkout.
 
 FAIL-SOFT, AND LOUD WHEN IT FAILS.  Three committed gate tests COPY a checker
 into a synthetic tree WITHOUT its neighbours
@@ -134,8 +188,9 @@ and run it as a subprocess asserting an exact exit code, so a hard
 ``import ratchet_identity`` would turn those rows red.  Callers therefore import
 it under ``try/except ImportError`` and fall back to a suffix that SAYS the
 identity is unknown — a line that silently lacked its identity would be the
-defect this module exists to remove.  A MISSING ROOT is not fail-soft: it is a
-caller bug, and it raises.
+defect this module exists to remove.  A MISSING, EMPTY or RELATIVE ROOT is
+not fail-soft: it is a caller bug, and it raises (see THE CALLER PASSES THE
+ROOT above).
 
 This module changes NO verdict, NO count, NO baseline, NO ``.grandfather``, NO
 scan set, NO pattern, NO allow-list and NO protection rule: it only appends
@@ -204,29 +259,65 @@ def _checker_hash(checker):
         return _UNKNOWN
 
 
-def suffix(root, checker=None):
-    """``' [tree=... @ ... checker=... dirty=...]'`` — appended to a verdict line.
+def _the_tree(root):
+    """The ONE spelling of the tree ``root`` names.
 
-    ``root`` is REQUIRED: the tree the CALLER MEASURED, as an absolute path.
-    Pass it — this module cannot know it (see THE CALLER PASSES THE ROOT in the
-    module docstring) and it will not derive one: ``root=None`` raises
-    ``ValueError``.  The path is used AS GIVEN (after ``abspath``); the module
-    never replaces it with git's answer, because git's answer can name a tree
-    that was not measured (see THE MODULE NEVER OVERRIDES THE ROOT).
+    ``root`` is the tree the CALLER MEASURED.  This function REFUSES every
+    shape in which accepting the argument would let the module INVENT a
+    tree, and otherwise canonicalises the path WITHOUT asking git where the
+    tree is (see THE MODULE NEVER OVERRIDES THE ROOT in the module docstring):
 
-    ``checker`` is the file whose bytes ran and defaults to ``sys.argv[0]``,
-    which is what a ratchet invocation is.
+      * ``None``       — a missing root is a caller bug: ``ValueError``;
+      * ``''``/blank   — ``abspath('')`` is the CWD: ``ValueError``;
+      * relative      — a relative root resolves against the CWD, and the CWD
+                        is not the tree the caller measured: ``ValueError``;
+      * absolute      — ``os.path.realpath``: the tree's one spelling.
+
+    Never raises for a path that does not exist: ``realpath`` is
+    non-strict, and a tree that is not there is still named truthfully.
     """
     if root is None:
         raise ValueError(
             'ratchet_identity.suffix() needs the tree the CALLER MEASURED: '
             'pass it explicitly.  This module does not guess a tree and does '
             'not accept a missing one.')
+    text = str(root).strip()
+    if not text:
+        raise ValueError(
+            'ratchet_identity.suffix() was given an EMPTY tree: an empty '
+            'root resolves to the CURRENT WORKING DIRECTORY, which is a tree '
+            'this module was not given.  Pass the tree you measured, as an '
+            'absolute path.')
+    if not os.path.isabs(text):
+        raise ValueError(
+            'ratchet_identity.suffix() was given a RELATIVE tree (%r): a '
+            'relative root resolves against the CURRENT WORKING DIRECTORY, '
+            'which is a tree this module was not given.  Pass an absolute '
+            'path.' % text)
+    return os.path.realpath(text)
+
+
+def suffix(root, checker=None):
+    """``' [tree=... @ ... checker=... dirty=...]'`` — appended to a verdict line.
+
+    ``root`` is REQUIRED: the tree the CALLER MEASURED, as an ABSOLUTE path.
+    Pass it — this module cannot know it (see THE CALLER PASSES THE ROOT in the
+    module docstring) and it will not derive one: ``root=None`` raises
+    ``ValueError``, and so do an EMPTY root and a RELATIVE one, because both
+    resolve against the current working directory — a tree this module was not
+    given.  The path is used AS GIVEN (after ``realpath``, which gives the
+    tree its ONE spelling); the module never replaces it with git's answer,
+    because git's answer can name a tree that was not measured (see THE MODULE
+    NEVER OVERRIDES THE ROOT).
+
+    ``checker`` is the file whose bytes ran and defaults to ``sys.argv[0]``,
+    which is what a ratchet invocation is.
+    """
+    root = _the_tree(root)
     if checker is None:
         checker = sys.argv[0] if sys.argv and sys.argv[0] else None
     if checker:
         checker = os.path.abspath(checker)
-    root = os.path.abspath(str(root))
     key = (root, checker)
     if key in _CACHE:
         return _CACHE[key]
@@ -244,11 +335,20 @@ def tag(line, root, checker=None):
 if __name__ == '__main__':
     # Shell callers (scripts/ratchet_sweep.sh) read the suffix from here.
     # argv[1] is the tree measured, argv[2] the script whose bytes to name.
-    # argv[1] is REQUIRED: the module does not guess a tree.
+    # argv[1] is REQUIRED: the module does not guess a tree, and it refuses a
+    # tree it was not given (an empty or relative one) — so the refusal is a
+    # USAGE error here, not a traceback.
     _sys_argv = sys.argv
     if len(_sys_argv) < 2:
         sys.stderr.write(
             'usage: ratchet_identity.py <tree-measured> [checker-file]\n')
         sys.exit(2)
-    sys.stdout.write(suffix(_sys_argv[1],
-                            _sys_argv[2] if len(_sys_argv) > 2 else None))
+    try:
+        _suffix = suffix(_sys_argv[1],
+                         _sys_argv[2] if len(_sys_argv) > 2 else None)
+    except ValueError as _exc:
+        sys.stderr.write('ratchet_identity: %s\n' % _exc)
+        sys.stderr.write(
+            'usage: ratchet_identity.py <tree-measured> [checker-file]\n')
+        sys.exit(2)
+    sys.stdout.write(_suffix)

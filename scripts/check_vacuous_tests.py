@@ -118,9 +118,18 @@ Usage:  scripts/check_vacuous_tests.py [--paths tests] [--strict] [--show-benign
         --class-c-strict makes a Class C candidate exit 1 too.
         --self-test runs the built-in known-positive/known-negative fixtures and
         exits non-zero if the detector does not classify them correctly.
+
+EXIT CODES:
+    0  no Class B finding (and no Class C finding under --class-c-strict)
+    1  a Class B finding (under --strict), or a Class C finding (under
+       --class-c-strict)
+    2  CANNOT MEASURE: the --paths do not live in ONE tree, so no single tree
+       can be named for the verdict line (#10365).  A verdict line that names
+       a tree the scan did not measure is worse than no verdict line, so the
+       check refuses rather than naming one.
 """
 import os
-import argparse, pathlib, re, sys, tempfile
+import argparse, pathlib, re, subprocess, sys, tempfile
 
 # #10334: every verdict line names the TREE and the CHECKER that produced it.
 # Fail-soft on purpose: three committed gate tests copy a checker into a
@@ -133,6 +142,80 @@ except ImportError:
     def _ratchet_suffix(*_a, **_k):
         return (' [tree=unknown checker=unknown'
                 ' (scripts/ratchet_identity.py is missing)]')
+
+
+class CannotMeasure(Exception):
+    """The scan's paths do not live in ONE tree, so no tree can be named.
+
+    #10365.  A verdict line that names the wrong tree is WORSE than no verdict
+    line, so the checker refuses rather than naming one it cannot vouch for.
+    Exit 2 - CANNOT MEASURE - the same state this repo's other checks use for
+    "the check could not measure", and never a green.
+    """
+
+
+def _checkout_of(path):
+    """The checkout that contains `path`, or None when there is none.
+
+    `git rev-parse --show-toplevel` is asked FROM the path, so it answers with
+    the checkout the path lives in - the worktree's own root for a linked
+    worktree, not the repository's main checkout.  None means "this path is in
+    no checkout" (or git could not answer), and the caller then names the
+    directory itself.
+    """
+    try:
+        r = subprocess.run(['git', '-C', path, 'rev-parse', '--show-toplevel'],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=30)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    out = r.stdout.decode('utf-8', 'replace').strip()
+    return out or None
+
+
+def _within(path, parent):
+    """True when `path` is `parent` or lives under it."""
+    if path == parent:
+        return True
+    return path.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def measured_tree(paths, cwd=None):
+    """The tree this scan measures - the tree the identity must name.
+
+    WHY THIS IS NOT JUST THE CWD (#10365).  `--paths` takes any directory, so
+    this checker can be pointed at a tree other than the one it was started
+    in.  MEASURED on the tree this landed on: `--paths <another tree>` reported
+    a violation found in the OTHER tree while `tree=` named the tree the
+    checker had been started in - a verdict line naming a tree that was not
+    measured, which is the defect the identity exists to remove.
+
+    THE RULE, in one line: a scanned path INSIDE the tree the checker was
+    started in names that tree (this is every committed invocation, whose
+    `--paths` defaults to `['tests']` relative to the cwd); a scanned path
+    OUTSIDE it names the checkout that contains it, or the directory itself
+    when it is in no checkout.  When the paths do not agree on ONE tree, there
+    is no tree to name, and the checker refuses (CannotMeasure) rather than
+    naming one of them - a verdict line that names the wrong tree is worse
+    than no verdict line.
+    """
+    base = os.path.realpath(cwd if cwd is not None else os.getcwd())
+    roots = set()
+    for p in paths:
+        ap = os.path.realpath(os.path.abspath(p))
+        if _within(ap, base):
+            roots.add(base)
+            continue
+        top = _checkout_of(ap)
+        roots.add(top if top else ap)
+    if len(roots) != 1:
+        raise CannotMeasure(
+            'the scanned paths do not live in ONE tree (%s), so no single '
+            'tree can be named for this verdict line'
+            % ', '.join(sorted(roots)))
+    return roots.pop()
 
 # A result binding from a harness call that only fills diagnostics on a reject.
 BIND = re.compile(r'\b(?:auto|JitResult|AotResult|bezel::test::JitResult)\s+(\w+)\s*=\s*'
@@ -715,6 +798,18 @@ def main():
     if a.self_test:
         return self_test()
 
+    # #10365: the identity names the tree THIS scan measured.  Computed BEFORE
+    # the scan, because a scan whose tree cannot be named must not print a
+    # verdict line that names one.
+    try:
+        tree = measured_tree(a.paths)
+    except CannotMeasure as exc:
+        print('check_vacuous_tests: ERROR: ' + str(exc), file=sys.stderr)
+        print('check_vacuous_tests: CANNOT MEASURE - refusing to print a '
+              'verdict line that names a tree this scan did not measure.',
+              file=sys.stderr)
+        return 2
+
     bad, benign = scan(a.paths)
 
     if a.show_benign and benign:
@@ -737,7 +832,7 @@ def main():
               f'absence oracle over a diagnostic of a KIND with no witness '
               f'that the phase under test ran (#6524)'
               + (''.join(f'; {v} {k}' for k, v in sorted(by_shape.items())))
-              + _ratchet_suffix(os.getcwd()))
+              + _ratchet_suffix(tree))
         if a.show_class_c:
             for path, tname, shape, arg, why in class_c:
                 print(f'  {path}\n      {tname}  [{shape} harness]')
@@ -749,7 +844,7 @@ def main():
               'diagnostic-on-a-running-program cases found'
               + (f' ({len(benign)} benign class-A redundancies not reported)'
                  if benign and not a.show_benign else '')
-              + _ratchet_suffix(os.getcwd()))
+              + _ratchet_suffix(tree))
         if class_c and a.class_c_strict:
             print('Remedy: give the row a WITNESS - an assertion that a '
                   'diagnostic IS present, or that the program produced no '
@@ -759,7 +854,7 @@ def main():
         return 0
 
     print(f'check_vacuous_tests: {len(bad)} VACUOUS assertion(s) - these cannot '
-          f'fail (see #3138)' + _ratchet_suffix(os.getcwd()) + '\n')
+          f'fail (see #3138)' + _ratchet_suffix(tree) + '\n')
     for path, tname, var, arg, why in bad:
         print(f'  {path}\n      {tname}')
         print(f'      asserts {var}.ran is TRUE, then EXPECT_FALSE({arg})')

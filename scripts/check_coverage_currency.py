@@ -95,6 +95,18 @@ import importlib.util
 import os
 import sys
 
+# #10334: the verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: a committed gate test copies a checker into a
+# synthetic tree without its neighbours and asserts an exact exit code, so a
+# hard import would turn that row red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RULES_DIR = os.path.join(REPO, "tests", "conformance", "rules")
 DOCS_DIR = os.path.join(REPO, "docs")
@@ -480,12 +492,14 @@ def strict():
     try:
         _fresh, entries, hard, ack_problems, corpus_problems = measure()
     except CheckError as exc:
-        print("check_coverage_currency: ERROR: " + str(exc), file=sys.stderr)
+        print("check_coverage_currency: ERROR: " + str(exc)
+              + _ratchet_suffix(REPO), file=sys.stderr)
         return 2
 
     if hard:
         print("check_coverage_currency: FAIL - the matrix's SHAPE changed, "
-              "which no baseline can bank:", file=sys.stderr)
+              "which no baseline can bank:" + _ratchet_suffix(REPO),
+              file=sys.stderr)
         for problem in hard:
             print("  " + problem.replace("\n", "\n  "), file=sys.stderr)
         return 1
@@ -493,7 +507,8 @@ def strict():
     if ack_problems:
         print("check_coverage_currency: FAIL - the matrix's own lint is red "
               "(an ack naming a case that does not exist changes the "
-              "matrix's `state` column):", file=sys.stderr)
+              "matrix's `state` column):" + _ratchet_suffix(REPO),
+              file=sys.stderr)
         for problem in ack_problems:
             print("  " + problem, file=sys.stderr)
         return 1
@@ -516,7 +531,8 @@ def strict():
     problems = evaluate(entries, bank_count, bank_entries)
     if problems:
         print("check_coverage_currency: FAIL - the coverage matrix is not "
-              "current (issue #10321):", file=sys.stderr)
+              "current (issue #10321):" + _ratchet_suffix(REPO),
+              file=sys.stderr)
         for problem in problems:
             print("  " + problem, file=sys.stderr)
         print("  regenerate with: python3 tests/conformance/rules/coverage.py"
@@ -528,10 +544,12 @@ def strict():
         print("check_coverage_currency: OK (%d row(s) of the matrix are "
               "behind the corpus, exactly the amount banked in %s - the "
               "matrix itself is NOT current; regenerate it to make it so)"
-              % (bank_count, os.path.relpath(BANK, REPO)))
+              % (bank_count, os.path.relpath(BANK, REPO))
+              + _ratchet_suffix(REPO))
     else:
         print("check_coverage_currency: OK (the coverage matrix is current: "
-              "it is exactly what coverage.py regenerates)")
+              "it is exactly what coverage.py regenerates)"
+              + _ratchet_suffix(REPO))
     return 0
 
 

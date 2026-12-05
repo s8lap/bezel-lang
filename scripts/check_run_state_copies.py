@@ -144,6 +144,18 @@ import re
 import subprocess
 import sys
 
+# #10334: the verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: a committed gate test copies a checker into a
+# synthetic tree without its neighbours and asserts an exact exit code, so a
+# hard import would turn that row red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # ---------------------------------------------------------------------------
@@ -693,8 +705,10 @@ def strict():
     try:
         copies = collect()
     except CheckError as exc:
-        print("check_run_state_copies: ERROR: " + str(exc), file=sys.stderr)
-        print("check_run_state_copies: FAIL (could not measure)", file=sys.stderr)
+        print("check_run_state_copies: ERROR: " + str(exc)
+              + _ratchet_suffix(REPO), file=sys.stderr)
+        print("check_run_state_copies: FAIL (could not measure)"
+              + _ratchet_suffix(REPO), file=sys.stderr)
         return 2
     live_sha = live_origin_sha()
     if live_sha is None:
@@ -705,12 +719,12 @@ def strict():
         sys.stdout.flush()
         print("check_run_state_copies: FAIL -- the copies of the run's state do "
               "not agree, or a claimed `origin/main` is not on the live one's "
-              "history:", file=sys.stderr)
+              "history:" + _ratchet_suffix(REPO), file=sys.stderr)
         for problem in problems:
             print("  - " + problem, file=sys.stderr)
         return 1
     print("check_run_state_copies: OK -- %d copies agree"
-          % len(copies))
+          % len(copies) + _ratchet_suffix(REPO))
     print("   automation id   %s" % agreed.get(FACT_AUTOMATION_ID))
     print("   run end         %s" % agreed.get(FACT_RUN_END))
     print("   pool            %s" % agreed.get(FACT_POOL))

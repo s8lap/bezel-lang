@@ -16,6 +16,16 @@
 #
 # Exit 0 = every ratchet PASS. Exit 1 = at least one RED (do NOT launch a gate).
 # Build-free; takes ~70s. Safe to run while lanes are building.
+#
+# WHAT COUNTS AS A RED (#10365).  Two, and both are REDs the sweep already
+# had a way to say:
+#   * the checker exited non-zero (a finding, or a refusal — the sweep counts
+#     every non-zero as a RED, which scripts/handback_check.sh then classifies);
+#   * the checker exited ZERO but printed NO ratchet identity, so its verdict
+#     names no tree and cannot be traced to one.  A checker that silently
+#     drops the identity is a drift this family keeps paying for: two
+#     checkers had landed without one and nothing noticed, because nothing
+#     asked.  So the sweep asks, on the bytes the checker just printed.
 set -uo pipefail
 
 # Repo-relative, never an absolute checkout path: this script must work in any
@@ -39,13 +49,38 @@ fi
 red=0
 for s in "${CHECKS[@]}"; do
   name="$(basename "$s" .py)"
-  if out="$(timeout 300 python3 "$s" --strict 2>&1)"; then
-    [ "$QUIET" -eq 1 ] || printf '%-42s PASS\n' "$name"
-  else
+  rc=0
+  out="$(timeout 300 python3 "$s" --strict 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
     printf '%-42s FAIL\n' "$name"
     printf '%s\n' "$out" | tail -6 | sed 's/^/      | /'
     red=$((red + 1))
+    continue
   fi
+  # #10365: a verdict line that names NO tree cannot be traced to one, and a
+  # ratchet that silently drops its identity is the drift this family keeps
+  # paying for: two checkers had landed without one and NOTHING noticed,
+  # because nothing asked.  So the sweep asks, on the bytes the checker just
+  # printed: a checker that printed no identity is a FAIL, not a PASS.  The
+  # shape is the module's own (`[tree=... @ ... checker=... dirty=...]`), and
+  # the fail-soft fallback -- `tree=unknown`, used when the module could not
+  # be imported -- does NOT match it, so a checker running without its
+  # neighbours is caught too.
+  #
+  # This is the ENFORCEMENT MECHANISM for the identity's coverage: the sweep
+  # already runs every checker the gate runs, so a checker that opts out of
+  # the identity is RED here -- at every pre-gate sweep and at every review's
+  # check-12 sweep -- instead of passing quietly.  The per-check row keeps
+  # its shape (NAME then FAIL), so scripts/handback_check.sh's END-ANCHORED
+  # RED match still finds it.
+  if ! printf '%s\n' "$out" | grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no)\]'; then
+    printf '%-42s FAIL\n' "$name"
+    printf '      | %s printed NO ratchet identity: its verdict names no tree,\n' "$name"
+    printf '      | so it cannot be traced to one (#10365). Give it the identity.\n'
+    red=$((red + 1))
+    continue
+  fi
+  [ "$QUIET" -eq 1 ] || printf '%-42s PASS\n' "$name"
 done
 
 echo "----"
@@ -64,7 +99,11 @@ echo "----"
 # there, so it is the tree that was measured.  (scripts/gate/tests/
 # test_handback_check_ratchet_row.py copies this script into a synthetic tree
 # with NO ratchet_identity.py, so the identity is allowed to be absent and the
-# fallback SAYS so rather than dropping it.)
+# fallback SAYS so rather than dropping it.)  The module canonicalises the
+# path it is given, so the sweep's summary and the checkers in the SAME sweep
+# name the same tree even when the sweep was entered through a SYMLINK: one
+# tree had two spellings reachable, and an identity that can spell one tree
+# two ways cannot be compared across checkers (#10365).
 RATCHET_IDENT="$(python3 scripts/ratchet_identity.py "$REPO" scripts/ratchet_sweep.sh 2>/dev/null || true)"
 [ -n "$RATCHET_IDENT" ] || RATCHET_IDENT=' [tree=unknown checker=unknown dirty=unknown]'
 if [ "$red" -eq 0 ]; then
