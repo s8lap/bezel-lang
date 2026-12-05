@@ -174,6 +174,8 @@ Usage:  scripts/check_ambiguous_ran_false.py [--strict] [--self-test]
                                              [--update [--force]] [--list]
 """
 import argparse
+import contextlib
+import io
 import pathlib
 import re
 import sys
@@ -1462,6 +1464,27 @@ def _per_file_counts(per_file):
     return {p: len(rows) for p, rows in per_file.items()}
 
 
+def _total_of(per_file):
+    """The tree's unprotected-row total, derived from a measure() per_file.
+
+    ONE definition of "the count", used by measure() to build its own
+    `total` and by main() to PRINT the count the verdict was computed
+    from (issue #10326).
+
+    Why one definition and not a second scan: a measure() scan is NOT
+    atomic. The file LIST is snapshotted when the loop starts
+    (`sorted(tests_dir.rglob('*_test.cpp'))`), but each file's CONTENT
+    is read as the loop reaches it, and a full scan of this tree takes
+    ~24 s (measured, NVMe). Two scans are therefore ~24 s apart and a
+    concurrent writer (a `git rebase`/`git checkout` in the same
+    worktree, which is normal in this repo) can change the tree between
+    them, so a count taken from a second, independent scan can be a count
+    the verdict never saw. Printing _total_of(the per_file the verdict
+    was computed from) makes the printed number and the verdict the SAME
+    measurement by construction."""
+    return sum(len(v) for v in per_file.values())
+
+
 def measure(root):
     """-> (total, per_file, debt_per_file) where
     per_file: {relpath: [(test, var), ...]} - all unprotected rows
@@ -1506,7 +1529,7 @@ def measure(root):
             if tname.split('.', 1)[1] in debt_tests)
         if debt_count > 0:
             debt_per_file[rel] = debt_count
-    total = sum(len(v) for v in per_file.values())
+    total = _total_of(per_file)
     return total, per_file, debt_per_file
 
 
@@ -1706,6 +1729,7 @@ def _mk(root, rel, text):
 
 
 def self_test():
+    global ROOT, BASELINE, GRANDFATHER
     ok = True
 
     def chk(label, cond):
@@ -3292,6 +3316,86 @@ BEZEL_TEST(fixture_suite, n10294_row_concat_not_alias) {
         chk('#10294: exactly the 2 CONTROL rows are counted in this tree',
             total == 2)
 
+    # ------------------------------------------------------------------
+    # issue #10326: the --strict path PRINTED its count from a SECOND,
+    # INDEPENDENT measure() scan, so the printed number could be one the
+    # VERDICT never saw. Two scans are ~24 s apart (measured) and a scan
+    # is not atomic: the file LIST is snapshotted when the loop starts,
+    # but each file's CONTENT is read as the loop reaches it, so a
+    # concurrent writer can change the tree between the two scans.
+    #
+    # The case below makes exactly that happen, deterministically: the
+    # VERDICT's scan mutates the tree on its way out (a second unprotected
+    # row appears), so a second scan would see a DIFFERENT count. The
+    # printed count must be the count the VERDICT used - 1, not 2.
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        _mk(root, 'tests/codegen/divergence_test.cpp', '''
+BEZEL_TEST(fixture_suite, divergence_row) {
+    auto r = runAot("module M;");
+    BEZEL_EXPECT_FALSE(r.ran);
+}
+''')
+        bpath = root / 'baseline'
+        gpath = root / 'grandfather'
+        write_baseline(1, bpath)
+        # The grandfather is a CEILING that only ever tightens, so it is
+        # created with the initial values (see write_grandfather).
+        write_grandfather({'tests/codegen/divergence_test.cpp': 1},
+                          {'tests/codegen/divergence_test.cpp': 1}, gpath)
+
+        real_measure = measure
+        real_check = check
+        scans = []
+
+        def mutating_measure(r):
+            """The verdict's scan, plus a concurrent writer that lands
+            right after it: one more unprotected row appears in the tree,
+            so any SECOND scan would report 2 instead of 1."""
+            total, per_file, debt = real_measure(r)
+            scans.append(total)
+            if len(scans) == 1:
+                _mk(r, 'tests/codegen/divergence_extra_test.cpp', '''
+BEZEL_TEST(fixture_suite, divergence_extra_row) {
+    auto r = runAot("module M;");
+    BEZEL_EXPECT_FALSE(r.ran);
+}
+''')
+            return total, per_file, debt
+
+        def patched_check(r, *args, **kwargs):
+            kwargs.setdefault('baseline_path', bpath)
+            kwargs.setdefault('grandfather_path', gpath)
+            return real_check(r, *args, **kwargs)
+
+        old_root, old_base, old_grand = ROOT, BASELINE, GRANDFATHER
+        old_argv = sys.argv
+        buf = io.StringIO()
+        try:
+            ROOT = root
+            BASELINE = bpath
+            GRANDFATHER = gpath
+            globals()['measure'] = mutating_measure
+            globals()['check'] = patched_check
+            sys.argv = ['check_ambiguous_ran_false.py', '--strict']
+            with contextlib.redirect_stdout(buf):
+                rc = main()
+        finally:
+            globals()['measure'] = real_measure
+            globals()['check'] = real_check
+            ROOT, BASELINE, GRANDFATHER = old_root, old_base, old_grand
+            sys.argv = old_argv
+        printed = buf.getvalue()
+        chk('#10326: the --strict verdict path measures the tree ONCE',
+            len(scans) == 1)
+        chk('#10326: the printed count is the count the VERDICT used',
+            'count=1' in printed)
+        chk('#10326: the printed count is NOT a second scan\'s count',
+            'count=2' not in printed)
+        chk('#10326: the verdict itself is unchanged (OK on the tree it '
+            'measured)', rc == 0)
+
     print('check_ambiguous_ran_false --self-test: ' + ('PASS' if ok else 'FAIL'))
     return 0 if ok else 1
 
@@ -3323,13 +3427,18 @@ def main():
         return 0
 
     if a.update:
-        total, per_file, _ = measure(ROOT)
         if not BASELINE.exists():
+            total, _per_file, _ = measure(ROOT)
             write_baseline(total)
             print('created baseline: count=%d' % total)
             return 0
         if not a.force:
-            good, msgs, _ = check(ROOT, stale=False)
+            # #10326: ONE measurement serves both the refusal verdict and
+            # the numbers that get banked, so the banked baseline and the
+            # tightened per-file ceilings are exactly the ones the refusal
+            # validated. Before this, `total`/`per_file` came from a scan
+            # of their own and the refusal from a second one.
+            good, msgs, per_file = check(ROOT, stale=False)
             if not good:
                 sys.stderr.write(
                     'check_ambiguous_ran_false --update REFUSES to raise the '
@@ -3343,6 +3452,9 @@ def main():
                     'rise is genuinely intended, re-run with --force and say '
                     'why in the commit.\n')
                 return 1
+            total = _total_of(per_file)
+        else:
+            total, per_file, _ = measure(ROOT)
         write_baseline(total)
         # C2: tighten the per-file ceiling on every successful --update,
         # alongside the baseline re-bank - same model as
@@ -3356,7 +3468,11 @@ def main():
 
     good, msgs, per_file = check(ROOT, stale=True)
     if good:
-        total, _per_file, _ = measure(ROOT)
+        # #10326: print the count the VERDICT was computed from - the
+        # per_file check() measured - not a second, independent scan. The
+        # two scans are ~24 s apart and a scan is not atomic, so the
+        # second one could report a count this verdict never saw.
+        total = _total_of(per_file)
         print('check_ambiguous_ran_false: OK (count=%d)' % total)
         return 0
     for m in msgs:
