@@ -546,10 +546,35 @@ $chk: the tree has no scripts/$chk.py, so its RED cannot be classified - treated
     #
     # The predicate is the SWEEP's own regex (scripts/ratchet_sweep.sh), kept
     # in step with it -- and the step is PINNED, not merely asserted in this
-    # comment: scripts/gate/tests/test_handback_check_ratchet_row.py runs the
-    # REAL sweep and this row over the SAME synthetic tree and requires them
-    # to AGREE (a sweep RED must be a row FAIL; a sweep PASS must be a row
-    # PASS), so a change to one shape and not the other turns that test red.
+    # comment.  #10381: the pin that shipped with #10375 held in only 2 of 6
+    # directions, and the direction that reproduces #10375 with the suite
+    # green was one of the four that did NOT hold, so the mechanism that
+    # exists to make this copy safe did not catch the case it exists for.
+    # The reason is structural, and it is worth naming: this row consults its
+    # copy of the predicate only where the sweep already had a RED, so the
+    # rows could reach it in the NEGATIVE direction ("this output has NO
+    # identity") and in the POSITIVE one ("this output HAS one") -- but never
+    # where the two copies DISAGREE about a shape both of them see, which is
+    # exactly where the sweep calls RED and this row called WARN.
+    #
+    # So the pin is now THREE rows in
+    # scripts/gate/tests/test_handback_check_ratchet_row.py, and each covers
+    # a direction the other two cannot:
+    #   * the two copies must be the SAME TEXT -- so ANY drift between them,
+    #     in either direction, on any shape, turns a test red;
+    #   * the identity scripts/ratchet_identity.py REALLY emits must be
+    #     ACCEPTED by both copies -- so a change to the shape both copies
+    #     encode turns a test red too; and
+    #   * this row must FAIL a checker whose output the sweep rejects -- the
+    #     shape the sweep calls RED and this row would call green, which is
+    #     the direction that reproduces #10375.
+    #
+    # WHAT THE PIN DOES NOT COVER, so the claim is not a blanket one: a
+    # change applied to BOTH copies AND to the module at once leaves every
+    # row green.  That is correct -- then nothing has diverged -- but it does
+    # mean the pin certifies the two copies' AGREEMENT and their agreement
+    # with the module's shape, not that either copy is the RIGHT predicate.
+    # That is what the sweep's own contract row is for.
     #
     # ONLY rc2 == 0 is re-classified.  exit 1 stays a violation, exit 2 stays
     # a refusal, and every other exit code keeps its "did not reproduce"

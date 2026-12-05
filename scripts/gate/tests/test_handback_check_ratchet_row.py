@@ -24,10 +24,39 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from orch_tools_support import SCRIPTS, WANT, Repo, git_env, run
+
+
+# The ERE a script uses to recognise a ratchet identity, EXTRACTED and never
+# hard-coded: the ERE is the thing under test, so naming it here would make
+# the rows assert the CURRENT text instead of the RELATION between the two
+# copies.  Both scripts spell it the same way -- a single-quoted ERE handed to
+# `grep -qE` -- so the extraction is anchored on that, and on the two field
+# names the shape is made of.
+def identity_predicate(path):
+    """The ERE `path` recognises a ratchet identity by, or None."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    for m in re.finditer(r"grep -qE '([^']*)'", text):
+        ere = m.group(1)
+        if "tree=" in ere and "checker=" in ere:
+            return ere
+    return None
+
+
+def ere_accepts(ere, text):
+    """Does the REAL `grep -E` accept `text` under `ere`?  The scripts' own tool.
+
+    The row and the sweep both ask with `grep -qE`, so the question is asked
+    with `grep -qE` too: a regex dialect this file re-implemented could
+    disagree with the tool the scripts actually run.
+    """
+    r = subprocess.run(["grep", "-qE", ere], input=text,
+                       capture_output=True, text=True, timeout=60)
+    return r.returncode == 0
 
 # The stub sweep: the table ratchet_sweep.sh prints, and its summary line.
 SWEEP_GREEN = """#!/usr/bin/env bash
@@ -372,6 +401,32 @@ class RatchetIdentityRedClassTest(unittest.TestCase):
         row = self.row(r.stdout)
         self.assertTrue(row.startswith("PASS"), row)
 
+    def test_a_checker_whose_shape_the_sweep_rejects_is_a_violation_not_a_warning(self):
+        # THE DECISIVE DIRECTION (#10381).  A checker whose verdict carries an
+        # identity in a shape the SWEEP does not accept: the sweep cannot trace
+        # that verdict to a tree, so it calls the checker RED, and the row must
+        # call it a FAIL too.
+        #
+        # `dirty=maybe` is the probe ON PURPOSE: it is the ONE TOKEN past the
+        # boundary of the predicate both copies hold, so it is exactly what a
+        # copy loosened by one token starts to accept.  If the ROW's copy is
+        # looser than the sweep's, the row says WARN where the sweep says RED
+        # -- the sweep-RED / row-WARN inconsistency of #10375, back, with this
+        # test GREEN -- and this row goes red.  If the SWEEP's copy is looser
+        # than the row's, the sweep stops REDing this checker, the row's early
+        # PASS takes over, and this row goes red as well.
+        self._lane("#!/usr/bin/env python3\n"
+                   "print('check_probe: OK (count=0) [tree=/tmp/stub @ abc1234567"
+                   " checker=0123456789ab dirty=maybe]')\n")
+        s = self.sweep()
+        self.assertEqual(s.returncode, 1, s.stdout + s.stderr)
+        self.assertIn("1 of 1 RED", s.stdout)
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        row = self.row(r.stdout)
+        self.assertTrue(row.startswith("FAIL"), row)
+        self.assertIn("NO ratchet identity", r.stdout)
+
     def test_a_checker_that_exited_one_is_still_a_violation(self):
         # The row's EXISTING violation path, unchanged by #10375.
         self._lane("#!/usr/bin/env python3\n"
@@ -431,6 +486,93 @@ class RatchetIdentityRedClassTest(unittest.TestCase):
         self.assertNotIn("check_refuses", row)
         self.assertIn("NO ratchet identity", r.stdout)
         self.assertIn("check_refuses: refused to measure (exit 2)", r.stdout)
+
+
+class IdentityCopyPinTest(unittest.TestCase):
+    """#10381: the row's COPY of the sweep's identity predicate must be PINNED.
+
+    #10375 copied the sweep's identity predicate into scripts/handback_check.sh
+    and said in its commit body that the copy is "PINNED, not asserted in a
+    comment", because the new self-test rows run the REAL sweep and the REAL
+    row over the SAME synthetic tree and require them to AGREE.
+
+    MEASURED (rev-n95, and re-measured independently on this lane): the pin
+    held in only 2 of 6 directions, and the direction that reproduces #10375
+    with the suite GREEN was one of the four that did NOT hold.  So the
+    mechanism that exists to make the copy safe did not catch the case it
+    exists for.  The reason is structural: the row consults its copy of the
+    predicate only where the sweep already had a RED, so the rows could reach
+    the copy in the NEGATIVE direction ("this output has NO identity") and in
+    the POSITIVE direction ("this output HAS one") -- but never in the
+    direction where the two copies DISAGREE about a shape they both see.
+
+    These two rows pin the copy in the directions the agreement rows could not
+    reach:
+
+      * the two copies must be the SAME TEXT, so ANY drift between them --
+        in either direction, and on any shape -- turns a test red; and
+      * the identity the module REALLY emits must be ACCEPTED by BOTH copies,
+        so a change to the shape both copies encode turns a test red too.
+
+    Together with the decisive row in RatchetIdentityRedClassTest -- which
+    pins the two copies on a shape the sweep rejects, so the ROW's own verdict
+    is what changes -- the copy is pinned in every direction measured, and the
+    prose in scripts/handback_check.sh can say so.
+    """
+
+    def setUp(self):
+        self.sweep_script = SCRIPTS / "ratchet_sweep.sh"
+        self.row_script = SCRIPTS / "handback_check.sh"
+
+    def test_the_rows_copy_of_the_identity_predicate_is_the_sweeps_own_text(self):
+        """THE PIN: the two copies must not drift apart, in either direction.
+
+        This is the row that makes "pinned, not asserted" true.  A byte-equal
+        requirement catches EVERY divergence -- not only the divergence on a
+        shape some test happens to probe -- so a copy that is widened, narrowed,
+        or rewritten while the sweep's copy is not turns this red.
+        """
+        sweep = identity_predicate(self.sweep_script)
+        row = identity_predicate(self.row_script)
+        self.assertIsNotNone(sweep,
+                             "%s has no identity predicate to compare" % self.sweep_script.name)
+        self.assertIsNotNone(row,
+                             "%s has no identity predicate to compare" % self.row_script.name)
+        self.assertEqual(row, sweep,
+                         "the row's copy of the sweep's identity predicate has "
+                         "drifted from the sweep's own:\n  sweep: %s\n  row  : %s"
+                         % (sweep, row))
+
+    def test_the_real_identity_is_accepted_by_the_sweep_and_by_the_row(self):
+        """The shape BOTH copies encode must be the shape the module emits.
+
+        The two copies agree with each other; that is not enough, because the
+        identity they both recognise can stop being the identity anything
+        prints.  So the module's REAL output -- produced by running the real
+        module on this tree -- must be accepted by the sweep's predicate AND
+        by the row's copy of it.  A change to the module's emitted shape (a
+        field dropped, a field added, the identity gone) turns this red.
+        """
+        ident = self.real_identity()
+        for name, script in (("the sweep", self.sweep_script),
+                             ("the row", self.row_script)):
+            ere = identity_predicate(script)
+            self.assertIsNotNone(ere,
+                                 "%s has no identity predicate" % script.name)
+            self.assertTrue(ere_accepts(ere, ident),
+                            "%s's predicate does not accept the identity the "
+                            "module really emits (%r): %s" % (name, ident, ere))
+
+    def real_identity(self):
+        """The identity scripts/ratchet_identity.py REALLY emits for this tree."""
+        r = subprocess.run(
+            [sys.executable, str(SCRIPTS / "ratchet_identity.py"),
+             str(SCRIPTS.parent), str(SCRIPTS / "ratchet_identity.py")],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ident = r.stdout.strip()
+        self.assertTrue(ident, "the module emitted no identity at all")
+        return ident
 
 
 class RatchetSweepFailClosedTest(unittest.TestCase):
