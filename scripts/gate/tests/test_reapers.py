@@ -415,6 +415,97 @@ class GcScratchTest(_GcBase):
         self.assertIn("a live process runs from or is cwd'd in it", r.stdout)
 
 
+class GcMainPathTest(unittest.TestCase):
+    """fix #10345: the MAIN checkout, when the REPOSITORY path has a SPACE.
+
+    `scripts/gc_scratch.sh` derives MAIN — the path of the MAIN worktree, the
+    one the PROTECTED set is built around — with
+
+        MAIN="$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir \\
+                 | xargs dirname 2>/dev/null || echo "$MAIN")"
+
+    `xargs` splits its input on WHITESPACE, so a repository path containing a
+    space arrived at `dirname` as TWO operands, and GNU dirname (which takes
+    several) printed TWO lines: MAIN became a two-line string. TWO guards then
+    failed OPEN:
+
+      * P_MAIN is compared against every worktree's canonical path, so the MAIN
+        checkout stopped being PROTECTED — and --idle-builds deletes a KEPT
+        worktree's build/, so --apply deleted the MAIN checkout's warm build
+        tree;
+      * the canonical ASan build tree is named `build-asan-<cksum of MAIN>`, so
+        the corrupted MAIN named a DIFFERENT tree and --builds --apply deleted
+        this repo's OWN canonical tree.
+
+    MEASURED on the pre-fix script: stderr EMPTY, rc 0, `build/` GONE.
+
+    The row runs the reaper from a LINKED worktree, so CUR != MAIN: the
+    PROTECTED set has to name the MAIN checkout by its own path, and the
+    fallback (CUR) cannot stand in for it. The --apply arm, with an AGED build
+    tree and an AGED index — a dry-run-only row has missed this class four
+    times.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="gc-mainpath-")
+        self.tmp = pathlib.Path(self._tmp.name).resolve()
+        self.env = git_env(self.tmp)
+        # THE SPACE: the repository's own path carries one.
+        self.repo = Repo(self.tmp / "my repo", self.env)
+        self.repo.git("update-ref", "refs/remotes/origin/main", "main")
+        # A LINKED worktree, and the point the reaper is invoked from.
+        self.wt = self.tmp / "wt" / "lane-a"
+        self.repo.git("worktree", "add", "-q", "--detach", str(self.wt))
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            p.kill(); p.wait()
+        self._tmp.cleanup()
+
+    def gc(self, *args, idle_min="120"):
+        env = dict(self.env, BEZEL_GC_WT_IDLE_MIN=idle_min)
+        env.pop("BEZEL_STAGING_REF", None)
+        # HERMETIC: the reaper must never read the operator's real ledger.
+        env["BEZEL_STATUS_CLAIMS"] = str(self.tmp / "no-claims.tsv")
+        return subprocess.run(["bash", str(GC)] + list(args), cwd=str(self.wt),
+                              env=env, capture_output=True, text=True)
+
+    def test_a_space_in_the_repository_path_keeps_the_main_checkout_protected(self):
+        """THE REGRESSION (#10345): the MAIN checkout's build/ survives.
+
+        The MAIN checkout is PROTECTED by construction — P_MAIN is compared
+        against every worktree's canonical path and an equal path is skipped
+        before ANY other guard runs. With a space in the repository path, MAIN
+        was a two-line string, P_MAIN matched nothing, and --idle-builds
+        --apply deleted the MAIN checkout's warm build tree.
+
+        The checkout carries one UNTRACKED file, so the WIP guard KEEPS the
+        checkout and --idle-builds drops its build/ — the exact path the
+        PROTECTED check exists to close. The build tree and the git index are
+        both AGED, so the "active within Nm" guard does not keep it for an
+        unrelated reason (which would make this row green on the base, i.e. pin
+        nothing).
+        """
+        build = self.repo.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text("# cache\n")
+        (self.repo.root / "untracked.txt").write_text("scratch\n")
+        for q in [build / "CMakeCache.txt", build]:
+            _old(q, 5)
+        gitdir = pathlib.Path(self.repo.out("-C", str(self.repo.root),
+                                            "rev-parse", "--absolute-git-dir"))
+        _old(gitdir / "index", 5)
+        r = self.gc("--worktrees", "--idle-builds", "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("delete idle build/", r.stdout)
+        self.assertTrue((build / "CMakeCache.txt").exists(),
+                        "the MAIN checkout is PROTECTED: a space in the "
+                        "repository path must not make the reaper delete its "
+                        "build/:\n" + r.stdout)
+        self.assertIn("protected=2", r.stdout)
+
+
 class GcShardLogsTest(_GcBase):
     """fix #3678: the KEPT per-shard log root is reaped — and a log a live gate
     is still writing is never deleted.

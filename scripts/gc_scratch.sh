@@ -102,7 +102,39 @@
 set -u
 MAIN="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "gc: not in a git repo" >&2; exit 2; }
 CUR="$MAIN"   # cwd worktree top; may differ from MAIN when run inside a worktree
-MAIN="$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir 2>/dev/null | xargs dirname 2>/dev/null || echo "$MAIN")"
+# fix #10345: MAIN must be the MAIN checkout's path, BYTE for BYTE.
+#
+# `… | xargs dirname` REINTERPRETS the path's bytes before anything compares
+# them: xargs splits its input on WHITESPACE and also processes quotes and
+# backslashes, so a repository path containing a SPACE arrived at dirname as
+# TWO operands, and GNU dirname (which takes several) printed TWO lines.
+# MAIN became a two-line string, and BOTH consumers of MAIN then failed
+# OPEN:
+#   * P_MAIN is compared against every worktree's canonical path, so the main
+#     checkout stopped being PROTECTED and --idle-builds --apply deleted its
+#     build/ (measured: stderr EMPTY, rc 0);
+#   * the canonical ASan build tree is named `build-asan-<cksum of MAIN>`, so
+#     the corrupted MAIN named a DIFFERENT tree and --builds --apply deleted
+#     this repo's OWN canonical tree (measured: build-asan-3185867336, the
+#     true name, was removed; stderr EMPTY, rc 0).
+#
+# dirname needs ONE operand and needs it VERBATIM, so it is given the path as
+# an argument and never through xargs. `dirname -- "$p"` answers the same as
+# `xargs dirname` for every path that carries no whitespace, no quote and no
+# backslash, and answers the RIGHT answer for the ones that do.
+#
+# The fallback matters as much as the derivation: an EMPTY operand makes GNU
+# dirname answer "." — the CURRENT DIRECTORY — so the derivation is adopted
+# only when git actually named a git dir. Otherwise MAIN keeps the
+# --show-toplevel value it already has, which is what the old `|| echo
+# "$MAIN"` did, and which is a real path rather than a truncated or
+# dot-ified one.
+_main_gcd="$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || _main_gcd=""
+_main_dir=""
+if [ -n "$_main_gcd" ]; then
+  _main_dir="$(dirname -- "$_main_gcd" 2>/dev/null)" || _main_dir=""
+fi
+[ -n "$_main_dir" ] && MAIN="$_main_dir"
 
 APPLY=0; DO_WT=0; DO_BUILDS=0; DO_ROOT=0; DO_SL=0; LANDED_ONLY=0; IDLE_BUILDS=0
 STAGING_REF=""; STAGING_REF_SET=0; PROTECT_FILE=""
