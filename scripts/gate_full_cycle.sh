@@ -1504,7 +1504,33 @@ _gs_log="$LOGDIR/${TAG}_gate_selftest.log"
 # constrain.  The floor is the harness's current test count ON THE TREE NAMED IN
 # THE SAME SENTENCE, and only until the next test module lands -- which is why
 # the next bump is another entry here and not an edit of an older one.
-_gs_floor=1574
+# Bumped 1574 -> 1588 (r44-n100, the #10378 floor lane): the floor had sat at
+# 1574 while the directory grew to 1588 tests UNBANKED, so the same lapse
+# recurred.  MEASURED with `python3 -m unittest discover -s scripts/gate/tests`
+# on THIS tree (r44-n100-gs-floor @ c606df255): 1588 collected, and 1588 ran.
+# The arithmetic: 1585 `def test_` methods, plus the three re-collections of the
+# inherited base-class test in test_repo_identity.py.  The 14 tests this entry
+# adds over the 1574 above: 8 from #10365's
+# scripts/gate/tests/test_ratchet_identity.py (6 -> 14 `def test_`), 5 from
+# #10375's scripts/gate/tests/test_handback_check_ratchet_row.py, and 1 from
+# #10364's scripts/gate/tests/test_reapers.py.  The count is a property of the
+# tree's test FILES, not of the machine, so the floor is stable across the
+# lanes' worktrees.  The SKIP count is machine-dependent and is NOT part of the
+# floor: the floor is the COLLECTED count, and the skip count has its own cap.
+# AND A STALE-LOW FLOOR IS NOT HARMLESS: the check below is a MINIMUM (`-lt`),
+# so a floor that sits BELOW the harness's real count cannot see tests
+# DISAPPEARING -- at the 1574 this entry replaces, a tree in which 14 of the
+# harness's tests had vanished would still have passed this phase, and a green
+# phase that certifies nothing is worse than an honest gap.  MEASURED on the
+# same tree, with the same 14 tests removed, the 1574 floor this entry replaces
+# stays GREEN (the count falls to 1574, and 1574 -lt 1574 is FALSE) while the
+# 1588 floor goes RED (1574 -lt 1588 is TRUE) -- the under-constraint this bump
+# removes, measured from ONE baseline.  Banking the measured count is what
+# makes the phase constrain what it was written to constrain.  The floor is the
+# harness's current test count ON THE TREE NAMED IN THE SAME SENTENCE, and only
+# until the next test module lands -- which is why the next bump is another
+# entry here and not an edit of an older one.
+_gs_floor=1588
 # The skip cap is shared with scripts/pregate.sh (scripts/gate/selftest_limits.sh)
 # so the two cannot drift: R39 gate 1 failed here on 6 skips that pregate had
 # accepted as "OK (skipped=6)".
