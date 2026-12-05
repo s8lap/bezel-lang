@@ -469,12 +469,15 @@ class UnrunnableGit(unittest.TestCase):
         """The summary must name the exception class it does NOT raise (#10366).
 
         `git()` catches OSError and only OSError, so the unqualified "Never
-        raises." was false: a `repo` that is not a path raises TypeError out
-        of `os.path.isdir`, and an ARGUMENT carrying a NUL byte raises
-        ValueError out of `subprocess.run`.  Neither shape is reachable from
-        the script, but a claim that is false where the evidence is next to
-        it is still a false claim, so the summary names the class it does
-        guarantee and the body names the two that still raise.
+        raises." was false: `repo=None` raises TypeError out of `os.path.isdir`,
+        an ARGUMENT carrying a NUL byte raises ValueError out of
+        `subprocess.run`, and `git(dir, 123)` - an ARGUMENT that is not
+        path-like - raises TypeError out of `subprocess.run`.  None of them is
+        reachable from the script, but a claim that is false where the evidence
+        is next to it is still a false claim, so the summary names the class it
+        does guarantee and the body names a FLOOR of raising shapes (#10371),
+        not a closed set: an `int` `repo` naming an OPEN DIRECTORY fd and an
+        OUT-OF-RANGE integer both raise as well.
         """
         summary = self.mod.git.__doc__.splitlines()[0]
         self.assertIn('OSError', summary)

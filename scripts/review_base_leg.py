@@ -258,14 +258,21 @@ def git(repo, *args):
     Every caller already reads a non-zero rc as CANNOT MEASURE - the existing
     exit-2 path - so this needs no new state and no new exit code.
 
-    TWO SHAPES STILL RAISE, and NEITHER is reachable from this script
-    (MEASURED, issue #10366): a `repo` that is not a path raises TypeError
-    from `os.path.isdir` (`repo=None` raised TypeError here, while the
-    pre-#10353 script returned git's own rc - 128 outside a repository -
-    because `subprocess.run(cwd=None)` means "the current directory"), and an
-    ARGUMENT containing a NUL byte raises ValueError from `subprocess.run`.
+    AT LEAST THREE SHAPES STILL RAISE, and NONE is reachable from this script
+    (MEASURED, issue #10366; re-measured for issue #10371).  Each is named with
+    a value that raised it here: `repo=None` raised TypeError from
+    `os.path.isdir`; an ARGUMENT carrying a NUL byte raised ValueError from
+    `subprocess.run` for both a `str` and a `bytes` argument; and
+    `git(dir, 123)` - an ARGUMENT that is not path-like - raised TypeError out
+    of `subprocess.run`.  The count is a FLOOR, not a closed set, because the
+    raising set is not a function of the input's type alone: an `int` `repo` is
+    read as a FILE DESCRIPTOR, and `os.path.isdir(123)` returned `False` and
+    raised nothing, yet an integer naming an OPEN DIRECTORY fd passes that
+    guard and then raises TypeError out of `subprocess.run`, while an
+    OUT-OF-RANGE integer (`2**70`) raises OverflowError from `os.path.isdir`.
     `main()` passes an absolute path, and every argument is a literal or an
-    argv string - and an argv string cannot contain a NUL byte.
+    argv string - an argv string cannot contain a NUL byte, and it is always
+    a `str`, so it is path-like.
     """
     if not os.path.isdir(repo):
         if os.path.exists(repo):
