@@ -505,6 +505,59 @@ ledger_rows_wellformed() {
     }
     END { if (!bad && n > 0 && p > ref) bad = 1; exit (bad ? 1 : 0) }' "$1" 2>/dev/null
 }
+# ledger_width_anchored <file> — true when every row the PARSE CONSUMES carries
+# the DOCUMENTED number of columns.
+#
+# fix #10340: the guard above takes the expected field count from RECORD 1
+# (`NR == 1 { ref = NF }`), so a ledger whose FIRST record is the corrupted one
+# makes the field-count rule ADAPT to the corruption: an inserted TAB in the
+# issue/lane/branch column makes `ref` eight, rule 1 then demands eight fields
+# of every other row, and the LAST record is exempt — so nothing refuses.
+# Rule 2 inspects only `$NF`, which such a TAB leaves intact (the status word),
+# while `$4` — the path the live-claim guard is handed — becomes the
+# branch/lane/issue value.
+#
+# MEASURED end to end, on a headerless ledger of ONE row whose `lane` column
+# carries an inserted TAB, `--worktrees --apply`, index aged 24 h, no dry run:
+#   * the ledger line reads "1 live claim(s)" — with a FABRICATED path (the
+#     split `lane` value, not the worktree), so the report is misleading;
+#   * the summary reads `claimed=0` — the guard protected nothing;
+#   * stderr is EMPTY and the exit status is 0 — the reaper is silent;
+#   * the worktree of a lane that is demonstrably live is DELETED.
+# Harm class #4668: a garbled read of the protection source read as "nothing is
+# protected". This is PRE-EXISTING (identical on the base and on the #10330
+# fix), and it falsifies one sentence of the #10330 commit body — "No placement
+# both passes this guard and loses a claim" — for a ledger with NO header row.
+#
+# The fix is to stop deriving the shape from the FILE. The expected width is a
+# property of the FORMAT: a claims-ledger row is SEVEN tab-separated columns
+# (issue, lane, branch, worktree, hot, start, status — CLAUDE.md's "Claims"
+# paragraph, docs/ops/coordinator-runbook.md's "Counting the live pool",
+# docs/ops/heartbeat.md's R44 paragraph), and no record can corrupt a constant.
+# The rows checked here are exactly the rows the parse program CONSUMES: a
+# record whose first field is `issue` is SKIPPED by the parse (`$1 != "issue"`),
+# so its width cannot affect a claim and must not cause a refusal — a header
+# row that carries a stray TAB is off-format but harmless, and refusing it would
+# be an over-refusal the #10341 ledger already complains about.
+#
+# The LAST consumed row may carry FEWER columns than the format names — a row
+# caught mid-append by a concurrent writer is a real shape (rev-n44's
+# `truncated-last-line`) — but never MORE: an extra column is exactly what an
+# inserted TAB makes, and that is the direction that loses a claim. (A last row
+# truncated to FEWER than four columns still loses its claim — the parse reads
+# no `$4` — and that is a separate defect, filed, not fixed here.)
+#
+# The guard reads the file with the SAME `-F'\t'` and the SAME environment as
+# the parse program below — deliberately no `LC_ALL=C` — so it sees exactly the
+# rows the parse program will see. awk's OWN exit status is the evidence: a
+# ledger awk cannot read is NOT known to be well-shaped. Never "assume it is
+# fine": that is the fail-open shape this whole stack exists to remove.
+ledger_width_anchored() {
+  awk -F'\t' '
+    $1 == "issue" { next }
+    { if (seen && p != 7) { bad = 1; exit } p = NF; seen = 1 }
+    END { if (!bad && seen && p > 7) bad = 1; exit (bad ? 1 : 0) }' "$1" 2>/dev/null
+}
 _ledger_cands=()
 if [ -n "${BEZEL_STATUS_CLAIMS:-}" ]; then
   # The operator named the ledger: a malformed value is REFUSED, never
@@ -572,6 +625,23 @@ if [ -n "$CLAIMS_FILE" ]; then
     # mechanism and for why the row-shape rule cannot lose a valid shape.
     CLAIMS_OK=0
     CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' has a row the parse cannot carry (an embedded newline or a stray tab splits a row, so a live claim is silently dropped)"
+  elif ! ledger_width_anchored "$CLAIMS_FILE"; then
+    # fix #10340: the row-shape guard above takes the expected field count from
+    # RECORD 1, so a headerless ledger whose first record carries an inserted
+    # TAB makes the rule ADAPT to the corruption: `ref` becomes eight, and the
+    # last (only) record is exempt, so nothing refuses. The parse then reads
+    # `$4` out of the wrong column — the guard is handed a FABRICATED path, the
+    # ledger line still reads "1 live claim(s)", the summary reads `claimed=0`,
+    # stderr is empty — and --apply DELETES the worktree of a lane that is
+    # demonstrably live. UNUSABLE, exactly as an undecodable ledger is (fix
+    # #10313), as one containing a NUL is (fix #10318), as one with a row the
+    # parse cannot carry is (fix #10330) and as one that could not be read at
+    # all is (fix #10302): the liveness evidence is UNKNOWN, so every scope
+    # that depends on it reaps NOTHING. The expected width is a property of the
+    # FORMAT (seven columns), so no record can adapt it. See
+    # ledger_width_anchored for the measured mechanism.
+    CLAIMS_OK=0
+    CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' has a row that is not seven columns wide (a stray tab in a row makes the parse read the wrong columns, so a live claim is silently dropped)"
   else
     # awk's EXIT STATUS is the evidence that the ledger was READ: a ledger that
     # cannot be read must not read as an empty one.

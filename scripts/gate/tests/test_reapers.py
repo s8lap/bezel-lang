@@ -26,7 +26,11 @@ only build/ of dirty ones). These tests pin that behaviour:
                  its worktree through a symlink (fix #10298) or the tree is
                  reached through a symlinked root (fix #10299); a claims ledger
                  that cannot be READ refuses every scope that depends on it
-                 (fix #10302).
+                 (fix #10302); a HEADERLESS claims ledger whose first record
+                 carries an inserted TAB refuses the scope too (fix #10340 —
+                 the row-shape guard took the expected field count from record
+                 1, so it adapted to the corruption and the live lane's tree
+                 was deleted behind a fabricated "1 live claim(s)").
   reap_stale.sh  an idle parent of a working child is exempt; a self-matching
                  `while pgrep -f X` waiter is STALE tier=W at any age; a process
                  cwd'd in a --protect path is exempt — including when that
@@ -1678,6 +1682,62 @@ class GcClaimsLedgerTest(_GcBase):
         self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
         self.assertNotIn("would reap landed worktree %s" % wt, r.stdout)
         self.assertNotIn("KEEP (a LIVE lane claims it)", r.stdout)
+
+    # ── fix #10340: a HEADERLESS ledger's FIRST record DELETED a live tree ───
+    #
+    # The row-shape guard takes the expected field count from RECORD 1
+    # (`NR == 1 { ref = NF }`), so a ledger with NO header row whose FIRST (and
+    # only) record carries an inserted TAB makes the rule ADAPT to the
+    # corruption: `ref` becomes eight, the last record is exempt, and nothing
+    # refuses. Rule 2 inspects only `$NF`, which a TAB in the issue/lane/branch
+    # column leaves intact (the status word), while `$4` — the path the
+    # live-claim guard is handed — becomes the branch/lane/issue value.
+    #
+    # MEASURED on the base, `--worktrees --apply`, aged index, no dry run:
+    #   * a TAB in the LANE column: the ledger line reads "1 live claim(s)" with
+    #     a FABRICATED path (the split lane value), the summary reads
+    #     `claimed=0`, stderr is EMPTY, the exit status is 0, and the tree of a
+    #     demonstrably live lane is DELETED;
+    #   * a TAB in the STATUS column: the claim is DROPPED inside awk, so the
+    #     report is a FALSE "0 live claim(s)" and the tree is DELETED.
+    #
+    # The fix is to stop deriving the shape from the FILE: the expected width
+    # is a property of the FORMAT (seven columns), so no record can adapt it.
+
+    def headerless_tab_ledger(self, wt, needle):
+        """A ledger with NO header row and ONE record whose column carrying
+        `needle` has an inserted TAB two bytes into it."""
+        p = self.tmp / "claims-headerless-tab.tsv"
+        d = self.row(wt, "live:producing").encode()
+        i = d.index(needle.encode()) + 2
+        p.write_bytes(d[:i] + b"\t" + d[i:])
+        return p
+
+    def test_a_tab_in_the_first_row_of_a_headerless_ledger_refuses_the_apply_arm(self):
+        """THE REGRESSION (#10340), the FABRICATED-path placement: the base
+        counted a claim that named the split LANE value instead of the
+        worktree, printed "1 live claim(s)", kept its stderr EMPTY, and
+        deleted the tree of a lane that was demonstrably live."""
+        wt = self.landed_wt("lane-headerless-tab-lane")
+        c = self.headerless_tab_ledger(wt, "r44-x")
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("reap landed worktree %s" % wt, r.stdout)
+        self.assertNotIn("live claim(s)", r.stdout)
+        self.assertTrue(wt.exists(), r.stdout + r.stderr)
+
+    def test_a_tab_in_the_status_column_of_a_headerless_ledger_refuses_the_apply_arm(self):
+        """The neighbouring placement: the claim is DROPPED inside awk, so the
+        base printed a FALSE "0 live claim(s)" — and deleted the tree."""
+        wt = self.landed_wt("lane-headerless-tab-status")
+        c = self.headerless_tab_ledger(wt, "live:producing")
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("reap landed worktree %s" % wt, r.stdout)
+        self.assertNotIn("0 live claim(s)", r.stdout)
+        self.assertTrue(wt.exists(), r.stdout + r.stderr)
 
 
 class ReapStaleTest(unittest.TestCase):
