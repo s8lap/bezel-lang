@@ -14,16 +14,43 @@ a MENTION the harvest cannot see.
 The harvest's rule is "the TERMINAL line", NOT "the only declaring line in
 the file": MEASURED with the detector in `scripts/verdict_tokens.py` over this
 run's real review reports -- the run's `reviews/` directory, pattern `rev-*.md`,
-355 reports as of 2026-12-06 -- 21 carry MORE than one declaring line: 26 extra
-declaring lines in all, 15 pasted CHECK verdicts (what `handback_check.sh`
-prints) and 11 pasted REVIEW verdicts (a review quoting the verdict it is
-answering); 10 of the 21 carry a pasted CHECK verdict and 11 of them a pasted
-REVIEW verdict.  Those lines declare a verdict by the detector, and the CHECK
-ones are not review verdicts.  A harvest that required "exactly one" would
-fail 21 real reports.  (The corpus GROWS as reviews land, so this is a dated
-snapshot of the 355 reports named here and NOT a standing figure: the figure
-MOVES with the corpus, so re-derive it over that directory with
-`scripts/verdict_tokens.py --declarations`.)
+357 reports as of 2026-12-06 09:33 (+1300), whose contents md5 to
+3edf20f80f370befe644938e75ccb166 taken in name order -- 22 carry MORE than one
+declaring line: 28 extra declaring lines in all, 17 pasted CHECK verdicts (what
+`handback_check.sh` prints) and 11 pasted REVIEW verdicts (a review quoting the
+verdict it is answering); 11 of the 22 carry a pasted CHECK verdict and 11 of
+them a pasted REVIEW verdict.  Those lines declare a verdict by the detector,
+and the CHECK ones are not review verdicts.  A harvest that required "exactly
+one" would fail 22 real reports.  (The corpus GROWS as reviews land, so this is
+a dated snapshot of the 357 reports named here and NOT a standing figure: the
+figure MOVES with the corpus.  RE-DERIVE IT with the RECIPE below -- run over the
+corpus named here it prints the six figures this paragraph carries, and it prints
+that corpus's md5, so a reader can tell whether the corpus they hold is the one
+these figures were measured on.  A recipe that does not run is worse than no
+recipe: `--declarations` takes a FILE and cannot be handed a directory, so it is
+NOT the recipe for this figure.)
+
+THE RECIPE -- run it from the repository root with the run's `reviews/`
+directory as the argument.  It is written FLUSH LEFT so that it can be copied
+verbatim, and it FAILS (non-zero exit) when it measures nothing:
+
+python3 - <REPORTS-DIR> <<'PY'
+import glob, hashlib, sys
+sys.path.insert(0, "scripts")
+import verdict_tokens as v
+C = set(v.TOKENS) - set(v.REVIEW_TOKENS)
+P = sorted(glob.glob(sys.argv[1] + "/rev-*.md"))
+assert P, "no rev-*.md under " + sys.argv[1]
+T = [[t for t in map(v.declaration_token, v._read_lines(p)) if t] for p in P]
+E = [t for d in T for t in d[:-1]]
+cr = {i for i, d in enumerate(T) if any(t in C for t in d[:-1])}
+rr = {i for i, d in enumerate(T) if any(t not in C for t in d[:-1])}
+print("multi=%d extra=%d check=%d review=%d check_reports=%d review_reports=%d"
+      % (sum(len(d) > 1 for d in T), len(E), sum(t in C for t in E),
+         sum(t not in C for t in E), len(cr), len(rr)))
+print("corpus_md5=%s"
+      % hashlib.md5(b"".join(open(p, "rb").read() for p in P)).hexdigest())
+PY
 
 THE TOKEN SETS ARE DISJOINT.  The review contract's five (ACCEPT,
 ACCEPT-W-NOTES, ACCEPT-HOLD, REJECT, NO VERDICT) are the only tokens a review
@@ -84,12 +111,12 @@ class VerdictHarvestTest(unittest.TestCase):
         self.assertIn("5/5", r.stdout)
 
     def test_a_report_that_pastes_check_output_is_still_harvested(self):
-        # MEASURED: 10 of this run's real review reports (the run's `reviews/`
-        # directory, pattern `rev-*.md`, 355 reports as of 2026-12-06) carry a
-        # pasted CHECK verdict (what handback_check.sh's own output prints) as
-        # an extra declaring line -- 15 such lines.  The harvest takes the
-        # TERMINAL line, so those reports are harvested by their review
-        # verdict and not by the pasted check verdict.
+        # MEASURED: 11 of this run's real review reports (the run's `reviews/`
+        # directory, pattern `rev-*.md`, 357 reports as of 2026-12-06 09:33
+        # (+1300)) carry a pasted CHECK verdict (what handback_check.sh's own
+        # output prints) as an extra declaring line -- 17 such lines.  The
+        # harvest takes the TERMINAL line, so those reports are harvested by
+        # their review verdict and not by the pasted check verdict.
         self.review("rev-n2.md",
                     "# review\n\n"
                     "The producer's own check run:\n\n"
