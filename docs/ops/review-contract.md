@@ -159,7 +159,23 @@ Run every check that applies, and quote what each one printed.
       exits 0, lands two paths in `git status --short`, and reaches the base tree exactly
       (`git write-tree` == `git rev-parse d5c57b739^{tree}` == `080f4b11…`), so the two legs
       are different trees with different counts (`check_ambiguous_ran_false` 38 OK on the tip,
-      `ROSE: baseline 38, tree has 39 (+1)` on the base leg). **The left endpoint of the range
+      `ROSE: baseline 38, tree has 39 (+1)` on the base leg). **The base leg is MEASURED only when
+      the reverted tree IS the base's tree**, so quote that comparison instead of assuming it:
+      `git write-tree` must **equal** `git rev-parse <base>^{tree}`, `git diff --quiet` must exit
+      **0**, and `git status --short` must show **no `??` path** — a clean `git revert -n` satisfies
+      all three (MEASURED on the stack above). The two conditions after the first are not
+      decoration: `git write-tree` writes the **index** while the sweep reads the **working tree**,
+      so a stray unstaged edit leaves the comparison equal on a tree the sweep never reads —
+      MEASURED: with one unstaged line in `src/ownership/Ownership.cpp`, `git write-tree` is still
+      `080f4b11…` == `d5c57b739^{tree}`, `git status --short` shows `MM`, and the working file is
+      24428 lines against the index's 24426. The same divergence has a second form, because the
+      sweep discovers files by walking the filesystem (`tests_dir.rglob('*_test.cpp')`): an
+      **untracked** path is read by the sweep while being in neither the index nor
+      `git diff --quiet` — MEASURED: with one untracked `tests/parser/*_test.cpp` carrying a
+      counted row, `git write-tree` is still `080f4b11…` and `git diff --quiet` still exits 0,
+      while the sweep reads `ROSE: baseline 38, tree has 40 (+2)` instead of `39 (+1)`.
+      **A tree that is not `<base>`'s tree is the wrong leg, whatever produced it.**
+      **The left endpoint of the range
       is the FIRST reviewed commit's PARENT, not the first reviewed commit**: `git revert A..B`
       takes the commits *after* A, so a range that starts AT the first reviewed commit leaves
       that commit in the tree — MEASURED: `git revert -n --no-edit 4fb78c93b..5d233ef45` exits
@@ -167,7 +183,31 @@ Run every check that applies, and quote what each one printed.
       the tip's nor the base's; that is a measurement of the wrong leg and it does **not** count
       as one. Take the **range**, not a list of commits: git applies a range newest-first,
       while an explicit list in the other order CONFLICTs (MEASURED: `git revert -n --no-edit
-      87101a189 9a797fd9c` conflicts; `9a797fd9c 87101a189` does not). Restore the reviewer's
+      87101a189 9a797fd9c` conflicts; `9a797fd9c 87101a189` does not). **A stack that CONTAINS a
+      merge commit is the one shape the range cannot cover.** The range revert **aborts into the
+      wrong leg** rather than failing cleanly: MEASURED on `693c02fd4` → `f7f64b099` (a merge, the
+      first reviewed commit) → `58c89f199`, `git revert -n --no-edit 693c02fd4..58c89f199` exits
+      **128** (`error: commit f7f64b099… is a merge but no -m option was given`), lands **9** paths
+      in `git status --short`, and yields `9c7ec479…` == `f7f64b099^{tree}` — the first reviewed
+      commit's tree, neither the tip's `7c7414be…` nor the base's `d7ec6dbb…` — with the **tip's**
+      count (`OK (count=38)`). `-m 1` on the whole RANGE does not rescue it: MEASURED exit 1,
+      `CONFLICT (content): Merge conflict in README.md`, **138** dirty paths, `git write-tree`
+      fails on the unmerged path — the range carries **34** commits of which only **2** are on the
+      first-parent line, so the sequencer walks into the merge's second-parent side
+      (`b6311f154…`, not an ancestor of the base). Name the reviewed commits instead,
+      **newest-first**, with `-m 1` — `-m 1` keeps the merge's FIRST parent as the mainline, which
+      is right when the reviewed commits sit on the first-parent line (the shape a lane merging
+      `main` into itself produces, and the shape MEASURED here):
+      `git revert -n --no-edit -m 1 <tip> … <first>`. MEASURED on the stack above, where the merge
+      IS the first reviewed commit (`git revert -n --no-edit -m 1 58c89f199 f7f64b099` exits 0 and
+      `git write-tree` reaches `d7ec6dbb…` == `693c02fd4^{tree}`), and on the two
+      merge-in-the-middle stacks `257a489c6 → 693c02fd4 → f7f64b099 → 58c89f199` and `0af8492d5 →
+      2ae10a677 → 5875a1fb2 → 362e14a38`: it exits 0 and `git write-tree` reaches the base tree
+      **exactly** (`134f064a…`, `aa1ccd20…`), where the range revert on those same stacks aborted
+      into the merge's tree (`9c7ec479…`, `83c3a0c4…`). `r30-c1` carries **167** merge commits, so
+      this is not an exotic shape. The comparison above certifies the result either way: a `-m 1`
+      that conflicts, or any revert that lands anywhere but `<base>`'s tree, leaves the base leg
+      **unmeasured**. Restore the reviewer's
       worktree afterwards with `git revert --quit` then `git reset --hard <tip>`. A range
       against the **live staging tip** is empty when the reviewed tip is already an ancestor of
       it (`error: empty commit set passed`), so the base is the stack's own parent, not the
@@ -179,7 +219,16 @@ Run every check that applies, and quote what each one printed.
       (`git checkout <base> -- <the files the commit MODIFIED>`) when a revert is not available.
       **A revert step that cannot be performed is NOT "the counts match"**: an error, an empty
       `git status --short`, or two identical trees means the base leg is **unmeasured**, and the
-      report says so instead of quoting a count. **An unmeasured base leg means the review
+      report says so instead of quoting a count. **The WRONG LEG is a fourth way to leave the base
+      leg unmeasured, and it fires none of those three**: MEASURED, `git revert -n --no-edit
+      4fb78c93b..5d233ef45` (left endpoint = the first reviewed commit rather than its parent)
+      exits **0**, lands **one** path in `git status --short`, and yields `0dc6e1b2…` — neither the
+      tip's `a0aac700…` nor the base's `080f4b11…` — carrying the **tip's** count (`OK
+      (count=38)`, against the base leg's `ROSE: baseline 38, tree has 39 (+1)`), so the "same
+      count ⇒ pre-existing" rule below fires on a leg that never measured the base. **A tree that
+      is not `<base>`'s tree is therefore unmeasured**, exactly as an error is: the report says so
+      instead of quoting a count, and the `NO VERDICT` consequence below applies unchanged.
+      **An unmeasured base leg means the review
       CANNOT BE COMPLETED**: the reviewer writes **`NO VERDICT`** (below) with the reason, and the
       coordinator re-dispatches a reviewer who can measure it. The RED is neither excused as
       pre-existing nor attributed to the commit by that comparison — it is never a quiet ACCEPT,
