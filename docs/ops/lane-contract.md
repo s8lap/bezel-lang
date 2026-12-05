@@ -78,7 +78,14 @@ SPECIFIC to its assignment.*
    reads as "it passes without the fix".
    Revert with `git revert -n --no-edit <sha>` (it reverts what the fix **ADDED** as well), or
    revert **only the files the fix MODIFIED** (`git checkout <base> -- <the files the fix
-   MODIFIED>`) — the pathspec must name only paths that EXIST at the base, and it must
+   MODIFIED>`) — **`<base>` is the commit the stack SITS ON**: the commit's own parent for a
+   single commit (`git rev-parse <sha>^`), the parent of the **FIRST** commit of a stack
+   (`git rev-parse <first>^`), and **never** the tip's parent. A base that is merely *an*
+   ancestor is not the base — the landing condition below compares the tree's content at the
+   fix's own paths against the base's content there, so a wrong base makes even a correct leg
+   read **unmeasured** (MEASURED on `af467d1e0`: the correct leg is rc 1 against
+   `af467d1e0~17`, an ancestor that still has those paths) — and the pathspec must name only
+   paths that EXIST at the base, and it must
    name **files, never a directory**: a directory pathspec (`git checkout <base> -- src/`)
    reverts the files the fix MODIFIED and **silently keeps** the ones it ADDED, so the tree
    is neither the base's nor the tip's. **The new row must
@@ -91,19 +98,32 @@ SPECIFIC to its assignment.*
    **and the fix must be GONE from the tree**: the fail-without leg is MEASURED only when the
    tree IS the base's tree **on the fix's own paths**, so on every path the fix touched,
    **apart from the test files that carry the new row**, the tree must hold the **base's**
-   content (`git diff --quiet <base> -- <those paths>` exits **0**). A tree that is neither
-   the base's nor the tip's is **unmeasured**, not a pass: MEASURED on `af467d1e0` (which
-   ADDED `src/codegen/LlvmBackend_Serialization.hpp`), `git checkout <base> -- src/` exits
-   **0**, leaves a **non-empty** status and a tree that **differs** from the tip's — both
-   landing checks pass — yet the MODIFIED `LlvmBackend_Setup.cpp` is byte-identical to the
-   base and the ADDED header is byte-identical to the tip, so the fix is only half gone.
+   content (`git diff --quiet <base> -- <those paths>` exits **0**). **DERIVE that path list —
+   `git diff --name-only <base> <sha>` — never choose it by hand**: a hand-chosen list can
+   satisfy the condition on a half-reverted tree (MEASURED on `af467d1e0`: narrowed to the
+   files the fix MODIFIED, the condition holds on the half-reverted tree). The condition is
+   **strictly stronger than the two checks it replaces** — it is what catches that half-revert
+   — and it is only as strong as the list and the base it is given, so it still holds when the
+   lane calls one of the fix's own source files a test file that carries the new row. A tree
+   that is neither the base's nor the tip's is **unmeasured**, not a pass: MEASURED on
+   `af467d1e0` (which ADDED `src/codegen/LlvmBackend_Serialization.hpp`),
+   `git checkout <base> -- src/` exits **0**, leaves a **non-empty** status and a tree that
+   **differs** from the tip's — both landing checks pass — yet the MODIFIED
+   `LlvmBackend_Setup.cpp` is byte-identical to the base and the ADDED header is
+   byte-identical to the tip, so the fix is only half gone.
    **A revert step that cannot be performed is NOT a pass**: an **error**, an **empty** `git status
    --short`, two identical trees, or a tree that still holds any of the fix's changes mean
    the fail-without leg is **unmeasured** — the handback says so instead of quoting the row's
    result. **An unmeasured leg means the proof CANNOT BE COMPLETED**: the lane measures the
-   leg another way (revert **only the files the fix MODIFIED**, and remove the files the fix
-   **ADDED** apart from the new row's test files) rather than handing back a row it did not
-   measure.
+   leg another way (revert **only the files the fix MODIFIED**, remove the files the fix
+   **ADDED** apart from the new row's test files, and **restore the files the fix DELETED**)
+   rather than handing back a row it did not measure. An **ADDED** and a **DELETED** file need
+   **opposite** moves, because only the base has both: an ADDED path does not EXIST at the
+   base, so it is **removed** from the tree, while a DELETED path **does** EXIST at the base,
+   so it is **restored** with `git checkout <base> -- <that path>` (MEASURED on the deleting fix
+   `040cc4dd`: with the escape hatch as written the DELETED path stays missing and the
+   condition is rc 1, so the leg cannot be completed until it is restored; procedure (a) —
+   `git revert -n` — is unaffected, because a revert restores a DELETED file by itself).
 7a. **The ratchet sweep is part of the lane's evidence.** Before handing back, run
     `scripts/ratchet_sweep.sh` **in the lane's own worktree** (build-free, but not quick: the
     script's docstring says "~70 s" and a MEASURED full sweep on an idle box took **237 s

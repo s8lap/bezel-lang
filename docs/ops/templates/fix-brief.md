@@ -100,14 +100,17 @@ These are in `CLAUDE.md` / `lane-contract.md` and the lane has read them:
   one build dir;
 - fail-without proven mechanically per row (revert the fix with
   `git revert -n --no-edit <sha>`, or `git checkout <base> -- <the files the fix MODIFIED>`
-  — only paths that exist at the base, and **never a directory** — keep the **new row** in
+  — **`<base>` is the commit the stack sits on** (the commit's own parent for a single
+  commit, the parent of the **first** commit of a stack, never the tip's parent); only paths
+  that exist at that base, and **never a directory** — keep the **new row** in
   the tree, and **confirm the revert LANDED**: a non-empty `git status --short`, a tree
   different from the tip's, and the fix **gone** from the tree — on every path the fix
-  touched, apart from the test files that carry the new row, the tree must hold the **base's**
-  content (`git diff --quiet <base> -- <those paths>` exits 0); a revert step that cannot be
-  performed — an error, an empty status, two identical trees, or a tree that still holds any
-  of the fix's changes — leaves the leg **unmeasured**, not a pass), and `git status --short`
-  clean at the end;
+  touched (**the list is derived — `git diff --name-only <base> <sha>` — never chosen by
+  hand**), apart from the test files that carry the new row, the tree must hold the
+  **base's** content (`git diff --quiet <base> -- <those paths>` exits 0); a revert step that
+  cannot be performed — an error, an empty status, two identical trees, or a tree that still
+  holds any of the fix's changes — leaves the leg **unmeasured**, not a pass), and
+  `git status --short` clean at the end;
 - the subject form `fix #N: <what> (§X.Y, vN)`, one commit per issue, the `narrow` / `test` /
   `fix-forward` variants, and that a subject naming an issue CLOSES it;
 - the exactly-one-trailer rule and the forbidden second trailer;
