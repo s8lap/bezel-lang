@@ -486,7 +486,16 @@ ledger_nul_free() {
 # status; rule 2 refuses every prefix that is not a status word, and a prefix
 # that IS one (`live`) can only come from a status that starts with it, in
 # which case `^live` still matches and `$4` is the intact path. No placement
-# both passes this guard and loses a claim.
+# both passes this guard and loses a claim. That sentence was FALSE: it was
+# true of the LF placements the argument above covers, and #10340 measured it
+# FALSE for a TAB placement in the FIRST record of a ONE- or TWO-RECORD
+# headerless ledger. The mechanism: this guard takes its field count from
+# RECORD 1 (`NR == 1 { ref = NF }`), so a corrupted FIRST record makes the
+# rule ADAPT to the corruption — it then demands the corrupted width of
+# every other record, and the LAST record is exempt — and the claim is lost.
+# `ledger_width_anchored` below is what closes that hole. A last row carrying
+# FEWER columns than the format names loses its claim as well (#10357, filed,
+# not fixed here).
 #
 # The guard reads the file with the SAME `-F'\t'` and the SAME environment as
 # the parse program below — deliberately no `LC_ALL=C` — so it sees exactly the
@@ -526,8 +535,10 @@ ledger_rows_wellformed() {
 #   * the worktree of a lane that is demonstrably live is DELETED.
 # Harm class #4668: a garbled read of the protection source read as "nothing is
 # protected". This is PRE-EXISTING (identical on the base and on the #10330
-# fix), and it falsifies one sentence of the #10330 commit body — "No placement
-# both passes this guard and loses a claim" — for a ledger with NO header row.
+# fix), and it falsifies one sentence of the #10330 guard's own comment — the
+# one that read "No placement both passes this guard and loses a claim" — for
+# a ledger with NO header row. That sentence is now SCOPED in place, in the
+# comment above `ledger_rows_wellformed`.
 #
 # The fix is to stop deriving the shape from the FILE. The expected width is a
 # property of the FORMAT: a claims-ledger row is SEVEN tab-separated columns
