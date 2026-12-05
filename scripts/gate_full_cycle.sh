@@ -1799,9 +1799,10 @@ _rc_log="$LOGDIR/${TAG}_rule_corpus.log"
 # recurred.  MEASURED with `python3 -m unittest discover -s
 # tests/conformance/rules` on THIS tree (r44-n86-rulecorpus-floor @ c4713c2d1):
 # 186 collected, and 186 ran, 0 skipped.  The arithmetic: 186 `def test_`
-# methods in tests/conformance/rules/test_rules.py and no re-collections (all
-# 31 classes inherit unittest.TestCase directly, with no load_tests, no
-# setattr loop and no skip), so the count is that file's method count and
+# methods in tests/conformance/rules/test_rules.py and no re-collections (30
+# of the 31 classes there inherit unittest.TestCase directly -- the 31st,
+# FakeCompiler, inherits object and holds no test method -- and no load_tests,
+# no setattr loop and no skip), so the count is that file's method count and
 # nothing else.  The count is a property of the tree's test FILES, not of the
 # machine -- this harness is build-free and skips nothing -- so the floor is
 # stable across the lanes' worktrees.  The check is a MINIMUM
