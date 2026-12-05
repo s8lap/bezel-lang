@@ -325,16 +325,18 @@ load_protected() {
   # whose path ends in a SPACE, in a TAB, in neither (the control) and with a
   # blank in the MIDDLE, plus an UNLOCKED one (the over-protection control) —
   # and one process cwd'd inside each, DRY RUN (the reaper was never given
-  # --kill):
-  #   cwd '…/wt/locked '   -> STALE tier=B (NOT exempt)   <- the harm
-  #   cwd '…/wt/locked\t'  -> STALE tier=B (NOT exempt)   <- the harm, tab
+  # --kill). THE LISTING BELOW IS THE BASE (PRE-FIX) ARM'S OUTPUT: on this fix
+  # the SPACE and the TAB rows are EXEMPT, and the other four are UNCHANGED:
+  #   cwd '…/wt/locked '   -> STALE tier=B (NOT exempt)   <- the harm (the BASE)
+  #   cwd '…/wt/locked\t'  -> STALE tier=B (NOT exempt)   <- the harm, tab (the BASE)
   #   cwd '…/wt/locked'    -> protected pid=… (exempt)    <- the control
   #   cwd '…/wt/mid blank' -> protected pid=… (exempt)    <- the control, middle
   #   cwd '…/wt/nl\nhere'  -> STALE tier=B (NOT exempt)   <- NOT this fix, see below
   #   cwd '…/wt/unlocked'  -> STALE tier=B (NOT exempt)   <- the over-protection control
   # The controls prove the exemption mechanism works, that it is the trailing
   # whitespace that breaks it, and that a path the operator did not lock is
-  # still listed. Identical on the base.
+  # still listed. The three controls are identical on both arms; the SPACE and
+  # the TAB are the two rows this fix changes (STALE -> EXEMPT).
   #
   # BOTH readings are protected, not one: the LEGACY reading (what every
   # earlier revision protected) and the VERBATIM reading (the path exactly as
@@ -361,9 +363,14 @@ load_protected() {
   # THIS line with the DEFAULT IFS, and bash's `read` strips exactly the IFS
   # whitespace that can survive a line read: SPACE and TAB (the newline
   # terminates the line, so it cannot be one of them). `[[:blank:]]` is
-  # exactly SPACE and TAB. MEASURED over 16 edge-byte classes: the base's
-  # reading and `[[:blank:]]` agree on ALL 16; `[[:space:]]` differs on
-  # CR/VT/FF, where it would protect a path the base never protected. The
+  # exactly SPACE and TAB. MEASURED over a matrix of 24 rows (24 DISTINCT
+  # inputs: the leading, the trailing and both edges x SPACE, TAB, CR, VT and
+  # FF, plus the whitespace-only lines and the empty line): the base's reading
+  # and `[[:blank:]]` agree on ALL 24; `[[:space:]]` differs on CR/VT/FF, where
+  # it would protect a path the base never protected. (An earlier probe of this
+  # property named 16 "edge-byte classes", but those were 16 ROWS over 9
+  # DISTINCT inputs, and its five "leading" rows carried NO leading byte — so
+  # that probe did NOT exercise the leading edge; the matrix above does.) The
   # --protect parser is a different site with a different base: it reads with
   # `IFS= read` and does its own trimming, so `[[:space:]]` IS its base
   # semantics there.
