@@ -299,9 +299,10 @@ proof-must-be-able-to-fail rule, and the 2056 recovery. Read it THERE, not here.
   therefore stays OPEN on GitHub **until the push**. Hand-close
   only an issue that **no** commit names (a bookkeeping or duplicate issue), never a `fix #N`
   one — a hand-closed issue will not be closed by the eventual push. **⇒ R44 (2026-12-05): THE
-  GATE PUSHED ON 2026-12-05 (19:59:12 NZDT, `origin/main` = `1c2c61064`) — so the issues its 402
-  commits name CLOSED as that push drained (the drain ran 9m05s, ending 20:08:17 NZDT), and a
-  commit picked after it stays open until the next push.**
+  GATE PUSHED ON 2026-12-05 (19:59:12 NZDT, `origin/main` = `1c2c61064`) — so of the 282 issues
+  its 402 commits name with a closing keyword, the 260 that were still OPEN CLOSED as that push
+  drained (the other 22 were already closed before that push; the drain ran 9m05s, ending
+  20:08:17 NZDT), and a commit picked after it stays open until the next push.**
   **CORRECTED 2026-12-05 (coordinator, after `fix #10312` landed as `a0b5aca173`).** This
   paragraph used to say the `closable` figure is computed from **commit messages only** and
   that hand-closing "does not move it — it makes the figure OVERSTATE", because the
