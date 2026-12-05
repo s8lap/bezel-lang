@@ -35,6 +35,11 @@ What is asserted here:
     every pathspec is resolved against the current directory, so a
     subdirectory narrows F3 and F4 silently - and F2 too under
     `diff.relative=true` - which is the same "succeeds but wrong" shape;
+  * a git that CANNOT BE RUN is CANNOT MEASURE, not a FAIL.  `git` runs as a
+    child process and a child process can fail to START: `git` is absent from
+    PATH, or `--repo` names a path that does not exist or is a file.  The
+    script used to let the OSError escape as a traceback and exit 1, so an
+    inability to MEASURE read as a failure OF THE LEG (issue #10353);
   * the four roots still cover every top-level directory the sweep's checks
     name.  This is the one list the script carries, so it is re-derived here
     from `scripts/gate_full_cycle.sh` rather than trusted;
@@ -384,6 +389,79 @@ class ExitCodes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as plain:
             r = self.run_script('--repo', plain, self.base)
             self.assertEqual(r.returncode, 2, r.stdout)
+
+
+class UnrunnableGit(unittest.TestCase):
+    """A git that CANNOT BE RUN is CANNOT MEASURE, not a FAIL (#10353).
+
+    `git()` runs git as a child process, and a child process can fail to
+    START: `git` is absent from PATH, or the working directory does not exist
+    or is not a directory, so `subprocess.run` raises OSError before git ever
+    runs.  The script used to let that escape as a traceback and exit 1, so
+    an inability to MEASURE read as a failure OF THE LEG - a claim about the
+    tree that was never measured, and indistinguishable from a real FAIL to
+    anything reading the exit code.
+
+    All four rows below are RED on the pre-fix script, which exits 1 (and
+    prints a traceback) where they require 2.
+    """
+
+    def setUp(self):
+        self.mod = load_script()
+        self._tmp = tempfile.TemporaryDirectory(
+            prefix='review-base-leg-unrunnable-')
+        self.td = self._tmp.name
+        self.base = self.mod._seed_repo(self.td)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_script(self, *args, **kw):
+        env = kw.pop('env', None)
+        return subprocess.run([sys.executable, SCRIPT] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, env=env)
+
+    def test_git_absent_from_path_exits_two(self):
+        """Route 1: `git` cannot be executed at all."""
+        empty_bin = os.path.join(self.td, 'no-git-on-this-path')
+        os.makedirs(empty_bin, exist_ok=True)
+        env = dict(os.environ)
+        env['PATH'] = empty_bin
+        r = self.run_script('--repo', self.td, self.base, env=env)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn('COULD NOT MEASURE', r.stdout)
+        self.assertNotIn('Traceback', r.stdout)
+
+    def test_nonexistent_repo_exits_two(self):
+        """Route 2: `--repo` names a path that does not exist."""
+        r = self.run_script('--repo', os.path.join(self.td, 'no-such-dir'),
+                            self.base)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn('COULD NOT MEASURE', r.stdout)
+        self.assertNotIn('Traceback', r.stdout)
+
+    def test_repo_that_is_a_file_exits_two(self):
+        """Route 3: `--repo` names a FILE, so it is not a directory."""
+        path = os.path.join(self.td, 'a-file')
+        with open(path, 'w') as f:
+            f.write('not a directory\n')
+        r = self.run_script('--repo', path, self.base)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn('COULD NOT MEASURE', r.stdout)
+        self.assertNotIn('Traceback', r.stdout)
+
+    def test_git_helper_never_raises(self):
+        """The docstring's claim, checked by the behaviour it describes."""
+        rc, out = self.mod.git(os.path.join(self.td, 'no-such-dir'),
+                               'rev-parse', '--git-dir')
+        self.assertNotEqual(rc, 0,
+                            'an unrunnable git must not read as success')
+        self.assertIn('does not exist', out)
+
+    def test_git_docstring_documents_the_unrunnable_rc(self):
+        """The docstring must name the rc it reports when git cannot run."""
+        self.assertIn('GIT_UNRUNNABLE', self.mod.git.__doc__)
 
 
 class RootCoverage(unittest.TestCase):

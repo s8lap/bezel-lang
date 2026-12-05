@@ -174,9 +174,21 @@ Exit 0 = every fact holds.  Exit 1 = at least one fact FAILS (the base leg
 is NOT CERTIFIED - check 12 has no verdict for this leg, so do not quote a
 count).  Exit 2 = a fact COULD NOT BE MEASURED (an unusable <base-ref>, an
 unmerged index, an index entry flagged `assume-unchanged`/`skip-worktree`, a
-certified path that is not the worktree's top level, or a git command that
-FAILED): that is neither a PASS nor a FAIL, and check 12's NO VERDICT
-consequence applies.
+certified path that is not the worktree's top level, a git command that
+FAILED, or a git command that could not be RUN AT ALL): that is neither a
+PASS nor a FAIL, and check 12's NO VERDICT consequence applies.
+
+WHY AN UNRUNNABLE GIT IS CANNOT MEASURE.  `git()` runs git as a child
+process, and a child process can fail to START: `git` is absent from PATH, or
+the working directory does not exist or is not a directory, so
+`subprocess.run` raises OSError before git ever runs.  That is not a
+measurement of the leg and not a difference in it - it is the ABSENCE of a
+measurement - so it is CANNOT MEASURE, the existing exit-2 path, and never a
+FAIL (which would claim the tree differs).  MEASURED: with `git` absent from
+PATH the script used to raise FileNotFoundError and exit 1, so an inability
+to measure read as a failure of the leg (issue #10353).  The same reasoning
+covers a `--repo` path that cannot be entered.  No new state and no new exit
+code: the one CANNOT MEASURE path above is the one this uses.
 
 NO FACT IS EVER A PASS BY DEFAULT.  F3 and F4 read a git listing, and a git
 command that fails returns no lines; an empty list from a failed command is
@@ -221,10 +233,42 @@ SUPPRESSING_TAGS = {
 }
 
 
+# The rc `git()` reports when the command could not be RUN AT ALL: `git` is
+# absent from PATH, or the working directory does not exist or is not a
+# directory, so `subprocess.run` raises OSError before git ever starts.  It is
+# an INTERNAL rc, not one of this script's exit codes - those stay 0, 1 and 2,
+# and the script's exit code does not depend on this value.  127 is the
+# shell's conventional "command not found" code; git does not use it for any
+# command this script runs, and even if it did the consequence would be a
+# different CANNOT MEASURE message, never a different exit code.
+GIT_UNRUNNABLE = 127
+
+
 def git(repo, *args):
-    """-> (rc, stdout+stderr text).  Never raises."""
-    p = subprocess.run(('git',) + args, cwd=repo, stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, text=True, errors='replace')
+    """-> (rc, stdout+stderr text).  Never raises.
+
+    `rc` is 0 when the command SUCCEEDED, git's own exit code when it RAN and
+    failed, and GIT_UNRUNNABLE when it could not be RUN AT ALL: `git` is
+    absent from PATH, or `repo` is not a directory the process can enter.
+    `subprocess.run` raises OSError in those cases, and it is caught here, so
+    the function really does never raise - the docstring used to say "Never
+    raises" while it raised FileNotFoundError (issue #10353).  An inability
+    to run git is an inability to MEASURE, never a measurement, so it is
+    reported the way a git command that FAILED is reported: a non-zero rc.
+    Every caller already reads a non-zero rc as CANNOT MEASURE - the existing
+    exit-2 path - so this needs no new state and no new exit code.
+    """
+    if not os.path.isdir(repo):
+        if os.path.exists(repo):
+            why = 'the working directory %s is not a directory' % repo
+        else:
+            why = 'the working directory %s does not exist' % repo
+        return GIT_UNRUNNABLE, why
+    try:
+        p = subprocess.run(('git',) + args, cwd=repo, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, errors='replace')
+    except OSError as exc:
+        return GIT_UNRUNNABLE, 'git could not be executed: %s' % exc
     return p.returncode, p.stdout
 
 
@@ -493,7 +537,15 @@ def self_test():
         return facts
 
     with tempfile.TemporaryDirectory(prefix='review-base-leg-') as td:
-        base = _seed_repo(td)
+        try:
+            base = _seed_repo(td)
+        except OSError as exc:
+            # git could not be RUN at all (issue #10353), so no shape could be
+            # exercised and nothing could be MEASURED.  That is the existing
+            # exit-2 state, not the exit-1 "the detector is broken".
+            print('review_base_leg: COULD NOT MEASURE - the self-test could '
+                  'not run git: %s' % exc, file=sys.stderr)
+            return 2
 
         # 1. The clean base leg PASSES.
         expect('clean base leg', True, td, base)
@@ -634,7 +686,14 @@ def main(argv):
                  'commit)')
 
     repo = os.path.abspath(args.repo)
-    rc, _ = git(repo, 'rev-parse', '--git-dir')
+    rc, out = git(repo, 'rev-parse', '--git-dir')
+    if rc == GIT_UNRUNNABLE:
+        # git could not be RUN at all (issue #10353).  The leg is UNMEASURED,
+        # and the reason must say so: "is not a git worktree" would be a claim
+        # about the tree that was never asked.
+        print('review_base_leg: COULD NOT MEASURE - %s' % out.strip(),
+              file=sys.stderr)
+        return 2
     if rc != 0:
         print('review_base_leg: %s is not a git worktree' % repo,
               file=sys.stderr)
