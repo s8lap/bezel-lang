@@ -42,6 +42,18 @@ build-free (the gate's selftest phase must stay free of compilers). The three
 rows that actually configure a tree run `cmake` against a THROWAWAY build
 directory and build nothing: `cmake` is already spawned by
 `scripts/gate/tests/test_lane_setup_configure.py` in this same corpus.
+
+THE LABEL (#10323). `fix #10297` established the convention that a retired
+spelling may be QUOTED, provided the quotation says what is quoted is
+retired — the marker that commit introduced is "the RETIRED spelling".
+Inside `scripts/` the convention is honoured for free, because a `#` comment
+is PROSE and the drift pin never sees prose as a command; a markdown document
+has no `#`, so the same convention was NOT honoured outside `scripts/`, and a
+correctly-labelled quotation in README.md or CONTRIBUTING.md went RED — with
+the obvious "fix" for a contributor being to DELETE the quotation, which is
+exactly the falsification the convention exists to prevent. The rows below
+honour the convention for the markdown sites, and honour nothing else: an
+UNLABELLED retired spelling is still drift.
 """
 
 import json
@@ -86,6 +98,219 @@ _CONFIGURE_FLAG = re.compile(
     r"|-DCMAKE_C_COMPILER="
     r"|-DCMAKE_CXX_COMPILER="
     r")")
+
+
+# ---------------------------------------------------------------------------
+# The RETIREMENT LABEL (#10323).
+#
+# `fix #10297` established the convention that a retired spelling may be
+# QUOTED, provided the quotation says what is quoted is retired: the marker
+# that commit introduced is "the RETIRED spelling", and `r44-n35-documented-
+# configure` judged the remaining prose quotations to be historical records
+# that must not be rewritten ("replacing them would falsify the history").
+#
+# Inside `scripts/` the convention is honoured for free: a `#` comment is
+# PROSE, and the drift pin never sees prose as a command. A markdown document
+# has no `#`, so the same convention was NOT honoured outside `scripts/` — a
+# correctly-labelled quotation in README.md or CONTRIBUTING.md went RED, and
+# the obvious "fix" for a contributor is to DELETE the quotation, which is
+# exactly the falsification the convention exists to prevent (#10323).
+#
+# The label is EXPLICIT retirement vocabulary applied to a SPELLING, a
+# COMMAND or a FORM — "the RETIRED spelling" and its equivalents. It is
+# deliberately NOT "the word old alone" and NOT "any mention of cmake": the
+# phrase has to say that the quoted spelling is NOT the current one, or the
+# exemption would swallow real drift and the row would stop being worth
+# running. "old" and "legacy" are therefore NOT accepted: they do not
+# distinguish a retired spelling from a current one that is merely aged.
+_LABEL = re.compile(
+    r"(?i)\b(?:the\s+)?"
+    r"(?:retired|obsolete|superseded|former|deprecated|historical)"
+    r"[\s-]+(?:spelling|command|form)\b")
+
+# A markdown paragraph break: a heading, a block quote and a list item each
+# start their own block, as markdown does, so a label in one of them does
+# not reach the next.
+_PARAGRAPH_BREAK = re.compile(r"(?:[-*+]|\d+[.)])\s")
+
+
+def _starts_paragraph(line):
+    """True when `line` starts a new markdown paragraph."""
+    s = line.lstrip()
+    if s.startswith("#") or s.startswith(">"):
+        return True
+    return _PARAGRAPH_BREAK.match(s) is not None
+
+
+def _markdown_blocks(text):
+    """The markdown blocks of `text`, as (open_line, start_line, kind, lines).
+
+    kind is "fence" for a ```-delimited code block and "para" for a
+    paragraph. A paragraph is a run of non-blank lines outside a fence; a
+    heading, a block quote or a list item starts a new one. A fence is ONE
+    block even when it contains blank lines; `open_line` is the line of its
+    opening ``` and `start_line` the line of its first content line.
+    """
+    blocks = []
+    lines = text.splitlines()
+    para = []
+    para_start = 0
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if para:
+                blocks.append((para_start, para_start, "para", para))
+                para = []
+            open_line = i + 1
+            buf = []
+            i += 1
+            while i < n and not lines[i].strip().startswith("```"):
+                buf.append(lines[i])
+                i += 1
+            blocks.append((open_line, open_line + 1, "fence", buf))
+            i += 1                       # the closing ``` (or the end of file)
+            continue
+        if not stripped:
+            if para:
+                blocks.append((para_start, para_start, "para", para))
+                para = []
+            i += 1
+            continue
+        if para and _starts_paragraph(line):
+            blocks.append((para_start, para_start, "para", para))
+            para = []
+        if not para:
+            para_start = i + 1
+        para.append(line)
+        i += 1
+    if para:
+        blocks.append((para_start, para_start, "para", para))
+    return blocks
+
+
+def _spelling_spans(line):
+    """The configure SPELLINGS of `line`, as (start, end) offsets into it.
+
+    A spelling is ONE occurrence of the cmake name together with the text up
+    to the next occurrence (or the end of the line), and it counts when that
+    text carries a configure flag. Splitting at every name occurrence is what
+    lets a label attach to ONE quotation rather than to a whole line: a
+    sentence that quotes a retired spelling and then tells the reader which
+    command to run today holds TWO spellings, and only the first is labelled
+    (#10323).
+    """
+    starts = [m.start() for m in _NAMES_CMAKE.finditer(line)]
+    if not starts:
+        return []
+    bounds = starts[1:] + [len(line)]
+    return [(s, e) for s, e in zip(starts, bounds)
+            if _CONFIGURE_FLAG.search(line[s:e])]
+
+
+def _line_starts(text):
+    """The absolute character offset at which each 1-based line starts."""
+    out = [0]
+    for line in text.splitlines(keepends=True):
+        out.append(out[-1] + len(line))
+    return out
+
+
+def _labelled_spellings(text):
+    """The (lineno, column) of every spelling of `text` that a LABEL excuses.
+
+    A label excuses the spelling it LABELS and nothing else: each label
+    occurrence attaches to exactly ONE spelling — the nearest one in its
+    scope, measured by the amount of text between the two — and a spelling is
+    exempt only when some label picked it. So a label in a paragraph cannot
+    excuse a SECOND, unlabelled spelling in that same paragraph, and a label
+    in a fenced block cannot excuse a SECOND command in that same fence. That
+    is the boundary #10323 asks for ("the exemption must be narrow enough that
+    an unlabelled drift still goes red").
+
+    SCOPE. A label inside a fenced code block reaches the spellings of that
+    fence. A label in a paragraph reaches the spellings of that paragraph
+    and, when the block immediately after it is a fence, the spellings of that
+    fence — the shape the convention took in `scripts/cmake_configure.sh`,
+    where the label sits immediately above the quoted command. Nothing else
+    reaches: a label in one block never reaches a block it does not introduce.
+
+    The canonical command is never EXEMPT (see `_is_exempt`), but it is a
+    candidate for ATTACHMENT, so a label whose nearest spelling is the
+    canonical command excuses nothing at all.
+    """
+    blocks = _markdown_blocks(text)
+    starts = _line_starts(text)
+    block_spellings = []
+    block_labels = []
+    for _open_line, start_line, _kind, lines in blocks:
+        spellings = []
+        labels = []
+        for off, line in enumerate(lines):
+            lineno = start_line + off
+            if not 0 < lineno < len(starts):
+                continue
+            origin = starts[lineno - 1]
+            for s, e in _spelling_spans(line):
+                spellings.append((lineno, s, origin + s, origin + e))
+            for m in _LABEL.finditer(line):
+                labels.append((origin + m.start(), origin + m.end()))
+        block_spellings.append(spellings)
+        block_labels.append(labels)
+
+    exempt = set()
+    for i, (_open_line, _start_line, kind, _lines) in enumerate(blocks):
+        if not block_labels[i]:
+            continue
+        scope = list(block_spellings[i])
+        if kind == "para" and i + 1 < len(blocks) and blocks[i + 1][2] == "fence":
+            # a fence may also be labelled by the paragraph that INTRODUCES
+            # it — the nearest following block, when that block is a fence.
+            scope += block_spellings[i + 1]
+        for label_start, label_end in block_labels[i]:
+            best = None
+            for lineno, col, sp_start, sp_end in scope:
+                if sp_end <= label_start:
+                    # the spelling PRECEDES the label; on a tie the label
+                    # prefers the quotation that follows it.
+                    key = (label_start - sp_end, 1)
+                elif sp_start >= label_end:
+                    # the spelling FOLLOWS the label.
+                    key = (sp_start - label_end, 0)
+                else:
+                    # the label sits in the text that TRAILS this spelling
+                    # ("`cmd` is the RETIRED spelling; today use `cmd2`"), so
+                    # it describes THIS spelling and never a later one. Two
+                    # quotations on one line therefore need two labels each
+                    # next to its own quotation; a label is never re-pointed
+                    # at a spelling further on, which would hide a drift.
+                    key = (0, 1)
+                if best is None or key < best[0]:
+                    best = (key, lineno, col)
+            if best is not None:
+                exempt.add((best[1], best[2]))
+    return exempt
+
+
+def _is_exempt(lineno, raw, line, canonical, exempt):
+    """True when a label excuses EVERY configure spelling of one line.
+
+    `raw` is the document's own line — the offsets in `exempt` are taken in
+    it — and `line` the value the scan reports for that line. The canonical
+    command is NEVER hidden by a label: a label excuses a QUOTATION, and the
+    canonical command is not a quotation.
+    """
+    if canonical in line:
+        return False
+    spans = _spelling_spans(raw)
+    if not spans:
+        # the configure flag precedes the cmake name, so the line-level scan
+        # sees one spelling that no chunk holds: treat the line as ONE
+        # spelling rather than silently exempting it.
+        spans = [(0, len(raw))]
+    return all((lineno, s) in exempt for s, _ in spans)
 
 
 def _helper_settings():
@@ -219,15 +444,67 @@ def _redirect_build_dir(cmd, bdir):
     return out
 
 
-def _documented_commands(md_path):
-    """Every configure command a markdown file teaches, in its code blocks."""
-    text = md_path.read_text(encoding="utf-8")
+def _documented_commands(text):
+    """Every configure command a markdown TEXT teaches, in its code blocks."""
     out = []
     for start, block in _sh_fence_blocks(text):
         for i, line in enumerate(block.splitlines(), start + 1):
             if _NAMES_CMAKE.search(line) and _CONFIGURE_FLAG.search(line):
                 out.append((i, _command_text(line)))
     return out
+
+
+def _prose_spellings(text, canonical, markdown):
+    """Every configure spelling the PROSE scan sees, as (lineno, line).
+
+    This is the scan `NoSiteSpellsItsOwnConfigureTest` uses: EVERY line of
+    the document that spells a configure command. A labelled quotation is
+    not drift, so it is not returned — that is the exemption #10323 adds,
+    and it is per SPELLING: a line is dropped only when a label excuses
+    every spelling it carries.
+
+    The canonical command is NEVER hidden by a label: a label excuses a
+    QUOTATION, and the canonical command is not a quotation, so a label
+    beside it must not stop a document from teaching it.
+    """
+    exempt = _labelled_spellings(text) if markdown else frozenset()
+    raw_lines = text.splitlines()
+    out = []
+    for i, line in _configure_lines(text):
+        raw = raw_lines[i - 1] if i - 1 < len(raw_lines) else line
+        if not _is_exempt(i, raw, line, canonical, exempt):
+            out.append((i, line))
+    return out
+
+
+def _documented_spellings(text, canonical):
+    """Every configure command a fenced code block teaches, as (lineno, cmd).
+
+    A labelled quotation is not drift, so it is not returned (#10323); the
+    exemption is per SPELLING, and the canonical command is never hidden by a
+    label, as in `_prose_spellings`.
+    """
+    exempt = _labelled_spellings(text)
+    raw_lines = text.splitlines()
+    out = []
+    for i, line in _documented_commands(text):
+        raw = raw_lines[i - 1] if i - 1 < len(raw_lines) else line
+        if not _is_exempt(i, raw, line, canonical, exempt):
+            out.append((i, line))
+    return out
+
+
+def _prose_drift(text, canonical, markdown=True):
+    """The PROSE-scan spellings that are drift: not canonical, not labelled."""
+    return [(i, line)
+            for i, line in _prose_spellings(text, canonical, markdown)
+            if canonical not in line]
+
+
+def _block_drift(text, canonical):
+    """The code-block spellings that are drift: not canonical, not labelled."""
+    return [(i, line) for i, line in _documented_spellings(text, canonical)
+            if canonical not in line]
 
 
 def _assert_declared_build(case, text, what):
@@ -258,9 +535,14 @@ class DocumentedCommandTest(unittest.TestCase):
 
     def test_the_readme_teaches_the_canonical_command(self):
         """README.md's "From source" block must state the canonical command."""
-        cmds = _documented_commands(README)
-        self.assertTrue(cmds, "README.md must show how to build from source")
+        text = README.read_text(encoding="utf-8")
         canonical = _canonical_command()
+        cmds = _documented_spellings(text, canonical)
+        self.assertTrue(cmds, "README.md must show how to build from source")
+        taught = [line for _, line in cmds if canonical in line]
+        self.assertTrue(taught,
+                        "README.md must teach the canonical command (%s): %s"
+                        % (canonical, cmds))
         for lineno, line in cmds:
             self.assertIn(canonical, line,
                           "README.md:%d teaches a configure command of its own; "
@@ -269,9 +551,14 @@ class DocumentedCommandTest(unittest.TestCase):
 
     def test_contributing_teaches_the_canonical_command(self):
         """CONTRIBUTING.md's "Building" block must state the canonical one."""
-        cmds = _documented_commands(CONTRIBUTING)
-        self.assertTrue(cmds, "CONTRIBUTING.md must show how to build")
+        text = CONTRIBUTING.read_text(encoding="utf-8")
         canonical = _canonical_command()
+        cmds = _documented_spellings(text, canonical)
+        self.assertTrue(cmds, "CONTRIBUTING.md must show how to build")
+        taught = [line for _, line in cmds if canonical in line]
+        self.assertTrue(taught,
+                        "CONTRIBUTING.md must teach the canonical command "
+                        "(%s): %s" % (canonical, cmds))
         for lineno, line in cmds:
             self.assertIn(canonical, line,
                           "CONTRIBUTING.md:%d teaches a configure command of its "
@@ -286,7 +573,8 @@ class DocumentedCommandTest(unittest.TestCase):
         #3013 guard REFUSES outright (rc=1, "CMAKE_BUILD_TYPE is not set"), so
         the documented build command did not work at all.
         """
-        cmds = _documented_commands(README)
+        cmds = _documented_spellings(README.read_text(encoding="utf-8"),
+                                     _canonical_command())
         self.assertTrue(cmds, "README.md must show how to build from source")
         canonical = _canonical_command()
         taught = [line for _, line in cmds if canonical in line]
@@ -460,7 +748,15 @@ class NoSiteSpellsItsOwnConfigureTest(unittest.TestCase):
         canonical = _canonical_command()
         for path in DOC_SITES:
             text = path.read_text(encoding="utf-8", errors="replace")
-            for lineno, line in _configure_lines(text):
+            # A markdown document may QUOTE a retired spelling, provided the
+            # quotation says what is quoted is retired (#10323): that is the
+            # convention `fix #10297` established and `scripts/` honours for
+            # free, because a `#` comment is prose there. The other two sites
+            # are scripts, and their quotations are `#` comments too, so the
+            # prose rule already covers them; a labelled spelling in a
+            # runtime string is still a hint a human copy-pastes — a drift.
+            markdown = path.suffix == ".md"
+            for lineno, line in _prose_spellings(text, canonical, markdown):
                 # The composed hint in tests/run_parallel.sh carries no
                 # literal spelling (it is built at runtime from the helper),
                 # so it is not a spelling at all; the behavioural row above
@@ -475,6 +771,267 @@ class NoSiteSpellsItsOwnConfigureTest(unittest.TestCase):
                          "they must state or compose the repo's canonical "
                          "command (%s) (#10297):\n  %s"
                          % (canonical, "\n  ".join(offenders)))
+
+
+class LabelledQuotationTest(unittest.TestCase):
+    """A CORRECTLY-LABELLED quotation of a retired spelling is not drift.
+
+    `fix #10297` established the convention that a retired spelling may be
+    QUOTED, provided the quotation says what is quoted is retired — the
+    marker that commit introduced is "the RETIRED spelling". Inside
+    `scripts/` the convention is honoured for free, because a `#` comment is
+    PROSE and the drift pin never sees prose as a command; a markdown
+    document has no `#`, so the same convention was NOT honoured outside
+    `scripts/`, and a labelled quotation in README.md or CONTRIBUTING.md
+    went RED — with the obvious "fix" for a contributor being to DELETE the
+    quotation, which falsifies the history the convention exists to keep
+    (#10323).
+
+    THE FOUR DIRECTIONS. A labelled quotation must NOT be flagged; an
+    UNLABELLED retired spelling still MUST be; a label must excuse only the
+    spelling it labels and not a second one in the same block; and the
+    canonical command must still not be flagged. Each row is red when the
+    rule is wrong in its own direction.
+    """
+
+    def test_a_labelled_quotation_is_not_a_drift(self):
+        """A labelled quotation must not be flagged, in prose or in a block.
+
+        The three shapes a labelled quotation takes are the ones the
+        convention took in `scripts/`: quoted inline in prose, quoted in a
+        code block under a comment that says what is quoted, and quoted in a
+        code block that a labelled paragraph introduces.
+        """
+        canonical = _canonical_command()
+        for src in (README, CONTRIBUTING):
+            text = src.read_text(encoding="utf-8") + _LABELLED_QUOTATION
+            self.assertEqual(
+                _prose_drift(text, canonical), [],
+                "%s: a labelled quotation is not drift (#10323)" % src.name)
+            self.assertEqual(
+                _block_drift(text, canonical), [],
+                "%s: a labelled quotation is not drift (#10323)" % src.name)
+        # the tree's OWN labels, verbatim: the convention `fix #10297`
+        # established and `r44-n35-documented-configure` applied
+        for phrase in ("the RETIRED spelling", "the retired spelling",
+                       "the RETIRED command",
+                       "their own spelling of the RETIRED command"):
+            self.assertIsNotNone(
+                _LABEL.search(phrase),
+                "the label rule must accept the tree's own label: %r" % phrase)
+
+    def test_the_unlabelled_shapes_are_drift_and_the_labelled_ones_are_not(self):
+        """The exemption is the LABEL and nothing else — both directions.
+
+        The document carries BOTH fragments: the three UNLABELLED shapes and
+        the three LABELLED ones. Every unlabelled spelling must be flagged
+        (`assertIn`) and no labelled one may be (`assertNotIn`), which is what
+        pins that a label excuses itself and nothing else. The third
+        unlabelled shape carries a NEAR-MISS label ("the old compiler flag"),
+        which names neither a spelling nor a command, so it must not exempt.
+
+        This row is RED with the exemption removed — the `assertNotIn` half
+        is what the base's scan cannot satisfy, because the base flags a
+        labelled quotation too. It is therefore a second fail-without row,
+        not a boundary control.
+        """
+        canonical = _canonical_command()
+        un_prose, un_blocks = _spellings(_UNLABELLED_QUOTATION)
+        lb_prose, lb_blocks = _spellings(_LABELLED_QUOTATION)
+        for src in (README, CONTRIBUTING):
+            base = src.read_text(encoding="utf-8")
+            text = base + _UNLABELLED_QUOTATION + _LABELLED_QUOTATION
+            first = len(base.splitlines()) + 1      # the unlabelled fragment
+            labelled = first + len(_UNLABELLED_QUOTATION.splitlines())
+            prose = [i for i, _ in _prose_drift(text, canonical)]
+            blocks = [i for i, _ in _block_drift(text, canonical)]
+            for offsets, seen, what in ((un_prose, prose, "prose"),
+                                        (un_blocks, blocks, "code block")):
+                for n in offsets:
+                    self.assertIn(first + n, seen,
+                                  "%s: an unlabelled retired spelling (%s) is "
+                                  "drift (#10323)" % (src.name, what))
+            for offsets, seen, what in ((lb_prose, prose, "prose"),
+                                        (lb_blocks, blocks, "code block")):
+                for n in offsets:
+                    self.assertNotIn(labelled + n, seen,
+                                     "%s: a labelled quotation (%s) is not "
+                                     "drift (#10323)" % (src.name, what))
+
+    def test_a_label_excuses_only_the_spelling_it_labels(self):
+        """A label beside a SECOND spelling does not excuse that one too.
+
+        The exemption attaches to the QUOTATION, not to the block: one label
+        excuses ONE spelling. `_MIXED_QUOTATION` puts a label and an
+        UNLABELLED retired spelling in the SAME block — in one paragraph on
+        one line, in one paragraph over two lines, in a fence a labelled
+        paragraph introduces, and in a fence under a label comment — and the
+        unlabelled spelling must still be drift in every one of them. This is
+        the case the block-scoped rule got wrong: it excused every spelling in
+        a labelled block, so planting the retired spelling #10297 was filed
+        about beside a retirement label went green.
+        """
+        canonical = _canonical_command()
+        frag = _MIXED_QUOTATION.splitlines()
+        prose_offs, block_offs = _spellings(_MIXED_QUOTATION)
+        for src in (README, CONTRIBUTING):
+            base = src.read_text(encoding="utf-8")
+            text = base + _MIXED_QUOTATION
+            first = len(base.splitlines()) + 1
+            prose = [i for i, _ in _prose_drift(text, canonical)]
+            blocks = [i for i, _ in _block_drift(text, canonical)]
+            for seen, offs, what in ((prose, prose_offs, "prose"),
+                                     (blocks, block_offs, "code block")):
+                for n in offs:
+                    lineno = first + n
+                    line = frag[n]
+                    if (_RETIRED_LABELLED in line
+                            and _RETIRED_UNLABELLED in line):
+                        # ONE line, TWO spellings: the label excuses the first
+                        # and the second is drift, so the LINE is an offender —
+                        # the label does not excuse the whole line it sits in.
+                        self.assertIn(lineno, seen,
+                                      "%s:%d (%s): an unlabelled retired "
+                                      "spelling beside a label in the same "
+                                      "paragraph is drift (#10323)"
+                                      % (src.name, lineno, what))
+                    elif _RETIRED_LABELLED in line:
+                        self.assertNotIn(lineno, seen,
+                                         "%s:%d (%s): the labelled quotation "
+                                         "is not drift (#10323)"
+                                         % (src.name, lineno, what))
+                    elif _RETIRED_UNLABELLED in line:
+                        self.assertIn(lineno, seen,
+                                      "%s:%d (%s): an unlabelled retired "
+                                      "spelling beside a label is drift "
+                                      "(#10323)" % (src.name, lineno, what))
+
+    def test_the_canonical_command_is_not_a_drift(self):
+        """The canonical command must still be recognised as the taught one.
+
+        The boundary control for the other direction: a rule that exempted a
+        whole block, or that hid the canonical command behind a label, would
+        let a document stop teaching the canonical command without any row
+        noticing. A labelled quotation BESIDE the canonical command must not
+        swallow it.
+        """
+        canonical = _canonical_command()
+        for src in (README, CONTRIBUTING):
+            text = src.read_text(encoding="utf-8")
+            self.assertEqual(_prose_drift(text, canonical), [],
+                             "%s teaches the canonical command" % src.name)
+            taught = [line for _, line in _documented_spellings(text, canonical)
+                      if canonical in line]
+            self.assertTrue(taught,
+                            "%s must teach the canonical command (%s)"
+                            % (src.name, canonical))
+        # a labelled quotation in the SAME block as the canonical command
+        # must not stop the document from teaching it
+        text = "```sh\n%s\n%s\n```\n" % (
+            "# the RETIRED spelling, quoted for the history only:",
+            canonical)
+        taught = [line for _, line in _documented_spellings(text, canonical)
+                  if canonical in line]
+        self.assertTrue(taught,
+                        "a labelled quotation must not hide the canonical "
+                        "command (%s)" % canonical)
+        self.assertEqual(_block_drift(text, canonical), [],
+                         "a labelled quotation beside the canonical command "
+                         "is not drift")
+
+
+# The shapes a CORRECTLY-LABELLED quotation of a retired spelling takes in a
+# markdown document: quoted inline in prose, quoted in a code block that a
+# labelled paragraph introduces, and quoted in a code block under a comment
+# that says what is quoted.
+_LABELLED_QUOTATION = """
+
+## History
+
+The command this replaced - the RETIRED spelling, quoted here only to say what was retired - was `cmake -B build -DCMAKE_CXX_COMPILER=clang++`.
+
+The RETIRED spelling was:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+```
+
+```sh
+# the RETIRED spelling, quoted for the history only:
+cmake -B build -DCMAKE_CXX_COMPILER=clang++
+```
+"""
+
+# The same three shapes WITHOUT a label, plus a near-miss label that names
+# neither a spelling nor a command ("the old compiler flag"), so the row
+# pins that the phrase must be explicit retirement vocabulary.
+_UNLABELLED_QUOTATION = """
+
+## History
+
+The command this replaced was `cmake -B build -DCMAKE_CXX_COMPILER=clang++`.
+
+The spelling was:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+```
+
+```sh
+# a note about the old compiler flag:
+cmake -B build -DCMAKE_CXX_COMPILER=clang++
+```
+"""
+
+# The two retired spellings the quotations above quote: the one the labels
+# attach to, and the one that sits BESIDE a label and must stay drift.
+_RETIRED_LABELLED = "cmake -B build -DCMAKE_CXX_COMPILER=clang++"
+_RETIRED_UNLABELLED = "cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo"
+
+# The boundary a LABEL must not cross (#10323: "the exemption must be narrow
+# enough that an unlabelled drift still goes red"). Every shape below carries
+# ONE label and TWO spellings in the SAME block — the labelled quotation, and
+# beside it an UNLABELLED retired spelling a reader is told to run today. The
+# label excuses the spelling it labels and nothing else, so the second one
+# must still be flagged.
+_MIXED_QUOTATION = """
+
+## History
+
+The command this replaced - the RETIRED spelling, quoted here only to say what was retired - was `cmake -B build -DCMAKE_CXX_COMPILER=clang++`. To build today, use `cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo` instead.
+
+The command this replaced - the RETIRED spelling, quoted here only to say what was retired - was `cmake -B build -DCMAKE_CXX_COMPILER=clang++`.
+To build today, use `cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo` instead.
+
+The RETIRED spelling was:
+
+```sh
+cmake -B build -DCMAKE_CXX_COMPILER=clang++
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+```
+
+```sh
+# the RETIRED spelling, quoted for the history only:
+cmake -B build -DCMAKE_CXX_COMPILER=clang++
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+```
+"""
+
+
+def _spellings(fragment):
+    """The offsets within `fragment` of the spellings it adds.
+
+    Returns (prose_offsets, block_offsets): the offsets the PROSE scan and
+    the CODE-BLOCK scan see, 0-based within the fragment.
+    """
+    prose = []
+    for i, line in enumerate(fragment.splitlines()):
+        if line.lstrip().startswith("#"):
+            continue
+        if _NAMES_CMAKE.search(line) and _CONFIGURE_FLAG.search(line):
+            prose.append(i)
+    blocks = [i - 1 for i, _ in _documented_commands(fragment)]
+    return prose, blocks
 
 
 if __name__ == "__main__":
