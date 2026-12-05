@@ -1610,11 +1610,23 @@ say "src-citation phase: GREEN (every §-citation in src/ resolves)"
 # and check_docs.sh covers the ten NORMATIVE documents, none of which is one
 # of these files. This phase reads all four copies and requires that they
 # agree with each other, and that the commit they claim for `origin/main` is
-# the live one. Build-free, so it sits here beside the other doc phases.
+# on the live `origin/main`'s HISTORY -- ancestry, not equality: the gate's own
+# push moves `origin/main` past the sha the pushed tree names, so an equality
+# test is green in the window between two pushes and red on the tree that push
+# lands (rev-n77 measured both sides of a push). Build-free, so it sits here
+# beside the other doc phases.
 #
 # --self-test runs FIRST and is not optional, for the reason recorded in every
 # sibling phase above: a checker that cannot detect a disagreement proves
 # nothing when it reports agreement.
+#
+# The two failure modes are reported SEPARATELY, because they send an operator
+# to different places: exit 1 means a copy disagrees (or names a commit that is
+# not on main's history) and the copies are what must change; exit 2 means the
+# check could not measure at all -- a copy is missing, or its region no longer
+# resolves because the manifest is run-scoped -- and the CHECK is what must be
+# re-pointed. Reporting exit 2 as a disagreement is how an operator ends up
+# hunting for a copy that is not wrong.
 say "run-state-copy phase: scripts/check_run_state_copies.py"
 _rsc_log="$LOGDIR/${TAG}_run_state_copies.log"
 if ! python3 scripts/check_run_state_copies.py --self-test > "$_rsc_log" 2>&1; then
@@ -1624,10 +1636,23 @@ if ! python3 scripts/check_run_state_copies.py --self-test > "$_rsc_log" 2>&1; t
   tail -20 "$_rsc_log" 2>/dev/null | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
   exit 1
 fi
-if ! python3 scripts/check_run_state_copies.py --strict >> "$_rsc_log" 2>&1; then
-  say "CYCLE FAILURE: the copies of the run's state DISAGREE — one of them"
-  say "  says this run does not gate, or names a different heartbeat id, or a"
-  say "  different pool size, than the others (#10352). See $_rsc_log"
+_rsc_rc=0
+python3 scripts/check_run_state_copies.py --strict >> "$_rsc_log" 2>&1 || _rsc_rc=$?
+if [ "$_rsc_rc" -eq 2 ]; then
+  say "CYCLE FAILURE: check_run_state_copies could not MEASURE — a copy of the"
+  say "  run's state is missing, or the region its manifest points at no longer"
+  say "  resolves, so the check failed closed rather than reporting a green."
+  say "  Re-point the check's manifest; do NOT go looking for a copy that"
+  say "  disagrees, because none was measured (#10352). See $_rsc_log"
+  tail -40 "$_rsc_log" 2>/dev/null | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+if [ "$_rsc_rc" -ne 0 ]; then
+  say "CYCLE FAILURE: the copies of the run's state do not agree — one of them"
+  say "  names a different heartbeat id, run end, pool size or gate status than"
+  say "  the others, or has stopped stating one of them; or the commit they"
+  say "  claim for origin/main is not on the live origin/main's history, or is"
+  say "  no commit this repository contains (#10352). See $_rsc_log"
   tail -40 "$_rsc_log" 2>/dev/null | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
   exit 1
 fi
