@@ -1633,7 +1633,7 @@ say "stdlib-citation-section phase: GREEN ($(tail -1 "$_scs_log"))"
 
 # Rule-corpus harness phase (tests/conformance/rules). Build-free and fast, so
 # it sits beside the gate self-tests rather than in the conformance phase, which
-# needs a bezelc. Three checks, all fail-closed:
+# needs a bezelc. Four checks, all fail-closed:
 #   1. the harness's own unit tests — the baseline ratchet decides whether a
 #      corpus run is a pass, so a broken ratchet makes the verdict meaningless,
 #      exactly as #3415 argued for the gate's own tests;
@@ -1642,6 +1642,11 @@ say "stdlib-citation-section phase: GREEN ($(tail -1 "$_scs_log"))"
 #      holds;
 #   3. `corpus.py lint` — the manifest/cases bijection and the case-header
 #      contract.
+#   4. `scripts/check_coverage_currency.py` — the coverage MATRIX is GENERATED
+#      from the documents and the corpus, and #10321 is the measurement of what
+#      happens when nothing checks that: the matrix was 507 diff lines behind
+#      the tree, so the corpus's answer to "which documented section has no
+#      case" was computed against a corpus that no longer existed.
 # The corpus itself is not run here: it needs a bezelc and a classified
 # baseline (tests/conformance/rules/README.md, "Gate wiring") — see the
 # RULE-CORPUS BASELINE PHASE below the doc-example conformance sweep, which
@@ -1675,7 +1680,41 @@ if ! python3 tests/conformance/rules/corpus.py check >> "$_rc_log" 2>&1; then
   tail -20 "$_rc_log" 2>/dev/null | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
   exit 1
 fi
-say "rule-corpus phase: GREEN ($_rc_ran harness tests, manifest current)"
+# 4. `scripts/check_coverage_currency.py --strict` — the corpus's coverage
+#    MATRIX (tests/conformance/rules/coverage.tsv) is a GENERATED file, and
+#    NOTHING used to check that it was current (#10321): it was 507 diff
+#    lines behind the tree it described, so the matrix that answers "which
+#    documented section has no case" was answering from a corpus that no
+#    longer existed, and no cycle could see it. The check regenerates the
+#    matrix with the corpus's OWN generator (coverage.py — not a second
+#    derivation of it) and fails on any difference. Build-free, so it sits
+#    here and not in the rule-corpus-baseline phase below.
+#
+# --self-test runs FIRST and is not optional, for the reason recorded in
+# every sibling phase above: the detector's own proof that it still
+# detects a stale matrix. A green from a checker that compared nothing is
+# worth nothing.
+say "coverage-currency phase: scripts/check_coverage_currency.py"
+if ! python3 scripts/check_coverage_currency.py --self-test \
+      >> "$_rc_log" 2>&1; then
+  say "CYCLE FAILURE: check_coverage_currency SELF-TEST failed — the checker"
+  say "  that decides whether the corpus's coverage matrix is current is"
+  say "  itself broken. See $_rc_log"
+  tail -20 "$_rc_log" 2>/dev/null | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+if ! python3 scripts/check_coverage_currency.py --strict \
+      >> "$_rc_log" 2>&1; then
+  say "CYCLE FAILURE: tests/conformance/rules/coverage.tsv is NOT current — it"
+  say "  no longer matches what coverage.py regenerates from the documents"
+  say "  and the corpus, so the matrix that answers 'which section has no"
+  say "  case' answers from a corpus that no longer exists (#10321). Run"
+  say "  'python3 tests/conformance/rules/coverage.py' to regenerate it and"
+  say "  'scripts/check_coverage_currency.py --update' to re-bank. See $_rc_log"
+  tail -20 "$_rc_log" 2>/dev/null | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+say "rule-corpus phase: GREEN ($_rc_ran harness tests, manifest current, coverage matrix current)"
 
 # Conformance-harness self-test phase (tests/conformance, #4506). Build-free
 # and fast, so it sits beside the gate self-tests and the rule-corpus harness

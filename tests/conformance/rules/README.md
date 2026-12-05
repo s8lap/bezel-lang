@@ -51,7 +51,9 @@ test_rules.py         unit tests for all of the above (build-free)
 
 The manifest is **derived**, so an authoring lane creates files and never edits a
 shared one: parallel lanes cannot conflict, and the manifest cannot desync from
-the cases. `corpus.py check` fails when it is stale.
+the cases. `corpus.py check` fails when it is stale. The coverage matrix is
+derived the same way, and `scripts/check_coverage_currency.py` fails when IT
+is stale.
 
 ## Commands
 
@@ -61,6 +63,8 @@ python3 tests/conformance/rules/corpus.py build     # regenerate manifest.tsv
 python3 tests/conformance/rules/corpus.py check     # is the manifest current?
 python3 tests/conformance/rules/corpus.py summary   # per-section counts
 python3 tests/conformance/rules/coverage.py --gaps  # what is not covered yet
+python3 scripts/check_coverage_currency.py --strict  # is the matrix current?
+python3 scripts/check_coverage_currency.py --report  # which rows are behind?
 python3 tests/conformance/rules/corpus.py audit     # quality signals (never fails)
 python3 -m unittest discover -s tests/conformance/rules   # harness unit tests
 python3 tests/conformance/rules/runner.py build/bezelc    # run it
@@ -143,10 +147,11 @@ phases, because they need different things to run.
 gate self-tests. It runs `test_rules.py` under `unittest discover` against a
 floor on the number of tests collected — `unittest` exits 0 for "Ran 0 tests",
 so a count is the only thing that distinguishes a pass from a muted directory —
-and then `corpus.py check`, which fails a stale `manifest.tsv` or a corpus that
-does not lint. The floor is exact, not a ceiling, for the same reason
-`scripts/deprecated_jit_oracle.baseline` is: headroom that is not banked is
-indistinguishable from a drop somebody already spent.
+then `corpus.py check`, which fails a stale `manifest.tsv` or a corpus that
+does not lint, and then `scripts/check_coverage_currency.py`, which fails a
+stale `coverage.tsv` (see "Coverage"). The floor is exact, not a ceiling, for
+the same reason `scripts/deprecated_jit_oracle.baseline` is: headroom that is
+not banked is indistinguishable from a drop somebody already spent.
 
 A separate, later `rule-corpus-baseline` phase (`scripts/
 gate_rule_corpus_baseline.py`, #4621) runs the corpus itself against
@@ -191,6 +196,39 @@ counts by expectation, and a `state` of `UNCOVERED`, `thin`, `covered` or `n/a`
 (a section that states no enforced consequence). Reviewing the diff of that file
 is how a wave's real effect is read: a wave that moves case counts without
 moving any section out of `UNCOVERED` went over ground already held.
+
+**Its currency is checked.** The matrix is a GENERATED file — every field in it
+is a pure function of the documents, the cases and `coverage_acks.tsv` — so
+"current" has exactly one meaning: the committed matrix is what
+`coverage.py` writes for the tree it is in. Nothing checked that until #10321:
+the matrix was 507 diff lines behind the tree (253 rows with stale counts,
+plus `spec 28.15`, a section the documents had gained since the matrix was
+last regenerated at spec v0.346), so the answer to "which section has no
+case" was computed against a corpus that no longer existed.
+
+`scripts/check_coverage_currency.py` is that check. It regenerates the matrix
+with the corpus's OWN generator — not a second derivation of it — and fails on
+any difference. It is build-free, it runs in the gate's `rule-corpus` phase
+(and therefore in `scripts/ratchet_sweep.sh`, which derives its list from the
+gate), and its `--self-test` runs first and proves the detector still detects.
+
+The staleness it found is **banked** in `scripts/coverage_currency.baseline`,
+because a check that lands RED is a defect rather than a feature. The bank is
+exact, not a ceiling, in the rule every sibling ratchet in this family uses:
+the SET of stale rows the baseline names must be exactly the set the tree has.
+A row that is stale and not banked is new staleness and fails; a banked row
+that is no longer stale is stale headroom and fails too. To make the matrix
+current, regenerate it and re-bank:
+
+```bash
+python3 tests/conformance/rules/coverage.py     # regenerate the matrix
+python3 scripts/check_coverage_currency.py --update   # re-bank (empties it)
+```
+
+**⇒ A commit that adds cases to the corpus must regenerate the matrix, exactly
+as it must run `corpus.py build` for `manifest.tsv`.** The matrix's diff is
+how a wave's effect is read, so the regeneration belongs in the wave's commit,
+not in a later one.
 
 Two states say a gap is not real, and they are different claims. A **container**
 — a numbered heading whose own body is empty, all of whose text lives in its

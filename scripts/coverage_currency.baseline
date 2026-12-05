@@ -1,0 +1,306 @@
+# coverage_currency.baseline - the ratchet for the rule corpus's coverage
+# MATRIX, tests/conformance/rules/coverage.tsv (issue #10321).
+#
+# WHAT THIS FILE IS. coverage.tsv is a GENERATED file: every field in it is
+# a pure function of the documents (docs/Bezel_Language_Spec.md,
+# docs/Bezel_Standard_Library.md), the case corpus
+# (tests/conformance/rules/cases/) and the hand-written acks
+# (tests/conformance/rules/coverage_acks.tsv). Its currency therefore means
+# ONE THING: the committed matrix is exactly what
+# `python3 tests/conformance/rules/coverage.py` writes for the current
+# documents and the current corpus.
+#
+# WHY A BASELINE AT ALL. The matrix was 507 diff lines behind the tree it
+# described when this ratchet landed (measured 2026-12-04 on r30-c1: 253
+# rows with stale counts, plus spec 28.15, a section the documents had
+# gained since the matrix was last regenerated at spec v0.346). A check
+# that lands RED is a defect, so that staleness is banked HERE and is
+# burned down deliberately.
+#
+# THE BANK IS THE TREE'S STALENESS, and it is re-banked with
+#   scripts/check_coverage_currency.py --update
+# Regenerating the matrix empties it:
+#   python3 tests/conformance/rules/coverage.py
+# and then the check is byte-equality - the committed matrix must be exactly
+# what coverage.py writes. A commit that adds cases to the corpus must
+# therefore regenerate the matrix, exactly as it must run `corpus.py build`
+# for manifest.tsv.
+#
+# THE BANK IS EXACT, NOT A CEILING (the rule every sibling ratchet in this
+# family uses - see scripts/internal_residual.baseline and
+# scripts/stdlib_citation_sections.baseline): the SET of stale rows named
+# below must be EXACTLY the set the tree has. A row that is stale and not
+# named here is NEW staleness and fails; a row named here that is no longer
+# stale is STALE HEADROOM (the matrix moved and the bank was not re-banked,
+# so the bank hides room for a future regression) and fails too.
+#
+# Each `row:` line carries the row KEY (doc, section), the KIND of
+# staleness, and a digest of the row's COMMITTED text. The digest is what
+# makes a hand edit of a banked row fail instead of passing as the banked
+# staleness. No line number: a line-numbered key would fail on every
+# unrelated commit that moved a row.
+#
+# Regenerate with:  scripts/check_coverage_currency.py --update
+# --update REFUSES to RAISE the count without --force: landing more
+# staleness is a deliberate act.
+#
+# To make the matrix CURRENT (and this bank empty), regenerate it:
+#   python3 tests/conformance/rules/coverage.py
+#   scripts/check_coverage_currency.py --update
+# The matrix is then checked for byte-equality, exactly like manifest.tsv.
+
+count: 254
+row:	spec	1.2	changed	b4544cea7dbb7a50
+row:	spec	1.4	changed	7e51d1f8169fa068
+row:	spec	1.6	changed	f66d861dc50300c7
+row:	spec	2.2	changed	94ec4a8a79c1db19
+row:	spec	2.3	changed	25bb7879d485e679
+row:	spec	2.7	changed	b0657ce5b21caa2e
+row:	spec	2.8.2	changed	0f71d9e74fbc5225
+row:	spec	3.2	changed	07f9f877b9f779a0
+row:	spec	3.4	changed	6deae68c3878847a
+row:	spec	3.6	changed	272162418a7c7f46
+row:	spec	4.1	changed	415e406fe728436c
+row:	spec	4.3.1	changed	05df6e5d173a6264
+row:	spec	4.6	changed	f8dcdfeac58521ad
+row:	spec	5.1	changed	82b1e6487aae90e1
+row:	spec	5.4	changed	55b021fef72cf600
+row:	spec	6.6	changed	fb1adf58da48594c
+row:	spec	7.1	changed	0ee3cdfcda92a36f
+row:	spec	7.2	changed	49ac8ba11cf01a09
+row:	spec	7.3	changed	7b3e6e62b864f561
+row:	spec	7.4	changed	b74d56db6bd752e4
+row:	spec	7.5	changed	62bc935e38e00b27
+row:	spec	7.6	changed	4f9dd9cac7518bd0
+row:	spec	7.7	changed	05230501754fedaf
+row:	spec	7.8	changed	225a2932ba6d7f2e
+row:	spec	7.9	changed	5954c46576dbd8b6
+row:	spec	7.10	changed	f86840a1d0c9c5c2
+row:	spec	7.11	changed	27b8d529caf9b59a
+row:	spec	8.1	changed	ea4bbab1c1d36a7f
+row:	spec	8.3	changed	36cf1fedd054eedf
+row:	spec	8.4	changed	3b728e9a0d983449
+row:	spec	8.5	changed	198a14f38509c07c
+row:	spec	8.6	changed	e30847c2acaddc23
+row:	spec	8.7	changed	d90fcbe4cd531ce4
+row:	spec	9.1	changed	4d1319404f51c2b3
+row:	spec	9.2	changed	d7d0434ff465726e
+row:	spec	9.3	changed	4f39755703cd1823
+row:	spec	9.4	changed	8a9cc004d4f6b95c
+row:	spec	9.5	changed	6d680003c04cad4a
+row:	spec	9.7	changed	ee21fe90723bda71
+row:	spec	9.8	changed	047903cf72b204f4
+row:	spec	10.4	changed	b5baa8d0f70db1c1
+row:	spec	10.5	changed	75643da18d7e14e9
+row:	spec	11.1	changed	ba0c10b3971291e5
+row:	spec	11.2	changed	bc1cc7eec50c000b
+row:	spec	11.7	changed	2bd31008d1d89486
+row:	spec	11.8	changed	65fb3cb43b72b25c
+row:	spec	12.1	changed	46895f8f3c424f71
+row:	spec	12.2	changed	1520d174f96f0067
+row:	spec	12.4	changed	62cea5d88a2730ef
+row:	spec	12.5	changed	8a1c1a87747b15af
+row:	spec	12.7	changed	e6b468a4bffff050
+row:	spec	12.8	changed	ea4ed4572a654eaf
+row:	spec	12.9	changed	f5ea468e78a3a242
+row:	spec	13.7	changed	356b7479b7848867
+row:	spec	14.1	changed	69ed34d37d1e5cfd
+row:	spec	14.2	changed	524f50bd8c21e52c
+row:	spec	14.5	changed	434d6007a1d7e03f
+row:	spec	15.1	changed	08a95d484699b577
+row:	spec	15.1.3	changed	e9f248f1bfbfc694
+row:	spec	15.3	changed	c707fff7376ac28f
+row:	spec	15.4	changed	14aae889f9cab2a5
+row:	spec	16.3	changed	eff3c27f48d72d73
+row:	spec	16.4	changed	fd308f543cdb4af1
+row:	spec	16.5	changed	1a7360ced0b00509
+row:	spec	17.2	changed	9d522ddce4fd4556
+row:	spec	17.4	changed	c60320f2547261fc
+row:	spec	17.5	changed	0a07ae5db313ce07
+row:	spec	17.6	changed	5bd99d5fc4b94e12
+row:	spec	17.7	changed	0bc3468b468d8a7e
+row:	spec	17.8	changed	ecd654a9a4938c17
+row:	spec	17.9	changed	408f43a66dc86e98
+row:	spec	17.11	changed	5837133d7f606974
+row:	spec	17.12	changed	996b9a3cbff0ccb5
+row:	spec	17.13	changed	5cbc9c6d62cf78dc
+row:	spec	17.15	changed	a7f95a04031fd790
+row:	spec	18.4	changed	12e5d9add6834d71
+row:	spec	18.5	changed	538d16f8cbcad190
+row:	spec	18.6	changed	c7adbfe4e3832356
+row:	spec	18.8	changed	6c636ceaef0b53cd
+row:	spec	19.2	changed	ffdde9756a718899
+row:	spec	19.3	changed	40575fa09d906864
+row:	spec	19.4	changed	f5ccc688ea8946b8
+row:	spec	19.6	changed	9f28f396d2752759
+row:	spec	19.7	changed	612a08a0ff7ad805
+row:	spec	19.8	changed	e2cf2e6293e60a04
+row:	spec	20	changed	0615578acc068b04
+row:	spec	21.1	changed	4c4544486742034f
+row:	spec	21.2	changed	de56f0c17453978c
+row:	spec	21.4	changed	b62cb1bb36a87711
+row:	spec	21.7	changed	dd69e220bd158344
+row:	spec	21.9	changed	559d03f5780ac16f
+row:	spec	21.10	changed	5021b16d9a5fe90a
+row:	spec	22.2	changed	137a82676cfc5c46
+row:	spec	22.3	changed	071dd395fc2adc09
+row:	spec	22.4	changed	55787b9ecbeb5bb5
+row:	spec	22.5	changed	9212ae6dd26ab353
+row:	spec	22.6	changed	1ae1473f2dd18406
+row:	spec	22.7	changed	9432079a7c1e2a8e
+row:	spec	22.8	changed	a9911754075c64c5
+row:	spec	22.9	changed	f963a91d57aaa9ce
+row:	spec	22.12	changed	72f1f5a302e019fb
+row:	spec	22.15	changed	64d957545d08984c
+row:	spec	22.16	changed	c44205c3b3fc0a64
+row:	spec	23.1	changed	2eb6e58f2fde71e0
+row:	spec	23.2	changed	c81d5afda4104037
+row:	spec	23.3	changed	198cf89c6eccbb80
+row:	spec	23.4	changed	2f9f147790c3b841
+row:	spec	25	changed	65eb3e889bc55997
+row:	spec	25.2	changed	ae76378ea25c7344
+row:	spec	26.1	changed	0f04168193836427
+row:	spec	26.3	changed	8d3471955ee73bec
+row:	spec	26.4	changed	008c96707afc7649
+row:	spec	26.5	changed	2d269caa62b7fedf
+row:	spec	26.5.1	changed	283ec3a3d859a46b
+row:	spec	26.7	changed	e26a43e96017e85c
+row:	spec	27	changed	70457d6399fa9f17
+row:	spec	27.1.1	changed	9330de965ad1ea00
+row:	spec	27.2	changed	6d4b950c1410d4bb
+row:	spec	27.3	changed	0f46a7a07f343fd9
+row:	spec	27.5	changed	e1ffc758f47360e8
+row:	spec	27.6	changed	744e8086152463fc
+row:	spec	27.7	changed	70ae70a85b1c885d
+row:	spec	27.7.1	changed	c050dc7ae6acbe5d
+row:	spec	27.8	changed	69c9bdfb4743cdba
+row:	spec	28	changed	6bf6d5896128038f
+row:	spec	28.1	changed	6d0a9b6c3f40f31a
+row:	spec	28.2	changed	ff4aa0354595babf
+row:	spec	28.3	changed	357ceae9d0ac2406
+row:	spec	28.3.1	changed	5a84a7ae252a9607
+row:	spec	28.3.3	changed	b759f15544b21936
+row:	spec	28.3.4	changed	92a6f5fe7dd8c1ee
+row:	spec	28.3.5	changed	0a5169a66a3de2f6
+row:	spec	28.3.6	changed	ca4aabfeccac8761
+row:	spec	28.3.7	changed	f98ce39e7e63871a
+row:	spec	28.3.8	changed	fdfda8ce7f850ade
+row:	spec	28.3.9	changed	e55652091e423244
+row:	spec	28.3.10	changed	866b314839ac25c5
+row:	spec	28.3.11	changed	e36658f5046b60ff
+row:	spec	28.4	changed	6487fedf46387337
+row:	spec	28.5	changed	9861a912ff805f11
+row:	spec	28.6	changed	aa8c9249c0e6df9b
+row:	spec	28.7	changed	ebd4776fda7fd949
+row:	spec	28.8	changed	8c43306224cd1c5d
+row:	spec	28.8.1	changed	32944830a227bacf
+row:	spec	28.9	changed	48c2480f7c0bc628
+row:	spec	28.10	changed	e1b601b8c02e2305
+row:	spec	28.11	changed	ecdef154344861aa
+row:	spec	28.12	changed	0f9fefa09718ee58
+row:	spec	28.13	changed	738666e9b5687d0f
+row:	spec	28.14	changed	4b039360c9f73e63
+row:	spec	28.15	missing	-
+row:	spec	29.1	changed	375f775a0535c676
+row:	spec	29.2	changed	cd03c7d8d28439cf
+row:	spec	29.3	changed	928f19cd8eccaa39
+row:	spec	29.7	changed	f6d5df886bce2c41
+row:	spec	29.8	changed	580e4464770b66ad
+row:	spec	29.11	changed	6b37cc52f6180784
+row:	spec	30.1	changed	6271a74cd6eacae7
+row:	spec	30.2	changed	9530e08453642a47
+row:	spec	30.3	changed	416d33b8a67eb500
+row:	spec	30.4	changed	9bade77a0865d0b3
+row:	spec	30.5	changed	b02d366af512482a
+row:	spec	30.7	changed	d50aff01a562d713
+row:	spec	30.8	changed	c83c7f0555257dcd
+row:	spec	30.9	changed	b0b824329430016f
+row:	spec	30.11	changed	6811af655faa025b
+row:	spec	30.12	changed	b4c4874b678e8306
+row:	spec	30.13	changed	f083dfe346c71104
+row:	spec	30.14	changed	df5425d67ce913ed
+row:	spec	30.15	changed	9d2526ca10d49cfb
+row:	spec	31.1	changed	f4a575aacc41c5b8
+row:	spec	31.2	changed	887f1066a67f5ffe
+row:	spec	31.2.1	changed	f193c0c1f44b1579
+row:	spec	31.2.2	changed	5bcd5acc5c9d502b
+row:	spec	31.2.3	changed	b53591c0c96f299b
+row:	spec	31.2.5	changed	9b88d0ba19d979e2
+row:	spec	31.4	changed	edb1f2021decfc1d
+row:	spec	32.5	changed	9d5cac02d433e45c
+row:	spec	32.8	changed	41dd03c988235a8b
+row:	spec	32.10	changed	2c461ce9712977d8
+row:	spec	32.12	changed	ddef0a9f850d3a79
+row:	spec	33.2	changed	bb894387e060bf30
+row:	spec	33.3	changed	61dfdcef8db39701
+row:	spec	35.1	changed	1f5f665475c1c0be
+row:	spec	35.4	changed	40ef41b73f030883
+row:	spec	35.5	changed	4930bd935b5ed7f9
+row:	spec	35.7	changed	eaef66e43e26a365
+row:	spec	35.8	changed	2d0b1a9843c26290
+row:	spec	35.10	changed	59c9e48abf7ae345
+row:	stdlib	1	changed	1925830fb3c2a986
+row:	stdlib	2.1	changed	bee869b52f6b3cfc
+row:	stdlib	2.2	changed	87520b47e1551eec
+row:	stdlib	2.3	changed	2a84141963c9d1c9
+row:	stdlib	2.4	changed	a69936ff54565850
+row:	stdlib	2.5	changed	9431e2c6f0c55e71
+row:	stdlib	2.6	changed	18590deb260ea17b
+row:	stdlib	2.7	changed	76634adfa9935b37
+row:	stdlib	2.8	changed	6afa7d91fd86b40f
+row:	stdlib	2.10	changed	9b3cf1a41520d942
+row:	stdlib	2.13	changed	cb614248f276f86f
+row:	stdlib	2.14	changed	aeb9add4627d34d9
+row:	stdlib	2.15	changed	749e50d8bd33b793
+row:	stdlib	2.16	changed	cfd88270741c78a9
+row:	stdlib	2.17	changed	e72c95973cfbf4ec
+row:	stdlib	2.18	changed	6a570c4fa5ce593a
+row:	stdlib	2.19	changed	e16e6849dd2a73c0
+row:	stdlib	3.1	changed	66d396f5efceac27
+row:	stdlib	3.2	changed	0eeb5dbd50c08952
+row:	stdlib	3.3	changed	e532d95962f56373
+row:	stdlib	4	changed	01f8b09bce656ca7
+row:	stdlib	4.1	changed	b4bb15c381b8fb0a
+row:	stdlib	4.3	changed	7bd3d441a3473af0
+row:	stdlib	4.4	changed	1b920e000568d6db
+row:	stdlib	4.5	changed	99e01c907cf983ab
+row:	stdlib	4.6	changed	b0e6de39905594c4
+row:	stdlib	4.8	changed	5eb54df4880a3d00
+row:	stdlib	4.9	changed	049b5245a9099e6e
+row:	stdlib	4.10	changed	536e6e75c61f7dc3
+row:	stdlib	4.11	changed	e0dc5bd288d948c8
+row:	stdlib	4.12	changed	fd32009c8c828b85
+row:	stdlib	4.14	changed	01ffe75df7b043a1
+row:	stdlib	4.17	changed	d76213b7fecbb65f
+row:	stdlib	4.18	changed	7fa6478ee44228b3
+row:	stdlib	4.19	changed	4a95b05d84b1bd64
+row:	stdlib	4.20	changed	07de80f1aa67b4a6
+row:	stdlib	4.21	changed	aa85d65d73ea83e5
+row:	stdlib	5	changed	e01a95dcdb76f0c8
+row:	stdlib	5.1	changed	20741669764726fe
+row:	stdlib	6.1	changed	0c74b89d7b42d2cd
+row:	stdlib	6.2	changed	ee76250208223393
+row:	stdlib	6.3	changed	741021eed6a00526
+row:	stdlib	6.5	changed	06a8193eabca9695
+row:	stdlib	6.6	changed	6355b79e25274766
+row:	stdlib	6.7	changed	76870023bb7a2969
+row:	stdlib	6.8	changed	80437a198aee3c07
+row:	stdlib	6.9	changed	2375ecff48af5266
+row:	stdlib	6.12	changed	8468704832eb7da5
+row:	stdlib	7.1	changed	dd9651c57369f416
+row:	stdlib	7.2	changed	dde81b340364207d
+row:	stdlib	7.3	changed	eff87452d9859bb2
+row:	stdlib	7.4	changed	7efbb50f67efe7bf
+row:	stdlib	7.5	changed	f58a79376bee6b67
+row:	stdlib	8.2	changed	5a8bb590dbd399d7
+row:	stdlib	9.1	changed	9f78d965d724af29
+row:	stdlib	9.2	changed	7f422c56daa23e83
+row:	stdlib	9.3	changed	0ba4a42f8dabbf3b
+row:	stdlib	9.4	changed	d4ae04a46c4f88d2
+row:	stdlib	9.5	changed	3f6388dd3367600e
+row:	stdlib	9.6	changed	7c42bfba64f87009
+row:	stdlib	9.7	changed	f89649a369b78902
+row:	stdlib	9.8	changed	f3a322802a9d5ed8
+row:	stdlib	9.9	changed	c06c9eca0351f0f9
+row:	stdlib	10.1	changed	dbb81a22c97982c6
+row:	stdlib	10.3	changed	390e660a49d4b5f6
