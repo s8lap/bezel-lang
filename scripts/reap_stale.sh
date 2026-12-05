@@ -64,9 +64,9 @@
 #              legacy one and the path exactly as git printed it — so a locked
 #              path carrying an EDGE BLANK is not silently shortened to a
 #              prefix that matches no cwd (fix #10355).  A locked path
-#              carrying a NEWLINE is a DIFFERENT site — that one is truncated
-#              by the RECORD parse, not by the line's blanks, and this fix
-#              does not reach it (Refs: #10364).
+#              carrying a NEWLINE is read RECORD-ORIENTED (`--porcelain -z`),
+#              so the WHOLE path reaches the protected set instead of being
+#              truncated at the newline (fix #10364).
 #
 #   TIER W — WAITER-TARGET-SATISFIED, at any age. A waiter loop whose target
 #              is satisfied but which provably cannot see it: its own
@@ -301,9 +301,24 @@ tree_activity() {
 # canon <path> — realpath without requiring existence; in_tree <path> <root>.
 canon() { realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"; }
 in_tree() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }
+# _pl_add <path> — add a LOCKED worktree's path to PROTECTED under BOTH
+# readings: the LEGACY one (the path with its edge blanks stripped — the
+# reading the line-oriented read produced) and the path VERBATIM (as git
+# printed it).  The two differ only for a path carrying an edge blank, and
+# the union cannot LOSE a protection — what it can add is the operator's own
+# tree and the trees under it, which is the safe direction.  A path that is
+# nothing but blanks names no path and is dropped.
+_pl_add() {
+  local _l="$1" _pl_legacy
+  _pl_legacy="$(printf '%s' "$_l" | sed 's/^[[:blank:]]*//; s/[[:blank:]]*$//')"
+  [ -n "$_pl_legacy" ] || return 0
+  PROTECTED+=("$(canon "$_pl_legacy")")
+  [ "$_pl_legacy" != "$_l" ] && PROTECTED+=("$(canon "$_l")")
+  return 0
+}
 PROTECTED=()
 load_protected() {
-  local repo top common l _pf_legacy _pl_legacy
+  local repo top common l _pf_legacy _f _wt_path _wt_fields
   repo="$HERE/.."
   top="$(git rev-parse --show-toplevel 2>/dev/null)" && PROTECTED+=("$(canon "$top")")
   common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" &&
@@ -382,20 +397,63 @@ load_protected() {
   # path was therefore never shortened either — MEASURED: such a path was
   # exempt on the base too.
   #
-  # WHAT THIS DOES NOT COVER: a locked path carrying a NEWLINE. `git worktree
-  # list --porcelain` prints such a path RAW, so it spans TWO LINES and the
-  # `awk` below keeps only the first — the truncation happens in the RECORD
-  # parse, before any reading of the line exists, so neither reading of the
-  # truncated line can match the cwd. MEASURED: that path is still STALE
-  # tier=B on this fix. Refs: #10364.
-  while IFS= read -r l || [ -n "$l" ]; do
-    _pl_legacy="$(printf '%s' "$l" | sed 's/^[[:blank:]]*//; s/[[:blank:]]*$//')"
-    [ -n "$_pl_legacy" ] || continue
-    PROTECTED+=("$(canon "$_pl_legacy")")
-    [ "$_pl_legacy" != "$l" ] && PROTECTED+=("$(canon "$l")")
-  done < <(
-    git -C "$repo" worktree list --porcelain 2>/dev/null |
-      awk '/^worktree /{p=substr($0,10)} /^locked/{print p}')
+  # A NEWLINE INSIDE THE PATH IS A DIFFERENT BYTE CLASS FROM A BLANK, and it
+  # used to be truncated by the RECORD parse, not by the line's blanks:
+  # `git worktree list --porcelain` prints a worktree path RAW (it does not
+  # C-quote it), so a path carrying a NEWLINE spans TWO LINES and the
+  # line-oriented read kept only the FIRST.  The protected root was then a
+  # PREFIX of the real path, while the cwd is read VERBATIM from
+  # /proc/<pid>/cwd and compared with a PREFIX test (`in_tree`), so the two
+  # could never match: the exemption was LOST and the process was listed
+  # STALE tier=B, i.e. reapable, and `--kill` would have killed it.  Harm
+  # class #4668.
+  #
+  # THE READ IS NOW RECORD-ORIENTED.  `git worktree list --porcelain -z`
+  # terminates every field with a NUL, so a path carrying a NEWLINE stays
+  # inside ONE field and the WHOLE path reaches `canon`.  `awk` cannot split
+  # on NUL, so the fields are read with `read -r -d ''`.
+  #
+  # THE RECORD STRUCTURE IS UNCHANGED: `worktree <path>`, `HEAD <sha>`,
+  # `branch <ref>`, `locked` (optionally `locked <reason>`), and the blank
+  # that ends a record.  In the `-z` form the blank line is an EMPTY field
+  # and a record ends with a double NUL.  Only the `worktree` field names a
+  # path and only the `locked` field marks the record, exactly the two the
+  # line-oriented read keyed on.
+  #
+  # THE ORDINARY CASE IS BYTE-IDENTICAL: for a path WITHOUT a newline the
+  # field IS the line, so both readings, their order and their count are
+  # exactly what the line-oriented read produced.  MEASURED: the protected
+  # list is byte-identical (md5) on the base and on this fix for a repo
+  # whose locked paths carry no newline.
+  #
+  # THE BASE'S TRUNCATED READING IS NOT KEPT.  The base protected the path
+  # up to its first newline, i.e. a PREFIX of the operator's tree.  That
+  # prefix has no `/` boundary inside the operator's cwd, so it cannot match
+  # the operator's own cwd nor any cwd under the real worktree: it protected
+  # NOTHING of the operator's tree.  What it COULD match is a cwd under a
+  # DIFFERENT directory that happens to share the prefix, i.e. a tree the
+  # operator did not lock.  The whole path is protected instead.
+  #
+  # GIT'S VERSION FLOOR: `--porcelain -z` needs git >= 2.36.  On an older git
+  # the option is rejected, the read below yields NOTHING (stdout is empty),
+  # and the line-oriented read, i.e. the BASE's behaviour, is used instead --
+  # so this fix cannot make the guard weaker on an old git.
+  _wt_path=""
+  _wt_fields=0
+  while IFS= read -r -d '' _f || [ -n "$_f" ]; do
+    _wt_fields=$((_wt_fields + 1))
+    case "$_f" in
+      "worktree "*) _wt_path="${_f#worktree }" ;;
+      "locked"*) _pl_add "$_wt_path" ;;
+    esac
+  done < <(git -C "$repo" worktree list --porcelain -z 2>/dev/null)
+  if [ "$_wt_fields" -eq 0 ]; then
+    while IFS= read -r l || [ -n "$l" ]; do
+      _pl_add "$l"
+    done < <(
+      git -C "$repo" worktree list --porcelain 2>/dev/null |
+        awk '/^worktree /{p=substr($0,10)} /^locked/{print p}')
+  fi
   if [ -n "$PROTECT_FILE" ]; then
     while IFS= read -r l || [ -n "$l" ]; do
       # fix #10346: the same parser as gc_scratch.sh's, and the same harm: the

@@ -39,7 +39,11 @@ only build/ of dirty ones). These tests pin that behaviour:
                  worktree's path ends in a blank or a tab (fix #10355: the
                  locked list was read with the DEFAULT IFS, so the path's edge
                  blank was stripped while the cwd is read VERBATIM from
-                 /proc, and the prefix test could never match).
+                 /proc, and the prefix test could never match) — or carries a
+                 NEWLINE (fix #10364: the locked list was read LINE-ORIENTED
+                 and git prints a worktree path RAW, so a path carrying a
+                 newline spanned two lines and only the FIRST of them reached
+                 the protected set, which cannot match the cwd).
 
 Every repo is a throwaway; gc_scratch.sh only ever gets worktree scopes here,
 the one --builds scope that is exercised points BEZEL_LANE_BUILD_ROOT at a
@@ -1819,9 +1823,17 @@ class ReapStaleTest(unittest.TestCase):
         cls.locked_blank = cls.tmp / "lockedwt" / "locked "
         cls.locked_plain = cls.tmp / "lockedwt" / "locked"
         cls.locked_tab = cls.tmp / "lockedwt" / "locked\t"
+        # fix #10364: a LOCKED worktree whose path carries a NEWLINE.  git
+        # prints the path RAW (it does not C-quote it), so the path spans TWO
+        # LINES and the line-oriented read kept only its FIRST: the protected
+        # root became a PREFIX of the real path, which cannot match the cwd
+        # (read VERBATIM from /proc) because the prefix has no `/` boundary
+        # inside it.  The exemption was LOST and the process was STALE
+        # tier=B, i.e. reapable.
+        cls.locked_nl = cls.tmp / "lockedwt" / "nl\nhere"
         cls.locked_blank.parent.mkdir(parents=True, exist_ok=True)
         for _p, _b in ((cls.locked_blank, "wtblank"), (cls.locked_plain, "wtplain"),
-                       (cls.locked_tab, "wttab")):
+                       (cls.locked_tab, "wttab"), (cls.locked_nl, "wtnl")):
             cls.locked_repo.git("worktree", "add", "-q", str(_p), "-b", _b)
             cls.locked_repo.git("worktree", "lock", str(_p))
         cls.locked_blank_proc = spawn(": agent_check.sh %s-lblank; sleep 300 & wait" % mk,
@@ -1830,11 +1842,13 @@ class ReapStaleTest(unittest.TestCase):
                                       cwd=str(cls.locked_plain))
         cls.locked_tab_proc = spawn(": agent_check.sh %s-ltab; sleep 300 & wait" % mk,
                                     cwd=str(cls.locked_tab))
+        cls.locked_nl_proc = spawn(": agent_check.sh %s-lnl; sleep 300 & wait" % mk,
+                                   cwd=str(cls.locked_nl))
         cls.procs = [cls.busy_parent, cls.idle_parent, cls.protected, cls.blind,
                      cls.live_target, cls.kill0, cls.until_missing,
                      cls.hash_protected, cls.blank_protected,
                      cls.locked_blank_proc, cls.locked_plain_proc,
-                     cls.locked_tab_proc]
+                     cls.locked_tab_proc, cls.locked_nl_proc]
         time.sleep(32)  # every candidate must be >= 30 s old
         cls.env = dict(os.environ, BEZEL_GATE_PIDFILE=str(cls.tmp / "no-gate.pid"))
 
@@ -1959,9 +1973,9 @@ class ReapStaleTest(unittest.TestCase):
         exempt on the base too, so it is not asserted here — a row that is
         green on the base pins nothing.)
 
-        (A NEWLINE inside the path is a DIFFERENT site — the record parse
-        truncates it before any reading of the line exists — and it is NOT
-        covered by this fix.  Refs: #10364.)
+        (A NEWLINE inside the path is a DIFFERENT byte class and a DIFFERENT
+        site — the record parse used to truncate it before any reading of the
+        line existed.  It has its own row: fix #10364.)
         """
         r = self.reap_locked("--age", "30", "--orphan-age", "30", "--no-exclude-working")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1971,6 +1985,39 @@ class ReapStaleTest(unittest.TestCase):
         # a locked path that ENDS in a TAB
         self.assertIsNone(self.stale_line(r.stdout, self.locked_tab_proc.pid), r.stdout)
         self.assertIn("protected pid=%d " % self.locked_tab_proc.pid, r.stdout)
+
+    def test_a_locked_worktree_whose_path_carries_a_newline_is_exempt(self):
+        """THE REGRESSION (#10364): the LOCKED-worktree list was read
+        LINE-ORIENTED, and `git worktree list --porcelain` prints a worktree
+        path RAW — it does not C-quote it — so a path carrying a NEWLINE
+        spans TWO LINES and the read kept only the FIRST.
+
+        The protected root was therefore a PREFIX of the real path, while
+        the cwd is read VERBATIM from /proc/<pid>/cwd and the comparison is a
+        PREFIX test (`in_tree`), so the two could never match: the exemption
+        was LOST and the process was listed STALE tier=B — i.e. reapable —
+        with nothing on stderr, and `--kill` would have SIGTERM/SIGKILLed it.
+        Harm class #4668.
+
+        The reaper reads the LOCKED list of the repo the SCRIPT lives in
+        (`repo="$HERE/.."`), so this runs a COPY of the script in a throwaway
+        repo whose worktrees are the ones under test.
+
+        (A path ENDING in a newline is a different shape and it was never
+        harmed: BOTH sides of the comparison drop a trailing newline —
+        `canon` and `readlink` are read through a command substitution, which
+        strips trailing newlines — so the two still agree.  MEASURED: that
+        shape is exempt on the base and on this fix, so it is not asserted
+        here — a row that is green on the base pins nothing.)
+        """
+        r = self.reap_locked("--age", "30", "--orphan-age", "30", "--no-exclude-working")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # control: an ordinary locked worktree is exempt
+        self.assertIsNone(self.stale_line(r.stdout, self.locked_plain_proc.pid), r.stdout)
+        self.assertIn("protected pid=%d " % self.locked_plain_proc.pid, r.stdout)
+        # the locked path carries a NEWLINE: the operator's tree must be spared
+        self.assertIsNone(self.stale_line(r.stdout, self.locked_nl_proc.pid), r.stdout)
+        self.assertIn("protected pid=%d " % self.locked_nl_proc.pid, r.stdout)
 
     def test_a_waiter_on_a_live_target_is_never_aged_stale(self):
         r = self.reap("--age", "30", "--orphan-age", "30", "--no-exclude-working")
