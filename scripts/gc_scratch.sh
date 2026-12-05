@@ -373,9 +373,11 @@ ledger_decodes() {
 #
 # `od -An -v -tu1` prints DECIMAL BYTE VALUES, so the check never depends on
 # how the local awk treats a byte in the current locale — the same reason
-# `ledger_decodes` uses it. `-v` is REQUIRED: without it `od` collapses
-# repeated output lines to a single `*`, and a run of NUL bytes would be
-# hidden from the scan.
+# `ledger_decodes` uses it. `-v` is REQUIRED: without it `od` collapses a run
+# of identical output lines to a single `*`, that `*` is not a byte value, it
+# trips the non-numeric arm below, and a LEGITIMATE NUL-free ledger is FALSELY
+# REFUSED (MEASURED on a 218-byte NUL-free ledger whose `hot` column carries a
+# run of identical bytes: with `-v` the guard returns 0, without it 1).
 #
 # `od`'s OWN exit status is checked, and so is awk's, and so is the SHAPE of
 # what `od` printed: a ledger the scan cannot read — or whose byte values it
@@ -392,6 +394,78 @@ ledger_nul_free() {
       }
     }
     END { if (bad || nul) exit 1; exit 0 }'
+}
+# ledger_rows_wellformed <file> — true when every record has the shape the
+# parse program below ASSUMES: the header's field count, and a last field that
+# is a status word.
+#
+# fix #10330: an LF is U+000A, so it is VALID UTF-8 (`ledger_decodes` accepts
+# it by design) and it is not a NUL (`ledger_nul_free` accepts it by design),
+# and bash's command substitution carries it perfectly. It is still a byte the
+# parse program cannot carry, because it is awk's RECORD SEPARATOR: the row is
+# split into two records, and the split is silent — nothing reaches stderr.
+# MEASURED on this script's own parse program, on a ledger whose STATUS column
+# reads `l<LF>ive:producing`:
+#   * the head record has NF=7 with `$NF = "l"`, so `st[k] ~ /^live/` FAILS and
+#     the claim is DROPPED inside awk — the report is a FALSE "0 live claim(s)"
+#     and `--apply` DELETES the tree of a lane that is demonstrably live;
+#   * an LF in the WORKTREE column instead hands the guard a FABRICATED path
+#     (the tail record's `$4` is the status word), so the ledger line reads
+#     "1 live claim(s)" while the summary reads `claimed=0`.
+# Same harm class as #10318 and #10313: a garbled read of the protection
+# source must never be read as "nothing is protected" (#4668).
+#
+# A byte-level scan cannot refuse an LF, because LF is the legitimate record
+# separator — so the SHAPE is what is checked, before any row is trusted:
+#   1. every record but the LAST carries the header's field count;
+#   2. every such record's last field — unless the record is the HEADER, which
+#      the parse program skips — starts with one of the four documented status
+#      words (`live`, `queued`, `done`, `standdown`; the claims-ledger
+#      vocabulary, and the same `^live` prefix shape the parse program itself
+#      uses);
+#   3. the LAST record may have FEWER fields than the header, never MORE: a
+#      truncated final row is a real shape (rev-n44's `truncated-last-line`,
+#      and a row caught mid-append by a concurrent writer), but an INSERTED
+#      separator is not, and a stray TAB in the last row's status column
+#      DELETES a live lane's tree exactly as an LF does (MEASURED).
+# The last record is exempt from (2) as well, which is what preserves
+# `truncated-last-line`; an LF in the last row is still caught, because the
+# head record it leaves behind is NOT the last record.
+#
+# The header is recognised by EITHER test, because neither alone is enough: the
+# parse program identifies it by `$1 != "issue"`, which a UTF-8 BOM in front of
+# `issue` defeats (rev-n44's `utf8-bom` is a VALID shape — MEASURED: with
+# `$1 == "issue"` alone this guard REFUSED it, which the base-vs-fix matrix
+# caught), and `$NF ~ /^status/` is what keeps that shape accepted. A trailing
+# CR (a whole-file CRLF ledger) is tolerated by the prefix match. Exempting a
+# first record whose status merely STARTS with `status` is harmless: such a row
+# is not live, so nothing is protected by it either way.
+#
+# Why this is SOUND rather than merely measured: an LF in a NON-last row leaves
+# a tail of at most 6 fields, which can never equal the header's 7 — so rule 1
+# refuses every such placement in every column. An LF in the LAST row leaves a
+# head that is a complete 7-field record whose last field is a PREFIX of the
+# status; rule 2 refuses every prefix that is not a status word, and a prefix
+# that IS one (`live`) can only come from a status that starts with it, in
+# which case `^live` still matches and `$4` is the intact path. No placement
+# both passes this guard and loses a claim.
+#
+# The guard reads the file with the SAME `-F'\t'` and the SAME environment as
+# the parse program below — deliberately no `LC_ALL=C` — so it sees exactly the
+# records the parse program will see. awk's OWN exit status is the evidence:
+# a ledger awk cannot read is NOT known to be well-formed. Never "assume it is
+# fine": that is the fail-open shape this whole stack exists to remove.
+ledger_rows_wellformed() {
+  awk -F'\t' '
+    NR == 1 { ref = NF; hdr = ($1 == "issue" || $NF ~ /^status/) }
+    {
+      if (n > 0) {
+        if (p != ref) { bad = 1; exit }
+        if (!ph && pl !~ /^(live|queued|done|standdown)/) { bad = 1; exit }
+      }
+      p = NF; pl = $NF; ph = hdr; hdr = 0; n++
+    }
+    END { if (!bad && n > 0 && p > ref) bad = 1; exit (bad ? 1 : 0) }' "$1" 2>/dev/null
 }
 _ledger_cands=()
 if [ -n "${BEZEL_STATUS_CLAIMS:-}" ]; then
@@ -447,6 +521,19 @@ if [ -n "$CLAIMS_FILE" ]; then
     # NOTHING. See ledger_nul_free for the measured mechanism.
     CLAIMS_OK=0
     CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' contains a NUL byte (the shell cannot carry one, so a claimed path would be silently shortened)"
+  elif ! ledger_rows_wellformed "$CLAIMS_FILE"; then
+    # fix #10330: an LF is valid UTF-8 and is not a NUL, so both guards above
+    # accept it by design — and it is awk's RECORD SEPARATOR, so the parse
+    # program below silently splits the row: the claim is dropped (a FALSE
+    # "0 live claim(s)") or the guard is handed a fabricated path, and
+    # --apply DELETES a live lane's tree with nothing on stderr. UNUSABLE,
+    # exactly as an undecodable ledger is (fix #10313), as one containing a
+    # NUL is (fix #10318) and as one that could not be read at all is
+    # (fix #10302): the liveness evidence is UNKNOWN, so every scope that
+    # depends on it reaps NOTHING. See ledger_rows_wellformed for the measured
+    # mechanism and for why the row-shape rule cannot lose a valid shape.
+    CLAIMS_OK=0
+    CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' has a row the parse cannot carry (an embedded newline or a stray tab splits a row, so a live claim is silently dropped)"
   else
     # awk's EXIT STATUS is the evidence that the ledger was READ: a ledger that
     # cannot be read must not read as an empty one.

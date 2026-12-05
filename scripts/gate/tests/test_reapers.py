@@ -1278,6 +1278,119 @@ class GcClaimsLedgerTest(_GcBase):
         self.assertNotIn("0 live claim(s)", r.stdout)
         self.assertTrue(wt.exists(), r.stdout + r.stderr)
 
+    # ── fix #10330: an LF in the ledger DELETED a live lane's worktree ──────
+    #
+    # An LF is U+000A, so it is VALID UTF-8 — the #10313 decode guard accepts it
+    # BY DESIGN — and it is not a NUL, so the #10318 guard accepts it BY DESIGN.
+    # It is still a byte the parse cannot carry, because it is awk's RECORD
+    # SEPARATOR: the row is split into two records, silently, with nothing on
+    # stderr (unlike a NUL, bash's command substitution carries an LF fine).
+    #
+    # MEASURED on the base, `--worktrees --apply`, aged index, no dry run:
+    #   * an LF inside the STATUS column leaves a 7-field head whose `$NF` is
+    #     `l`, so `st[k] ~ /^live/` FAILS and the claim is DROPPED — the report
+    #     is a FALSE "0 live claim(s)" and the tree of a demonstrably live lane
+    #     is DELETED;
+    #   * an LF inside the WORKTREE column instead hands the guard a FABRICATED
+    #     path (the tail record's `$4` is the status word), so the ledger line
+    #     reads "1 live claim(s)" while the summary reads `claimed=0`.
+    # Both are the #4668 harm class: a garbled read of the protection source
+    # read as "nothing is protected".
+    #
+    # The guard is a ROW-SHAPE check (`ledger_rows_wellformed`), because a
+    # byte-level scan cannot refuse an LF — LF is the legitimate record
+    # separator. It exempts the LAST record from the field count, which is what
+    # keeps `truncated-last-line` accepted; an LF in the last row is still
+    # caught, because the head record it leaves behind is NOT the last record.
+    # Those acceptance controls are in the lane's `probes/corpus-candidates/`,
+    # not here: a row that is green on the base pins nothing.
+
+    def lf_status_ledger(self, wt):
+        """A ledger whose STATUS column carries an LF after its first byte, so
+        the head record's `$NF` is `l` and `st[k] ~ /^live/` fails."""
+        p = self.tmp / "claims-lf-status.tsv"
+        data = ("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n"
+                + self.row(wt, "live:producing")).encode()
+        i = data.index(b"live:producing") + 1
+        p.write_bytes(data[:i] + b"\n" + data[i:])
+        return p
+
+    def lf_worktree_ledger(self, wt):
+        """A ledger whose WORKTREE column carries an LF inside the basename: the
+        claim is dropped and the tail record's `$4` (the status word) is handed
+        to the guard as if it were a claimed path."""
+        p = self.tmp / "claims-lf-worktree.tsv"
+        data = ("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n"
+                + self.row(wt, "live:producing")).encode()
+        path = str(wt).encode()
+        i = data.index(path) + len(path) - len(wt.name.encode()) + 1
+        p.write_bytes(data[:i] + b"\n" + data[i:])
+        return p
+
+    def tab_status_ledger(self, wt):
+        """The same harm from an INSERTED TAB rather than an LF: the row keeps
+        one record, but `$NF` is now `producing`, so `st[k] ~ /^live/` fails
+        exactly as it does for an LF — the claim is dropped, the report is a
+        FALSE "0 live claim(s)" and the tree is deleted."""
+        p = self.tmp / "claims-tab-status.tsv"
+        data = ("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n"
+                + self.row(wt, "live:producing")).encode()
+        i = data.index(b"live:producing") + len(b"live:")
+        p.write_bytes(data[:i] + b"\t" + data[i:])
+        return p
+
+    def test_an_lf_in_the_ledger_status_column_refuses_the_apply_arm(self):
+        """THE REGRESSION (#10330), on the arm that DESTROYS: with the index
+        aged and no dry run first, the base reaped the tree of a lane that was
+        demonstrably live ("reap landed worktree …", summary `reaped=1 …
+        claimed=0`) behind a FALSE "0 live claim(s)" and an EMPTY stderr."""
+        wt = self.landed_wt("lane-lf-status")
+        c = self.lf_status_ledger(wt)
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("reap landed worktree %s" % wt, r.stdout)
+        self.assertNotIn("0 live claim(s)", r.stdout)
+        self.assertTrue(wt.exists(), r.stdout + r.stderr)
+
+    def test_an_lf_in_the_ledger_worktree_column_refuses_the_apply_arm(self):
+        """The worktree-column placement: the base counted a FABRICATED path, so
+        the ledger line read "1 live claim(s)" while the summary read
+        `claimed=0` and the tree was deleted."""
+        wt = self.landed_wt("lane-lf-worktree")
+        c = self.lf_worktree_ledger(wt)
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("reap landed worktree %s" % wt, r.stdout)
+        self.assertNotIn("1 live claim(s)", r.stdout)
+        self.assertTrue(wt.exists(), r.stdout + r.stderr)
+
+    def test_a_stray_tab_in_the_ledger_status_column_refuses_the_apply_arm(self):
+        """The same harm from an INSERTED TAB in the last row's status column —
+        the placement the row-shape guard's "last record may have FEWER fields"
+        exemption would otherwise let through."""
+        wt = self.landed_wt("lane-tab-status")
+        c = self.tab_status_ledger(wt)
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("reap landed worktree %s" % wt, r.stdout)
+        self.assertNotIn("0 live claim(s)", r.stdout)
+        self.assertTrue(wt.exists(), r.stdout + r.stderr)
+
+    def test_an_lf_in_the_ledger_status_column_refuses_the_dry_run_arm(self):
+        """The same shape on the dry-run arm: the base flipped
+        "KEEP (a LIVE lane claims it)" into "would reap landed worktree" — the
+        guard inert, with nothing on stderr."""
+        wt = self.landed_wt("lane-lf-dry")
+        c = self.lf_status_ledger(wt)
+        r = self.gc("--worktrees", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("would reap landed worktree %s" % wt, r.stdout)
+        self.assertNotIn("KEEP (a LIVE lane claims it)", r.stdout)
+
 
 class ReapStaleTest(unittest.TestCase):
     """End to end against the live process table, as a DRY-RUN. The processes
