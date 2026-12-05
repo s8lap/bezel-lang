@@ -53,7 +53,13 @@
 #              this runs in, every LOCKED worktree (the warm pool, staging),
 #              and every path in --protect FILE (one per line; the coordinator
 #              passes its live lanes' worktrees). That is where the
-#              coordinator's own live waiter loops sit.
+#              coordinator's own live waiter loops sit. A line of a --protect
+#              file whose first non-blank byte is `#` is a comment and a blank
+#              line names nothing; any other line names a path, and BOTH
+#              readings of it are protected — the legacy one (a `#` starts a
+#              comment, blanks are trimmed) and the line verbatim — so a path
+#              carrying a `#` or a trailing blank is not silently shortened to
+#              a prefix that matches nothing (fix #10346).
 #
 #   TIER W — WAITER-TARGET-SATISFIED, at any age. A waiter loop whose target
 #              is satisfied but which provably cannot see it: its own
@@ -290,7 +296,7 @@ canon() { realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"; }
 in_tree() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }
 PROTECTED=()
 load_protected() {
-  local repo top common l
+  local repo top common l _pf_legacy
   repo="$HERE/.."
   top="$(git rev-parse --show-toplevel 2>/dev/null)" && PROTECTED+=("$(canon "$top")")
   common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" &&
@@ -300,8 +306,21 @@ load_protected() {
       awk '/^worktree /{p=substr($0,10)} /^locked/{print p}')
   if [ -n "$PROTECT_FILE" ]; then
     while IFS= read -r l || [ -n "$l" ]; do
-      l="${l%%#*}"; l="$(printf '%s' "$l" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-      [ -n "$l" ] && PROTECTED+=("$(canon "$l")")
+      # fix #10346: the same parser as gc_scratch.sh's, and the same harm: the
+      # legacy reading alone truncates a path that carries a '#' or a trailing
+      # blank to a prefix that matches no worktree, so the process the
+      # operator asked to spare is NOT exempt and can be reaped. Two readings
+      # are protected, not one — the legacy one (a '#' starts a comment, blanks
+      # are trimmed) AND the line VERBATIM — so the union cannot lose a
+      # protection and can only keep one tree more than the operator asked
+      # for. A line whose first non-blank byte is '#' still names NO path, so
+      # a protect path that STARTS with '#' (necessarily RELATIVE) is not
+      # honoured.
+      _pf_legacy="${l%%#*}"
+      _pf_legacy="$(printf '%s' "$_pf_legacy" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+      [ -n "$_pf_legacy" ] || continue
+      PROTECTED+=("$(canon "$_pf_legacy")")
+      [ "$_pf_legacy" != "$l" ] && PROTECTED+=("$(canon "$l")")
     done < "$PROTECT_FILE"
   fi
 }

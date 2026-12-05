@@ -11,7 +11,10 @@ only build/ of dirty ones). These tests pin that behaviour:
 
   gc_scratch.sh  landed on staging by patch-id; a detached HEAD no ref contains
                  is backed by keep/ before removal; --idle-builds deletes only
-                 build/ and keeps the WIP; --protect FILE is honoured; untracked
+                 build/ and keeps the WIP; --protect FILE is honoured; a
+                 --protect path carrying a '#' or a trailing blank is
+                 honoured VERBATIM, not truncated to a prefix that matches
+                 nothing (fix #10346); untracked
                  files keep a tree; a live cwd is still honoured (a regression
                  guard: the old script already did that); a worktree a LIVE
                  lane claims is never reaped (fix #4668 — the claims ledger is
@@ -26,7 +29,8 @@ only build/ of dirty ones). These tests pin that behaviour:
                  (fix #10302).
   reap_stale.sh  an idle parent of a working child is exempt; a self-matching
                  `while pgrep -f X` waiter is STALE tier=W at any age; a process
-                 cwd'd in a --protect path is exempt.
+                 cwd'd in a --protect path is exempt — including when that
+                 path carries a '#' or ends in a blank (fix #10346).
 
 Every repo is a throwaway; gc_scratch.sh only ever gets worktree scopes here,
 the one --builds scope that is exercised points BEZEL_LANE_BUILD_ROOT at a
@@ -212,6 +216,39 @@ class GcScratchTest(_GcBase):
         self.assertTrue(wt.exists())
         r = self.gc("--worktrees", "--protect", str(self.tmp / "missing.txt"))
         self.assertEqual(r.returncode, 2, "a missing --protect file must not silently unprotect")
+
+    def test_a_hash_in_a_protected_path_is_not_truncated(self):
+        """THE REGRESSION (#10346): a `--protect` path carrying a '#' is not
+        shortened to a prefix that matches nothing.
+
+        The protect parser stripped everything from the FIRST '#' and trimmed
+        the blanks, so a worktree whose path carries a '#' was NOT protected:
+        the truncated entry matched no worktree, and --apply REAPED the tree
+        the operator explicitly asked to spare — with an EMPTY stderr and exit
+        0.  This family is quiet, and this was its worst version: the one
+        thing that was protected was not.
+
+        The tree is LANDED (its commit is in origin/main), so it is reapable,
+        and its git index is AGED, so the "active within Nm" guard cannot keep
+        it for an unrelated reason (which would make this row green on the
+        base, i.e. pin nothing).
+        """
+        sha = self.lane("lane-hash", "h.txt", "h\n")
+        self.pick_onto("main", sha)
+        self.repo.git("update-ref", "refs/remotes/origin/main", "main")
+        wt = self.add_wt("with#hash", "lane-hash")
+        gitdir = pathlib.Path(self.repo.out("-C", str(wt), "rev-parse", "--absolute-git-dir"))
+        _old(gitdir / "index", 5)
+        pf = self.tmp / "protect-hash.txt"
+        pf.write_text("%s\n" % wt)
+        r = self.gc("--worktrees", "--protect", str(pf), "--apply", idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(wt.exists(),
+                        "the path in the protect file carries a '#': the "
+                        "operator's path must be protected verbatim, not "
+                        "truncated to a prefix that matches nothing:\n"
+                        + r.stdout + r.stderr)
+        self.assertIn("PROTECTED by --protect", r.stdout)
 
     def test_live_cwd_in_a_subdirectory_is_honoured(self):
         # A REGRESSION GUARD, not a new behaviour: the pre-change script already
@@ -1655,11 +1692,20 @@ class ReapStaleTest(unittest.TestCase):
         mk = "reaptest%d" % os.getpid()
         cls.mk = mk
         (cls.tmp / "lanewt").mkdir()
+        # Two more protected cwds whose PATHS carry the bytes the protect
+        # parser used to truncate (#10346): a '#' in the name, and a name
+        # ending in a blank.  A cwd's path is read VERBATIM from
+        # /proc/<pid>/cwd, so a truncated protect entry loses the EXEMPTION
+        # and the process can be reaped.
+        (cls.tmp / "with#hash").mkdir()
+        (cls.tmp / "lanewt ").mkdir()
         # A cwd outside every worktree: reap_stale.sh protects the worktree it
         # runs from, and this test file lives in one.
         (cls.tmp / "elsewhere").mkdir()
         cls.protect = cls.tmp / "protect.txt"
-        cls.protect.write_text(str(cls.tmp / "lanewt") + "\n")
+        cls.protect.write_text("%s\n%s\n%s\n" % (cls.tmp / "lanewt",
+                                                 cls.tmp / "with#hash",
+                                                 cls.tmp / "lanewt "))
 
         def spawn(script, cwd=None):
             return subprocess.Popen(["bash", "-c", script], cwd=cwd or str(cls.tmp / "elsewhere"),
@@ -1670,6 +1716,11 @@ class ReapStaleTest(unittest.TestCase):
         cls.idle_parent = spawn(": agent_check.sh %s-idle; sleep 300 & wait" % mk)
         cls.protected = spawn(": agent_check.sh %s-prot; sleep 300 & wait" % mk,
                               cwd=str(cls.tmp / "lanewt"))
+        # the same shape, in a cwd whose path carries a '#' / a trailing blank
+        cls.hash_protected = spawn(": agent_check.sh %s-hash; sleep 300 & wait" % mk,
+                                   cwd=str(cls.tmp / "with#hash"))
+        cls.blank_protected = spawn(": agent_check.sh %s-blank; sleep 300 & wait" % mk,
+                                    cwd=str(cls.tmp / "lanewt "))
         # Self-matching waiter: its own `pgrep -f` sees its own argv.
         cls.blind = spawn("while pgrep -f %s-target >/dev/null; do sleep 100; done" % mk)
         # r39-rev-reaper B1: waiters whose target is ALIVE. Older than --age 30,
@@ -1679,7 +1730,8 @@ class ReapStaleTest(unittest.TestCase):
         cls.kill0 = spawn("while kill -0 %d 2>/dev/null; do sleep 100; done" % cls.live_target.pid)
         cls.until_missing = spawn("until test -f %s/never-%s; do sleep 100; done" % (cls.tmp, mk))
         cls.procs = [cls.busy_parent, cls.idle_parent, cls.protected, cls.blind,
-                     cls.live_target, cls.kill0, cls.until_missing]
+                     cls.live_target, cls.kill0, cls.until_missing,
+                     cls.hash_protected, cls.blank_protected]
         time.sleep(32)  # every candidate must be >= 30 s old
         cls.env = dict(os.environ, BEZEL_GATE_PIDFILE=str(cls.tmp / "no-gate.pid"))
 
@@ -1716,6 +1768,47 @@ class ReapStaleTest(unittest.TestCase):
         # cwd inside a --protect path: exempt
         self.assertIsNone(self.stale_line(r.stdout, self.protected.pid), r.stdout)
         self.assertIn("protected pid=%d " % self.protected.pid, r.stdout)
+
+    def test_a_hash_in_a_protected_path_is_exempt(self):
+        """THE REGRESSION (#10346): a `--protect` path carrying a '#' is not
+        shortened to a prefix that matches nothing.
+
+        The protect parser stripped everything from the FIRST '#', so the
+        entry for a cwd whose path carries a '#' became a prefix that matches
+        no cwd — and a process whose cwd is inside a protected path is
+        exempt from reaping ONLY if the protect entry names it.  The
+        exemption was therefore lost and the process was listed STALE, i.e.
+        reapable, with nothing on stderr.
+
+        A cwd's path is read VERBATIM from /proc/<pid>/cwd, so this is where
+        the truncation costs a PROCESS, not a tree.
+        """
+        r = self.reap("--age", "30", "--orphan-age", "30", "--no-exclude-working",
+                      "--protect", str(self.protect))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # control: an ordinary protected cwd is exempt
+        self.assertIsNone(self.stale_line(r.stdout, self.protected.pid), r.stdout)
+        self.assertIn("protected pid=%d " % self.protected.pid, r.stdout)
+        # the cwd's path carries a '#': the operator's path must be honoured
+        self.assertIsNone(self.stale_line(r.stdout, self.hash_protected.pid), r.stdout)
+        self.assertIn("protected pid=%d " % self.hash_protected.pid, r.stdout)
+
+    def test_a_blank_at_the_end_of_a_protected_path_is_exempt(self):
+        """The other half of the same truncation (#10346): the parser also
+        TRIMMED the blanks, so a protect path ending in a blank was
+        shortened — and a cwd whose path ends in a blank lost its exemption
+        and was listed STALE.
+
+        In gc_scratch.sh this shape is masked: the worktree loop's own read
+        of `git worktree list --porcelain` strips the trailing blank too, so
+        the tree is reported PRUNABLE and never deleted.  Here the cwd is
+        read from /proc, which keeps every byte.
+        """
+        r = self.reap("--age", "30", "--orphan-age", "30", "--no-exclude-working",
+                      "--protect", str(self.protect))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIsNone(self.stale_line(r.stdout, self.blank_protected.pid), r.stdout)
+        self.assertIn("protected pid=%d " % self.blank_protected.pid, r.stdout)
 
     def test_a_waiter_on_a_live_target_is_never_aged_stale(self):
         r = self.reap("--age", "30", "--orphan-age", "30", "--no-exclude-working")

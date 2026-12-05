@@ -60,9 +60,15 @@
 #                 keys (lane_setup.sh, #5010). Refused when any file under
 #                 build/ changed within the idle threshold, or when a live
 #                 process has its cwd in build/ or is running a binary from it.
-#   --protect FILE  extra PROTECTED worktrees, one path per line (`#` comments
-#                 and blank lines allowed). The coordinator passes its live
-#                 lanes' worktrees. A missing FILE is an error, not "nothing
+#   --protect FILE  extra PROTECTED worktrees, one path per line. A line whose
+#                 first non-blank byte is `#` is a comment, and a blank line
+#                 names nothing; any other line names a path, and BOTH
+#                 readings of it are protected — the legacy one (a `#` starts
+#                 a comment, blanks are trimmed) and the line verbatim — so a
+#                 path carrying a `#` or a trailing blank is protected
+#                 instead of silently shortened to a prefix that matches
+#                 nothing (fix #10346). The coordinator passes its live lanes'
+#                 worktrees. A missing FILE is an error, not "nothing
 #                 protected".
 #
 # PROTECTED — never touched, not even build/: the main checkout, the worktree
@@ -661,8 +667,29 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
   P_FILE=()
   if [ -n "$PROTECT_FILE" ]; then
     while IFS= read -r l || [ -n "$l" ]; do
-      l="${l%%#*}"; l="$(printf '%s' "$l" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-      [ -n "$l" ] && P_FILE+=("$(canon "$l")")
+      # fix #10346: a protected path must never be SHORTENED. Two readings of
+      # a line are protected, not one: the LEGACY reading (a '#' starts a
+      # comment, blanks are trimmed) — what every earlier revision protected —
+      # AND the line VERBATIM. The legacy reading alone truncates a path that
+      # carries a '#' or a trailing blank to a prefix that matches no worktree,
+      # so the tree the operator explicitly asked to spare is REAPED, with an
+      # empty stderr (MEASURED: a worktree named `with#hash` listed in the
+      # protect file was reaped by --apply, exit 0, stderr 0 bytes). The file
+      # cannot tell a '#' inside a path from a '#' that starts a comment, so
+      # BOTH readings are kept: the union cannot LOSE a protection (every
+      # legacy reading is still protected) and can only keep one tree more
+      # than the operator asked for — the safe direction.
+      #
+      # A line whose first non-blank byte is '#' still names NO path (its
+      # legacy reading is empty), so a protect path that STARTS with '#' is
+      # not honoured. Such a path is necessarily RELATIVE (an absolute path
+      # starts with '/'), and a relative protect path is resolved against the
+      # reaper's own CWD.
+      _pf_legacy="${l%%#*}"
+      _pf_legacy="$(printf '%s' "$_pf_legacy" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+      [ -n "$_pf_legacy" ] || continue
+      P_FILE+=("$(canon "$_pf_legacy")")
+      [ "$_pf_legacy" != "$l" ] && P_FILE+=("$(canon "$l")")
     done < "$PROTECT_FILE"
     echo "[gc] --protect $PROTECT_FILE: ${#P_FILE[@]} path(s)"
   fi
