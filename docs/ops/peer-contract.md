@@ -66,7 +66,10 @@ staging (*runbook, Dual-coordinator runs*).
    staying with a build until it ends, builds only through `agent_check.sh`, the commit trailer)
    live in those two files; check that your run's lane-common file still carries them.
 4. **Producer hands back.** Run `scripts/handback_check.sh <branch> --base <staging-branch>
-   --reported-sha <sha>`. A FAIL goes back to the producer, and the check is run again on its
+   --reported-sha <sha> --handback <the producer's handback file>` (the run's
+   `logs/<lane>.handback.md`). The `--handback` is what the `verdict-token` row
+   reads; without it that row SKIPs, and a row that never runs fixes nothing.
+   A FAIL goes back to the producer, and the check is run again on its
    next handback. Once it passes, the slot the producer frees goes to
    **that producer's reviewer first**, ahead of any new producer. The handback carries the lane's
    **ratchet sweep** result (`lane-contract.md` item 7a): a handback without the sweep's summary

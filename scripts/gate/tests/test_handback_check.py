@@ -4,7 +4,7 @@ import re
 import tempfile
 import unittest
 
-from orch_tools_support import WANT, Repo, git_env, run
+from orch_tools_support import SCRIPTS, WANT, Repo, git_env, run
 
 
 class HandbackCheckTest(unittest.TestCase):
@@ -225,8 +225,14 @@ class HandbackVerdictTokenTest(unittest.TestCase):
         self.assertIn("NO VERDICT", r.stdout)
 
     def test_a_declaration_behind_markdown_decoration_fails(self):
+        # "1) " is in this list on purpose: the ")" of an ordered list item
+        # is a markdown MARKER, not a closing bracket, so the fragment rule
+        # must not read it as one.  MEASURED: the first cut of the fragment
+        # rule ran on the RAW line, and that shape stopped FAILING -- a
+        # declaration that had always failed.
         for text in ("> VERDICT: ACCEPT\n", "- VERDICT: REJECT\n",
-                     "1. VERDICT: ACCEPT-HOLD\n", "**VERDICT: ACCEPT**\n",
+                     "1. VERDICT: ACCEPT-HOLD\n", "1) VERDICT: ACCEPT-HOLD\n",
+                     "**VERDICT: ACCEPT**\n",
                      "`VERDICT: ACCEPT`\n", "- `VERDICT: ACCEPT`.\n"):
             with self.subTest(text=text):
                 path = self.handback("# lane\n\n" + text)
@@ -234,7 +240,125 @@ class HandbackVerdictTokenTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, text)
                 self.assertTrue(self.row(r.stdout).startswith("FAIL"), text)
 
+    def test_the_asterisk_emphasis_family_fails(self):
+        # Bold and italic, in the asterisk flavour.  Each shape is its own
+        # record: the family's members are separate bypasses when one of them
+        # is missed.
+        for text in ("**VERDICT: ACCEPT**\n", "*VERDICT: ACCEPT*\n",
+                     "***VERDICT: ACCEPT***\n", "**VERDICT: REJECT**\n",
+                     "*VERDICT: ACCEPT-HOLD*\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, text)
+                self.assertTrue(self.row(r.stdout).startswith("FAIL"), text)
+
+    def test_the_underscore_emphasis_family_fails(self):
+        # Bold and italic, in the UNDERSCORE flavour.  This whole family
+        # BYPASSED the row before it was wired and narrowed: the leading "_"
+        # was never stripped and the trailing "_" tripped the boundary test,
+        # which counts "_" as a word character (rev-n45's note N2).  The
+        # row's own comment claimed the bold/italic marks were stripped, so
+        # the code and the comment are pinned together here.
+        for text in ("__VERDICT: ACCEPT__\n", "_VERDICT: ACCEPT_\n",
+                     "___VERDICT: ACCEPT___\n", "____VERDICT: ACCEPT____\n",
+                     "VERDICT: ACCEPT__\n", "_VERDICT: ACCEPT\n",
+                     "__VERDICT: ACCEPT\n", "__VERDICT: REJECT__\n",
+                     "_VERDICT: ACCEPT-W-NOTES_\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, text)
+                self.assertTrue(self.row(r.stdout).startswith("FAIL"), text)
+
+    def test_the_emphasis_family_is_not_a_bypass(self):
+        # The bypass is measured over a MATRIX, not one shape: every
+        # emphasis wrapper around a declaration must FAIL, and the token's
+        # own boundary must still hold ("ACCEPTEDISH" is not "ACCEPT").
+        for text in ("__VERDICT: ACCEPT__\n", "_VERDICT: ACCEPT_\n",
+                     "___VERDICT: ACCEPT___\n", "**VERDICT: ACCEPT**\n",
+                     "*VERDICT: ACCEPT*\n", "***VERDICT: ACCEPT***\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, text)
+                self.assertIn("DECLARES a review verdict", r.stdout)
+
     # -- the false positives that must NOT fire --------------------------
+
+    def test_a_block_quoted_quotation_of_the_contract_passes(self):
+        # A lane that is EDITING docs/ops/review-contract.md quotes its
+        # verdict bullet verbatim, and a block quote is someone else's text:
+        # the row must not read it as the producer's own verdict.  MEASURED:
+        # two of this run's producer handbacks (r44-n27, r44-n40) did exactly
+        # this (rev-n45's note N3).
+        path = self.handback(
+            "# lane\n\n"
+            "and, in `## Verdict`, a fifth verdict:\n\n"
+            "> - **NO VERDICT**: the review could not be completed - a required "
+            "check could not be run (check 12's ratchet sweep, with no compiler; "
+            "the reason is in the report).\n")
+        r = self.check("--handback", path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.row(r.stdout).startswith("PASS"), r.stdout)
+
+    def test_a_block_quote_that_is_only_a_verdict_fails(self):
+        # The narrow boundary of the block-quote rule: a quote that IS the
+        # verdict and nothing else still DECLARES it.  Without this row the
+        # narrowing would be a bypass of its own.  The gloss may nest one
+        # level of parentheses: the first cut of the quote test used a
+        # non-nesting gloss, and that shape stopped FAILING.
+        for text in ("> VERDICT: ACCEPT\n", "> `VERDICT: ACCEPT`\n",
+                     "> - VERDICT: REJECT\n",
+                     "> VERDICT: ACCEPT (see the contract (v0.131))\n",
+                     "> VERDICT: ACCEPT (a partial fix).\n",
+                     "> NO VERDICT.\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, text)
+                self.assertTrue(self.row(r.stdout).startswith("FAIL"), text)
+
+    def test_a_mention_that_wraps_onto_a_line_start_passes(self):
+        # Prose that merely MENTIONS a verdict and wraps so that the token
+        # lands at the start of a line is still a mention: the line closes
+        # the parenthesis the PREVIOUS line opened, so it is a fragment of
+        # that sentence, not a declaration.  MEASURED: one of this run's
+        # producer handbacks (r44-m79) read exactly this way.
+        path = self.handback(
+            "# lane\n\n"
+            "The non-author review (`/var/tmp/bezel-scratch/reviews/rev-m79.md`,\n"
+            "VERDICT: REJECT) found an **over-rejection**: the first attempt of "
+            "this commit\n"
+            "answered \"no\" whenever the guarantee walk met a declaration.\n")
+        r = self.check("--handback", path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.row(r.stdout).startswith("PASS"), r.stdout)
+
+    def test_a_line_that_closes_an_unopened_bracket_passes(self):
+        # The FRAGMENT rule, stated on its own: a line that closes a bracket
+        # it did not open continues an earlier line's bracketed span.
+        path = self.handback(
+            "# lane\n\n"
+            "The review (see the report,\n"
+            "VERDICT: ACCEPT) concluded that the fix is sound.\n")
+        r = self.check("--handback", path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.row(r.stdout).startswith("PASS"), r.stdout)
+
+    def test_a_parenthetical_gloss_may_span_lines(self):
+        # The other side of the fragment rule: an extra OPENER is not a
+        # fragment.  A producer that pastes its own check output writes a
+        # parenthetical gloss that runs over the line break, and that must
+        # still FAIL.
+        path = self.handback(
+            "# lane\n\n"
+            "  **VERDICT: PASS** (every row PASS: branch, reported-sha, base, "
+            "commits, trailers,\n"
+            "author, files, scripts, needles, named-tests, reverts.\n")
+        r = self.check("--handback", path)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(self.row(r.stdout).startswith("FAIL"), r.stdout)
 
     def test_prose_that_mentions_a_verdict_passes(self):
         # A handback that QUOTES the token list is a mention, not a
@@ -274,6 +398,45 @@ class HandbackVerdictTokenTest(unittest.TestCase):
         row = self.row(r.stdout)
         self.assertTrue(row.startswith("WARN"), row)
         self.assertIn("not there", row)
+
+
+class HandbackVerdictTokenWiringTest(unittest.TestCase):
+    """The `verdict-token` row is only as good as its INVOCATION.
+
+    rev-n45's note N1: no documented call site passed `--handback`, and none
+    of the run's 49 recorded `handback_check.sh` command lines passed it
+    either -- so on the documented command the row printed SKIP and caught
+    none of the three R44 producer handbacks that ended with a verdict line.
+    A row that never runs fixes nothing, so these rows pin the DOCUMENTED
+    invocation: without `--handback` the row SKIPs (pinned by
+    `test_no_handback_given_skips_the_row`), and with it the row runs.
+
+    The docs are checked as CODE SPANS, because a markdown code span may
+    wrap over a line break -- the peer contract's invocation does.
+    """
+
+    DOCS = (
+        "docs/ops/coordinator-runbook.md",
+        "docs/ops/peer-contract.md",
+        "docs/ops/triggers.md",
+    )
+
+    def test_every_documented_invocation_passes_the_handback(self):
+        for doc in self.DOCS:
+            with self.subTest(doc=doc):
+                text = (SCRIPTS.parent / doc).read_text()
+                spans = [s for s in re.findall(r"`([^`]*)`", text, re.S)
+                         if "scripts/handback_check.sh" in s]
+                self.assertTrue(spans, "%s documents no handback_check.sh command" % doc)
+                for span in spans:
+                    self.assertIn("--handback", span,
+                                  "%s: the documented invocation omits --handback: %s"
+                                  % (doc, span))
+
+    def test_the_scripts_own_usage_names_the_handback(self):
+        text = (SCRIPTS / "handback_check.sh").read_text()
+        self.assertIn("[--handback PATH]", text)
+        self.assertIn("--handback", text)
 
 
 if __name__ == "__main__":

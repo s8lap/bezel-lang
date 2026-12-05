@@ -23,9 +23,14 @@
 # --handback names the PRODUCER's handback file (the coordinator's
 # logs/<lane>.handback.md); it defaults to $BEZEL_HANDBACK when that is set.
 # The `verdict-token` row reads that ONE file and fails it when it renders a
-# review verdict. A REVIEW report is not a producer handback -- a review
-# report is REQUIRED to end in a verdict line -- so the row warns and does
-# not judge a path that is not named like a producer handback.
+# review verdict.  WITHOUT it the row SKIPs, so the DOCUMENTED invocation
+# PASSES it: the runbook's "A lane hands back" row, the peer contract's step
+# 4 and docs/ops/triggers.md all name --handback, and a row that never runs
+# fixes nothing (rev-n45's note N1: on the invocation as it was documented,
+# the row printed SKIP and caught none of the three R44 handbacks that ended
+# with a verdict line).  A REVIEW report is not a producer handback -- a
+# review report is REQUIRED to end in a verdict line -- so the row warns and
+# does not judge a path that is not named like a producer handback.
 #
 # One PASS / WARN / FAIL / SKIP row per check, then `VERDICT:`.
 # Exit 0 when nothing FAILed (WARNs are for the reviewer to read), 1 on a FAIL,
@@ -61,7 +66,7 @@ while [ $# -gt 0 ]; do
         --author) AUTHOR="$2" ;; --handback) HANDBACK="$2" ;; --repo) REPO="$2" ;;
       esac
       shift 2 ;;
-    -h|--help) sed -n '13,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '13,33p' "$0"; exit 0 ;;
     -*) echo "handback_check: unknown flag '$1'" >&2; exit 64 ;;
     *) [ -z "$BRANCH" ] || { echo "handback_check: one branch only" >&2; exit 64; }
        BRANCH="$1"; shift ;;
@@ -296,11 +301,35 @@ _BOUND = re.compile(r"[A-Za-z0-9_-]")
 # The decoration a declaration may carry: leading whitespace, block-quote
 # markers, list markers, bold/italic marks.  Inline code is NOT stripped:
 # a backticked token is a MENTION, not the line's own content.
+#
+# The emphasis marks come in BOTH flavours: "**" (bold), "__" (bold), "*"
+# (italic) and "_" (italic).  A single "_" belongs here: "_VERDICT: ACCEPT_"
+# is an italic declaration, and without it the whole family slipped past the
+# row (rev-n45's note N2 -- the leading "_" was never stripped, and the
+# trailing "_" tripped _BOUND, which counts "_" as a word character).
 _DECOR = re.compile(r"^(?:[ \t]+|>[ \t]*|[-*+][ \t]+|[0-9]+[.)][ \t]+"
-                    r"|\*\*|__|\*)+")
+                    r"|\*\*|__|\*|_)+")
+# The CLOSING emphasis marks: the same set, at the END of the line.  They
+# are decoration too, so they are stripped before the boundary test below --
+# otherwise "**VERDICT: ACCEPT**" would be read as the token "ACCEPT" followed
+# by a run of emphasis marks that _BOUND happens to match.
+_TRAIL = re.compile(r"[*_]+$")
 # A line that is nothing but ONE inline-code span (exactly two backticks),
 # possibly followed by sentence punctuation.
 _CODE_SPAN = re.compile(r"^`(.*)`[ \t]*[.,;:!?]*$", re.S)
+# The verdict ALONE on a line: the token, an optional parenthetical gloss and
+# optional sentence punctuation, and nothing else.  A block quote declares a
+# verdict only when its content is exactly this (see declares()).
+#
+# The gloss may nest ONE level of parentheses: "> VERDICT: ACCEPT (see the
+# contract (v0.131))" is still a quote that IS the verdict, and a gloss that
+# cannot nest would silently stop declaring it (MEASURED: the first cut of
+# _ONLY used a non-nesting gloss and that shape stopped FAILING).
+_GLOSS = r"(?:\((?:[^()]|\([^()]*\))*\))?"
+_ONLY = re.compile(r"^(?:VERDICT:[ \t]*(?:%s)|NO VERDICT)[ \t]*%s[ \t]*[.,;:!?]*$"
+                   % ("|".join(re.escape(t) for t in TOKENS), _GLOSS))
+# The bracket pairs whose balance tells a FRAGMENT from a declaration.
+_BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
 
 
 def strip_decoration(line):
@@ -311,8 +340,44 @@ def strip_decoration(line):
     return line
 
 
-def declares(text):
-    """True when `text` DECLARES a verdict (as opposed to mentioning one)."""
+def is_fragment(text):
+    """True when the line's CONTENT closes a bracket it did not open.
+
+    Such a line continues a bracketed span that began on an EARLIER line, so
+    a token at its start sits inside that span: the line is prose that
+    mentions the token, not a declaration of it.  MEASURED on this run's
+    real handbacks: the honest-prose line "VERDICT: REJECT) found an
+    **over-rejection**: ..." closes the parenthesis its PREVIOUS line opened.
+    An extra OPENER is not a fragment: a parenthetical gloss may span lines.
+
+    The test runs on the DECORATION-STRIPPED text, so a markdown marker that
+    happens to be a bracket -- the ")" of an ordered list item, "1) " -- is
+    not mistaken for an unclosed bracket.
+    """
+    for opener, closer in _BRACKETS:
+        if text.count(closer) > text.count(opener):
+            return True
+    return False
+
+
+def declares(raw):
+    """True when the line `raw` DECLARES a verdict (as opposed to mentioning one)."""
+    text = strip_decoration(raw)
+    if is_fragment(text):
+        return False
+    if raw.lstrip().startswith(">"):
+        # A BLOCK QUOTE is someone else's text: it declares a verdict only
+        # when the quote IS the verdict and nothing else.  A quoted line that
+        # carries more -- "> **NO VERDICT**: the review could not be
+        # completed ..." -- is a quotation of a text that MENTIONS a verdict.
+        # MEASURED: two of this run's producer handbacks (both lanes editing
+        # docs/ops/review-contract.md) quote the contract's own verdict
+        # bullet that way, and a check that flags honest prose gets disabled.
+        body = _TRAIL.sub("", text.rstrip())
+        if _ONLY.match(body):
+            return True
+        span = _CODE_SPAN.match(body)
+        return span is not None and _ONLY.match(span.group(1)) is not None
     match = _DECL.match(text)
     if match is None:
         # The line may be ONE inline-code span whose CONTENT declares a
@@ -328,7 +393,7 @@ def declares(text):
         match = _DECL.match(text)
         if match is None:
             return False
-    rest = text[match.end():]
+    rest = _TRAIL.sub("", text[match.end():])
     return not (rest and _BOUND.match(rest))
 
 
@@ -342,7 +407,7 @@ except OSError as exc:
 hits = []
 for number, raw in enumerate(lines, 1):
     text = raw.rstrip("\r\n")
-    if declares(strip_decoration(text)):
+    if declares(text):
         hits.append("%d: %s" % (number, text.strip()[:100]))
 if hits:
     sys.stdout.write("\n".join(hits) + "\n")
@@ -366,18 +431,40 @@ check_verdict_token() {
   #
   # WHAT COUNTS. Only a line that DECLARES a verdict: after the leading
   # whitespace, the markdown block-quote and list markers and any bold or
-  # italic marks are stripped, the line must BEGIN with "VERDICT:" (or with
-  # the bare "NO VERDICT"); or the line must be ONE inline-code span whose
-  # content declares one ("`VERDICT: ACCEPT`" alone).  Prose that MENTIONS a
-  # verdict -- mid-line, or inside a code span that carries other text -- is
-  # not a declaration and does not fire: a check that flags honest prose gets
+  # italic marks -- BOTH flavours, "**" and "__" as well as "*" and "_" --
+  # are stripped from the front, and the closing emphasis marks are stripped
+  # from the back, so the line must BEGIN with "VERDICT:" (or with the bare
+  # "NO VERDICT"); or the line must be ONE inline-code span whose content
+  # declares one ("`VERDICT: ACCEPT`" alone).  Prose that MENTIONS a verdict
+  # -- mid-line, or inside a code span that carries other text -- is not a
+  # declaration and does not fire: a check that flags honest prose gets
   # disabled, which is worse than the gap (the standing lesson from the
   # drift-pin broadening).
+  #
+  # TWO NARROWINGS, each measured on this run's real handbacks (rev-n45's
+  # note N3: of the run's 340 producer handbacks, 11 would FAIL this row and
+  # 3 of them for honest prose):
+  #
+  #   * a BLOCK-QUOTED line is a quotation -- someone else's text -- and
+  #     declares a verdict only when the quote IS the verdict and nothing
+  #     else.  "> VERDICT: ACCEPT" declares; "> **NO VERDICT**: the review
+  #     could not be completed ..." does not, and two lanes that were
+  #     EDITING docs/ops/review-contract.md quoted its own verdict bullet
+  #     that way.
+  #   * a line that closes a bracket it did not open is a FRAGMENT of an
+  #     earlier line, so a token at its start sits inside a bracketed span
+  #     that began earlier: prose, not a declaration.  An extra OPENER is
+  #     not a fragment -- a parenthetical gloss may span lines.
+  #
+  # Both narrowings keep every DECLARING shape failing, including every
+  # emphasis variant of one.
   #
   # WHICH FILE.  Exactly the one --handback names (or $BEZEL_HANDBACK).  A
   # REVIEW report is REQUIRED to end in a verdict line, so the row refuses to
   # judge a path that is not named like a producer handback
-  # (<lane>.handback.md): it warns, and says so.
+  # (<lane>.handback.md): it warns, and says so.  The DOCUMENTED invocation
+  # passes --handback (the runbook's "A lane hands back" row, the peer
+  # contract's step 4 and docs/ops/triggers.md), so the row is not inert.
   local path="$HANDBACK" hits="" rc=0 base
   if [ -z "$path" ]; then
     row SKIP verdict-token "no --handback given (BEZEL_HANDBACK unset) - the producer handback's verdict token is not checked"

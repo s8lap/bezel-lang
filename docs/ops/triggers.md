@@ -35,8 +35,10 @@ you mid-run and was not reachable from here, add a line.
 - A fail-without, pass-with or flake run → `--no-results-cache` (lane contract 3a).
 
 ## Before you pick
-- `scripts/handback_check.sh <branch> --base <staging>`; verify the REF, not the SHA you
-  were handed. Pick only with `scripts/pick_stage.sh`, in authored order (the ancestor
+- `scripts/handback_check.sh <branch> --base <staging> --handback <the producer's handback file>`;
+  verify the REF, not the SHA you
+  were handed. The `--handback` is what the `verdict-token` row reads — without it the row SKIPs,
+  and a row that never runs fixes nothing. Pick only with `scripts/pick_stage.sh`, in authored order (the ancestor
   first). Every staging commit needs a pick note.
 - An accepted review → queue its probes for a harvest lane in the same turn.
 
