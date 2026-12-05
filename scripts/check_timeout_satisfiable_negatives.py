@@ -98,6 +98,18 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import check_ambiguous_ran_false as car  # noqa: E402
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'scripts' / 'timeout_satisfiable_negatives.baseline'
@@ -589,7 +601,7 @@ def main():
         if not check(ROOT, stale=False)[0]:
             sys.stderr.write(
                 'check_timeout_satisfiable_negatives --update REFUSES to '
-                'raise the count:\n')
+                'raise the count:' + _ratchet_suffix(ROOT) + '\n')
             for m in check(ROOT, stale=False)[1]:
                 sys.stderr.write('  ' + m + '\n')
             sys.stderr.write(
@@ -610,10 +622,11 @@ def main():
     if good:
         total, _ = measure(ROOT)
         print('check_timeout_satisfiable_negatives: OK '
-              '(bare_location_rows=%d)' % total)
+              '(bare_location_rows=%d)' % total + _ratchet_suffix(ROOT))
         return 0
-    for m in msgs:
-        sys.stderr.write('check_timeout_satisfiable_negatives: ' + m + '\n')
+    for _i, m in enumerate(msgs):
+        sys.stderr.write('check_timeout_satisfiable_negatives: ' + m
+                         + (_ratchet_suffix(ROOT) if _i == 0 else '') + '\n')
     sys.stderr.write(
         "See issue #3732: a row pinning a compile-time rejection with only "
         "a hand-rolled `.line > 0 && .column > 0` check can be satisfied by "

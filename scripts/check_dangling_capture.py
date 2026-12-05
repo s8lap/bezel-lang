@@ -113,6 +113,18 @@ import shutil
 import subprocess
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = pathlib.Path(__file__).with_name('dangling_capture.baseline')
 COMPILE_DB = ROOT / 'build' / 'compile_commands.json'
@@ -448,7 +460,7 @@ def main():
 
     locations, err = sweep(verbose=args.list)
     if err:
-        print(f'dangling_capture: {err}', file=sys.stderr)
+        print(f'dangling_capture: {err}' + _ratchet_suffix(ROOT), file=sys.stderr)
         return 2
     n = len(locations)
 
@@ -464,12 +476,13 @@ def main():
     if args.strict:
         if not BASELINE.exists():
             print('dangling_capture: no baseline '
-                  f'({BASELINE.name}); refusing to report green', file=sys.stderr)
+                  f'({BASELINE.name}); refusing to report green'
+                  + _ratchet_suffix(ROOT), file=sys.stderr)
             return 2
         base = int(BASELINE.read_text(encoding='utf-8').split()[0])
         if n != base:
-            print(f'dangling_capture: {n} dangling_captures, baseline {base}',
-                  file=sys.stderr)
+            print(f'dangling_capture: {n} dangling_captures, baseline {base}'
+                  + _ratchet_suffix(ROOT), file=sys.stderr)
             for loc in locations:
                 print(f'  {loc}', file=sys.stderr)
             if n < base:
@@ -477,11 +490,12 @@ def main():
                       'with --update)', file=sys.stderr)
             return 1
         print(f'dangling_capture: {n} dangling_captures (baseline {base}) '
-              '— no view into a temporary survives its full-expression')
+              '— no view into a temporary survives its full-expression'
+              + _ratchet_suffix(ROOT))
         return 0
 
     print(f'dangling_capture: {n} dangling_captures '
-          f'(baseline file {BASELINE.name})')
+          f'(baseline file {BASELINE.name})' + _ratchet_suffix(ROOT))
     return 0
 
 

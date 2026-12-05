@@ -84,6 +84,18 @@ import pathlib
 import re
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 # Import `_balanced_paren` from the sibling ratchet script. Direct sys.path
 # insertion is the simplest approach that does not require restructuring
 # scripts/ into a package (spec §5 open question Q7: "Whether that wants a
@@ -933,7 +945,7 @@ def main():
            + debt_bad)
     if bad:
         print('UNINSTRUMENTED-EMIT RUNNERS: %d violation(s) (#3917)'
-              % len(bad))
+              % len(bad) + _ratchet_suffix(ROOT))
         for v in bad:
             print('  ' + v)
         print('\nA test that calls bezel::codegen::emitObjectFile(*) with '
@@ -948,7 +960,7 @@ def main():
     print('check_uninstrumented_emit_runners: clean - %d bypassing call(s) '
           'in %d file(s) (baseline %d), %d overpromising row(s) in %d file(s)'
           % (sum(cur_b.values()), len(cur_b), sum(base_b.values()),
-             sum(cur_o.values()), len(cur_o)))
+             sum(cur_o.values()), len(cur_o)) + _ratchet_suffix(ROOT))
     return 0
 
 

@@ -81,6 +81,18 @@ import subprocess
 import sys
 import tempfile
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIT_CFG = os.path.join(REPO, "tests", "lit", "lit.cfg.py")
 GITIGNORE = os.path.join(REPO, ".gitignore")
@@ -266,23 +278,26 @@ def main(argv):
             return rc
 
     if not os.path.exists(GITIGNORE):
-        print(f"check_lit_sources_not_ignored: no {GITIGNORE}", file=sys.stderr)
+        print(f"check_lit_sources_not_ignored: no {GITIGNORE}"
+              + _ratchet_suffix(REPO), file=sys.stderr)
         return 1
 
     suffixes = lit_source_suffixes()
     found = violations(REPO, suffixes)
     if found:
-        print(f"check_lit_sources_not_ignored: {len(found)} violation(s)")
+        print(f"check_lit_sources_not_ignored: {len(found)} violation(s)"
+              + _ratchet_suffix(REPO))
         for kind, path, why in found:
             print(f"  {kind}  {path}\n      {why}")
         if strict:
             print("check_lit_sources_not_ignored: FAIL (.gitignore must suppress lit's "
-                  "real artifacts WITHOUT swallowing a new lit source - see #6523)")
+                  "real artifacts WITHOUT swallowing a new lit source - see #6523)"
+                  + _ratchet_suffix(REPO))
         return 1
 
     print(f"check_lit_sources_not_ignored: PASS - {len(source_probes(suffixes))} lit "
           f"source path(s) addable, {len(artifact_probes(suffixes))} artifact "
-          f"shape(s) suppressed.")
+          f"shape(s) suppressed." + _ratchet_suffix(REPO))
     return 0
 
 

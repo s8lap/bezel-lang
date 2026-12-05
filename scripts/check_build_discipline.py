@@ -41,6 +41,18 @@ import subprocess
 import sys
 import tempfile
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'scripts' / 'build_discipline.baseline'
 BRIEF_GLOB = '/var/tmp/bezel-scratch/*/lane-brief*.md'
@@ -395,11 +407,12 @@ def main():
     if ok:
         print('check_build_discipline: OK '
               '(%d banked commit, %d banked brief violations)'
-              % (len(banked_c), len(banked_b)))
+              % (len(banked_c), len(banked_b)) + _ratchet_suffix(ROOT))
         return 0
 
-    for line in format_results(new_c, new_b, banked_c, banked_b):
-        sys.stderr.write('check_build_discipline: %s\n' % line)
+    for _i, line in enumerate(format_results(new_c, new_b, banked_c, banked_b)):
+        sys.stderr.write('check_build_discipline: ' + line
+                         + (_ratchet_suffix(ROOT) if _i == 0 else '') + '\n')
     sys.stderr.write(
         'Bare cmake --build -j$(nproc) bypasses the jobserver and the\n'
         'dev_heavy slice CPU/mem cap, risking mid-link OOM kills that waste\n'

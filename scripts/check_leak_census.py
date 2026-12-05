@@ -59,6 +59,18 @@ import pathlib
 import re
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "scripts" / "leak_census.baseline"
 
@@ -283,14 +295,14 @@ def main():
             rc = 1
         if gone:
             print("FAIL: %d banked row(s) no longer leak (STALE HEADROOM):"
-                  % len(gone))
+                  % len(gone) + _ratchet_suffix(ROOT))
             for n in gone:
                 print("  - %s" % n)
             print("Bank the win with --update.")
             rc = 1
         if rc == 0:
             print("check_leak_census.py: OK (%d observed, %d banked, %d rows ran)"
-                  % (len(observed), len(base), len(ran)))
+                  % (len(observed), len(base), len(ran)) + _ratchet_suffix(ROOT))
         return rc
 
     return 0

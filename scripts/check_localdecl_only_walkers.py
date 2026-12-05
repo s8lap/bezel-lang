@@ -125,6 +125,18 @@ Usage:  scripts/check_localdecl_only_walkers.py [--strict] [--self-test]
 """
 import argparse, pathlib, re, sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'scripts' / 'localdecl_only_walkers.baseline'
 GRANDFATHER = ROOT / 'scripts' / 'localdecl_only_walkers.grandfather'
@@ -940,7 +952,8 @@ def main():
 
     bad = compare(cur, base) + debt_bad
     if bad:
-        print('LOCALDECL-ONLY WALKER FAMILY: %d violation(s) (#3591)' % len(bad))
+        print('LOCALDECL-ONLY WALKER FAMILY: %d violation(s) (#3591)' % len(bad)
+              + _ratchet_suffix(ROOT))
         for v in bad:
             print('  ' + v)
         print('\nA new dynamic_cast<[const] ast::LocalDecl*> site with no sibling')
@@ -956,7 +969,8 @@ def main():
     bare_total, covered_total = sum(cur.values()), sum(1 for _, _, b, _ in sites if not b)
     print('check_localdecl_only_walkers: clean - %d bare site(s) in %d file(s) '
           '(baseline %d), %d covered site(s)'
-          % (bare_total, len(cur), sum(base.values()), covered_total))
+          % (bare_total, len(cur), sum(base.values()), covered_total)
+          + _ratchet_suffix(ROOT))
     return 0
 
 
@@ -964,5 +978,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except BaselineConflict as e:
-        print('LOCALDECL-ONLY WALKER FAMILY: %s' % e)
+        print('LOCALDECL-ONLY WALKER FAMILY: %s' % e + _ratchet_suffix(ROOT))
         sys.exit(1)

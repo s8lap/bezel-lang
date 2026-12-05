@@ -45,6 +45,18 @@ import os
 import re
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 SPEC = 'docs/Bezel_Language_Spec.md'
 # The kernel subsection.  Two ways to find it: by its number, and by its
 # title.  Either suffices; the number is tried first because it is the
@@ -300,13 +312,14 @@ if __name__ == '__main__':
         bad = scan()
     except KernelNotFound as exc:
         print('check_k_citations: %s -- refusing to report (fail closed)'
-              % exc)
+              % exc + _ratchet_suffix(os.getcwd()))
         sys.exit(2)
     if bad:
-        print('check_k_citations: %d dangling K-citation(s):' % len(bad))
+        print('check_k_citations: %d dangling K-citation(s):' % len(bad)
+              + _ratchet_suffix(os.getcwd()))
         print('\n'.join(bad[:40]))
         if len(bad) > 40:
             print('  ... and %d more' % (len(bad) - 40))
         sys.exit(1)
     print('check_k_citations: clean (every K-citation in src/ and tests/ '
-          'names a row the ownership kernel defines)')
+          'names a row the ownership kernel defines)' + _ratchet_suffix(os.getcwd()))

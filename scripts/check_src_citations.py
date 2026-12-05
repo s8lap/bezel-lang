@@ -34,6 +34,18 @@ fast gate phase, not the compile path.
 """
 import glob, io, os, re, sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 DOCS = (['docs/Bezel_Language_Spec.md', 'docs/Bezel_Standard_Library.md',
          'docs/Bezel_Design_Rationale.md'] + sorted(glob.glob('docs/Bezel_Guide_*.md')))
 HEADING = re.compile(r'^#{2,4}\s+([A-Za-z]?\.?\d+(?:\.\d+)*)\.?\s', re.M)
@@ -307,10 +319,11 @@ if __name__ == '__main__':
     if '--self-test' in sys.argv: selftest(); sys.exit(0)
     bad = scan()
     if bad:
-        print(f"check_src_citations: {len(bad)} unresolvable §-citation(s), misattributed clause(s), or fabricated version(s):")
+        print(f"check_src_citations: {len(bad)} unresolvable §-citation(s), misattributed clause(s), or fabricated version(s):"
+              + _ratchet_suffix(os.getcwd()))
         print("\n".join(bad[:40]))
         if len(bad) > 40: print(f"  ... and {len(bad)-40} more")
         sys.exit(1)
     print("check_src_citations: clean (every §-citation in src/ resolves, "
           "every clause citation is within the section's numbered items, "
-          "and no version cites a future spec revision)")
+          "and no version cites a future spec revision)" + _ratchet_suffix(os.getcwd()))

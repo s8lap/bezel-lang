@@ -119,7 +119,20 @@ Usage:  scripts/check_vacuous_tests.py [--paths tests] [--strict] [--show-benign
         --self-test runs the built-in known-positive/known-negative fixtures and
         exits non-zero if the detector does not classify them correctly.
 """
+import os
 import argparse, pathlib, re, sys, tempfile
+
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
 
 # A result binding from a harness call that only fills diagnostics on a reject.
 BIND = re.compile(r'\b(?:auto|JitResult|AotResult|bezel::test::JitResult)\s+(\w+)\s*=\s*'
@@ -723,7 +736,8 @@ def main():
         print(f'check_vacuous_tests: {len(class_c)} CLASS C candidate(s) - an '
               f'absence oracle over a diagnostic of a KIND with no witness '
               f'that the phase under test ran (#6524)'
-              + (''.join(f'; {v} {k}' for k, v in sorted(by_shape.items()))))
+              + (''.join(f'; {v} {k}' for k, v in sorted(by_shape.items())))
+              + _ratchet_suffix(os.getcwd()))
         if a.show_class_c:
             for path, tname, shape, arg, why in class_c:
                 print(f'  {path}\n      {tname}  [{shape} harness]')
@@ -734,7 +748,8 @@ def main():
         print('check_vacuous_tests: clean - no assert-absence-of-a-NON-ERROR-'
               'diagnostic-on-a-running-program cases found'
               + (f' ({len(benign)} benign class-A redundancies not reported)'
-                 if benign and not a.show_benign else ''))
+                 if benign and not a.show_benign else '')
+              + _ratchet_suffix(os.getcwd()))
         if class_c and a.class_c_strict:
             print('Remedy: give the row a WITNESS - an assertion that a '
                   'diagnostic IS present, or that the program produced no '
@@ -744,7 +759,7 @@ def main():
         return 0
 
     print(f'check_vacuous_tests: {len(bad)} VACUOUS assertion(s) - these cannot '
-          f'fail (see #3138)\n')
+          f'fail (see #3138)' + _ratchet_suffix(os.getcwd()) + '\n')
     for path, tname, var, arg, why in bad:
         print(f'  {path}\n      {tname}')
         print(f'      asserts {var}.ran is TRUE, then EXPECT_FALSE({arg})')

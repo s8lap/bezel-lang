@@ -79,6 +79,18 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import check_ambiguous_ran_false as car  # noqa: E402
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'scripts' / 'toolchain_skip_surface.baseline'
@@ -1217,7 +1229,8 @@ def main():
             good, msgs = check(ROOT, stale=False)
             if not good:
                 sys.stderr.write(
-                    'check_toolchain_skip_surface --update REFUSES:\n')
+                    'check_toolchain_skip_surface --update REFUSES:'
+                    + _ratchet_suffix(ROOT) + '\n')
                 for m in msgs:
                     sys.stderr.write('  ' + m + '\n')
                 sys.stderr.write(
@@ -1242,10 +1255,11 @@ def main():
         chk_m, sup_m, abs_m, _ = measure(ROOT)
         print('check_toolchain_skip_surface: OK '
               '(absorbing_sites=%d checked_calls=%d support_calls=%d)'
-              % (abs_m, chk_m, sup_m))
+              % (abs_m, chk_m, sup_m) + _ratchet_suffix(ROOT))
         return 0
-    for m in msgs:
-        sys.stderr.write('check_toolchain_skip_surface: ' + m + '\n')
+    for _i, m in enumerate(msgs):
+        sys.stderr.write('check_toolchain_skip_surface: ' + m
+                         + (_ratchet_suffix(ROOT) if _i == 0 else '') + '\n')
     sys.stderr.write(
         'The runAotChecked toolchain-SKIP surface (#3733) has GROWN, or '
         'the baseline is stale (an unbanked drop). A box without clang '

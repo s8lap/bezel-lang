@@ -49,9 +49,27 @@ for s in "${CHECKS[@]}"; do
 done
 
 echo "----"
+# #10334: the summary line NAMES THE TREE AND THE SWEEP that measured it, so a
+# number quoted from the wrong checkout cannot be mistaken for a number about
+# the tree the reader meant (the stale main checkout is a self-consistent
+# measurement: its checkers and its baselines are the same old pair).  This is
+# an APPEND: scripts/handback_check.sh greps '^ratchet_sweep: ' and
+# scripts/pregate.sh takes `tail -1` of this log, so the line keeps its first
+# token and stays the last line.  The per-check rows above are deliberately NOT
+# touched: handback_check.sh matches them END-ANCHORED
+# ('^[A-Za-z0-9_.-]+[[:space:]]+FAIL$'), so appending there would break it.
+# No verdict, count or exit code changes here.
+#
+# $REPO is passed explicitly: this sweep `cd`s into it and runs every checker
+# there, so it is the tree that was measured.  (scripts/gate/tests/
+# test_handback_check_ratchet_row.py copies this script into a synthetic tree
+# with NO ratchet_identity.py, so the identity is allowed to be absent and the
+# fallback SAYS so rather than dropping it.)
+RATCHET_IDENT="$(python3 scripts/ratchet_identity.py "$REPO" scripts/ratchet_sweep.sh 2>/dev/null || true)"
+[ -n "$RATCHET_IDENT" ] || RATCHET_IDENT=' [tree=unknown checker=unknown dirty=unknown]'
 if [ "$red" -eq 0 ]; then
-  echo "ratchet_sweep: ${#CHECKS[@]}/${#CHECKS[@]} PASS"
+  echo "ratchet_sweep: ${#CHECKS[@]}/${#CHECKS[@]} PASS$RATCHET_IDENT"
 else
-  echo "ratchet_sweep: $red of ${#CHECKS[@]} RED — do NOT launch a gate"
+  echo "ratchet_sweep: $red of ${#CHECKS[@]} RED — do NOT launch a gate$RATCHET_IDENT"
 fi
 exit $(( red == 0 ? 0 : 1 ))

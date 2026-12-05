@@ -84,6 +84,18 @@ import pathlib
 import re
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TESTS_MODULE_DIR = 'tests/module'
 
@@ -290,12 +302,14 @@ def main():
 
     if good:
         print('check_seam_accessor_conformance: OK (%d accessor(s), all '
-              'tests/module/-covered)\n%s'
-              % (len(summary), format_summary(summary)))
+              'tests/module/-covered)' % len(summary)
+              + _ratchet_suffix(ROOT)
+              + '\n%s' % format_summary(summary))
         return 0
 
     print('check_seam_accessor_conformance: %d of %d accessor(s) have no '
-          'cross-module conformance coverage (#4539)\n' % (len(msgs), len(summary)))
+          'cross-module conformance coverage (#4539)'
+          % (len(msgs), len(summary)) + _ratchet_suffix(ROOT) + '\n')
     for m in msgs:
         print('  ' + m)
     print('\nRegister a NEW both-sources accessor in ACCESSORS (this file) '

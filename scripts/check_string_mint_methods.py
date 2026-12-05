@@ -33,6 +33,18 @@ import os
 import re
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 STDLIB = os.path.join(REPO, "docs", "Bezel_Standard_Library.md")
@@ -188,12 +200,13 @@ def main():
                        "does not declare): %s" % ", ".join(extra))
         out.append("  §9.6 mints: %s" % ", ".join(sorted(stdlib_mints)))
         out.append("  kMintMethods: %s" % ", ".join(sorted(src_mints)))
+        out[0] += _ratchet_suffix(REPO)
         sys.stderr.write("\n".join(out) + "\n")
         return 1
 
     print("check_string_mint_methods: clean (%d §9.6 minting instance members "
           "agree with kMintMethods; `ToString` excluded on the document's own "
-          "'returns this' comment)" % len(stdlib_mints))
+          "'returns this' comment)" % len(stdlib_mints) + _ratchet_suffix(REPO))
     return 0
 
 

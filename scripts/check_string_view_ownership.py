@@ -139,6 +139,18 @@ import re
 import sys
 import tempfile
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOTS = ('src', 'tests')
 EXTS = ('.cpp', '.hpp', '.h', '.cc')
 SKIP_DIR_PARTS = ('third_party', 'build', '.git')
@@ -480,13 +492,13 @@ def main():
         # ran is the vacuous-oracle trap this project keeps re-learning.
         if not BASELINE.exists():
             print('string_view_ownership: no baseline '
-                  f'({BASELINE.name}); refusing to report green',
-                  file=sys.stderr)
+                  f'({BASELINE.name}); refusing to report green'
+                  + _ratchet_suffix(os.getcwd()), file=sys.stderr)
             return 2
         base = int(BASELINE.read_text(encoding='utf-8').split()[0])
         if n != base:
-            print(f'string_view_ownership: {n} dangling_views, baseline {base}',
-                  file=sys.stderr)
+            print(f'string_view_ownership: {n} dangling_views, baseline {base}'
+                  + _ratchet_suffix(os.getcwd()), file=sys.stderr)
             for path, lineno, method, arg in sites:
                 print(f'  {path}:{lineno}: .{method}({arg})', file=sys.stderr)
             if n < base:
@@ -494,11 +506,11 @@ def main():
                       'with --update)', file=sys.stderr)
             return 1
         print(f'string_view_ownership: {n} dangling_views (baseline {base}) '
-              '— no view into a temporary')
+              '— no view into a temporary' + _ratchet_suffix(os.getcwd()))
         return 0
 
     print(f'string_view_ownership: {n} dangling_views '
-          f'(baseline file {BASELINE.name})')
+          f'(baseline file {BASELINE.name})' + _ratchet_suffix(os.getcwd()))
     return 0
 
 

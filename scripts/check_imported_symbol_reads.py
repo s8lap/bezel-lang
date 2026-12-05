@@ -93,6 +93,18 @@ Usage:  scripts/check_imported_symbol_reads.py [--strict] [--self-test]
 """
 import argparse, pathlib, re, sys, tempfile
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'scripts' / 'imported_symbol_reads.baseline'
 GRANDFATHER = ROOT / 'scripts' / 'imported_symbol_reads.grandfather'
@@ -1112,7 +1124,8 @@ def main():
     total1, total2 = len(c1), len(c2)
     want1 = sum(base1.values())
     if bad:
-        print('IMPORTED-SYMBOL SEAM: %d violation(s) (#3152)' % len(bad))
+        print('IMPORTED-SYMBOL SEAM: %d violation(s) (#3152)' % len(bad)
+              + _ratchet_suffix(ROOT))
         for v in bad:
             print('  ' + v)
         print('\nA new AST-gated classification read answers WRONG for every imported')
@@ -1126,7 +1139,7 @@ def main():
           'sanctioned accessors (baseline %d), %d class-2 (#3150), '
           '%d class-3 member reads (#3149)'
           % (total1 - sum(1 for p, _, _, _ in c1 if p in SANCTIONED), want1, total2,
-             len(c3)))
+             len(c3)) + _ratchet_suffix(ROOT))
     return 0
 
 
@@ -1134,5 +1147,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except BaselineConflict as e:
-        print('IMPORTED-SYMBOL SEAM: %s' % e)
+        print('IMPORTED-SYMBOL SEAM: %s' % e + _ratchet_suffix(ROOT))
         sys.exit(1)

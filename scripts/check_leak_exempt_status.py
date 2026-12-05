@@ -61,6 +61,18 @@ import pathlib
 import re
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXEMPT_PATH = ROOT / 'scripts' / 'gate' / 'sanitizer_leak_exempt.txt'
 SNAPSHOT_PATH = ROOT / 'scripts' / 'gate' / 'leak_exempt_issue_state.tsv'
@@ -360,11 +372,13 @@ def main():
     good, msgs, counts = validate(rows, pathlib.Path(a.snapshot))
 
     if good:
-        print('check_leak_exempt_status: OK (%s)' % format_counts(counts))
+        print('check_leak_exempt_status: OK (%s)' % format_counts(counts)
+              + _ratchet_suffix(ROOT))
         return 0
 
-    print('check_leak_exempt_status: %d violation(s) in %s (%s)\n'
-          % (len(msgs), EXEMPT_PATH.name, format_counts(counts)))
+    print('check_leak_exempt_status: %d violation(s) in %s (%s)'
+          % (len(msgs), EXEMPT_PATH.name, format_counts(counts))
+          + _ratchet_suffix(ROOT) + '\n')
     for m in msgs:
         print('  ' + m)
     print('\nSee scripts/gate/sanitizer_leak_exempt.txt\'s own header (#4557) '

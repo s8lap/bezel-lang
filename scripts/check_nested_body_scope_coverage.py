@@ -78,6 +78,18 @@ import re
 import sys
 import tempfile
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'scripts' / 'nested_body_scope_coverage.baseline'
 GRANDFATHER = ROOT / 'scripts' / 'nested_body_scope_coverage.grandfather'
@@ -1024,7 +1036,7 @@ def main():
            + debt_bad)
     if bad:
         print('NESTED-BODY-SCOPE FAMILY: %d violation(s) (Family L, '
-              '#2702, #3936, #4151)' % len(bad))
+              '#2702, #3936, #4151)' % len(bad) + _ratchet_suffix(ROOT))
         for v in bad:
             print('  ' + v)
         print('\nA lazily-memoized body emitter WITHOUT a `NestedBodyScope')
@@ -1048,7 +1060,7 @@ def main():
           'uncovered_emitters=%d in %d file(s) (baseline %d), '
           'incomplete_field_saves=%d in %d file(s) (baseline %d)'
           % (u_total, len(uncovered_per_file), base_u,
-             i_total, len(incomplete_per_file), base_i))
+             i_total, len(incomplete_per_file), base_i) + _ratchet_suffix(ROOT))
     return 0
 
 
@@ -1056,5 +1068,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except BaselineConflict as e:
-        print('NESTED-BODY-SCOPE FAMILY: %s' % e)
+        print('NESTED-BODY-SCOPE FAMILY: %s' % e + _ratchet_suffix(ROOT))
         sys.exit(1)

@@ -79,6 +79,18 @@ Usage:  scripts/check_native_asan_leg_skips.py [--strict] [--self-test]
 """
 import argparse, pathlib, re, sys, tempfile
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'scripts' / 'native_asan_leg_skips.baseline'
 GRANDFATHER = ROOT / 'scripts' / 'native_asan_leg_skips.grandfather'
@@ -1247,7 +1259,8 @@ def main():
 
     bad = swallow_bad + conflate_bad
     if bad:
-        print('NATIVE ASAN LEG SKIPS: %d violation(s) (#3682)' % len(bad))
+        print('NATIVE ASAN LEG SKIPS: %d violation(s) (#3682)' % len(bad)
+              + _ratchet_suffix(ROOT))
         for v in bad:
             print('  ' + v)
         print('\nA swallowing guard is `if (<asan-var> == -1) return;` '
@@ -1265,7 +1278,8 @@ def main():
           '%d file(s) (baseline %d); %d conflating_helpers in %d file(s) '
           '(baseline %d)'
           % (s_total, len(cur_swallow), sum(base_swallow.values()),
-             c_total, len(cur_conflate), sum(base_conflate.values())))
+             c_total, len(cur_conflate), sum(base_conflate.values()))
+          + _ratchet_suffix(ROOT))
     return 0
 
 
@@ -1273,5 +1287,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except BaselineConflict as e:
-        print('NATIVE ASAN LEG SKIPS: %s' % e)
+        print('NATIVE ASAN LEG SKIPS: %s' % e + _ratchet_suffix(ROOT))
         sys.exit(1)

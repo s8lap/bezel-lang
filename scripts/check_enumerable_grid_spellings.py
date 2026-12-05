@@ -127,6 +127,18 @@ Usage:  scripts/check_enumerable_grid_spellings.py [--strict] [--self-test]
 """
 import argparse, pathlib, re, sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'scripts' / 'enumerable_grid_spellings.baseline'
 GRANDFATHER = ROOT / 'scripts' / 'enumerable_grid_spellings.grandfather'
@@ -1025,7 +1037,8 @@ def main():
     if not auth_ok:
         bad += [l.strip() for l in auth_lines if l.strip().startswith('AUTHORITY')]
     if bad:
-        print('ENUMERABLE-WRAP GRID: %d violation(s) (#3419)' % len(bad))
+        print('ENUMERABLE-WRAP GRID: %d violation(s) (#3419)' % len(bad)
+              + _ratchet_suffix(ROOT))
         for v in bad:
             print('  ' + v)
         print('\nA new spelling of the (declared head x source family) grid drifts from')
@@ -1041,7 +1054,8 @@ def main():
         print(l)
     print('check_enumerable_grid_spellings: clean - %d class-H spelling(s) in %d '
           'file(s), %d class-F in %d file(s)'
-          % (sum(curH.values()), len(curH), sum(curF.values()), len(curF)))
+          % (sum(curH.values()), len(curH), sum(curF.values()), len(curF))
+          + _ratchet_suffix(ROOT))
     return 0
 
 
@@ -1049,5 +1063,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except BaselineConflict as e:
-        print('ENUMERABLE-WRAP GRID: %s' % e)
+        print('ENUMERABLE-WRAP GRID: %s' % e + _ratchet_suffix(ROOT))
         sys.exit(1)

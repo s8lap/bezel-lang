@@ -73,6 +73,18 @@ import os
 import re
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 STDLIB = os.path.join(REPO, "docs", "Bezel_Standard_Library.md")
@@ -1950,10 +1962,10 @@ def main(argv):
     errors += check_citations(stdlib_text, spec_text)
     gaps = known_uncovered(stdlib, table)
     if errors:
-        sys.stderr.write("check_builtin_declared_params: %d disagreement(s) "
-                         "between the standard library (and the "
-                         "specification) and the ONE built-in parameter "
-                         "table:\n" % len(errors))
+        sys.stderr.write(("check_builtin_declared_params: %d disagreement(s) "
+                          "between the standard library (and the "
+                          "specification) and the ONE built-in parameter "
+                          "table:") % len(errors) + _ratchet_suffix(REPO) + "\n")
         for e in errors:
             sys.stderr.write("  - %s\n" % e)
         sys.exit(1)
@@ -1967,21 +1979,21 @@ def main(argv):
     covered_rows = sum(len(rows) for (h, m, t), rows in table.items()
                         if h in covered_heads())
     forms, rows_read = coverage(stdlib, table)
-    sys.stdout.write("check_builtin_declared_params: the table agrees with "
-                     "the standard library over %d standard-library block(s) "
-                     "and %d specification block(s), %d declared form(s) and "
-                     "%d row(s) read (%d row(s) sit in the covered blocks) — "
-                     "the parameter NAME (§22.5), the parameter TYPE (§5.1), "
-                     "the §7.3 NULLABILITY and the `required` (DECLARED "
-                     "ARITY) columns are compared, and "
-                     "the §-citation of all %d block(s) is verified against "
-                     "the document; %d known-uncovered item(s) are listed "
-                     "above, and every covered row's `required` column "
-                     "matches the document's declared MINIMUM (a disagreement "
-                     "FAILS this checker)\n"
+    sys.stdout.write(("check_builtin_declared_params: the table agrees with "
+                      "the standard library over %d standard-library block(s) "
+                      "and %d specification block(s), %d declared form(s) and "
+                      "%d row(s) read (%d row(s) sit in the covered blocks) — "
+                      "the parameter NAME (§22.5), the parameter TYPE (§5.1), "
+                      "the §7.3 NULLABILITY and the `required` (DECLARED "
+                      "ARITY) columns are compared, and "
+                      "the §-citation of all %d block(s) is verified against "
+                      "the document; %d known-uncovered item(s) are listed "
+                      "above, and every covered row's `required` column "
+                      "matches the document's declared MINIMUM (a disagreement "
+                      "FAILS this checker)")
                      % (len(BLOCKS), len(SPEC_BLOCKS) + len(SPEC_RECORDS),
                         forms, rows_read, covered_rows, len(BLOCK_CITATIONS),
-                        len(gaps)))
+                        len(gaps)) + _ratchet_suffix(REPO) + "\n")
     return 0
 
 

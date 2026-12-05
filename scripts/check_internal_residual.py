@@ -103,6 +103,18 @@ import sys
 import tempfile
 import time as _time
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'scripts' / 'internal_residual.baseline'
 
@@ -204,7 +216,8 @@ def find_bezelc(explicit=None, root=ROOT):
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
     sys.stderr.write(
-        'check_internal_residual: no usable bezelc found. Tried:\n')
+        'check_internal_residual: no usable bezelc found. Tried:'
+        + _ratchet_suffix(ROOT) + '\n')
     for c in candidates:
         sys.stderr.write('  %s\n' % c)
     sys.stderr.write(
@@ -273,14 +286,14 @@ def check_staleness(bezelc, root=ROOT):
         return
     age = int(newest_mtime - bezelc.stat().st_mtime)
     sys.stderr.write(
-        'check_internal_residual: build/bezelc is STALE (%d s older '
-        'than %s).\n'
-        '  A detector run against a stale binary measures a different '
-        'compiler than the tree under test; the verdict would be '
-        'vacuous (#5011).\n'
-        '  Rebuild with: cmake --build build --target bezelc\n'
-        '  (or pass --bezelc=/path/to/fresh/bezelc explicitly).\n'
-        % (age, rel))
+        ('check_internal_residual: build/bezelc is STALE (%d s older '
+         'than %s).\n'
+         '  A detector run against a stale binary measures a different '
+         'compiler than the tree under test; the verdict would be '
+         'vacuous (#5011).\n'
+         '  Rebuild with: cmake --build build --target bezelc\n'
+         '  (or pass --bezelc=/path/to/fresh/bezelc explicitly).')
+        % (age, rel) + _ratchet_suffix(ROOT) + '\n')
     raise SystemExit(2)
 
 
@@ -1019,7 +1032,7 @@ def main():
             if total > baseline_total:
                 sys.stderr.write(
                     'check_internal_residual --update REFUSES to '
-                    'raise the count:\n')
+                    'raise the count:' + _ratchet_suffix(ROOT) + '\n')
                 sys.stderr.write(
                     '  baseline: %d   tree: %d   (+%d)\n'
                     % (baseline_total, total, total - baseline_total))
@@ -1039,10 +1052,11 @@ def main():
     if ok:
         print('check_internal_residual: OK '
               '(total_internal_lines=%d  bezelc=%s  jobs=%d)'
-              % (total, bezelc, a.jobs))
+              % (total, bezelc, a.jobs) + _ratchet_suffix(ROOT))
         return 0
-    for m in msgs:
-        sys.stderr.write('check_internal_residual: ' + m + '\n')
+    for _i, m in enumerate(msgs):
+        sys.stderr.write('check_internal_residual: ' + m
+                         + (_ratchet_suffix(ROOT) if _i == 0 else '') + '\n')
     sys.stderr.write(
         'The `internal:` count is the silent-wrong-code signal. A '
         'non-zero emission on a test that is expected to compile clean '

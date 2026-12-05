@@ -60,6 +60,18 @@ import os
 import re
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CODEGEN = os.path.join(REPO, "src", "codegen", "LlvmBackend_Setup.cpp")
@@ -408,6 +420,7 @@ def main():
     if problems:
         out = ["check_nullable_string_producer_guard: the §7.4 / #7139 "
                "invariant does not hold"] + ["  " + p for p in problems]
+        out[0] += _ratchet_suffix(REPO)
         sys.stderr.write("\n".join(out) + "\n")
         return 1
 
@@ -415,7 +428,7 @@ def main():
           "recognizer ignores the receiver's declared nullability; %d §7.4 "
           "nullable-receiver rejections in src/sema; the `?.` call arm "
           "excludes String; the rejection is pinned by a test)"
-          % BASELINE_REJECTION_SITES)
+          % BASELINE_REJECTION_SITES + _ratchet_suffix(REPO))
     return 0
 
 

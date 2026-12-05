@@ -75,6 +75,18 @@ import os
 import re
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 STDLIB = os.path.join(REPO, "docs", "Bezel_Standard_Library.md")
@@ -1005,6 +1017,7 @@ def main():
                "docs/Bezel_Standard_Library.md and "
                "src/common/BuiltinRegistry.cpp / .hpp"]
         out.extend("  " + p for p in problems)
+        out[0] += _ratchet_suffix(REPO)
         sys.stderr.write("\n".join(out) + "\n")
         return 1
     decls = parse_declarations(read(STDLIB))
@@ -1014,7 +1027,8 @@ def main():
           "`IDisposable` directly or transitively and agree with "
           "`kBuiltinDisposalFamilyHeads` on every head and every chain "
           "parent; the %d-row family block in BuiltinRegistry.hpp agrees "
-          "too)" % (len(decls), len(parents), len(header_rows(read(HPP)))))
+          "too)" % (len(decls), len(parents), len(header_rows(read(HPP))))
+          + _ratchet_suffix(REPO))
     return 0
 
 

@@ -157,6 +157,18 @@ import re
 import sys
 import tempfile
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = pathlib.Path(__file__).with_name('stdlib_citation_sections.baseline')
 STDLIB_REL = os.path.join('docs', 'Bezel_Standard_Library.md')
@@ -672,21 +684,21 @@ def main():
     if args.strict:
         if not BASELINE.exists():
             print(f'stdlib_citation_sections: no baseline '
-                  f'({BASELINE.name}); refusing to report green',
-                  file=sys.stderr)
+                  f'({BASELINE.name}); refusing to report green'
+                  + _ratchet_suffix(ROOT), file=sys.stderr)
             return 2
         try:
             base_count, base_keys = read_baseline()
         except (ValueError, OSError) as exc:
             print(f'stdlib_citation_sections: cannot read '
-                  f'{BASELINE.name}: {exc}; refusing to report green',
-                  file=sys.stderr)
+                  f'{BASELINE.name}: {exc}; refusing to report green'
+                  + _ratchet_suffix(ROOT), file=sys.stderr)
             return 2
         new_keys = keys - base_keys
         gone_keys = base_keys - keys
         if n != base_count or new_keys or gone_keys:
             print(f'stdlib_citation_sections: {n} site(s), baseline '
-                  f'{base_count}', file=sys.stderr)
+                  f'{base_count}' + _ratchet_suffix(ROOT), file=sys.stderr)
             for site in sites:
                 if site.key() in new_keys:
                     print(f'  NEW  {site.format()}', file=sys.stderr)
@@ -704,11 +716,11 @@ def main():
             return 1
         print(f'stdlib_citation_sections: {n} site(s) (baseline {base_count}) '
               '— every stdlib §-citation resolves to the section that declares '
-              'the member it names')
+              'the member it names' + _ratchet_suffix(ROOT))
         return 0
 
     print(f'stdlib_citation_sections: {n} site(s) '
-          f'(baseline file {BASELINE.name})')
+          f'(baseline file {BASELINE.name})' + _ratchet_suffix(ROOT))
     return 0
 
 

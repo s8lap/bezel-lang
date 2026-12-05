@@ -33,10 +33,23 @@ Usage:
     check_commit_trailers.py [--range origin/main..HEAD] [--self-test]
 Exit 0 clean, 1 on a violation.
 """
+import os
 import argparse
 import re
 import subprocess
 import sys
+
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
 
 # e.g. "Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>"
 #      "Co-Authored-By: MiniMax-M3.1-Flash <noreply@anthropic.com>"
@@ -121,7 +134,8 @@ def main():
         shas = subprocess.run(["git", "rev-list", args.range], capture_output=True,
                               text=True, check=True).stdout.split()
     except subprocess.CalledProcessError as e:
-        print("check_commit_trailers: cannot list %s: %s" % (args.range, e))
+        print("check_commit_trailers: cannot list %s: %s" % (args.range, e)
+              + _ratchet_suffix(os.getcwd()))
         return 1
     bad = 0
     for sha in shas:
@@ -132,7 +146,8 @@ def main():
             print("  %s %s -- %s" % (sha[:8], subj, v))
             bad = 1
     if not bad:
-        print("check_commit_trailers: clean (%d commit(s) in %s)" % (len(shas), args.range))
+        print("check_commit_trailers: clean (%d commit(s) in %s)"
+              % (len(shas), args.range) + _ratchet_suffix(os.getcwd()))
     return bad
 
 

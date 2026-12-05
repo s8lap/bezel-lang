@@ -66,6 +66,18 @@ import re
 import subprocess
 import sys
 
+# #10334: every verdict line names the TREE and the CHECKER that produced it.
+# Fail-soft on purpose: three committed gate tests copy a checker into a
+# synthetic tree without its neighbours and assert an exact exit code, so a
+# hard import would turn those rows red.  The fallback SAYS the identity is
+# unknown rather than dropping it silently.
+try:
+    from ratchet_identity import suffix as _ratchet_suffix
+except ImportError:
+    def _ratchet_suffix(*_a, **_k):
+        return (' [tree=unknown checker=unknown'
+                ' (scripts/ratchet_identity.py is missing)]')
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RULES_DIR = os.path.join(REPO, "tests", "conformance", "rules")
 RUNNER = os.path.join(RULES_DIR, "runner.py")
@@ -221,11 +233,12 @@ def strict(bezelc, jobs):
     bezelc = os.path.abspath(bezelc)
     if not os.access(bezelc, os.X_OK):
         print("gate_rule_corpus_baseline: ERROR: bezelc not executable: "
-              + bezelc, file=sys.stderr)
+              + bezelc + _ratchet_suffix(REPO), file=sys.stderr)
         return 2
     if not os.path.exists(MANIFEST):
         print("gate_rule_corpus_baseline: ERROR: " + MANIFEST
-              + " missing - run corpus.py build", file=sys.stderr)
+              + " missing - run corpus.py build" + _ratchet_suffix(REPO),
+              file=sys.stderr)
         return 2
     floor = manifest_row_count(MANIFEST)
 
@@ -238,7 +251,8 @@ def strict(bezelc, jobs):
     good, reason = evaluate(summary, floor)
 
     if not good:
-        print("gate_rule_corpus_baseline: FAIL - " + reason)
+        print("gate_rule_corpus_baseline: FAIL - " + reason
+              + _ratchet_suffix(REPO))
         print()
         # Surface the interesting lines (REGRESSION/UNBANKED rows, or the
         # tail if the summary itself is what's missing) rather than the
@@ -249,7 +263,8 @@ def strict(bezelc, jobs):
             print("  | " + line)
         return 1
 
-    print("gate_rule_corpus_baseline: OK (" + reason + ")")
+    print("gate_rule_corpus_baseline: OK (" + reason + ")"
+          + _ratchet_suffix(REPO))
     return 0
 
 
