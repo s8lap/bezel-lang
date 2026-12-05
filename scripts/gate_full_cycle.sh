@@ -1750,7 +1750,26 @@ _rc_log="$LOGDIR/${TAG}_rule_corpus.log"
 # Exact-not-a-ceiling, as the deprecated-JIT-oracle baseline is: the floor is
 # the harness's current test count, so headroom cannot accumulate unbanked. It
 # only ever moves up — a lane that deletes a test lowers it deliberately.
-_rc_floor=154
+# Bumped 154 -> 186 (r44-n86, the #10369 floor lane): the floor had sat at
+# 154 (banked by #4556) while the harness grew to 186 tests UNBANKED -- nine
+# picks on this tree's first-parent lineage, 154 -> 157 -> 161 -> 163 -> 165 ->
+# 170 -> 171 -> 181 -> 186 (+32; one of the nine added none), so the same lapse
+# recurred.  MEASURED with `python3 -m unittest discover -s
+# tests/conformance/rules` on THIS tree (r44-n86-rulecorpus-floor @ c4713c2d1):
+# 186 collected, and 186 ran, 0 skipped.  The arithmetic: 186 `def test_`
+# methods in tests/conformance/rules/test_rules.py and no re-collections (all
+# 31 classes inherit unittest.TestCase directly, with no load_tests, no
+# setattr loop and no skip), so the count is that file's method count and
+# nothing else.  The count is a property of the tree's test FILES, not of the
+# machine -- this harness is build-free and skips nothing -- so the floor is
+# stable across the lanes' worktrees.  The check is a MINIMUM
+# (`[ "$_rc_ran" -lt "$_rc_floor" ]`), so a tree that collects MORE is never
+# reddened by this bump; what 154 could not see was 32 of the harness's tests
+# disappearing, and that is what banking the measured count now sees.  The
+# floor is the harness's current test count ON THE TREE NAMED IN THE SAME
+# SENTENCE, and only until the next test module lands -- which is why the next
+# bump is another entry here and not an edit of an older one.
+_rc_floor=186
 if ! python3 -m unittest discover -s tests/conformance/rules -v \
       > "$_rc_log" 2>&1; then
   say "CYCLE FAILURE: the rule-corpus harness self-tests failed — the ratchet"
