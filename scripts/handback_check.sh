@@ -284,160 +284,58 @@ check_reverts() {
 verdict_declarations() {
   # Print the lines of $1 that DECLARE a review verdict.  Exit 1 if there are
   # any, 0 if there are none, 2 if the file could not be read.
-  python3 - "$1" <<'PY'
-import re
-import sys
-
-# The CLOSED verdict-token set: the review contract's verdict list (ACCEPT,
-# ACCEPT-W-NOTES, ACCEPT-HOLD, REJECT, NO VERDICT) plus this script's own
-# verdicts (PASS, PASS-WITH-WARNINGS, FAIL).  Nothing else is a verdict and
-# nothing is invented here; the alternatives are ordered longest-first so
-# ACCEPT-W-NOTES is not read as ACCEPT.
-TOKENS = ("ACCEPT-W-NOTES", "ACCEPT-HOLD", "PASS-WITH-WARNINGS",
-          "NO VERDICT", "ACCEPT", "PASS", "FAIL", "REJECT")
-_DECL = re.compile(r"^(?:VERDICT:[ \t]*(?:%s)|NO VERDICT)"
-                   % "|".join(re.escape(t) for t in TOKENS))
-_BOUND = re.compile(r"[A-Za-z0-9_-]")
-# The decoration a declaration may carry: leading whitespace, block-quote
-# markers, list markers, bold/italic marks.  Inline code is NOT stripped:
-# a backticked token is a MENTION, not the line's own content.
-#
-# The emphasis marks come in BOTH flavours: "**" (bold), "__" (bold), "*"
-# (italic) and "_" (italic).  A single "_" belongs here: "_VERDICT: ACCEPT_"
-# is an italic declaration, and without it the whole family slipped past the
-# row (rev-n45's note N2 -- the leading "_" was never stripped, and the
-# trailing "_" tripped _BOUND, which counts "_" as a word character).
-_DECOR = re.compile(r"^(?:[ \t]+|>[ \t]*|[-*+][ \t]+|[0-9]+[.)][ \t]+"
-                    r"|\*\*|__|\*|_)+")
-# The CLOSING emphasis marks: the same set, at the END of the line.  They
-# are decoration too, so they are stripped before the boundary test below --
-# otherwise "**VERDICT: ACCEPT**" would be read as the token "ACCEPT" followed
-# by a run of emphasis marks that _BOUND happens to match.
-_TRAIL = re.compile(r"[*_]+$")
-# A line that is nothing but ONE inline-code span (exactly two backticks),
-# possibly followed by sentence punctuation.
-_CODE_SPAN = re.compile(r"^`(.*)`[ \t]*[.,;:!?]*$", re.S)
-# The verdict ALONE on a line: the token, an optional parenthetical gloss and
-# optional sentence punctuation, and nothing else.  A block quote declares a
-# verdict only when its content is exactly this (see declares()).
-#
-# The gloss may nest ONE level of parentheses: "> VERDICT: ACCEPT (see the
-# contract (v0.131))" is still a quote that IS the verdict, and a gloss that
-# cannot nest would silently stop declaring it (MEASURED: the first cut of
-# _ONLY used a non-nesting gloss and that shape stopped FAILING).
-_GLOSS = r"(?:\((?:[^()]|\([^()]*\))*\))?"
-_ONLY = re.compile(r"^(?:VERDICT:[ \t]*(?:%s)|NO VERDICT)[ \t]*%s[ \t]*[.,;:!?]*$"
-                   % ("|".join(re.escape(t) for t in TOKENS), _GLOSS))
-# The bracket pairs whose balance tells a FRAGMENT from a declaration.
-_BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
-
-
-def strip_decoration(line):
-    prev = None
-    while prev != line:
-        prev = line
-        line = _DECOR.sub("", line, count=1)
-    return line
-
-
-def is_fragment(text):
-    """True when the line's CONTENT closes a bracket it did not open.
-
-    Such a line continues a bracketed span that began on an EARLIER line, so
-    a token at its start sits inside that span: the line is prose that
-    mentions the token, not a declaration of it.  MEASURED on this run's
-    real handbacks: the honest-prose line "VERDICT: REJECT) found an
-    **over-rejection**: ..." closes the parenthesis its PREVIOUS line opened.
-    An extra OPENER is not a fragment: a parenthetical gloss may span lines.
-
-    The test runs on the DECORATION-STRIPPED text, so a markdown marker that
-    happens to be a bracket -- the ")" of an ordered list item, "1) " -- is
-    not mistaken for an unclosed bracket.
-    """
-    for opener, closer in _BRACKETS:
-        if text.count(closer) > text.count(opener):
-            return True
-    return False
-
-
-def declares(raw):
-    """True when the line `raw` DECLARES a verdict (as opposed to mentioning one)."""
-    text = strip_decoration(raw)
-    if is_fragment(text):
-        return False
-    if raw.lstrip().startswith(">"):
-        # A BLOCK QUOTE is someone else's text: it declares a verdict only
-        # when the quote IS the verdict and nothing else.  A quoted line that
-        # carries more -- "> **NO VERDICT**: the review could not be
-        # completed ..." -- is a quotation of a text that MENTIONS a verdict.
-        # MEASURED: two of this run's producer handbacks (both lanes editing
-        # docs/ops/review-contract.md) quote the contract's own verdict
-        # bullet that way, and a check that flags honest prose gets disabled.
-        body = _TRAIL.sub("", text.rstrip())
-        if _ONLY.match(body):
-            return True
-        span = _CODE_SPAN.match(body)
-        return span is not None and _ONLY.match(span.group(1)) is not None
-    match = _DECL.match(text)
-    if match is None:
-        # The line may be ONE inline-code span whose CONTENT declares a
-        # verdict: "`VERDICT: ACCEPT`" on its own is a declaration, while a
-        # line that merely mentions the token inside prose is not.  More than
-        # one span on the line means the tokens are quoted, not declared.
-        if text.count("`") != 2:
-            return False
-        span = _CODE_SPAN.match(text)
-        if span is None:
-            return False
-        text = span.group(1)
-        match = _DECL.match(text)
-        if match is None:
-            return False
-    rest = _TRAIL.sub("", text[match.end():])
-    return not (rest and _BOUND.match(rest))
-
-
-try:
-    with open(sys.argv[1], "r", errors="replace") as handle:
-        lines = handle.readlines()
-except OSError as exc:
-    sys.stderr.write("verdict-token: cannot read %s: %s\n" % (sys.argv[1], exc))
-    sys.exit(2)
-
-hits = []
-for number, raw in enumerate(lines, 1):
-    text = raw.rstrip("\r\n")
-    if declares(text):
-        hits.append("%d: %s" % (number, text.strip()[:100]))
-if hits:
-    sys.stdout.write("\n".join(hits) + "\n")
-    sys.exit(1)
-sys.exit(0)
-PY
+  #
+  # THE DETECTOR LIVES IN scripts/verdict_tokens.py, beside the NAME-SCOPED
+  # HARVEST that reads the SAME rule out of the run's reviews/ directory.
+  # One rule, one implementation: a harvest that re-implemented the rule
+  # would drift from the row that enforces it, and the drift would be silent.
+  python3 "$HERE/verdict_tokens.py" --declarations "$1"
 }
 
 check_verdict_token() {
   # A PRODUCER's handback describes work; it does not accept or reject it.
   #
   # WHY. In R44 three producer handbacks ended with a verdict line, and two
-  # reviewers flagged it independently (rev-n27, rev-n33). The hazard is
-  # concrete: a coordinator grepping the logs for the LAST "VERDICT:" line
-  # could read a REVIEW verdict for a branch that had NO review at all --
-  # every review report in a run is REQUIRED to end in exactly one verdict
-  # line, so that token is the coordinator's harvest key. Worse, one producer
-  # handback ended with the token "NO VERDICT", which IS a review verdict
-  # (the review contract's escape for a review that could not be completed),
-  # so a grep for that token catches a producer handback spuriously.
+  # reviewers flagged it independently (rev-n27, rev-n33). A verdict is a
+  # REVIEW's word: every review report in a run is REQUIRED to end in exactly
+  # one verdict line, and that line is the coordinator's harvest key. A
+  # producer handback that carries one puts a review verdict on a branch that
+  # had NO review at all. Worse, one producer handback ended with the token
+  # "NO VERDICT", which IS a review verdict (the review contract's escape for
+  # a review that could not be completed).
+  #
+  # THE HAZARD, AND WHY THE RULE IS POSITIONAL ON PURPOSE (#10332).  This row
+  # used to name a hazard that was NOT positional -- "a coordinator grepping
+  # for the LAST VERDICT: line" -- while the rule it enforced WAS positional,
+  # and the issue recorded the mismatch.  MEASURED today on this run's
+  # 357-handback corpus: 19 lines in 17 handbacks whose VALUE is a real
+  # verdict token and that this row does NOT flag -- 15 mid-line, 3 in a table
+  # cell, 1 that closes a bracket it did not open.
+  #
+  # The mismatch is CLOSED, and it is closed by changing the HARVEST, not the
+  # rule.  rev-n57 §6c ruled on the issue's three options and REQUIRED (b):
+  # the harvest is NAME-SCOPED.  The coordinator reads the run's `reviews/`
+  # directory -- one file per review -- and takes each report's TERMINAL
+  # verdict line, mechanically:
+  #
+  #     scripts/verdict_tokens.py --harvest <run>/reviews
+  #
+  # The harvest NEVER reads the producer handbacks, so a handback's mid-line
+  # verdict token is a MENTION the harvest cannot see, and the POSITIONAL
+  # rule below is exactly right.  Option (a) -- a token-based rule -- was
+  # REFUSED: it fires on the corpus's honest prose, and a check that flags
+  # honest prose gets disabled, which is worse than the gap.
   #
   # WHAT COUNTS. Only a line that DECLARES a verdict: after the leading
-  # whitespace, the markdown block-quote and list markers and any bold or
-  # italic marks -- BOTH flavours, "**" and "__" as well as "*" and "_" --
-  # are stripped from the front, and the closing emphasis marks are stripped
-  # from the back, so the line must BEGIN with "VERDICT:" (or with the bare
-  # "NO VERDICT"); or the line must be ONE inline-code span whose content
-  # declares one ("`VERDICT: ACCEPT`" alone).  Prose that MENTIONS a verdict
-  # -- mid-line, or inside a code span that carries other text -- is not a
-  # declaration and does not fire: a check that flags honest prose gets
+  # whitespace, the markdown block-quote and list markers, a HEADING marker and
+  # any bold or italic marks -- BOTH flavours, "**" and "__" as well as "*" and
+  # "_" -- are stripped from the front, and the closing emphasis marks are
+  # stripped from the back, so the line must BEGIN with "VERDICT:" (or with
+  # the bare "NO VERDICT"); the LABEL may carry its own emphasis
+  # ("**VERDICT:** ACCEPT"); or the line must be ONE inline-code span whose
+  # content declares one ("`VERDICT: ACCEPT`" alone).  Prose that MENTIONS a
+  # verdict -- mid-line, or inside a code span that carries other text -- is
+  # not a declaration and does not fire: a check that flags honest prose gets
   # disabled, which is worse than the gap (the standing lesson from the
   # drift-pin broadening).
   #
@@ -456,8 +354,19 @@ check_verdict_token() {
   #     that began earlier: prose, not a declaration.  An extra OPENER is
   #     not a fragment -- a parenthetical gloss may span lines.
   #
-  # Both narrowings keep every DECLARING shape failing, including every
-  # emphasis variant of one.
+  # WHAT THE NARROWINGS DO NOT COVER, STATED HONESTLY.  They are CLASS
+  # exemptions, not a proof.  The comment used to claim that they "keep every
+  # DECLARING shape failing, including every emphasis variant of one"; that
+  # was FALSE (rev-n57 §2c: the label-only emphasis and the
+  # underscore-plus-gloss families slipped through) and the rule has been
+  # WIDENED so that the emphasis claim is TRUE: every emphasis variant of a
+  # declaration fires (MEASURED: 14 of 14), the heading marker fires, the
+  # label-only emphasis fires and the underscore-plus-gloss family fires.
+  # Three shapes are still exemptions, on purpose, and they are NAMED here
+  # instead of being papered over: a struck-through line ("~~VERDICT:
+  # ACCEPT~~" -- cancelled text), a block quote carrying a trailing gloss
+  # ("> VERDICT: ACCEPT -- see notes") and an unmatched closer ("VERDICT:
+  # ACCEPT)").
   #
   # WHICH FILE.  Exactly the one --handback names (or $BEZEL_HANDBACK).  A
   # REVIEW report is REQUIRED to end in a verdict line, so the row refuses to
@@ -489,7 +398,7 @@ check_verdict_token() {
     row PASS verdict-token "the producer handback declares no review verdict"
     return
   fi
-  row FAIL verdict-token "the producer handback DECLARES a review verdict - a coordinator grepping for the last VERDICT: line would read it as a review verdict for a branch that has NO review. Say the verdict in prose instead:"
+  row FAIL verdict-token "the producer handback DECLARES a review verdict - a verdict belongs in a REVIEW report, and the harvest reads the run's reviews/ directory by name, so a handback that renders one puts a review verdict on a branch that has NO review. Say the verdict in prose instead:"
   printf '%s\n' "$hits" | indent
 }
 

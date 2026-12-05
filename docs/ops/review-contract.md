@@ -347,6 +347,26 @@ Run every check that applies, and quote what each one printed.
 
 ## Verdict
 
+**WHERE THE VERDICT GOES, AND HOW IT IS HARVESTED.** The report lives in the run's `reviews/`
+directory — one file per review, named `<review-id>.md` — and it **ENDS** in the verdict line: the
+verdict is the report's LAST non-blank line. The coordinator harvests the verdicts **by name**:
+
+    scripts/verdict_tokens.py --harvest <run>/reviews
+
+That tool reads each review report, takes its terminal verdict line, and requires it to be one of
+the five verdicts below; it fails closed on a report that carries none, and it **never reads the
+producer handbacks** in the run's log directory. That last part is the load-bearing one: because
+the harvest is name-scoped, a producer handback's verdict token is a MENTION the harvest cannot
+see, so the `verdict-token` row of `scripts/handback_check.sh` can keep its **positional** rule — a
+line declares a verdict when the line's CONTENT begins with `VERDICT:` — without a mid-line mention
+in a handback being readable as a review verdict for a branch that has no review (#10332; ruled in
+rev-n57 §6c, which refused the token-based alternative because it fires on honest prose).
+
+A review report may contain OTHER verdict-shaped lines in its body: it routinely pastes
+`handback_check.sh`'s own output, which prints `VERDICT: PASS` and `VERDICT: FAIL`. Those are
+**check** verdicts, not review verdicts, and the harvest reads the report's TERMINAL line. A
+report whose last line is a check verdict is a finding, not a review.
+
 Return exactly one:
 
 - **ACCEPT**: correct and complete for its scope.

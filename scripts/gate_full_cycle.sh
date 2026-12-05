@@ -1435,7 +1435,18 @@ _gs_log="$LOGDIR/${TAG}_gate_selftest.log"
 # for the 15 shared-build tests (test_shared_build.py, r39), then 953 -> 959
 # for the 6 shared-build hardening tests (r39-infra-sbfix), then 959 -> 968
 # for the 9 binary-freshness tests (r39-infra-stalebin2).
-_gs_floor=968
+# Bumped 968 -> 1547 (r44-n76, the #10332 verdict-token work): MEASURED with
+# `python3 -m unittest discover -s scripts/gate/tests` on this tree -- 1528
+# before this lane's 19 new tests (5 in test_handback_check.py, 14 in the new
+# test_verdict_harvest.py), 1547 with them, 2 skipped. The floor had sat at
+# 968 while the directory grew to 1547 tests UNBANKED: the same lapse the
+# 560 -> 824 bump above describes, and the same discipline applies -- the
+# floor is the harness's current test count, so headroom cannot accumulate
+# unbanked. The count is a property of the tree's test FILES (1544 `def
+# test_` methods, plus the three re-collections of the inherited base-class
+# test in test_repo_identity.py), not of the machine, so the floor is
+# stable across the lanes' worktrees.
+_gs_floor=1547
 # The skip cap is shared with scripts/pregate.sh (scripts/gate/selftest_limits.sh)
 # so the two cannot drift: R39 gate 1 failed here on 6 skips that pregate had
 # accepted as "OK (skipped=6)".

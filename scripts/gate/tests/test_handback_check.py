@@ -284,6 +284,76 @@ class HandbackVerdictTokenTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, text)
                 self.assertIn("DECLARES a review verdict", r.stdout)
 
+    def test_the_heading_marker_family_fails(self):
+        # "## VERDICT: ACCEPT" is a DECLARATION, and the shape is NATURAL in
+        # this repo's producer handbacks: MEASURED, four of this run's
+        # handbacks use the "## VERDICT: ..." shape (with PROSE values, so
+        # they carry no verdict token -- the shape is a live bypass, not a
+        # hypothetical).  rev-n57 §6d ruled the heading marker into #10332:
+        # it is the same defect class as the underscore family, a decoration
+        # the stripper did not know.
+        for text in ("## VERDICT: ACCEPT\n", "### VERDICT: REJECT\n",
+                     "###### VERDICT: ACCEPT-HOLD\n",
+                     "## `VERDICT: ACCEPT`\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, text)
+                self.assertTrue(self.row(r.stdout).startswith("FAIL"), text)
+
+    def test_the_label_only_emphasis_family_fails(self):
+        # "**VERDICT:** ACCEPT" is a declaration whose LABEL is emphasised
+        # rather than whose token is: the emphasis sits BETWEEN the colon and
+        # the token, which the stripper did not know.  MEASURED: this whole
+        # family slipped through before (#10332, rev-n57 §2c).
+        for text in ("**VERDICT:** ACCEPT\n", "__VERDICT:__ ACCEPT\n",
+                     "*VERDICT:* ACCEPT\n", "**VERDICT:** ACCEPT-W-NOTES\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, text)
+                self.assertTrue(self.row(r.stdout).startswith("FAIL"), text)
+
+    def test_the_underscore_gloss_family_fails(self):
+        # The closing mark of "_VERDICT: ACCEPT_" is the same character as
+        # the underscore of an identifier, and the row's own comment named
+        # that as the root cause of this family's gap ("_BOUND counts _ as a
+        # word character"): the boundary test read the closing mark as part
+        # of the word.  MEASURED: these shapes slipped through before
+        # (#10332, rev-n57 §2c).
+        for text in ("_VERDICT: ACCEPT_ (partial fix)\n",
+                     "__VERDICT: ACCEPT__ (partial fix)\n",
+                     "_VERDICT: ACCEPT_.\n", "_VERDICT: ACCEPT_ \n",
+                     "___VERDICT: ACCEPT___.\n", "__VERDICT: ACCEPT__!\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, text)
+                self.assertTrue(self.row(r.stdout).startswith("FAIL"), text)
+
+    def test_emphasis_around_a_code_span_fails(self):
+        # A code span that declares a verdict still declares it when the
+        # emphasis wraps the SPAN rather than the token.  MEASURED: this
+        # shape slipped through before (#10332, rev-n57 §2c).
+        for text in ("_`VERDICT: ACCEPT`_\n", "`VERDICT: ACCEPT`_\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 1, text)
+                self.assertTrue(self.row(r.stdout).startswith("FAIL"), text)
+
+    def test_an_underscore_in_an_identifier_is_still_not_a_verdict(self):
+        # The other side of the underscore rule: the token's own boundary
+        # must still hold, so "ACCEPT_foo" does not declare ACCEPT and the
+        # underscore fix does not become a licence to end a word anywhere.
+        for text in ("VERDICT: ACCEPTEDISH\n", "VERDICT: ACCEPT_foo\n",
+                     "VERDICT: ACCEPT__foo\n"):
+            with self.subTest(text=text):
+                path = self.handback("# lane\n\n" + text)
+                r = self.check("--handback", path)
+                self.assertEqual(r.returncode, 0, text)
+                self.assertTrue(self.row(r.stdout).startswith("PASS"), text)
+
     # -- the false positives that must NOT fire --------------------------
 
     def test_a_block_quoted_quotation_of_the_contract_passes(self):
