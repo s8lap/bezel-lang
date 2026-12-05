@@ -1210,6 +1210,74 @@ class GcClaimsLedgerTest(_GcBase):
         self.assertNotIn("would reap landed worktree %s" % wt, r.stdout)
         self.assertNotIn("KEEP (a LIVE lane claims it)", r.stdout)
 
+    # ── fix #10318: a NUL byte in the ledger DELETED a live lane's worktree ──
+    #
+    # A NUL is U+0000, so it is VALID UTF-8 and the #10313 decode guard above
+    # accepts it BY DESIGN. It is still a byte the transport cannot carry: gawk
+    # PRESERVES it (the parse emits `/tmp/wt/\0ane-nu`) and the bash command
+    # substitution that reads awk's output silently DROPS it (bash sees
+    # `/tmp/wt/ane-nu`), so the path the guard compares is not the path the
+    # ledger names. A NUL that REPLACES a byte of the worktree column shortens
+    # the claimed path until it names no worktree, `claimed_by_live_lane`
+    # returns false, and --apply DELETES a live lane's tree while the ledger
+    # line still reads "1 live claim(s)".
+    #
+    # Both rows below run the --apply arm with the index aged and NO dry run in
+    # between: a dry run refreshes the index and the "active within 120m" guard
+    # then spares the tree, so a dry-run-only row would have missed this.
+
+    def nul_ledger(self, wt):
+        """A ledger whose WORKTREE column carries a NUL in place of the first
+        byte of the basename — valid UTF-8, so the decode guard accepts it, and
+        short enough once bash drops the NUL that the claimed path names no
+        worktree."""
+        p = self.tmp / "claims-nul.tsv"
+        data = ("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n"
+                + self.row(wt, "live:producing")).encode()
+        path = str(wt).encode()
+        i = data.index(path) + len(path) - len(wt.name.encode())
+        p.write_bytes(data[:i] + b"\x00" + data[i + 1:])
+        return p
+
+    def nul_status_ledger(self, wt):
+        """The QUIETER shape: a NUL in place of the first byte of the STATUS
+        column. awk's `st[k] ~ /^live/` then fails, so the claim is not printed
+        at all — the tree is deleted and the report is a FALSE "0 live
+        claim(s)", with nothing on stderr (the shell's null-byte warning only
+        fires on output it actually carries)."""
+        p = self.tmp / "claims-nul-status.tsv"
+        data = ("issue\tlane\tbranch\tworktree\thot\tstart\tstatus\n"
+                + self.row(wt, "live:producing")).encode()
+        i = data.index(b"live:producing")
+        p.write_bytes(data[:i] + b"\x00" + data[i + 1:])
+        return p
+
+    def test_a_nul_in_the_claims_ledger_refuses_the_apply_arm(self):
+        """THE REGRESSION (#10318), on the arm that DESTROYS: with the index
+        aged and no dry run first, the base reaped the tree of a lane that was
+        demonstrably live ("reap landed worktree …", summary `reaped=1 …
+        claimed=0`) and the tree was GONE afterwards."""
+        wt = self.landed_wt("lane-nul")
+        c = self.nul_ledger(wt)
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("reap landed worktree %s" % wt, r.stdout)
+        self.assertTrue(wt.exists(), r.stdout + r.stderr)
+
+    def test_a_nul_in_the_ledger_status_column_refuses_the_apply_arm(self):
+        """The status-column placement: the claim is DROPPED inside awk, so the
+        base printed "0 live claim(s)" — a false report of a successful read —
+        with nothing at all on stderr, and then deleted the tree."""
+        wt = self.landed_wt("lane-nul-status")
+        c = self.nul_status_ledger(wt)
+        r = self.gc("--worktrees", "--apply", claims=c, idle_min="120")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REFUSED (the claims ledger is unusable)", r.stdout)
+        self.assertNotIn("reap landed worktree %s" % wt, r.stdout)
+        self.assertNotIn("0 live claim(s)", r.stdout)
+        self.assertTrue(wt.exists(), r.stdout + r.stderr)
+
 
 class ReapStaleTest(unittest.TestCase):
     """End to end against the live process table, as a DRY-RUN. The processes

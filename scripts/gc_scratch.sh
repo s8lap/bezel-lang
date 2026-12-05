@@ -351,6 +351,48 @@ ledger_decodes() {
     }
     END { if (bad || need > 0) exit 1; exit 0 }'
 }
+# ledger_nul_free <file> — true when the file contains NO NUL byte.
+#
+# fix #10318: a NUL is U+0000, so it is VALID UTF-8 and `ledger_decodes`
+# accepts it by design. It is still a byte the transport cannot carry. awk
+# PRESERVES it (MEASURED, gawk 5.4.1: the parse below emits `/tmp/wt/\0ane-nu`)
+# and the bash command substitution that reads awk's output silently DROPS it
+# (MEASURED, bash 5.3.15: bash sees `/tmp/wt/ane-nu` — 15 bytes in, 14 out), so
+# what the guard compares is not what the ledger says:
+#   * a NUL that REPLACES a byte of the WORKTREE column shortens the claimed
+#     path until it names no worktree — `claimed_by_live_lane` returns false
+#     and --apply DELETES a live lane's tree while the ledger line still reads
+#     "1 live claim(s)";
+#   * a NUL that REPLACES a byte of the STATUS column makes awk's
+#     `st[k] ~ /^live/` fail, so the claim is not printed at all — the tree is
+#     deleted and the report is a FALSE "0 live claim(s)" with NOTHING on
+#     stderr (the shell's null-byte warning only fires on output it carries).
+# An INSERTED NUL happens to survive, because dropping it restores the path
+# byte for byte. That accident is why one placement deletes and another does
+# not; it is not a safety property, and it is not something to rely on.
+#
+# `od -An -v -tu1` prints DECIMAL BYTE VALUES, so the check never depends on
+# how the local awk treats a byte in the current locale — the same reason
+# `ledger_decodes` uses it. `-v` is REQUIRED: without it `od` collapses
+# repeated output lines to a single `*`, and a run of NUL bytes would be
+# hidden from the scan.
+#
+# `od`'s OWN exit status is checked, and so is awk's, and so is the SHAPE of
+# what `od` printed: a ledger the scan cannot read — or whose byte values it
+# cannot read as numbers — is NOT known to be NUL-free. Never "assume it is
+# fine": that is the fail-open shape this whole stack exists to remove.
+ledger_nul_free() {
+  local _od
+  _od="$(od -An -v -tu1 -- "$1" 2>/dev/null)" || return 1
+  printf '%s\n' "$_od" | LC_ALL=C awk '
+    {
+      for (i = 1; i <= NF; i++) {
+        if ($i !~ /^[0-9]+$/) { bad = 1; exit }   # not a byte value: untrustworthy
+        if ($i + 0 == 0)       { nul = 1; exit }
+      }
+    }
+    END { if (bad || nul) exit 1; exit 0 }'
+}
 _ledger_cands=()
 if [ -n "${BEZEL_STATUS_CLAIMS:-}" ]; then
   # The operator named the ledger: a malformed value is REFUSED, never
@@ -395,6 +437,16 @@ if [ -n "$CLAIMS_FILE" ]; then
   if ! ledger_decodes "$CLAIMS_FILE"; then
     CLAIMS_OK=0
     CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' is not valid UTF-8 (it does not decode)"
+  elif ! ledger_nul_free "$CLAIMS_FILE"; then
+    # fix #10318: a NUL is valid UTF-8, so the decode guard above accepts it by
+    # design, and bash's command substitution below DROPS it — the claimed path
+    # the guard sees is then not the path the ledger names, and --apply deletes
+    # a live lane's tree. UNUSABLE, exactly as an undecodable ledger is
+    # (fix #10313) and as one that could not be read at all is (fix #10302):
+    # the liveness evidence is UNKNOWN, so every scope that depends on it reaps
+    # NOTHING. See ledger_nul_free for the measured mechanism.
+    CLAIMS_OK=0
+    CLAIMS_BAD="the claims ledger '$CLAIMS_FILE' contains a NUL byte (the shell cannot carry one, so a claimed path would be silently shortened)"
   else
     # awk's EXIT STATUS is the evidence that the ledger was READ: a ledger that
     # cannot be read must not read as an empty one.
