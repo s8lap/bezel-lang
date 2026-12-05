@@ -300,7 +300,7 @@ proof-must-be-able-to-fail rule, and the 2056 recovery. Read it THERE, not here.
   only an issue that **no** commit names (a bookkeeping or duplicate issue), never a `fix #N`
   one — a hand-closed issue will not be closed by the eventual push. **⇒ R44 (2026-12-05): THE
   GATE PUSHED ON 2026-12-05 (19:59:12 NZDT, `origin/main` = `1c2c61064`) — so the issues its 402
-  commits name are closing as that push drains (a large push takes about ten minutes), and a
+  commits name CLOSED as that push drained (the drain ran 9m05s, ending 20:08:17 NZDT), and a
   commit picked after it stays open until the next push.**
   **CORRECTED 2026-12-05 (coordinator, after `fix #10312` landed as `a0b5aca173`).** This
   paragraph used to say the `closable` figure is computed from **commit messages only** and
