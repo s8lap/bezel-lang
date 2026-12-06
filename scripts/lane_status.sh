@@ -123,9 +123,37 @@ proc_hits() { # $1 = worktree path -> count of live build/test procs attributabl
     [ -n "$blink" ] && case "$c" in "$blink"*) n=$((n+1));; esac
   done
   # cmdline fallback: ccache/clang++/gmake/ninja/test binaries naming either path.
+  local filt='ccache|clang\+\+|cc1plus|ninja|gmake|make|cmake|bezel_tests|bezelc'
   local m
-  m=$(pgrep -a -f 'ccache|clang\+\+|cc1plus|ninja|gmake|make|cmake|bezel_tests|bezelc' 2>/dev/null \
-        | grep -cE -- "$wt|${blink:-__none__}" || true)
+  case "$wt$blink" in
+  *$'\n'*)
+    # ⚠ A path that carries a NEWLINE must never become a grep pattern.  GNU
+    # grep splits a pattern at a newline into SEPARATE patterns, so the path's
+    # TAIL becomes an independent alternative and the column counts processes
+    # that have nothing to do with the lane; and a tail carrying an ERE
+    # metacharacter makes the whole pattern invalid, so grep fails, `m` comes
+    # back EMPTY and the column reads ZERO for a busy lane (#10385).  A
+    # fixed-string match (-F) splits at a newline too, so it is not the fix.
+    # Here the paths are matched LITERALLY against each process's own cmdline,
+    # read from /proc: the cmdline is NUL-separated, so a newline inside a path
+    # survives intact (pgrep -a prints it as a SPACE), and a quoted bash
+    # pattern is literal.
+    m=0
+    local pid arg cmd
+    while read -r pid; do
+      [ -r "/proc/$pid/cmdline" ] || continue
+      cmd=""
+      while IFS= read -r -d '' arg; do cmd+="$arg "; done < "/proc/$pid/cmdline" 2>/dev/null
+      cmd="${cmd% }"
+      case "$cmd" in *"$wt"*) m=$((m+1)); continue;; esac
+      [ -n "$blink" ] && case "$cmd" in *"$blink"*) m=$((m+1));; esac
+    done < <(pgrep -f "$filt" 2>/dev/null)
+    ;;
+  *)
+    m=$(pgrep -a -f "$filt" 2>/dev/null \
+          | grep -cE -- "$wt|${blink:-__none__}" || true)
+    ;;
+  esac
   echo $(( n > m ? n : m ))
 }
 
