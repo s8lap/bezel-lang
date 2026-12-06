@@ -548,7 +548,13 @@ sanitizer_unavailable_total=$(grep -aho '"native_sanitizer_unavailable_skips":[0
     "$logdir"/summary.*.json 2>/dev/null \
     | grep -oE '[0-9]+$' | awk '{t+=$1} END{print t+0}')
 sanitizer_unavailable_total="${sanitizer_unavailable_total:-0}"
-echo "NATIVE SANITIZER (all shards): $sanitizer_unavailable_total check(s) skipped (ASan/TSan runtime unavailable)"
+# fix #10395: same shape as the per-process line in test_main.cpp, and the
+# same defect — the parenthetical asserted "ASan/TSan runtime unavailable"
+# whatever the total was, so "0 check(s) skipped" (the oracle RAN across every
+# shard) sat beside a claim that it could not run. The new parenthetical
+# states the counter's definition: true for every value, and count-independent
+# so it cannot be paired with a different count.
+echo "NATIVE SANITIZER (all shards): $sanitizer_unavailable_total check(s) skipped (a count of 0 means the ASan/TSan runtime was available to every check that asked for it; a non-zero count means it was unavailable)"
 if [[ "$sanitizer_unavailable_total" -gt 0 ]]; then
     echo "############################################################"
     echo "## GATE FAILURE: native sanitizer oracle UNAVAILABLE for $sanitizer_unavailable_total check(s)"
@@ -578,7 +584,7 @@ checked_toolchain_total=$(grep -aho '"checked_toolchain_skips":[0-9]*' \
     "$logdir"/summary.*.json 2>/dev/null \
     | grep -oE '[0-9]+$' | awk '{t+=$1} END{print t+0}')
 checked_toolchain_total="${checked_toolchain_total:-0}"
-echo "CHECKED TOOLCHAIN (all shards): $checked_toolchain_total skip(s) (clang unavailable for the ASan link)"
+echo "CHECKED TOOLCHAIN (all shards): $checked_toolchain_total skip(s) (a count of 0 means clang was available for the ASan link; a non-zero count means it was not)"
 if [[ "$checked_toolchain_total" -gt 0 ]]; then
     echo "############################################################"
     echo "## GATE FAILURE: checked-toolchain oracle UNAVAILABLE for $checked_toolchain_total check(s)"

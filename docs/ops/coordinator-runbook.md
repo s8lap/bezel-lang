@@ -973,12 +973,20 @@ under a named wrong fix. Rows already landed are not pruned retroactively.
   compiler-rt ASan runtime, so `clang++ -fsanitize=address` links, runs and
   produces real findings. The general shape: a missing package is not a missing
   runtime, and a line of output is not a capability. **Read the COUNTER, not the
-  parenthetical** — the harness prints
+  parenthetical** — until #10395 the harness printed
   `NATIVE SANITIZER: <counter> check(s) skipped (ASan/TSan runtime unavailable — …)`
-  *whatever* the counter is, so the parenthetical carries no information at all
-  (#7122, quoted from `tests/test_main.cpp:348-364`). Quote the counters, and
-  plant a sentinel that must trip the sanitizer, so a zero leak count on a
-  *disarmed* leg does not read like a clean one.
+  *whatever* the counter was, so the parenthetical carried no information at all
+  (#7122, quoted from `tests/test_main.cpp:348-364`). **That defect is FIXED**
+  (#10395): the parenthetical now states the counter's DEFINITION and is true
+  for every value —
+  `NATIVE SANITIZER: <counter> check(s) skipped (a count of 0 means the ASan/TSan runtime was available to every check that asked for it; a non-zero count means it was unavailable — …)`
+  — so `0 check(s) skipped` now says, in words, that the leg RAN. The two
+  sibling lines were fixed the same way (`NATIVE SANITIZER INFRA: …`, `CHECKED
+  TOOLCHAIN: …`): their parentheticals used to assert a failure whatever the
+  counter was, and a lane quoted `clang unavailable for the ASan link` as a
+  capability claim. Quote the counters, and plant a sentinel that must trip the
+  sanitizer, so a zero leak count on a *disarmed* leg does not read like a
+  clean one.
   The real hazard is narrower and sharper: the `runUnderAsan*` helpers return
   `-1` for **toolchain unavailable, compile failure AND link failure alike**, and
   every caller writes `if (rc == -1) return;`. So a *link* break makes the

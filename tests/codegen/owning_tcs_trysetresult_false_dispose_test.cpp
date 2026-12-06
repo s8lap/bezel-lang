@@ -49,12 +49,26 @@
 // exactly this question, so this arm stays on the same definition the rest of
 // codegen uses rather than a fourth hand-rolled copy.
 //
-// ASAN NOTE. The harness ASan leg prints `NATIVE SANITIZER: 0 check(s) skipped
-// (ASan/TSan runtime unavailable …)`, which means it cannot be cited as having
-// proved anything (#3734). Every ASan number in this file therefore comes from
-// a hand-driven `bezelc --sanitize=address` build, whose binary was verified
-// to carry 172 `__asan` symbols, with a deliberate 1-`malloc`-4096 leak as the
-// sensitivity control proving LSan actually fires on this host.
+// ASAN NOTE (corrected by #10395, #7122). The harness ASan leg prints
+// `NATIVE SANITIZER: 0 check(s) skipped (…)`, and the parenthetical used to
+// read `(ASan/TSan runtime unavailable …)` WHATEVER the counter was — an
+// unconditional literal, not a statement about this box. So "0 check(s)
+// skipped" (nothing skipped: the leg RAN) sat beside a claim that the runtime
+// was unavailable, and reading the parenthetical instead of the counter is
+// what made a lane in R35 report a capability this box does not have. The
+// parenthetical now states the counter's DEFINITION — a count of 0 means the
+// runtime was available to every check that asked for it, a non-zero count
+// means it was unavailable — so the counter is the signal and the line says so
+// in words. Quote the COUNTER, never the parenthetical.
+//
+// Every ASan number in this file still comes from a hand-driven
+// `bezelc --sanitize=address` build, whose binary was verified to carry 172
+// `__asan` symbols, with a deliberate 1-`malloc`-4096 leak as the
+// sensitivity control proving LSan actually fires on this host. That
+// methodology is unchanged and is not what this note is about: it is the
+// hand-driven build's LSan SENSITIVITY CONTROL (a planted leak that must be
+// reported), not the harness's own skip counter, that this file's numbers
+// rest on.
 //
 // The suite also carries:
 //   - a DIFFERENTIAL CONTROL: the FIRST (accepted) `TrySetResult` must still

@@ -588,8 +588,32 @@ int main(int argc, char** argv) {
     const std::size_t nativeSanitizerSkips =
         ::bezel::native_test::nativeSanitizerUnavailableSkips().load(
             std::memory_order_relaxed);
+    // fix #10395: the parenthetical is part of the SAME sentence as the
+    // counter, so it must be TRUE for every value the counter can take — and
+    // it used not to be. The old text read
+    //     "NATIVE SANITIZER: 0 check(s) skipped (ASan/TSan runtime unavailable
+    //      — see ...)"
+    // i.e. it asserted that the runtime was unavailable WHATEVER the counter
+    // was, so "0 check(s) skipped" (nothing skipped: the leg RAN) sat beside a
+    // claim that it could not run. The parenthetical is UNCONDITIONAL boiler-
+    // plate — it is a string literal here, not a function of the counter (see
+    // the "print it UNCONDITIONALLY" comment above) — and at least a dozen
+    // handbacks across R44 read the parenthetical instead of the counter and
+    // declared the ASan leg unrunnable (#10395; the same defect was already
+    // recorded against this line in #7122).
+    //
+    // The new text states the counter's DEFINITION, which is true for every
+    // value: a count of 0 means the runtime was available to every check that
+    // asked for it; a non-zero count means it was unavailable. It is also
+    // COUNT-INDEPENDENT on purpose: scripts/agent_check.sh's merged summary
+    // (agent_check.sh:443-457) SUMS the counter across shards but keeps ONE
+    // shard's parenthetical verbatim, so a parenthetical that varied with the
+    // count could be paired with a DIFFERENT count and read backwards. This
+    // one is the same text whatever the count, so the merged line stays true.
     std::cout << "NATIVE SANITIZER: " << nativeSanitizerSkips
-              << " check(s) skipped (ASan/TSan runtime unavailable — see"
+              << " check(s) skipped (a count of 0 means the ASan/TSan runtime"
+                 " was available to every check that asked for it; a non-zero"
+                 " count means it was unavailable — see"
                  " tests/native_test_harness.hpp sanitizerRuntimeMaster())\n";
 
     // fix #4563: the SIBLING of the line above, for the other two outcomes the
@@ -610,10 +634,17 @@ int main(int argc, char** argv) {
     // and deliberately not the word "failure(s)" so it cannot be confused with
     // aot_support.hpp's `INFRA: N failure(s)` tally (a different subsystem,
     // asserted on by tests/support/aot_infra_loud_3007_test.cpp).
+    // fix #10395: the SAME shape as the line above — the parenthetical used
+    // to assert "the leg's own setup failed" whatever the counter was, so
+    // "0 build/link/exec break(s)" (nothing broke) sat beside a claim that
+    // the setup had failed. Same fix: state the counter's definition, true
+    // for every value, and count-independent so the merged (summed) line
+    // stays true.
     const std::size_t nativeSanitizerInfra =
         ::bezel::test::asanInfraFailures().load(std::memory_order_relaxed);
     std::cout << "NATIVE SANITIZER INFRA: " << nativeSanitizerInfra
-              << " build/link/exec break(s) (the leg's own setup failed — see"
+              << " build/link/exec break(s) (a count of 0 means the leg's own"
+                 " setup did not fail; a non-zero count means it did — see"
                  " tests/support/asan_infra_failure.hpp)\n";
 
     // fix #3733: loud, not silent. runAotChecked's toolchain probe at
@@ -630,10 +661,16 @@ int main(int argc, char** argv) {
     // (scripts/gate/summary.py's _LEGACY_HEAD_RE/_LEGACY_TOTAL_RE, which
     // tests/run_parallel.sh's dual-read agreement check depends on) is
     // untouched.
+    // fix #10395: the THIRD member of the family, and the one a lane
+    // misread in R44 ("clang unavailable for the ASan link" was quoted as a
+    // statement that clang was unavailable). Same shape, same fix: the
+    // parenthetical states the counter's definition — true for every value,
+    // and count-independent so the merged (summed) line stays true.
     const std::size_t checkedToolchainSkips =
         ::bezel::test::checkedToolchainSkips().load(std::memory_order_relaxed);
     std::cout << "CHECKED TOOLCHAIN: " << checkedToolchainSkips
-              << " skip(s) (clang unavailable for the ASan link — see"
+              << " skip(s) (a count of 0 means clang was available for the ASan"
+                 " link; a non-zero count means it was not — see"
                  " tests/support/aot_support.hpp runAotCheckedImpl)\n";
 
     // #6706: under BEZEL_AOT_LINK=self-contained, how many AOT builds linked
