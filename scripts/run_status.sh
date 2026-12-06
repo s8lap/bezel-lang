@@ -45,6 +45,14 @@
 #              are the closures the push will really produce -- not the raw
 #              count of issues the range names, which includes the ones that
 #              are already closed and will not be closed again.
+#              The row ALSO NAMES ITS PROVENANCE (#10339): a trailing
+#              [scripts=<checkout> @ <sha> range=<range> tree=<worktree>]
+#              says WHICH checkout's scripts/ produced the figure, the range
+#              that was measured, and the tree the range was read from. Two
+#              checkouts of ONE repository print two different figures for
+#              the same range, and without the name the two rows are
+#              indistinguishable -- a green, confident number about a tree
+#              nobody asked about.
 #   lanes      active lane count from scripts/lane_status.sh, with the live
 #              per-lane build-process count and the box-wide heavy-process count.
 #   pool       live lanes of the firm pool, counted from the run's claims.tsv
@@ -240,12 +248,15 @@ probe_disk() {
 
 probe_staging() {
   local st=OK br tip ahead banked
+  # THE RANGE THIS ROW MEASURES. Named in the row itself, so a reader can
+  # reproduce the figure by hand (see WHICH CHECKOUT PRODUCED THIS FIGURE).
+  local range="origin/main..HEAD"
   if ! git -C "$STAGING" rev-parse --git-dir >/dev/null 2>&1; then
     row staging FLAG "n/a ($STAGING is not a git worktree)"; ACTIONS+=("staging: check --staging path"); return
   fi
   br="$(git -C "$STAGING" branch --show-current 2>/dev/null)"
   tip="$(git -C "$STAGING" rev-parse --short HEAD 2>/dev/null)"
-  ahead="$(git -C "$STAGING" rev-list --count origin/main..HEAD 2>/dev/null || echo n/a)"
+  ahead="$(git -C "$STAGING" rev-list --count "$range" 2>/dev/null || echo n/a)"
   # THE HAUL IS THE GITHUB-CLOSABLE SET, not the subject-only fix set.
   # MEASURED 2026-11-03 (the R38 run): a `narrow #NNNN:` subject names an
   # issue in PROSE, but `narrow` is NOT a GitHub closing keyword, so such a
@@ -277,10 +288,37 @@ probe_staging() {
   # the status OK: a SILENT ZERO that looked healthy, on the very number the
   # run's haul target is measured against. The ledger now prints `unknown`
   # for that case, and a row that cannot measure the haul FLAGS.
-  ledger_out="$(cd "$STAGING" && "$HERE/pick_ledger.sh" origin/main..HEAD 2>/dev/null)"
+  ledger_out="$(cd "$STAGING" && "$HERE/pick_ledger.sh" "$range" 2>/dev/null)"
   banked="$(printf '%s\n' "$ledger_out" | sed -n 's/^github-closable issues open now (newly closable): \([0-9]*\).*/\1/p')"
   unknown_states="$(printf '%s\n' "$ledger_out" | sed -n 's/^github-closable issues whose state is unknown: \([0-9]*\).*/\1/p')"
   fixes_named="$(printf '%s\n' "$ledger_out" | sed -n 's/^distinct fix issues: \([0-9]*\).*/\1/p')"
+  #
+  # WHICH CHECKOUT PRODUCED THIS FIGURE (#10339). MEASURED 2026-12-06: the
+  # SAME range -- origin/main..HEAD of THIS staging tree -- was read 60 by the
+  # MAIN checkout's copy of these scripts and 58 by the staging tree's own
+  # copy. Both rows were green, both said "r30-c1 @ 2c628d3e9 | +64 over
+  # origin/main", and NEITHER said WHICH checkout's scripts/ had produced the
+  # number, so the two figures were indistinguishable -- a confident number
+  # about a tree nobody asked about.
+  #
+  # The cause is structural, not a typo: this row is produced by whichever
+  # copy of run_status.sh the caller invoked, and that copy calls its OWN
+  # sibling scripts/pick_ledger.sh, whose answer depends on that copy's
+  # revision. So the row now NAMES the checkout whose scripts/ produced the
+  # figure, the range that was measured, and the tree the range was read
+  # from. A reader can then reproduce the number with
+  #     cd <tree> && <checkout>/scripts/pick_ledger.sh <range>
+  # and see for themselves that it belongs to the tree they read. The name is
+  # the SCRIPTS' checkout, never the tree: naming the tree alone is the same
+  # defect wearing a label, because the figure did not come from the tree's
+  # own scripts.
+  local scripts_root scripts_sha staging_root
+  scripts_root="$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null)"
+  [ -n "$scripts_root" ] || scripts_root="$HERE"
+  scripts_sha="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null)"
+  [ -n "$scripts_sha" ] || scripts_sha="unknown"
+  staging_root="$(git -C "$STAGING" rev-parse --show-toplevel 2>/dev/null)"
+  [ -n "$staging_root" ] || staging_root="$STAGING"
   if [ -z "$banked" ]; then
     banked="unknown"
     st=FLAG
@@ -295,7 +333,7 @@ probe_staging() {
   if [ "$banked" != unknown ] && [ "$banked" -ge "$TARGET" ]; then st=FLAG
     ACTIONS+=("staging: $banked issues GitHub would close (target $TARGET) — run scripts/pregate.sh, then gate")
   fi
-  row staging "$st" "${br:-(detached)} @ $tip | +$ahead over origin/main | closable $banked/$TARGET | fix-named $fixes_named"
+  row staging "$st" "${br:-(detached)} @ $tip | +$ahead over origin/main | closable $banked/$TARGET | fix-named $fixes_named [scripts=$scripts_root @ $scripts_sha range=$range tree=$staging_root]"
 }
 
 # The LIVE POOL. A claim's CURRENT status is its LAST row (claims.tsv is
