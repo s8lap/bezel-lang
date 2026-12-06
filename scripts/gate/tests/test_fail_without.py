@@ -12,20 +12,30 @@ fake:
     with no row in it is not evidence);
   * a DIRTY tree is refused, because step 6 of the proof runs
     `git reset --hard HEAD` and would destroy the lane's uncommitted work;
+  * the DIRTY refusal comes BEFORE the new options' argument errors, so a
+    correctness refusal is never masked by an argument error (#10410);
   * a run leaves the worktree EXACTLY as it found it;
   * the row the lane names must be the row that goes RED (#10404's hole 2:
     a filter broad enough to cover a row the fix REPAIRS let a base-green
     new row through, and the shipped tool exited 0 on it);
+  * the expected row must be QUALIFIED as `Suite.test_name` (#10410: the
+    BARE form matches a row of that name in ANY suite, and the banked tool
+    exited 0 on it, with the lane's own row green without the fix);
   * the base must be the fix's own parent (#10404's hole 3: the shipped tool
     accepted ANY ancestor of the fix as the base and still exited 0);
   * an early exit leaves NO copy of the tool in $TMPDIR (#10404: the EXIT
     trap was armed after the early refusals, so every one of them dropped a
-    20 KB copy there).
+    20 KB copy there);
+  * the `[ FAIL ] ` row format is the REPO'S OWN format, taken from
+    tests/test_main.cpp (#10410: the tool's parser and this file's fake
+    runner were two copies of that convention with nothing tying either of
+    them to the harness).
 
 Every row that pins a guard is also run against a MUTANT of the shipped tool
 in which that guard is removed, so the row is RED under a plausible wrong fix
 rather than only GREEN under the shipped one.
 """
+import hashlib
 import os
 import pathlib
 import re
@@ -35,6 +45,9 @@ import tempfile
 import unittest
 
 from orch_tools_support import SCRIPTS, WANT, Repo, git_env
+
+REPO = SCRIPTS.parent
+TEST_MAIN = REPO / "tests" / "test_main.cpp"
 
 
 # The fake runner.  It stands in for scripts/agent_check.sh: it reports RED
@@ -106,6 +119,74 @@ exit 0
 # pins nothing, so it is GREEN without the fix.
 ROWS = "Suite.row fix new_test.txt\nSuite.new_row none added_by_fix.txt\n"
 
+# The same rows PLUS a row of the SAME NAME in ANOTHER suite.  This is the
+# fixture #10410's bare-form defect needs: "Suite.new_row" is the fix's own
+# new row and is GREEN without the fix, while "OtherSuite.new_row" is RED
+# without the fix.  The BARE form "new_row" matches "OtherSuite.new_row" in
+# ANY suite, so the banked tool certified the proof on THAT row's redness
+# while the lane's own row stayed green without the fix.
+ROWS_WITH_ANOTHER_SUITE = (
+    "Suite.row fix new_test.txt\n"
+    "Suite.new_row none added_by_fix.txt\n"
+    "OtherSuite.new_row fix other_test.txt\n"
+)
+
+# --- the `[ FAIL ] ` row format, and the three copies of it --------------------
+#
+# The repo's harness prints a failing row as "[ FAIL ] Suite.name"
+# (tests/test_main.cpp).  That convention exists in THREE copies: the
+# harness's own print, this file's fake runner, and the tool's parser.  Only
+# the harness's is the definition; the other two are copies, and nothing tied
+# them to it.  The row that uses these helpers pins all three to the
+# harness's own literal.
+#
+# ⚠ WHAT THE DRIFT WOULD COST, MEASURED (rev-n126): a tool whose parser
+# stops reading the repo's format REFUSES every legitimate invocation (the
+# failing row names come back empty, the counts disagree, the tool exits
+# non-zero).  So the drift is FAIL-CLOSED, not a false acceptance, and this
+# is a DRIFT RISK rather than the #10322 shape.
+HARNESS_FAIL_RE = re.compile(r'std::cout << "(\[\s+FAIL\s+\]) "')
+FAKE_FAIL_RE = re.compile(r'echo "(\[\s+FAIL\s+\]) \$name"')
+TOOL_PARSER_RE = re.compile(r"leg_failed_rows\(\) \{.*?\n\}\n", re.S)
+
+
+def harness_fail_prefix(text):
+    """The literal the repo's harness prints before a failing row's name."""
+    m = HARNESS_FAIL_RE.search(text)
+    return m.group(1) if m else None
+
+
+def fake_fail_prefix(text):
+    """The same literal, as this file's fake runner prints it."""
+    m = FAKE_FAIL_RE.search(text)
+    return m.group(1) if m else None
+
+
+def sed_escaped(prefix):
+    """The same literal, escaped the way the tool's sed pattern spells it."""
+    return prefix.replace("[", r"\[").replace("]", r"\]")
+
+
+def fail_format_mismatches(tool_src, harness_text, fake_text):
+    """What does not agree between the harness, the fake runner and the tool.
+
+    Returns a list of human-readable mismatches; EMPTY when the three agree.
+    """
+    problems = []
+    prefix = harness_fail_prefix(harness_text)
+    if prefix is None:
+        return ["tests/test_main.cpp prints no '[ FAIL ] ' row line"]
+    fake = fake_fail_prefix(fake_text)
+    if fake != prefix:
+        problems.append("the fake runner prints %r but the harness prints %r"
+                        % (fake, prefix))
+    m = TOOL_PARSER_RE.search(tool_src)
+    if m is None:
+        problems.append("the tool has no leg_failed_rows function")
+    elif sed_escaped(prefix) not in m.group(0):
+        problems.append("the tool's leg_failed_rows does not read %r" % prefix)
+    return problems
+
 # The mutations.  Each removes ONE guard from the shipped tool, so the row
 # that pins that guard can be shown to be RED under the mutant.
 #
@@ -142,6 +223,26 @@ EXPECTED_ROW_MUTATION = re.compile(
 # #10404 measured: every early refusal drops a 20 KB copy of the tool into
 # $TMPDIR, because the trap that removes it was armed only later.
 EARLY_TRAP_MUTATION = re.compile(r"^trap 'rc=\$\?;[^\n]*\n", re.M)
+
+# M6: the expected row's FORM check.  Removing it puts the tool back in the
+# state #10410 measured: the BARE form ("new_row") matches a row of that
+# name in ANY suite, so a faking input exits 0 with the lane's own row green
+# without the fix.
+BARE_FORM_MUTATION = re.compile(r'case "\$EXPECT_ROW" in\n.*?\nesac\n', re.S)
+
+# M7: the DEFERRED argument errors.  Restoring the in-parse-loop refusal
+# puts the tool back in the state #10410 measured: the new options' parse
+# errors are reported BEFORE the dirty-tree check, so a dirty tree plus a
+# malformed new option never reaches the CORRECTNESS refusal that protects
+# the lane's uncommitted work.
+DEFERRED_ORDER_MUTATION = re.compile(
+    r'DEFERRED_ARG_ERROR="(--expect-base|--expect-failing-row) needs a value"; break')
+
+# M8: the tool's parser reading the repo's OWN `[ FAIL ] ` format.  Removing
+# that arm puts the tool back in the state its FIRST version was in: it read
+# only a stock gtest's "[  FAILED  ]" form, so it could not read this repo's
+# harness at all.
+FAIL_FORMAT_MUTATION = re.compile(re.escape("-e 's/^\\[ FAIL \\] //p' "))
 
 
 class FailWithoutTest(unittest.TestCase):
@@ -200,6 +301,24 @@ class FailWithoutTest(unittest.TestCase):
         """A commit that is an ancestor of the fix but NOT its parent."""
         return self.repo.out("rev-parse", "HEAD~2")
 
+    def use_rows_with_another_suite(self):
+        """The fixture #10410's bare-form defect needs.
+
+        It adds a row of the SAME NAME ("new_row") in ANOTHER suite, which is
+        RED without the fix, next to the fix's own new row "Suite.new_row",
+        which is GREEN without the fix.  The bare form "new_row" matches
+        "OtherSuite.new_row" in ANY suite, so the banked tool certified the
+        proof on THAT row's redness while the lane's own row stayed green.
+
+        The commit becomes the new BASE, so the fix that follows is still the
+        fix's own parent (the tool certifies only that base).
+        """
+        self.repo.write("rows.txt", ROWS_WITH_ANOTHER_SUITE)
+        self.repo.write("other_test.txt", "the other row\n")
+        self.repo.commit("rows for the other-suite fixture\n\n" + WANT,
+                         ["rows.txt", "other_test.txt"])
+        self.base = self.repo.out("rev-parse", "HEAD")
+
     # -- running the tool --------------------------------------------------
 
     def tool(self, base, sha, filter="Suite.row", test_files=("new_test.txt",),
@@ -230,6 +349,20 @@ class FailWithoutTest(unittest.TestCase):
             "test": (self.repo.root / "new_test.txt").read_text(),
         }
 
+    def manifest(self):
+        """A PER-FILE manifest of the throwaway repo: sha256 per file.
+
+        Every file, tracked or not, so that "nothing was destroyed" is a
+        statement about BYTES and not about the status line alone.
+        """
+        out = {}
+        for p in sorted(self.repo.root.rglob("*")):
+            rel = p.relative_to(self.repo.root)
+            if ".git" in rel.parts or not p.is_file():
+                continue
+            out[rel.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+        return out
+
     def mutant(self, pattern):
         """The shipped tool with ONE guard removed, written out as a script."""
         src = (SCRIPTS / "fail_without.sh").read_text()
@@ -237,6 +370,22 @@ class FailWithoutTest(unittest.TestCase):
         self.assertEqual(n, 1, "the mutation did not apply: the shipped tool's "
                                 "text has changed shape")
         p = pathlib.Path(self._tmp.name) / ("mutant_%d.sh" % abs(hash(pattern.pattern)))
+        p.write_text(mutated)
+        p.chmod(0o755)
+        return str(p)
+
+    def mutant_repl(self, pattern, repl, expect_n=1):
+        """The shipped tool with ONE guard CHANGED, written out as a script.
+
+        The same idea as mutant(), but the guard is REWRITTEN rather than
+        deleted -- which is what a mutation that moves a refusal back to an
+        earlier point in the script needs.
+        """
+        src = (SCRIPTS / "fail_without.sh").read_text()
+        mutated, n = pattern.subn(repl, src)
+        self.assertEqual(n, expect_n, "the mutation did not apply: the shipped "
+                                      "tool's text has changed shape")
+        p = pathlib.Path(self._tmp.name) / ("mutantR_%d.sh" % abs(hash(repl)))
         p.write_text(mutated)
         p.chmod(0o755)
         return str(p)
@@ -395,6 +544,109 @@ class FailWithoutTest(unittest.TestCase):
         held = self.tool(self.base, fix, expect_row="Suite.row", **args)
         self.assert_proof_held(held)
 
+    # -- the expected row's FORM (#10410) ------------------------------------
+
+    def test_the_bare_expected_row_form_is_refused(self):
+        # #10410's defect 1.  The BARE form "new_row" matches a row of that
+        # name in ANY suite.  The fixture has "OtherSuite.new_row" RED
+        # without the fix and the fix's own "Suite.new_row" GREEN without
+        # it, so the banked tool certified the proof (exit 0) on a row that
+        # is not the lane's.  The bare form must be REFUSED, and refused
+        # BEFORE any leg runs, so nothing is measured on an ambiguous claim.
+        self.use_rows_with_another_suite()
+        fix = self.add_fix()
+        before = self.snapshot()
+        r = self.tool(self.base, fix, filter="row",
+                      test_files=("new_test.txt", "added_by_fix.txt"),
+                      expect_row="new_row")
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn("must be QUALIFIED", o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o)
+        # Nothing was measured, so the transcript has no legs in it.
+        self.assertNotIn("step 5", o)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_bare_and_the_qualified_expected_row_are_told_apart(self):
+        # The DISCRIMINATING PAIR from ONE baseline: the same repo, the same
+        # base, the same filter -- two invocations that differ ONLY in the
+        # expected row.  The BARE form (which names a row that exists in
+        # another suite) is REFUSED; the QUALIFIED form that names the row
+        # the fix repairs is accepted, and its legs go RED then GREEN.
+        self.use_rows_with_another_suite()
+        fix = self.add_fix()
+        args = dict(filter="row",
+                    test_files=("new_test.txt", "added_by_fix.txt"))
+        refused = self.tool(self.base, fix, expect_row="new_row", **args)
+        ro = self.out(refused)
+        self.assertEqual(refused.returncode, 2, ro)
+        self.assertIn("must be QUALIFIED", ro)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", ro)
+        held = self.tool(self.base, fix, expect_row="Suite.row", **args)
+        self.assert_proof_held(held)
+
+    # -- the DIRTY refusal comes FIRST (#10410) -----------------------------
+
+    def test_a_malformed_new_option_reports_the_dirty_tree_first(self):
+        # #10410's defect 2.  The dirty-tree refusal is a CORRECTNESS
+        # refusal: step 6 runs 'git reset --hard HEAD', which would DESTROY
+        # the lane's uncommitted work.  The banked tool reported the NEW
+        # options' parse errors FIRST, so a dirty tree plus a malformed new
+        # option never reached the refusal that protects the work.  The
+        # DIRTY refusal must come first, and the uncommitted work must
+        # survive BYTE-IDENTICALLY (a per-file manifest, not the status line
+        # alone).
+        fix = self.add_fix()
+        # (1) On a CLEAN tree the malformed option is still reported, with
+        # the banked tool's exit code, stream and text.
+        clean = self.tool(self.base, fix, extra=("--expect-base",))
+        co = self.out(clean)
+        self.assertEqual(clean.returncode, 2, co)
+        self.assertIn("--expect-base needs a value", co)
+        self.assertNotIn("REFUSING to run", co)
+        # (2) On a DIRTY tree the CORRECTNESS refusal comes first, and the
+        # parse error is not what the caller is told.
+        (self.repo.root / "wip.txt").write_text("uncommitted work\n")
+        before = self.manifest()
+        dirty = self.tool(self.base, fix, extra=("--expect-base",))
+        o = self.out(dirty)
+        self.assertEqual(dirty.returncode, 2, o)
+        self.assertIn("REFUSING to run", o)
+        self.assertIn("DIRTY", o)
+        self.assertNotIn("needs a value", o)
+        # And the lane's uncommitted work is still there, byte for byte.
+        self.assertEqual(self.manifest(), before)
+        self.assertTrue((self.repo.root / "wip.txt").exists())
+
+    # -- the `[ FAIL ] ` row format is the repo's own ------------------------
+
+    def test_the_fail_row_format_is_the_harness_own_format(self):
+        # The repo's harness prints a failing row as "[ FAIL ] Suite.name"
+        # (tests/test_main.cpp).  That convention exists in THREE copies:
+        # the harness's own print, this file's fake runner, and the tool's
+        # parser.  Nothing tied the two copies to the harness, so the suite
+        # would stay green if the harness's format drifted away from them.
+        #
+        # ⚠ WHAT THE DRIFT WOULD COST, MEASURED (rev-n126): a tool whose
+        # parser stops reading the repo's format REFUSES every legitimate
+        # invocation, so the drift is FAIL-CLOSED -- it is a drift RISK, not
+        # a false-acceptance hole.
+        problems = fail_format_mismatches(
+            (SCRIPTS / "fail_without.sh").read_text(),
+            TEST_MAIN.read_text(),
+            FAKE_RUNNER)
+        self.assertEqual(problems, [], "\n".join(problems))
+        # NEGATIVE CONTROL: the comparison must be able to DETECT a
+        # difference, or this row is vacuous.  A harness that printed a
+        # stock gtest's format has to make it fail.
+        drifted = TEST_MAIN.read_text().replace("[ FAIL ] ", "[  FAILED  ] ")
+        self.assertNotEqual(
+            fail_format_mismatches(
+                (SCRIPTS / "fail_without.sh").read_text(), drifted, FAKE_RUNNER),
+            [],
+            "the comparison cannot see a harness that stopped printing "
+            "'[ FAIL ] ', so the row above is vacuous")
+
     # -- the $TMPDIR hygiene ------------------------------------------------
 
     def test_an_early_exit_leaves_no_copy_of_the_tool_in_tmpdir(self):
@@ -478,6 +730,44 @@ class FailWithoutTest(unittest.TestCase):
             self.assertEqual(leftovers, [],
                              "the mutant left no copy behind, so the row that "
                              "pins the early trap does not discriminate")
+
+    def test_the_bare_form_row_is_red_when_the_form_check_is_removed(self):
+        # M6: a tool that ACCEPTS the bare form -- the banked tool's
+        # behaviour, and the defect #10410 names.  The faking input must be
+        # certified by the mutant, or the row that pins the form check does
+        # not discriminate.
+        self.use_rows_with_another_suite()
+        fix = self.add_fix()
+        mutant = self.mutant(BARE_FORM_MUTATION)
+        r = self.tool(self.base, fix, filter="row",
+                      test_files=("new_test.txt", "added_by_fix.txt"),
+                      expect_row="new_row", script=mutant)
+        with self.assertRaises(AssertionError):
+            self.assertEqual(r.returncode, 2, self.out(r))
+
+    def test_the_dirty_row_is_red_when_the_parse_errors_come_first(self):
+        # M7: a tool that reports the new options' parse errors in the parse
+        # loop -- the banked tool's order, and the defect #10410 names: the
+        # CORRECTNESS refusal is masked.  The DIRTY refusal must be missing
+        # from the mutant's output, or the row that pins the order does not
+        # discriminate.
+        fix = self.add_fix()
+        (self.repo.root / "wip.txt").write_text("uncommitted work\n")
+        mutant = self.mutant_repl(DEFERRED_ORDER_MUTATION,
+                                   r'die2 "\1 needs a value"', expect_n=2)
+        r = self.tool(self.base, fix, extra=("--expect-base",), script=mutant)
+        with self.assertRaises(AssertionError):
+            self.assertIn("REFUSING to run", self.out(r))
+
+    def test_the_fail_format_row_is_red_when_the_tool_stops_reading_the_harness_format(self):
+        # M8: a tool whose parser reads only a stock gtest's format -- the
+        # state the tool's FIRST version was in, and the drift the static row
+        # exists to catch.
+        mutant = self.mutant(FAIL_FORMAT_MUTATION)
+        problems = fail_format_mismatches(
+            pathlib.Path(mutant).read_text(), TEST_MAIN.read_text(), FAKE_RUNNER)
+        with self.assertRaises(AssertionError):
+            self.assertEqual(problems, [], "\n".join(problems))
 
 
 if __name__ == "__main__":

@@ -38,6 +38,16 @@
 # REFUSES to run on a dirty tree, and it leaves the worktree EXACTLY as it
 # found it (both are checked, and both are printed).
 #
+# THE DIRTY REFUSAL COMES FIRST.  It is a CORRECTNESS refusal (it protects
+# the lane's uncommitted work), so it is reported BEFORE the new options'
+# argument errors: a lane with uncommitted work and a typo in a new option
+# must be told that its work is at risk, not that its argument is malformed.
+# MEASURED (#10410): the banked tool reported the parse error first, so the
+# correctness refusal never reached the caller.  The two new options'
+# "needs a value" arms are therefore DEFERRED past the dirty check (see
+# DEFERRED_ARG_ERROR below), and the expected-row FORM check lives with the
+# other claim checks, which are already after the dirty check.
+#
 # USAGE.
 #   scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
 #                          --expect-failing-row <row> [--area <group>]
@@ -60,12 +70,16 @@
 #                 ancestor thousands of commits old and still exited 0.)
 #   --expect-failing-row
 #                 the row the lane EXPECTS to go RED when the fix is
-#                 reverted: its gtest name (`Suite.test_name`, or the bare
-#                 `test_name`).  The tool REFUSES a run whose base leg was
-#                 red because of some OTHER row: a filter broad enough to
-#                 cover a row the fix REPAIRS lets a base-green new row
-#                 through.  (MEASURED: #10404's hole 2 — the shipped tool
-#                 exited 0 on exactly that input.)
+#                 reverted: its gtest name, QUALIFIED as `Suite.test_name`.
+#                 The BARE form (`test_name`) is REFUSED: it matches a row of
+#                 that name in ANY suite, so a proof could be certified
+#                 against a row in another suite.  (MEASURED: #10410 — the
+#                 banked tool's bare form exited 0 with the lane's own row
+#                 GREEN without the fix.)  The tool also REFUSES a run whose
+#                 base leg was red because of some OTHER row: a filter broad
+#                 enough to cover a row the fix REPAIRS lets a base-green new
+#                 row through.  (MEASURED: #10404's hole 2 — the shipped
+#                 tool exited 0 on exactly that input.)
 #   --area        the test area group, passed straight to agent_check.sh.
 #   --test-files  a test-side file that must SURVIVE the revert, restored
 #                 from <sha> after the revert so the new row still EXISTS.
@@ -87,9 +101,11 @@
 #   1  the proof did NOT hold: a leg was not what it must be (the base leg
 #      was not RED, or the tip leg was not GREEN).  The transcript says which.
 #   2  UNMEASURED: this script refused, or could not measure (dirty tree,
-#      bad arguments, the revert did not land, the revert errored, the filter
-#      matched zero tests, the run produced no summary, the restore failed).
-#      An UNMEASURED leg is NOT a pass and NOT a failure: it is no evidence.
+#      bad arguments — including an expected row that is not QUALIFIED as
+#      `Suite.test_name` — the revert did not land, the revert errored, the
+#      filter matched zero tests, the run produced no summary, the restore
+#      failed).  An UNMEASURED leg is NOT a pass and NOT a failure: it is no
+#      evidence.
 #   3  MISCLAIMED: the invocation's CLAIM does not hold — the base is not the
 #      fix's parent, or the expected failing row did not fail on the base
 #      leg.  This is NEITHER 1 (a leg was measured and the proof is false)
@@ -166,7 +182,9 @@ usage: scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
   <filter>      the gtest filter (suite-or-name substring) to run on both legs.
   --expect-base the base the lane EXPECTS: it must be the fix's own parent.
   --expect-failing-row
-                the row the lane EXPECTS to go RED on the base leg.
+                the row the lane EXPECTS to go RED on the base leg.  It must
+                be QUALIFIED as 'Suite.test_name': the bare form matches a row
+                of that name in ANY suite, so it is REFUSED (exit 2).
   --area        the test area group, passed to scripts/agent_check.sh.
   --test-files  a test-side file that must survive the revert.  Repeatable
                 and REQUIRED (the script fails closed when it is empty).
@@ -182,6 +200,19 @@ BASE=""; SHA=""; FILTER=""; AREA=""
 EXPECT_BASE=""; EXPECT_ROW=""
 TEST_FILES=()
 positional=0
+# DEFERRED_ARG_ERROR holds the FIRST argument error the two NEW options
+# (#10404's) ran into.  It is NOT reported here: it is reported AFTER the
+# dirty-tree refusal (see THE DIRTY REFUSAL COMES FIRST above), because the
+# dirty refusal is the CORRECTNESS refusal and must never be masked by an
+# argument error.  MEASURED (#10410): the banked tool reported the parse
+# error first, so a lane with uncommitted work and a typo in a new option
+# never saw the refusal that protects its work.
+#
+# The SHIPPED options' parse errors are NOT deferred: they are argument
+# errors about arguments this tool has always taken, and the shipped order
+# (parse errors first) is unchanged.  Only the two options #10404 added are
+# deferred, which is exactly the scope #10410 asks for.
+DEFERRED_ARG_ERROR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --area)
@@ -190,12 +221,16 @@ while [ $# -gt 0 ]; do
     --area=*)
       AREA="${1#--area=}"; shift ;;
     --expect-base)
-      [ $# -ge 2 ] || die2 "--expect-base needs a value"
+      if [ $# -lt 2 ]; then
+        DEFERRED_ARG_ERROR="--expect-base needs a value"; break
+      fi
       EXPECT_BASE="$2"; shift 2 ;;
     --expect-base=*)
       EXPECT_BASE="${1#--expect-base=}"; shift ;;
     --expect-failing-row)
-      [ $# -ge 2 ] || die2 "--expect-failing-row needs a value"
+      if [ $# -lt 2 ]; then
+        DEFERRED_ARG_ERROR="--expect-failing-row needs a value"; break
+      fi
       EXPECT_ROW="$2"; shift 2 ;;
     --expect-failing-row=*)
       EXPECT_ROW="${1#--expect-failing-row=}"; shift ;;
@@ -293,6 +328,22 @@ if [ -n "$status_before" ]; then
   exit 2
 fi
 
+# --- the DEFERRED argument errors ---------------------------------------------
+# Reported HERE, and not in the parse loop, because the dirty-tree refusal
+# above is the CORRECTNESS refusal: it is the one that tells a lane its
+# uncommitted work is at risk from step 6's 'git reset --hard HEAD'.  A
+# malformed new option must never mask it.  MEASURED (#10410): the banked
+# tool reported the parse error first, so the dirty refusal never reached the
+# caller at all.
+#
+# The refusal above is the same exit code (2) and the same stream (stderr) as
+# the error reported here, so the DEFERRED arm's exit code and text are
+# UNCHANGED from the banked tool; only their ORDER against the dirty refusal
+# is different.
+if [ -n "$DEFERRED_ARG_ERROR" ]; then
+  die2 "$DEFERRED_ARG_ERROR"
+fi
+
 # --- the CLAIMS the invocation makes -----------------------------------------
 # These are checked AFTER the dirty-tree refusal above, and never before it: a
 # dirty tree is a CORRECTNESS refusal (step 6 runs 'git reset --hard HEAD'),
@@ -314,6 +365,18 @@ fi
   usage
   die3 "--expect-failing-row is REQUIRED: the tool must know WHICH row the lane expects to go RED without the fix.  A filter broad enough to cover a row the fix REPAIRS lets a base-green new row through.  (MEASURED: #10404's hole 2 -- the shipped tool exited 0 on exactly that input.)"
 }
+# THE EXPECTED ROW MUST BE QUALIFIED.  The harness prints a failing row as
+# "[ FAIL ] Suite.test_name" (tests/test_main.cpp), so the qualified form is
+# the whole thing the harness printed.  The BARE form ("test_name") matched a
+# row of that name in ANY suite, so a lane could name a bare row that exists
+# in another suite and be certified on that other row's redness while its OWN
+# row stayed green without the fix.  MEASURED (#10410): the banked tool's bare
+# form exited 0 on exactly that input.  The bare form is therefore REFUSED
+# here, before any leg runs, so nothing is measured on an ambiguous claim.
+case "$EXPECT_ROW" in
+  *.*) ;;
+  *) die2 "--expect-failing-row '$EXPECT_ROW' must be QUALIFIED as 'Suite.test_name': the bare form matches a row of that name in ANY suite, so the proof could be certified against a row in another suite.  (MEASURED: #10410 -- the banked tool's bare form exited 0 with the lane's own row green without the fix.)" ;;
+esac
 expect_base_sha="$(git rev-parse --verify --quiet "$EXPECT_BASE^{commit}" 2>/dev/null || true)"
 if [ -z "$expect_base_sha" ]; then
   die3 "cannot resolve --expect-base '$EXPECT_BASE' to a commit, so the claim it makes cannot be checked"
@@ -492,6 +555,13 @@ leg_failed_rows() {   # $1 = log path -> one row name per line
 # Does a failing row MATCH the row the lane expected?  An expected row that
 # carries its suite ("Suite.test_name") must match exactly; a bare test name
 # ("test_name") matches that row in any suite.
+#
+# The BARE branch below is the MECHANISM the FORM check guards (the form is
+# REFUSED above, before any leg runs, so only the qualified shape reaches
+# here).  It is kept, and not deleted, on purpose: deleting it would make the
+# "accept the bare form" mutation weaker than the defect it stands for --
+# with it, removing the form check restores the banked tool's behaviour
+# EXACTLY, which is what the mutation leg has to measure (MEASURED: #10410).
 row_matches() {   # $1 = expected row, $2 = failing row name -> 0/1
   local want="$1" got="$2"
   case "$want" in
