@@ -56,7 +56,7 @@
 1    src/sema/EntryPoint.cpp
 15   src/sema/ExprTypecheck.cpp
 20   src/sema/ExprTypecheck_Calls.cpp
-20   src/sema/ExprTypecheck_Exprs.cpp
+21   src/sema/ExprTypecheck_Exprs.cpp
 1    src/sema/ForElem.hpp
 7    src/sema/PureChecker.cpp
 7    src/sema/StaticInitCycles.cpp

@@ -14387,6 +14387,80 @@ std::string ExprTC::moveOnNonOwnedFieldName(const ast::Expr& operand) const {
     return {};
 }
 
+// §28.8.1 *The replacing `move`* (v0.336) / K9.3 (v0.337): the required-`with`
+// diagnostic at a NON-nullable owned FIELD.
+//
+// The location's nullability is read AS DECLARED — §28.8.1: "Where the
+// location's declared type is **nullable** — read as declared: `T?`, a
+// nullable slot type, and not a bare type parameter `T`, whatever its
+// substitution — the `with` clause may be omitted: `move x.f` stores `null`.
+// Where it is not, the clause is required". So the authority is the field's
+// own DECLARATION (a `FieldDecl`, or a record's positional field's
+// parameter), NOT the read expression's resolved type, and a bare type
+// parameter `T` reads as NON-nullable whatever its substitution.
+//
+// Returns the field's spelling (the bare identifier for the implicit-`this`
+// form, `recv.f` for the explicit one) and sets `declaredNullable` to the
+// DECLARED nullability. The empty string for any other shape: a local or
+// parameter (the K3.4 transfer marker, which admits no `with`), an owning
+// slot (§28.11's own rule), a non-`owned` field (#4284's rule), or a STATIC
+// owned field (K9.4 — the always-live source is neither taken nor replaced,
+// and the #2021 receiver classification already rejects it, so this
+// diagnostic does not double-report it).
+//
+// The shape analysis is the mirror of `moveOnNonOwnedFieldName`'s (which
+// matches the NON-`owned` fields).
+static std::string moveOfOwnedFieldName(const sema::SemaContext& ctx,
+                                         const ast::Expr& operand,
+                                         bool& declaredNullable) {
+    declaredNullable = false;
+    // The `!` is transparent to the marker (§28.8.1): it strips the
+    // nullability from the RESULT, not from the location's DECLARED type, so
+    // the rule still reads the declared type underneath it.
+    const ast::Expr* loc = &operand;
+    while (const auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(loc))
+        loc = pb->operand.get();
+    auto* fs = dynamic_cast<sema::FieldSymbol*>(ctx.exprSymbol(*loc));
+    if (!fs) return {};
+    bool owned = false;
+    for (std::string_view m : fs->modifiers) {
+        if (m == "owned") owned = true;
+        // K9.4: a STATIC owned field is the always-live source — neither taken
+        // nor replaced — and the #2021 receiver classification already rejects
+        // the take; this diagnostic does not double-report it.
+        if (m == "static") return {};
+    }
+    if (!owned) return {};
+    // The DECLARED type is the authority ("read as declared"), so the field's
+    // own declaration is read first; an IMPORTED field has none, and the read
+    // expression's resolved type is the fallback (the same seam
+    // `ownedFieldDeclaredNullable` in the ownership pass documents).
+    const TypeRef* declared = nullptr;
+    // SEAM-DEBT: #5923 the required-`with` probe reads the field symbol's own
+    // declaration; an IMPORTED field has none, so the probe falls back to the
+    // field read's own resolved type (the seam `ownedFieldDeclaredNullable`
+    // marks as #7849 in the ownership pass).
+    if (auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl)) {
+        if (fd->type) declared = ctx.resolvedType(*fd->type);
+    } else if (fs->posParam && fs->posParam->type) {
+        declared = ctx.resolvedType(*fs->posParam->type);
+    }
+    if (!declared) declared = ctx.exprType(*loc);
+    declaredNullable = declared && declared->nullable;
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(loc))
+        return std::string(id->name);
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(loc)) {
+        std::string recv;
+        if (const auto* rid =
+                dynamic_cast<const ast::IdentifierExpr*>(ma->target.get()))
+            recv = std::string(rid->name);
+        else
+            recv = "<expr>";
+        return recv + "." + std::string(ma->member);
+    }
+    return "<field>";
+}
+
 // §28.8.1 / §22.12 note (h) / K9.4 (v0.350): static owned storage -- the slots
 // of a `static readonly` owning inline array -- admits no `move`. The field is
 // the one admitted static of owning-inline-array type (a mutable one is rule 2's
@@ -14768,6 +14842,70 @@ void ExprTC::typeUnary(const ast::UnaryExpr& ue) {
                 "replacing `move`*, v0.350) is not yet supported by this "
                 "compiler: the `with` clause is recognized but the exchange "
                 "of the field or slot is not lowered (tracker: issue #5923)");
+        }
+    }
+    // fix #10266 (§28.8.1 *The replacing `move`* and *Constructors and
+    // destructors*, K9.3; v0.336 / v0.337): a bare `move` of a NON-nullable
+    // owned field inside a CONSTRUCTOR body is not admitted — the `with`
+    // clause is required there.
+    //
+    // The spec (§28.8.1 *The replacing `move`*):
+    //
+    //   "Where the location's declared type is **nullable** — read as
+    //    declared: `T?`, a nullable slot type, and not a bare type parameter
+    //    `T`, whatever its substitution — the `with` clause may be omitted:
+    //    `move x.f` stores `null`. Where it is not, the clause is required;
+    //    its absence is a compile error naming the two remedies — `move x.f
+    //    with fresh`, or a nullable declaration ..."
+    //
+    // and (§28.8.1 *Constructors and destructors*):
+    //
+    //   "Inside a constructor body, the field has no value to move until it
+    //    has been assigned ... After the first assignment, the replacing
+    //    `move` is admitted as in any other body."
+    //
+    // ⇒ In a constructor body the admitted take is the replacing `move`
+    // (`move x.f with e`); the BARE take of a non-nullable owned field is a
+    // compile error at the `move`. K9.3 (v0.337) says it without an
+    // exemption: "no body takes a non-nullable owned location bare".
+    //
+    // WHY THIS LANE LANDS THE CONSTRUCTOR BODY ONLY. The rule itself is
+    // position-independent — it is the same rule in a method body and in a
+    // destructor body — but the required-`with` diagnostic is #5923's landing
+    // (its item 3: "The required-`with` diagnostic at a non-nullable location
+    // outside a destructor body"), and #5923 lands it TOGETHER with
+    // `move loc with e` being lowered: `move x.f with fresh` is the spec's
+    // first remedy, and today the compiler rejects it ("the replacing `move`
+    // ... is not yet supported by this compiler", above). A general
+    // diagnostic landed without the exchange would leave a non-nullable owned
+    // field with NO legal spelling at all — the second remedy, a nullable
+    // declaration, is the only one that works today — and would break every
+    // site #5923's migration ledger enumerates (the "respell `var old :=
+    // move loc; loc := v;`" family, ~150 gtest/lit/rule sites), each of
+    // which is legal today and is legal again once the exchange is lowered.
+    // So this lands the CONSTRUCTOR half now, where the rule's own paragraph
+    // gives it a home, and leaves the general body to #5923. (narrow #10266)
+    //
+    // The check is a TIGHTENING: it rejects a program the compiler accepts
+    // today and the spec rejects (the issue's own repro). It adds no
+    // admission, and the nullable twin — a bare take of a NULLABLE owned
+    // field, which stores `null` — is untouched (the `declaredNullable` arm
+    // below is the spec's own nullable/non-nullable split).
+    if (op == "move" && ue.operand && !ue.replacement && inConstructor_) {
+        bool declaredNullable = false;
+        const std::string fieldForm =
+            moveOfOwnedFieldName(ctx_, *ue.operand, declaredNullable);
+        if (!fieldForm.empty() && !declaredNullable) {
+            ctx_.diagnostics().report(
+                Severity::Error, ue.span.begin,
+                std::string("a bare `move` of the owned field `") + fieldForm +
+                "` is not admitted: the field's declared type is not "
+                "nullable, so the `with` clause is required (\xc2\xa7""28.8.1 "
+                "*The replacing `move`*, K9.3, v0.336) — write `move " +
+                fieldForm + " with fresh`, or declare the field nullable. The "
+                "replacing `move` (`move loc with e`) is not yet lowered by "
+                "this compiler (tracker: issue #5923), so the nullable "
+                "declaration is the remedy available today");
         }
     }
     // §28.8.1 / §28.11 (issue #423): `move coll[i]` is admitted only on the
