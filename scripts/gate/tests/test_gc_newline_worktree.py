@@ -27,6 +27,13 @@ Every row here is RED on the base:
   the size AND the path, so its output is two lines, the size accounting read
   the second line as a VARIABLE NAME, and the reaper DIED.
 
+The FOURTH row (#10394) is the DISCRIMINATING row against the byte-exact
+IN-USE needle -- the intuitive wrong reading of "match the path exactly".  The
+shipped fix compares both IN-USE needles BY THEIR FIRST LINE, because the
+live-cwd list is line-oriented; the byte-exact alternative MISSES a live
+process sitting in a newline worktree, and the reaper then reaps a tree a
+running process is in, with the column reporting `in-use=0`.
+
 The paths here are Python literals -- never built with a command substitution:
 command substitution strips trailing newlines, so a path built that way
 silently loses its byte.
@@ -51,6 +58,11 @@ NL_LOCKED = "nlA\nLOCKED"    # LOCKED
 NL_COLLIDE = "nlA\nCOLLIDE"  # unlocked; its FIRST LINE collides with NL_LOCKED's
 NL_FREE = "nlB\nFREE"        # unlocked; its first line collides with nothing
 PLAIN = "plain"              # the plain twin of NL_FREE
+# #10394: two more unlocked newline worktrees.  NL_BUSY holds a LIVE PROCESS
+# (cwd'd inside it); NL_IDLE is its CONTROL -- the same shape, the same idle
+# index, but nothing of anyone's in it.
+NL_BUSY = "nlC\nBUSY"
+NL_IDLE = "nlD\nIDLE"
 
 
 class _Base(unittest.TestCase):
@@ -214,6 +226,80 @@ class FinishedNewlineWorktreeTest(_Base):
         c = self.counts(r.stdout)
         self.assertEqual(c["reaped"], 2, r.stdout)   # the newline one AND its twin
         self.assertEqual(c["prunable"], 0, r.stdout)
+
+
+class LiveProcessInNewlineWorktreeTest(_Base):
+    """Two IDLE, clean, landed newline worktrees: one with a LIVE PROCESS
+    cwd'd inside it, one without."""
+
+    def setUp(self):
+        super().setUp()
+        self.busy = self.add_wt(NL_BUSY)
+        self.idle = self.add_wt(NL_IDLE)
+        for w in (self.busy, self.idle):
+            self.backdate_index(w)
+        # A LIVE PROCESS sitting INSIDE the newline worktree.  Its cwd IS the
+        # worktree path, so `readlink /proc/<pid>/cwd` carries the newline --
+        # and the live-cwd list is LINE-ORIENTED, so the path appears there as
+        # its FIRST line only.  The cwd is the temp root's sibling, never a
+        # registered worktree, so nothing else in the box can account for it.
+        self.proc = subprocess.Popen(["/bin/sleep", "900"], cwd=str(self.busy))
+        self.addCleanup(self._reap, self.proc)
+        time.sleep(0.5)   # let the process settle into the tree
+
+    @staticmethod
+    def _reap(p):
+        try:
+            p.kill()
+            p.wait(timeout=10)
+        except Exception:
+            pass
+
+    def test_a_newline_worktree_with_a_live_process_in_it_is_not_reaped(self):
+        """THE DISCRIMINATING ROW (#10394).
+
+        The three rows above are red on the base and green with the shipped
+        fix, and they DO discriminate against the trap (the PROTECTED set and
+        the worktree loop disagreeing).  But the byte-exact IN-USE needle --
+        the intuitive wrong reading of "match the path exactly" -- leaves all
+        three GREEN, and that wrong fix is a FAIL-OPEN on the guard that
+        protects a tree a live process sits in.
+
+        The mechanism: the live-cwd list is LINE-ORIENTED, so a cwd carrying
+        a NEWLINE is SPLIT across two lines there.  The shipped fix compares
+        the needle BY ITS FIRST LINE, which is what the BASE compared.  A
+        byte-exact needle carries the newline, can then never equal a line,
+        the guard MISSES the live process -- and the reaper reaps a tree a
+        running process is sitting in, silently, with `in-use=0`.
+
+        So this row pins the guard's SCOPE: the newline worktree a live
+        process is cwd'd inside is IN USE and is NOT reaped, while its
+        otherwise-identical CONTROL -- idle, clean, landed, and with nobody
+        in it -- IS reaped.
+        """
+        r = self.gc("--worktrees")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "", r.stdout)
+        c = self.counts(r.stdout)
+        # the tree a live process sits in is IN USE
+        self.assertEqual(c["in_use"], 1, r.stdout)
+        # ... and it is NOT reaped: the CONTROL -- the same shape with nobody
+        # in it -- is.
+        self.assertEqual(c["reaped"], 1, r.stdout)
+        self.assertEqual(c["prunable"], 0, r.stdout)
+        # the tree's own row says so
+        row = self.row_for(r.stdout, str(self.busy))
+        self.assertIsNotNone(row, r.stdout)
+        self.assertIn(
+            "IN USE", row,
+            "the newline worktree a live process is cwd'd inside must be "
+            "KEPT as IN USE (row: %r)" % row)
+        # and the ONE tree that would be reaped is the control, not this one
+        reap_rows = [l for l in r.stdout.splitlines()
+                     if l.startswith("[gc dry-run] would reap")]
+        self.assertEqual(len(reap_rows), 1, r.stdout)
+        self.assertIn(str(self.idle).split("\n")[0], reap_rows[0])
+        self.assertNotIn(str(self.busy).split("\n")[0], reap_rows[0])
 
 
 if __name__ == "__main__":
