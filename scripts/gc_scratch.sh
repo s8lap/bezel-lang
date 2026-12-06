@@ -244,7 +244,14 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"   # top of THIS invocation's tree
 # ── accounting for the final summary ──────────────────────────────────────
 RECLAIM_K=0        # du of everything removed (or, in a dry-run, to be removed)
 declare -A DF0=()  # mount -> used KiB before (filled for every disk we touch)
-du_k() { du -sk -- "$1" 2>/dev/null | cut -f1; }
+# fix #10380: `du -sk` prints the SIZE and the PATH, and a path carrying a
+# NEWLINE makes that output TWO lines: `cut -f1` then yields "12\nhere", and
+# the arithmetic expansion in reclaim() reads "here" as a VARIABLE NAME, so
+# the reaper DIES ("here: unbound variable", rc 1).  MEASURED on a throwaway
+# repo whose worktree path carries a newline.  The size is on the FIRST line
+# whatever the path holds, so take that line: for a path WITHOUT a newline
+# `du -sk` prints one line and this is byte-identical to the base.
+du_k() { du -sk -- "$1" 2>/dev/null | head -n 1 | cut -f1; }
 human_k() { awk -v k="${1:-0}" 'BEGIN{ s="KMGTP"; i=1; while (k>=1024 && i<5){k/=1024;i++}
                                         printf (i==1?"%d%s":"%.1f%s"), k, substr(s,i,1) }'; }
 note_disk() { # remember the df "used" of the filesystem holding $1, once
@@ -260,6 +267,61 @@ canon() { realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"; }
 # in_tree <path> <root> — path is root or beneath it. String prefix, not regex,
 # so a path containing regex metacharacters is safe.
 in_tree() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }
+
+# ── the worktree RECORDS ─────────────────────────────────────────────────
+# fix #10380: `git worktree list --porcelain` prints a worktree path RAW (it
+# does NOT C-quote it), so a path carrying a NEWLINE spans TWO LINES and a
+# line-oriented read keeps only the FIRST -- a PREFIX of the real path.  The
+# worktree loop then named a directory that does not exist and reported the
+# worktree PRUNABLE ("directory gone") when its directory was PRESENT.
+#
+# THE READ IS NOW RECORD-ORIENTED.  `git worktree list --porcelain -z`
+# terminates every field with a NUL, so a path carrying a NEWLINE stays
+# inside ONE field.  `awk` cannot split on NUL, so the fields are read with
+# `read -r -d ''`.
+#
+# THE RECORD STRUCTURE IS UNCHANGED: `worktree <path>`, `HEAD <sha>`,
+# `branch <ref>`, `locked` (optionally `locked <reason>`), and the blank that
+# ends a record.  In the `-z` form the blank line is an EMPTY field and a
+# record ends with a double NUL.  Only the `worktree` field names a path and
+# only the `locked` field marks the record -- exactly the two the
+# line-oriented read keyed on.
+#
+# ⚠ BOTH READS ARE FED BY THIS ONE FUNCTION, so they spell a path the SAME
+# way, and they MUST: the PROTECTED set (P_LOCKED) and the worktree loop
+# compare paths for EQUALITY (`[ "$cw" = "$p" ]`), so if they disagreed the
+# lock on a newline-carrying worktree would be DROPPED -- a fail-OPEN on a
+# guard, a worse defect than the false report it replaced.  MEASURED: with
+# the loop alone corrected, the locked newline worktree fell out of
+# `protected` (2 -> 1) and lost its protection.
+#
+# GIT'S VERSION FLOOR: `--porcelain -z` needs git >= 2.36.  On an older git
+# the option is rejected and stdout is empty, so the line-oriented read --
+# the BASE's behaviour -- is used instead, in BOTH reads, so they still
+# agree.
+wt_records() {
+  WT_ALL=(); WT_LOCKED=()
+  local f p="" seen=0
+  while IFS= read -r -d '' f || [ -n "$f" ]; do
+    seen=1
+    case "$f" in
+      "worktree "*) p="${f#worktree }"; WT_ALL+=("$p") ;;
+      "locked"*)   WT_LOCKED+=("$p") ;;
+    esac
+  done < <(git -C "$REPO_ROOT" worktree list --porcelain -z 2>/dev/null)
+  if [ "$seen" -eq 0 ]; then
+    # An old git: `--porcelain -z` is rejected and stdout is empty.  The
+    # BASE's line-oriented read, verbatim, in BOTH places -- so the two reads
+    # still AGREE (and the lock still holds) on an old git.
+    WT_ALL=(); WT_LOCKED=()
+    while read -r f; do WT_ALL+=("$f"); done < <(
+      git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null |
+        awk '/^worktree /{print substr($0,10)}')
+    while read -r f; do WT_LOCKED+=("$f"); done < <(
+      git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null |
+        awk '/^worktree /{p=substr($0,10)} /^locked/{print p}')
+  fi
+}
 
 # ── find's EXIT STATUS is evidence ─────────────────────────────────────────
 # A `find` that cannot do its job prints NOTHING and exits NON-ZERO: an
@@ -742,9 +804,13 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
 
   # The PROTECTED set (see the header), canonicalised once.
   P_MAIN="$(canon "$MAIN")"; P_CUR="$(canon "$CUR")"
-  mapfile -t P_LOCKED < <(git -C "$REPO_ROOT" worktree list --porcelain |
-                          awk '/^worktree /{p=substr($0,10)} /^locked/{print p}' |
-                          while read -r l; do canon "$l"; done)
+  # fix #10380: read the worktree RECORDS, not the LINES: a path carrying a
+  # NEWLINE is one field, so the PROTECTED set holds the WHOLE path and the
+  # worktree loop below spells it the SAME way -- the equality comparison
+  # between them still matches, and the lock still holds.
+  wt_records
+  P_LOCKED=()
+  for l in "${WT_LOCKED[@]}"; do P_LOCKED+=("$(canon "$l")"); done
   P_FILE=()
   if [ -n "$PROTECT_FILE" ]; then
     while IFS= read -r l || [ -n "$l" ]; do
@@ -842,8 +908,14 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
     # a live process is inside — silently for every recognised escape. ENVIRON
     # carries the bytes exactly (measured), and needs no extra fd; see the note
     # above the worktree IN-USE guard for the whole rule.
+    #
+    # fix #10380: the same FIRST-LINE needle as the worktree IN-USE guard --
+    # the live list is line-oriented, so a path carrying a NEWLINE is split
+    # across two lines there, and the needle must be compared the same way
+    # or this guard would MISS a live process sitting in the build tree.
+    _t1="$(canon "$t")"; _t1="${_t1%%$'\n'*}"
     if printf '%s\n' "$live_cwds" "$live_exes" |
-         GC_NEEDLE="$(canon "$t")" awk \
+         GC_NEEDLE="$_t1" awk \
            'BEGIN { w = ENVIRON["GC_NEEDLE"] } $0==w || index($0, w"/")==1 {f=1} END{exit !f}'; then
       echo "[gc] KEEP build/ (a live process runs from or is cwd'd in it): $wt"; return 0
     fi
@@ -904,7 +976,12 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
     return 0
   }
 
-  while read -r wt; do
+  # fix #10380: the worktree list is read as RECORDS, so a path carrying a
+  # NEWLINE is spelled WHOLE -- the base truncated it to its first line, and
+  # the truncated name does not exist on disk, so the tree was reported
+  # PRUNABLE ("directory gone") when its directory was present.
+  wt_records
+  for wt in "${WT_ALL[@]}"; do
     [ -n "$wt" ] || continue
     N_SEEN=$((N_SEEN+1))
     cw="$(canon "$wt")"
@@ -959,8 +1036,20 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
     #     compared as BYTES: every needle below goes through ENVIRON, which
     #     carries them unchanged (gawk 5.4.1, measured). `-v` is fine for the
     #     numeric `human_k` argument and nowhere else in this script.
+    #
+    # fix #10380: the live-cwd list is LINE-ORIENTED (`readlink /proc/*/cwd |
+    # sort -u`), so a cwd carrying a NEWLINE is SPLIT across two lines, while
+    # the path handed to this guard is now byte-exact.  A needle that carries
+    # a newline can then never equal a line, and this guard would MISS a live
+    # process -- a fail-OPEN on the guard that decides whether a tree a
+    # process is sitting in is deleted.  The needle is therefore compared BY
+    # ITS FIRST LINE, which is what the BASE compared (the base's needle was
+    # truncated to the first line by the same line-oriented read).  A path
+    # WITHOUT a newline is its own first line, so the comparison is
+    # byte-identical to the base's for every ordinary path.
+    _cw1="${cw%%$'\n'*}"; _wt1="${wt%%$'\n'*}"
     if printf '%s\n' "$live_cwds" |
-         GC_NEEDLE="$cw" GC_NEEDLE2="$wt" awk \
+         GC_NEEDLE="$_cw1" GC_NEEDLE2="$_wt1" awk \
            'BEGIN { w = ENVIRON["GC_NEEDLE"]; w2 = ENVIRON["GC_NEEDLE2"] }
             $0==w || index($0, w"/")==1 || $0==w2 || index($0, w2"/")==1 {f=1} END{exit !f}'; then
       N_INUSE=$((N_INUSE+1)); echo "[gc] KEEP (IN USE: a live process is cwd'd inside it): $wt"; continue
@@ -1020,7 +1109,7 @@ if [ "$DO_WT" = 1 ] && [ "$WT_OK" = 1 ] && [ "$CLAIMS_OK" = 1 ]; then
     if [ "$br" = DETACHED ]; then _br="detached HEAD; a ref keeps its commit"; else _br="branch $br kept"; fi
     tag "reap landed worktree $wt  [$_br; landed in $_in] ($RC)"
     [ "$APPLY" = 1 ] && git -C "$REPO_ROOT" worktree remove --force "$wt"
-  done < <(git -C "$REPO_ROOT" worktree list --porcelain | awk '/^worktree /{print substr($0,10)}')
+  done
   [ "$APPLY" = 1 ] && git -C "$REPO_ROOT" worktree prune
 elif [ "$DO_WT" = 1 ] && [ "$CLAIMS_OK" = 0 ]; then
   # The claims ledger could not be read, so the live-claim guard cannot be
