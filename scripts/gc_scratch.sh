@@ -770,6 +770,78 @@ claimed_by_live_lane() {
   return 1
 }
 
+# ── the KERNEL's " (deleted)" marker ───────────────────────────────────────
+# fix #10343: `readlink /proc/<pid>/exe` prints " (deleted)" when the inode it
+# names has been unlinked: the path it prints is NOT the path of any file
+# any more.  A path that GENUINELY ends in " (deleted)" is spelled EXACTLY the
+# same way, and the old `sed 's/ (deleted)$//'` stripped BOTH -- so the live
+# list could name a path no process is running.
+#
+# MEASURED (a throwaway repo, DRY RUN -- --apply was never given): a live
+# executable whose REAL name is "build (deleted)", sitting NEXT TO a build
+# tree, put "<wt>/build" in the live list -- which is the build DIRECTORY's
+# path, spelled by the strip -- and the guard compares for EQUALITY, so the
+# build tree was read as IN USE:
+#
+#   [gc] KEEP build/ (a live process runs from or is cwd'd in it): <wt>
+#
+# and was never reaped, although nothing ran from it.  That is a fail-CLOSED
+# over-keep, not the fail-OPEN the issue framed: a needle is a DIRECTORY path
+# and a live executable's path can only EQUAL a directory path when the file
+# there was unlinked and a directory took its place -- and in THAT case the
+# kernel's marker is exactly what has to be stripped.  MEASURED over the two
+# shapes (a real " (deleted)" name and the kernel's marker): the base gives
+# both the SAME verdict, so the base cannot tell them apart at all.
+#
+# THE INODE TELLS THEM APART.  The kernel only ever marks an inode that has
+# NO NAME (its directory entry is gone), so a file AT the marked path is a
+# DIFFERENT file -- and the marker is the kernel's.  The suffix is REAL only
+# when the file at the marked path IS the inode this very process is running.
+# MEASURED: with a live executable named "build (deleted)" the inode at the
+# marked path IS the running inode; with the kernel's marker it is not (the
+# marked path does not exist at all, or holds another file -- e.g. one
+# recreated at that name after the unlink, which the inode comparison rejects
+# and a mere existence test would not).
+#
+# The kernel's marker is STILL stripped: the live list keeps naming the true
+# path of an unlinked binary, so a build tree a live process was run from is
+# still recognised as IN USE.  MEASURED: a build tree whose executable was
+# unlinked is kept in the base and in this fix alike.
+live_exe_paths() {
+  local raw p r l ino_l ino_p
+  # ONE bulk read: the common case is that no executable carries the marker,
+  # and then the bulk read IS the answer (byte for byte what the base read).
+  raw="$(readlink /proc/[0-9]*/exe 2>/dev/null)"
+  if ! printf '%s\n' "$raw" | grep -q ' (deleted)$'; then
+    if [ -n "$raw" ]; then printf '%s\n' "$raw" | sort -u; fi
+    return 0
+  fi
+  # A marker is present, so every marked path is resolved against the inode
+  # it names.  This is the rare path, and it is the only one that pays for a
+  # per-process read.
+  for l in /proc/[0-9]*/exe; do
+    p="$(readlink "$l" 2>/dev/null)" || continue
+    [ -n "$p" ] || continue
+    # the marker is the TRAILING " (deleted)" -- as the base's `sed` anchored
+    # it, and as the kernel appends it
+    if [ "${p% (deleted)}" = "$p" ]; then
+      printf '%s\n' "$p"
+      continue
+    fi
+    r="${p% (deleted)}"
+    ino_l="$(stat -L -c '%d:%i' -- "$l" 2>/dev/null)"
+    ino_p="$(stat -L -c '%d:%i' -- "$p" 2>/dev/null)"
+    # the suffix is REAL iff the marked path holds the RUNNING inode;
+    # otherwise it is the kernel's marker and the true path is <r>
+    if [ -n "$ino_l" ] && [ "$ino_l" = "$ino_p" ]; then
+      : # the marked path IS the running inode: the suffix is REAL
+    else
+      p="$r"
+    fi
+    printf '%s\n' "$p"
+  done | sort -u
+}
+
 # One pass over /proc for every live process's cwd, and for every live
 # executable. Used by the worktree reaper and by the shard-log reaper to spot a
 # tree a process is actually using. Scanned once and cached: both scopes need
@@ -779,7 +851,7 @@ live_scan() {
   [ "$LIVE_SCAN_DONE" = 1 ] && return 0
   LIVE_SCAN_DONE=1
   LIVE_CWDS="$(readlink /proc/[0-9]*/cwd 2>/dev/null | sort -u)"
-  LIVE_EXES="$(readlink /proc/[0-9]*/exe 2>/dev/null | sed 's/ (deleted)$//' | sort -u)"
+  LIVE_EXES="$(live_exe_paths)"
 }
 
 # ── worktrees ────────────────────────────────────────────────────────────
