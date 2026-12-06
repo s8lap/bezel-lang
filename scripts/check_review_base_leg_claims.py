@@ -19,9 +19,10 @@ Checks
   C2  fd-category blanket a "raises nothing" claim about the int / FILE
                           DESCRIPTOR category, when the measurement shows that
                           category CAN raise, must be instance-scoped
-  C3  over-stated trigger a CATEGORY claim that a non-path value raises
-                          TypeError, when the measurement found a non-path
-                          value that does NOT raise, must be instance-scoped
+  C3  over-stated trigger a CATEGORY claim that a non-path value raises an
+                          exception class, when the measurement found a
+                          non-path value that does NOT raise THAT class, must
+                          be instance-scoped
   C4  summary claim       "Never raises `OSError`." must hold -- measured
                           OSError-family raising rows must be 0
   C5  no phantom shape    every exception class the docstring names must be one
@@ -141,8 +142,24 @@ INSTANCE_FD_RE = re.compile(r'os\.path\.(?:isdir|exists)\(\s*-?\d+\s*\)')
 # N-2: `not a path` alone does not match `not path-like`).
 OVERSTATED_RE = re.compile(
     r'not\s+(?:a\s+|an\s+|any\s+)?path\b(?:[-\s]like)?', re.I)
-# The raising verb, in any tense: "raises TypeError", "raised TypeError".
-RAISES_TYPEERROR_RE = re.compile(r'rais(?:e|es|ed)\s+TypeError', re.I)
+# The raising verb, in any tense, FOLLOWED BY THE NAME of the exception class
+# the claim is about.  The class is READ OUT OF THE CLAUSE, not taken from a
+# fixed list: a fixed list is blind to every class outside it, which is the
+# defect issue #10403 is about.  The class set the MEASUREMENT produced when
+# this was written is OverflowError, RuntimeError, TypeError and ValueError
+# (measured, not assumed); the pattern does not encode that set, so a class
+# the measurement has not produced is policed too.
+#
+# The gate is matched CASE-INSENSITIVELY, as the BASE's own gate was: the
+# base's `re.I` covered "raises TypeError", "Raises TypeError" and "raises
+# typeerror" alike, and a GENERALISATION must not narrow what it covers, so
+# the verb AND the class token are matched in any case here (the class token
+# is `[A-Za-z]` because of that, not a capitalisation requirement).  A class
+# spelled in a different case is the SAME class, so the comparison against
+# the measured classes below is case-insensitive too.
+RAISES_EXC_RE = re.compile(
+    r'rais(?:e|es|ed)\s+`?(?P<cls>[A-Za-z][A-Za-z0-9_]*(?:Error|Exception))`?',
+    re.I)
 # A CONCRETE INSTANCE: a call of the git() family with a numeric argument, or
 # an explicit None/number assignment.  This is what makes a claim
 # instance-scoped rather than a claim about a CATEGORY.
@@ -285,11 +302,29 @@ def _dependent_clause(clause, start):
     return clause[start:cut]
 
 
+def _phrase_class(clause, phrase_end):
+    """-> the exception class the phrase ending at `phrase_end` is about.
+
+    The class is the one named by the FIRST raising verb AFTER the phrase;
+    when the phrase carries no raising verb of its own, the one named by the
+    LAST raising verb BEFORE it.  It is READ OUT OF THE CLAUSE, so a claim
+    about a class the check has never heard of is policed as well (issue
+    #10403).
+    """
+    after = RAISES_EXC_RE.search(clause, phrase_end)
+    if after is not None:
+        return after.group('cls')
+    before = None
+    for m in RAISES_EXC_RE.finditer(clause, 0, phrase_end):
+        before = m
+    return before.group('cls') if before is not None else None
+
+
 def _subordinate_claim(gap, gap_start, clause):
     """-> True when a SUBORDINATOR in `gap` introduces a SEPARATE claim.
 
     A subordinator introduces a DEPENDENT clause, and a dependent clause is
-    a claim of its own only when it carries its OWN TypeError-raising verb:
+    a claim of its own only when it carries its OWN raising verb:
     "a `repo` that is not a path raises TypeError" is a second claim, while
     "it is not path-like" -- a predicate about the instance the clause
     already names -- is not.  The nearest subordinator before the phrase is
@@ -320,25 +355,39 @@ def _subordinate_claim(gap, gap_start, clause):
     dep = _dependent_clause(clause, gap_start + subs[-1].end())
     dep_depth = _depth_at(dep)
     return any(dep_depth[m.start()] == 0
-               for m in RAISES_TYPEERROR_RE.finditer(dep))
+               for m in RAISES_EXC_RE.finditer(dep))
 
 
-def check_c3(doc_flat, nonpath_no_raise):
+def check_c3(doc_flat, nonpath_no_raise, nonpath_raised=None):
     """-> (failure_or_None, detail).
 
-    A clause that says a NON-PATH value raises TypeError is a CATEGORY claim
-    unless the clause is instance-scoped: a concrete measured call governs
-    it.  The instance must come BEFORE the phrase, and NOTHING may separate
-    the two -- neither a top-level COMMA nor a top-level CONJUNCTION, nor a
-    top-level SUBORDINATOR whose dependent clause carries a claim of its
-    own.  A conjunction joins two claims into one clause, so a clause that
-    names an instance and then makes a SEPARATE category claim joined by
-    "and" is still caught (issue #10386's N-A); the same holds for one
-    joined by a SUBORDINATOR ("while"), whose dependent clause states its
-    own TypeError claim (issue #10398).
+    A clause that says a NON-PATH value raises an exception class is a
+    CATEGORY claim unless the clause is instance-scoped: a concrete measured
+    call governs it.  The instance must come BEFORE the phrase, and NOTHING
+    may separate the two -- neither a top-level COMMA nor a top-level
+    CONJUNCTION, nor a top-level SUBORDINATOR whose dependent clause carries a
+    claim of its own.  A conjunction joins two claims into one clause, so a
+    clause that names an instance and then makes a SEPARATE category claim
+    joined by "and" is still caught (issue #10386's N-A); the same holds for
+    one joined by a SUBORDINATOR ("while"), whose dependent clause states its
+    own raising claim (issue #10398).
+
+    The CLASS the phrase is about is READ OUT OF THE CLAUSE (`_phrase_class`),
+    not matched against a fixed name: a fixed name is blind to every other
+    class, so a category claim about any other class passed unchecked (issue
+    #10403).  The verb and the class are matched in ANY case, as the base's
+    own `re.I` gate matched them: a generalisation must not narrow what it
+    covers.
+
+    The COUNTER-EXAMPLES are the non-path values the measurement saw raise
+    NOTHING (`nonpath_no_raise`) plus, when `nonpath_raised` is given, the
+    non-path values that raised a class OTHER than the one the phrase names
+    -- a value that raised another class did not raise this one, and a class
+    spelled in a different case is the SAME class.  Without `nonpath_raised`
+    only the values that raised nothing are used.
     """
     for clause in CLAUSE_SPLIT_RE.split(doc_flat):
-        if RAISES_TYPEERROR_RE.search(clause) is None:
+        if RAISES_EXC_RE.search(clause) is None:
             continue
         for m in OVERSTATED_RE.finditer(clause):
             before = clause[:m.start()]
@@ -355,13 +404,23 @@ def check_c3(doc_flat, nonpath_no_raise):
                                 or _subordinate_claim(gap, gap_start, clause))
             if governed:
                 continue          # instance-scoped: a concrete measured call
-            if not nonpath_no_raise:
+            cls = _phrase_class(clause, m.end())
+            if cls is None:
+                continue          # the phrase names no class: nothing to check
+            cex = list(nonpath_no_raise)
+            if nonpath_raised:
+                # A class spelled in a different case is the SAME class: a
+                # value that raised `TypeError` did raise the `typeerror` a
+                # clause names, so it is not a counter-example to it.
+                cex.extend(l for l, c in nonpath_raised.items()
+                           if c.lower() != cls.lower())
+            if not cex:
                 continue          # the measurement found no counter-example
             return ('C3: the docstring still carries the over-stated trigger %r, '
                     'and the measurement found %d non-path value(s) that do NOT '
-                    'raise (%s)'
-                    % (clause[:180], len(nonpath_no_raise),
-                       ', '.join(nonpath_no_raise[:4])), clause[:180])
+                    'raise %s (%s)'
+                    % (clause[:180], len(cex), cls,
+                       ', '.join(cex[:4])), clause[:180])
     return (None, '')
 
 
@@ -550,6 +609,9 @@ def run_checks(path, probe):
     nonpath_no_raise = [r['label'] for r in repo_rows
                         if r['kind'] == 'returned'
                         and r.get('valtype') not in PATH_TYPES]
+    nonpath_raised = {r['label']: r['exc_type'] for r in repo_rows
+                      if r['kind'] == 'raised'
+                      and r.get('valtype') not in PATH_TYPES}
 
     doc = mod.git.__doc__ or ''
     flat = ' '.join(doc.split())
@@ -594,11 +656,13 @@ def run_checks(path, probe):
         failures.append(f2)
 
     # ---- C3: the over-stated trigger ------------------------------------
-    f3, c3_detail = check_c3(flat, nonpath_no_raise)
+    f3, c3_detail = check_c3(flat, nonpath_no_raise, nonpath_raised)
     out.append('C3 over-stated trigger      : %s'
                % ('PRESENT' if f3 else 'absent'))
     out.append('C3 non-path values measured NOT to raise: %d %s'
                % (len(nonpath_no_raise), nonpath_no_raise[:6]))
+    out.append('C3 non-path values measured to raise a class: %d'
+               % len(nonpath_raised))
     if f3:
         failures.append(f3)
 
@@ -747,6 +811,47 @@ MUTANTS = [
      "    TypeError.  The count is a FLOOR, not a closed set, because the\n",
      'a claim that JOINS an instance and a separate CATEGORY claim with a '
      'SUBORDINATOR (issue #10398)'),
+    ('M8_overstated_trigger_value_error',
+     '    a value that raised it here: `repo=None` raised TypeError from\n'
+     '    `os.path.isdir`;',
+     '    a value that raised it here: a `repo` that is not a path raises\n'
+     '    ValueError from `os.path.isdir`;',
+     'the over-stated trigger about ANOTHER exception class (issue #10403)'),
+    ('M9_overstated_trigger_os_error',
+     '    a value that raised it here: `repo=None` raised TypeError from\n'
+     '    `os.path.isdir`;',
+     '    a value that raised it here: a `repo` that is not a path raises\n'
+     '    OSError from `os.path.isdir`;',
+     'the over-stated trigger about a class the measurement never produced '
+     '(issue #10403)'),
+    ('N4_subordinate_value_error_claim',
+     "    `git(dir, 123)` - an ARGUMENT that is not path-like - raised TypeError out\n"
+     "    of `subprocess.run`.  The count is a FLOOR, not a closed set, because the\n",
+     "    `repo=None` raised TypeError while a `repo` that is not a path raises\n"
+     "    ValueError.  The count is a FLOOR, not a closed set, because the\n",
+     'a SUBORDINATOR-joined category claim about ANOTHER exception class '
+     '(issue #10403)'),
+    ('M10_overstated_trigger_capital_verb',
+     '    a value that raised it here: `repo=None` raised TypeError from\n'
+     '    `os.path.isdir`;',
+     '    a value that raised it here: a `repo` that is not a path Raises\n'
+     '    TypeError from `os.path.isdir`;',
+     'the over-stated trigger with the raising verb CAPITALISED -- the base '
+     'policed it (issue #10403)'),
+    ('M11_overstated_trigger_lowercase_class',
+     '    a value that raised it here: `repo=None` raised TypeError from\n'
+     '    `os.path.isdir`;',
+     '    a value that raised it here: a `repo` that is not a path raises\n'
+     '    typeerror from `os.path.isdir`;',
+     'the over-stated trigger with the class spelled in another CASE -- the '
+     'base policed it (issue #10403)'),
+    ('M12_overstated_trigger_upper_class',
+     '    a value that raised it here: `repo=None` raised TypeError from\n'
+     '    `os.path.isdir`;',
+     '    a value that raised it here: a `repo` that is not a path raises\n'
+     '    TYPEERROR from `os.path.isdir`;',
+     'the over-stated trigger with the class spelled in another CASE -- the '
+     'base policed it (issue #10403)'),
 ]
 
 

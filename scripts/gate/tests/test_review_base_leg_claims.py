@@ -1,5 +1,5 @@
 """Tests for scripts/check_review_base_leg_claims.py (issues #10384, #10386,
-#10398).
+#10398, #10403).
 
 `scripts/review_base_leg.py`'s `git()` docstring makes claims that no test
 row can check -- a prose change cannot turn a test row red -- so the claims
@@ -44,6 +44,13 @@ What is asserted here:
     that a category claim whose ONLY raising verb is inside a bracket is lost;
     that residual is enumerated in `_dependent_clause`'s docstring and pinned
     by the row below, not asserted as a sentence;
+  * the CATEGORY claim of issue #10403 is rejected whatever EXCEPTION CLASS it
+    names -- `ValueError`, a class the measurement never produced
+    (`OSError`), and the subordinator-joined shape of the same claim -- and
+    the claim is rejected in every CASE the base policed it in: the raising
+    verb capitalised, and the class spelled in another case.  A
+    generalisation of the base's gate must not narrow what the base covered,
+    and these rows are what says so;
   * EVERY mutant direction the checker knows is rejected -- a checker that
     would have passed a defect is not a checker.
 
@@ -102,13 +109,29 @@ def dep_without_colon_bound(dep_fn, mod, clause, start):
     return dep_fn(''.join(chars), start)
 
 
+def shipped_verb_re(mod):
+    """-> the shipped module's raising-verb pattern, whatever it is named.
+
+    The derivation must use the SHIPPED rule's own pattern, or it is not
+    "the shipped rule minus the bracket-aware search": the shipped rule
+    reads the exception class out of the clause (issue #10403), and the
+    pattern that does that is named differently from the one that matched a
+    fixed class.
+    """
+    for name in ('RAISES_EXC_RE', 'RAISES_TYPEERROR_RE'):
+        rx = getattr(mod, name, None)
+        if rx is not None:
+            return rx
+    raise ValueError('the shipped module has no raising-verb pattern')
+
+
 def subordinate_claim_any_depth(mod, dep_fn, gap, gap_start, clause):
     """The subordinator rule with the bracket-aware verb search removed."""
     subs = mod._separators(gap, mod.SUBORDINATOR_RE)
     if not subs:
         return False
     dep = dep_fn(clause, gap_start + subs[-1].end())
-    return mod.RAISES_TYPEERROR_RE.search(dep) is not None
+    return shipped_verb_re(mod).search(dep) is not None
 
 
 # Probes whose dependent clause carries a TOP-LEVEL COLON.  On these the
@@ -199,6 +222,67 @@ def mutant_source(checker, name, source):
     return None
 
 
+# The directions issue #10403 adds, spelled out HERE as well as in the
+# checker's own MUTANTS list.  The row that uses them must fail on the
+# PRE-FIX checker for the RIGHT reason -- "the checker did not reject the
+# mutant" -- and not for the accidental reason "the checker does not know
+# this mutant", so the row builds the mutant itself.
+_TRIGGER_CLAUSE = ('    a value that raised it here: `repo=None` raised '
+                   'TypeError from\n    `os.path.isdir`;')
+_INSTANCE_CLAUSE = ("    `git(dir, 123)` - an ARGUMENT that is not path-like - "
+                    "raised TypeError out\n    of `subprocess.run`.  The count "
+                    "is a FLOOR, not a closed set, because the\n")
+
+EXTRA_MUTANTS = {
+    'M8_overstated_trigger_value_error': (
+        _TRIGGER_CLAUSE,
+        '    a value that raised it here: a `repo` that is not a path raises\n'
+        '    ValueError from `os.path.isdir`;'),
+    'M9_overstated_trigger_os_error': (
+        _TRIGGER_CLAUSE,
+        '    a value that raised it here: a `repo` that is not a path raises\n'
+        '    OSError from `os.path.isdir`;'),
+    'N4_subordinate_value_error_claim': (
+        _INSTANCE_CLAUSE,
+        "    `repo=None` raised TypeError while a `repo` that is not a path "
+        "raises\n    ValueError.  The count is a FLOOR, not a closed set, "
+        "because the\n"),
+    'M10_overstated_trigger_capital_verb': (
+        _TRIGGER_CLAUSE,
+        '    a value that raised it here: a `repo` that is not a path Raises\n'
+        '    TypeError from `os.path.isdir`;'),
+    'M11_overstated_trigger_lowercase_class': (
+        _TRIGGER_CLAUSE,
+        '    a value that raised it here: a `repo` that is not a path raises\n'
+        '    typeerror from `os.path.isdir`;'),
+    'M12_overstated_trigger_upper_class': (
+        _TRIGGER_CLAUSE,
+        '    a value that raised it here: a `repo` that is not a path raises\n'
+        '    TYPEERROR from `os.path.isdir`;'),
+}
+
+
+def extra_mutant_source(name, source):
+    """-> the file's text with the named mutant applied, or None."""
+    pair = EXTRA_MUTANTS.get(name)
+    if pair is None:
+        return None
+    old, new = pair
+    if old not in source:
+        return None
+    return source.replace(old, new, 1)
+
+
+# The counter-example COUNT the C3 message reports.
+_C3_COUNT_RE = re.compile(r'the measurement found (\d+) non-path value\(s\)')
+
+
+def cex_count(message):
+    """-> the number of counter-examples the C3 message reports."""
+    m = _C3_COUNT_RE.search(message)
+    return int(m.group(1)) if m is not None else -1
+
+
 class SemanticClaimChecker(unittest.TestCase):
 
     def setUp(self):
@@ -210,6 +294,8 @@ class SemanticClaimChecker(unittest.TestCase):
     def failures_for(self, name):
         """-> the failures the checker reports for the named mutant."""
         mutant = mutant_source(self.checker, name, self.source)
+        if mutant is None:
+            mutant = extra_mutant_source(name, self.source)
         self.assertIsNotNone(mutant, 'the mutant %s is not in the file' % name)
         with tempfile.TemporaryDirectory(prefix='rbl-test-') as td:
             path = os.path.join(td, 'mutant.py')
@@ -296,6 +382,117 @@ class SemanticClaimChecker(unittest.TestCase):
         self.assertTrue(any(f.startswith('C3') for f in failures),
                         'the subordinator-joined category claim was not '
                         'rejected by C3: %r' % (failures,))
+
+    def test_the_category_claim_that_names_another_class_is_rejected(self):
+        """Issue #10403: the trigger check was BLIND to every class but TypeError.
+
+        "a `repo` that is not a path raises ValueError" is the SAME category
+        claim as the TypeError one -- a claim about EVERY non-path `repo` --
+        and the measurement falsifies it: 0 of the non-path `repo` values
+        raised ValueError at all.  The check's gate was a fixed `TypeError`,
+        so the claim was accepted.
+
+        `M9` is the second direction of the same defect: a category claim
+        about a class the measurement never produced (`OSError`) must be
+        caught by C3 too, and not only by C5's phantom-class check -- C5
+        exempts the class the summary promises NOT to raise, so C3 is the
+        only check that can catch this one.
+        """
+        for name in ('M8_overstated_trigger_value_error',
+                     'M9_overstated_trigger_os_error'):
+            failures = self.failures_for(name)
+            self.assertTrue(failures, '%s was NOT rejected' % name)
+            self.assertTrue(any(f.startswith('C3') for f in failures),
+                            '%s was not rejected by C3: %r' % (name, failures))
+
+    def test_the_subordinate_claim_that_names_another_class_is_rejected(self):
+        """Issue #10403, in the SUBORDINATOR shape.
+
+        The subordinator rule asks whether the dependent clause carries a
+        claim of its own, and it looked for a `TypeError` verb there: a
+        dependent clause whose own claim named ValueError was read as a
+        predicate about the instance the clause already names, so the
+        category claim passed unchecked.
+        """
+        failures = self.failures_for('N4_subordinate_value_error_claim')
+        self.assertTrue(failures, 'the subordinator-joined category claim '
+                                     'about another class was NOT rejected')
+        self.assertTrue(any(f.startswith('C3') for f in failures),
+                        'the subordinator-joined category claim about another '
+                        'class was not rejected by C3: %r' % (failures,))
+
+    def test_the_c3_message_carries_the_class_the_phrase_names(self):
+        """The class the PHRASE names must reach the message.
+
+        The class has to reach the message too, or a reader cannot tell which
+        class the claim was about.  The clause names TypeError FIRST and
+        ValueError after the phrase, so the message must name the class of
+        the PHRASE: the one the phrase raises.
+        """
+        clause = ('`repo=None` raised TypeError and a `repo` that is not a '
+                  'path raises ValueError')
+        failure, _detail = self.checker.check_c3(clause, ['a non-path'])
+        self.assertIsNotNone(failure, 'the category claim was NOT rejected')
+        self.assertIn('raise ValueError', failure,
+                      'the message does not carry the class the phrase names: '
+                      '%r' % (failure,))
+
+    def test_the_category_claim_with_a_capitalised_verb_is_rejected(self):
+        """The raising VERB is PROSE, and prose is matched case-insensitively.
+
+        The base's own gate carried `re.I`, so it policed "Raises TypeError"
+        as well as "raises TypeError".  A generalisation of that gate must
+        not NARROW it, so the capitalised verb is the same claim and the
+        checker must still reject it.  A sentence-initial "Raises TypeError"
+        is the shape a docstring edit actually produces.
+        """
+        failures = self.failures_for('M10_overstated_trigger_capital_verb')
+        self.assertTrue(failures, 'the category claim with a CAPITALISED '
+                                     'raising verb was NOT rejected')
+        self.assertTrue(any(f.startswith('C3') for f in failures),
+                        'the category claim with a capitalised raising verb '
+                        'was not rejected by C3: %r' % (failures,))
+
+    def test_the_category_claim_with_a_differently_cased_class_is_rejected(self):
+        """A class spelled in another CASE is the SAME class.
+
+        The base's own gate carried `re.I`, so it policed "raises typeerror"
+        and "raises TYPEERROR" as well as "raises TypeError".  A
+        generalisation of that gate must not NARROW it, so both spellings
+        are the same claim and the checker must still reject them.  Each
+        spelling is pinned in its own subTest, so a short-circuit in the
+        first one cannot hide the second.
+        """
+        for name in ('M11_overstated_trigger_lowercase_class',
+                     'M12_overstated_trigger_upper_class'):
+            with self.subTest(direction=name):
+                failures = self.failures_for(name)
+                self.assertTrue(failures, '%s was NOT rejected' % name)
+                self.assertTrue(any(f.startswith('C3') for f in failures),
+                                '%s was not rejected by C3: %r'
+                                % (name, failures))
+
+    def test_the_differently_cased_class_is_counted_as_the_same_class(self):
+        """A class spelled in another CASE is the SAME class, in the COUNT.
+
+        The claim about `typeerror` IS the claim about `TypeError`, so the
+        counter-examples are the same set: the values that raised TypeError
+        are not counter-examples to either of them.  The two claims must
+        therefore report the SAME number of counter-examples -- a comparison
+        that took the class as SPELLED would count the values that raised
+        TypeError as counter-examples to the `typeerror` claim, and the
+        message would say they did not raise it.
+        """
+        canonical = self.failures_for('M4_overstated_trigger')
+        lowered = self.failures_for('M11_overstated_trigger_lowercase_class')
+        self.assertTrue(canonical, 'the TypeError category claim was NOT '
+                                   'rejected')
+        self.assertTrue(lowered, 'the typeerror category claim was NOT '
+                                  'rejected')
+        self.assertEqual(cex_count(canonical[0]), cex_count(lowered[0]),
+                         'the class spelled in another case was counted as a '
+                         'DIFFERENT class: %r vs %r'
+                         % (canonical[0], lowered[0]))
 
     def test_the_ordinary_subordinate_clause_is_kept(self):
         """The GREEN positive case of issue #10398 -- the FALSE-ALARM guard.
