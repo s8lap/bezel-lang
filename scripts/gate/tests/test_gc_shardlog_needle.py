@@ -1,5 +1,6 @@
 """#10399: the SHARD-LOG scope's live-process guard compares its needle by its
-FIRST LINE, like the other two in-use guards.
+FIRST LINE, like the other two in-use guards.  #10407: two more rows, for the
+two wrong fixes the #10399 bundle does NOT exclude.
 
 `scripts/gc_scratch.sh` reads the live list LINE-ORIENTED
 (`readlink /proc/[0-9]*/cwd | sort -u`), so a cwd carrying a NEWLINE is split
@@ -17,26 +18,78 @@ shard-log ROOT ending in a NEWLINE, holding a shard-log dir named
 (outside the 14-day retention window, so ONLY guard (3) can keep it), with a
 live `sleep` whose cwd is that dir:
 
-    base :  shard-logs reaped=1 kept=0     <- the dir a live process is in
-    fix  :  shard-logs reaped=0 kept=1
+    the pre-#10399 tree `59098e23e2^` :  shard-logs reaped=1 kept=0
+        <- the dir a live process is in
+    the #10399 fix (`59098e23e2`)      :  shard-logs reaped=0 kept=1
 
-THE THREE ROWS ARE A DISCRIMINATING BUNDLE.  No wrong fix can satisfy all of
-them:
+THE FIVE ROWS ARE A DISCRIMINATING BUNDLE -- BUT NOT AGAINST EVERY WRONG FIX,
+AND THE EXCEPTIONS ARE NAMED BELOW.  The three rows of #10399:
 
 * `live`    -- the shard-log dir a live process is IN is KEPT.  RED on the
-  base (the base reaps it).  RED under the byte-exact needle (`rev-n111`
-  MEASURED that spelling reaps a tree a live process is sitting in).
+  pre-#10399 tree (`59098e23e2^`), which reaps it.  RED under the byte-exact
+  needle (`rev-n111` MEASURED that spelling reaps a tree a live process is
+  sitting in).
   It carries the PLAIN-root twin as its positive control, in the same row:
   the ordinary path must still be KEPT, so the row cannot be satisfied by a
   reaper that keeps nothing (or everything).
 * `below`   -- the same, with the live process in a SUBDIRECTORY of the
-  shard-log dir.  RED on the base, RED under the byte-exact needle.
+  shard-log dir.  RED on the pre-#10399 tree (`59098e23e2^`), RED under the
+  byte-exact needle.
 * `unrelated` -- a live process in an UNRELATED directory must NOT keep our
   shard-log dir.  The unrelated directory is spelled the SAME as ours (same
   shard-log name) but sits in a DIFFERENT newline-carrying root, so a needle
   compared by its LAST line would match it -- this row is RED under that
   mutation.  It carries the `live` half in the same row, so the row is RED
-  on the base as well.
+  on the pre-#10399 tree (`59098e23e2^`) as well.
+
+THE TWO ROWS OF #10407, one per wrong fix the three rows above do NOT exclude.
+Each is RED under the wrong fix it names, and each is GREEN on the shipped
+fix.  `#10407` MEASURED both of them as genuine fail-OPENs on the guard that
+protects the directory a live process is in:
+
+* `two_newline` -- a ROOT whose path ends in TWO newlines.  RED under the
+  SHORTEST-SUFFIX extraction (`%` instead of `%%`): `%` removes the shortest
+  suffix matching `$'\\n'*`, so on `A\\n\\n/B` it removes `\\n/B` and leaves
+  `A\\n` -- a needle that STILL carries a newline, and such a needle can never
+  equal a line of the line-oriented live list.  MEASURED: under that spelling
+  the dir a live process is in is REAPED (reaped=1 kept=0, rc 0, empty
+  stderr).
+* `symlinked`  -- a ROOT spelled THROUGH A SYMLINK.  RED under the RAW path
+  (`canon` dropped): the live list holds the RESOLVED cwd (the kernel
+  resolves symlinks), so a raw needle cannot match it.  MEASURED: under that
+  spelling the dir a live process is in is REAPED (reaped=1 kept=0, rc 0,
+  empty stderr).
+
+⚠ BOTH NEW ROWS ARE ADMITTED UNDER THE RED-UNDER-THE-MUTANT EXCEPTION, NOT AS
+REGRESSION ROWS FOR THIS COMMIT'S OWN PARENT TREE.  Against this commit's own
+PARENT TREE (`59098e23e2`, the #10399 pick) ALL FIVE rows are GREEN --
+MEASURED -- so NEITHER new row is a regression row for that tree: the
+`symlinked` row is GREEN there because that tree already resolves the
+symlink, and the `two_newline` row is GREEN there because that tree already
+extracts the needle by its FIRST LINE and therefore KEEPS a two-newline root.
+Against the pre-#10399 tree (`59098e23e2^`) the three #10399 rows AND
+`two_newline` are RED, and `symlinked` is GREEN.  The `symlinked` row is
+accepted here ONLY because it is RED-UNDER-THE-MUTANT -- RED under exactly the
+wrong fix it names -- and because a corpus case cannot express "the reaper did
+not delete a directory a live process is in".
+⚠ THE BUNDLE STILL DOES NOT EXCLUDE EVERY WRONG FIX: at least these two are
+excluded only by the row that names them.  A wrong fix that broke BOTH of them
+at once does NOT satisfy every row here -- it fails TWO of the rows that name
+them.  The caveat the bundle cannot rule out is the MIRROR IMAGE of that: a
+wrong fix that broke NEITHER of them at once would still satisfy every row
+here.
+
+THE MEASURED CLAIMS, IN A FORM A TOOL CAN CHECK.  Every line below is
+RE-MEASURED by `scripts/check_gc_shardlog_claims.py`, which runs this file's
+own rows against the tree each line names -- or against the `combined` mutant
+of that tree -- and compares the rows that FAIL with the rows the line claims.
+A line that stops being true fails that check, so the claims here cannot drift
+away from the code they describe.  (`combined` = drop `canon` AND use the
+SHORTEST suffix -- the two missed wrong fixes at once.)
+
+MEASURED, tree `59098e23e2`: the RED rows are NONE.
+MEASURED, tree `59098e23e2^`: the RED rows are `live`, `below`, `unrelated` and `two_newline`.
+MEASURED, mutant `combined`: the RED rows are `two_newline` and `symlinked`.
 
 THE PATHS ARE PYTHON LITERALS -- never built with a command substitution:
 command substitution strips trailing newlines, so a path built that way
@@ -100,6 +153,35 @@ class ShardLogNeedleTest(unittest.TestCase):
         p = self.tmp / name
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    def two_newline_root(self, name):
+        """A shard-log ROOT whose path ENDS in TWO NEWLINES.
+
+        The SHORTEST-SUFFIX extraction (`%` instead of `%%`) removes the
+        shortest suffix matching `$'\\n'*`, so on `A\\n\\n/B` it removes
+        `\\n/B` and leaves `A\\n` -- a needle that STILL carries a newline,
+        and a needle that carries a newline can never equal a line of the
+        line-oriented live list.  The LONGEST-suffix form (`%%`, the shipped
+        one) removes the whole `\\n\\n/B` and leaves `A`, the first line.
+        """
+        p = self.tmp / (name + "\n\n")
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def symlinked_root(self, link_name, real_name):
+        """A shard-log ROOT spelled THROUGH A SYMLINK, and the dir it points at.
+
+        The live list holds the RESOLVED cwd -- the kernel resolves symlinks
+        -- so a needle built from the RAW spelling cannot match it, and only
+        `canon` (`realpath -m`) resolves it.
+        """
+        real = self.tmp / real_name
+        real.mkdir(parents=True, exist_ok=True)
+        link = self.tmp / link_name
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(real)
+        return link, real
 
     def make_shard(self, root, name, subdirs=()):
         """A shard-log dir under `root`, written 30 days ago.
@@ -197,9 +279,11 @@ class ShardLogNeedleTest(unittest.TestCase):
         needle compared by its LAST line would match on.  The first-line
         needle keys on the ROOT's first line, so the two roots cannot
         collide.  The `live` half is in the same row, so the row is RED on
-        the base as well as RED under the last-line needle.
+        the pre-#10399 tree (`59098e23e2^`) as well as RED under the last-line
+        needle.
         """
-        # half 1 (red on the base): the dir a live process is IN is KEPT
+        # half 1 (red on the pre-#10399 tree `59098e23e2^`): the dir a live
+        # process is IN is KEPT
         nl = self.nl_root("nlroot")
         shard = self.make_shard(nl, SHARD_A)
         self.plant_cwd(shard)
@@ -225,6 +309,93 @@ class ShardLogNeedleTest(unittest.TestCase):
         self.assertEqual(self.counts(r2.stdout), (1, 0), r2.stdout)
         self.assertNotIn("a live process runs from or is cwd'd in it", r2.stdout)
         self.assertNotIn("written within 14d", r2.stdout)
+
+    def test_the_two_newline_root_keeps_the_shard_log_dir_a_live_process_is_in(self):
+        """A ROOT ending in TWO newlines: the dir a live process is IN is KEPT.
+
+        DISCRIMINATES THE SHORTEST-SUFFIX SLIP (the `%` extraction, M4): that
+        spelling removes the shortest suffix matching `$'\\n'*`, so on
+        `A\\n\\n/<shard>` it removes `\\n/<shard>` and leaves `A\\n` -- a
+        needle that STILL carries a newline, and such a needle can never
+        equal a line of the line-oriented live list.  MEASURED (#10407):
+        under that spelling the dir a live process is in is REAPED
+        (reaped=1 kept=0, rc 0, empty stderr) -- a fail-OPEN on the guard
+        that decides whether a kept run's log dir is deleted.
+
+        ⚠ THIS ROW IS ADMITTED UNDER THE RED-UNDER-THE-MUTANT EXCEPTION.  It
+        is GREEN on this commit's own PARENT TREE (`59098e23e2`), which
+        already extracts the needle by its FIRST LINE and therefore KEEPS a
+        two-newline root -- so it is NOT a regression row for that tree.  It
+        is RED on the pre-#10399 tree (`59098e23e2^`), which reaps a
+        two-newline root, and RED under the `%` slip.
+        """
+        nl = self.two_newline_root("twonl")
+        shard = self.make_shard(nl, SHARD_A)
+        self.plant_cwd(shard)
+        r = self.gc(nl)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "", r.stdout)
+        # the dir a live process is IN is KEPT
+        self.assertEqual(self.counts(r.stdout), (0, 1), r.stdout)
+        self.assertIn("a live process runs from or is cwd'd in it", r.stdout)
+        self.assertNotIn("written within 14d", r.stdout)
+        self.assertNotIn("would reap kept shard-log dir", r.stdout)
+        # the control, in the same row: a DIFFERENT two-newline root, with
+        # nothing live in it, is still REAPED -- so the row cannot be
+        # satisfied by a reaper that keeps everything under a newline root.
+        other = self.two_newline_root("othernl")
+        other_shard = self.make_shard(other, SHARD_B)
+        self.assertTrue(other_shard.is_dir())
+        r2 = self.gc(other)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(r2.stderr, "", r.stdout)
+        self.assertEqual(self.counts(r2.stdout), (1, 0), r2.stdout)
+        self.assertNotIn("a live process runs from or is cwd'd in it", r2.stdout)
+        self.assertNotIn("written within 14d", r2.stdout)
+        self.assertIn("would reap kept shard-log dir", r2.stdout)
+
+    def test_the_symlinked_root_keeps_the_shard_log_dir_a_live_process_is_in(self):
+        """A ROOT spelled THROUGH A SYMLINK: the dir a live process is IN is KEPT.
+
+        DISCRIMINATES THE RAW-PATH SLIP (dropping `canon`, M6): the live list
+        holds the RESOLVED cwd -- the kernel resolves symlinks -- so a needle
+        built from the RAW spelling cannot match it, and the reaper reaps the
+        directory a live process is sitting in.  MEASURED (#10407): under that
+        spelling the dir a live process is in is REAPED (reaped=1 kept=0,
+        rc 0, empty stderr) -- a fail-OPEN, and on this box the ordinary
+        shard-log root (`/var/tmp/bezel-scratch/shard-logs`) is spelled
+        through a symlink, so it is a fail-OPEN on an ORDINARY path.
+
+        ⚠ THIS ROW IS ADMITTED UNDER THE RED-UNDER-THE-MUTANT EXCEPTION.  It
+        is GREEN on this commit's own PARENT TREE (`59098e23e2`), which
+        already resolves the symlink, and GREEN on the pre-#10399 tree
+        (`59098e23e2^`) too -- so it is NOT a regression row for either tree.
+        It is a row here ONLY because it is RED under the wrong fix it names.
+        """
+        link, real = self.symlinked_root("linkdir", "realdir")
+        shard = self.make_shard(real, SHARD_A)
+        self.plant_cwd(shard)
+        r = self.gc(link)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "", r.stdout)
+        # the dir a live process is IN is KEPT, through the SYMLINK spelling
+        self.assertEqual(self.counts(r.stdout), (0, 1), r.stdout)
+        self.assertIn("a live process runs from or is cwd'd in it", r.stdout)
+        self.assertNotIn("written within 14d", r.stdout)
+        self.assertNotIn("would reap kept shard-log dir", r.stdout)
+        # the control, in the same row: a DIFFERENT symlinked root, with
+        # nothing live in it, is still REAPED -- so the row cannot be
+        # satisfied by a reaper that keeps everything.
+        link2, real2 = self.symlinked_root("linkdir2", "realdir2")
+        other_shard = self.make_shard(real2, SHARD_B)
+        self.assertTrue(other_shard.is_dir())
+        r2 = self.gc(link2)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(r2.stderr, "", r.stdout)
+        self.assertEqual(self.counts(r2.stdout), (1, 0), r2.stdout)
+        self.assertNotIn("a live process runs from or is cwd'd in it", r2.stdout)
+        self.assertNotIn("written within 14d", r2.stdout)
+        self.assertIn("would reap kept shard-log dir", r2.stdout)
 
 
 if __name__ == "__main__":

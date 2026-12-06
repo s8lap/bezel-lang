@@ -1511,9 +1511,10 @@ if [ "$DO_SL" = 1 ] && [ "$SL_OK" = 1 ]; then
       #     NEWLINE, with a live process cwd'd in a shard-log dir under it,
       #     was REAPED by the base (reaped=1 kept=0) and is KEPT by this
       #     needle (reaped=0 kept=1); the same setup with a PLAIN root is
-      #     byte-identical on both.  The newline must be in the ROOT: the
-      #     directory NAME is checked against the shape `run_parallel` writes
-      #     (`YYYYmmdd-HHMMSS-rc<N>`) above, so it cannot carry one.
+      #     byte-identical on both.  The newline is normally in the ROOT
+      #     (operator-supplied), but the shape check above ALSO admits a NAME
+      #     with an INTERIOR newline (`*` matches a newline in a shell `case`
+      #     pattern), and the base reaped that too; this needle repairs both.
       #
       #     A path WITHOUT a newline is its own first line, so the comparison
       #     is byte-identical to the base's for every ordinary path.  The
