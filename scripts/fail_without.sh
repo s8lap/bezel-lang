@@ -39,16 +39,33 @@
 # found it (both are checked, and both are printed).
 #
 # USAGE.
-#   scripts/fail_without.sh <base> <sha> <filter> [--area <group>]
+#   scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
+#                          --expect-failing-row <row> [--area <group>]
 #                          [--test-files <path>]...
 #
-#   <base>        the ref the lane's branch is based on.  It must resolve,
-#                 and it must be an ancestor of <sha>: the fix is measured
-#                 against the tree the lane claims it started from.
+#   <base>        the ref the lane's branch is based on.  It must resolve to
+#                 the SAME commit as --expect-base, and that commit must be
+#                 the fix's own parent (see --expect-base).
 #   <sha>         the FIX commit to revert for the base leg.  It must be in
 #                 this tree (an ancestor of HEAD).
 #   <filter>      the gtest filter (a suite-or-name SUBSTRING, the same
 #                 thing scripts/agent_check.sh takes) to run on both legs.
+#   --expect-base the base the lane EXPECTS: the commit the fix's stack sits
+#                 on.  This tool measures ONE commit — it reverts exactly
+#                 <sha> — so the base it can certify is that commit's own
+#                 parent (`git rev-parse <sha>^`), and it REFUSES any other
+#                 base: a base that is merely AN ancestor is not the base,
+#                 and a proof measured against one is not this proof.
+#                 (MEASURED: #10404's hole 3 — the shipped tool accepted an
+#                 ancestor thousands of commits old and still exited 0.)
+#   --expect-failing-row
+#                 the row the lane EXPECTS to go RED when the fix is
+#                 reverted: its gtest name (`Suite.test_name`, or the bare
+#                 `test_name`).  The tool REFUSES a run whose base leg was
+#                 red because of some OTHER row: a filter broad enough to
+#                 cover a row the fix REPAIRS lets a base-green new row
+#                 through.  (MEASURED: #10404's hole 2 — the shipped tool
+#                 exited 0 on exactly that input.)
 #   --area        the test area group, passed straight to agent_check.sh.
 #   --test-files  a test-side file that must SURVIVE the revert, restored
 #                 from <sha> after the revert so the new row still EXISTS.
@@ -73,6 +90,12 @@
 #      bad arguments, the revert did not land, the revert errored, the filter
 #      matched zero tests, the run produced no summary, the restore failed).
 #      An UNMEASURED leg is NOT a pass and NOT a failure: it is no evidence.
+#   3  MISCLAIMED: the invocation's CLAIM does not hold — the base is not the
+#      fix's parent, or the expected failing row did not fail on the base
+#      leg.  This is NEITHER 1 (a leg was measured and the proof is false)
+#      NOR 2 (nothing could be measured): the tool measured, and what it
+#      measured CONTRADICTS the claim.  It is a code of its own so that it
+#      cannot be read as any of the three above.
 #
 # THE RUNNER.  The filter is run through `<repo>/scripts/agent_check.sh` — the
 # repo's ONE blessed build+test command — with `--no-results-cache`, because
@@ -117,27 +140,46 @@ fi
 say()  { printf '%s: %s\n' "$PROG" "$*"; }
 hdr()  { printf '\n== %s: %s ==\n' "$PROG" "$*"; }
 die2() { printf '%s: UNMEASURED: %s\n' "$PROG" "$*" >&2; exit 2; }
+die3() { printf '%s: MISCLAIMED: %s\n' "$PROG" "$*" >&2; exit 3; }
+
+# The EXIT trap, armed BEFORE the first refusal.
+#
+# This script copies itself out of the tree and re-execs the copy (see the
+# note above), and the copy is removed by the EXIT trap.  The trap used to
+# be installed AFTER the argument checks, so every early refusal left a
+# 20 KB copy of the tool in $TMPDIR (MEASURED: #10404).  This one-line trap
+# covers those early exits; the fuller `cleanup` trap further down REPLACES
+# it (bash keeps one trap per signal) and takes over the tree restore and
+# the workdir.  `exit $rc` keeps the status the script was exiting with, so
+# arming the trap cannot change any exit code.
+trap 'rc=$?; [ -n "${BEZEL_FAIL_WITHOUT_COPY:-}" ] && rm -f -- "$BEZEL_FAIL_WITHOUT_COPY"; exit $rc' EXIT
 
 usage() {
   cat >&2 <<EOF
-usage: scripts/fail_without.sh <base> <sha> <filter> [--area <group>]
+usage: scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
+                               --expect-failing-row <row> [--area <group>]
                                [--test-files <path>]...
 
-  <base>        the base ref the lane's branch is based on (must be an
-                ancestor of <sha>).
+  <base>        the base ref the lane's branch is based on.  It must resolve
+                to the SAME commit as --expect-base.
   <sha>         the fix commit to revert for the base leg.
   <filter>      the gtest filter (suite-or-name substring) to run on both legs.
+  --expect-base the base the lane EXPECTS: it must be the fix's own parent.
+  --expect-failing-row
+                the row the lane EXPECTS to go RED on the base leg.
   --area        the test area group, passed to scripts/agent_check.sh.
   --test-files  a test-side file that must survive the revert.  Repeatable
                 and REQUIRED (the script fails closed when it is empty).
                 Paths are relative to the repo root.
 
-exit 0 = the proof held; 1 = the proof did not hold; 2 = UNMEASURED.
+exit 0 = the proof held; 1 = the proof did not hold; 2 = UNMEASURED;
+3 = MISCLAIMED (the invocation's claim contradicts what was measured).
 EOF
 }
 
 # --- argument parsing ---------------------------------------------------------
 BASE=""; SHA=""; FILTER=""; AREA=""
+EXPECT_BASE=""; EXPECT_ROW=""
 TEST_FILES=()
 positional=0
 while [ $# -gt 0 ]; do
@@ -147,6 +189,16 @@ while [ $# -gt 0 ]; do
       AREA="$2"; shift 2 ;;
     --area=*)
       AREA="${1#--area=}"; shift ;;
+    --expect-base)
+      [ $# -ge 2 ] || die2 "--expect-base needs a value"
+      EXPECT_BASE="$2"; shift 2 ;;
+    --expect-base=*)
+      EXPECT_BASE="${1#--expect-base=}"; shift ;;
+    --expect-failing-row)
+      [ $# -ge 2 ] || die2 "--expect-failing-row needs a value"
+      EXPECT_ROW="$2"; shift 2 ;;
+    --expect-failing-row=*)
+      EXPECT_ROW="${1#--expect-failing-row=}"; shift ;;
     --test-files)
       [ $# -ge 2 ] || die2 "--test-files needs a value"
       TEST_FILES+=("$2"); shift 2 ;;
@@ -241,6 +293,42 @@ if [ -n "$status_before" ]; then
   exit 2
 fi
 
+# --- the CLAIMS the invocation makes -----------------------------------------
+# These are checked AFTER the dirty-tree refusal above, and never before it: a
+# dirty tree is a CORRECTNESS refusal (step 6 runs 'git reset --hard HEAD'),
+# and an argument check that ran first would hide it.
+#
+# THE BASE MUST BE THE FIX'S OWN PARENT.  This tool reverts exactly ONE
+# commit, so the tree the base leg measures is "the tip minus that commit",
+# and the only commit that tree can be checked against is that commit's own
+# parent.  A base that is merely AN ancestor is not the base (docs/ops/
+# lane-contract.md item 7), and a proof measured against one is not this
+# proof: MEASURED (rev-n123 on the banked tool), the shipped tool accepted an
+# ancestor thousands of commits old and still exited 0.  The base is therefore
+# CHECKED, not merely recorded.
+[ -n "$EXPECT_BASE" ] || {
+  usage
+  die3 "--expect-base is REQUIRED: the tool must know which base the lane claims.  This tool measures ONE commit, so the base it can certify is that commit's own parent (git rev-parse <sha>^); a base that is merely AN ancestor is not the base.  (MEASURED: #10404's hole 3 -- the shipped tool accepted an ancestor thousands of commits old and exited 0.)"
+}
+[ -n "$EXPECT_ROW" ] || {
+  usage
+  die3 "--expect-failing-row is REQUIRED: the tool must know WHICH row the lane expects to go RED without the fix.  A filter broad enough to cover a row the fix REPAIRS lets a base-green new row through.  (MEASURED: #10404's hole 2 -- the shipped tool exited 0 on exactly that input.)"
+}
+expect_base_sha="$(git rev-parse --verify --quiet "$EXPECT_BASE^{commit}" 2>/dev/null || true)"
+if [ -z "$expect_base_sha" ]; then
+  die3 "cannot resolve --expect-base '$EXPECT_BASE' to a commit, so the claim it makes cannot be checked"
+fi
+parent_sha="$(git rev-parse --verify --quiet "$sha_sha^" 2>/dev/null || true)"
+if [ -z "$parent_sha" ]; then
+  die2 "the fix '$SHA' has no parent commit to compare against, so there is no base this tool can certify"
+fi
+if [ "$base_sha" != "$expect_base_sha" ]; then
+  die3 "the base argument ($BASE -> $base_sha) and --expect-base ($EXPECT_BASE -> $expect_base_sha) name DIFFERENT commits; they must be the same commit, or the transcript would record two bases"
+fi
+if [ "$expect_base_sha" != "$parent_sha" ]; then
+  die3 "the expected base ($expect_base_sha) is not the fix's parent ($parent_sha): this tool reverts exactly one commit, so the base leg measures 'the tip minus $sha_sha', and the ground truth of that tree is the commit's own parent.  A base that is merely AN ancestor is not the base."
+fi
+
 tip_sha="$(git rev-parse HEAD)"
 tip_tree="$(git rev-parse HEAD^{tree})"
 
@@ -251,7 +339,9 @@ say "tip commit:     $tip_sha"
 say "tip tree:       $tip_tree"
 say "fix commit:     $sha_sha (parent $(git rev-parse --verify --quiet "$sha_sha^" 2>/dev/null || echo '?'))"
 say "base:           $BASE ($base_sha)"
+say "expected base:  $EXPECT_BASE ($expect_base_sha) -- the fix's own parent: $parent_sha"
 say "filter:         $FILTER"
+say "expected row:   $EXPECT_ROW"
 say "area:           ${AREA:-<the runner default>}"
 say "test files:     ${TEST_FILES[*]}"
 
@@ -302,12 +392,9 @@ fi
 # base.  Every file the fix touched (other than the test files step 4
 # restores on purpose) must now equal its pre-fix content.
 hdr "step 3b — the revert must have restored the fix's own files"
-parent_sha="$(git rev-parse --verify --quiet "$sha_sha^" 2>/dev/null || true)"
-if [ -z "$parent_sha" ]; then
-  say "UNMEASURED: the fix '$SHA' has no parent commit to compare against."
-  restore_tree
-  exit 2
-fi
+# $parent_sha is the fix's own parent, resolved and CHECKED against the
+# expected base before the tree was touched (see the base guard above).  The
+# "no parent commit" case is refused there, so this step can use it.
 is_test_file() {
   local p="$1" t
   for t in ${TEST_FILES[@]+"${TEST_FILES[@]}"}; do
@@ -393,6 +480,25 @@ leg_counts() {   # $1 = log path -> "<passed> <failed> <summaries>"
 leg_zero_tests() {   # $1 = log path -> 0/1
   if grep -aq "matched 0 tests" "$1"; then echo 1; else echo 0; fi
 }
+# The rows that FAILED on a leg.  The repo's own harness prints every failing
+# row as "[ FAIL ] Suite.test_name" (tests/test_main.cpp), and a stock
+# gtest prints "[  FAILED  ] Suite.test_name"; both are read, so the tool
+# works with this repo's runner and with a plain gtest.
+leg_failed_rows() {   # $1 = log path -> one row name per line
+  sed -n -e 's/^\[ FAIL \] //p' -e 's/^\[  FAILED  \] //p' "$1" \
+    | sed -e 's/ ([0-9][0-9]* ms)$//' -e 's/, where .*$//' \
+    | sort -u
+}
+# Does a failing row MATCH the row the lane expected?  An expected row that
+# carries its suite ("Suite.test_name") must match exactly; a bare test name
+# ("test_name") matches that row in any suite.
+row_matches() {   # $1 = expected row, $2 = failing row name -> 0/1
+  local want="$1" got="$2"
+  case "$want" in
+    *.*) [ "$want" = "$got" ] ;;
+    *)   case "$got" in *."$want") return 0 ;; esac; return 1 ;;
+  esac
+}
 
 # --- step 5: the BASE LEG (the fix reverted) must be RED ----------------------
 hdr "step 5 — BASE LEG: the fix is REVERTED, the row must be RED"
@@ -420,6 +526,42 @@ if [ "$b_fail" -le 0 ]; then
   say "  unmeasured leg): the filter ran $b_pass tests and none failed."
   restore_tree
   exit 1
+fi
+
+# --- the EXPECTED FAILING ROW must be the row that went RED --------------------
+# A filter broad enough to cover a row the fix REPAIRS makes the base leg red
+# for the WRONG reason: the new row is green without the fix, and the proof
+# the lane hands back is about a row that does not pin the fix at all.
+# MEASURED (rev-n123 on the banked tool): the shipped tool exits 0 on exactly
+# that input, because it requires "at least one row failed" and not "the row
+# the lane names failed".  So the row is named, and the tool refuses a run
+# whose base leg was red because of another row.
+base_failed_rows="$(leg_failed_rows "$BASE_LOG")"
+n_failed_names="$(printf '%s\n' "$base_failed_rows" | grep -c . || true)"
+say "the rows that FAILED on the base leg:"
+if [ -n "$base_failed_rows" ]; then
+  printf '%s\n' "$base_failed_rows" | sed 's/^/    /'
+else
+  say "    (NONE)"
+fi
+say "the harness counted $b_fail failure(s) and the leg's output carries $n_failed_names failing row name(s)."
+if [ "$n_failed_names" -ne "$b_fail" ]; then
+  say "  NOTE: the two numbers differ, so at least one name came from somewhere"
+  say "  else (a child process that printed a line of its own).  The names are"
+  say "  then not all the harness's own, and this transcript is WEAKER than one"
+  say "  where they agree: a lane that PRINTS such a line itself would fool"
+  say "  the check.  That is the same class of attack as a hand-written"
+  say "  transcript, which no script can close."
+fi
+expected_row_failed=0
+while IFS= read -r row; do
+  [ -n "$row" ] || continue
+  if row_matches "$EXPECT_ROW" "$row"; then expected_row_failed=1; break; fi
+done <<EOF
+$base_failed_rows
+EOF
+if [ "$expected_row_failed" -ne 1 ]; then
+  die3 "the expected failing row '$EXPECT_ROW' did NOT fail on the base leg.  The base leg was red because of another row (or of none), so it does not measure the proof the lane claims, which is about '$EXPECT_ROW'."
 fi
 
 # --- step 6: restore the tree and run the TIP LEG (must be GREEN) --------------
@@ -465,6 +607,13 @@ say "base-leg tree:       $tree_restored"
 say "base-leg status:     ${status_restored:-<EMPTY>}"
 say "base leg:            RED ($b_fail failed of $((b_pass + b_fail)) ran)"
 say "tip leg:             GREEN ($t_pass passed of $((t_pass + t_fail)) ran)"
+say "the row that went RED: $EXPECT_ROW"
+say "the base-leg failures:"
+if [ -n "$base_failed_rows" ]; then
+  printf '%s\n' "$base_failed_rows" | sed 's/^/    /'
+else
+  say "    (NONE)"
+fi
 
 if [ "$b_fail" -gt 0 ] && [ "$t_fail" -eq 0 ] && [ "$t_pass" -gt 0 ]; then
   say "THE FAIL-WITHOUT PROOF HELD: the row is RED with the fix reverted and GREEN with it."
