@@ -6,7 +6,10 @@ description) when a CLOSING KEYWORD is followed by a REFERENCE to the issue:
 
   * the keyword is one of close / closes / closed / fix / fixes / fixed /
     resolve / resolves / resolved, case-insensitive, as a WHOLE WORD;
-  * the reference is `#` followed by three or more digits;
+  * the reference is `#` followed by ONE OR MORE digits (#10400: the rule was
+    `#` plus THREE OR MORE digits, so a closing keyword next to a one-digit
+    reference -- which GitHub's parser reads as a closing reference to that
+    issue -- was invisible to this tool);
   * a keyword closes exactly ONE reference: the FIRST one that follows it.
     `fix #A #B` closes #A alone; a second reference needs its own keyword;
   * only WHITESPACE and an optional `:` may sit between the keyword and the
@@ -33,14 +36,14 @@ WHAT IT PRINTS. One line per closing reference:
 
     <issue> TAB <keyword> TAB <where> TAB <shape>
 
-  <issue>  #NNN
+  <issue>  #N
   <keyword> the closing keyword, as written
   <where>  subject | body -- where the REFERENCE sits (the subject is what a
            reader sees in a commit list; the body is what an auditor reads)
   <shape>  same-line | newline-split -- whether the keyword and the reference
            share a line
 
-With `--issues` it prints the ISSUE SET instead: the distinct `#NNN`s in
+With `--issues` it prints the ISSUE SET instead: the distinct `#N`s in
 first-occurrence order, space-separated (the shape pick_issues.sh --github
 has always printed).
 
@@ -104,7 +107,22 @@ import sys
 KEYWORDS = r'(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)'
 # group 1: the keyword, group 2: the separator (whitespace and an optional
 # colon), group 3: the reference.
-REF = re.compile(r'(?<![A-Za-z0-9_])(' + KEYWORDS + r')(\s*:?\s*)(#[0-9]{3,})',
+#
+# THE DIGITS WIDENED, THE ADJACENCY DID NOT (#10400). The reference used to be
+# `#[0-9]{3,}` -- THREE OR MORE digits -- so a body carrying a closing keyword
+# next to a ONE- or TWO-digit reference (which GitHub's parser reads as a
+# closing reference to that issue) matched NOTHING and the tool's silence read
+# as safety. The reference is now `#[0-9]+`: ONE OR MORE digits.
+#
+# WHAT WAS NOT TOUCHED. The separator group `(\s*:?\s*)` is byte-identical to
+# what it was: only WHITESPACE and an optional `:` may sit between the keyword
+# and the reference. That is the STRICT form -- the one that models GitHub's
+# parser. It is NOT the loose candidate-finder form (the same keyword, then up
+# to 12 arbitrary non-`#` characters, then `#` plus digits), which is
+# DOCUMENTED to cry wolf -- it flags `closed, and 2 (#6477` -- and which must
+# keep doing so. Widening the DIGITS is what this change does; loosening the
+# ADJACENCY is what it must never do.
+REF = re.compile(r'(?<![A-Za-z0-9_])(' + KEYWORDS + r')(\s*:?\s*)(#[0-9]+)',
                  re.IGNORECASE)
 
 

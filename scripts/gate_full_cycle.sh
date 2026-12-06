@@ -1530,7 +1530,39 @@ _gs_log="$LOGDIR/${TAG}_gate_selftest.log"
 # harness's current test count ON THE TREE NAMED IN THE SAME SENTENCE, and only
 # until the next test module lands -- which is why the next bump is another
 # entry here and not an edit of an older one.
-_gs_floor=1588
+# Bumped 1588 -> 1635 (r44-n119, the #10400 short-reference lane): the floor had
+# sat at 1588 while the directory grew to 1635 tests UNBANKED, so the same lapse
+# recurred.  MEASURED with `python3 -m unittest discover -s scripts/gate/tests`
+# on THIS tree (r44-n119-pick-refs-short-numbers, rebased onto r30-c1 @
+# 04cc4292d): 1635 collected, and 1635 ran, 2 skipped.  The arithmetic: 1632
+# `def test_` methods, plus the three re-collections of the inherited
+# base-class test in test_repo_identity.py.  The count is a property of the
+# tree's test FILES, not of the machine, so the floor is stable across the
+# lanes' worktrees.  The SKIP count is machine-dependent and is NOT part of the
+# floor: the floor is the COLLECTED count, and the skip count has its own cap.
+# THE DELTA, attributed.  The 7 tests this entry adds over the 1588 above are
+# MINE: #10400 added 7 rows to scripts/gate/tests/test_pick_github_refs.py.
+# The other 40 -- 1635 - 1588 - 7 -- were ALREADY collected on the staging tree
+# before this lane touched it, and they came from 9 files, measured with
+# `git diff --numstat c606df255 04cc4292d -- scripts/gate/tests/`:
+# test_gc_deleted_marker.py, test_gc_newline_worktree.py,
+# test_handback_check_ratchet_row.py, test_lane_status_proc_column.py,
+# test_lane_status_proc_column_metachar.py, test_newline_worktree_reads.py,
+# test_review_base_leg.py, test_review_base_leg_claims.py,
+# test_verdict_harvest.py and test_verdict_recipe.py -- and
+# `git grep -h 'def test_' <sha> -- scripts/gate/tests/ | wc -l` gives 1585 at
+# c606df255 (the tree the 1588 entry names) and 1625 at 76d03ee21 (the base
+# this lane started from), a delta of 40 -- of which 37 were already there
+# before this lane started and 3 arrived with the two picks that landed while
+# it ran (447771727d6c and 04cc4292de39).  So the gap was NOT one lane's: the
+# floor had been stale-low by 37 on the staging tree before this lane touched
+# it, and a floor below the harness's real count cannot see tests DISAPPEARING
+# -- the under-constraint this bump removes.  And the floor is the harness's
+# current test count ON THE TREE NAMED IN THE SAME SENTENCE, and only until
+# the next test module lands: a pick that lands after this one and adds rows
+# makes it stale-low again, which is the next entry's job and not an edit of
+# this one.
+_gs_floor=1635
 # The skip cap is shared with scripts/pregate.sh (scripts/gate/selftest_limits.sh)
 # so the two cannot drift: R39 gate 1 failed here on 6 skips that pregate had
 # accepted as "OK (skipped=6)".

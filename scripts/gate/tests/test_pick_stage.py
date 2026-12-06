@@ -148,7 +148,12 @@ class SubjectOnlyIssueRuleTest(_Base):
 
 class GithubClosingRuleTest(_Base):
     """scripts/pick_issues.sh --github: GitHub's one-keyword-one-reference rule
-    over subject AND body (#7512). The default mode stays subject-only."""
+    over subject AND body (#7512). The default mode stays subject-only.
+
+    #10400 widened the reference to ONE OR MORE digits, so the two-digit case
+    in the table below flipped: GithubClosingRuleTest.test_cases now expects
+    the issue a two-digit reference closes, where it used to expect nothing.
+    """
 
     CASES = [
         ("fix #1001 #1002: pair\n\nbody\n", "#1001"),
@@ -160,7 +165,11 @@ class GithubClosingRuleTest(_Base):
         ("Prefix #1008 and refix #1009\n", ""),
         ("RESOLVED   #1010/#1011 and closed #1010\n", "#1010"),
         ("fix #1012: a\n\nCloses #1013\nresolves: #1012\n", "#1012 #1013"),
-        ("fix #77: too short\n", ""),
+        # #10400: a TWO-digit reference closes too. This case used to expect
+        # "" -- the reference pattern was `#[0-9]{3,}`, THREE OR MORE digits, so
+        # a two-digit reference matched nothing. GitHub's parser has no digit
+        # floor, so the expected value flips to the issue it really closes.
+        ("fix #77: two digits close too\n", "#77"),
     ]
 
     def run_stdin(self, msg, *args):

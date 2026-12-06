@@ -31,8 +31,14 @@
 # following it (only whitespace and an optional `:` between), in the SUBJECT
 # OR the BODY. So `fix #A #B` closes only #A, a body line `Fixes #C` closes
 # #C, `narrow #D` and `issue #G` close nothing, and a prose "if a lane closes
-# #F" DOES close #F (quoting gives no protection). Same #NNN (3+ digits)
-# shape, order and de-duplication as the default mode. The default output is
+# #F" DOES close #F (quoting gives no protection). Same #N shape, order and
+# de-duplication as the default mode, except for the DIGITS: the CLOSURE
+# reference is `#` plus ONE OR MORE digits (#10400 -- it used to be three or
+# more, so a one- or two-digit reference was invisible to the tool although
+# GitHub's parser closes it), while the default mode's house rule above counts
+# only three-or-more-digit #NNN. The two rules DIFFER on purpose: the default
+# mode counts the issues a commit NAMES, the --github mode models what GitHub
+# CLOSES, and GitHub's parser has no digit floor. The default output is
 # unchanged; the two are reported side by side by pick_ledger.sh.
 # WHITESPACE between the keyword and the reference INCLUDES A NEWLINE: a
 # keyword at the end of a line and the #NNN at the start of the next still

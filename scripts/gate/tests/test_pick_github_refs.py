@@ -17,6 +17,12 @@ Three things the ledger must get right, one self-test row per shape:
 The ledger must also say WHICH closing reference carries WHICH issue -- the
 commit, the keyword, where the reference sits and whether the keyword and the
 reference share a line.
+
+A FOURTH thing, added by #10400: the reference is `#` plus ONE OR MORE
+digits. It used to be three or more, so a one- or two-digit closing reference
+-- which GitHub's parser reads as a closure -- matched NOTHING and the tool's
+silence read as safety. ShortReferenceTest carries the rows for that, each one
+RED on the base, GREEN on the tip, and RED under a plausible wrong fix.
 """
 import json
 import os
@@ -37,6 +43,20 @@ case "$n" in
   *) echo "gh: no such issue: $n" >&2; exit 1 ;;
 esac
 """
+
+
+def refs_of(msg):
+    """The closing-reference rows of one commit message.
+
+    One row per reference: [issue, keyword, subject|body, same-line|newline-split].
+    """
+    import subprocess
+    from orch_tools_support import SCRIPTS
+    r = subprocess.run([str(SCRIPTS / "pick_issues.sh"), "--github-refs"], input=msg,
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("pick_issues.sh --github-refs failed: %s" % r.stderr)
+    return [ln.split("\t") for ln in r.stdout.splitlines() if ln.strip()]
 
 
 class _Base(unittest.TestCase):
@@ -86,12 +106,7 @@ class ClosingShapeTest(_Base):
         return r.stdout.strip()
 
     def refs(self, msg):
-        import subprocess
-        from orch_tools_support import SCRIPTS
-        r = subprocess.run([str(SCRIPTS / "pick_issues.sh"), "--github-refs"], input=msg,
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return [ln.split("\t") for ln in r.stdout.splitlines() if ln.strip()]
+        return refs_of(msg)
 
     def test_subject_keyword_and_reference_on_one_line_closes(self):
         self.assertEqual(self.issues("fix #1001: pair\n\nbody\n"), "#1001")
@@ -127,6 +142,92 @@ class ClosingShapeTest(_Base):
     def test_a_keyword_in_the_subject_may_bind_a_reference_in_the_body(self):
         rows = self.refs("fix\n#1009 done\n")
         self.assertEqual(rows, [["#1009", "fix", "body", "newline-split"]])
+
+
+class ShortReferenceTest(_Base):
+    """The reference is `#` plus ONE OR MORE digits (#10400).
+
+    The reference used to be `#[0-9]{3,}` -- THREE OR MORE digits -- so a
+    body carrying a ONE- or TWO-digit closing reference matched NOTHING, the
+    tool printed no rows, and its silence read as safety. GitHub's parser has
+    no such floor: a closing keyword next to a one- or two-digit reference
+    closes that issue, so the tool was blind to a hazard it exists to find.
+
+    EVERY ROW HERE IS RED ON THE BASE (the base reports NOTHING for a short
+    reference) and GREEN ON THE TIP, and EVERY ROW DIES UNDER A PLAUSIBLE WRONG
+    FIX -- which is what "discriminates" means, as opposed to "is red on the
+    base":
+
+      * a WIDENING THAT ALSO LOOSENS THE ADJACENCY (the loose candidate-finder
+        form: the same keyword, then up to 12 arbitrary non-`#` characters, then
+        `#` plus digits). That form is DOCUMENTED to cry wolf -- it flags
+        `closed, and 2 (#6477` -- and the STRICT form, the one that models
+        GitHub's parser, must stay strict. The widening here changes the
+        DIGITS and NOT the adjacency.
+      * a WRONG DIGIT BOUNDARY: a ceiling that truncates a long number
+        (`#[0-9]{1,2}` turns `#1234` into `#12`) or a floor that still misses
+        a short one (`#[0-9]{2,}` cannot see `#7`).
+    """
+
+    def test_a_one_digit_reference_is_reported_and_a_long_one_is_unchanged(self):
+        # THE DISCRIMINATING PAIR, FROM ONE BASELINE: the short reference goes
+        # from INVISIBLE to REPORTED and the long reference's row is UNCHANGED.
+        # On the base this row is red (the base reports only the long one).
+        rows = refs_of("lane work\n\nM2 = WRONG fix #7, and M3 = WRONG fix #7000, x\n")
+        self.assertEqual(rows, [["#7", "fix", "body", "same-line"],
+                                ["#7000", "fix", "body", "same-line"]])
+
+    def test_a_two_digit_reference_is_reported_and_a_four_digit_one_is_not_truncated(self):
+        # The two-digit width AND the "a longer number is not truncated" half:
+        # a digit ceiling that stopped at two digits would report #12 where
+        # the reference is #1234.
+        rows = refs_of("lane work\n\nM2 = WRONG fix #12, and M4 = WRONG fix #1234, x\n")
+        self.assertEqual(rows, [["#12", "fix", "body", "same-line"],
+                                ["#1234", "fix", "body", "same-line"]])
+
+    def test_the_strict_adjacency_survives_the_widening(self):
+        # `closed, and 2 (#6477` is the DOCUMENTED crying-wolf example: the
+        # LOOSE form flags it and the STRICT form does not. This row says the
+        # strict form still does not -- the widening widened the DIGITS and
+        # left the adjacency alone. The one row it expects is the SHORT
+        # reference, so the base (which reports nothing at all) fails this row
+        # too, and a widening that also went loose fails it by reporting a
+        # second row.
+        rows = refs_of("lane work\n\nclosed, and 2 (#6477\nM2 = WRONG fix #7, x\n")
+        self.assertEqual(rows, [["#7", "fix", "body", "same-line"]])
+
+    def test_a_short_reference_split_across_a_newline_closes(self):
+        # The newline clause of the rule holds for a short reference too: the
+        # keyword at the end of one line and the #N at the start of the next.
+        rows = refs_of("lane work\n\nall fixed\n#7 done\n")
+        self.assertEqual(rows, [["#7", "fixed", "body", "newline-split"]])
+
+    def test_a_short_reference_in_the_subject_is_reported(self):
+        # The SUBJECT half: a short reference in the subject is a closure too,
+        # and the row says so (`where` = subject).
+        rows = refs_of("narrow #4166 (review fix #3): scoped by name\n")
+        self.assertEqual(rows, [["#3", "fix", "subject", "same-line"]])
+
+    def test_the_issue_set_carries_a_short_reference(self):
+        # The --issues half: the ISSUE SET is what pick_issues.sh --github
+        # prints, so a short reference has to reach it.
+        import subprocess
+        from orch_tools_support import SCRIPTS
+        r = subprocess.run([str(SCRIPTS / "pick_issues.sh"), "--github"],
+                           input="lane work\n\nM2 = WRONG fix #7, x\n",
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "#7")
+
+    def test_a_reference_with_a_non_ascii_digit_is_not_a_closure(self):
+        # The digit class is ASCII DECIMAL, not Python's Unicode-aware `\\d`:
+        # a `#` followed by U+0667 (ARABIC-INDIC DIGIT SEVEN) is not an issue
+        # reference, and a reference class that accepted it would report a
+        # closure that does not exist. The one row expected here is the ASCII
+        # short reference, so the base (which reports nothing) fails the row
+        # too.
+        rows = refs_of("lane work\n\nM2 = WRONG fix #7, and M4 = WRONG fix #٧, x\n")
+        self.assertEqual(rows, [["#7", "fix", "body", "same-line"]])
 
 
 class LedgerAttributionTest(_Base):
