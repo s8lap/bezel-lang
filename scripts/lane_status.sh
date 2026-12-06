@@ -125,19 +125,35 @@ proc_hits() { # $1 = worktree path -> count of live build/test procs attributabl
   # cmdline fallback: ccache/clang++/gmake/ninja/test binaries naming either path.
   local filt='ccache|clang\+\+|cc1plus|ninja|gmake|make|cmake|bezel_tests|bezelc'
   local m
+  # ⚠ A path that carries a NEWLINE or an ERE METACHARACTER must NEVER become
+  # a grep pattern, and the two hazards are DIFFERENT:
+  #   * a NEWLINE: GNU grep splits a pattern at a newline into SEPARATE
+  #     patterns, so the path's TAIL becomes an independent alternative and the
+  #     column counts processes that have nothing to do with the lane (#10385);
+  #   * an ERE METACHARACTER: the pattern can become INVALID, so `grep` prints
+  #     NOTHING on stdout, `m` comes back the EMPTY string and the column
+  #     reads ZERO for a lane that is busy -- which also fires the `<-- STALL?>`
+  #     marker and feeds scripts/run_status.sh's "lane build proc(s) live"
+  #     figure (#10388).  A metacharacter can also make the pattern VALID AND
+  #     WRONG, so the column over-counts or under-counts with NO error at all.
+  # A fixed-string match (-F) is NOT the fix for either: it splits at a
+  # newline too, and because the path and the `blink` alternative then
+  # collapse into ONE literal string, -F silently DROPS the NVMe build-dir
+  # prong (MEASURED: a process naming the worktree's build directory counts 1
+  # under -E and 0 under -F), which is the very case this function's own
+  # comment calls out.
+  # So such a path is matched LITERALLY against each process's own cmdline,
+  # read from /proc: the cmdline is NUL-separated, so a newline inside a path
+  # survives intact (pgrep -a prints it as a SPACE), and a quoted bash pattern
+  # is literal.  The worktree path and the `blink` build dir are SEPARATE
+  # matches, so the blink prong survives.
+  #
+  # The metacharacter set is the ERE one -- . [ \ ( ) * + ? { } | ^ $ (POSIX
+  # Base Definitions 2.8.4.2) -- plus the NEWLINE.  Every byte is listed
+  # EXPLICITLY below, so the set can be read off the code, and a path with
+  # NONE of them keeps the HISTORICAL grep, byte for byte.
   case "$wt$blink" in
-  *$'\n'*)
-    # ⚠ A path that carries a NEWLINE must never become a grep pattern.  GNU
-    # grep splits a pattern at a newline into SEPARATE patterns, so the path's
-    # TAIL becomes an independent alternative and the column counts processes
-    # that have nothing to do with the lane; and a tail carrying an ERE
-    # metacharacter makes the whole pattern invalid, so grep fails, `m` comes
-    # back EMPTY and the column reads ZERO for a busy lane (#10385).  A
-    # fixed-string match (-F) splits at a newline too, so it is not the fix.
-    # Here the paths are matched LITERALLY against each process's own cmdline,
-    # read from /proc: the cmdline is NUL-separated, so a newline inside a path
-    # survives intact (pgrep -a prints it as a SPACE), and a quoted bash
-    # pattern is literal.
+  *$'\n'*|*'['*|*']'*|*'('*|*')'*|*'*'*|*'+'*|*'?'*|*'{'*|*'}'*|*'|'*|*'\'*|*'.'*|*'^'*|*'$'*)
     m=0
     local pid arg cmd
     while read -r pid; do
