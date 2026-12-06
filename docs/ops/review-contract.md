@@ -30,11 +30,24 @@ Run every check that applies, and quote what each one printed.
 1. **Read the diff, not the message.** Quote `git show --stat` for every commit. Read the whole
    diff: the subject must describe it, and every file it touches must be explained. A diff wider
    than its message is a finding.
-2. **FAIL-WITHOUT, per row.** Revert only the fix's `src/` files to the base
-   (`git checkout <base> -- <those src files>`), keeping the new tests, and run each row by name
+2. **FAIL-WITHOUT, per row.** Put the fix back the way the base had it, and run each row by name
    with `scripts/agent_check.sh <suite.name>`. It rebuilds the test binary, which a `bezelc`-only
-   rebuild would not. Then restore with `git checkout <sha> -- <those src files>`, run again, and
-   confirm `git status --short` is clean. Never `git stash`. Report each row: the fix rows must
+   rebuild would not. **Revert with `git revert -n --no-edit <sha>`** — it reverts what the fix
+   **ADDED** as well — and **CONFIRM that it LANDED**: right after the revert `git status --short`
+   must be **non-empty** and the tree must differ from the tip's (`git write-tree` != `git
+   rev-parse HEAD^{tree}`). **A revert step that cannot be performed is NOT a pass**: an error, an
+   empty status, or two identical trees mean the base leg is **unmeasured** — report that instead
+   of quoting the row's result. Put the new row's test files back (`git checkout <sha> -- <the
+   test files>`) so the row still EXISTS. Then restore with `git revert --quit` and `git reset
+   --hard HEAD`, run again, and confirm `git status --short` is clean. Never `git stash`. **⚠ Do
+   NOT put the base's copies back with a `git checkout` pathspec** — #10322 measured that spelling
+   to be a **SILENT no-op** for a fix that **ADDED** a file, and check 12 forbids it, so a reviewer
+   who follows it literally produces a proof that is not a proof. **A tool now performs this leg**
+   — `scripts/fail_without.sh` — and it **FAILS CLOSED** when the revert does not land; it does
+   **not** make faking impossible, because its transcript is **not tamper-evident**, so it closes
+   the mechanical no-op and not faking. **What a reviewer is REQUIRED to do — the tool, or a
+   hand-run proof — is NOT settled here: it is a policy question for the coordinator and the
+   owner, and this check states only what is measured.** Report each row: the fix rows must
    fail on the base, and any control rows pass in both legs. An aggregate like "4/4 PASS" hides
    a row that never failed. **Count the base-green rows** (owner, 2026-11-12): at most two per
    suite, each named in the commit body with the wrong fix it would catch. Every other base-green
