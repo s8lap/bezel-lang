@@ -22,6 +22,13 @@ counted, the process that names only the path's TAIL must not be, and the
 ORDINARY (newline-free) path is asserted as the CONTROL half of the same row --
 the repo's own style, see `test_reapers.py`'s "control:" assertions -- so there
 is no row here that is green on the base.
+
+The THIRD row (#10392) is the DISCRIMINATING row against two wrong fixes that
+leave the first two GREEN: STRIPPING the newline from the path before matching
+(the producer's brief forbade it) and matching with `grep -F` (the commit body
+argues against it).  Under either, the effective needle becomes the path's FIRST
+LINE, so a process naming a SIBLING path that shares that prefix is counted --
+the very over-count the fix exists to stop.
 """
 import pathlib
 import subprocess
@@ -42,6 +49,14 @@ META_DIR = "dir\nnl[here"
 # The word that follows the newline in NL_DIR -- what the split pattern turned
 # into an independent alternative.
 NL_TAIL = "nlhere"
+
+# A SIBLING of NL_DIR: it shares NL_DIR's TRUNCATED PREFIX (everything before
+# the newline) but is NOT the path itself.  #10392: under the two wrong fixes
+# that leave the first two rows green -- stripping the newline from the path
+# before the match, and matching with `grep -F` on the split pattern -- the
+# effective needle is the path's FIRST LINE, and this sibling's path contains
+# that first line, so the process naming it is counted against the lane.
+SIBLING_DIR = "dir-sibling"
 
 
 def proc_column(out, branch):
@@ -83,6 +98,10 @@ class LaneStatusProcColumnTest(unittest.TestCase):
         # not the path, so the split pattern counted it against the lane.
         cls.tail_wt = cls.tmp / "other" / NL_TAIL
         cls.unrelated_wt = cls.tmp / "other" / "unrelated"
+        # The SIBLING path (#10392): it shares the newline path's TRUNCATED
+        # PREFIX but is not the path, so a needle reduced to the first line
+        # would count a process naming it.
+        cls.sibling_wt = cls.tmp / "wt" / SIBLING_DIR
 
     @classmethod
     def tearDownClass(cls):
@@ -202,6 +221,61 @@ class LaneStatusProcColumnTest(unittest.TestCase):
         self.assertEqual(clean, 1,
                          "control: the newline path without a metacharacter "
                          "counts its own process")
+
+    def test_a_process_naming_the_newline_path_truncated_prefix_is_not_counted(self):
+        """THE DISCRIMINATING ROW (#10392).
+
+        The two rows above are RED on the base, but they do not tell the
+        SHIPPED fix apart from two plausible WRONG fixes, both of which leave
+        them GREEN:
+
+        * STRIPPING the newline from the path before the match -- the producer's
+          own brief forbade it ("do NOT 'fix' it by stripping the newline from
+          the path: that would make the column report a process that is not the
+          one being asked about"); and
+        * matching with `grep -F` -- the commit body argues against it, and the
+          review measured why: `-F` drops the `blink` prong and splits at a
+          newline too.
+
+        Under EITHER of them the effective needle is the path's FIRST LINE, so
+        a process whose command line names a SIBLING path that merely SHARES
+        that first line is counted against the lane -- the very over-count the
+        fix exists to stop, one step further out.
+
+        So this row pins the needle's SCOPE: the column counts a process that
+        names the whole path, and does NOT count one that names a path which
+        only shares the path's truncated prefix.
+        """
+        # the fixture must be what the row claims, or the row is vacuous:
+        # the sibling SHARES the newline path's truncated prefix, and is NOT
+        # the path itself.
+        prefix = str(self.nl_wt).split("\n")[0]
+        self.assertTrue(
+            str(self.sibling_wt).startswith(prefix),
+            "the sibling path must share the newline path's truncated prefix "
+            "(%r vs %r)" % (prefix, str(self.sibling_wt)))
+        self.assertNotIn(
+            str(self.nl_wt), str(self.sibling_wt),
+            "the sibling path must not contain the newline path itself")
+
+        # control: the process whose command line names the WHOLE path IS
+        # counted.  This half is GREEN on the base and on the tip, so it shows
+        # the measurement below is not vacuous -- the tool sees the process.
+        whole, before, after = self.delta(
+            self.nl_wt, "nlbranch", "clang++ -c %s/x.cpp" % self.nl_wt)
+        self.assertEqual(
+            whole, 1,
+            "control: the process whose command line names the whole "
+            "newline-carrying path must be counted (PROC %d -> %d)"
+            % (before, after))
+
+        sib, before, after = self.delta(
+            self.nl_wt, "nlbranch", "clang++ -c %s/x.cpp" % self.sibling_wt)
+        self.assertEqual(
+            sib, 0,
+            "a process naming only a SIBLING path that shares the newline "
+            "path's truncated prefix (%r) must not be counted against the lane "
+            "(PROC %d -> %d)" % (SIBLING_DIR, before, after))
 
 
 if __name__ == "__main__":
