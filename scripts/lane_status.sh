@@ -151,7 +151,8 @@ proc_hits() { # $1 = worktree path -> count of live build/test procs attributabl
   # The metacharacter set is the ERE one -- . [ \ ( ) * + ? { } | ^ $ (POSIX
   # Base Definitions 2.8.4.2) -- plus the NEWLINE.  Every byte is listed
   # EXPLICITLY below, so the set can be read off the code, and a path with
-  # NONE of them keeps the HISTORICAL grep, byte for byte.
+  # NONE of them keeps the HISTORICAL grep -- except for the `__none__`
+  # sentinel, which #10393 removed (see the ordinary branch below).
   case "$wt$blink" in
   *$'\n'*|*'['*|*']'*|*'('*|*')'*|*'*'*|*'+'*|*'?'*|*'{'*|*'}'*|*'|'*|*'\'*|*'.'*|*'^'*|*'$'*)
     m=0
@@ -166,8 +167,31 @@ proc_hits() { # $1 = worktree path -> count of live build/test procs attributabl
     done < <(pgrep -f "$filt" 2>/dev/null)
     ;;
   *)
+    # ⚠ #10393: the "match nothing" placeholder was the LITERAL string
+    # `__none__` -- and a pattern is a pattern: ANY process whose command
+    # line CONTAINS that string matched the second alternative and was
+    # counted against the lane.  That is an OVER-count (it cannot make a
+    # busy lane look idle; it makes an idle box look busy), and it is
+    # charged to every lane that has NO separate (out-of-tree) build dir --
+    # the `blink` alternative is empty ONLY in that case, because a build
+    # dir INSIDE the worktree is folded into the worktree path above.
+    #
+    # ⚠ The placeholder is DROPPED, and the second alternative is made
+    # CONDITIONAL rather than EMPTY.  An empty alternative is NOT the same
+    # as no alternative: in an ERE `a|` matches EVERY line, so
+    # `grep -cE -- "$wt|"` counts the WHOLE pgrep output (MEASURED: 3 of 3
+    # lines on this box) -- the false positive would become a UNIVERSAL
+    # over-count.  `${blink:+|$blink}` adds the second alternative ONLY
+    # when there IS a build dir to name, so a lane without one is matched
+    # on its path ALONE.
+    #
+    # ⚠ THIS GIVES UP #10388's byte-identical-`grep`-argv property FOR
+    # THAT CASE, deliberately: the base's argv was `<wt>|__none__` and is
+    # now `<wt>`.  The argv is still byte-identical when there IS a build
+    # dir (`<wt>|<blink>`), and the metacharacter/newline branch above is
+    # untouched.
     m=$(pgrep -a -f "$filt" 2>/dev/null \
-          | grep -cE -- "$wt|${blink:-__none__}" || true)
+          | grep -cE -- "$wt${blink:+|$blink}" || true)
     ;;
   esac
   echo $(( n > m ? n : m ))
