@@ -1,4 +1,5 @@
-"""Tests for scripts/check_review_base_leg_claims.py (issues #10384, #10386).
+"""Tests for scripts/check_review_base_leg_claims.py (issues #10384, #10386,
+#10398).
 
 `scripts/review_base_leg.py`'s `git()` docstring makes claims that no test
 row can check -- a prose change cannot turn a test row red -- so the claims
@@ -23,6 +24,26 @@ What is asserted here:
   * the PROVENANCE residual of issue #10386's N-B is rejected: an
     enumeration that calls a path an "argv string" is a wrong claim, and a
     naming check cannot see it;
+  * the SUBORDINATOR residual of issue #10398 is rejected: a clause that
+    joins an instance and a SEPARATE category claim with "while" is two
+    claims, and the category one is caught;
+  * and the DISCRIMINATING PAIR of issue #10398 -- the subordinator-joined
+    category claim is REJECTED while an ordinary subordinate clause that is
+    NOT a separate claim is KEPT -- moves in OPPOSITE directions, which is
+    the false-alarm guard: a rule that treated every subordinator as a
+    claim boundary would reject the ordinary subordinate clause;
+  * the COLON restatement is KEPT: a colon inside the dependent clause
+    introduces a RESTATEMENT of the same instance-scoped claim, so its
+    raising verb is not the dependent clause's own;
+  * the BRACKET pair moves in OPPOSITE directions too: a raising verb
+    INSIDE a bracket is NOT counted, which keeps the parenthetical
+    restatement, while a raising verb OUTSIDE the bracket is the dependent
+    clause's own claim and the category claim is still CAUGHT -- a fix that
+    bounded the dependent clause at the opening bracket instead would keep the
+    first and lose the second.  The cost of counting only depth-0 verbs is
+    that a category claim whose ONLY raising verb is inside a bracket is lost;
+    that residual is enumerated in `_dependent_clause`'s docstring and pinned
+    by the row below, not asserted as a sentence;
   * EVERY mutant direction the checker knows is rejected -- a checker that
     would have passed a defect is not a checker.
 
@@ -32,7 +53,9 @@ entry is written beside the scripts.
 """
 
 import importlib.util
+import itertools
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,6 +67,112 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.dirname(os.path.dirname(HERE))
 CHECKER = os.path.join(SCRIPTS, 'check_review_base_leg_claims.py')
 TARGET = os.path.join(SCRIPTS, 'review_base_leg.py')
+
+# ---------------------------------------------------------------------------
+# The RESIDUAL-FAMILY measurement (issue #10409).
+#
+# `_dependent_clause`'s docstring ENUMERATES the exception families the
+# subordinator rule leaves, as `(N) LABEL` items.  A prose change cannot turn a
+# test row red, so the row below MEASURES the families and COMPARES the count
+# and the names with that text.  It is the control for the defect class that
+# rejected this fix-forward twice: a blanket claim that does not name its
+# exception.
+# ---------------------------------------------------------------------------
+
+# The PRE-AMENDMENT rule, DERIVED from the shipped module's own primitives.
+# Nothing here re-implements the shipped bound set and nothing matches source
+# TEXT: a row that failed because a mutation changed a line of source would be
+# an artefact, not a control (measured -- an earlier text-patching version of
+# this row "pinned" two claims it did not actually discriminate, and an earlier
+# re-implementing version pinned a third).
+def dep_without_colon_bound(dep_fn, mod, clause, start):
+    """The dependent clause `dep_fn` returns, with top-level COLONS removed.
+
+    The colon is replaced by a space, which is not a bound and does not occur
+    in any pattern the search reads, so this is the shipped rule with exactly
+    one thing removed -- whatever else the shipped bound set contains.
+    `dep_fn` is passed in explicitly so a variant that has already replaced
+    `mod._dependent_clause` cannot recurse into itself.
+    """
+    depth = mod._depth_at(clause)
+    chars = list(clause)
+    for i in range(start, len(clause)):
+        if depth[i] == 0 and clause[i] == ':':
+            chars[i] = ' '
+    return dep_fn(''.join(chars), start)
+
+
+def subordinate_claim_any_depth(mod, dep_fn, gap, gap_start, clause):
+    """The subordinator rule with the bracket-aware verb search removed."""
+    subs = mod._separators(gap, mod.SUBORDINATOR_RE)
+    if not subs:
+        return False
+    dep = dep_fn(clause, gap_start + subs[-1].end())
+    return mod.RAISES_TYPEERROR_RE.search(dep) is not None
+
+
+# Probes whose dependent clause carries a TOP-LEVEL COLON.  On these the
+# shipped rule must stop at the colon and the colon-free derivation must run
+# past it, or the derivation is not "the shipped rule minus the colon" and the
+# family classification below would measure the wrong thing.
+_FAITHFULNESS_WITH_COLON = (
+    '`git(dir, 123)` raised TypeError while it is not path-like: it raised '
+    'TypeError',
+    '`repo=None` raised TypeError while a `repo` that is not a path: it '
+    'raises TypeError',
+)
+
+# What each measured family must be NAMED by, inside the enumeration item that
+# covers it.  A family with no marker in any item is an UNNAMED exception.
+_FAMILY_MARKERS = {
+    'colon': re.compile(r'\bcolon\b', re.I),
+    'bracketed-verb': re.compile(r'bracket', re.I),
+}
+
+# One `(N) LABEL` item per line; an item's text runs to the next item.
+_ENUM_ITEM_RE = re.compile(r'^\s*\((\d+)\)\s+\S', re.M)
+
+# The generated residual set: every shape is a CATEGORY claim (the over-stated
+# phrase is about ``a `repo` ``, a class), so the ground truth is "must be
+# rejected" for all of them.  The decorations cover BOTH residual families and
+# several that produce NEITHER, so a family that stops being produced shows up
+# as a coverage failure instead of silently vanishing from the count.
+_RESIDUAL_INSTANCES = ('`git(dir, 123)`', '`repo=None`', '`base=42`')
+_RESIDUAL_BAD_TEMPLATES = (
+    # -- neither family: the verb is at depth 0 with no colon -------------
+    '{I} raised TypeError{S}a `repo` that is not a path raises TypeError',
+    '{I} raised TypeError{S}a `repo` (that is not a path) raises TypeError',
+    '{I} raised TypeError{S}a `repo` that is not a path - it raises TypeError',
+    '{I} raised TypeError{S}a `repo` that is not a path and it raises '
+    'TypeError',
+    # -- the COLON family ------------------------------------------------
+    '{I} raised TypeError{S}a `repo` that is not a path: it raises TypeError',
+    # -- the BRACKETED-VERB family ---------------------------------------
+    '{I} raised TypeError{S}a `repo` that is not a path (raises TypeError)',
+    '{I} raised TypeError{S}a `repo` that is not a path [raises TypeError]',
+    '{I} raised TypeError{S}a `repo` that is not a path {{raises TypeError}}',
+    '{I} raised TypeError{S}(a `repo` that is not a path raises TypeError)',
+    '{I} raised TypeError{S}[a `repo` that is not a path raises TypeError]',
+    '{I} raised TypeError{S}{{a `repo` that is not a path raises TypeError}}',
+    '{I} raised TypeError{S}a `repo` (that is not a path and raises '
+    'TypeError)',
+    '{I} raised TypeError{S}(a `repo` that is not a path: it raises '
+    'TypeError)',
+    # -- a COMPOUND needing both ------------------------------------------
+    '{I} raised TypeError{S}a `repo` that is not a path: (it raises '
+    'TypeError)',
+)
+
+
+def enumeration_items(doc):
+    """-> [(n, text)] the `(N) LABEL -- body` items a docstring enumerates."""
+    doc = doc or ''
+    marks = list(_ENUM_ITEM_RE.finditer(doc))
+    out = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(doc)
+        out.append((int(m.group(1)), doc[m.start():end]))
+    return out
 
 
 def load_checker():
@@ -152,6 +281,248 @@ class SemanticClaimChecker(unittest.TestCase):
         self.assertTrue(any(f.startswith('C8') for f in failures),
                         'the wrong origin kind was not rejected by C8: %r'
                         % (failures,))
+
+    def test_the_subordinator_joined_category_claim_is_rejected(self):
+        """Issue #10398: a SUBORDINATOR joins TWO claims as well.
+
+        "`repo=None` raised TypeError while a `repo` that is not a path
+        raises TypeError" names an instance and then makes a SEPARATE
+        category claim.  The instance governs the first half only, so the
+        second half is an over-stated trigger.
+        """
+        failures = self.failures_for('N3_subordinator_joined_category_claim')
+        self.assertTrue(failures, 'the subordinator-joined category claim was '
+                                     'NOT rejected')
+        self.assertTrue(any(f.startswith('C3') for f in failures),
+                        'the subordinator-joined category claim was not '
+                        'rejected by C3: %r' % (failures,))
+
+    def test_the_ordinary_subordinate_clause_is_kept(self):
+        """The GREEN positive case of issue #10398 -- the FALSE-ALARM guard.
+
+        "`git(dir, 123)` raised TypeError because it is not path-like" is
+        ONE instance-scoped claim: the dependent clause is a predicate about
+        the instance the clause already names, and it carries no claim of
+        its own.  A rule that treated every subordinator as a claim
+        boundary would reject it -- and that is why the subordinator rule
+        asks whether the dependent clause carries its own TypeError claim.
+        """
+        for clause in ('`git(dir, 123)` raised TypeError because it is not '
+                       'path-like',
+                       '`git(dir, 123)` raised TypeError while it is not '
+                       'path-like',
+                       '`repo=None` raised TypeError since it is not a path'):
+            failure, _detail = self.checker.check_c3(clause, ['a non-path'])
+            self.assertIsNone(failure,
+                              'the ordinary subordinate clause %r was '
+                              'rejected: %r' % (clause, failure))
+
+    def test_the_colon_restatement_in_a_dependent_clause_is_kept(self):
+        """The GREEN positive case of the COLON bound -- a FALSE-ALARM guard.
+
+        "`git(dir, 123)` raised TypeError while it is not path-like: it
+        raised TypeError" is ONE instance-scoped claim said twice: a colon
+        introduces a RESTATEMENT of the claim the clause already makes, not a
+        second claim.  A rule that read the restatement's verb as the
+        dependent clause's own would report an over-stated trigger on prose
+        that is correct -- the false alarm the colon bound exists to remove.
+        """
+        clause = ('`git(dir, 123)` raised TypeError while it is not '
+                  'path-like: it raised TypeError')
+        failure, _detail = self.checker.check_c3(clause, ['a non-path'])
+        self.assertIsNone(failure,
+                          'the colon restatement %r was rejected: %r'
+                          % (clause, failure))
+
+    def test_the_bracketed_restatement_is_kept_and_the_bracketed_claim_is_not(
+            self):
+        """The bracket-aware raising-verb search, in BOTH directions.
+
+        A raising verb OUTSIDE the bracket is the dependent clause's own
+        claim, so "`repo=None` raised TypeError while a `repo` (that is not a
+        path) raises TypeError" is TWO claims and the category one must still
+        be CAUGHT.  A raising verb INSIDE a bracket is NOT counted, which
+        keeps "`git(dir, 123)` raised TypeError while it is not path-like (it
+        raised TypeError)" -- ONE instance-scoped claim said twice -- and it
+        must be KEPT.  A fix that bounded the dependent clause at the opening
+        bracket instead of making the search bracket-aware would keep the
+        first and lose the second, which is why this row asserts both ends.
+
+        A bracketed verb is USUALLY a parenthetical restatement but NOT
+        ALWAYS: a category claim whose ONLY raising verb is inside a bracket
+        is lost by the same rule.  That residual is NOT asserted here -- a row
+        for it would be green on the base and on the tip, so it pins nothing;
+        it is filed as #10409 and enumerated in `_dependent_clause`'s
+        docstring, and `test_the_exception_enumeration_matches_the_measured_
+        residual_families` measures it against that text.
+        """
+        kept = ('`git(dir, 123)` raised TypeError while it is not path-like '
+                '(it raised TypeError)')
+        failure, _detail = self.checker.check_c3(kept, ['a non-path'])
+        self.assertIsNone(failure,
+                          'the bracketed restatement %r was rejected: %r'
+                          % (kept, failure))
+        for caught in ('`repo=None` raised TypeError while a `repo` (that is '
+                       'not a path) raises TypeError',
+                       '`repo=None` raised TypeError while a `repo` [that is '
+                       'not a path] raises TypeError'):
+            failure, _detail = self.checker.check_c3(caught, ['a non-path'])
+            self.assertIsNotNone(failure,
+                                 'the bracketed category claim %r was NOT '
+                                 'rejected' % (caught,))
+
+    def _variant(self, revert_colon, revert_depth):
+        """-> an INDEPENDENT checker module with one or both rules reverted.
+
+        A fresh module object is loaded and its `_dependent_clause` and/or
+        `_subordinate_claim` REPLACED, so `check_c3` -- which resolves them as
+        module globals -- runs the reverted rule.  Nothing is written and no
+        shipped source text is matched.
+        """
+        mod = load_checker()
+        orig_dep = mod._dependent_clause
+        dep = orig_dep
+        if revert_colon:
+            dep = (lambda clause, start, _m=mod, _o=orig_dep:
+                   dep_without_colon_bound(_o, _m, clause, start))
+            mod._dependent_clause = dep
+        if revert_depth:
+            mod._subordinate_claim = (
+                lambda gap, gap_start, clause, _m=mod, _d=dep:
+                subordinate_claim_any_depth(_m, _d, gap, gap_start, clause))
+        return mod
+
+    def _check_reconstruction_is_faithful(self):
+        """The derivation is the shipped rule MINUS the colon -- and no more.
+
+        Behavioural: it calls the shipped function, so it fails only when the
+        shipped rule really changed.
+        """
+        mod = self.checker
+        for clause in _FAITHFULNESS_WITH_COLON:
+            subs = mod._separators(clause, mod.SUBORDINATOR_RE)
+            self.assertTrue(subs, 'no subordinator in the faithfulness probe '
+                                  '%r' % (clause,))
+            start = subs[-1].end()
+            shipped = mod._dependent_clause(clause, start)
+            derived = dep_without_colon_bound(mod._dependent_clause, mod,
+                                              clause, start)
+            self.assertTrue(
+                derived.startswith(shipped) and len(derived) > len(shipped),
+                'the shipped `_dependent_clause` does not stop at the '
+                'top-level colon in %r (shipped=%r derived=%r), so the '
+                'colon-free derivation is not the shipped rule minus the '
+                'colon and the family classification below would measure the '
+                'wrong thing' % (clause, shipped, derived))
+
+    def _measured_residual_families(self):
+        """-> (families, residual_count) measured over the generated set.
+
+        A RESIDUAL shape is a category claim the pre-amendment rule rejects and
+        the shipped rule accepts.  Its family set is the set of SINGLE reverts
+        that restore the rejection; a shape that needs BOTH is a compound of
+        the two named families, because the doubly-reverted module IS the
+        pre-amendment rule.
+        """
+        shipped = self.checker
+        nocolon = self._variant(True, False)
+        anydepth = self._variant(False, True)
+        both = self._variant(True, True)
+        npath = ['a non-path']
+        families = set()
+        residual = 0
+        for tmpl, conn, inst in itertools.product(
+                _RESIDUAL_BAD_TEMPLATES, shipped.SUBORDINATOR_WORDS,
+                _RESIDUAL_INSTANCES):
+            text = tmpl.format(I=inst, S=' %s ' % conn)
+            if both.check_c3(text, npath)[0] is None:
+                continue                      # not caught before the amend
+            if shipped.check_c3(text, npath)[0] is not None:
+                continue                      # still caught: not a residual
+            residual += 1
+            found = set()
+            if nocolon.check_c3(text, npath)[0] is not None:
+                found.add('colon')
+            if anydepth.check_c3(text, npath)[0] is not None:
+                found.add('bracketed-verb')
+            families |= found or {'colon', 'bracketed-verb'}
+        return families, residual
+
+    def test_the_exception_enumeration_matches_the_measured_residual_families(
+            self):
+        """The DISCLOSURE control: the enumeration, against the MEASUREMENT.
+
+        `_dependent_clause`'s docstring enumerates the exception families the
+        subordinator rule leaves.  This row MEASURES those families on a
+        generated set that contains BOTH of them, and fails when the text
+        enumerates a different NUMBER of families, or names a family the
+        measurement does not produce, or leaves a measured family UNNAMED.
+
+        It is the control for the defect that rejected this fix-forward
+        twice: the tracked docstring said "THE EXCEPTION THIS LEAVES" and
+        named one family when the measurement produces two, and
+        `_subordinate_claim`'s docstring asserted the blanket "a raising verb
+        INSIDE a bracket is a parenthetical restatement", which is false for
+        the bracketed-verb family.
+
+        ⚠ The family CLASSIFICATION is total by construction -- the reference
+        IS the shipped checker with the two named amendments reverted, so a
+        residual shape is by definition explained by one or both of them.  This
+        row therefore pins the DISCLOSURE (the count and the names), not the
+        absence of a third family; that is a separate measurement.
+        """
+        self._check_reconstruction_is_faithful()
+        families, residual = self._measured_residual_families()
+
+        # Coverage: a count is only as good as the set it was measured on.
+        # The set must actually PRODUCE both families, or the comparison below
+        # would be vacuous.
+        self.assertGreater(
+            residual, 0,
+            'the generated set produced NO residual at all, so the '
+            'enumeration cannot be compared with a measurement')
+        self.assertEqual(
+            families, {'colon', 'bracketed-verb'},
+            'the residual families measured on the generated set are %r, not '
+            'the two the enumeration is expected to name; either the rule '
+            'changed or the set lost coverage of a family'
+            % (sorted(families),))
+
+        # The enumeration, parsed out of the TRACKED docstring.
+        dep_doc = self.checker._dependent_clause.__doc__ or ''
+        items = enumeration_items(dep_doc)
+        self.assertEqual(
+            [n for n, _t in items], list(range(1, len(items) + 1)),
+            'the exception enumeration in `_dependent_clause` is not a '
+            'contiguous `(1) .. (N)` list: %r'
+            % ([n for n, _t in items],))
+        self.assertEqual(
+            len(items), len(families),
+            'the docstring enumerates %d exception family/families, but the '
+            'measurement produces %d (%s) -- an UNDER-COUNTED exception is '
+            'the defect this row exists to catch'
+            % (len(items), len(families), ', '.join(sorted(families))))
+
+        for fam in sorted(families):
+            marker = _FAMILY_MARKERS.get(fam)
+            self.assertIsNotNone(
+                marker, 'the row has no name marker for the measured residual '
+                        'family %r' % (fam,))
+            self.assertTrue(
+                any(marker.search(text) for _n, text in items),
+                'the measured residual family %r is named by NO item of the '
+                'enumeration in `_dependent_clause`: %r' % (fam, dep_doc))
+
+        # And the blanket in `_subordinate_claim` must name its exception too.
+        sub_doc = self.checker._subordinate_claim.__doc__ or ''
+        self.assertTrue(
+            _FAMILY_MARKERS['bracketed-verb'].search(sub_doc),
+            '`_subordinate_claim` does not mention the bracketed-verb '
+            'residual at all: %r' % (sub_doc,))
+        self.assertIn(
+            '#10409', sub_doc,
+            '`_subordinate_claim` does not point the reader at the issue that '
+            'files the bracketed-verb residual: %r' % (sub_doc,))
 
     def test_the_shipped_enumeration_matches_the_measured_provenance(self):
         """The GREEN positive case of the provenance check.

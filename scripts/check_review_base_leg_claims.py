@@ -165,12 +165,32 @@ EXC_TOKEN_RE = re.compile(r'\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b')
 # "whereas", "since", "if", "unless", "when") introduces a DEPENDENT clause,
 # which in this shape ("<instance> ... because ... not a path") is still
 # about the same subject -- reading it as a separator would reject a claim
-# that IS instance-scoped.  What that leaves unparsed is recorded in the
-# handback, not left silent.
+# that IS instance-scoped.  The SUBORDINATORS are handled by their own rule
+# below, which asks whether the dependent clause carries a claim of its own.
 CONJUNCTION_WORDS = (
     'and', 'or', 'nor', 'but', 'so', 'yet', 'plus',
 )
 CONJUNCTION_RE = re.compile(r'\b(?:%s)\b' % '|'.join(CONJUNCTION_WORDS), re.I)
+
+# The SUBORDINATORS -- the words that introduce a DEPENDENT clause.  A
+# subordinator is a claim boundary ONLY when the dependent clause it
+# introduces carries a claim of its own, i.e. its own TypeError-raising
+# verb: "a `repo` that is not a path raises TypeError" is a SECOND claim,
+# while "it is not path-like" -- a predicate about the instance the clause
+# already names -- is not.  Treating every subordinator as a boundary
+# (issue #10398's first candidate) rejects 100 of the 184 GOOD shapes in the
+# generated clause set and accepts none of the BAD ones the rule below
+# rejects, so it is not what ships.
+#
+# The list is a NAMED CONSTANT, not a heuristic, and it is closed: a
+# subordinator outside it is not a boundary.  What this rule does NOT parse
+# is recorded in the handback: no subject, no noun phrase, no clause tree.
+SUBORDINATOR_WORDS = (
+    'while', 'because', 'since', 'although', 'though', 'whereas',
+    'if', 'unless', 'when', 'whenever',
+)
+SUBORDINATOR_RE = re.compile(r'\b(?:%s)\b' % '|'.join(SUBORDINATOR_WORDS),
+                              re.I)
 
 
 def _depth_at(text):
@@ -210,16 +230,112 @@ def _after_last_top_level_comma(text):
     return text[cut:]
 
 
+def _dependent_clause(clause, start):
+    """-> the text from `start` to the next TOP-LEVEL claim boundary.
+
+    The dependent clause a subordinator introduces ends at the next
+    top-level comma, COLON, coordinating conjunction or subordinator -- the
+    same "top level" the rest of this check uses, so a comma inside a call's
+    own brackets is part of the instance, not a boundary.  Bounding it here
+    is what keeps a LATER claim's verb from being read as the dependent
+    clause's own: in "`git(dir, 123)` raised TypeError while it is not
+    path-like, and `git(dir, 456)` raised TypeError" the second verb
+    belongs to the claim after the comma, not to the dependent clause.
+
+    A COLON bounds it because a colon introduces a RESTATEMENT, not a new
+    claim: "it is not path-like: it raised TypeError" says one instance-
+    scoped thing twice, and without the bound the restatement's verb reads
+    as the dependent clause's own.  An opening BRACKET deliberately does NOT
+    bound it: `_subordinate_claim` makes the raising-verb search bracket-
+    aware instead, which separates a parenthetical restatement ("it is not
+    path-like (it raised TypeError)") from a claim whose verb sits OUTSIDE
+    the bracket ("a `repo` (that is not a path) raises TypeError") -- a
+    separation bounding at the bracket would destroy.
+
+    THE TWO EXCEPTIONS THIS LEAVES, stated rather than left to be discovered,
+    and ENUMERATED as `(N) LABEL` items so that a control row can compare this
+    list with what the rule actually stops catching:
+
+      (1) COLON -- a category claim whose ONLY raising verb is introduced by a
+          top-level colon ("a `repo` that is not a path: it raises TypeError")
+          is no longer read as a separate claim.  Filed as issue #10406.
+      (2) BRACKETED VERB -- a category claim whose ONLY raising verb sits
+          INSIDE a bracket ("a `repo` that is not a path (raises TypeError)",
+          or the whole claim in brackets) is no longer read as a separate
+          claim, because `_subordinate_claim` counts a verb at bracket depth 0
+          only.  Filed as issue #10409.
+
+    Telling EITHER of them from the instance-scoped restatement above needs
+    the SUBJECT of the phrase, and this check does not parse a subject;
+    neither residual is folded in here.  A SEMICOLON needs no bound:
+    `CLAUSE_SPLIT_RE` has already split the clause at it.
+    """
+    depth = _depth_at(clause)
+    cut = len(clause)
+    for i in range(start, len(clause)):
+        if depth[i] != 0:
+            continue
+        if clause[i] in ',:':
+            cut = i
+            break
+        if (CONJUNCTION_RE.match(clause, i) is not None
+                or SUBORDINATOR_RE.match(clause, i) is not None):
+            cut = i
+            break
+    return clause[start:cut]
+
+
+def _subordinate_claim(gap, gap_start, clause):
+    """-> True when a SUBORDINATOR in `gap` introduces a SEPARATE claim.
+
+    A subordinator introduces a DEPENDENT clause, and a dependent clause is
+    a claim of its own only when it carries its OWN TypeError-raising verb:
+    "a `repo` that is not a path raises TypeError" is a second claim, while
+    "it is not path-like" -- a predicate about the instance the clause
+    already names -- is not.  The nearest subordinator before the phrase is
+    the one whose dependent clause the phrase belongs to, so the LAST one in
+    the gap is the one that is read.
+
+    The verb must be at TOP LEVEL, i.e. this is the checker's existing
+    notion of "top level" -- brackets respected -- applied to the verb
+    search: a raising verb OUTSIDE the bracket is the dependent clause's own
+    claim ("a `repo` (that is not a path) raises TypeError"), while one INSIDE
+    a bracket is NOT counted.  Counting a bracketed verb is what made the
+    ordinary instance-scoped restatement ("it is not path-like (it raised
+    TypeError)") read as two claims; ignoring a verb outside the bracket would
+    lose the category claim, so neither end of the bracket is a bound on the
+    clause itself.
+
+    A bracketed verb is USUALLY a parenthetical restatement, but NOT ALWAYS,
+    and the blanket must not be read the other way either: a category claim
+    whose ONLY raising verb sits INSIDE a bracket ("a `repo` that is not a
+    path (raises TypeError)") is that category's own claim, and skipping the
+    verb loses it.  Telling the two apart needs the SUBJECT of the phrase,
+    which this check does not parse; that residual is filed as issue #10409
+    and is enumerated as exception (2) in `_dependent_clause`.
+    """
+    subs = _separators(gap, SUBORDINATOR_RE)
+    if not subs:
+        return False
+    dep = _dependent_clause(clause, gap_start + subs[-1].end())
+    dep_depth = _depth_at(dep)
+    return any(dep_depth[m.start()] == 0
+               for m in RAISES_TYPEERROR_RE.finditer(dep))
+
+
 def check_c3(doc_flat, nonpath_no_raise):
     """-> (failure_or_None, detail).
 
     A clause that says a NON-PATH value raises TypeError is a CATEGORY claim
     unless the clause is instance-scoped: a concrete measured call governs
     it.  The instance must come BEFORE the phrase, and NOTHING may separate
-    the two -- neither a top-level COMMA nor a top-level CONJUNCTION.  A
-    conjunction joins two claims into one clause, so a clause that names an
-    instance and then makes a SEPARATE category claim joined by "and" is
-    still caught (issue #10386's N-A).
+    the two -- neither a top-level COMMA nor a top-level CONJUNCTION, nor a
+    top-level SUBORDINATOR whose dependent clause carries a claim of its
+    own.  A conjunction joins two claims into one clause, so a clause that
+    names an instance and then makes a SEPARATE category claim joined by
+    "and" is still caught (issue #10386's N-A); the same holds for one
+    joined by a SUBORDINATOR ("while"), whose dependent clause states its
+    own TypeError claim (issue #10398).
     """
     for clause in CLAUSE_SPLIT_RE.split(doc_flat):
         if RAISES_TYPEERROR_RE.search(clause) is None:
@@ -232,9 +348,11 @@ def check_c3(doc_flat, nonpath_no_raise):
             instances = list(INSTANCE_RE.finditer(before))
             governed = False
             if instances:
-                gap = clause[instances[-1].end():m.start()]
+                gap_start = instances[-1].end()
+                gap = clause[gap_start:m.start()]
                 governed = not (_separators(gap, CONJUNCTION_RE)
-                                or _separators(gap, re.compile(',')))
+                                or _separators(gap, re.compile(','))
+                                or _subordinate_claim(gap, gap_start, clause))
             if governed:
                 continue          # instance-scoped: a concrete measured call
             if not nonpath_no_raise:
@@ -622,6 +740,13 @@ MUTANTS = [
      "    (`base_ref`, `base`), or a path (`repo`, `td`, `sub`).\n",
      "    (`base_ref`, `base`), or a path (`td`, `sub`), or an argv string (`repo`).\n",
      'an enumeration that calls a PATH an "argv string" (issue #10386 N-B)'),
+    ('N3_subordinator_joined_category_claim',
+     "    `git(dir, 123)` - an ARGUMENT that is not path-like - raised TypeError out\n"
+     "    of `subprocess.run`.  The count is a FLOOR, not a closed set, because the\n",
+     "    `repo=None` raised TypeError while a `repo` that is not a path raises\n"
+     "    TypeError.  The count is a FLOOR, not a closed set, because the\n",
+     'a claim that JOINS an instance and a separate CATEGORY claim with a '
+     'SUBORDINATOR (issue #10398)'),
 ]
 
 
