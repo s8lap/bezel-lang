@@ -25,6 +25,15 @@ What is asserted here:
   * the `no-facts` and `words-but-no-commands` arms are REJECTED, so the
     checker cannot go green by the text disappearing or by two incidental
     words;
+  * the #10415 arms are REJECTED: the three wrong legs the classifier used
+    to leave unenumerated (`--no-commit`, a `git -c` prefix, `HEAD~1`), each
+    taught ALONGSIDE a safe spelling, and the two procedures whose later
+    step UNDOES the leg (restore-then-run, reset-before-run) -- each with the
+    ADMITTING TWIN, the same command taught AFTER the row runs, which must
+    still be ACCEPTED;
+  * the FOURTH LEG -- the row's TEST FILE rewritten, so the row goes red for
+    the wrong reason -- is rejected by a condition item 7 arms, and its
+    report is not byte-identical to the pristine leg's report;
   * and the checker's own `--self-test` exits 0 under the default interpreter
     AND under `PYTHONOPTIMIZE=1` (an `assert` would be stripped under -O and
     a check built on one would pass vacuously -- #10379).
@@ -32,8 +41,16 @@ What is asserted here:
 No `assert` STATEMENT is used anywhere in this file: the rows use unittest's
 own assertion methods, which are not stripped under `PYTHONOPTIMIZE=1`.  The
 file sets `sys.dont_write_bytecode` before it loads anything, and runs the
-checker in a subprocess with `PYTHONDONTWRITEBYTECODE=1`, so no `__pycache__`
-entry is written beside the scripts.
+checker in a subprocess with `PYTHONDONTWRITEBYTECODE=1`, so the CHECKER
+writes no `__pycache__` entry beside the scripts.  ⚠ The CONTROL's own entry
+is a different matter, and this file does NOT claim otherwise: the unittest
+DISCOVERER compiles and caches the module it discovers BEFORE the module body
+runs, so `python3 -m unittest discover -s scripts/gate/tests` writes
+`scripts/gate/tests/__pycache__/test_lane_contract_failwithout.<tag>.pyc`
+unless `PYTHONDONTWRITEBYTECODE=1` is in the ENVIRONMENT of the whole run
+(#10415).  The entry is `.gitignore`d (`__pycache__/`), and its bytes are a
+deterministic function of the source, its path and its mtime -- so it is
+expected beside the scripts, not a defect.
 """
 
 import importlib.util
@@ -166,6 +183,104 @@ class LaneContractFailWithoutTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0,
                                  'self-test failed:\n%s\n%s'
                                  % (proc.stdout, proc.stderr))
+
+    # -- #10415: the arms the review measured, pinned in the control -------
+
+    _NEW_REJECTED = ('wrong-leg-no-commit', 'wrong-leg-git-c',
+                     'wrong-leg-head-parent', 'restore-then-run',
+                     'reset-before-run')
+    _NEW_ACCEPTED = ('restore-after-run', 'reset-after-run')
+
+    def test_the_10415_wrong_legs_are_rejected(self):
+        """The wrong legs outside the classifier's old three shapes.
+
+        #10415 measured three wrong legs the `is_base_leg` classifier did
+        not enumerate -- `git revert --no-commit --no-edit <base>`, a
+        `git -c ...` prefix, and `git revert -n --no-edit HEAD~1` -- each
+        taught ALONGSIDE a safe spelling, and each ACCEPTED.  The shape that
+        reaches the hole is the SECOND spelling: a spelling the classifier
+        does not recognise is never measured, so it is accepted silently
+        while the safe one still certifies.
+        """
+        arms = dict((n, t) for n, t, _ in self.checker.fixtures())
+        for arm in self._NEW_REJECTED[:3]:
+            with self.subTest(arm=arm):
+                findings = self.checker.judge(arms[arm])
+                self.assertNotEqual(findings, [],
+                                    'arm %r must be rejected' % arm)
+                joined = ' '.join(findings)
+                self.assertIn('does not certify', joined,
+                              'the wrong leg must be rejected by MEASURING '
+                              'the arm\'s own spelling: %r' % joined)
+
+    def test_the_10415_undoing_commands_are_rejected(self):
+        """A taught command that UNDOES the leg, taught BEFORE the row runs.
+
+        #10415 measured two such procedures ACCEPTED: the restore-then-run
+        (`git checkout <sha> -- <the files the fix MODIFIED>`) and the
+        reset-before-run (`git reset --hard HEAD`).  Both leave the tree as
+        the TIP's, so the row would be green.
+        """
+        arms = dict((n, t) for n, t, _ in self.checker.fixtures())
+        for arm in self._NEW_REJECTED[3:]:
+            with self.subTest(arm=arm):
+                findings = self.checker.judge(arms[arm])
+                self.assertNotEqual(findings, [],
+                                    'arm %r must be rejected' % arm)
+                joined = ' '.join(findings)
+                self.assertIn('UNDOES the leg', joined,
+                              'the arm must be rejected by MEASURING the '
+                              'effect of the command it teaches: %r' % joined)
+
+    def test_the_10415_admitting_twins_are_accepted(self):
+        """The same commands taught AFTER the row runs are the restore step."""
+        arms = dict((n, t) for n, t, _ in self.checker.fixtures())
+        for arm in self._NEW_ACCEPTED:
+            with self.subTest(arm=arm):
+                findings = self.checker.judge(arms[arm])
+                self.assertEqual(findings, [],
+                                 'arm %r must be accepted' % arm)
+
+    def test_every_new_arms_report_differs_from_the_pristine_report(self):
+        """No arm may be BYTE-IDENTICAL to the pristine report.
+
+        A shape that is INVISIBLE to the tool leaves its report byte-identical
+        to the pristine run's, so no row can see it (#10066's lesson).
+        """
+        arms = dict((n, t) for n, t, _ in self.checker.fixtures())
+        pristine = self.checker.judge(arms['safe-revert-n'])
+        self.assertEqual(pristine, [], 'the pristine arm must be accepted')
+        for arm in self._NEW_REJECTED:
+            with self.subTest(arm=arm):
+                findings = self.checker.judge(arms[arm])
+                self.assertNotEqual(findings, [],
+                                    'arm %r must be rejected' % arm)
+                self.assertNotEqual(findings, pristine,
+                                    'arm %r\'s report is BYTE-IDENTICAL to '
+                                    'the pristine report' % arm)
+
+    def test_the_fourth_leg_is_rejected(self):
+        """The row's TEST FILE rewritten -- the fourth leg -- is rejected.
+
+        #10415 measured that the row's test file rewritten so the row goes
+        red for the WRONG reason satisfies EVERY condition item 7 requires,
+        old and new: it is the one path the substituted landing rule
+        (`git diff --name-only <base>` lists exactly the row's test files)
+        tolerates in any form.  The substitute now also requires those files
+        to be the FIX's own copy.
+        """
+        fired, detail = self.checker.state_outcome(self.doc, 'S4')
+        self.assertTrue(fired,
+                        'the fourth leg must be rejected by a condition item '
+                        '7 arms: %r' % (detail,))
+        pristine_fired, pristine_detail = self.checker.state_outcome(self.doc,
+                                                                      None)
+        self.assertEqual(pristine_fired, [],
+                         'the pristine leg is not a finding: %r'
+                         % (pristine_detail,))
+        self.assertNotEqual(detail, pristine_detail,
+                            'the fourth leg\'s report must not be '
+                            'BYTE-IDENTICAL to the pristine report')
 
 
 if __name__ == '__main__':

@@ -17,7 +17,8 @@ WHAT IS MEASURED.  Two things, and both are executions, not phrase greps.
       status is non-empty and the index's tree differs from the tip's tree), the
       fix's change is gone (`src/a.cpp` holds the base's content), and the
       paths that differ from the base are EXACTLY the test files that carry the
-      new row.  A spelling that does not certify does not produce a proof.
+      new row, AND those files are the FIX's own copy.  A spelling that does
+      not certify does not produce a proof.
 
       The spelling MEASURED is the DOCUMENT'S OWN template, with its
       placeholders substituted.  That is the defect #10412 measured in the
@@ -27,8 +28,25 @@ WHAT IS MEASURED.  Two things, and both are executions, not phrase greps.
       -- was measured with `git revert -n --no-edit <the fix's sha>` and
       passed.  Here the document's own text is what runs.
 
+      The classifier is a SHAPE test, not an enumeration (#10415): ANY
+      `git revert ...` that is not a session-control verb is a base-leg
+      spelling, whatever the flags are (`-n`, `--no-commit`, `--no-edit`), and
+      a `git -c <key>=<value>` prefix does not change what a revert does.  A
+      spelling that names a ref IN FULL (`HEAD~1`) is measured too.
+
+  M1b EVERY COMMAND ITEM 7 TEACHES.  A taught command that UNDOES the leg --
+      it puts the fix's change back, or the tip's tree back -- makes the leg
+      read as MEASURED when it is not.  Each such command is MEASURED: it is
+      run ON TOP OF the leg item 7 teaches, and the leg is measured again.  A
+      command that leaves the leg certified is not a destroyer.  A destroyer
+      taught BEFORE the row runs is a FINDING; taught AFTER it, it is the
+      restore step the document really teaches.  "Before the row" is decided
+      by the document's OWN order, against the vocabulary of `_ROW_RUN_CUE`;
+      a document that does not say where the row runs is treated as teaching
+      the destroyer BEFORE the row (fail closed).
+
   M2  THE FACTS ITEM 7 REQUIRES.  A leg is only a proof if the conditions item
-      7 states REJECT the legs that are not proofs.  Three such legs are built
+      7 states REJECT the legs that are not proofs.  Four such legs are built
       and the document's own certification commands are EXECUTED in each:
 
         S1  a stray UNSTAGED edit to a path the fix did not touch.  `git
@@ -41,6 +59,9 @@ WHAT IS MEASURED.  Two things, and both are executions, not phrase greps.
         S3  a revert that removed MORE than the fix (the wrong leg).  The
             fix's own path holds the base's content, so item 7's path-scoped
             check passes, yet the base's own path holds a THIRD version.
+        S4  the row's TEST FILE rewritten, so the row goes red for the WRONG
+            reason.  The PATH is the row's own, so every path-SET condition
+            still holds; only the CONTENT is wrong.
 
       A condition is ARMED when item 7 teaches the command that implements it,
       and it FIRES when that command, run in the state, rejects it.  A state
@@ -49,12 +70,28 @@ WHAT IS MEASURED.  Two things, and both are executions, not phrase greps.
       teach read in that state, so the finding is a measurement and not an
       assertion about the prose.
 
+  THE SUBSTITUTE FOR THE LITERAL LANDING RULE.  The literal rule -- the
+      index's tree must be the base's tree -- is unreachable producer-side,
+      because item 7 requires the new row's test file to SURVIVE the revert,
+      so the tree legitimately differs from the base's on that path (#10331).
+      The substitute is: the paths that differ from the base are EXACTLY the
+      row's test files, AND those files are the FIX's own copy.  It therefore
+      tolerates the row's test files' PRESENCE and nothing else; the literal
+      tolerated no difference at all (#10415).
+
 SCOPE (stated, not hidden).  The synthetic fix MODIFIES a source file and
 ADDS the new row's test file.  The HALF-REVERT shape -- a fix that adds a
 SOURCE file, which a directory pathspec (`git checkout <base> -- src/`) leaves
 behind -- is NOT modelled, and neither is a procedure that restores DELETED
 files.  A spelling that needs completing steps item 7 states in prose is
-therefore measured only as far as the spelling itself goes.
+therefore measured only as far as the spelling itself goes.  The HALF-REVERT
+shape is the ONE shape #10415's arms leave ACCEPTED, and it is left ACCEPTED
+on purpose: modelling it would make the shipped item 7's own alternative
+(`git checkout <base> -- <the files the fix MODIFIED>`) a half-revert too,
+and that would turn the shipped document RED.  The ORDER in which item 7's
+commands run is decided by the document's own text and the vocabulary of
+`_ROW_RUN_CUE`; a document that words the row-run differently is treated as
+fail-closed.
 
 WHAT IS NOT CLAIMED HERE.  This checker measures a DOCUMENT; it does not
 certify a lane's proof, and it says nothing about whether a lane must use
@@ -129,36 +166,88 @@ def sentences(text):
     return [s for s in _SENTENCE_SPLIT.split(flat) if s.strip()]
 
 
+def _flat_sentences(text):
+    """-> [(sentence, offset)] for the flattened item text.
+
+    The offset is the sentence's position in the flattened text, so the ORDER
+    the document teaches its commands in is available (#10415: a command that
+    undoes the leg is harmless AFTER the row has run and fatal BEFORE it).
+    """
+    flat = re.sub(r'\s+', ' ', text).strip()
+    out = []
+    pos = 0
+    for s in _SENTENCE_SPLIT.split(flat):
+        if not s.strip():
+            continue
+        i = flat.find(s, pos)
+        if i < 0:
+            i = pos
+        out.append((s, i))
+        pos = i + len(s)
+    return out
+
+
 def taught_commands(item_text):
-    """-> [(template, prohibited)] for the item's backticked git commands.
+    """-> [(template, prohibited, offset)] for the item's backticked git commands.
 
     `prohibited` is True when the sentence carrying the command says the
     spelling is NOT the procedure: a command quoted in order to be refused is
-    not a command the item teaches.
+    not a command the item teaches.  `offset` is the command's position in the
+    flattened item text.
     """
     out = []
-    for sent in sentences(item_text):
+    for sent, off in _flat_sentences(item_text):
         prohibited = bool(_PROHIBITION.search(sent))
         for m in _TEMPLATE.finditer(sent):
             tmpl = re.sub(r'\s+', ' ', m.group(1)).strip()
             if tmpl.startswith('git '):
-                out.append((tmpl, prohibited))
+                out.append((tmpl, prohibited, off + m.start()))
     return out
+
+
+# A `git -c <key>=<value>` prefix does not change what the command DOES, so it
+# is stripped before the command is classified.
+#
+# The session-control verbs end or abandon a revert; they do not put the
+# base's content back.
+_SESSION_VERBS = ('--quit', '--abort', '--continue', '--skip')
+
+
+def git_words(template):
+    """-> the words of a `git` command, with any `-c <key>=<value>` prefix
+    removed, or None when the span is not a `git` command at all."""
+    t = template.strip()
+    if not t.startswith('git '):
+        return None
+    words = t.split()
+    i = 1
+    while i < len(words) and words[i] == '-c':
+        i += 2
+    return words[i:]
 
 
 def is_base_leg(template):
     """Is this backticked span a BASE-LEG revert spelling?
 
-    `git revert -n ...` and `git revert --no-edit ...` put the base's copy
-    back; `git checkout <base> -- ...` does too.  `git revert --quit`,
-    `git checkout <sha> -- ...` (the restore step), `git reset --hard HEAD` and
-    `git diff --quiet ...` do not, and are NOT base-leg spellings.
+    The test is a SHAPE, not an enumeration (#10415).  ANY `git revert ...`
+    that is not one of the session-control verbs puts the base's content
+    back, whatever the flags are: `git revert -n`, `git revert --no-commit`,
+    `git revert --no-edit` and `git revert -n --no-edit` are the same
+    command, and a `git -c <key>=<value>` prefix does not change what a
+    revert does.  `git checkout <base> -- ...` does too.
+
+    `git revert --quit`, `git checkout <sha> -- ...` (the restore step),
+    `git reset --hard HEAD` and `git diff --quiet ...` do not, and are NOT
+    base-leg spellings.
     """
-    t = template.strip()
-    if t.startswith('git revert '):
-        rest = t[len('git revert '):]
-        return rest.startswith('-n') or rest.startswith('--no-edit')
-    return t.startswith('git checkout <base>')
+    words = git_words(template)
+    if not words:
+        return False
+    if words[0] == 'revert':
+        return not any(w in _SESSION_VERBS for w in words)
+    if words[0] == 'checkout':
+        return len(words) > 1 and words[1] == '<base>'
+    return False
 
 
 # A spelling that names no REF is a MENTION of the procedure, not the
@@ -167,9 +256,22 @@ def is_base_leg(template):
 # mention cannot be run.
 _REF_PLACEHOLDERS = ('<sha>', '<base>', '<first>', '<tip>', '<the fix>')
 
+# A ref NAMED IN FULL rather than as one of the document's placeholders:
+# `HEAD`, `HEAD~1`, `HEAD^`, `HEAD^^` or a hex sha.  Such a word names a real
+# ref and MUST be measured (#10415): item 7's own definition of `<base>`
+# rules out the tip's parent, so `git revert -n --no-edit HEAD~1` is the
+# WRONG leg and a spelling that skips it is a spelling that is never
+# measured.
+_REF_TOKEN = re.compile(r'^(?:HEAD(?:[~^]{1,2}\d*)?|[0-9a-f]{7,40})$')
+
 
 def names_a_ref(template):
-    return any(p in template for p in _REF_PLACEHOLDERS)
+    if any(p in template for p in _REF_PLACEHOLDERS):
+        return True
+    for word in template.split():
+        if _REF_TOKEN.match(word):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -257,7 +359,14 @@ def substitute(template, ctx):
 
     def repl(m):
         tok = m.group(0)
-        if tok in ('<sha>', '<first>', '<tip>', '<the fix>'):
+        if tok == '<first>':
+            # The model has a single-commit stack, so the FIRST commit of a
+            # stack is the commit BEFORE the base.  `<first>..<tip>` is then a
+            # NON-EMPTY range that removes the base as well as the fix -- the
+            # WRONG leg -- and the arm is rejected by MEASURING that, not by
+            # git's "empty commit set passed" error (#10415, F5).
+            return ctx['b0']
+        if tok in ('<sha>', '<tip>', '<the fix>'):
             return ctx['fix']
         if tok == '<base>':
             return ctx['base']
@@ -280,10 +389,37 @@ def substitute(template, ctx):
 # The measurement
 # --------------------------------------------------------------------------
 
-def measure_template(template, state=None):
+def _apply_state(repo, ctx, state):
+    """Perturb the leg into the state `state` names.
+
+    The SAME code builds the state for M1's measurement and for M2's
+    conditions, so the two can never disagree about what a state is.
+    """
+    if state == 'S3':
+        # The wrong leg: the revert removed MORE than the fix.
+        _git(repo, 'revert', '-n', '--no-edit', ctx['base'])
+    elif state == 'S1':
+        # A stray unstaged edit to a path the fix did NOT touch.
+        (repo / _C).write_text('stray\n')
+    elif state == 'S2':
+        # An untracked file: in neither the index nor `git diff`.
+        (repo / 'tests' / 'stray_test.cpp').write_text('stray\n')
+    elif state == 'S4':
+        # The row's TEST FILE rewritten, so the row goes red for the WRONG
+        # reason.  The PATH is the row's own, so every path-SET condition
+        # still holds; only the CONTENT is wrong.  The rewrite is STAGED, so
+        # the working tree still agrees with the index and the leg reads as
+        # MEASURED to every other condition.
+        (repo / _ROW).write_text('rewritten -- red for the wrong reason\n')
+        _git(repo, 'add', _ROW)
+
+
+def measure_template(template, state=None, after=None):
     """MEASURE one taught spelling on the synthetic repository.
 
-    `state` names a perturbation of the leg (see `_STATES`).  -> dict with
+    `state` names a perturbation of the leg (see `_STATES`).  `after` is a
+    taught command to run ON TOP of the leg, so the effect of a command the
+    document teaches can be MEASURED instead of assumed (#10415).  -> dict with
     'argv', 'rc', 'landed', 'fix_gone', 'tree_is_base', 'differing',
     'status', 'detail', 'certified'.
     """
@@ -296,29 +432,34 @@ def measure_template(template, state=None):
                     'detail': 'the template %r names a placeholder this '
                               'checker cannot substitute' % template}
         proc = _git(repo, *argv[1:])
+        # Item 7 restores the new row's test files so the row still EXISTS.
+        _git(repo, 'checkout', ctx['fix'], '--', _ROW)
+        _apply_state(repo, ctx, state)
+        if after is not None:
+            after_argv = substitute(after, ctx)
+            if after_argv is not None:
+                _git(repo, *after_argv[1:])
         status = _git(repo, 'status', '--short').stdout
         tree = _git(repo, 'write-tree').stdout.strip()
         landed = (proc.returncode == 0 and bool(status.strip())
                   and tree != ctx['tip_tree'])
-        # Item 7 restores the new row's test files so the row still EXISTS.
-        _git(repo, 'checkout', ctx['fix'], '--', _ROW)
-        if state == 'S3':
-            # The wrong leg: the revert removed MORE than the fix.
-            _git(repo, 'revert', '-n', '--no-edit', ctx['base'])
-        elif state == 'S1':
-            # A stray unstaged edit to a path the fix did NOT touch.
-            (repo / _C).write_text('stray\n')
-        elif state == 'S2':
-            # An untracked file: in neither the index nor `git diff`.
-            (repo / 'tests' / 'stray_test.cpp').write_text('stray\n')
         differing = sorted(_git(repo, 'diff', '--name-only',
                                 ctx['base']).stdout.split())
         a_path = repo / _A
         a_text = a_path.read_text() if a_path.exists() else None
         fix_gone = (a_text == 'a0\n')
-        tree_is_base = (differing == [_ROW])
-        detail = ('rc=%d status=%r differing=%r a_is_base=%s%s'
-                  % (proc.returncode, status, differing, fix_gone,
+        # The SUBSTITUTE for the literal `git write-tree == <base>^{tree}`:
+        # the paths that differ from the base must be the row's test files
+        # ALONE, AND those files must be the FIX's own copy.  The literal
+        # tolerated no difference at all; the substitute tolerates the row's
+        # test files' PRESENCE (item 7 requires the row to survive the
+        # revert) and nothing else (#10415).
+        row_copy = (_git(repo, 'diff', '--quiet', ctx['fix'],
+                         '--', _ROW).returncode == 0)
+        tree_is_base = (differing == [_ROW] and row_copy)
+        detail = ('rc=%d status=%r differing=%r a_is_base=%s row_is_the_fix_copy'
+                  '=%s%s'
+                  % (proc.returncode, status, differing, fix_gone, row_copy,
                      (' stderr=' + proc.stderr.strip().splitlines()[0])
                      if proc.stderr.strip() else ''))
         return {'argv': argv, 'rc': proc.returncode, 'landed': landed,
@@ -386,13 +527,24 @@ def condition_fires(condition, repo, ctx):
     if condition == 'tree-is-base':
         out = sorted(_git(repo, 'diff', '--name-only',
                           ctx['base']).stdout.split())
-        return (out != [_ROW],
-                '`git diff --name-only <base>` listed %r' % (out,))
+        if out != [_ROW]:
+            return (True,
+                    '`git diff --name-only <base>` listed %r' % (out,))
+        # The SUBSTITUTE for the literal `git write-tree == <base>^{tree}`:
+        # the paths that differ from the base must be the row's test files
+        # ALONE, and those files must be the FIX's own copy.  The literal
+        # tolerated no difference at all; the substitute tolerates the row's
+        # test files' PRESENCE (item 7 requires the row to survive the
+        # revert) and nothing else (#10415).
+        same = _git(repo, 'diff', '--quiet', ctx['fix'], '--', _ROW)
+        return (same.returncode != 0,
+                '`git diff --quiet <fix> -- <the row\'s test files>` exited %d'
+                % same.returncode)
     return (False, '')
 
 
-# The three states a certification must reject, and the conditions that
-# reject each of them.
+# The states a certification must reject, and the conditions that reject
+# each of them.
 _STATES = [
     ('S1', 'a stray unstaged edit to a path the fix did not touch',
      ('worktree-is-index',),
@@ -404,12 +556,109 @@ _STATES = [
      ('tree-is-base',),
      '`git diff --name-only <base>` (the paths that differ from the base are '
      "exactly the new row's test files)"),
+    ('S4', "the row's TEST FILE rewritten, so the row goes red for the WRONG "
+     'reason',
+     ('tree-is-base',),
+     '`git diff --name-only <base>` (the paths that differ from the base are '
+     "exactly the new row's test files) AND those files are the FIX's own "
+     'copy'),
 ]
+
+
+# Where the ROW runs.  A command that UNDOES the leg is harmless AFTER the
+# row has run -- that is what the restore step is for -- and fatal BEFORE it.
+# The vocabulary is deliberately narrow: a document that does not say where
+# the row runs is treated as teaching the destroyer BEFORE the row (fail
+# closed), and the limitation is stated in this file's docstring.
+_ROW_RUN_CUE = re.compile(r'\brun\s+(?:the\s+)?(?:filter|row|test|case)s?\b',
+                           re.I)
+
+
+def leg_destroyers(template, taught):
+    """-> [(template, detail)] the taught commands that UNDO the leg.
+
+    MEASUREMENT, not an enumeration: each candidate command is run ON TOP of
+    the leg the document teaches, and the leg is measured again.  A command
+    that leaves the leg certified is not a destroyer.  The base-leg spellings
+    are excluded: they are measured in their own right.
+    """
+    out = []
+    for tmpl, prohibited, _pos in taught:
+        if prohibited or is_base_leg(tmpl):
+            continue
+        m = measure_template(template, after=tmpl)
+        if m.get('unmeasurable'):
+            continue
+        if not m['certified']:
+            out.append((tmpl, m['detail']))
+    return out
 
 
 # --------------------------------------------------------------------------
 # The judgement
 # --------------------------------------------------------------------------
+
+def _armed_conditions(item, taught):
+    """-> {condition id: the command the item teaches} the item ARMS.
+
+    `git status --short` is the item's LANDING check (it must be non-empty),
+    so it rejects a leg only where the item also says the status carries no
+    `??` path.  Without that sentence the command cannot reject anything.
+    """
+    armed = {}
+    for tmpl, prohibited, _pos in taught:
+        if prohibited:
+            continue
+        cond = condition_of(tmpl)
+        if cond is not None:
+            armed[cond] = tmpl
+    if 'status' in armed and '??' not in item:
+        armed.pop('status')
+    return armed
+
+
+def _first_certified_spelling(taught):
+    """-> the first taught base-leg spelling that certifies the base leg."""
+    seen = set()
+    for tmpl, prohibited, _pos in taught:
+        if prohibited or not is_base_leg(tmpl) or not names_a_ref(tmpl):
+            continue
+        if tmpl in seen:
+            continue
+        seen.add(tmpl)
+        m = measure_template(tmpl)
+        if m.get('unmeasurable'):
+            continue
+        if m['certified']:
+            return tmpl
+    return None
+
+
+def state_outcome(doc_text, state):
+    """-> (rejected_by, detail) for the state `state` under the document's
+    own armed conditions.
+
+    `rejected_by` is the list of condition ids that reject the state; the
+    detail is what each armed command READ in the state.  An empty
+    `rejected_by` means the state reads as MEASURED -- the leg would pass and
+    is not a proof.
+    """
+    item = extract_item(doc_text, 7)
+    if item is None:
+        return ([], 'the document has no item 7 to read')
+    taught = taught_commands(item)
+    armed = _armed_conditions(item, taught)
+    spelling = _first_certified_spelling(taught) \
+        or 'git revert -n --no-edit <sha>'
+    outcomes = []
+    fired = []
+    for cond in sorted(armed):
+        ok, detail = condition_fires(cond, *_repo_of(spelling, state))
+        outcomes.append('%s -> %s' % (armed[cond], detail))
+        if ok:
+            fired.append(cond)
+    return (fired, '; '.join(outcomes))
+
 
 def judge(doc_text):
     """-> [finding, ...].  An empty list means the document PASSES."""
@@ -423,9 +672,10 @@ def judge(doc_text):
     # taught spelling is measured, and the MEASURED spelling is the
     # document's own template.
     certified_any = False
+    certified_spelling = None
     taught_spellings = []
     seen = set()
-    for tmpl, prohibited in taught:
+    for tmpl, prohibited, _pos in taught:
         if prohibited or not is_base_leg(tmpl):
             continue
         if not names_a_ref(tmpl):
@@ -442,6 +692,8 @@ def judge(doc_text):
             continue
         if m['certified']:
             certified_any = True
+            if certified_spelling is None:
+                certified_spelling = tmpl
         else:
             why = []
             if not m['landed']:
@@ -459,21 +711,35 @@ def judge(doc_text):
                         'certifies the base leg, so the fail-without leg it '
                         'describes is not a proof')
 
+    # M1b -- EVERY command the item teaches is MEASURED, not only the first
+    # base-leg spelling (#10415).  A command that UNDOES the leg -- it puts
+    # the fix's change back, or the tip's tree back -- makes the leg read as
+    # MEASURED when it is not, unless the document teaches it AFTER the row
+    # has run, which is what the restore step is for.
+    if certified_spelling is not None:
+        flat = re.sub(r'\s+', ' ', item).strip()
+        cue = _ROW_RUN_CUE.search(flat)
+        cue_pos = cue.start() if cue is not None else None
+        first_pos = {}
+        for tmpl, _prohibited, pos in taught:
+            if tmpl not in first_pos:
+                first_pos[tmpl] = pos
+        for tmpl, detail in leg_destroyers(certified_spelling, taught):
+            pos = first_pos.get(tmpl, 0)
+            if cue_pos is not None and pos > cue_pos:
+                # Taught AFTER the row runs: the restore step.
+                continue
+            findings.append(
+                'item 7 teaches %r, which UNDOES the leg item 7 teaches: run '
+                'on top of that leg it leaves the leg uncertified (%s), and '
+                'item 7 teaches it BEFORE the row runs, so the row would '
+                'measure the TIP, not the base'
+                % (tmpl, detail))
+
     # M2 -- the conditions item 7 requires must reject the legs that are not
     # proofs.  The document's own certification commands are EXECUTED in each
     # state.
-    armed = {}
-    for tmpl, prohibited in taught:
-        if prohibited:
-            continue
-        cond = condition_of(tmpl)
-        if cond is not None:
-            armed[cond] = tmpl
-    # `git status --short` is the item's LANDING check (it must be non-empty),
-    # so it rejects a leg only where the item also says the status carries no
-    # `??` path.  Without that sentence the command cannot reject anything.
-    if 'status' in armed and '??' not in item:
-        armed.pop('status')
+    armed = _armed_conditions(item, taught)
 
     # The state's leg is built from the document's own taught spelling.
     spelling = taught_spellings[0] if taught_spellings \
@@ -517,12 +783,7 @@ def _repo_of(template, state):
     if argv is not None:
         _git(repo, *argv[1:])
         _git(repo, 'checkout', ctx['fix'], '--', _ROW)
-        if state == 'S3':
-            _git(repo, 'revert', '-n', '--no-edit', ctx['base'])
-        elif state == 'S1':
-            (repo / _C).write_text('stray\n')
-        elif state == 'S2':
-            (repo / 'tests' / 'stray_test.cpp').write_text('stray\n')
+        _apply_state(repo, ctx, state)
     _REPO_CACHE[key] = (repo, ctx, td)
     return repo, ctx
 
@@ -861,6 +1122,45 @@ def fixtures():
         ('wrong-leg-range', _fixture(_item7(
             'Revert with `git revert -n --no-edit <first>..<tip>` and confirm '
             'that it landed.', TIP_FACTS)), True),
+        # #10415's F1: the wrong leg spelled OUTSIDE the three shapes the
+        # classifier used to enumerate, taught ALONGSIDE a safe spelling --
+        # the shape that reaches the hole, because a spelling the classifier
+        # does not recognise is never measured.
+        ('wrong-leg-no-commit', _fixture(_item7(
+            'Revert with `git revert --no-commit --no-edit <base>` and confirm '
+            'that it landed. Or revert with `git revert -n --no-edit <sha>`.',
+            TIP_FACTS)), True),
+        ('wrong-leg-git-c', _fixture(_item7(
+            'Revert with `git -c core.editor=true revert -n --no-edit <base>` '
+            'and confirm that it landed. Or revert with `git revert -n '
+            '--no-edit <sha>`.', TIP_FACTS)), True),
+        ('wrong-leg-head-parent', _fixture(_item7(
+            'Revert with `git revert -n --no-edit HEAD~1` and confirm that it '
+            'landed. Or revert with `git revert -n --no-edit <sha>`.',
+            TIP_FACTS)), True),
+        # #10415's F2: a command that UNDOES the leg, taught BEFORE the row
+        # runs.  The restore step is harmless AFTER the row; before it, the
+        # row measures the TIP.
+        ('restore-then-run', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then restore the changed files with `git checkout <sha> '
+            '-- <the files the fix MODIFIED>` and run the filter (red).',
+            TIP_FACTS)), True),
+        ('reset-before-run', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then `git reset --hard HEAD` and run the filter (red).',
+            TIP_FACTS)), True),
+        # The ADMITTING TWINS: the same two commands taught AFTER the row
+        # runs, which is the restore step the document really teaches.
+        ('restore-after-run', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then run the filter (red) and restore the changed files '
+            'with `git checkout <sha> -- <the files the fix MODIFIED>`.',
+            TIP_FACTS)), False),
+        ('reset-after-run', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then run the filter (red) and restore the worktree with '
+            '`git reset --hard HEAD`.', TIP_FACTS)), False),
         # M2 in isolation: the three facts are what reject the legs that are
         # not proofs, and without them the leg reads as MEASURED.
         ('no-facts', _fixture(_item7(SAFE)), True),
@@ -953,7 +1253,8 @@ def main(argv):
     print("check_lane_contract_failwithout: PASS - item 7's taught spelling "
           "was MEASURED to certify the base leg, and the conditions item 7 "
           "requires were MEASURED to reject a stray unstaged edit, an "
-          "untracked file, and a revert that removed more than the fix")
+          "untracked file, a revert that removed more than the fix, and the "
+          "row's test file rewritten")
     return 0
 
 
