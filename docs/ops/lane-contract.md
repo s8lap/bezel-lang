@@ -111,8 +111,30 @@ SPECIFIC to its assignment.*
    **differs** from the tip's — both landing checks pass — yet the MODIFIED
    `LlvmBackend_Setup.cpp` is byte-identical to the base and the ADDED header is
    byte-identical to the tip, so the fix is only half gone.
+   **And the tree that is MEASURED must be the tree the run READS**: `git diff --quiet`
+   (no pathspec) must exit **0** — the working tree agrees with the index — and
+   `git status --short` must show **no `??` path** (`git ls-files --others --exclude-standard`
+   must be empty). MEASURED on `c1da645c6` (base `e82960f1b`): an unstaged edit to
+   `src/codegen/LlvmBackend_Assign.cpp`, a path the fix did NOT touch, leaves `git write-tree`
+   at `83be9b54d3483470169a1c9585481d6aba031de2` and leaves the path-scoped check above at
+   rc 0, so the leg reads as MEASURED, yet `git diff --quiet` exits 1 and the build reads the
+   WORKING tree; an untracked file is in neither the index nor `git diff --quiet` (both read
+   rc 0 with the file present) and is read by the sweep's own walk of the filesystem, so
+   `git ls-files --others --exclude-standard` must be empty.
+   **And the revert must have removed EXACTLY the fix's change**: the paths that differ from
+   the base must be **exactly** the test files that carry the new row (`git diff --name-only
+   <base>` lists them), so the tree IS the base's tree apart from those test files. MEASURED on
+   `c1da645c6` (base `e82960f1b`): `git revert -n --no-edit c1da645c6 e82960f1b` — the
+   **wrong leg**, which reverts the base as well as the fix — is **NOT** the procedure: it
+   exits 0, leaves a **non-empty** status, and the fix's own paths DO hold the base's content
+   (`git diff --quiet e82960f1b -- <the fix's own src paths>` exits 0), so every check above
+   passes, yet `git diff --name-only e82960f1b` lists `src/codegen/LlvmBackend_Assign.cpp`
+   and `tests/codegen/producer_temporary_array_ctor_arg_discharge_10173_test.cpp` — the BASE's
+   own changes are gone and the leg measures a tree that is neither the base's nor the tip's.
    **A revert step that cannot be performed is NOT a pass**: an **error**, an **empty** `git status
-   --short`, two identical trees, or a tree that still holds any of the fix's changes mean
+   --short`, two identical trees, a tree that still holds any of the fix's changes, a tree that
+   differs from the base on any path but the new row's test files, a working tree that
+   disagrees with the index, or an **untracked** path mean
    the fail-without leg is **unmeasured** — the handback says so instead of quoting the row's
    result. **An unmeasured leg means the proof CANNOT BE COMPLETED**: the lane measures the
    leg another way (revert **only the files the fix MODIFIED**, remove the files the fix
