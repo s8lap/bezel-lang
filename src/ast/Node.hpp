@@ -900,6 +900,12 @@ struct PropertyAccessor {
     PropertyAccessorBodyKind bodyKind = PropertyAccessorBodyKind::Abstract;
     std::unique_ptr<Expr> exprBody;
     std::vector<std::unique_ptr<Stmt>> stmts;
+    // fix #10090 (§23.3, Appendix A.4, v0.361): the accessor's body was
+    // MALFORMED — neither `=> Expression ;` nor `;` (A.4 AccessorBody). The
+    // ONE report at the offending token is the whole report for the
+    // accessor, so the property's own `end`/`;` are not reported as missing
+    // and the member loop does not re-parse the leftovers.
+    bool bodyMalformed = false;
 };
 
 // A.4 `PropertyDecl ::= Visibility "static"? VirtualKind? "readonly"?

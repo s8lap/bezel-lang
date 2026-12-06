@@ -1795,33 +1795,47 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
                 }
             } else if (isPropertyAccessorStart()) {
                 pd->bodyKind = ast::PropertyBodyKind::Block;
+                // fix #10090 (§23.3, Appendix A.4, v0.361): an accessor whose
+                // BODY was malformed already reported the ONE cause, so the
+                // property's own 'end'/';' are not reported as missing and
+                // the block's 'end' is recognised as this property's only
+                // (see closePropertyAccessorBlockAfterMalformedAccessor).
+                bool accessorBodyMalformed = false;
                 while (isPropertyAccessorStart()) {
-                    pd->accessors.push_back(parsePropertyAccessor());
+                    auto acc = parsePropertyAccessor();
+                    accessorBodyMalformed =
+                        accessorBodyMalformed || acc.bodyMalformed;
+                    pd->accessors.push_back(std::move(acc));
                 }
-                if (!consumeKeyword("end")) {
-                    diagnostics_.report(
-                        Severity::Error, current_.location,
-                        "expected 'end' to close property accessor block");
-                }
-                // §1.6 keyword-labelled construct. For a property, the
-                // Identifier after `end` should match the property name.
-                //
-                // §1.4 / Appendix B.1 (v0.361): the label is admitted when it
-                // EQUALS the property's name — and the property's name is a
-                // reserved word only when the name slot above already
-                // reported it (issue #9983). Without this, `public property
-                // out: int … end out;` would leave the label unread and the
-                // one diagnostic the property carries would cascade.
-                if (current_.kind == TokenKind::Identifier ||
-                    (current_.kind == TokenKind::Keyword &&
-                     current_.text == pd->name)) {
-                    pd->blockEndLabel = current_.text;
-                    advance();
-                }
-                if (!consumePunctuator(";")) {
-                    diagnostics_.report(
-                        Severity::Error, current_.location,
-                        "expected ';' after 'end' of property accessor block");
+                if (accessorBodyMalformed) {
+                    (void)closePropertyAccessorBlockAfterMalformedAccessor(
+                        pd.get());
+                } else {
+                    if (!consumeKeyword("end")) {
+                        diagnostics_.report(
+                            Severity::Error, current_.location,
+                            "expected 'end' to close property accessor block");
+                    }
+                    // §1.6 keyword-labelled construct. For a property, the
+                    // Identifier after `end` should match the property name.
+                    //
+                    // §1.4 / Appendix B.1 (v0.361): the label is admitted when it
+                    // EQUALS the property's name — and the property's name is a
+                    // reserved word only when the name slot above already
+                    // reported it (issue #9983). Without this, `public property
+                    // out: int … end out;` would leave the label unread and the
+                    // one diagnostic the property carries would cascade.
+                    if (current_.kind == TokenKind::Identifier ||
+                        (current_.kind == TokenKind::Keyword &&
+                         current_.text == pd->name)) {
+                        pd->blockEndLabel = current_.text;
+                        advance();
+                    }
+                    if (!consumePunctuator(";")) {
+                        diagnostics_.report(
+                            Severity::Error, current_.location,
+                            "expected ';' after 'end' of property accessor block");
+                    }
                 }
             } else {
                 pd->bodyKind = ast::PropertyBodyKind::Auto;
@@ -2549,35 +2563,48 @@ std::unique_ptr<ast::Member> Parser::parseInterfaceMember() {
         // IfaceProperty; the prose of §23.3 extends it.  per §23.3.
         if (isPropertyAccessorStart()) {
             pd->bodyKind = ast::PropertyBodyKind::Block;
+            // fix #10090 (§23.3, Appendix A.4, v0.361): an accessor whose
+            // BODY was malformed already reported the ONE cause, so the
+            // property's own 'end'/';' are not reported as missing and the
+            // block's 'end' is recognised as this property's only.
+            bool accessorBodyMalformed = false;
             while (isPropertyAccessorStart()) {
-                pd->accessors.push_back(parsePropertyAccessor());
+                auto acc = parsePropertyAccessor();
+                accessorBodyMalformed =
+                    accessorBodyMalformed || acc.bodyMalformed;
+                pd->accessors.push_back(std::move(acc));
             }
-            if (!consumeKeyword("end")) {
-                diagnostics_.report(
-                    Severity::Error, current_.location,
-                    "expected 'end' to close interface property accessor block");
-            }
-            // Interface properties have no name to label `end` with; plain
-            // `end;` is the only valid form (enforced semantically for named
-            // properties; indexers have no name per §23.4).
-            //
-            // §1.4 / Appendix B.1 (v0.361): the label is admitted when it
-            // EQUALS the property's name — and the property's name is a
-            // reserved word only when the name slot above already reported it
-            // (issue #9983). Without this, `property out: int … end out;`
-            // would leave the label unread and the one diagnostic the
-            // property carries would cascade.
-            if ((current_.kind == TokenKind::Identifier ||
-                 (current_.kind == TokenKind::Keyword &&
-                  current_.text == pd->name)) &&
-                !pd->isIndexer && !pd->name.empty()) {
-                pd->blockEndLabel = current_.text;
-                advance();
-            }
-            if (!consumePunctuator(";")) {
-                diagnostics_.report(
-                    Severity::Error, current_.location,
-                    "expected ';' after 'end' of interface property accessor block");
+            if (accessorBodyMalformed) {
+                (void)closePropertyAccessorBlockAfterMalformedAccessor(
+                    pd.get());
+            } else {
+                if (!consumeKeyword("end")) {
+                    diagnostics_.report(
+                        Severity::Error, current_.location,
+                        "expected 'end' to close interface property accessor block");
+                }
+                // Interface properties have no name to label `end` with; plain
+                // `end;` is the only valid form (enforced semantically for named
+                // properties; indexers have no name per §23.4).
+                //
+                // §1.4 / Appendix B.1 (v0.361): the label is admitted when it
+                // EQUALS the property's name — and the property's name is a
+                // reserved word only when the name slot above already reported it
+                // (issue #9983). Without this, `property out: int … end out;`
+                // would leave the label unread and the one diagnostic the
+                // property carries would cascade.
+                if ((current_.kind == TokenKind::Identifier ||
+                     (current_.kind == TokenKind::Keyword &&
+                      current_.text == pd->name)) &&
+                    !pd->isIndexer && !pd->name.empty()) {
+                    pd->blockEndLabel = current_.text;
+                    advance();
+                }
+                if (!consumePunctuator(";")) {
+                    diagnostics_.report(
+                        Severity::Error, current_.location,
+                        "expected ';' after 'end' of interface property accessor block");
+                }
             }
         } else {
             pd->bodyKind = ast::PropertyBodyKind::Auto; // simple signature form
@@ -2959,10 +2986,105 @@ ast::PropertyAccessor Parser::parsePropertyAccessor() {
     } else if (consumePunctuator(";")) {
         acc.bodyKind = ast::PropertyAccessorBodyKind::Abstract;
     } else {
+        // fix #10090 (§23.3, Appendix A.4, v0.361): the accessor's body is
+        // neither `=> Expression ;` nor `;` (A.4 AccessorBody) — ONE report
+        // AT the offending token, and the accessor RESYNCHRONISES at its own
+        // ';' (see skipMalformedAccessorBody). Without the resync the
+        // accessor left the offending token in front of the parser, so the
+        // property's own 'end'/';' were reported as missing too and the
+        // member loop re-parsed the leftovers (the member loop's own
+        // cascade is issue #10089 — that one is NOT fixed here).
         diagnostics_.report(Severity::Error, current_.location,
                             "expected '=>' or ';' in accessor body");
+        acc.bodyMalformed = true;
+        skipMalformedAccessorBody();
     }
     return acc;
+}
+
+// fix #10090 (§23.3, Appendix A.4, v0.361): resynchronise after a malformed
+// accessor body.
+//
+// A.4's AccessorBody is ';'-terminated — `"=>" (Expression | AssignmentStmt |
+// "do" Statement* "end") ";"` or `";"` — so the accessor's own ';' is the
+// FIRST ';' at the accessor's level, and it ends the accessor. The scan
+// tracks the bracket nesting ('(' / '[' / '{') and the 'end'-terminated
+// constructs inside the malformed body ('do' / 'case' / 'try', and an 'if'
+// statement inside a 'do' block), so a ';' or an 'end' that belongs to the
+// malformed body is not mistaken for the accessor's end.
+//
+// The scan stops at the accessor's own ';', at the ENCLOSING scope's 'end'
+// (LEFT for it — the property's block end is a different token), at the next
+// member's start (left for it) or at end of file.
+void Parser::skipMalformedAccessorBody() {
+    int brackets = 0;
+    // The 'end'-terminated constructs open inside the malformed body.
+    int scopes = 0;
+    while (current_.kind != TokenKind::EndOfFile) {
+        if (brackets == 0 && scopes == 0) {
+            // The accessor's own ';' — the end of the accessor.
+            if (isPunctuator(";")) {
+                advance();
+                return;
+            }
+            // The ENCLOSING scope's 'end' — left for it.
+            if (isKeyword("end")) return;
+            // The next member's start — left for it.
+            if (atMemberStart()) return;
+        }
+        if (isPunctuator("(") || isPunctuator("[") || isPunctuator("{")) {
+            ++brackets;
+        } else if (isPunctuator(")") || isPunctuator("]") ||
+                   isPunctuator("}")) {
+            if (brackets > 0) --brackets;
+        } else if (brackets == 0 && (isKeyword("do") || isKeyword("case") ||
+                                     isKeyword("try"))) {
+            ++scopes;
+        } else if (isKeyword("if") && scopes > 0) {
+            // A.6 IfStmt — a statement, so it ends with an 'end' of its own.
+            // It can only occur in a statement context (inside a 'do' block).
+            ++scopes;
+        } else if (isKeyword("end") && scopes > 0) {
+            --scopes;
+        }
+        advance();
+    }
+}
+
+// fix #10090 (§23.3, Appendix A.4, v0.361): close a property's accessor
+// block whose accessor body was malformed.
+//
+// The ONE report at the malformed body is the whole report for the property,
+// so the property's own 'end'/';' are NOT reported as missing. The block's
+// 'end' is consumed only when it is THIS property's: A.4's PropertyBody
+// block form is `Accessor* "end" Identifier? ";"` and the Identifier matches
+// the property's own name (an indexer has no name, so a bare 'end;' is its
+// only form). An 'end' that carries a DIFFERENT name belongs to the
+// ENCLOSING scope (the class's / the interface's own 'end') and is LEFT for
+// it, so the enclosing scope still closes on it — that is what keeps the
+// class's 'end C;' from being eaten by the property whose accessor went
+// wrong.
+bool Parser::closePropertyAccessorBlockAfterMalformedAccessor(
+    ast::PropertyDecl* pd) {
+    if (!isKeyword("end")) return false;
+    const Token& after = peekAt(1);
+    const bool labelledWithPropertyName =
+        !pd->isIndexer && !pd->name.empty() &&
+        (after.kind == TokenKind::Identifier ||
+         after.kind == TokenKind::Keyword) &&
+        after.text == pd->name;
+    const bool bareEnd =
+        after.kind == TokenKind::Punctuator && after.text == ";";
+    if (!labelledWithPropertyName && !bareEnd) return false;
+    advance(); // past `end`
+    if (labelledWithPropertyName) {
+        pd->blockEndLabel = current_.text;
+        advance(); // past the label
+    }
+    // The ';' is not reported as missing either — the accessor's report is
+    // the whole report for this property.
+    (void)consumePunctuator(";");
+    return true;
 }
 
 // Slice 41: SerializedClause.

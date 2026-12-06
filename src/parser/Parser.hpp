@@ -407,6 +407,23 @@ private:
     bool isPropertyAccessorStart();
     // Slice 37: parse one Accessor within a PropertyBody block form.
     ast::PropertyAccessor parsePropertyAccessor();
+    // fix #10090 (§23.3, Appendix A.4, v0.361): resynchronise after a
+    // MALFORMED accessor body (neither `=> …` nor `;`): the accessor's own
+    // ';' ends the accessor (A.4 AccessorBody is ';'-terminated); the
+    // ENCLOSING scope's 'end' and the next member's start are left for
+    // their owners.
+    void skipMalformedAccessorBody();
+    // fix #10090 (§23.3, Appendix A.4, v0.361): close a property's accessor
+    // block whose accessor body was malformed. The ONE report at the
+    // malformed body is the whole report for the property, so the property's
+    // own 'end'/';' are NOT reported as missing; the block's 'end' is
+    // consumed only when it is THIS property's (A.4's block form is
+    // `Accessor* "end" Identifier? ";"` and the Identifier matches the
+    // property's own name) — an 'end' that belongs to the ENCLOSING scope
+    // is left for it, so the enclosing scope still closes on it.
+    // Returns true when the block's 'end' was consumed.
+    bool closePropertyAccessorBlockAfterMalformedAccessor(
+        ast::PropertyDecl* pd);
     // Slice 38: patterns and case expressions (§A.7).
     // parsePattern parses an AltPattern (§A.7, v0.167 #1371): a primary
     // pattern optionally followed by `|`-joined constant alternatives.
