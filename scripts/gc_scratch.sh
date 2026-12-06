@@ -1497,8 +1497,33 @@ if [ "$DO_SL" = 1 ] && [ "$SL_OK" = 1 ]; then
       # (3) a live process inside it.
       #     fix #10337: ENVIRON, never `-v` — `-v` escape-processes the path, so
       #     a backslash anywhere in the shard-log ROOT made this guard miss.
+      #
+      #     fix #10399: the needle is compared BY ITS FIRST LINE, exactly like
+      #     the other two in-use guards (#10380): the worktree guard's `_cw1`
+      #     and the build guard's `_t1`.  The live list is LINE-ORIENTED
+      #     (`readlink /proc/*/cwd | sort -u`), so a cwd carrying a NEWLINE is
+      #     SPLIT across two lines there; a needle that carries a newline can
+      #     then never equal a line, and `index($0, w"/")` cannot match either
+      #     -- the guard MISSED a live process and the reaper DELETED the
+      #     directory it was using, silently, with an empty stderr (a
+      #     fail-OPEN on the guard that decides whether a kept run's log
+      #     directory is deleted).  MEASURED: a shard-log ROOT ending in a
+      #     NEWLINE, with a live process cwd'd in a shard-log dir under it,
+      #     was REAPED by the base (reaped=1 kept=0) and is KEPT by this
+      #     needle (reaped=0 kept=1); the same setup with a PLAIN root is
+      #     byte-identical on both.  The newline must be in the ROOT: the
+      #     directory NAME is checked against the shape `run_parallel` writes
+      #     (`YYYYmmdd-HHMMSS-rc<N>`) above, so it cannot carry one.
+      #
+      #     A path WITHOUT a newline is its own first line, so the comparison
+      #     is byte-identical to the base's for every ordinary path.  The
+      #     needle must NOT be made byte-exact: `rev-n111` MEASURED that the
+      #     byte-exact spelling reaps a tree a live process is sitting in
+      #     (`in-use=0`, rc 0, empty stderr), so the first line is not a
+      #     stylistic choice but the only spelling that keeps the guard.
+      _d1="$(canon "$d")"; _d1="${_d1%%$'\n'*}"
       if printf '%s\n' "$live_cwds" "$live_exes" |
-           GC_NEEDLE="$(canon "$d")" awk \
+           GC_NEEDLE="$_d1" awk \
              'BEGIN { w = ENVIRON["GC_NEEDLE"] } $0==w || index($0, w"/")==1 {f=1} END{exit !f}'; then
         N_SL_KEEP=$((N_SL_KEEP+1)); tag "KEEP $d (a live process runs from or is cwd'd in it)"; continue
       fi
