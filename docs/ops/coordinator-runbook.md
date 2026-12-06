@@ -1048,18 +1048,27 @@ under a named wrong fix. Rows already landed are not pruned retroactively.
   <the files the fix MODIFIED>` (only paths that exist at the base) — rebuild, run,
   then restore with `git revert --quit` then `git reset --hard HEAD`. The **new test
   row must survive the revert**, and **confirm the revert LANDED**: `git status
-  --short` non-empty and the tree different from the tip's. A revert step that
-  cannot be performed — an error, an empty status, two identical trees — is **not a
-  pass**: the leg is **unmeasured**. MEASURED on `r30-c1`: `git checkout -- <file>`
+  --short` non-empty, the tree different from the tip's, **and the fix GONE from the
+  tree** — on every path the fix touched (**the list is derived —
+  `git diff --name-only <base> <sha>` — never chosen by hand**; **`<base>` is the
+  commit the stack sits on**: the commit's own parent for a single commit, the parent
+  of the **first** commit of a stack, never the tip's parent), apart from the test
+  files that carry the new row, the tree must hold the **base's** content
+  (`git diff --quiet <base> -- <those paths>` exits 0). A revert step that
+  cannot be performed — an error, an empty status, two identical trees, or a tree
+  that still holds any of the fix's changes — is **not a pass**: the leg is
+  **unmeasured**. MEASURED on `r30-c1`: `git checkout -- <file>`
   restores the file **from the index**, so on a committed fix it reverts NOTHING (the
   tree comes back identical to the tip's), and `git checkout <base> -- <the files
   the fix touched>` ABORTS on a path the base does not have (a fix that ADDED a
   file), so it reverts nothing either. A **directory** pathspec is worse than
   silent: `git checkout <rev> -- src/` REVERTS the files the fix MODIFIED and
   SILENTLY KEEPS the one it ADDED — rc 0, a non-empty status, a tree that differs
-  from the tip's, so BOTH landing checks pass on a HALF-reverted tree (MEASURED on
+  from the tip's, so the first two landing checks pass on a HALF-reverted tree —
+  and it is the third, the fix GONE, that REJECTS it (MEASURED on
   `af467d1e0`, which ADDED `src/codegen/LlvmBackend_Serialization.hpp`: the
-  MODIFIED `LlvmBackend_Setup.cpp` comes back to the base, the ADDED header stays).
+  MODIFIED `LlvmBackend_Setup.cpp` comes back to the base, the ADDED header stays,
+  so `git diff --quiet <base> -- <those paths>` exits 1).
   Name the files the fix MODIFIED, never a directory — and killing a revert
   mid-run inside a revert-proof script leaves the tree at the old revision.
 - **A lane never runs the full suite** (`run_parallel` / `check`) — that is the
