@@ -34,6 +34,10 @@ Checks
                           depends on must be NAMED by the docstring, so that
                           the enumeration of the argument origins cannot
                           overstate its own coverage
+  C8  origin provenance   the kind the enumeration gives an origin must be the
+                          kind the MEASUREMENT finds for it -- naming a path
+                          an "argv string" is a wrong claim, and a naming
+                          check cannot see it
 
 `--mutants` builds one mutant per direction from the file under test and
 requires the checker to reject EVERY one of them: a checker that would have
@@ -150,6 +154,43 @@ INSTANCE_RE = re.compile(
 # silently passes a docstring that names a class nobody measured.
 EXC_TOKEN_RE = re.compile(r'\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b')
 
+# The CONJUNCTIONS that join TWO claims inside one clause.  A conjunction
+# between an instance and the over-stated phrase means the two are SEPARATE
+# claims, so the instance does not GOVERN the phrase: "`repo=None` raised
+# TypeError and a `repo` that is not a path raises TypeError" is two claims,
+# and only the first one is instance-scoped.  (Issue #10386's N-A.)
+#
+# The list is the COORDINATING conjunctions, and only those: they join two
+# INDEPENDENT claims.  A SUBORDINATOR ("because", "while", "although",
+# "whereas", "since", "if", "unless", "when") introduces a DEPENDENT clause,
+# which in this shape ("<instance> ... because ... not a path") is still
+# about the same subject -- reading it as a separator would reject a claim
+# that IS instance-scoped.  What that leaves unparsed is recorded in the
+# handback, not left silent.
+CONJUNCTION_WORDS = (
+    'and', 'or', 'nor', 'but', 'so', 'yet', 'plus',
+)
+CONJUNCTION_RE = re.compile(r'\b(?:%s)\b' % '|'.join(CONJUNCTION_WORDS), re.I)
+
+
+def _depth_at(text):
+    """-> [depth] the bracket depth at each character index of `text`."""
+    depth = 0
+    out = []
+    for ch in text:
+        out.append(depth)
+        if ch in '([{':
+            depth += 1
+        elif ch in ')]}':
+            depth = max(0, depth - 1)
+    return out
+
+
+def _separators(gap, rx):
+    """-> the matches of `rx` in `gap` that are NOT inside brackets."""
+    depth = _depth_at(gap)
+    return [m for m in rx.finditer(gap) if depth[m.start()] == 0]
+
 
 def _after_last_top_level_comma(text):
     """The text after the last COMMA that is not inside brackets.
@@ -173,29 +214,38 @@ def check_c3(doc_flat, nonpath_no_raise):
     """-> (failure_or_None, detail).
 
     A clause that says a NON-PATH value raises TypeError is a CATEGORY claim
-    unless the clause is instance-scoped: a concrete measured call, with no
-    COMMA between the instance and the phrase, governs it.  The instance must
-    come BEFORE the phrase, so a clause that mentions an instance and then
-    makes a SEPARATE category claim is still caught.
+    unless the clause is instance-scoped: a concrete measured call governs
+    it.  The instance must come BEFORE the phrase, and NOTHING may separate
+    the two -- neither a top-level COMMA nor a top-level CONJUNCTION.  A
+    conjunction joins two claims into one clause, so a clause that names an
+    instance and then makes a SEPARATE category claim joined by "and" is
+    still caught (issue #10386's N-A).
     """
     for clause in CLAUSE_SPLIT_RE.split(doc_flat):
-        m = OVERSTATED_RE.search(clause)
-        if m is None:
-            continue
         if RAISES_TYPEERROR_RE.search(clause) is None:
             continue
-        before = clause[:m.start()]
-        after_last_comma = _after_last_top_level_comma(before)
-        if INSTANCE_RE.search(after_last_comma):
-            continue          # instance-scoped: a concrete measured call governs it
-        if not nonpath_no_raise:
-            continue          # the measurement found no counter-example
-        return ('C3: the docstring still carries the over-stated trigger %r, '
-                'and the measurement found %d non-path value(s) that do NOT '
-                'raise (%s)'
-                % (clause[:180], len(nonpath_no_raise),
-                   ', '.join(nonpath_no_raise[:4])), clause[:180])
+        for m in OVERSTATED_RE.finditer(clause):
+            before = clause[:m.start()]
+            # The instance that GOVERNS the phrase is the NEAREST one before
+            # it: an earlier instance is separated from the phrase by at
+            # least everything that separates the nearest one.
+            instances = list(INSTANCE_RE.finditer(before))
+            governed = False
+            if instances:
+                gap = clause[instances[-1].end():m.start()]
+                governed = not (_separators(gap, CONJUNCTION_RE)
+                                or _separators(gap, re.compile(',')))
+            if governed:
+                continue          # instance-scoped: a concrete measured call
+            if not nonpath_no_raise:
+                continue          # the measurement found no counter-example
+            return ('C3: the docstring still carries the over-stated trigger %r, '
+                    'and the measurement found %d non-path value(s) that do NOT '
+                    'raise (%s)'
+                    % (clause[:180], len(nonpath_no_raise),
+                       ', '.join(nonpath_no_raise[:4])), clause[:180])
     return (None, '')
+
 
 
 def check_c2(doc_flat, fd_can_raise, fd_raising):
@@ -243,6 +293,129 @@ def check_c7(doc_flat, names, unnamed):
     return None
 
 
+# --------------------------------------------------------------------------
+# C8 -- the enumeration's WORDING, against the PROVENANCE of each name.
+#
+# Naming an origin is not enough: the enumeration has to call it the KIND
+# of value the measurement finds.  A docstring that called `repo` an "argv
+# string" would satisfy a naming check and be wrong, because `main()` binds
+# `repo = os.path.abspath(args.repo)`.  (Issue #10386's N-B.)
+# --------------------------------------------------------------------------
+
+# The KIND markers an item's wording may carry -- one per kind the probe
+# measures.  The wording is READ OUT OF THE DOCSTRING (never a fixed list of
+# names), and the wording that was read is compared with the MEASUREMENT.
+PROVENANCE_MARKERS = (
+    ('literal-in-this-file', re.compile(r'\bliteral\b', re.I)),
+    ('module-constant', re.compile(r'\bmodule\s+constant\b', re.I)),
+    ('argv-string', re.compile(r'\bargv\b', re.I)),
+    ('git-output', re.compile(r'\brev-parse\b|\bsha\b', re.I)),
+    ('path', re.compile(r'\bpaths?\b(?![\s-]*like)', re.I)),
+)
+
+IDENT_RE = re.compile(r'\b[A-Za-z_][A-Za-z0-9_]*\b')
+
+# The value types the measurement treats as PATH-LIKE: a value of one of
+# these kinds is a path, so it is not a counter-example to a claim about
+# NON-path values.
+PATH_TYPES = ('str', 'bytes', 'MyStr', 'MyBytes',
+              'PathLikeStr', 'PathLikeBytes')
+
+
+def _segments(text):
+    """-> the comma-separated segments of `text` (brackets respected)."""
+    depth = 0
+    out = []
+    start = 0
+    for i, ch in enumerate(text):
+        if ch in '([{':
+            depth += 1
+        elif ch in ')]}':
+            depth -= 1
+        elif ch == ',' and depth == 0:
+            out.append(text[start:i])
+            start = i + 1
+    out.append(text[start:])
+    return out
+
+
+def _groups(text):
+    """-> [(start, end, inner)] the parenthesis groups at the top level."""
+    out = []
+    depth = 0
+    start = None
+    for i, ch in enumerate(text):
+        if ch == '(':
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0 and start is not None:
+                out.append((start, i, text[start + 1:i]))
+                start = None
+    return out
+
+
+def enumeration_assignments(flat, names):
+    """-> [(kind_phrase, [names])] the kind the enumeration gives each name.
+
+    The ENUMERATION is read as a sequence of comma-separated ITEMS.  An item
+    that carries a parenthesised group of names says of the names in that
+    group that they are of the kind the item's LEADING WORDS name.  The
+    group is read in the CLAUSE it is in, so a name that is mentioned in an
+    unrelated sentence cannot stand in for an enumeration that does not
+    assign it a kind.
+    """
+    out = []
+    for clause in CLAUSE_SPLIT_RE.split(flat):
+        for seg in _segments(clause):
+            prev = 0
+            for (gs, ge, inner) in _groups(seg):
+                phrase = seg[prev:gs].strip()
+                prev = ge + 1
+                ids = [i for i in IDENT_RE.findall(inner) if i in names]
+                if ids:
+                    out.append((phrase, ids))
+    return out
+
+
+def assigned_kinds(phrase):
+    """-> the set of provenance kinds an item's wording names."""
+    return {k for k, rx in PROVENANCE_MARKERS if rx.search(phrase)}
+
+
+def check_c8(flat, provenance):
+    """-> (failure_or_None, assignments).
+
+    Every origin the enumeration gives a KIND to must be given the kind the
+    MEASUREMENT finds: the wording is compared with the provenance, not with
+    the mere presence of the name.
+    """
+    names = set(provenance)
+    assigns = enumeration_assignments(flat, names)
+    for phrase, ids in assigns:
+        kinds = assigned_kinds(phrase)
+        if not kinds:
+            continue              # the item names no kind at all
+        for n in ids:
+            measured = set(provenance.get(n, ()))
+            if measured and not measured <= kinds:
+                return ('C8: the enumeration calls `%s` %r, but the '
+                        'measurement shows it is %s'
+                        % (n, phrase, ' and '.join(sorted(measured))), assigns)
+        if all(n in provenance for n in ids):
+            union = set()
+            for n in ids:
+                union |= set(provenance[n])
+            if union and not kinds <= union:
+                return ('C8: the enumeration calls %s %r, but the measurement '
+                        'shows %s'
+                        % (', '.join('`%s`' % n for n in ids), phrase,
+                           ' and '.join(sorted(union))), assigns)
+    return (None, assigns)
+
+
 def run_checks(path, probe):
     """-> (failures, report_lines)."""
     mod, repo_rows, arg_rows = probe.measure(path)
@@ -256,8 +429,6 @@ def run_checks(path, probe):
     fd_raising = [r['label'] for r in repo_rows
                   if r['kind'] == 'raised' and FD_LABEL_RE.match(r['label'])]
 
-    PATH_TYPES = ('str', 'bytes', 'MyStr', 'MyBytes',
-                  'PathLikeStr', 'PathLikeBytes')
     nonpath_no_raise = [r['label'] for r in repo_rows
                         if r['kind'] == 'returned'
                         and r.get('valtype') not in PATH_TYPES]
@@ -358,6 +529,18 @@ def run_checks(path, probe):
     if f7:
         failures.append(f7)
 
+    # ---- C8: the enumeration has to call each origin the RIGHT KIND -----
+    provenance, prov_detail = probe.origin_provenance(path)
+    out.append('C8 measured provenance       : %s'
+               % ', '.join('%s=%s' % (n, '+'.join(provenance[n]))
+                           for n in sorted(provenance)))
+    f8, assigns = check_c8(flat, provenance)
+    out.append('C8 enumeration assignments   : %s'
+               % ('; '.join('`%s` -> %r' % (','.join(ids), phrase)
+                             for phrase, ids in assigns) or 'NONE'))
+    if f8:
+        failures.append(f8)
+
     out.insert(0, '######## ARM=%s ########' % os.path.basename(path))
     out.insert(1, 'measured distinct raising shapes : %d' % n_shapes)
     out.insert(2, 'measured exception classes       : %s' % ', '.join(classes))
@@ -428,6 +611,17 @@ MUTANTS = [
      '        td = 123   # INJECTED: a non-str rebound to the name `td`\n'
      '        # 1. The clean base leg PASSES.\n',
      'a non-str reaching git() -- the SCOPE injection (issue #10384 N-3)'),
+    ('N1_conjoined_category_claim',
+     "    `git(dir, 123)` - an ARGUMENT that is not path-like - raised TypeError out\n"
+     "    of `subprocess.run`.  The count is a FLOOR, not a closed set, because the\n",
+     "    `repo=None` raised TypeError and a `repo` that is not a path raises\n"
+     "    TypeError.  The count is a FLOOR, not a closed set, because the\n",
+     'a claim that JOINS an instance and a separate CATEGORY claim with "and"'
+     ' (issue #10386 N-A)'),
+    ('N2_wrong_origin_kind',
+     "    (`base_ref`, `base`), or a path (`repo`, `td`, `sub`).\n",
+     "    (`base_ref`, `base`), or a path (`td`, `sub`), or an argv string (`repo`).\n",
+     'an enumeration that calls a PATH an "argv string" (issue #10386 N-B)'),
 ]
 
 

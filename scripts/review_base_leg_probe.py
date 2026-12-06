@@ -23,6 +23,13 @@ Two measurements are made of `scripts/review_base_leg.py`:
     argument origins has to NAME, so that the enumeration cannot overstate
     its own coverage.  (Issue #10384's N-4.)
 
+  * `origin_provenance(path)` - the PROVENANCE of each of those
+    identifiers: the KIND of value bound to it where it reaches git() (a
+    literal in this file, a module constant, an argv string, a git
+    command's own output, or a path).  Naming an identifier is not enough:
+    a docstring that called a path an "argv string" would satisfy a naming
+    check and be wrong.  (Issue #10386's N-B.)
+
 Nothing here uses `assert`: the file is run under PYTHONOPTIMIZE=1 as well as
 under the default interpreter, where an `assert` would be stripped and a
 check built on one would pass vacuously (issue #10379's lesson).
@@ -41,6 +48,15 @@ import tempfile
 import traceback
 
 sys.dont_write_bytecode = True
+
+# The PROVENANCE kinds an origin name can have: the KIND of value bound to
+# it where it reaches git().  The docstring's enumeration has to call each
+# name the kind the measurement finds, not merely NAME it.  (Issue #10386.)
+PROV_LITERAL = 'literal-in-this-file'
+PROV_MODULE_CONST = 'module-constant'
+PROV_ARGV = 'argv-string'
+PROV_GIT_OUTPUT = 'git-output'
+PROV_PATH = 'path'
 
 def load(path):
     spec = importlib.util.spec_from_file_location('rbl_under_test', path)
@@ -707,6 +723,147 @@ class Analyzer(object):
         return 'forwarded-str', '%d extra positional(s) at the call sites of ' \
                                  '%s, all proven-str' % (len(verdicts), name)
 
+    # ---------------------------------------------------------- PROVENANCE
+    # The KIND of value a name is bound to.  Unlike `classify_value`, which
+    # asks "is this a str?", this asks "WHERE does this value come from?",
+    # which is what the docstring's enumeration has to say.  (Issue #10386.)
+
+    def find_binding(self, name, scope, line, seen=()):
+        """-> (binding, scope) or (None, None).  Mirrors `resolve_name`."""
+        s = scope
+        while s is not None:
+            if name in s.globals:
+                s = self.module
+            elif name in s.nonlocals and s.parent is not None:
+                s = s.parent
+                continue
+            b = s.lookup(name, line)
+            if b is not None:
+                return (b, s)
+            s = s.parent
+        return (None, None)
+
+    def _is_constant_value(self, node):
+        """Is this a literal (or a collection of literals) written here?"""
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return all(self._is_constant_value(e) for e in node.elts)
+        return False
+
+    def provenance_name(self, name, scope, line, seen=()):
+        """-> (set_of_kinds, detail).  The kind of value bound to `name`."""
+        key = (id(scope), name, line)
+        if key in seen:
+            return (set(), 'a recursive binding for %s' % name)
+        seen = seen + (key,)
+        b, bscope = self.find_binding(name, scope, line, seen)
+        if b is None:
+            return (set(), 'the name %s is bound in no enclosing scope' % name)
+        if bscope.kind == 'module':
+            # A MODULE-level binding is a constant of this file: the
+            # docstring calls such an origin "a module constant".
+            if self._is_constant_value(b.value):
+                return ({PROV_MODULE_CONST},
+                        'the module-level constant %s' % name)
+            return self.provenance_value(b.value, bscope, b.line, seen)
+        if b.kind == 'param':
+            pos = bscope.params.index(b.name)
+            kinds, detail = self.provenance_forwarded(bscope, pos, seen)
+            if not kinds:
+                return (set(), 'the parameter %s has no proven provenance'
+                        % name)
+            return (kinds, detail)
+        if b.kind in ('assign', 'with'):
+            return self.provenance_value(b.value, bscope, b.line, seen)
+        return (set(), 'the %s binding of %s is not classifiable' % (b.kind,
+                                                                    name))
+
+    def provenance_value(self, node, scope, line, seen=()):
+        """-> (set_of_kinds, detail)."""
+        if node is None:
+            return (set(), 'no value')
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                return ({PROV_LITERAL}, 'a literal in this file')
+            return (set(), 'a non-str constant')
+        if isinstance(node, ast.Name):
+            return self.provenance_name(node.id, scope, line, seen)
+        if isinstance(node, ast.Attribute):
+            base = node.value
+            if isinstance(base, ast.Name):
+                k, _ = self.resolve_name(base.id, scope, line, seen)
+                if k == 'argparse-namespace':
+                    return ({PROV_ARGV}, '%s.%s (an argv string)'
+                            % (base.id, node.attr))
+            return (set(), ast.dump(node)[:80])
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute):
+                if f.attr == 'TemporaryDirectory':
+                    return ({PROV_PATH}, 'a temporary-directory path')
+                if f.attr in PATH_FUNCS and _is_os_path(f.value):
+                    return ({PROV_PATH}, 'the path os.path.%s() returns'
+                            % f.attr)
+            if is_subprocess_text_stdout_strip(node):
+                return ({PROV_GIT_OUTPUT}, "a git command's own output")
+            if isinstance(f, ast.Name):
+                fs = self.funcs.get(f.id)
+                if fs is not None:
+                    return self.provenance_call(fs, seen)
+            return (set(), ast.dump(node)[:80])
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            if self._is_constant_value(node):
+                return ({PROV_LITERAL}, 'a literal collection')
+            return (set(), ast.dump(node)[:80])
+        return (set(), ast.dump(node)[:90])
+
+    def provenance_call(self, fscope, seen=()):
+        """-> (set_of_kinds, detail).  What the function RETURNS."""
+        kinds = set()
+        details = []
+        for r in self._returns(fscope):
+            ks, d = self.provenance_value(
+                r, fscope, getattr(fscope.node, 'lineno', 0), seen)
+            kinds |= ks
+            details.append(d)
+        if not kinds:
+            return (set(), 'no return value')
+        return (kinds, '; '.join(details))
+
+    def _returns(self, fscope):
+        """The `return` expressions of a function, nested defs excluded."""
+        out = []
+        stack = list(fscope.node.body)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                              ast.Lambda)):
+                continue
+            if isinstance(n, ast.Return) and n.value is not None:
+                out.append(n.value)
+            stack.extend(ast.iter_child_nodes(n))
+        return out
+
+    def provenance_forwarded(self, fscope, pos, seen=()):
+        """-> (set_of_kinds, detail).  A parameter, by its call sites."""
+        name = fscope.node.name
+        sites = self.call_nodes.get(name, [])
+        kinds = set()
+        details = []
+        for call in sites:
+            if pos >= len(call.args):
+                continue
+            cscope = self.call_scope.get(id(call), self.module)
+            ks, d = self.provenance_value(call.args[pos], cscope, call.lineno,
+                                         seen)
+            kinds |= ks
+            details.append(d)
+        if not details:
+            return (set(), 'the parameter %s has no positional call site'
+                    % name)
+        return (kinds, '; '.join(details))
+
 
 def analyze(path):
     """-> (rows, unproven_count).  rows = (lineno, call, argindex, kind, why)."""
@@ -831,3 +988,104 @@ def origin_names(path):
             else:
                 unnamed += 1
     return sorted(names), unnamed
+
+
+def _origin_id_nodes(node, varargs):
+    """-> [(id, node)] for the identifiers an argument expression names.
+
+    The NODE is carried along because the PROVENANCE of an identifier is
+    resolved in the scope and at the line where it is USED, not where it is
+    bound: the same name can be bound to different kinds of value in
+    different scopes.
+    """
+    if isinstance(node, ast.Constant):
+        return []
+    if isinstance(node, ast.Name):
+        if node.id in varargs:
+            return []
+        return [(node.id, node)]
+    if isinstance(node, ast.Attribute):
+        return [(node.attr, node)]
+    if isinstance(node, ast.Starred):
+        return _origin_id_nodes(node.value, varargs)
+    if isinstance(node, ast.BinOp):
+        return (_origin_id_nodes(node.left, varargs)
+                + _origin_id_nodes(node.right, varargs))
+    if isinstance(node, ast.IfExp):
+        return (_origin_id_nodes(node.body, varargs)
+                + _origin_id_nodes(node.orelse, varargs))
+    if isinstance(node, ast.Call):
+        out = []
+        for a in node.args:
+            out += _origin_id_nodes(a, varargs)
+        for kw in node.keywords:
+            out += _origin_id_nodes(kw.value, varargs)
+        return out
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        out = []
+        for e in node.elts:
+            out += _origin_id_nodes(e, varargs)
+        return out
+    if isinstance(node, ast.Subscript):
+        return _origin_id_nodes(node.value, varargs)
+    return []
+
+
+def origin_provenance(path):
+    """-> (kinds_by_name, detail_by_name).
+
+    `kinds_by_name` maps each identifier a NON-LITERAL argument position
+    depends on to the SET of provenance kinds measured for it, and
+    `detail_by_name` says where each kind was seen.  A name with several
+    kinds is a name whose value is not the same thing at every call site
+    (`base_ref` is an argv string in `main()` and a git sha in the
+    self-test) -- and the docstring's enumeration has to say so.
+    """
+    with open(path) as fh:
+        tree = ast.parse(fh.read())
+    az = Analyzer(tree)
+    enclosing = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in ast.walk(node):
+                enclosing[id(sub)] = node
+    kinds = {}
+    detail = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        fname = f.id if isinstance(f, ast.Name) else (
+            f.attr if isinstance(f, ast.Attribute) else None)
+        if fname not in GIT_FAMILY:
+            continue
+        scope = az.call_scope.get(id(node))
+        if scope is None:
+            continue
+        enc = enclosing.get(id(node))
+        varargs = set()
+        if enc is not None:
+            if enc.args.vararg:
+                varargs.add(enc.args.vararg.arg)
+            if enc.args.kwarg:
+                varargs.add(enc.args.kwarg.arg)
+        for a in list(node.args) + [kw.value for kw in node.keywords]:
+            if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                continue                     # a literal in this file
+            if (isinstance(a, ast.Starred) and isinstance(a.value, ast.Name)
+                    and a.value.id in varargs):
+                continue                     # a pure forward
+            for name, idnode in _origin_id_nodes(a, varargs):
+                if isinstance(idnode, ast.Name):
+                    ks, d = az.provenance_name(name, scope, idnode.lineno)
+                else:
+                    ks, d = az.provenance_value(idnode, scope, idnode.lineno)
+                if not ks:
+                    continue
+                kinds.setdefault(name, set()).update(ks)
+                detail.setdefault(name, [])
+                if d not in detail[name]:
+                    detail[name].append(d)
+    return ({n: sorted(k) for n, k in kinds.items()},
+            {n: ' | '.join(ds) for n, ds in detail.items()})
+

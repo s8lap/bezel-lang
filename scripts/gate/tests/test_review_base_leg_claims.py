@@ -1,4 +1,4 @@
-"""Tests for scripts/check_review_base_leg_claims.py (issue #10384).
+"""Tests for scripts/check_review_base_leg_claims.py (issues #10384, #10386).
 
 `scripts/review_base_leg.py`'s `git()` docstring makes claims that no test
 row can check -- a prose change cannot turn a test row red -- so the claims
@@ -17,6 +17,12 @@ What is asserted here:
   * the SCOPE injection of issue #10384's N-3 is reported: with `td` rebound
     to a non-`str`, the checker reports the affected argument positions as
     UNPROVEN instead of passing the file;
+  * the CONJUNCTION residual of issue #10386's N-A is rejected: a clause
+    that joins an instance and a SEPARATE category claim with "and" is two
+    claims, and the category one is caught;
+  * the PROVENANCE residual of issue #10386's N-B is rejected: an
+    enumeration that calls a path an "argv string" is a wrong claim, and a
+    naming check cannot see it;
   * EVERY mutant direction the checker knows is rejected -- a checker that
     would have passed a defect is not a checker.
 
@@ -101,6 +107,77 @@ class SemanticClaimChecker(unittest.TestCase):
         self.assertTrue(any(f.startswith('C6') for f in failures),
                         'the scope injection was not reported by C6: %r'
                         % (failures,))
+
+    def test_the_conjoined_category_claim_is_rejected(self):
+        """Issue #10386's N-A: "and" joins TWO claims.
+
+        "`repo=None` raised TypeError and a `repo` that is not a path raises
+        TypeError" names an instance and then makes a SEPARATE category
+        claim.  The instance governs the first half only.
+        """
+        failures = self.failures_for('N1_conjoined_category_claim')
+        self.assertTrue(failures, 'the conjoined category claim was NOT '
+                                     'rejected')
+        self.assertTrue(any(f.startswith('C3') for f in failures),
+                        'the conjoined category claim was not rejected by '
+                        'C3: %r' % (failures,))
+
+    def test_the_instance_scoped_phrase_of_the_shipped_docstring_is_kept(self):
+        """The GREEN positive case of the trigger check.
+
+        The shipped docstring's only over-stated phrase is governed by a
+        concrete measured call, so the conjunction rule must leave it
+        alone: a rule that rejected the shipped prose would be a false
+        alarm, not a check.
+        """
+        mod, repo_rows, _arg_rows = self.probe.measure(TARGET)
+        flat = ' '.join((mod.git.__doc__ or '').split())
+        nonpath = [r['label'] for r in repo_rows
+                   if r['kind'] == 'returned'
+                   and r.get('valtype') not in self.checker.PATH_TYPES]
+        failure, _detail = self.checker.check_c3(flat, nonpath)
+        self.assertIsNone(failure,
+                          'the shipped instance-scoped phrase was rejected: '
+                          '%r' % (failure,))
+
+    def test_the_wrong_origin_kind_is_rejected(self):
+        """Issue #10386's N-B: the wording, against the PROVENANCE.
+
+        `repo` is bound to a PATH (`repo = os.path.abspath(args.repo)`), so
+        an enumeration that calls it an "argv string" is a wrong claim --
+        and the naming check (C7) cannot see it.
+        """
+        failures = self.failures_for('N2_wrong_origin_kind')
+        self.assertTrue(failures, 'the wrong origin kind was NOT rejected')
+        self.assertTrue(any(f.startswith('C8') for f in failures),
+                        'the wrong origin kind was not rejected by C8: %r'
+                        % (failures,))
+
+    def test_the_shipped_enumeration_matches_the_measured_provenance(self):
+        """The GREEN positive case of the provenance check.
+
+        Every origin the shipped enumeration gives a kind to must be given
+        the kind the measurement finds for it -- `repo` a path, `base_ref`
+        an argv string or a git sha, `SCAN_ROOTS` a module constant.
+        """
+        provenance, _detail = self.probe.origin_provenance(TARGET)
+        names, _unnamed = self.probe.origin_names(TARGET)
+        self.assertEqual(sorted(provenance), names)
+        flat = ' '.join((self.probe.load(TARGET).git.__doc__ or '').split())
+        assigns = self.checker.enumeration_assignments(flat, set(names))
+        self.assertTrue(assigns, 'the shipped enumeration assigns no kind')
+        seen = set()
+        for phrase, ids in assigns:
+            kinds = self.checker.assigned_kinds(phrase)
+            for n in ids:
+                seen.add(n)
+                self.assertTrue(set(provenance[n]) <= kinds,
+                                'the shipped enumeration calls `%s` %r, but '
+                                'the measurement shows %r'
+                                % (n, phrase, provenance[n]))
+        self.assertEqual(seen, set(names),
+                         'the shipped enumeration assigns no kind to %r'
+                         % (sorted(set(names) - seen),))
 
     def test_every_mutant_direction_is_rejected(self):
         p = run_checker('--mutants', TARGET)
