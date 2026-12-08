@@ -12349,7 +12349,17 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
     // parameters bind POSITIONALLY to the head's arguments below, not by
     // NAME from the block's binding (`extension Pair<V, K>` binds the block's
     // `V` to the receiver's FIRST argument, which is Pair's `K`).
-    const sema::TypeRef* targetTy = ctx_.exprType(*ma.target);
+    //
+    // fix #10233 / #10211 / #10242 (§26.4, §12, §14.1, v0.361): a read through
+    // a `this`- or `base`-rooted CHAIN in a generic extension body has its
+    // receiver typed by `extensionReceiverChain` — each step re-derived from
+    // the member's declared type with the member's OWNER bound to the
+    // receiver's arguments — not by sema's type, which spells the owner's own
+    // parameter names (`Pair<V, K>` for `this.p`) and so resolves, by NAME,
+    // through the block's binding to the wrong instantiation.
+    BEZEL_EXTENSION_RECEIVER_CHAIN(extensionReceiverChain);
+    const sema::TypeRef* targetTy = extensionReceiverChain(ma.target.get());
+    if (!targetTy) targetTy = ctx_.exprType(*ma.target);
     if (!targetTy)
         targetTy = extensionHeadThisType(
             ma.target.get(), thisReceiverOwner().direct,

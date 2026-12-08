@@ -235,3 +235,72 @@ BEZEL_TEST(generic_extension_block_binding_r45,
         "end C;\n";
     didNotCrash(runAot(source), 0, "fixed\nfixed\n7\n7\nfixed\nfixed/7/7\nfixed\nfixed\n");
 }
+
+// #10233: a NESTED property read `this.p.Bv` and the nested field / property 
+// reads in one hole, in a PERMUTED block. RED on the base: printed `hello` / 
+// `hello/0/hello/0`, then a pointer fragment and an IR-verifier failure under 
+// the #10198 mechanism.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           permuted_block_nested_property_read_spec_26_4) {
+    const std::string source =
+        "module M;\n"
+        "class Pair<K, V>\n"
+        "  public a: K;\n"
+        "  public b: V;\n"
+        "  public constructor(x: K, y: V) a := x; b := y; end;\n"
+        "  public property Bv: V => this.b;\n"
+        "  public property Av: K => this.a;\n"
+        "end Pair;\n"
+        "class Holder<K, V>\n"
+        "  public p: Pair<V, K>;\n"
+        "  public constructor(x: Pair<V, K>) p := x; end;\n"
+        "end Holder;\n"
+        "extension Holder<V, K>\n"
+        "  public method F(): string => $\"{this.p.Bv}\";\n"
+        "  public method F2(): string => $\"{this.p.Bv}/{this.p.Av}/{this.p.b}/{this.p.a}\";\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var p := new Pair<string, int>(\"hello\", 4);\n"
+        "    using var h := new Holder<int, string>(p);\n"
+        "    Console.WriteLine(h.F());\n"
+        "    Console.WriteLine(h.F2());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "4\n4/hello/4/hello\n");
+}
+
+// #10233 (a chain through a PROPERTY of the extended class and through a 
+// second field of a differently-argumented instantiation). RED on the base.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           permuted_block_nested_chain_through_property_and_sibling_fields_spec_26_4) {
+    const std::string source =
+        "module M;\n"
+        "class Pair<K, V>\n"
+        "  public a: K;\n"
+        "  public b: V;\n"
+        "  public constructor(x: K, y: V) a := x; b := y; end;\n"
+        "  public property Bv: V => this.b;\n"
+        "  public property Av: K => this.a;\n"
+        "end Pair;\n"
+        "class Holder<K, V>\n"
+        "  public p: Pair<V, K>;\n"
+        "  public q: Pair<K, K>;\n"
+        "  public constructor(x: Pair<V, K>, y: Pair<K, K>) p := x; q := y; end;\n"
+        "  public property PP: Pair<V, K> => this.p;\n"
+        "end Holder;\n"
+        "extension Holder<V, K>\n"
+        "  public method F(): string => $\"{this.p.Bv}/{this.p.Av}/{this.q.Bv}/{this.q.a}/{this.PP.Bv}/{this.PP.a}\";\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var p := new Pair<string, int>(\"hello\", 4);\n"
+        "    using var q := new Pair<int, int>(7, 8);\n"
+        "    using var h := new Holder<int, string>(p, q);\n"
+        "    Console.WriteLine(h.F());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "4/hello/8/7/4/hello\n");
+}
