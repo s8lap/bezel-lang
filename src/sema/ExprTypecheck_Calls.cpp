@@ -7905,6 +7905,39 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     const TypeRef* at = argTypeRows[0][i];
                     const TypeRef* pt = paramTypes[0][i];
                     if (!at || !pt) continue;
+                    // fix #8702 (§22.4 / §14.5 phase 1, v0.361): an inline
+                    // `out var` argument has NO type of its own — §22.4
+                    // infers it FROM the method's `out` parameter
+                    // declaration, and §14.5 phase 1 therefore skips it as a
+                    // binding source (the established skip in this file's
+                    // phase-1 loop). The row's argument type is accordingly
+                    // the PLACEHOLDER the callee's own formal resolved to
+                    // (the bare `T`), not a type the caller supplied, so
+                    // comparing it with the substituted formal (`Box`) and
+                    // finding the two unrelated proves NOTHING about
+                    // applicability. MEASURED: a generic method whose `out`
+                    // parameter is a bare type parameter was rejected here
+                    // ("no overload of `TryFirst` is applicable to these
+                    // arguments; no type argument binds this argument to the
+                    // candidate's parameter, and the two are unrelated")
+                    // while ANOTHER argument bound that type parameter
+                    // perfectly well (`xs: Array<T>` <- `Array<Box>`), i.e.
+                    // the rejection was read off the placeholder alone.
+                    // The pair is skipped, exactly as the phase-1 binding
+                    // loop and the ref/out exactness check skip it.
+                    {
+                        const int ai = i < argIdxRows[0].size()
+                                           ? argIdxRows[0][i]
+                                           : -1;
+                        if (ai >= 0 &&
+                            static_cast<std::size_t>(ai) < ce.args.size()) {
+                            const std::string_view amod =
+                                ce.args[static_cast<std::size_t>(ai)].modifier;
+                            if (amod == "out var" || amod == "out using var" ||
+                                amod == "out owned var")
+                                continue;
+                        }
+                    }
                     if (!userClassHead(pt) || at->nullable || pt->nullable)
                         continue;
                     // A declared `in`/`out` type parameter makes the pair
