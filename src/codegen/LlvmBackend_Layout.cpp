@@ -3298,6 +3298,123 @@ Emitter::ThisReceiverOwner Emitter::thisReceiverOwner() {
 }
 
 
+// fix #10243 / #10435 (§26.4 *Type-parameter binding*, v0.361): the static
+// type of `this` / `base` inside the body of a member of a GENERIC extension
+// block — the block's HEAD (`extensionHeadType`) with the block's parameters
+// replaced through the active SEMA binding. Null outside such a body.
+//
+// WHICH ENTRIES OF THE BINDING ARE USED (fix #10435). The binding an inlined
+// extension body runs under is installed by its CALL site from sema's
+// per-call block binding, and that binding is written in the CALLER's
+// vocabulary: `this.F()` from `extension Box<U> { G(): U => this.F() }` binds
+// F's block parameter `T` to `U`. The LLVM side of the same install composes
+// through the caller's substitution (`lowerTypeRef(U)` under `U → string` is
+// `ptr`), the SEMA side does not, so inside F the sema map reads `T → U` while
+// `U` is bound nowhere any more. Substituting the head through such an entry
+// produced `Box<U>`, which the field-address site then lowered by looking `U`
+// up in the LLVM map, found nothing, and laid `this.v` out at the `i32`
+// placeholder: `hello` read back as 0 or a pointer fragment. An entry whose
+// value still names an OPEN type parameter therefore says nothing the
+// substitution can use; it is left out, so the head keeps the block's OWN
+// name at that position (`Box<T>`), which every consumer lowers through the
+// LLVM map — keyed by the block's names and composed — exactly as the receiver
+// was typed before #10233. A value that is closed is the receiver's real
+// argument and is used.
+const sema::TypeRef* Emitter::extensionReceiverHead() {
+    const sema::TypeRef* head = extensionHeadType(
+        thisReceiverOwner().direct,
+        !thisReceiverFrames_.empty() &&
+            thisReceiverFrames_.back().fn == currentFn_,
+        currentSpecMethodSymbol_, !genericSubstSemaTy_.empty(), ctx_);
+    if (!head) return nullptr;
+    // Does `t` name a type parameter no binding has closed? Recurses exactly
+    // where `substituteTypeRefLocal` does (constructed arguments, an inline
+    // array's element), so it answers for every position a substitution
+    // through `t` could reach.
+    std::function<bool(const sema::TypeRef*)> mentionsOpenParam =
+        [&](const sema::TypeRef* t) -> bool {
+        if (!t) return false;
+        if (t->kind == sema::TypeRef::Kind::Named) {
+            if (isBareTypeParamRef(t)) return true;
+            for (const sema::TypeRef* a : t->genericArgs)
+                if (mentionsOpenParam(a)) return true;
+            return false;
+        }
+        if (t->kind == sema::TypeRef::Kind::InlineArray)
+            return mentionsOpenParam(t->arrayElement);
+        return false;
+    };
+    std::unordered_map<std::string_view, const sema::TypeRef*> closed;
+    for (const auto& [name, ty] : genericSubstSemaTy_)
+        if (ty && !mentionsOpenParam(ty)) closed[name] = ty;
+    return substituteTypeRefLocal(head, closed);
+}
+
+
+// fix #10243 / #10233 / #10211 / #10242 (§26.4 *Type-parameter binding*, §12,
+// §14.1, v0.361): the static type of a member-access chain rooted at `this` or
+// `base` inside a GENERIC extension body, as a concrete type: the head
+// (`extensionReceiverHead`), then every later step re-derived from the
+// member's DECLARED type with the member's OWNER bound to the receiver's
+// arguments.
+//
+// WHY. The extension body keeps ONE name-keyed substitution — the BLOCK's
+// (`T`, `U` of `extension Pair<Box<T>, U>`). A member's declared type is
+// written in its OWNER's vocabulary (`K`, `V` of `class Pair<K, V>`), and the
+// two vocabularies collide under a permuted head (`extension Pair<V, K>`) and
+// are unrelated under a nested one, so reading the owner's parameters out of
+// the block's map by NAME gives the wrong instantiation. Sema's own type for
+// `this.p` is the declared type in the owner's names, so it cannot be used
+// either. The owner's parameters bind to the receiver's ARGUMENTS:
+//   - the owner IS the receiver's class: POSITIONALLY (§26.4);
+//   - the owner is an ANCESTOR of the receiver's class (an inherited member):
+//     through the inheritance clauses' base type arguments (§12, §14.1), never
+//     by position (`class D<A>: Base<string, A>`, `class Der<A, B>: Base<B, A>`).
+//
+// A step that is a FIELD or a PROPERTY (the two members that carry a declared
+// type and no per-call inference) is stepped through; its declared type is
+// read with `sema::storageComponentType`, the both-sources accessor (a §9.1
+// positional field's parameter, a body field or property, or an IMPORTED
+// member's carried type — an imported member has no AST declaration). A method
+// call, an indexer, or anything else ends the walk with null, and the caller
+// keeps the type sema gave it.
+const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
+    if (!e || !extensionChainRootedAtThis(e)) return nullptr;
+    if (dynamic_cast<const ast::IdentifierExpr*>(e))
+        return extensionReceiverHead();
+    const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
+    if (!ma) return nullptr;
+    const sema::TypeRef* recvTy = extensionReceiverChainType(ma->target.get());
+    if (!recvTy) return nullptr;
+    const sema::Symbol* sym = ctx_.exprSymbol(*ma);
+    const auto* member = dynamic_cast<const sema::MemberSymbol*>(sym);
+    if (!member || !member->parent ||
+        (!dynamic_cast<const sema::FieldSymbol*>(sym) &&
+         !dynamic_cast<const sema::PropertySymbol*>(sym)))
+        return nullptr;
+    const sema::TypeRef* declTy = sema::storageComponentType(sym, ctx_);
+    if (!declTy) return nullptr;
+    const std::vector<std::string_view> gpNames =
+        sema::genericParamNames(member->parent);
+    if (gpNames.empty()) return declTy;
+    if (recvTy->kind != sema::TypeRef::Kind::Named || !recvTy->declaration)
+        return nullptr;
+    std::unordered_map<std::string_view, const sema::TypeRef*> binding;
+    if (recvTy->declaration != member->parent) {
+        std::unordered_map<std::string_view, llvm::Type*> ll;
+        if (!computeAncestorGenericSubst(recvTy, member->parent, ll, binding))
+            return nullptr;
+    } else {
+        if (gpNames.size() != recvTy->genericArgs.size()) return nullptr;
+        for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
+            if (!recvTy->genericArgs[gi]) return nullptr;
+            binding[gpNames[gi]] = recvTy->genericArgs[gi];
+        }
+    }
+    return substituteTypeRefLocal(declTy, binding);
+}
+
+
 // §9 / §9.1 (#1759): recover the record TypeSymbol of the instance method
 // currently being emitted, or null when the receiver is not a record / choice
 // (class / enum / extension), the method is static, or none is in flight.
@@ -12352,13 +12469,12 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
     //
     // fix #10233 / #10211 / #10242 (§26.4, §12, §14.1, v0.361): a read through
     // a `this`- or `base`-rooted CHAIN in a generic extension body has its
-    // receiver typed by `extensionReceiverChain` — each step re-derived from
+    // receiver typed by `extensionReceiverChainType` — each step re-derived from
     // the member's declared type with the member's OWNER bound to the
     // receiver's arguments — not by sema's type, which spells the owner's own
     // parameter names (`Pair<V, K>` for `this.p`) and so resolves, by NAME,
     // through the block's binding to the wrong instantiation.
-    BEZEL_EXTENSION_RECEIVER_CHAIN(extensionReceiverChain);
-    const sema::TypeRef* targetTy = extensionReceiverChain(ma.target.get());
+    const sema::TypeRef* targetTy = extensionReceiverChainType(ma.target.get());
     if (!targetTy) targetTy = ctx_.exprType(*ma.target);
     if (!targetTy)
         targetTy = extensionHeadThisType(

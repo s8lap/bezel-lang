@@ -2102,14 +2102,22 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         dynamic_cast<const sema::PropertySymbol*>(holeSym);
                     if (ma->target && holeTy && holeMember &&
                         extensionChainRootedAtThis(ma->target.get())) {
-                        const sema::TypeRef* head = extensionHeadType(
-                            thisReceiverOwner().direct,
-                            !thisReceiverFrames_.empty() &&
-                                thisReceiverFrames_.back().fn == currentFn_,
-                            currentSpecMethodSymbol_,
-                            !genericSubstSemaTy_.empty(), ctx_);
-                        if (head && head->kind == sema::TypeRef::Kind::Named &&
-                            head->declaration) {
+                        // The member read's own type, by the SAME walk
+                        // `fieldAddr` and the getter inline type its receiver
+                        // with (`extensionReceiverChainType`), so the hole's
+                        // type and the loaded value agree by construction.
+                        // Where that walk cannot prove a step, sema's type is
+                        // re-bound through the head's arguments instead: one
+                        // substitution of the head class's parameters, read
+                        // from the SAME resolved head (`extensionReceiverHead`).
+                        if (const sema::TypeRef* chainTy =
+                                extensionReceiverChainType(ma)) {
+                            holeTy = chainTy;
+                        } else if (const sema::TypeRef* head =
+                                       extensionReceiverHead();
+                                   head &&
+                                   head->kind == sema::TypeRef::Kind::Named &&
+                                   head->declaration) {
                             const std::vector<std::string_view> gpNames =
                                 sema::genericParamNames(head->declaration);
                             if (!gpNames.empty() &&
@@ -2120,13 +2128,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 for (std::size_t gi = 0; gi < gpNames.size();
                                      ++gi)
                                     positional[gpNames[gi]] =
-                                        substituteTypeRefLocal(
-                                            head->genericArgs[gi],
-                                            genericSubstSemaTy_);
+                                        head->genericArgs[gi];
                                 const sema::TypeRef* positionalTy =
                                     substituteTypeRefLocal(holeTy, positional);
-                                if (positionalTy && positionalTy != holeTy)
-                                    holeTy = positionalTy;
+                                if (positionalTy) holeTy = positionalTy;
                             }
                         }
                     }
@@ -11892,22 +11897,21 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // ancestor) that declares the property, so its type parameters
             // bind to the RECEIVER's arguments — and inside a generic
             // extension body the receiver (`this`, `base`, or a chain
-            // `this.p`) is typed by `extensionReceiverChain`, which binds each
+            // `this.p`) is typed by `extensionReceiverChainType`, which binds each
             // step's owner POSITIONALLY / through the inheritance clause. The
             // extension body's ambient map is the BLOCK's, whose names collide
             // with the class's under a permuted head and are unrelated under a
             // nested one, so reading the class's parameters out of it by NAME
             // loaded the field at the wrong width.
-            BEZEL_EXTENSION_RECEIVER_CHAIN(extensionReceiverChain);
             if (auto* sym = ctx_.exprSymbol(*ma)) {
                 if (auto* ps = dynamic_cast<sema::PropertySymbol*>(sym)) {
                     if (ps->parent) {
                         const sema::TypeRef* recvTy =
-                            extensionReceiverChain(ma->target.get());
+                            extensionReceiverChainType(ma->target.get());
                         if (!recvTy) recvTy = ctx_.exprType(*ma->target);
                         // fix #10243 / #10242 (§26.4, §12, §14.1, v0.361): the ERASED template
                         // body of a generic extension block has no active
-                        // binding, so `extensionReceiverChain` answers null,
+                        // binding, so `extensionReceiverChainType` answers null,
                         // and sema types `this` / `base` with nothing. A
                         // property INHERITED from the head class's generic base
                         // (`extension D<T>` over `class D<A>: Base<string, A>`,

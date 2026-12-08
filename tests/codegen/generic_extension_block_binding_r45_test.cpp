@@ -10,12 +10,15 @@
 // chain `this.p` resolved by NAME through the block's map picked the wrong
 // instantiation under a permuted head, an unrelated one under a nested head,
 // and none under a partly concrete generic base. The fix types a
-// `this` / `base`-rooted chain by `extensionChainType`
-// (src/codegen/LlvmBackend_ExtHeadThis.hpp): each step's owner is bound
+// `this` / `base`-rooted chain by `Emitter::extensionReceiverChainType`
+// (src/codegen/LlvmBackend_Layout.cpp): each step's owner is bound
 // positionally, or through the inheritance clause for an inherited member.
 //
 // FAIL-WITHOUT / PASS-WITH: every row is RED on the base (r30-c1) and GREEN
-// with the fix; each row's comment names the base's symptom.
+// with the fix; each row's comment names the base's symptom. The #10435 rows
+// at the end are the exception: they pin a REGRESSION the first version of
+// the fix introduced (GREEN on r30-c1, RED on that version, GREEN after the
+// fix-forward).
 
 #include <iostream>
 #include <string>
@@ -367,4 +370,100 @@ BEZEL_TEST(generic_extension_block_binding_r45,
         "  end Main;\n"
         "end C;\n";
     didNotCrash(runAot(source), 0, "hello/hello/4/4\nhello/hello\nhello\n");
+}
+
+// #10435 (§26.4, §26.1, v0.361): an extension method calling ANOTHER extension
+// method of the same class from a block whose parameters are NAMED
+// differently (`extension Box<T>` / `extension Box<U>`). Each block's head
+// parameters are its own names; the callee's `this.v` must read the
+// receiver's instantiation. RED on the first version of the chain walker
+// (cb7a26e01): `b.G()` printed 0 — the callee's head was substituted through
+// the caller's still-open `U` and laid `this.v` out at the `i32` placeholder.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           ext_calls_other_block_renamed_param_field_10435_spec_26_4) {
+    const std::string source =
+        "module M;\n"
+        "class Box<T>\n"
+        "  public v: T;\n"
+        "  public constructor(x: T) v := x; end;\n"
+        "end Box;\n"
+        "extension Box<T>\n"
+        "  public method F(): T => this.v;\n"
+        "end;\n"
+        "extension Box<U>\n"
+        "  public method G(): U => this.F();\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var b := new Box<string>(\"hello\");\n"
+        "    Console.WriteLine(b.F());\n"
+        "    Console.WriteLine(b.G());\n"
+        "    using var c := new Box<int>(5);\n"
+        "    Console.WriteLine(c.G());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "hello\nhello\n5\n");
+}
+
+// #10435: the same call shape through a PROPERTY getter and a §18.5 hole in
+// the callee. RED on cb7a26e01: printed `0` / `0` for the `string` receiver.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           ext_calls_other_block_property_and_hole_10435_spec_26_4) {
+    const std::string source =
+        "module M;\n"
+        "class Box<T>\n"
+        "  public v: T;\n"
+        "  public constructor(x: T) v := x; end;\n"
+        "  public property Pv: T => this.v;\n"
+        "end Box;\n"
+        "extension Box<T>\n"
+        "  public method F(): T => this.Pv;\n"
+        "  public method F2(): string => $\"{this.v}\";\n"
+        "end;\n"
+        "extension Box<U>\n"
+        "  public method G(): U => this.F();\n"
+        "  public method G2(): string => this.F2();\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var b := new Box<string>(\"hello\");\n"
+        "    Console.WriteLine(b.G());\n"
+        "    Console.WriteLine(b.G2());\n"
+        "    using var c := new Box<int>(5);\n"
+        "    Console.WriteLine(c.G());\n"
+        "    Console.WriteLine(c.G2());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "hello\nhello\n5\n5\n");
+}
+
+// #10435: the callee's block is PERMUTED (`extension Pair<V, K>`) and the
+// caller's block names the parameters `A`, `B`. RED on cb7a26e01: `p.T()`
+// printed a pointer fragment instead of `hello`.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           ext_calls_other_block_permuted_callee_10435_spec_26_4) {
+    const std::string source =
+        "module M;\n"
+        "class Pair<K, V>\n"
+        "  public a: K;\n"
+        "  public b: V;\n"
+        "  public constructor(x: K, y: V) a := x; b := y; end;\n"
+        "end Pair;\n"
+        "extension Pair<V, K>\n"
+        "  public method F(): K => this.b;\n"
+        "end;\n"
+        "extension Pair<A, B>\n"
+        "  public method T(): B => this.F();\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var p := new Pair<int, string>(4, \"hello\");\n"
+        "    Console.WriteLine(p.F());\n"
+        "    Console.WriteLine(p.T());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "hello\nhello\n");
 }

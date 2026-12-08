@@ -11055,6 +11055,18 @@ private:
     // substitution (`genericSubstSemaTy_`); vacuously true for a non-generic
     // type.
     bool receiverSubstIsLive(const sema::TypeSymbol* ts) const;
+    // fix #10243 / #10233 / #10435 (§26.4 *Type-parameter binding*, §12,
+    // §14.1, v0.361): inside the body of a member of a GENERIC extension
+    // block, the static type of `this` / `base` — the block's HEAD resolved
+    // through the block's binding — and of a field / property chain rooted
+    // at it, each step re-derived from the member's declared type with the
+    // member's OWNER bound to the receiver's arguments. Null outside such a
+    // body, for a chain not rooted at `this` / `base`, or when a step cannot
+    // be proved; the caller then keeps sema's type. The ONE reading the
+    // field address, the property-getter inline and the §18.5 hole share.
+    // Definitions and rationale: LlvmBackend_Layout.cpp.
+    const sema::TypeRef* extensionReceiverHead();
+    const sema::TypeRef* extensionReceiverChainType(const ast::Expr* e);
     // fix #6721 (§9.4, v0.340): the receiver type a lambda's `this` capture
     // COPIES — a record, or a choice that is not owning-classified (§35.4),
     // read per instantiation under the active substitution (§3.6 rule 2).
