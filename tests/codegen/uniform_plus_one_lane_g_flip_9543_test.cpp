@@ -497,6 +497,33 @@ BEZEL_TEST(codegen_uniform_plus_one_lane_g_flip_9543,
     BEZEL_EXPECT_EQ(runOut(k_flip_9135_lambda_index_argument_is_released_when_the_indexer_throws), "200\n");
 }
 
+// #9144: a closure local passed BY VALUE to a method that ASSIGNS to its parameter (`p := lambda() => 99`): the callee discharges its own +1 and the caller's local must keep and finally release its closure (§28.9, §28.3.8 function-typed holders). The issue's repro with the WHOLE Main body looped 200x (the one-shot repro leaks nondeterministically under LSan; review rev-c02-9543-tests2 F2). The prototype (r43-proto-9543) turns it clean under the step-1 flip. RED on base: LeakSanitizer (200 allocations over 200 iterations).
+static const char* k_flip_9144_closure_local_passed_by_value_to_method_that_assigns_to_its_parameter_is_released = R"BZL(
+module M;
+import System;
+public class Program
+  public static method Reassign(p: () -> int): int
+    p := lambda() => 99;      // the callee DISCHARGES its own +1 (release-old)
+    return 0;
+  end Reassign;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      var h: () -> int := lambda() => 1;
+      Program.Reassign(h);      // the CALLER's local: its +1 is never released
+      t := t + h();             // must still read the caller's closure
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_g_flip_9543,
+           flip_9144_closure_local_passed_by_value_to_method_that_assigns_to_its_parameter_is_released_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_flip_9144_closure_local_passed_by_value_to_method_that_assigns_to_its_parameter_is_released), "200\n");
+}
+
 // #9326: a closure over a `scoped` formal, added to a `using var` EventSource local of the same method (§28.14, §28.9, §27.5). Literal repro of #9326, the prototype (r43-proto-9543) turns it clean under the step-1 flip. RED on base: heap-use-after-free.
 static const char* k_flip_9326_closure_over_scoped_formal_added_to_using_event_source_is_not_read_after_free = R"BZL(
 module P;
