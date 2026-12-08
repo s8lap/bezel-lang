@@ -10624,6 +10624,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
     // per-iteration cell holds +1 and is counted by every environment; the
     // frame's reference dies with the iteration (protoAdoptFnCell).
     bool forVarFnCell = false;
+    llvm::AllocaInst* forVarFnHolder = nullptr;
     // fix #6953 (§27.5 / §21.4 / §29.3, v0.359): this pre-boxing used to be
     // gated on `!smStateStruct_`, so in an iterator (or async) state-machine
     // body the for-var was boxed lazily by lowerLambda instead — a fresh cell
@@ -10703,8 +10704,10 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                 // closure has been released. An ESCAPING capture is NOT in
                 // cellFreeEligible_, so its cell is never freed here (it outlives
                 // the loop — keeps leaking, the safe direction).
-                if (fnVar && nb != slot)
+                if (fnVar && nb != slot) {
                     forVarFnCell = true;
+                    forVarFnHolder = nb;
+                }
                 else if (currentFn_ == cellFreeEligibleFn_ &&
                     cellFreeEligible_.count(static_cast<const void*>(&fs)))
                     forVarFreshCell = nb;
@@ -10892,6 +10895,21 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
         const void* key = static_cast<const void*>(&fs);
         disposeStack_.emplace_back();
         cellOwnerScope_[key] = {currentFn_, disposeStack_.size() - 1};
+        // fix #10439 (§27.5 / §28.9, v0.361): a function-typed loop
+        // variable's cell was boxed above, at the body's entry, and took its
+        // own reference to the element there, so it is the frame's to give
+        // back on EVERY exit of the iteration. Registering the frame's
+        // release only at the capture site (protoAdoptFnCell, from
+        // lowerLambda) left it out of every exit lowered BEFORE that site: a
+        // `continue`, `break` or `return` ahead of the capture leaked the
+        // cell and the element reference it holds, once per such iteration.
+        // Adopt it here, before the body; the capture site's own call then
+        // finds the holder already adopted and does nothing more.
+        if (forVarFnHolder) {
+            markCellHolderBorn(forVarFnHolder);
+            protoAdoptFnCell(key, forVarFnHolder, forVarFnHolder,
+                             disposeStack_.size() - 1);
+        }
         terminated = lowerScopedBlock(fs.body);
         if (!terminated) emitDisposals(disposeStack_.back());
         disposeStack_.pop_back();

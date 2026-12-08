@@ -3268,6 +3268,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             ce.freeCellInEnvdtor = false;
             ce.retainCellInEnv = true;
             ce.protoFnCell = true;
+            // fix #10439: see the twin at the local-capture site below.
+            markCellHolderBorn(newSlot);
             protoAdoptFnCell(static_cast<const void*>(sym), newSlot,
                              ce.envValue);
         }
@@ -5569,6 +5571,17 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             ce.freeCellInEnvdtor = false;
             ce.retainCellInEnv = true;
             ce.protoFnCell = true;
+            // fix #10439 (§27.5 / §28.9, v0.361): this cell is now counted
+            // (`retainCellInEnv`) and the frame drops its reference through
+            // `bz_cell_release_closure` on every path, so it needs #9569's
+            // `bz_cell_born` after each calloc exactly as the `cellRelease`
+            // route above does. A `for` variable's per-iteration cell is
+            // boxed at the body's entry; when the capture sits on one arm of
+            // a conditional, an iteration that skips it holds a cell no env
+            // retained, and if calloc recycled the address of the previous
+            // iteration's dead (tombstoned) cell, the frame's single release
+            // read the tombstone as an over-release and aborted.
+            markCellHolderBorn(newSlot);
             protoAdoptFnCell(
                 static_cast<const void*>(decl), newSlot, ce.envValue,
                 fnCellOwnerScopeIdx(static_cast<const void*>(decl)));
