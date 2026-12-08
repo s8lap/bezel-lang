@@ -8,7 +8,7 @@
 //! cites: 14.2, 14.1
 //! expect: run
 //! stdout: 0
-//! issue: 10079
+//! issue: 8754
 //! notes: Harvested from the rev-m14 review (corpus-candidates, c01).
 //!   Hand-close pin for #8754. The fixture avoids a stored fresh
 //!   temporary: the interface member takes a parameter instead of
