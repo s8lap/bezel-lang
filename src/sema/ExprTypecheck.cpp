@@ -7118,6 +7118,34 @@ bool ExprTC::mentionsUnsubstitutedTypeParam(const TypeRef* t) const {
     return refOutParamTypeMentionsTypeParam(t, tpNames);
 }
 
+// fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361) — see the declaration
+// comment in ExprTypecheck_impl.hpp. The #5469 FORWARD direction as ONE
+// predicate: a CONCRETE class/record SOURCE at a BARE type-parameter
+// TARGET.
+//
+// `checkAssignable`'s #5469 arm decides this rule and owns its wording;
+// this predicate is that arm's own trigger set, factored out so the three
+// initializer sites whose §14.1 deferral (#2926) skips the whole
+// `checkAssignable` call — the class field initializer, the auto-property
+// initializer and the optional-parameter default (§22.5) — reach the SAME
+// decision instead of re-deriving it.
+bool ExprTC::sourceIsConcreteClassRecordIntoBareTypeParam(
+    const TypeRef* from, const TypeRef* to) const {
+    if (!from || !to) return false;
+    // The TARGET: a bare type parameter of the enclosing scope (§14.1) —
+    // a Named ref with no owning declaration and no generic arguments,
+    // never an alias-qualified built-in (§2.2, #5241).
+    if (to->kind != TypeRef::Kind::Named || to->declaration ||
+        !to->genericArgs.empty() || to->isAliasQualifiedBuiltin())
+        return false;
+    if (!currentScopeGenericParamNames().count(to->headName())) return false;
+    // The SOURCE: a concrete class or a concrete record — a Named ref WITH
+    // a declaration whose declaration is one of those two kinds.
+    if (from->kind != TypeRef::Kind::Named || !from->declaration) return false;
+    return from->declaration->kind == ast::TypeDeclKind::Class ||
+           from->declaration->kind == ast::TypeDeclKind::Record;
+}
+
 // §14.1 / §12.9 (#4199) — see the header comment. The enclosing type's own
 // generic params, the enclosing method's own, and (§26.4/#3083) an enclosing
 // extension's target-type parameter names.
@@ -13410,8 +13438,17 @@ void ExprTC::checkAssignable(
         bool toIsCalleeFreeParam =
             freeTypeParamNames && !toTpHead.empty() &&
             freeTypeParamNames->count(toTpHead);
-        if (!toTpHead.empty() && !toIsCalleeFreeParam &&
-            currentScopeGenericParamNames().count(toTpHead)) {
+        // fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361): the arm's trigger
+        // set is now the SHARED predicate
+        // `sourceIsConcreteClassRecordIntoBareTypeParam` — the #5469 forward
+        // direction, factored out so the three initializer sites whose §14.1
+        // deferral (#2926) skips this arm (the class field initializer, the
+        // auto-property initializer and the optional-parameter default,
+        // §22.5) can ask the SAME question instead of re-deriving it. The
+        // callee-free exclusion stays here, where the caller's inference
+        // slots are known.
+        if (!toIsCalleeFreeParam &&
+            sourceIsConcreteClassRecordIntoBareTypeParam(from, to)) {
             // A concrete class or record: it HAS a declaration.
             //
             // fix #7997 / #7992 (§5.1, §8.1, v0.350): the exemption this
@@ -13439,24 +13476,17 @@ void ExprTC::checkAssignable(
             // `Kind::Primitive` Object ref and so never reaches here at
             // all), never by its SPELLING. Any ref that HAS a declaration
             // is subject to the rule, whatever it is called.
-            bool fromIsConcreteClassRecord =
-                from->kind == TypeRef::Kind::Named &&
-                from->declaration &&
-                (from->declaration->kind == ast::TypeDeclKind::Class ||
-                 from->declaration->kind == ast::TypeDeclKind::Record);
-            if (fromIsConcreteClassRecord) {
-                std::string fromName(from->headName());
-                reportNotConvertible(
-                    std::string("the type `") + fromName +
-                    "` is not implicitly convertible to the type parameter `" +
-                    std::string(toTpHead) +
-                    "` — §5.1 lists no conversion from a concrete class or "
-                    "record to a bare type parameter; constrain `" +
-                    std::string(toTpHead) +
-                    "` to the class or an interface it implements, "
-                    "or construct the target type directly");
-                return;
-            }
+            std::string fromName(from->headName());
+            reportNotConvertible(
+                std::string("the type `") + fromName +
+                "` is not implicitly convertible to the type parameter `" +
+                std::string(toTpHead) +
+                "` — §5.1 lists no conversion from a concrete class or "
+                "record to a bare type parameter; constrain `" +
+                std::string(toTpHead) +
+                "` to the class or an interface it implements, "
+                "or construct the target type directly");
+            return;
         }
     }
     // fix #8808 (§5.1, §14.2 *Type-parameter bounds*, §3.6 rule 2, v0.361): a
@@ -28766,6 +28796,61 @@ void ExprTC::runMethodBody(
                         params[i].defaultValue.get());
             }
         }
+        // fix #10453 (§5.1, §3.6 rule 2, §14.2, §22.5, v0.361): the
+        // optional-parameter default is the THIRD initializer site whose §14.1
+        // deferral (#2926) skipped checkAssignable's #5469 arm — the
+        // FORWARD direction, a CONCRETE class/record SOURCE into a BARE
+        // type-parameter TARGET.
+        //
+        // THE RULE. §22.5 "Permitted default-value expressions" requires the
+        // default-value expression to be "type-compatible with the
+        // parameter's declared type", and the §5.1 conversion rule is what
+        // decides that compatibility — the same `checkAssignable` every other
+        // §5.1 conversion site runs (the reading #2925 established here, and
+        // the one the compiler implements at every other site). §5.1's
+        // implicit-conversion list is CLOSED and names a type parameter only
+        // as the SOURCE of a conversion; no row converts a concrete
+        // class/record to a bare type parameter. A constraint ADMITS
+        // substitutions (§14.2) and creates no conversion, and §3.6 rule 2
+        // type-checks a generic body under the WEAKEST assumption its
+        // constraints establish — so the default must be assignable to EVERY
+        // admitted substitution, and a record is not one of them under
+        // `notnull` (an `int` is admitted too), nor under `value` (an `int`
+        // is admitted too), nor under `class` (no record is a class), nor
+        // under an interface or a class bound (a conforming class is
+        // admitted too).
+        //
+        // The deferral has NO mechanism for this direction: the body is NOT
+        // re-checked at the instantiation. MEASURED on r30-c1 (3733d7373):
+        // `method F<T>(z: T := new Point(3, 4)): T` compiled clean, and the
+        // CALL at `Holder.F<int>()` emitted malformed IR ("Function return
+        // type does not match operand type of return inst! ret %record.Point
+        // %2 / i32"), then "codegen error: IR verification failed (malformed
+        // IR emitted)".
+        //
+        // The gate is deliberately NARROW: it fires ONLY for the #5469 arm's
+        // own trigger set (the shared predicate
+        // `sourceIsConcreteClassRecordIntoBareTypeParam`), so the arm it
+        // unblocks is the arm that decides the verdict and owns the wording —
+        // the SAME wording the local-variable site already emits for this
+        // shape. Every other shape keeps the §14.1 deferral: #2926's
+        // measurement recorded a false reject at the field site when the
+        // deferral was dropped wholesale (`public V: U := Box.Noop;` reached
+        // checkAssignable's Function→non-Function arm), and the same
+        // deferral guards this site for the same reason. A source that is
+        // itself a type parameter (`z: T := x`) or a `default(T)` (§17.11)
+        // is NOT this arm's trigger set and stays deferred.
+        if (params[i].type) {
+            if (TypeRef* pty = ctx_.resolvedType(*params[i].type)) {
+                TypeRef* dvTy = ctx_.exprType(*params[i].defaultValue);
+                if (sourceIsConcreteClassRecordIntoBareTypeParam(dvTy, pty))
+                    checkAssignable(
+                        dvTy, pty, params[i].defaultValue->span.begin,
+                        std::string("default value of parameter `") +
+                            std::string(params[i].name) + "`",
+                        params[i].defaultValue.get());
+            }
+        }
     }
     forbiddenForwardParams_.clear();
     if (exprBody) {
@@ -30177,7 +30262,48 @@ void ExprTC::visitMember(const ast::Member& m) {
                     // for the assignability half, since #2926 has a
                     // measurement-recorded false-reject probe that justifies
                     // it for numeric widening.
-                    if (!mentionsUnsubstitutedTypeParam(fty))
+                    //
+                    // fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361): the
+                    // deferral does NOT cover the FORWARD direction — a
+                    // CONCRETE class/record SOURCE into a BARE type-parameter
+                    // TARGET — for the same reason #4810 and #8639 gave for
+                    // the PRIMITIVE source: §5.1's implicit-conversion list
+                    // names a type parameter only as the SOURCE of a
+                    // conversion, so no row converts a concrete class or
+                    // record to a bare type parameter; a constraint ADMITS
+                    // substitutions (§14.2) and creates no conversion; and
+                    // §3.6 rule 2 type-checks the body under the WEAKEST
+                    // assumption its constraints establish, so the
+                    // initializer must be assignable to EVERY admitted
+                    // substitution — and a record is not one of them under
+                    // `notnull` (an `int` is admitted too), nor under
+                    // `value` (an `int` is admitted too), nor under `class`
+                    // (no record is a class), nor under an interface or a
+                    // class bound (a conforming class is admitted too).
+                    //
+                    // The deferral has NO mechanism for this direction: the
+                    // body is NOT re-checked at the instantiation.
+                    // MEASURED on r30-c1 (3733d7373): `public V: T := new
+                    // Point(7, 9);` compiled clean, and at `Box<int>` the
+                    // record was stored into an `int` slot — the program read
+                    // the record's FIRST FIELD (`7`) as the `int`, a silent
+                    // type confusion (§5.1: the field's declared type `T`
+                    // admits no conversion from a concrete record).
+                    //
+                    // The gate is deliberately NARROW: it fires ONLY for the
+                    // #5469 arm's own trigger set (the shared predicate
+                    // `sourceIsConcreteClassRecordIntoBareTypeParam`), so
+                    // the arm it unblocks is the arm that decides the
+                    // verdict and owns the wording — the SAME wording the
+                    // local-variable site already emits for this shape.
+                    // Every other shape keeps the §14.1 deferral: #2926's
+                    // measurement recorded a false reject at this site when
+                    // the deferral was dropped wholesale (`public V: U :=
+                    // Box.Noop;` reached checkAssignable's
+                    // Function→non-Function arm).
+                    if (!mentionsUnsubstitutedTypeParam(fty) ||
+                        sourceIsConcreteClassRecordIntoBareTypeParam(
+                            ctx_.exprType(*fd->initializer), fty))
                         checkAssignable(ctx_.exprType(*fd->initializer), fty,
                                         fd->initializer->span.begin,
                                         std::string("initializer for field `") +
@@ -30604,7 +30730,32 @@ void ExprTC::visitMember(const ast::Member& m) {
                     // The assignability half still defers on
                     // `mentionsUnsubstitutedTypeParam` for the same reason
                     // as in the FieldDecl arm — see that arm's comment.
-                    if (!mentionsUnsubstitutedTypeParam(pty))
+                    //
+                    // fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361): the
+                    // deferral does NOT cover the FORWARD direction — a
+                    // CONCRETE class/record SOURCE into a BARE type-parameter
+                    // TARGET — for the same reason #4810 and #8639 gave for
+                    // the PRIMITIVE source, and for the same reason the
+                    // FieldDecl arm just above gained it: §5.1's
+                    // implicit-conversion list names a type parameter only
+                    // as the SOURCE of a conversion; a constraint ADMITS
+                    // substitutions (§14.2) and creates no conversion; and
+                    // §3.6 rule 2 type-checks the body under the WEAKEST
+                    // assumption its constraints establish, so the
+                    // initializer must be assignable to EVERY admitted
+                    // substitution — and a record is not one of them.
+                    //
+                    // MEASURED on r30-c1 (3733d7373): `public property P: T
+                    // := new Point(7, 9);` compiled clean and stored the
+                    // record into the `int` slot at `Box<int>` (the same
+                    // silent type confusion as the field sibling).
+                    //
+                    // The gate is deliberately NARROW: it fires ONLY for the
+                    // #5469 arm's own trigger set, so the arm it unblocks is
+                    // the arm that decides the verdict and owns the wording.
+                    if (!mentionsUnsubstitutedTypeParam(pty) ||
+                        sourceIsConcreteClassRecordIntoBareTypeParam(
+                            ctx_.exprType(*pd->autoInitializer), pty))
                         checkAssignable(
                             ctx_.exprType(*pd->autoInitializer), pty,
                             pd->autoInitializer->span.begin,

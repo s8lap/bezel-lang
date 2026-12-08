@@ -3129,6 +3129,38 @@ private:
     // guard is what made that check false-reject and get reverted four times).
     bool mentionsUnsubstitutedTypeParam(const TypeRef* t) const;
 
+    // fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361): the #5469 FORWARD
+    // direction — a CONCRETE class/record SOURCE at a BARE type-parameter
+    // TARGET — as ONE predicate.
+    //
+    // THE RULE. §5.1's implicit-conversion list is CLOSED and names a type
+    // parameter only as the SOURCE of a conversion; no row converts a
+    // concrete class or record to a bare type parameter. A constraint ADMITS
+    // substitutions (§14.2) and creates no conversion, and §3.6 rule 2
+    // type-checks a generic body under the WEAKEST assumption its
+    // constraints establish — so the initializer must be assignable to EVERY
+    // admitted substitution, and a record is not one of them under `value`,
+    // `class` or `notnull` (a `string` is admitted too), nor under an
+    // interface or a class bound.
+    //
+    // WHY IT IS A PREDICATE AND NOT A Wording. `checkAssignable`'s #5469 arm
+    // already decides this rule and already owns its wording; the defect
+    // (#10453) is that the three initializer sites whose §14.1 deferral
+    // (#2926) skips the whole `checkAssignable` call — the class field
+    // initializer, the auto-property initializer and the optional-parameter
+    // default (§22.5) — never REACHED that arm, because a bare `T` mentions
+    // an unsubstituted type parameter. This predicate is the arm's own
+    // trigger set, factored out so those sites can ask the SAME question
+    // instead of re-deriving it.
+    //
+    // The TARGET test mirrors the #4810 arm's: a bare Named ref with no
+    // owning declaration and no generic arguments, never an alias-qualified
+    // built-in (§2.2, #5241), whose head name is one of the enclosing
+    // scope's own type parameters. The SOURCE test is the #5469 arm's: a
+    // Named ref WITH a declaration whose declaration is a class or a record.
+    bool sourceIsConcreteClassRecordIntoBareTypeParam(
+        const TypeRef* from, const TypeRef* to) const;
+
     // §14.1 / §12.9 (#4199): the SET of type-parameter names in scope at the
     // current position — the enclosing type's (currentType_), the enclosing
     // method's (currentMethodDecl_), and an enclosing extension's target-type
