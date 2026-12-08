@@ -52,13 +52,43 @@ What is asserted here:
     generalisation of the base's gate must not narrow what the base covered,
     and these rows are what says so;
   * EVERY mutant direction the checker knows is rejected -- a checker that
-    would have passed a defect is not a checker.
+    would have passed a defect is not a checker;
+  * the SEPARATOR DIMENSION is pinned, in BOTH directions: every spelling
+    the instrument recognises as a claim boundary has a mutant direction of
+    its own, the CONTRACT list of the spellings and the instrument's FOUR
+    boundary sources -- the two word lists, the comma pattern and the clause
+    terminators -- AGREE in both directions, and each spelling is
+    LOAD-BEARING -- a checker with that ONE spelling removed stops rejecting
+    the shape the spelling joins.  Issue #10419: MEASURED, in the BASE, 16 of
+    the 18 spellings the CONTRACT then listed could be dropped with every
+    row of this module staying green -- and the instrument's boundary set
+    was LARGER than that contract's, which is what the two CLAUSE
+    TERMINATORS (the period and the semicolon) add here;
+  * the COUNT the checker module's docstring states for that boundary set is
+    MEASURED against the contract it names, so the number cannot be a
+    closed-world claim that a value inside its own category falsifies;
+  * and the COUNT row cannot pass VACUOUSLY: a C3 message that does not
+    carry its count is a red row, not two equal sentinels.
 
 The checker is run with `PYTHONDONTWRITEBYTECODE=1` and sets
-`sys.dont_write_bytecode` before it loads anything, so no `__pycache__`
-entry is written beside the scripts.
+`sys.dont_write_bytecode` before it loads anything, so the CHECKER writes no
+`__pycache__` entry beside the scripts.  ⚠ The CONTROL's own entry is a
+different matter, and this file does NOT claim otherwise: the unittest
+DISCOVERER compiles and caches the module it discovers BEFORE the module body
+runs, so `python3 -m unittest discover -s scripts/gate/tests` writes
+`scripts/gate/tests/__pycache__/test_review_base_leg_claims.<tag>.pyc`
+unless `PYTHONDONTWRITEBYTECODE=1` is in the ENVIRONMENT of the whole run.
+MEASURED (issue #10419): that is the ONLY entry this module's own run writes
+when the environment variable is unset -- the checker's own runs write none
+at all, in `scripts/__pycache__` or anywhere else, because the checker sets
+`sys.dont_write_bytecode` before it loads anything -- and running the module
+directly (`python3 scripts/gate/tests/test_review_base_leg_claims.py`) writes
+none either, because `__main__` is not cached.  The entry is `.gitignore`d
+(`__pycache__/`), and its bytes are a deterministic function of the source,
+its path and its mtime -- so it is expected beside the scripts, not a defect.
 """
 
+import ast
 import importlib.util
 import itertools
 import os
@@ -199,7 +229,15 @@ def enumeration_items(doc):
 
 
 def load_checker():
-    """Load the checker BY PATH, so no __pycache__ entry can shadow it."""
+    """Load the checker BY PATH: the loader reads THIS file, not a module of
+    the same name from elsewhere on `sys.path`.
+
+    ⚠ It is NOT a defence against the byte-code cache: the loader still
+    consults `scripts/__pycache__/`, and an entry whose header records this
+    source's mtime and size IS used INSTEAD of the source.  MEASURED (issue
+    #10419): a tampered entry shadowed the module.  What loading BY PATH
+    fixes is the module's RESOLUTION, not the cache.
+    """
     spec = importlib.util.spec_from_file_location('rbl_claims', CHECKER)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -276,11 +314,107 @@ def extra_mutant_source(name, source):
 # The counter-example COUNT the C3 message reports.
 _C3_COUNT_RE = re.compile(r'the measurement found (\d+) non-path value\(s\)')
 
+# The boundary COUNT the checker module's own docstring states.  The count is
+# a CHECKED claim: a closed-world count that is not measured is falsified by
+# a value inside its own category, which is how the predecessor's "eighteen
+# spellings" died to a semicolon and a period (issue #10419).
+_BOUNDARY_COUNT_RE = re.compile(r'\b(\d+)\s+spellings\b')
+
+
+def _module_level_patterns(tree):
+    """-> {name} the module-level PATTERN assignments of `tree`.
+
+    A pattern is bound either by `re.compile` or by one of the instrument's
+    NAMED pattern constructions (`_separator_pattern`,
+    `_clause_split_pattern`) -- the constructions exist so that a control
+    can build the shipped rule with one spelling removed, and a pattern bound
+    by one of them is a boundary path exactly as much as a compiled one.
+    """
+    out = set()
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        value = node.value
+        if not isinstance(value, ast.Call):
+            continue
+        func = value.func
+        if (isinstance(func, ast.Attribute)
+                and func.attr == 'compile'
+                and isinstance(func.value, ast.Name)
+                and func.value.id == 're'):
+            built = True
+        elif (isinstance(func, ast.Name)
+                and func.id.endswith('_pattern')):
+            built = True
+        else:
+            built = False
+        if built:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    out.add(target.id)
+    return out
+
+
+def _instrument_boundary_paths(path):
+    """-> (separator_patterns, split_patterns) the instrument's OWN paths.
+
+    The AST walk reads two application shapes: a `_separators(gap, PATTERN)`
+    call, which looks for a separator in the gap between the instance and the
+    phrase, and a `PATTERN.split(...)` call, which puts the two in DIFFERENT
+    CLAUSES.  A boundary path added in one of those shapes without a contract
+    entry is a red row and not a silent gap (issue #10419).  The instrument
+    can apply a pattern in other ways (`_dependent_clause` applies two via
+    `.match`; a helper may call `.finditer`; a pattern may be compiled inside
+    a function), which the walk does NOT read: the instrument's set is AT
+    LEAST the twenty spellings the four named sources carry.
+
+    Only MODULE-LEVEL patterns count: `doc.split()` is a local call, not a
+    boundary path.
+    """
+    with open(path) as fh:
+        tree = ast.parse(fh.read())
+    patterns = _module_level_patterns(tree)
+    seps = set()
+    splits = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (isinstance(node.func, ast.Name)
+                and node.func.id == '_separators'
+                and len(node.args) == 2
+                and isinstance(node.args[1], ast.Name)
+                and node.args[1].id in patterns):
+            seps.add(node.args[1].id)
+        if (isinstance(node.func, ast.Attribute)
+                and node.func.attr == 'split'
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in patterns):
+            splits.add(node.func.value.id)
+    return seps, splits
+
 
 def cex_count(message):
-    """-> the number of counter-examples the C3 message reports."""
+    """-> the number of counter-examples the C3 message reports.
+
+    `None` when the message does not carry the count -- and NOT a number.
+    The sentinel this used to return was `-1`, and the count row compared two
+    of them with `assertEqual`: whenever the C3 message stopped carrying its
+    count, the row compared `-1 == -1`, passed, and measured NOTHING.  So
+    the row could not see a checker that compared the exception class AS
+    SPELLED, which is the very defect the row exists to catch (issue
+    #10419).  `None` cannot equal a count, and the row asserts it is not
+    `None` before it compares.
+    """
     m = _C3_COUNT_RE.search(message)
-    return int(m.group(1)) if m is not None else -1
+    return int(m.group(1)) if m is not None else None
+
+
+def c3_failure(failures):
+    """-> the C3 failure in the list, or None."""
+    for f in failures:
+        if f.startswith('C3:'):
+            return f
+    return None
 
 
 class SemanticClaimChecker(unittest.TestCase):
@@ -482,6 +616,15 @@ class SemanticClaimChecker(unittest.TestCase):
         that took the class as SPELLED would count the values that raised
         TypeError as counter-examples to the `typeerror` claim, and the
         message would say they did not raise it.
+
+        The counts must be MEASURED, and the row says so: a C3 message that
+        does not carry its count is a RED row, not two equal sentinels.  The
+        sentinel `-1` this used to return made the comparison `-1 == -1` --
+        it passed without measuring anything, and the row could not see a
+        checker that compared the class as spelled (issue #10419; MEASURED
+        there: the shipped checker reports 21 and 21, a checker that compares
+        the class as spelled reports 21 and 37, and a reworded C3 message
+        made both counts `-1` again).
         """
         canonical = self.failures_for('M4_overstated_trigger')
         lowered = self.failures_for('M11_overstated_trigger_lowercase_class')
@@ -489,10 +632,34 @@ class SemanticClaimChecker(unittest.TestCase):
                                    'rejected')
         self.assertTrue(lowered, 'the typeerror category claim was NOT '
                                   'rejected')
-        self.assertEqual(cex_count(canonical[0]), cex_count(lowered[0]),
+        canonical_message = c3_failure(canonical)
+        lowered_message = c3_failure(lowered)
+        self.assertIsNotNone(canonical_message,
+                             'the TypeError category claim was not rejected '
+                             'by C3: %r' % (canonical,))
+        self.assertIsNotNone(lowered_message,
+                             'the typeerror category claim was not rejected '
+                             'by C3: %r' % (lowered,))
+        canonical_count = cex_count(canonical_message)
+        lowered_count = cex_count(lowered_message)
+        self.assertIsNotNone(canonical_count,
+                             'the C3 message does not carry its count, so the '
+                             'row would compare sentinels and measure '
+                             'nothing: %r' % (canonical_message,))
+        self.assertIsNotNone(lowered_count,
+                             'the C3 message does not carry its count, so the '
+                             'row would compare sentinels and measure '
+                             'nothing: %r' % (lowered_message,))
+        self.assertGreater(canonical_count, 0,
+                           'the C3 message reports no counter-example at '
+                           'all: %r' % (canonical_message,))
+        self.assertGreater(lowered_count, 0,
+                           'the C3 message reports no counter-example at '
+                           'all: %r' % (lowered_message,))
+        self.assertEqual(canonical_count, lowered_count,
                          'the class spelled in another case was counted as a '
                          'DIFFERENT class: %r vs %r'
-                         % (canonical[0], lowered[0]))
+                         % (canonical_message, lowered_message))
 
     def test_the_ordinary_subordinate_clause_is_kept(self):
         """The GREEN positive case of issue #10398 -- the FALSE-ALARM guard.
@@ -746,6 +913,198 @@ class SemanticClaimChecker(unittest.TestCase):
         self.assertEqual(seen, set(names),
                          'the shipped enumeration assigns no kind to %r'
                          % (sorted(set(names) - seen),))
+
+    def _without_separator(self, spelling):
+        """-> an INDEPENDENT checker with ONE separator spelling removed.
+
+        The shipped pattern CONSTRUCTION is used (`_separator_pattern` and
+        `_clause_split_pattern`), so the variant is the shipped rule with
+        that one spelling removed and not a re-implementation of it.  Nothing
+        is written and no shipped source text is matched.
+        """
+        mod = load_checker()
+        if spelling == ',':
+            mod.COMMA_SEPARATOR_RE = mod._separator_pattern(())
+        elif spelling in mod.CLAUSE_TERMINATORS:
+            terms = tuple(t for t in mod.CLAUSE_TERMINATORS if t != spelling)
+            mod.CLAUSE_SPLIT_RE = mod._clause_split_pattern(terms)
+        elif spelling in mod.CONJUNCTION_WORDS:
+            words = tuple(w for w in mod.CONJUNCTION_WORDS if w != spelling)
+            mod.CONJUNCTION_RE = mod._separator_pattern(words)
+        else:
+            words = tuple(w for w in mod.SUBORDINATOR_WORDS if w != spelling)
+            mod.SUBORDINATOR_RE = mod._separator_pattern(words)
+        return mod
+
+    def test_every_separator_spelling_has_a_mutant_direction(self):
+        """The SEPARATOR DIMENSION is pinned, in BOTH directions.
+
+        Issue #10419: the mutant control did not cover the separator
+        dimension, so a narrowing that stopped a spelling from counting as a
+        claim boundary was INVISIBLE -- MEASURED there, in the BASE, 16 of the
+        18 spellings the CONTRACT then listed could be dropped with every row
+        of this module staying green.
+
+        The instrument ships a CONTRACT list of the spellings it recognises
+        (`SEPARATOR_SPELLINGS`) and one mutant direction per spelling, and
+        this row compares the contract with the instrument's FOUR boundary
+        SOURCES in BOTH directions:
+
+          * every contract spelling is one the sources recognise -- a
+            spelling dropped from a source is a NARROWING, and this row goes
+            red;
+          * every spelling a source recognises is in the contract -- a
+            spelling added to a source without a direction is an UNCOVERED
+            spelling, and this row goes red;
+          * every contract spelling has a direction in the mutant table.
+
+        The FOUR sources are the two WORD lists, the COMMA pattern and the
+        CLAUSE TERMINATORS -- the last of them is what the predecessor's
+        contract left out, and its omission is what let a narrowing of the
+        clause split stay invisible (issue #10419).
+
+        The row also reads the instrument's boundary PATHS out of its own AST
+        and requires them to be exactly those four: a boundary path of the two
+        shapes the walk reads, added without a contract entry, is a red row
+        as well.  The twenty spellings the four named sources carry are
+        CHECKED against the contract; a fifth spelling applied through a
+        `.finditer` helper or a function-local compiled pattern is NOT
+        detected (measured in review: 22 tests stay green).
+        """
+        contract = self.checker.SEPARATOR_SPELLINGS
+        names = {m[0] for m in self.checker.MUTANTS}
+        directions = self.checker.separator_direction_names()
+
+        # The instrument's OWN boundary sources, and the spellings they
+        # carry.  The COMMA is read out of its own pattern, so a change to
+        # that pattern is a red row rather than a silent mismatch.
+        self.assertEqual(
+            self.checker.COMMA_SEPARATOR_RE.pattern, ',',
+            'the comma pattern is not the comma any more, so the set of '
+            'spellings this row compares is not the instrument\'s')
+        sources = (
+            set(self.checker.CONJUNCTION_WORDS),
+            set(self.checker.SUBORDINATOR_WORDS),
+            {','},
+            set(self.checker.CLAUSE_TERMINATORS),
+        )
+        carried = set()
+        for spellings in sources:
+            carried |= spellings
+
+        # ... and the boundary PATHS the instrument actually has.
+        sep_paths, split_paths = _instrument_boundary_paths(CHECKER)
+        self.assertEqual(
+            sorted(sep_paths),
+            ['COMMA_SEPARATOR_RE', 'CONJUNCTION_RE', 'SUBORDINATOR_RE'],
+            'the instrument has a claim-boundary PATH this row does not know '
+            'about: %r -- the spellings the contract names are not then the '
+            'spellings the instrument recognises' % (sorted(sep_paths),))
+        self.assertEqual(
+            sorted(split_paths), ['CLAUSE_SPLIT_RE'],
+            'the instrument splits a clause on a PATTERN this row does not '
+            'know about: %r' % (sorted(split_paths),))
+
+        for spelling in contract:
+            self.assertIn(
+                spelling, carried,
+                'the contract claims the separator %r, but the instrument\'s '
+                'sources do not carry it: a narrowing that dropped it is '
+                'invisible' % (spelling,))
+        for spelling in sorted(carried):
+            self.assertIn(
+                spelling, contract,
+                'the instrument\'s sources recognise the separator %r, but the '
+                'contract does not list it, so the control has no direction '
+                'for it' % (spelling,))
+        for spelling in contract:
+            self.assertIn(
+                directions[spelling], names,
+                'the separator %r has no mutant direction in the control '
+                'table' % (spelling,))
+
+        # ... and each source's PATTERN is BUILT from its own list.  Without
+        # this the contract could be pinned to a list the instrument does not
+        # use: the comparisons above would be between the contract and a
+        # tuple, while the PATTERNS the instrument reads came from somewhere
+        # else.  The shipped constructions are used, so the comparison is
+        # exact rather than a re-implementation.
+        for label, shipped, built in (
+                ('conjunction', self.checker.CONJUNCTION_RE,
+                 self.checker._separator_pattern(self.checker.CONJUNCTION_WORDS)),
+                ('subordinator', self.checker.SUBORDINATOR_RE,
+                 self.checker._separator_pattern(
+                     self.checker.SUBORDINATOR_WORDS)),
+                ('clause split', self.checker.CLAUSE_SPLIT_RE,
+                 self.checker._clause_split_pattern(
+                     self.checker.CLAUSE_TERMINATORS))):
+            self.assertEqual(
+                (shipped.pattern, shipped.flags), (built.pattern, built.flags),
+                'the %s pattern is not built from its own source, so the '
+                'contract is pinned to a source the instrument does not use'
+                % (label,))
+
+    def test_the_documented_boundary_count_matches_the_contract(self):
+        """The COUNT the docstring states, against the CONTRACT it names.
+
+        A count that is not measured is a closed-world claim, and a
+        closed-world claim is falsified by a value inside its own category:
+        the count the predecessor stated was falsified by the semicolon and
+        the period (issue #10419).  So the count is a CHECKED claim here --
+        the module docstring states it, the CONTRACT carries it, and this row
+        compares the two.
+
+        The count is over the CONTRACT, and the contract is compared with
+        the four named boundary sources by the row above: so the number
+        cannot drift away from the twenty spellings those sources carry
+        without a red row.  The instrument's own set is at least those
+        twenty; a spelling applied outside the shapes the walk reads is not
+        covered.
+        """
+        doc = self.checker.__doc__ or ''
+        found = _BOUNDARY_COUNT_RE.findall(doc)
+        self.assertEqual(
+            len(found), 1,
+            'the checker module\'s docstring does not state the boundary '
+            'count exactly once (found %r)' % (found,))
+        self.assertEqual(
+            int(found[0]), len(self.checker.SEPARATOR_SPELLINGS),
+            'the checker module\'s docstring states %s spellings, but the '
+            'CONTRACT carries %d' % (found[0],
+                                     len(self.checker.SEPARATOR_SPELLINGS)))
+
+    def test_every_separator_spelling_is_load_bearing(self):
+        """Each spelling is WHAT makes the rejection happen.
+
+        For every spelling the instrument recognises, the shipped checker
+        REJECTS the shape that the spelling joins, and a checker with that
+        ONE spelling removed does NOT reject it.  The second half is the
+        DISCRIMINATING half: it says the rejection is DUE to that spelling
+        and not to something else in the shape, so the row cannot pass on a
+        shape that is rejected for an unrelated reason.
+
+        The narrowed checker is built with the SHIPPED pattern construction,
+        so it is the shipped rule with exactly one spelling removed.  For
+        the two CLAUSE TERMINATORS that construction is the CLAUSE SPLIT's
+        own -- a narrowing of the clause split that dropped a terminator
+        used to be invisible to every row of this module (issue #10419).
+        """
+        for spelling in self.checker.SEPARATOR_SPELLINGS:
+            with self.subTest(spelling=spelling):
+                shape = ' '.join(
+                    self.checker.separator_shape(spelling).split())
+                failure, _detail = self.checker.check_c3(shape, ['a non-path'])
+                self.assertIsNotNone(
+                    failure,
+                    'the shape the separator %r joins is NOT rejected by the '
+                    'shipped checker: %r' % (spelling, shape))
+                narrowed = self._without_separator(spelling)
+                failure, _detail = narrowed.check_c3(shape, ['a non-path'])
+                self.assertIsNone(
+                    failure,
+                    'a checker with the separator %r removed STILL rejects '
+                    'the shape %r, so the rejection is not caused by that '
+                    'spelling: %r' % (spelling, shape, failure))
 
     def test_every_mutant_direction_is_rejected(self):
         p = run_checker('--mutants', TARGET)

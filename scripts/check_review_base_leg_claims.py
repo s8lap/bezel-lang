@@ -43,6 +43,33 @@ Checks
 `--mutants` builds one mutant per direction from the file under test and
 requires the checker to reject EVERY one of them: a checker that would have
 passed a defect is not a checker.
+
+The mutant control also covers the SEPARATOR DIMENSION -- the spellings that
+separate the instance from the over-stated phrase, and so make the phrase a
+claim of its own.  The instrument recognises such a boundary through FOUR
+sources -- the two word lists, the comma pattern and the clause terminators
+-- and the CONTRACT (`SEPARATOR_SPELLINGS`) names the 20 spellings they
+carry: the seven coordinating conjunctions, the ten subordinators, the
+comma, and the two CLAUSE TERMINATORS (the period and the semicolon), which
+end a clause and so put the phrase in a clause of its own.  Each of them has
+a direction of its own, so a narrowing that stops a spelling from counting is
+a direction the control reports, and not a silent loss of coverage (issue
+#10419).
+
+The CONTRACT is compared with those FOUR sources in BOTH directions by a
+control row, and that row also reads the instrument's boundary PATHS out of
+the module's own AST: so a spelling the sources carry and the CONTRACT does
+not name is a red row, a spelling the CONTRACT names and the sources do not
+carry is a red row, and a boundary path of the two shapes the AST walk reads
+(a `_separators(gap, NAME)` call and a `NAME.split(...)` call on a
+module-level pattern) added without a CONTRACT entry is a red row as well.
+The number above is a count over the twenty spellings the four named sources
+carry; the instrument's own set is AT LEAST those twenty.  RESIDUAL, MEASURED
+(review of #10419): a fifth spelling applied through a helper that calls
+`.finditer` on a module-level pattern, or through a pattern compiled inside a
+function, is recognised by the instrument and is NOT detected by the AST walk;
+the control stays green (22 tests).  A row of its own measures the stated
+number against the CONTRACT.
 """
 
 import builtins
@@ -59,7 +86,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load_probe():
-    """Load the probing half BY PATH (no __pycache__ entry can shadow it)."""
+    """Load the probing half BY PATH.
+
+    Loading BY PATH fixes the module's RESOLUTION: the file is named
+    outright, so no module of the same name from elsewhere on `sys.path` can
+    take its place.  It is NOT a defence against the byte-code cache -- the
+    loader still consults `scripts/__pycache__/`, and an entry whose header
+    records this source's mtime and size IS used INSTEAD of the source.
+    MEASURED (issue #10419): a tampered entry shadowed the module, and the
+    marker it printed was the checker's FIRST line of output.
+    """
     spec = importlib.util.spec_from_file_location(
         'rbl_probe', os.path.join(HERE, 'review_base_leg_probe.py'))
     mod = importlib.util.module_from_spec(spec)
@@ -127,9 +163,44 @@ WORD2NUM = {'TWO': 2, 'THREE': 3, 'FOUR': 4, 'FIVE': 5, 'SIX': 6, 'SEVEN': 7,
             'EIGHT': 8}
 
 NOTHING_RE = re.compile(r'raises nothing|raised nothing|does not raise', re.I)
-# A clause boundary: a period or semicolon FOLLOWED BY WHITESPACE.  Splitting on
-# a bare "." would tear `os.path.isdir` apart, so the whitespace is required.
-CLAUSE_SPLIT_RE = re.compile(r'(?<=[.;])\s+')
+# The CLAUSE TERMINATORS -- the characters that END a clause.  A period or a
+# semicolon FOLLOWED BY WHITESPACE ends one; splitting on a bare "." would
+# tear `os.path.isdir` apart, so the whitespace is required.
+#
+# The clause split is a CLAIM BOUNDARY too, and not a lesser one: the
+# instance and the over-stated phrase land in DIFFERENT CLAUSES, so the
+# phrase is a claim of its own.  The set is therefore a NAMED CONSTANT and
+# the pattern is BUILT from it, so that the terminators are ENUMERABLE -- a
+# narrowing of the clause split that dropped a terminator used to be
+# invisible to every row of the control (issue #10419, MEASURED: dropping the
+# ";" or the "." from the split made the checker stop rejecting the shape
+# that terminator joins, and left all 21 rows of the control green).
+#
+# The characters that are SPECIAL inside a character class, and so have to be
+# escaped when a terminator goes into one.  Every other character is literal
+# there, which is why the built pattern is the same pattern the literal
+# `(?<=[.;])\s+` was -- the built one and the literal one match the same
+# text.
+_CLASS_SPECIAL = set('\\]^-[')
+
+
+def _clause_split_pattern(terminators):
+    """-> the pattern that splits a clause at any of `terminators`.
+
+    The construction is NAMED, so that a control can build the shipped rule
+    with ONE terminator removed -- and so that the shipped rule with no
+    terminator at all is a pattern that matches NOTHING, rather than one that
+    splits everywhere.
+    """
+    if not terminators:
+        return re.compile(r'(?!)')
+    cls = ''.join('\\' + t if t in _CLASS_SPECIAL else t
+                  for t in terminators)
+    return re.compile(r'(?<=[%s])\s+' % cls)
+
+
+CLAUSE_TERMINATORS = ('.', ';')
+CLAUSE_SPLIT_RE = _clause_split_pattern(CLAUSE_TERMINATORS)
 # The claim C2 is about is scoped to the int / file-descriptor category.
 FD_MARKER_RE = re.compile(r'\bint\b|FILE DESCRIPTOR|\bfd\b', re.I)
 # An INSTANCE-scoped qualification: a concrete call with a NUMERIC argument,
@@ -171,6 +242,20 @@ INSTANCE_RE = re.compile(
 # silently passes a docstring that names a class nobody measured.
 EXC_TOKEN_RE = re.compile(r'\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b')
 
+
+def _separator_pattern(words):
+    """-> the pattern that recognises `words` as CLAIM BOUNDARIES.
+
+    The construction is NAMED, so that a control can build the shipped rule
+    with ONE spelling removed -- and so that the shipped rule with an empty
+    word list is a pattern that matches NOTHING, rather than one that
+    matches everywhere.
+    """
+    if not words:
+        return re.compile(r'(?!)')
+    return re.compile(r'\b(?:%s)\b' % '|'.join(words), re.I)
+
+
 # The CONJUNCTIONS that join TWO claims inside one clause.  A conjunction
 # between an instance and the over-stated phrase means the two are SEPARATE
 # claims, so the instance does not GOVERN the phrase: "`repo=None` raised
@@ -187,7 +272,7 @@ EXC_TOKEN_RE = re.compile(r'\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b')
 CONJUNCTION_WORDS = (
     'and', 'or', 'nor', 'but', 'so', 'yet', 'plus',
 )
-CONJUNCTION_RE = re.compile(r'\b(?:%s)\b' % '|'.join(CONJUNCTION_WORDS), re.I)
+CONJUNCTION_RE = _separator_pattern(CONJUNCTION_WORDS)
 
 # The SUBORDINATORS -- the words that introduce a DEPENDENT clause.  A
 # subordinator is a claim boundary ONLY when the dependent clause it
@@ -206,8 +291,13 @@ SUBORDINATOR_WORDS = (
     'while', 'because', 'since', 'although', 'though', 'whereas',
     'if', 'unless', 'when', 'whenever',
 )
-SUBORDINATOR_RE = re.compile(r'\b(?:%s)\b' % '|'.join(SUBORDINATOR_WORDS),
-                              re.I)
+SUBORDINATOR_RE = _separator_pattern(SUBORDINATOR_WORDS)
+
+# The COMMA is a claim boundary as well: a comma between the instance and
+# the phrase separates two claims.  It is a NAMED PATTERN, so that a control
+# can see a narrowing that stops it counting, the way it can for the two
+# word lists.
+COMMA_SEPARATOR_RE = re.compile(',')
 
 
 def _depth_at(text):
@@ -400,7 +490,7 @@ def check_c3(doc_flat, nonpath_no_raise, nonpath_raised=None):
                 gap_start = instances[-1].end()
                 gap = clause[gap_start:m.start()]
                 governed = not (_separators(gap, CONJUNCTION_RE)
-                                or _separators(gap, re.compile(','))
+                                or _separators(gap, COMMA_SEPARATOR_RE)
                                 or _subordinate_claim(gap, gap_start, clause))
             if governed:
                 continue          # instance-scoped: a concrete measured call
@@ -745,6 +835,143 @@ FD_CLAUSE = (
     "    guard and then raises TypeError out of `subprocess.run`, while an\n"
     "    OUT-OF-RANGE integer (`2**70`) raises OverflowError from `os.path.isdir`.\n")
 
+# --------------------------------------------------------------------------
+# The SEPARATOR DIMENSION, and the mutant directions that pin it.
+#
+# A claim boundary between the instance and the over-stated phrase is what
+# makes the phrase a SEPARATE claim, and every spelling that counts as one
+# is a DEFECT CLASS of its own: a category claim joined by "or" is the same
+# defect as one joined by "and".  The spellings are the coordinating
+# conjunctions, the subordinators, the comma, and the two CLAUSE TERMINATORS
+# (the period and the semicolon), which end a clause and so put the phrase
+# in a clause of its own.
+#
+# This list is a CONTRACT, and NOT a copy derived from the four sources
+# above.  It is the list the mutant control exercises, one direction per
+# spelling, and it is spelled out HERE on purpose: a list DERIVED from the
+# sources would shrink with them, so a narrowing that dropped a spelling
+# would drop its direction too and the narrowing would be invisible -- the
+# defect issue #10419 records (MEASURED: in the BASE, 16 of the 18 spellings
+# this contract then listed could be dropped with every row of the control
+# staying green).  Spelled out, the direction for a dropped spelling
+# SURVIVES the narrowing, the shape it carries stops being rejected, and the
+# control reports it.
+#
+# The row in scripts/gate/tests/test_review_base_leg_claims.py compares this
+# contract with the FOUR sources in BOTH directions -- the two word lists,
+# the comma pattern and the clause terminators -- so a spelling in one and
+# not in the other is a red row.  It also reads the instrument's boundary
+# PATHS out of the module's own AST, so a boundary path of the two shapes the
+# walk reads (a `_separators(gap, NAME)` call, a `NAME.split(...)` call)
+# added without a contract entry is a red row too.  The twenty spellings the
+# four named sources carry are CHECKED against this contract; the
+# instrument's own set is AT LEAST those twenty (a `.finditer` helper or a
+# function-local compiled pattern is not read by the walk).
+# --------------------------------------------------------------------------
+
+SEPARATOR_SPELLINGS = (
+    # the COORDINATING conjunctions
+    'and', 'or', 'nor', 'but', 'so', 'yet', 'plus',
+    # the SUBORDINATORS
+    'while', 'because', 'since', 'although', 'though', 'whereas',
+    'if', 'unless', 'when', 'whenever',
+    # the COMMA
+    ',',
+    # the CLAUSE TERMINATORS -- the period and the semicolon
+    '.', ';',
+)
+
+# The mutant directions that ALREADY existed for a separator spelling, with
+# the names and the defect descriptions they carry.  The generated set REUSES
+# them rather than adding a second direction for the same spelling, so that
+# nothing which names them changes.
+SEPARATOR_EXISTING_DIRECTIONS = {
+    'and': ('N1_conjoined_category_claim',
+            'a claim that JOINS an instance and a separate CATEGORY claim '
+            'with "and" (issue #10386 N-A)'),
+    'while': ('N3_subordinator_joined_category_claim',
+              'a claim that JOINS an instance and a separate CATEGORY claim '
+              'with a SUBORDINATOR (issue #10398)'),
+}
+
+# The direction names of the spellings that are not WORDS -- the comma and
+# the two clause terminators -- so that a direction name never has to be
+# spelled out of the spelling itself.
+SEPARATOR_FIXED_DIRECTION_NAMES = {
+    ',': 'S_comma',
+    '.': 'S_period',
+    ';': 'S_semicolon',
+}
+
+
+def separator_shape(spelling):
+    """-> the docstring text a claim JOINED by `spelling` takes.
+
+    The shape is a CATEGORY claim: the instance (`repo=None`) comes first and
+    the over-stated phrase ("a `repo` that is not a path") second, with the
+    spelling BETWEEN them.  A spelling that counts as a claim boundary
+    separates the two, so the instance does not govern the phrase and the
+    claim is over-stated.
+
+    A CLAUSE TERMINATOR ends the clause the instance is in, so the shape
+    reads the same way: the instance and the phrase are then in DIFFERENT
+    clauses, and the phrase is a claim of its own.
+    """
+    if spelling == ',':
+        return ("    `repo=None`, a `repo` that is not a path, raises\n"
+                "    TypeError.  The count is a FLOOR, not a closed set, "
+                "because the\n")
+    return ("    `repo=None` raised TypeError %s a `repo` that is not a path "
+            "raises\n    TypeError.  The count is a FLOOR, not a closed set, "
+            "because the\n" % spelling)
+
+
+def separator_direction_names():
+    """-> {spelling: mutant direction name} the direction that exercises it.
+
+    The names are keyed by the CONTRACT list, not by the sources, so a
+    spelling that is dropped from a source keeps its name -- and keeps its
+    direction, which the control then reports as not-rejected.
+    """
+    out = {}
+    for spelling in SEPARATOR_SPELLINGS:
+        if spelling in SEPARATOR_EXISTING_DIRECTIONS:
+            out[spelling] = SEPARATOR_EXISTING_DIRECTIONS[spelling][0]
+        elif spelling in SEPARATOR_FIXED_DIRECTION_NAMES:
+            out[spelling] = SEPARATOR_FIXED_DIRECTION_NAMES[spelling]
+        else:
+            out[spelling] = 'S_%s' % spelling
+    return out
+
+
+def _separator_directions():
+    """-> the mutant directions for the separator spellings.
+
+    One direction per spelling: the shape that the spelling joins must be
+    REJECTED, so a narrowing that stops the spelling from counting as a
+    claim boundary makes THAT direction un-rejected, which is what the
+    control reports.  (Issue #10419: the separator dimension was unpinned.)
+    """
+    out = []
+    for spelling in SEPARATOR_SPELLINGS:
+        if spelling in SEPARATOR_EXISTING_DIRECTIONS:
+            continue               # N1 / N3 already exercise this spelling
+        if spelling == ',':
+            defect = ('a category claim SEPARATED from the instance by a '
+                      'top-level COMMA')
+        elif spelling in CLAUSE_TERMINATORS:
+            defect = ('a category claim in a CLAUSE of its own, separated '
+                      'from the instance by the CLAUSE TERMINATOR %r'
+                      % (spelling,))
+        else:
+            defect = ('a category claim JOINED with the SEPARATOR %r'
+                      % (spelling,))
+        out.append((separator_direction_names()[spelling],
+                    INSTANCE_CLAUSE,
+                    separator_shape(spelling),
+                    defect))
+    return out
+
 MUTANTS = [
     ('B1_category_path_like',
      INSTANCE_CLAUSE,
@@ -853,6 +1080,11 @@ MUTANTS = [
      'the over-stated trigger with the class spelled in another CASE -- the '
      'base policed it (issue #10403)'),
 ]
+
+# The SEPARATOR directions come last: one per spelling the instrument
+# recognises as a claim boundary, so that a narrowing of that set is a
+# direction the control reports (issue #10419).
+MUTANTS = MUTANTS + _separator_directions()
 
 
 def run_mutants(path, probe):
