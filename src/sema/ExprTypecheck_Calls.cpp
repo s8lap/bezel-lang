@@ -27323,6 +27323,39 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                         "parameter as the type argument*)");
                                     return;
                                 }
+                                // fix #10448 (stdlib §2.2, spec §14.5, v0.361):
+                                // `Min<T>(a: T, b: T): T` / `Clamp<T>` — the
+                                // call's type is T. Its result was left at
+                                // the registry's `int` placeholder when T is a
+                                // type parameter IN SCOPE (the declared-type
+                                // arm below needs a `declaration` and a type
+                                // parameter has none), so a member call on
+                                // the result (`Math.Min<T>(a, b).CompareTo(a)`)
+                                // was resolved against `int`, failed to lower
+                                // and degraded to a zero return (#2491). The
+                                // call takes T when every operand is T itself
+                                // (an inferred T agrees by construction; a
+                                // written T must be the operands' own type
+                                // here — a conversion to T is left to the
+                                // existing path), and T is non-nullable
+                                // (§14.2: a type-bound constraint implies a
+                                // non-null T).
+                                if (!tArg->nullable) {
+                                    bool allT = true;
+                                    for (const auto& arg : ce.args) {
+                                        if (!arg.value) continue;
+                                        const TypeRef* at =
+                                            mathArgType(*arg.value);
+                                        if (!at || !typeRefEqual(at, tArg)) {
+                                            allT = false;
+                                            break;
+                                        }
+                                    }
+                                    if (allT)
+                                        ctx_.setExprType(
+                                            &ce,
+                                            const_cast<TypeRef*>(tArg));
+                                }
                             }
                         }
                         // fix #2785 (stdlib §2.2 / §9.6, spec §14.2, v0.240): a
