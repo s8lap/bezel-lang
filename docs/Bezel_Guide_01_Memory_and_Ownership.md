@@ -2,9 +2,19 @@
 
 *A short, example-first guide. Companion to the Bezel Language Specification — re-validated against v0.359.*
 
-Bezel has no garbage collector. Every heap object has exactly one owner responsible for disposing it. The compiler tracks ownership and guarantees every object is disposed exactly once — no leaks, no double-frees. This is an **affine** model: an owned value you do not explicitly discharge is auto-dropped at the end of its scope, with a must-use warning (§2's trivial-dispose classes excepted). A use after disposal is caught in layers: a borrow that would outlive its local source is rejected, a use of a variable, or of a borrow of its value, after an explicit disposal that always precedes it is a compile error, and so is a use of the variable after a conditional one, and in the default, checked build any member access through a disposed reference faults deterministically (spec §28.2). This guide shows the everyday patterns; it does not restate the full rules (see spec §28).
+Bezel has no garbage collector. Every heap object has exactly one owner, and the owner is responsible for disposing it. The compiler tracks ownership and guarantees that every object is disposed exactly once, so there are no leaks and no double-frees.
 
-The whole model reduces to one question for every class-typed value: am I responsible for disposing this, or is someone else? Owned means yes. Borrowed means no.
+The model is affine. If you do not explicitly discharge an owned value, the compiler drops it at the end of its scope and warns that it went unused. The trivial-dispose classes of §2 are the exception: they draw no warning.
+
+A use after disposal is caught at several levels (spec §28.2):
+
+- A borrow that would outlive its local source is rejected at compile time.
+- If an explicit disposal always precedes a use of the variable, or of a borrow of its value, the use is a compile error. A use of the variable itself after a disposal on only some paths is a compile error too.
+- In the default, checked build, any member access through a disposed reference faults deterministically at run time.
+
+This guide shows the everyday patterns. It does not restate the full rules, which are in spec §28.
+
+For every class-typed value, the whole model comes down to one question: am I responsible for disposing this, or is someone else? Owned means yes. Borrowed means no.
 
 ---
 
@@ -15,11 +25,11 @@ using var conn := new Connection("db://localhost");  // owned, disposed at block
 var view := conn.View();                             // borrowed, disposes nothing
 ```
 
-`using var` is the workhorse. It says *I own this, dispose it when this block ends.* Plain `var` takes whatever ownership the right-hand side produced. Here `View()` returns a borrow, so `view` is a borrow and carries no obligation.
+`using var` is the workhorse. It says: I own this, so dispose it when this block ends. Plain `var` takes whatever ownership the right-hand side produced. Here `View()` returns a borrow, so `view` is a borrow and carries no obligation.
 
-You never *declare* a local `owned`; a local gets its state from how it is introduced. The two keywords split cleanly by role: `owned` describes a slot — it appears only on declarations (fields, parameters, return types; sections 5–7) and answers "what obligation does this location hold?" — while `move` performs the action: it is the *transfer marker* on a right-hand side or a call argument — `var y := move x;`, `M(move x)` — when you hand an owned value on to something that takes it, and the same verb that empties a field or slot (`move x.f`, §7). Wherever you see `move`, a named location is being emptied, now, here (§28.3).
+You never declare a local as `owned`. A local's ownership comes from the way it is introduced. The keyword `owned` appears only on declarations of fields, parameters and return types (sections 5–7), where it says what obligation that location holds. The keyword `move` is the action. You write it when you hand an owned value on to something that takes it, either on the right-hand side (`var y := move x;`) or as a call argument (`M(move x)`). The same keyword also takes a value out of a field or slot (`move x.f`, §7). Wherever you see `move`, a named location is being emptied at that point (spec §28.3).
 
-The disposal is automatic and ordered. At the end of the enclosing block, `using var` values are disposed in reverse order of declaration, including on the exception path:
+The disposal is automatic and ordered. At the end of the enclosing block, the compiler disposes `using var` values in reverse order of declaration, on the exception path too:
 
 ```bezel
 method Import(path: string)
@@ -29,29 +39,34 @@ method Import(path: string)
 end Import;
 ```
 
-You do not write cleanup code. If `ReadAll` throws, both are disposed, innermost first. If the `Parser` constructor itself throws, `file` is still disposed; `parser`, never bound, is not. A `using var` covers everything bound before the point where the exception was raised.
+You write no cleanup code. If `ReadAll` throws, both values are disposed, innermost first. If the `Parser` constructor itself throws, `file` is still disposed, and `parser` is not, because it was never bound. A `using var` covers everything bound before the point where the exception was raised.
 
-**Cleanup is not error handling.** Nothing above catches anything, and nothing needs to: disposal runs on every exit, normal or exceptional, so `Import` handles no error and leaks nothing. A `catch` is for deciding what an exception means, at a place that can act on it ([Guide 2](Bezel_Guide_02_Errors_and_Nullability.md) teaches that); cleanup belongs to owners — `using var`, owned fields, destructors — and an undo that must run only when the rest of a method does not succeed belongs to `ScopeGuard` (§10). Never write a `catch` or a `finally` where a `using var` fits; `finally` is left for the rare cleanup that is not a resource and has no owner (§10).
+Notice that nothing above catches anything. Cleanup is not error handling: disposal runs on every exit, so `Import` handles no error and leaks nothing. A `catch` is for deciding what an exception means, at a place that can act on it ([Guide 2](Bezel_Guide_02_Errors_and_Nullability.md)). Cleanup belongs to owners: `using var`, owned fields and destructors. An undo that must run only when the rest of a method fails belongs to `ScopeGuard` (§10). Never write a `catch` or a `finally` where a `using var` fits. `finally` is left for the rare cleanup that is not a resource and has no owner (§10).
 
 ---
 
 ## 2. The four ways to dispose — and the habit to unlearn
 
-There is really only one disposal mechanism. At the end of a scope, every owned value still live is disposed — on the normal path and the exception path alike. Everything else is a specialization of that one rule. You will reach for four spellings — `using var x := …`, a plain `var x := …` never moved on, `x.Dispose();` and the discard `_ := x;` — and they differ only in *when* disposal happens and whether the compiler nudges you; spec §28.3's *Choosing a disposal form* and the code-generation reference's §4.2 *Disposal-form menu* tabulate them.
+There is really only one disposal mechanism: at the end of a scope, every owned value that is still live is disposed, on the normal path and the exception path alike. Everything else is a specialization of that rule. You will use four spellings:
 
-`using var` is the default: *lives and dies here.* Plain `var` is for a value whose ownership will move on — a factory result you return, an accumulator, the best-so-far in a loop. The must-use warning then marks any path where it silently *doesn't* move on, so a leak is never quiet. An explicit `.Dispose()` is for an early or conditional release inside a longer scope. `_ := x;` disposes an unwanted owned value immediately (§9).
+- `using var x := …` is the default, for a value that lives and dies here.
+- A plain `var x := …` is for a value whose ownership will move on: a factory result you return, an accumulator, the best-so-far in a loop.
+- `x.Dispose();` is for an early or conditional release inside a longer scope.
+- The discard `_ := x;` disposes an unwanted owned value immediately (§9).
 
-One owned kind takes neither discard form: a `Task`-family value (`Task`, `Task<T>` or `OwningTask<T>`). `_ := SomeAsync();` is a compile error, and so is the anonymous binding `using var _ := SomeAsync();` — nothing can await an unnamed binding, so it is the same abandonment one scope later. Disposing a task abandons a running operation, which is a decision about the *operation*, not cleanup of a value, so the language makes you announce which decision you mean: `Task.FireAndForget(SomeAsync())` lets it run to completion and logs any exception it raises, and a named `using var t := SomeAsync();` is the unsupervised scope-end drop (spec §17.13; stdlib §6.7). Every other owned value takes all four spellings above.
+They differ only in when disposal happens and whether the compiler nudges you. With a plain `var`, the must-use warning marks any path where the value does not move on, so a leak is never quiet. Spec §28.3 (Choosing a disposal form) and the code-generation reference's §4.2 (Disposal-form menu) tabulate them.
 
-**The habit to unlearn.** Elsewhere, a trailing `foo.Dispose()` at the end of a block is the anti-pattern `using` blocks exist to kill, because a thrown exception skips the trailing call. In Bezel the unwinding edge *always* disposes live owned values, so a trailing `Dispose()` is exception-safe by construction. It therefore never means "cleanup plumbing." It means one thing only: *release this early.* Auto-drop is the safety net underneath all four forms. You are choosing *when* and *how loudly*, never *whether*. And *loudly* has a meaning: disposing a resource is an effect — a file closes, a lock releases, a subscription unhooks — and the spellings say where effects fire, the warning firing exactly where none says so.
+One kind of owned value takes neither discard form: the `Task` family (`Task`, `Task<T>` and `OwningTask<T>`). `_ := SomeAsync();` is a compile error. So is the anonymous binding `using var _ := SomeAsync();`, because nothing can await an unnamed binding, so it is the same abandonment one scope later. Disposing a task abandons a running operation. That is a decision about the operation, not cleanup of a value, so the language makes you say which decision you mean. `Task.FireAndForget(SomeAsync())` lets the task run to completion and logs any exception it raises. A named `using var t := SomeAsync();` drops it, unsupervised, at scope end (spec §17.13; stdlib §6.7). Every other owned value takes all four spellings.
 
-**When there is nothing to dispose: trivial-dispose classes — a ceremony exemption, never a lifetime one.** A class with no destructor, no `owned` field of non-trivial-dispose type and no field of move-only value type (an owning inline array or an owning choice), on a trivial-dispose base, has a disposal that runs no user code, so the compiler drops the ceremony — no `using var` owed, no must-use warning — but never the tracking: the instance still has one owner, is freed at that owner's release point, and every borrow rule in §3 applies to it (spec §28.9). The everyday sighting is the accumulator, `var sb := new StringBuilder(); … return sb.ToString();`, with no `using var` and no warning. Where the exemption reaches, why the classification is part of a public class's contract, and why a fresh trivial-dispose value handed to a borrowing collection is still rejected are spec §28.9 and the code-generation reference's §4.1 and §4.5.
+That brings us to the habit to unlearn. In other languages, a trailing `foo.Dispose()` at the end of a block is the anti-pattern that `using` blocks exist to kill, because a thrown exception skips the call. In Bezel the unwinding edge always disposes live owned values, so a trailing `Dispose()` is exception-safe by construction. It never means cleanup plumbing, only "release this early". Auto-drop is the safety net under all four forms. You choose when a disposal happens and how loudly it is announced, never whether it happens. Loudness matters because disposing a resource is an effect: a file closes, a lock releases, a subscription unhooks. The spellings show where effects fire, and the must-use warning fires exactly where no spelling says so.
+
+Some classes have nothing to dispose. A class is trivial-dispose when it has no destructor, no `owned` field of a non-trivial-dispose type, no field of a move-only value type (an owning inline array or an owning choice), and a trivial-dispose base. Its disposal runs no user code, so the compiler drops the ceremony: no `using var` is owed and no must-use warning fires. The exemption covers ceremony only, never lifetime. The compiler still tracks the instance: it has one owner, it is freed at that owner's release point, and every borrow rule in §3 applies to it (spec §28.9). The everyday case is an accumulator, `var sb := new StringBuilder(); … return sb.ToString();`, with no `using var` and no warning. Spec §28.9 and the code-generation reference's §4.1 and §4.5 explain where the exemption reaches, why the classification is part of a public class's contract, and why handing a fresh trivial-dispose value to a borrowing collection is still rejected.
 
 ---
 
 ## 3. Borrowing: the default for "just let me use it"
 
-A method that only *uses* an object should borrow it, not own it. Borrowing is the absence of `owned`:
+A method that only uses an object should borrow it, not own it. Borrowing is simply the absence of `owned`:
 
 ```bezel
 method PrintSummary(account: BankAccount)        // borrows account
@@ -59,11 +74,11 @@ method PrintSummary(account: BankAccount)        // borrows account
 end PrintSummary;                                // disposes nothing
 ```
 
-The caller keeps ownership; `PrintSummary` cannot dispose `account` and cannot return it. It *can* stash a reference in a plain, non-owned field — the back-reference discipline of §5 — but it cannot take ownership. This is the common case: most methods borrow.
+The caller keeps ownership. `PrintSummary` cannot dispose `account` and cannot return it. It can store a reference in a plain, non-owned field (the back-reference pattern of §5), but it cannot take ownership. This is the common case: most methods borrow.
 
-A stashed reference is not proved safe. That the target outlives the holder is your promise, not something the compiler checks: the store is a recorded trust admission (spec §28.3.1, kernel K4.3), and the run-time backstop is checked mode's disposed flag (K4.1), which faults a use of the reference after the target's disposal as a `DisposedAccessException` in the default build. Building with `--report-trust-admissions` lists such sites (spec §28.3.12), and when a method means to keep what it is passed, a `scoped` class-typed parameter is the spelling the compiler checks statically (spec §28.14; §5 shows it). Shrinking this trust surface — derived retention, weak references over owned objects, a strict mode — is ongoing work: see the research notes [trust admissions by kind](research/trust-admissions-by-kind/README.md) and [the trust-report review](research/trust-report-review/REVIEW.md), and the open work package [#7509](https://github.com/s8lap/bezel-lang/issues/7509).
+A stored reference is not proved safe, though. That the target outlives the holder is your promise, not something the compiler checks; §5 explains the trade, its run-time backstop, and `scoped`, the spelling the compiler checks statically. Work to shrink this trust surface, through derived retention, weak references over owned objects and a strict mode, is ongoing: see the research notes [trust admissions by kind](research/trust-admissions-by-kind/README.md) and [the trust-report review](research/trust-report-review/REVIEW.md), and the open work package [#7509](https://github.com/s8lap/bezel-lang/issues/7509).
 
-A borrow is valid only while its *source* stays alive. The compiler enforces this; you cannot return a borrow that outlives what it points into:
+A borrow is valid only while its source stays alive. The compiler enforces this, so you cannot return a borrow that outlives what it points into:
 
 ```bezel
 method Leak(): View
@@ -72,9 +87,9 @@ method Leak(): View
 end Leak;
 ```
 
-The fix is to return an owned value instead (section 6), or to let the caller, who owns the source, take the borrow itself. A method whose return type is a plain class type like `View` can hand out a borrow only of a source every caller can re-establish — its receiver (for an extension method, the receiver parameter) — so a view of a borrowed *parameter* cannot be returned that way either (spec §28.3, *Borrow lifetime rules*).
+There are two fixes: return an owned value instead (§6), or let the caller, who owns the source, take the borrow itself. A method whose return type is a plain class type like `View` can hand out a borrow only of a source that every caller can re-establish. That means its receiver, or for an extension method the receiver parameter. So it cannot return a view of a borrowed parameter either (spec §28.3, Borrow lifetime rules).
 
-Dispose after the last use. Disposing a source early while a borrow of it exists is allowed — the `Dispose()` is announced where it stands, and the disposed flag backstops every later use — but a use of the borrow that the disposal *always* precedes is rejected at compile time (spec §28.2):
+Dispose a source after the last use of its borrows. Disposing a source early while a borrow of it exists is allowed: the `Dispose()` call is visible where it stands, and the disposed flag guards every later use. But if the disposal *always* precedes a use of the borrow, the compiler rejects that use (spec §28.2):
 
 ```bezel
 var c := new Connection("...");
@@ -83,13 +98,13 @@ c.Dispose();
 v.Show();               // ERROR: the disposal of `c` precedes this use of `v` on every path
 ```
 
-Move the `Dispose()` after the last use of `v`, or let `c` be a `using var` and drop the call. The same error reaches a use of `c` itself after `c.Dispose()`. Only a disposal the compiler cannot prove — one branch of an `if`, the end of a loop body before the next iteration's use — is left to the run time, where a use through the borrow raises `DisposedAccessException` in the default, checked build (spec §28.2).
+Move the `Dispose()` after the last use of `v`, or make `c` a `using var` and drop the call. The same error applies to a use of `c` itself after `c.Dispose()`. Only a disposal the compiler cannot prove is left to run time, such as one in a single branch of an `if`, or one at the end of a loop body before the next iteration's use. There, a use through the borrow raises `DisposedAccessException` in the default, checked build.
 
 ---
 
 ## 4. How an expression's ownership is decided
 
-You rarely think about this explicitly, but it is worth seeing once. The right-hand side of an assignment has an ownership state determined by its form:
+You rarely think about this, but it is worth seeing once. The form of the right-hand side decides its ownership:
 
 ```bezel
 using var a := new Buffer();          // new T(...)            -> owned
@@ -99,16 +114,16 @@ var d := registry.Find("key");        // returns Buffer (no owned) -> borrowed
 var t := source.PrefetchAsync();      // returns Task<Buffer>  -> owned (task calls mint)
 var q := xs.Where(p);                 // returns a lazy query  -> owned (calls mint)
 var parts := line.Split(':');         // returns owned Array<string> -> owned (trivial-dispose: no ceremony, §2)
-var e := move holder.slot with fresh; // take out of an owned field, storing `fresh` into it in the same step -> owned (§7)
+var e := move holder.slot with fresh; // takes the field's value, stores `fresh` in its place -> owned (§7)
 ```
 
-The rule of thumb: `new` and any method whose return type says `owned` give you an owned value (you must discharge it). A plain field read or — outside the mint-announcing families — a plain (non-`owned`) return from an *instance* method is a borrow (you must not). Three refinements cover the rest:
+The rule of thumb: `new`, and any method whose return type says `owned`, give you an owned value, which you must discharge. A plain field read is a borrow, and so is a plain (non-`owned`) return from an instance method, outside the mint-announcing families described below. You must not discharge a borrow. Three refinements cover the rest:
 
-- Outside the mint-announcing families, a *static* method's class-typed return must say `owned` — the compiler rejects the unmarked form, so a static signature always tells you whether you own the result.
-- A call whose declared return type is mint-announcing — `Task`/`Task<T>`/`OwningTask<T>`, or an iterable/enumerator interface or a lazy query — is owned no matter the callee: calls mint a fresh frame, no marker needed. A stored task or collection view is re-exposed as a property, whose read is a borrow.
+- A static method's class-typed return must say `owned`, outside the mint-announcing families. The compiler rejects the unmarked form, so a static signature always tells you whether you own the result.
+- A call whose declared return type is mint-announcing is owned whatever the callee. The mint-announcing types are `Task`, `Task<T>` and `OwningTask<T>`, the iterable and enumerator interfaces, and lazy queries. Such calls mint a fresh frame, so no marker is needed. A stored task or collection view is exposed as a property instead, and reading a property is a borrow.
 - A generic call returning bare `T` at a class or interface type argument, like `Math.Max(a, b)` over two class-typed values, is a borrow of its arguments.
 
-`Split` is the producer people miss: its result is owned — a fresh array, not a borrow of the string — though `Array<T>` is trivial-dispose, so no ceremony is owed (§2). It also keeps every segment, empty ones included: `"a::b".Split(':')` is `["a", "", "b"]`, and a tokenizer filters explicitly — `line.Split(':').Where(lambda(w) => w.Length > 0)` (stdlib §9.6).
+`Split` is the producer people miss. Its result is owned, a fresh array rather than a borrow of the string, but `Array<T>` is trivial-dispose, so no ceremony is owed (§2). It also keeps every segment, empty ones included: `"a::b".Split(':')` is `["a", "", "b"]`. A tokenizer filters explicitly: `line.Split(':').Where(lambda(w) => w.Length > 0)` (stdlib §9.6).
 
 When in doubt, the spec's producers table (§28.3) is exhaustive.
 
@@ -116,7 +131,7 @@ When in doubt, the spec's producers table (§28.3) is exhaustive.
 
 ## 5. Owning fields: objects that hold other objects
 
-A field marked `owned` belongs to its containing object exclusively and is auto-disposed with it:
+A field marked `owned` belongs exclusively to its containing object and is disposed automatically with it:
 
 ```bezel
 class BankAccount(owner: Customer)
@@ -126,15 +141,13 @@ class BankAccount(owner: Customer)
 end BankAccount;
 ```
 
-Three things to copy from this:
+There are three things to copy from this example. First, resources you create and control are `owned`. `_transactions` is disposed when the `BankAccount` is disposed, and no destructor is needed for that. Second, back-references are not `owned`. `_owner` points up to something that should outlive this object. This object did not create it and must not dispose it, and marking it `owned` would be a double-free waiting to happen. Third, a class whose only resources are `owned` fields needs no destructor. The compiler-generated cleanup disposes them in reverse declaration order. It null-checks a nullable field first, and a null field disposes nothing. Write a destructor only for native or foreign resources.
 
-- **Resources you create and control are `owned`.** `_transactions` is disposed automatically when the `BankAccount` is disposed — no destructor needed.
-- **Back-references are not `owned`.** `_owner` points *up* to something that should outlive this object (your promise, not the compiler's proof — see below); this object did not create it and must not dispose it. Marking it `owned` would be a double-free waiting to happen.
-- **A class whose only resources are `owned` fields needs no destructor.** The compiler-generated cleanup disposes them in reverse declaration order (a nullable field is null-checked first; a null field disposes nothing). Write a destructor only for native/foreign resources.
+`owned` applies only to fields of class or interface type, or of a bare type parameter. `string` and function-typed fields are runtime-managed and cannot be `owned`; the compiler will tell you.
 
-`owned` is only for fields of class or interface type (or a bare type parameter). `string` and function-typed fields are runtime-managed and cannot be `owned` (the compiler will tell you).
+The compiler admits `_owner` above because it comes from a constructor parameter, and that is all it checks. A borrow of a local may never be stored in a field, because the local dies at scope end and the object outlives it. A borrow of a plain parameter or of `this` may be stored (spec §28.3). Whether the `Customer` really outlives the `BankAccount` is your promise, not the compiler's proof. It is a recorded trust clause (spec §28.3.1, kernel K4.3). Checked mode's disposed flag backs it up (K4.1): if the guess is wrong, the default, checked build raises `DisposedAccessException` when the reference is used (spec §28.2), and only a build that explicitly selects unchecked disposal has undefined behavior. That is the right trade for most back-references, and this guide's examples make it. To see every place you make it, build with the compiler's `--report-trust-admissions` switch (spec §28.3.12). Each such store then draws a warning that names the source you are trusting and the static spellings that would replace the trust.
 
-**The back-reference's guarantee is yours — unless you say `scoped`.** `_owner` above is admitted because it comes from a constructor parameter, and that is exactly how much the compiler checks: a borrow of a *local* may never land in a field (the local dies at scope end, which the object outlives), while a borrow of a plain parameter or of `this` may (spec §28.3). Whether the `Customer` really outlives the `BankAccount` is *not* checked — it is a recorded trust clause (spec §28.3.1; kernel K4.3), and a wrong guess is a `DisposedAccessException` in the default, checked build (spec §28.2) and undefined behavior only in a build that explicitly selects unchecked disposal. That is the right trade for most back-references, and it is what this guide's examples use — and when you want to see every place you are making it, build in the trust-admission report mode (spec §28.3.12; the compiler's `--report-trust-admissions` switch): each such store draws a warning naming the source you are trusting and the static spellings that would replace the trust. When you want the compiler to *prove* the lifetime instead, mark the parameter `scoped` — and the argument too:
+When you want the compiler to prove the lifetime instead, mark the parameter `scoped`, and mark the argument too:
 
 ```bezel
 class Statement
@@ -151,44 +164,52 @@ method PrintStatement(customer: Customer)
   using var acct := new BankAccount(customer);         // the source: declared BEFORE the holder
   using var stmt := new Statement(scoped acct);        // the marker at the call site, too (spec §22.3)
   stmt.Print();
-end PrintStatement;                                    // stmt disposed first, then acct — the order the proof relies on
+end PrintStatement;                                    // stmt disposed first, then acct: the order the proof relies on
 ```
 
-Three things together make this static: the source must be declared *before* the holder, the source is frozen while the holder lives (no `move`, no reassignment, no `acct.Dispose()`), and locals are disposed in reverse declaration order. So `acct` provably outlives `stmt`, its destructor included — spec §28.14 calls the bound on the *source* fully static, with no recorded trust clause. What a field read through `acct` or `this` points at can still be overwritten under the holder, and that is checked mode's business — the same posture every field borrow has. One shape is caught earlier: a local copy of a field (`var b := _w;`) used after a reassignment or explicit disposal of that field in the same straight run of code, with no call in between that could have moved the value out, is rejected at the use (spec §28.7, *Use after a dominating field write*) — use the copy first, or take the value out with `move _w with …`. The `scoped` keyword changes nothing about the field: it is the same plain back-reference, and a plain (non-`scoped`) parameter stored the §5 way stays legal under the trust regime. A source that is itself a plain *parameter* of the enclosing method needs no freeze — it already outlives every local.
+Three facts together make this static. The source must be declared before the holder. The source is frozen while the holder lives: no `move`, no reassignment, no `acct.Dispose()`. And locals are disposed in reverse declaration order. So `acct` provably outlives `stmt`, including `stmt`'s destructor. Spec §28.14 calls this bound on the source fully static, with no recorded trust clause.
 
-The shortest spelling of the same holder is a primary constructor: `class Statement(scoped account: BankAccount) … end Statement;` — a body that reads `account` gets the plain back-reference field synthesized for it, and the call site, the `using var` holder, the freeze and the disposal order are exactly as above (spec §22.10).
+The bound covers the source, not what its fields point at. What a field read through `acct` or `this` points at can still be overwritten while the holder lives, and checked mode covers that, as it does for every field borrow. One such case is caught at compile time. A local copy of a field (`var b := _w;`) is rejected at its use if the field was reassigned or explicitly disposed before the use, in the same straight run of code, with no call in between that could have moved the value out (spec §28.7, Use after a dominating field write). Use the copy first, or take the value out with `move _w with …`.
 
-Three shapes the compiler rejects, each with a one-line remedy. `new Statement(scoped new BankAccount(customer))` — a fresh temporary dies at the end of the statement; bind it to a `using var` first. `var stmt := new Statement(scoped acct)` — the holder must be a `using var` local (or `this`) so the compiler has a lifetime to bound by; a plain `var` holder admits no borrow argument at all. And inside `Statement`, the scoped parameter may be stored in a plain field of `this` or forwarded to another `scoped` parameter on `this`, never returned or stored in another object (spec §28.14).
+The `scoped` keyword changes nothing about the field. It is the same plain back-reference, and storing a plain (non-`scoped`) parameter the way `BankAccount` does stays legal under the trust regime. A source that is itself a plain parameter of the enclosing method needs no freeze, because it already outlives every local.
 
-When to reach for it: holders that are built and discarded next to their source — readers, cursors, views, guards. When the holder will outlive the scope it was built in, the freeze would outlive it too; keep the plain form there and let checked mode stand behind it.
+The shortest spelling of the same holder is a primary constructor: `class Statement(scoped account: BankAccount) … end Statement;`. If the body reads `account`, the compiler synthesizes the plain back-reference field for it. The call site, the `using var` holder, the freeze and the disposal order stay exactly as above (spec §22.10).
+
+The compiler rejects three shapes, each with a simple remedy (spec §28.14):
+
+- `new Statement(scoped new BankAccount(customer))`: a fresh temporary dies at the end of the statement. Bind it to a `using var` first.
+- `var stmt := new Statement(scoped acct)`: the holder must be a `using var` local (or `this`), so that the compiler has a lifetime to bound by. A plain `var` holder admits no borrow argument at all.
+- Inside `Statement`, the scoped parameter may be stored in a plain field of `this` or forwarded to another `scoped` parameter on `this`. It may never be returned or stored in another object.
+
+Reach for `scoped` on holders that are built and discarded next to their source: readers, cursors, views, guards. When the holder will outlive the scope it was built in, the freeze would have to outlive that scope too. Keep the plain form there and let checked mode back it up.
 
 ---
 
 ## 6. Returning ownership: factory and transfer methods
 
-If a method *creates* something the caller must own, say so with an `owned` return type:
+If a method creates something the caller must own, say so with an `owned` return type:
 
 ```bezel
 method CloneBuffer(): owned Buffer
   var fresh := new Buffer();   // owned, because `new` produces an owned value
   fresh.CopyFrom(_source);
-  return fresh;                // the owned value reaches the `owned` return — done
+  return fresh;                // the owned value reaches the `owned` return: done
 end CloneBuffer;
 ```
 
-Note this is plain `var`, not `using var`. Ownership is tracked on the value no matter how the local is declared — `new` produces an owned value. An owned value *should* reach a discharge point before the method ends: an `owned` field, a `using var`, an `owned` parameter, an `owned` return, an explicit `.Dispose()`, or the discard `_ := …`. If it reaches none, it is auto-dropped at scope end and the compiler warns (§2). `return fresh` under the `owned` return type *is* such a discharge point, so the obligation is discharged by the return itself. (Transferring a *named* owned local into another local or a `using var` is spelled with the marker, `:= move x` — §8.) Nothing is disposed here; ownership transfers to the caller, who writes:
+Note that this is plain `var`, not `using var`: the compiler tracks ownership on the value however the local is declared. An owned value should reach a discharge point before the method ends: an `owned` field, a `using var`, an `owned` parameter, an `owned` return, an explicit `.Dispose()`, or the discard `_ := …`. If it reaches none, it is dropped at scope end and the compiler warns (§2). (To transfer a named owned local into another local or a `using var`, you write the marker, `:= move x`; see §8.) Here, `return fresh` under the `owned` return type is the discharge point. Nothing is disposed. Ownership passes to the caller, who writes:
 
 ```bezel
 using var s := factory.CloneBuffer();   // caller now owns it, disposes it
 ```
 
-When would you use `using var` here instead? Not for this factory shape at all. `using var` means *scope-pinned*: its value is disposed at this block's end and can never be moved out. `using var fresh := new Buffer(); … return fresh;` is a compile error ("cannot move out of `using var`"; spec §28.3). The factory idiom is plain `var`, and it is already exception-safe as written. If `CopyFrom` throws, `fresh` is a live owned value on the unwinding path, and the exception-path discharge (spec §28.3) disposes it during unwinding — you write no cleanup code. And if some normal path drops `fresh` without returning it, it auto-drops at scope end with the must-use warning rather than leaking. The division of labor is intent: `using var` when the value should live and die in this scope; plain `var` when ownership will move on.
+Why not `using var` in the factory? Because `using var` means scope-pinned: the value is disposed at this block's end and can never be moved out. `using var fresh := new Buffer(); … return fresh;` is a compile error ("cannot move out of `using var`"; spec §28.3). The factory idiom is plain `var`, and it is already exception-safe: if `CopyFrom` throws, the compiler disposes `fresh` during unwinding (spec §28.3), and a normal path that drops it draws the must-use warning (§2). So choose by intent: `using var` when the value should live and die in this scope, plain `var` when ownership will move on.
 
-This is the one legal way to *transfer* an owned value past a method boundary. A method may also hand out a borrow of an owned field: a *bare read* of the field, returned through a non-`owned` return type, borrows the field (spec §28.6). The caller may read it but may not dispose it, store it as owned, or use it past the receiver's lifetime. The field's owner still disposes it. To hand the caller *ownership*, `move` the field out through an `owned` return type:
+An `owned` return is the one legal way to transfer an owned value out to the caller. A method may also hand out a borrow of an owned field: returning a bare read of the field through a non-`owned` return type borrows the field (spec §28.6). The caller may read it but may not dispose it, store it as owned, or use it past the receiver's lifetime; the field's owner still disposes it. A dedicated borrowing view works the same way. To give the caller ownership, `move` the field out through an `owned` return type (§7):
 
 ```bezel
 method GetTransactions(): Array<Transaction>
-  return _transactions;       // OK: borrows the field — the caller may read
+  return _transactions;       // OK: borrows the field. The caller may read
                               //   it but not dispose or store it as owned.
 end GetTransactions;
 
@@ -198,15 +219,18 @@ method TakeTransactions(): owned Array<Transaction>
 end TakeTransactions;
 ```
 
-So a caller that needs to *look at* `_transactions` gets a borrow (the bare-field-read return above, or a dedicated borrowing view); a caller that must *take* it uses `move` with an `owned` return (next section).
+Returning a lazy pipeline is fine, as long as it runs over your own inputs. A method may build and return a lazy query, an iterator or a `Task` over its own parameters or receiver, even though the returned frame borrows them: `static method Evens(xs: Array<int>): IEnumerable<int> => xs.Where(IsEven);`. An instance or extension method has the same contract in the same unmarked spelling, because every iterable-family call mints whatever the callee kind; `owned` is admissible as emphasis (spec §28.3). The caller re-establishes the borrow against its own argument and must keep that argument alive while it enumerates, or, for a returned `Task`, until the task settles. The returned task is itself caller-owned (task calls mint), so the caller discharges it like any other owned value.
 
-Returning a lazy pipeline is fine — over your own inputs. A method may build and return a lazy query (or an iterator, or a `Task`) over its *own parameters or receiver*, even though the returned frame borrows them: `static method Evens(xs: Array<int>): IEnumerable<int> => xs.Where(IsEven);` (an instance or extension form is the same contract in the same unmarked spelling — every iterable-family call mints, whatever the callee kind; spec §28.3 — with `owned` admissible as emphasis). The caller re-establishes that borrow against its *own* argument and must keep it alive while it enumerates — for a returned `Task`, until the task settles. The returned task is itself caller-owned (task calls mint, spec §28.3), so it is discharged like any other owned value. What you may *not* return this way is a pipeline over a local you created inside the method; that borrow would dangle. Materialize it instead — but only where materializing actually gives the elements an owner: at a borrow-free value element type an `owned Array<T>` is the answer (a value element that holds a borrow — a span, a record over an object — is copied with its borrow, and the copy is checked where it lands as the local's own `Add` was, spec §9.7), while at a class or interface element type `ToArray()` returns a *borrowing* array whose slots still borrow the local's elements and dangles exactly as the pipeline did (stdlib §5). There, hand the ownership out: build the elements into an owning collection and return it, or expose them through an owning enumeration (`IOwningEnumerable<T>` — `Drain()` where the source is already an owning collection).
+What you may not return this way is a pipeline over a local created inside the method, because that borrow would dangle. Materialize it instead, but only where materializing actually gives the elements an owner:
+
+- At a borrow-free value element type, return an `owned Array<T>`. A value element that holds a borrow, such as a span or a record over an object, is copied with its borrow, and the copy is checked where it lands, as the local's own `Add` was (spec §9.7).
+- At a class or interface element type, `ToArray()` does not help. It returns a borrowing array whose slots still borrow the local's elements, so it dangles exactly as the pipeline did (stdlib §5). Hand the ownership out instead: build the elements into an owning collection and return it, or expose them through an owning enumeration (`IOwningEnumerable<T>`, or `Drain()` where the source is already an owning collection).
 
 ---
 
 ## 7. `move`: handing an owned field's contents away
 
-To transfer an owned field *out* of its container, use `move`. A field is never left empty: `move _f with e` stores the owned replacement `e` into the field in the same step that takes the old value (spec §28.8.1, the replacing `move`), and for a *nullable* owned field the replacement may be left off — `move _log` stores `null`:
+To transfer an owned field out of its container, use `move`. A field is never left empty. `move _f with e` stores the owned replacement `e` into the field in the same step that takes the old value (spec §28.8.1, the replacing `move`). For a nullable owned field you may leave the replacement off, and `move _log` stores `null`:
 
 ```bezel
 // Field declared nullable, so a bare `move` leaves null behind.
@@ -216,7 +240,7 @@ method DetachLog(): owned Logfile?
 end DetachLog;
 ```
 
-For a non-nullable field the replacement is required, and the expression that builds it is evaluated before the exchange, so a constructor that throws leaves the field exactly as it was:
+For a non-nullable field the replacement is required. The compiler evaluates the expression that builds it before the exchange, so a constructor that throws leaves the field exactly as it was:
 
 ```bezel
 // A non-nullable owned field this time: private owned _log: Logfile;
@@ -226,13 +250,15 @@ method Rotate()
 end Rotate;                                                  // old disposed here
 ```
 
-Forgetting the replacement on a non-nullable field is a compile error naming the fix (`move _log with fresh`, or a `Logfile?` declaration), not a runtime surprise, and there is no "restore before exit" discipline to remember: nothing is ever empty, so calls, `await`s and early returns after the `move` need no care. The same form works on an owned field of any object you hold — a parameter, a local (`move h.item with fresh`), and `return move h.item with fresh;` is fine whatever `h` is — and on owning-collection slots (`move buffer[i]`, §28.11; a nullable buffer slot takes bare, an `OwningArray<T>` slot needs `with`, or use `PopAt`). As the transfer marker, `move` also consumes named bindings (`move x`; §1, §8). See spec §28.8.1 (the move expression) and §28.11 (collection element ownership).
+If you forget the replacement on a non-nullable field, you get a compile error that names the fix (`move _log with fresh`, or a `Logfile?` declaration), not a runtime surprise. There is also no "restore before exit" discipline to remember. Nothing is ever empty, so calls, `await`s and early returns after the `move` need no care.
+
+The same form works on an owned field of any object you hold, such as a parameter or a local (`move h.item with fresh`), and `return move h.item with fresh;` is fine whatever `h` is. It also works on owning-collection slots (`move buffer[i]`, spec §28.11). A nullable buffer slot takes a bare `move`, while an `OwningArray<T>` slot needs `with`, or you can use `PopAt`. As the transfer marker, `move` also consumes named bindings (`move x`; §1, §8).
 
 ---
 
 ## 8. The one rule that will actually trip you: branch joins
 
-This is the most common compile error newcomers hit. If two branches of an `if` leave the same variable in *different* ownership states, the merge is rejected: one path has a disposal obligation the other does not, and silently dropping it would leak:
+This is the most common compile error newcomers hit. If two branches of an `if` leave the same variable in different ownership states, the compiler rejects the merge. One path has a disposal obligation the other does not, and silently dropping it would leak:
 
 ```bezel
 var x: Buffer;
@@ -244,9 +270,9 @@ end;
 // ERROR at the merge: x is owned on one branch, borrowed on the other
 ```
 
-The compiler will not guess. You equalize the branches yourself, one of two ways.
+The compiler will not guess. You equalize the branches yourself, in one of two ways.
 
-**Pattern A — make both branches borrow a source that outlives the `if`.** The goal: `target` is a borrow on both branches, and each branch's borrow source lives past the merge. Here is a realistic method. A writer sends bytes either to a caller-supplied stream or, if none is given, to its own file-backed stream held as a field. Whichever is chosen must still be valid *after* the `if`, where the bytes are actually written.
+Pattern A makes both branches borrow a source that outlives the `if`. Here is a realistic method. A writer sends bytes either to a caller-supplied stream or, if none is given, to its own file-backed stream held in a field. Whichever is chosen must still be valid after the `if`, where the bytes are actually written.
 
 ```bezel
 class ResponseWriter
@@ -254,14 +280,10 @@ class ResponseWriter
   private owned _fallback: FileStream :=
       new FileStream("responses.log", FileMode.Append);
 
-  // `dest` is a borrowed parameter (no `owned`) — the caller owns it and
-  // guarantees it outlives this call. `_fallback` is a field — it lives as
-  // long as this ResponseWriter. Both outlive the `if` below.
+  // `dest` is borrowed: the caller keeps it alive for this call.
+  // `_fallback` lives as long as this writer.
   public method Write(dest: Stream?, payload: Array<byte>)
-    // Both `dest` and `_fallback` are borrows (this method owns neither),
-    // so they share ownership and `??` is well-formed. `??` is rejected
-    // only when its two sides disagree on ownership (see the note after
-    // this section on why `dest ?? new FileStream(...)` does not compile).
+    // Both sides are borrows, so `??` is well-formed (see below).
     var target: Stream := dest ?? _fallback;   // borrows whichever is chosen
     target.Write(payload, 0, payload.Count);
     target.Flush();
@@ -269,9 +291,9 @@ class ResponseWriter
 end ResponseWriter;
 ```
 
-`dest ?? _fallback` reads: use `dest` if the caller supplied one, otherwise our `_fallback` field. Both are borrows, so the result is a borrow. `target`'s source is whichever of the two long-lived objects was selected; both outlive the method, so the post-merge use is sound. This is the same code as the explicit form below, written the way you would reach for in most languages. Here it happens to be legal because the ownership matches.
+`dest ?? _fallback` uses `dest` if the caller supplied one, otherwise our `_fallback` field. Both are borrows of objects that outlive the method, so the result is a borrow and the use after the selection is sound. This is the form you would write in most languages, and here it is legal because the ownership matches.
 
-The explicit `if` is equivalent and is what you write when the per-branch logic needs more than a single selection, or when you want the ownership of each branch documented in a comment:
+The explicit `if` is equivalent. Write it when a branch needs more than a single selection, or when you want to document each branch's ownership in a comment:
 
 ```bezel
   public method Write(dest: Stream?, payload: Array<byte>)
@@ -288,9 +310,9 @@ The explicit `if` is equivalent and is what you write when the per-branch logic 
   end Write;
 ```
 
-Each branch only *selects* `target` — binding it either to the caller's `dest` or to the long-lived `_fallback` field, never to a branch-local. That is what makes the merge legal: at the post-merge `target.Write(...)`, the borrow's source (`dest` or `_fallback`) is still alive. The actual write happens exactly once, after the merge, through whichever source was chosen.
+Each branch only selects `target`, never binding it to a branch-local, so the borrow's source is still alive at the write after the merge.
 
-The mistake to avoid is introducing a short-lived owned stream in a branch and binding `target` to it. Here is the same method written wrongly — it parses and type-checks; only the borrow rule is violated:
+The mistake to avoid is creating a short-lived owned stream in a branch and binding `target` to it. Here is the same method written wrongly. It parses and type-checks; only the borrow rule is violated:
 
 ```bezel
 public method Write(dest: Stream?, payload: Array<byte>)
@@ -301,24 +323,26 @@ public method Write(dest: Stream?, payload: Array<byte>)
     using var probe := new FileStream("tmp", FileMode.Create);
     target := probe;       // probe is disposed at this branch's end...
   end;
-  target.Write(payload, 0, payload.Count);   // ...so target dangles here — ERROR
+  target.Write(payload, 0, payload.Count);   // ...so target dangles here: ERROR
   target.Flush();
 end Write;
 ```
 
-`probe` is discharged when the else-branch closes, so at the post-merge `target.Write(...)` the borrow's source is already gone. The borrow checker rejects this — and it rejects it *early*, right at `target := probe;`. A borrow may not be assigned to a variable whose scope outlives the borrow's source; here `target` is method-scoped and `probe` lives only in the else-branch. So the diagnostic points at that assignment and names the source `probe` that `target` would outlive — you do not have to wait for the post-merge use to see it. (The genuinely *mixed* owned/borrowed merge at the start of this section is the one reported at the merge point.) If a branch genuinely needs a short-lived owned object, let it finish its work and be discharged inside the branch. Bind the post-merge variable from something longer-lived: a borrowed parameter, a field, or a value the caller owns.
+`probe` is disposed when the else-branch closes, so by the post-merge `target.Write(...)` the borrow's source is gone. The compiler reports this early, at `target := probe;`: a borrow may not be assigned to a variable whose scope outlives the borrow's source, and `target` lives for the whole method while `probe` lives only in the else-branch. The diagnostic names `probe` as the source that `target` would outlive. (The mixed owned/borrowed merge at the start of this section is the one reported at the merge point.) If a branch really needs a short-lived owned object, let it finish its work and be disposed inside the branch. Bind the post-merge variable from something longer-lived: a borrowed parameter, a field, or a value the caller owns.
 
-Why not just `target := dest ?? new FileStream(...)`? Earlier in this section, `dest ?? _fallback` *did* work — because both sides were borrows. Replacing `_fallback` with `new FileStream(...)` breaks it, and the contrast is the whole point. `dest` is a borrow (you do not own it); `new FileStream(...)` is owned (you must dispose it). `??` cannot yield "a borrow or an owned value depending on which side ran" — that is the rejected mixed-ownership merge from §8, just written as an expression. The working version coalesced two borrows. This one tries to coalesce a borrow with an owned value, and Bezel makes you resolve the ambiguity the null-coalescing operator would otherwise hide.
+Why not just write `target := dest ?? new FileStream(...)`? Because `dest` is a borrow and `new FileStream(...)` is owned, and `??` cannot produce "a borrow or an owned value, depending on which side ran". That is the rejected mixed-ownership merge again, written as an expression. Bezel makes you resolve the ambiguity that the operator would otherwise hide.
 
-`??` is not broken, though — it is exactly right when both sides share ownership. The common case is supplying a default for a runtime-managed value like `string` (which is never owned, so there is no ambiguity):
+`??` is not broken, though. It is exactly right when both sides share ownership. The common case is a default for a runtime-managed value like `string`, which is never owned, so there is no ambiguity:
 
 ```bezel
 var displayName: string := user?.Name ?? "Anonymous";   // both sides are string
 ```
 
-`a ?? b` returns `a` when non-null, else `b`. The right side may be `T` or `T?`, and the result is nullable exactly when the right side is: `user?.Name ?? "Anonymous"` is a plain `string`, while `primary ?? fallback` over two `string?`s stays `string?`. A left side declared non-nullable types the same way — the right side must still convert to `T` or `T?`, and the result is `T` — but since it is never null the right side never runs, and the compiler warns (spec §7.7; for `??=`, the warning is that the assignment never happens, spec §6.6). A binding's declared type decides, so a `string?` that flow narrowing has made non-null stays silent, and so does an operand whose type is an unconstrained type parameter. The compiler does not check or warn yet ([#8596](https://github.com/s8lap/bezel-lang/issues/8596)). It works whenever `a` and `b` agree on ownership: two `string`s, two borrows (their sources need not match; the result is a borrow you use while both stay live), or two owned values *freshly produced in the arms*. Writing two *named* owned locals as the arms makes it a borrow merge instead — a named owned binding read as an arm is a borrow, never a silent consume; so to coalesce two owned locals into one owned result, use the marked arms — `(if a <> null then move a else move b)` — or an explicit `if`/`else` with `move` transfers (Pattern B below). `??` is rejected only when the two sides disagree on ownership (and the marker is never written in a `??` operand — spec §28.3) — the same single rule §8 is about. The `?.` (null-conditional) and `??=` (assign-if-null) operators follow the same principle.
+`a ?? b` returns `a` when it is non-null, else `b`. The right side may be `T` or `T?`, and the result is nullable exactly when the right side is: `user?.Name ?? "Anonymous"` is a `string`, while `primary ?? fallback` over two `string?`s stays `string?`. Over a left side declared non-nullable, the right side must still convert to `T` or `T?` and the result is `T`, but the right side never runs, so the compiler warns (spec §7.7; for `??=`, the warning is that the assignment never happens, spec §6.6). The declared type decides: a `string?` that flow narrowing has made non-null draws no warning, and neither does an operand whose type is an unconstrained type parameter. The compiler does not yet check this or warn ([#8596](https://github.com/s8lap/bezel-lang/issues/8596)).
 
-Fixing it inside the method, with no field. The earlier `ResponseWriter` used an object-scoped field so the fallback outlived the method. You do not need a field — you need the owned fallback to be live *at the point of use*. The cleanest way is to stop trying to make one `target` span the merge. Instead, put the write where the fallback is in scope, using the nested-block tool the language provides for exactly this:
+On ownership, `??` works whenever `a` and `b` agree: two `string`s, two borrows, or two owned values freshly produced in the operands. Two borrows need not share a source, and the result is a borrow you use while both stay live. Two named owned locals as the operands are not consumed. A named owned binding read as an operand is a borrow, so the result is a borrow merge. To coalesce two owned locals into one owned result, use an `if` expression with marked arms, `(if a <> null then move a else move b)`, or an explicit `if`/`else` with `move` transfers (Pattern B below). The marker is never written in a `??` operand (spec §28.3). So `??` is rejected only when its two sides disagree on ownership, which is the single rule this section is about. The `?.` (null-conditional) and `??=` (assign-if-null) operators follow the same principle.
+
+You can also fix the method without a field. All you need is for the owned fallback to be live at the point of use, so stop trying to make one `target` span the merge, and put the write inside the block where the fallback is in scope:
 
 ```bezel
 public method Write(dest: Stream?, payload: Array<byte>)
@@ -333,9 +357,9 @@ public method Write(dest: Stream?, payload: Array<byte>)
 end Write;
 ```
 
-There is no merged `target` variable, so there is no mixed-ownership merge to reject. Each branch uses its own destination while that destination is unambiguously live. The owned fallback is created and disposed entirely within the branch that needs it: created lazily (never opened when `dest` was supplied) and disposed exactly once.
+With no merged `target` variable, there is no mixed-ownership merge to reject. The owned fallback is created and disposed entirely within the branch that needs it: it is opened only when `dest` was not supplied, and disposed exactly once.
 
-If the post-merge logic is substantial and you do not want to duplicate it across both branches, factor it into a helper that takes the destination as a *borrowed* parameter, and let each branch call it:
+If the post-merge logic is substantial and you do not want to duplicate it, move it into a helper that takes the destination as a borrowed parameter, and call the helper from each branch:
 
 ```bezel
 public method Write(dest: Stream?, payload: Array<byte>)
@@ -353,46 +377,45 @@ private method Emit(sink: Stream, payload: Array<byte>)
 end Emit;
 ```
 
-`Emit` borrows `sink` (no `owned`), so it imposes no disposal obligation and works identically whether the caller passes a borrowed parameter or a local `using var`. This is the idiomatic shape: the shared logic takes a borrow; each caller supplies a destination whose lifetime it controls. The ownership question is answered once, locally, at each call site — never smuggled through a merge or a `??`.
+`Emit` borrows `sink`, so it works the same whether the caller passes a borrowed parameter or a local `using var`. This is the idiomatic shape: the shared logic takes a borrow, and each call site supplies a destination whose lifetime it controls, instead of smuggling the ownership question through a merge or a `??`.
 
-**Pattern B — make both branches owned.** When the two possibilities are both *owned values of the same type*, you have a choice of form. The `if`-expression (`(if condition then trueValue else falseValue)`) is the idiomatic one and reads best:
+Pattern B makes both branches owned. When both possibilities are owned values of the same type, the `if` expression, `(if condition then trueValue else falseValue)`, is the idiomatic form and reads best:
 
 ```bezel
 using var x := (if useFresh then new Buffer() else source.CloneBuffer());
 x.Process();
-// CloneBuffer is declared `CloneBuffer(): owned Buffer`, so both arms are
-// owned Buffer — the expression has a single, unambiguous ownership: owned.
-// `using var` discharges it at scope end.
+// CloneBuffer returns `owned Buffer`, so both arms are owned Buffer and the
+// expression is owned. `using var` discharges it at scope end.
 ```
 
-This works *precisely because both arms have the same ownership*. It is the same principle as the bad merge in §8, seen from the other side: a `(if c then value else value)` expression (and `??`, above) is only well-formed when both arms agree on ownership. Here they do — both are fresh owned producers — so there is nothing for the compiler to reject. (Write two *named* owned locals as unmarked arms and the expression becomes a borrow merge, exactly as with `??` — and at a `using var` a compile error, since the declaration would say neither that it adopts the selected local nor that it views it (spec §28.10). To coalesce them into one owned result, mark the arms: `using var best := (if a.Score() > b.Score() then move a else move b);` — each is consumed only on its selected path — or use the explicit `if`/`else` statement below.)
+This works because both arms are fresh owned producers: an `if` expression, like `??`, is well-formed only when its arms agree on ownership. Named owned locals behave as they do with `??`. Written as unmarked arms, they make the expression a borrow merge, and at a `using var` that is a compile error, because the declaration would say neither that it adopts the selected local nor that it views it (spec §28.10). To coalesce them into one owned result, mark the arms, as in `using var best := (if a.Score() > b.Score() then move a else move b);`, where each local is consumed only on the path that selects it. Or use the statement form below.
 
-The statement form is equivalent and is what you fall back to when the branches need more than one expression each. Note it is a *statement* (`if … then … else … end;`), not the ternary above — declare the variable first, assign in each branch:
+The statement form is equivalent, and you fall back to it when a branch needs more than one expression. It is an `if … then … else … end;` statement, not the expression above, so declare the variable first and assign it in each branch:
 
 ```bezel
 var x: Buffer;
 if useFresh then
   x := new Buffer();              // owned
 else
-  x := source.CloneBuffer();      // returns owned Buffer — also owned
+  x := source.CloneBuffer();      // returns owned Buffer: also owned
 end;
-// x is owned on both branches — the merge is fine.
-// An owned var still carries the disposal obligation; discharge it by
-// binding into a using var, returning it under an owned return type,
+// x is owned on both branches, so the merge is fine.
+// An owned var still carries the disposal obligation. Discharge it by
+// binding it into a using var, returning it under an owned return type,
 // or storing it into an owned field:
 using var adopted := move x;      // adopt for scoped disposal (transfer marker)
 adopted.Process();
 ```
 
-Pick A when the value is short-lived and you only need to read it; pick B when the value must outlive the `if`. A `var` that is owned but not yet under `using var` is still tracked. If it is neither disposed nor transferred, it auto-drops at scope end and the compiler raises the must-use warning (spec §28.3) — a drop is never silent. The mixed-ownership *merge* itself remains a hard error; its message names the variable and the disagreeing branches.
+Pick Pattern A when the value is short-lived and you only need to read it. Pick Pattern B when the value must outlive the `if`. An owned `var` that is not yet under a `using var` is still tracked, and one that is neither disposed nor transferred draws the must-use warning (§2). The mixed-ownership merge itself remains a hard error, and its message names the variable and the disagreeing branches.
 
 ---
 
 ## 9. More rules you'll meet: draining, yielding, discarding, capturing
 
-A few everyday situations follow directly from the model; each is one habit.
+A few everyday situations follow directly from the model, and each needs one habit.
 
-**Draining an owning collection — adopt each element.** `Drain()` hands you *owned* elements, one per turn. Adopt each into a `using var` on the loop body's first line:
+The first is draining an owning collection. `Drain()` hands you owned elements, one per iteration. Adopt each one into a `using var` on the first line of the loop body:
 
 ```bezel
 for var conn in pool.Drain() do
@@ -401,20 +424,20 @@ for var conn in pool.Drain() do
 end;
 ```
 
-Forget the adoption and the loop variable auto-drops each iteration with a per-iteration must-use warning — the compiler pointing you at that `using var … := move …` line. (Plain `for … in pool do …` without `Drain()` yields *borrows*, and the pool keeps its elements.)
+If you forget the adoption, the loop variable is dropped at the end of each iteration, and a per-iteration must-use warning points you at the missing `using var … := move …` line. A plain `for … in pool do …` without `Drain()` yields borrows, and the pool keeps its elements.
 
-**Yielding an owned local — adopt, then yield.** Same shape: pin a named owned value before yielding it.
+Yielding an owned local takes the same shape: adopt the named owned value, then yield it.
 
 ```bezel
-using var l := move line;         // warning-free *at the producer*
+using var l := move line;         // warning-free at the producer
 yield return l;
 ```
 
-In a *borrowing* iterator the bare `yield return line;` also compiles (it re-borrows the frame-resident value) but leaves the must-use warning on `line`. Both spellings hand the *enumerator's frame* the element, so a consumer's class-element terminal accessor (`First()`, `Last()`, …) over such an iterator draws its own warning — Guide 5 §6 (spec §29.11). In an *owning* iterator that bare yield instead *consumes* `line` — the owning return type is the announcement (a marker-free position, spec §28.3), so no marker is needed.
+In a borrowing iterator the bare `yield return line;` also compiles, because it re-borrows the value that lives in the frame, but it leaves the must-use warning on `line`. Both spellings give the element to the enumerator's frame, so a consumer's class-element terminal accessor (`First()`, `Last()` and so on) over such an iterator draws its own warning (Guide 5 §6; spec §29.11). In an owning iterator, the bare yield instead consumes `line`. The owning return type is the announcement (a marker-free position, spec §28.3), so no marker is needed.
 
-**Frame-disposed `owned` parameters — adopt on entry.** An `owned` parameter of an iterator or async method is disposed by the frame at teardown, but at a non-trivial-dispose type the must-use warning still fires at the parameter; `using var r := move reader;` on the first line declares the intent and silences it.
+An `owned` parameter of an iterator or async method is also adopted on entry. The frame disposes it at teardown, but at a non-trivial-dispose type the must-use warning still fires at the parameter. Writing `using var r := move reader;` on the first line declares the intent and silences the warning.
 
-**Consuming a `choice` outcome — match the fresh call, adopt the payload.** A `case` directly over a call returning an owning `choice` (spec §35) is an *owning match*: the selected arm's `owned` payload binding is yours, and the adopt idiom applies inside the arm. By contrast, a `case` over a *named* binding just peeks (borrows). Consuming a named binding is spelled `case move outcome of …` — the same marker discipline as every other transfer:
+Consuming a `choice` outcome follows the same idea: match the fresh call and adopt the payload. A `case` directly over a call that returns an owning `choice` (spec §35) is an owning match. The selected arm's `owned` payload binding is yours, and the adopt idiom applies inside the arm. A `case` over a named binding, by contrast, only borrows. To consume a named binding, write `case move outcome of …`, the same marker as for every other transfer:
 
 ```bezel
 case Connect(host) of                 // fresh call: owning match
@@ -426,11 +449,11 @@ case Connect(host) of                 // fresh call: owning match
 end;
 ```
 
-**Letting a callee keep your lambda — `scoped`.** A plain function-typed parameter is *call-bounded*: the callee may invoke it or pass it on, but may not store it — not in a field, not in a collection that outlives the call, not inside a returned closure. Try, and the diagnostic reads: parameter `cb` is call-bounded; declare it `scoped` to store it. The reason is that a closure's real lifetime is the lifetime of whatever it captured, and a plain signature says nothing about that. `scoped` is the signature that does say it: *I will keep this, for as long as the object that stores it lives* (spec §28.14):
+Finally, a callee may want to keep your lambda. A plain function-typed parameter is call-bounded: the callee may invoke it or pass it on, but may not store it, whether in a field, in a collection that outlives the call, or inside a returned closure. If you try, the diagnostic reads: parameter `cb` is call-bounded; declare it `scoped` to store it. The reason is that a closure is only valid as long as whatever it captured, and a plain signature says nothing about that. A `scoped` parameter does say it: I will keep this for as long as the object that stores it lives (spec §28.14):
 
 ```bezel
 class Timer
-  private scoped _onTick: (() -> ())?;               // a scoped field: invoke (from this class), overwrite, clear — never read out
+  private scoped _onTick: (() -> ())?;               // a scoped field: this class may invoke, overwrite or clear it, never read it out
   public method OnTick(scoped handler: () -> ())
     _onTick := handler;                               // OK: a scoped field of the object being subscribed to
   end OnTick;
@@ -446,17 +469,23 @@ timer.Tick();
 // conn is frozen while timer lives: no move, no reassignment, no conn.Dispose()
 ```
 
-The admission is the same one §5 states for a stored borrow, with the lambda's captures in place of the argument: the object that stores the callback must be a `using var` local (or `this`), every captured class-typed source — and the source of every borrow a captured span or borrow-bearing record carries — must be declared *before* it, and those sources are frozen until it is disposed. Swap the two `using var` lines above and the `OnTick` call is rejected naming `conn`; bind the timer with a plain `var` and only capture-free lambdas are admitted. Pass a lambda literal or a method reference — those are the forms whose captures the compiler can read at the call site; a function-typed local, a plain function-typed parameter, a field read or a call result is not (spec §28.14). On the callee side the rules are the mirror image: store only in a `scoped` field of the same object, or forward to a `scoped` parameter on `this`; never return it, bind it to a local, or store it in another object. One obligation stays yours: if your class hands the callback to anything that could fire it after the class is disposed — a worker, a registry — sever that at disposal (the stdlib's `EventSource` does so in its destructor).
+The admission is the one §5 states for a stored borrow, with the lambda's captures in place of the argument. The object that stores the callback must be a `using var` local (or `this`). Every captured class-typed source must be declared before it, and so must the source of every borrow carried by a captured span or borrow-bearing record. Those sources are frozen until the object is disposed. Swap the two `using var` lines above and the compiler rejects the `OnTick` call, naming `conn`. Bind the timer with a plain `var` and only capture-free lambdas are admitted.
 
-You have already met the shape in the standard library: `IEvent<T>.Subscribe(scoped handler)` returns an owned `Subscription`, so `using var sub := button.Clicked.Subscribe(lambda(e) => …)` bounds the handler by `sub` (stdlib §6.5); `TaskScope.Spawn(scoped body)` bounds child captures by the scope (Guide 4 §4); and `ScopeGuard`'s constructor parameter is `scoped`, which is why its captures freeze (§10).
+Pass a lambda literal or a method reference, because those are the forms whose captures the compiler can read at the call site. A function-typed local, a plain function-typed parameter, a field read and a call result are not (spec §28.14). On the callee side the rules mirror §5's: store the callback only in a `scoped` field of the same object, or forward it to a `scoped` parameter on `this`. Never return it, bind it to a local, or store it in another object. One obligation stays yours: if your class hands the callback to anything that could fire it after the class is disposed, such as a worker or a registry, sever that link at disposal. The stdlib's `EventSource` does so in its destructor.
 
-Three one-line rules. First: `_ := x;` disposes `x` *now* and ends the binding — a marker-free consume, no marker. Afterward `x` is treated exactly as after an explicit `.Dispose()`, so a later read is rejected the same way: a read the discard always precedes — of `x`, or of a borrow of its value — is a compile error (spec §28.2; §3's *dispose after the last use*), a second `_ := x;` is a warning (a no-op), and a read after a *conditional* discard — one branch consumed, another still owning — is a compile error at the merge (see Guide 2 §6). Second: a closure may *read* a captured owned value but never dispose, reassign, or move it out; a callback that must consume takes an `owned` parameter, and a callee that must *keep* a callback declares the parameter `scoped` (above). Third: `Dispose()` needs a receiver you *own* — disposing a borrowed parameter, `this`, or a borrowed element is a compile error, with no exception (the owner disposes it). If a collection's elements are yours to dispose, say so in the type: an owning-family collection cascades on `Dispose()`, and selective cleanup takes elements out first (`Drain()`, `Pop*`, `move coll[i]`) into bindings you own.
+You have already met this shape in the standard library. `IEvent<T>.Subscribe(scoped handler)` returns an owned `Subscription`, so `using var sub := button.Clicked.Subscribe(lambda(e) => …)` bounds the handler by `sub` (stdlib §6.5). `TaskScope.Spawn(scoped body)` bounds child captures by the scope (Guide 4 §4). And `ScopeGuard`'s constructor parameter is `scoped`, which is why its captures freeze (§10).
+
+Three more rules round out the section. First, the discard `_ := x;` disposes `x` now and ends the binding; it is a marker-free consume. Afterward the compiler treats `x` exactly as after an explicit `.Dispose()`. A read that the discard always precedes, of `x` or of a borrow of its value, is a compile error (spec §28.2; §3). A second `_ := x;` does nothing and draws a warning. A read after a conditional discard, where one branch consumed `x` and another still owns it, is a compile error at the merge (Guide 2 §6).
+
+Second, a closure may read a captured owned value but may never dispose it, reassign it or move it out. A callback that must consume a value takes an `owned` parameter, and a callee that must keep a callback declares the parameter `scoped` (above).
+
+Third, `Dispose()` needs a receiver you own. Disposing a borrowed parameter, `this` or a borrowed element is always a compile error, because the owner disposes it. If a collection's elements are yours to dispose, say so in the type. An owning-family collection disposes its elements when it is disposed, and for selective cleanup you take elements out first (`Drain()`, `Pop*`, `move coll[i]`) into bindings you own.
 
 ---
 
 ## 10. Cleanup that must not run on the success path: `ScopeGuard`
 
-Scope-end cleanup is automatic and needs no ceremony — that is what owned locals and `using var` are (§2). What has *no* automatic form is undoing a side effect only if the rest of the method fails, because a side effect is not a value and has no owner: a registration made, shared state mutated, a handle handed to a foreign library, a transaction begun. On success you keep it; on failure you undo it. `finally` runs on both paths, so the undo needs a flag — and this is correct, composes, and is what everyone writes:
+Scope-end cleanup is automatic and needs no ceremony; owned locals and `using var` provide it (§2). What has no automatic form is undoing a side effect only if the rest of the method fails. A side effect is not a value and has no owner: a registration made, shared state changed, a handle given to a foreign library, a transaction begun. On success you keep it, and on failure you undo it. `finally` runs on both paths, so the undo needs a flag. This is correct, it composes, and it is what everyone writes:
 
 ```bezel
 var committed := false;
@@ -471,7 +500,7 @@ finally
 end;
 ```
 
-It is also four extra lines and one mutable boolean at every site, and the `:= true` has to sit at exactly the right statement — a class of bug that is invisible on the success path. `ScopeGuard` (stdlib §2.21) is that flag, packaged — the same method, with the commit point a call the reader can see (the compiler does not implement `ScopeGuard` yet, [#4669](https://github.com/s8lap/bezel-lang/issues/4669); until it does, the flag form above is the spelling that compiles):
+It also costs four extra lines and a mutable boolean at every site, and the `:= true` has to sit at exactly the right statement. A misplaced one is a bug you cannot see on the success path. `ScopeGuard` (stdlib §2.21) packages that flag. The method is the same, but the commit point becomes a call the reader can see. The compiler does not implement `ScopeGuard` yet ([#4669](https://github.com/s8lap/bezel-lang/issues/4669)); until it does, the flag form above is the spelling that compiles.
 
 ```bezel
 Register(id);
@@ -480,7 +509,9 @@ DoWork();
 g.Dismiss();             // success: keep the registration
 ```
 
-The undo is the same `Unregister(id)` call the flag version buried in its `finally` — a unit-returning method, so the lambda is `() -> ()` by construction. On any throwing edge the guard's disposal runs the undo (`using var` covers every exit, §2); `Dismiss()` disarms it, and dismissing twice is a no-op. The `scoped` constructor parameter is what lets the guard *store* your lambda (§9; spec §28.14), and the admission has a price you should meet before it bites: the locals your lambda captures are frozen while the guard is live — they may not be moved from, reassigned, or disposed. So the build-guard-commit-*hand-it-out* shape does not compile as written:
+The undo is the same `Unregister(id)` call the flag version put in its `finally`. `Unregister` returns unit, so the lambda is `() -> ()` by construction. On any throwing edge, disposing the guard runs the undo, since a `using var` covers every exit (§2). `Dismiss()` disarms the guard, and dismissing twice does nothing.
+
+The `scoped` constructor parameter is what lets the guard store your lambda (§9; spec §28.14). That admission has a price you should know before it bites: the locals your lambda captures are frozen while the guard is live, so they may not be moved from, reassigned or disposed. As a result, the shape that builds a guard, commits, and then hands the resource out does not compile as written:
 
 ```bezel
 public method Open(): owned Session
@@ -492,7 +523,7 @@ public method Open(): owned Session
 end Open;
 ```
 
-The remedy is `do … end` (§21.6 — bounding a local's lifetime tighter than the method is exactly what it is for): end the guard's scope first, then transfer:
+The remedy is a `do … end` block, which exists to bound a local's lifetime more tightly than the method (spec §21.6). End the guard's scope first, then transfer:
 
 ```bezel
 public method Open(): owned Session
@@ -506,9 +537,11 @@ public method Open(): owned Session
 end Open;
 ```
 
-One sentence on why the freeze is the price: a stored callback that could observe a moved-from or disposed source is exactly what the rule exists to prevent — the freeze is what makes the capture sound. (Two further remedies, both idiomatic: express the action as a method reference on `this` — `new ScopeGuard(this.RollbackPending)` — which captures the receiver and leaves locals unfrozen; or keep the resource in a field, where the freeze does not reach — trading the static bound for spec §28.3's field-held residual-trust regime, with checked disposal (spec §28.2) as the backstop.)
+The freeze is what makes the capture sound: it prevents a stored callback from observing a moved-from or disposed source. There are two other idiomatic remedies. You can express the action as a method reference on `this`, `new ScopeGuard(this.RollbackPending)`, which captures the receiver and leaves locals unfrozen. Or you can keep the resource in a field, where the freeze does not reach. That trades the static bound for spec §28.3's field-held residual-trust regime, with checked disposal (spec §28.2) as the backstop.
 
-When *not* to reach for it: if the thing to undo is a value, it has an owner and the owner's disposal is the answer — `ScopeGuard` is for effects: registrations, foreign handles, transactions, counters. And an effect undone on *every* exit, success included — a batch ended, a flag restored — needs no flag and no guard to dismiss: a small class whose destructor ends it, held in a `using var` (Guide 2 §6's `BatchScope`), or, for a one-off not worth a type, `try … finally`. None of these catches anything; what an exception *means* is decided where it is handled (Guide 2). And if you arrive from a language with `defer`/`errdefer` and wonder where the keyword went: the value half is redundant under this guide's whole model, and the failure half would need an "are we unwinding?" primitive Bezel deliberately lacks — the decline, with its grounds and reopening bar, is rationale §17.11.
+Do not reach for `ScopeGuard` when the thing to undo is a value. A value has an owner, and the owner's disposal is the answer. `ScopeGuard` is for effects: registrations, foreign handles, transactions, counters. An effect undone on every exit, success included, such as ending a batch or restoring a flag, needs no flag and no guard to dismiss. Use a small class whose destructor ends it, held in a `using var` (Guide 2 §6's `BatchScope`), or, for a one-off not worth a type, `try … finally`.
+
+If you come from a language with `defer` or `errdefer`, you may wonder where the keyword went. The value half is redundant under this guide's model, and the failure half would need an "are we unwinding?" primitive that Bezel deliberately lacks. Rationale §17.11 records the decision, its grounds and the bar for reopening it.
 
 ---
 
@@ -519,16 +552,16 @@ When *not* to reach for it: if the thing to undo is a value, it has an owner and
 | Create something and clean it up here | `using var x := new T(...);` |
 | Use something you don't own | take it as a plain (non-`owned`) parameter |
 | Hold a resource inside an object | `private owned _f: T := ...;` |
-| Point back at something that outlives you | `private _f: T := ...;` (no `owned`) — the outliving is your promise, checked mode the backstop (§5) |
-| Point back at something that outlives you, compiler-proved | `constructor(scoped p: T) _f := p; end constructor;` and `new X(scoped p)` — `using var` holder, `p` declared before it and frozen while it lives (§5) |
+| Point back at something that outlives you | `private _f: T := ...;` (no `owned`). The outliving is your promise, backed by checked mode (§5) |
+| Point back at something that outlives you, compiler-proved | `constructor(scoped p: T) _f := p; end constructor;` and `new X(scoped p)`. The holder is a `using var`, and `p` is declared before it and frozen while it lives (§5) |
 | Let a callee keep your lambda | declare the parameter `scoped`, store it in a `scoped` field; call it with a lambda literal (§9) |
 | Hand a new object to the caller | return type `: owned T`, `return x;` |
 | Hand an owned local to a method that takes it | `M(move x)` (marker required) |
-| Take over an owned local or parameter for scope-end disposal | `using var y := move x;` — the unmarked `using var y := x;` over an owned `x` is an error; to look at `x` without taking it, `var y := x;` or `const y := x;` |
-| Move an owned field's contents out | `move _f with fresh` — or a bare `move _f` on a nullable field, which leaves `null` |
-| Dispose an unwanted owned value now | `_ := x;` (or `x.Dispose();` for an early release) — never a `Task`-family value (§2) |
-| Make a resource-free helper (no destructor, no `owned` fields of non-trivial-dispose type, no owning inline-array or owning-choice fields) | just `new` it — trivial-dispose, no `using var` needed (§2) |
+| Take over an owned local or parameter for scope-end disposal | `using var y := move x;`. The unmarked `using var y := x;` over an owned `x` is an error. To look at `x` without taking it, write `var y := x;` or `const y := x;` |
+| Move an owned field's contents out | `move _f with fresh`, or a bare `move _f` on a nullable field, which leaves `null` |
+| Dispose an unwanted owned value now | `_ := x;` (or `x.Dispose();` for an early release); never on a `Task`-family value (§2) |
+| Make a resource-free helper (no destructor, no `owned` fields of non-trivial-dispose type, no owning inline-array or owning-choice fields) | just `new` it: it is trivial-dispose, so no `using var` is needed (§2) |
 | Drain an owning collection | `for var e in coll.Drain() do using var x := move e; … end;` |
 | Merge branches with mixed ownership | equalize first (Pattern A or B, §8) |
 
-Three habits cover almost everything. Reach for `using var` by default. Mark container-held resources `owned` and back-references plain. And when the compiler rejects a branch join, equalize the branches rather than fighting it — the rejection is almost always finding a real leak. Everything else — the explicit `.Dispose()`, the discard, the `move` transfer marker — is just choosing *when* a disposal happens; auto-drop guarantees it always does.
+Three habits cover almost everything. Reach for `using var` by default. Mark container-held resources `owned` and leave back-references plain. And when the compiler rejects a branch join, equalize the branches rather than fighting it, because the rejection is almost always finding a real leak. Everything else (the explicit `.Dispose()`, the discard, the `move` transfer marker) only chooses when a disposal happens. Auto-drop guarantees that it always does.
