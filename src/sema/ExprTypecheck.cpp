@@ -28652,15 +28652,66 @@ void ExprTC::runMethodBody(
         // §14.1: a parameter whose declared type MENTIONS an unsubstituted
         // generic type parameter is checked at the INSTANTIATION — the same
         // deferral §22.3's ref/out check makes, for the same reason (#1756).
+        //
+        // fix #8687 (§5.1, §3.6 rule 2, §14.2, §22.5, v0.361): that
+        // deferral does NOT cover the FORWARD direction — a CONCRETE source
+        // into a BARE type-parameter target — for exactly the reason #4810
+        // and #8639 gave for the field / auto-property arms: §5.1's
+        // implicit-conversion list names a type parameter only as the SOURCE
+        // of a conversion, so no row converts a concrete type to a type
+        // parameter; a constraint ADMITS substitutions (§14.2) and creates no
+        // conversion; and §3.6 rule 2 type-checks the body under the
+        // WEAKEST assumption its constraints establish, so the default must
+        // be assignable to EVERY admitted substitution (`int` is not one of
+        // them — a record is). The deferral has no mechanism for this
+        // direction: the body is NOT re-checked at the instantiation.
+        // MEASURED on r30-c1 (3733d7373), `method F<T>(x: T, z: T := 5)`
+        // compiled clean (constrained or not) and the CALL emitted malformed
+        // IR ("Function return type does not match operand type of return
+        // inst! ret i32 %4 … %record.Point = type { i32, i32 }"), then
+        // "codegen error: IR verification failed". The sibling sites — the
+        // local variable, the field, the auto-property, the `??` right
+        // operand — all reject the same shape; the optional-parameter
+        // default (§22.5) is the fifth initializer site that never reached
+        // the arm.
+        //
+        // The gate is deliberately NARROW: it fires ONLY for a concrete
+        // PRIMITIVE source into a BARE type-parameter target — the #4810
+        // arm's own trigger set, so the arm it unblocks is the arm that
+        // decides the verdict and owns the wording. Every other shape keeps
+        // the §14.1 deferral: #2926's measurement recorded a false reject
+        // at the field site when the deferral was dropped wholesale
+        // (`public V: U := Box.Noop;` reached checkAssignable's
+        // Function→non-Function arm), and the same deferral guards this
+        // site for the same reason. A source that is itself a type parameter
+        // (`z: T := x`), a `default(T)` (§17.11), or a concrete class/record
+        // (#5469) is NOT this arm's trigger set and stays deferred.
         if (params[i].type) {
-            if (TypeRef* pty = ctx_.resolvedType(*params[i].type))
-                if (!mentionsUnsubstitutedTypeParam(pty))
+            if (TypeRef* pty = ctx_.resolvedType(*params[i].type)) {
+                const TypeRef* dvTy = ctx_.exprType(*params[i].defaultValue);
+                // The target test mirrors the #4810 arm's own: a bare Named
+                // ref with no owning declaration and no generic arguments,
+                // never an alias-qualified built-in (§2.2, #5241), whose head
+                // name is one of the enclosing scope's own type parameters.
+                const bool toIsBareTypeParam =
+                    pty->kind == TypeRef::Kind::Named && !pty->declaration &&
+                    pty->genericArgs.empty() &&
+                    !pty->isAliasQualifiedBuiltin() &&
+                    currentScopeGenericParamNames().count(pty->headName());
+                // The source test mirrors it too: a concrete primitive (the
+                // `Object` spelling is the boxing target, not a source).
+                const bool fromIsConcretePrimitive =
+                    dvTy && dvTy->kind == TypeRef::Kind::Primitive &&
+                    dvTy->primitive != PrimitiveType::Object;
+                if ((toIsBareTypeParam && fromIsConcretePrimitive) ||
+                    !mentionsUnsubstitutedTypeParam(pty))
                     checkAssignable(
                         ctx_.exprType(*params[i].defaultValue), pty,
                         params[i].defaultValue->span.begin,
                         std::string("default value of parameter `") +
                             std::string(params[i].name) + "`",
                         params[i].defaultValue.get());
+            }
         }
     }
     forbiddenForwardParams_.clear();
