@@ -6165,10 +6165,18 @@ void Emitter::emitChoiceStringFieldRetains_impl(
 // choice walks: sema rejects a self-containing value-type graph at the
 // declaration site (recordValueContainsSelf / checkChoiceSelfContainment
 // in TypeResolution_Checks.cpp), so the reachable type graph is a finite
-// DAG. A nullable element type is treated as string-free: a `string?` field
-// in a record lowers to a {i8, ptr} wrapper that the existing nullable
-// exclusion already handles, and the inline-array shape carries no parallel
-// obligation in the spec.
+// DAG. A nullable element type is treated as string-free HERE: this
+// predicate is also the record / class / choice / box / channel /
+// serialization gate (recordHasStringFields, the record field walkers), and
+// those holders take no reference of their own on a `string?` slot.
+//
+// fix #10221 (§28.9 / §15.1 / §7.1, v0.361): a `[N]string?` LOCAL is the
+// exception, admitted through its own predicate,
+// inlineArrayLocalCarriesString below, and never through this one. Keeping
+// this predicate unchanged is load-bearing: widening it made every record
+// with a `[N]string?` field string-bearing, and five record shapes that ran
+// clean (a record returned from a method, read out of a class field) then
+// over-released (the rev-c82 review; #10238 is the `[N]string` twin).
 //
 // Generic named element types are excluded by their own gate (declaration
 // null at this layer) — the same narrow, documented scope
@@ -6197,6 +6205,18 @@ bool Emitter::inlineArrayElementCarriesString(const sema::TypeRef* tr) {
         return false;  // enum: integer representation, no string to release
     }
     return false;
+}
+
+
+// fix #10221 (§28.9 / §15.1 / §7.1, v0.361): see the declaration.
+bool Emitter::inlineArrayLocalCarriesString(const sema::TypeRef* arrTy) {
+    if (!arrTy || arrTy->nullable ||
+        arrTy->kind != sema::TypeRef::Kind::InlineArray || arrTy->arrayOwned)
+        return false;
+    if (inlineArrayElementCarriesString(arrTy)) return true;
+    const sema::TypeRef* el = arrTy->arrayElement;
+    return el && el->nullable && el->kind == sema::TypeRef::Kind::Primitive &&
+           el->primitive == sema::PrimitiveType::String;
 }
 
 
@@ -6247,12 +6267,14 @@ bool Emitter::inlineArrayElementIsPlainValue(const sema::TypeRef* tr) {
 //
 // A NULLABLE element is excluded by the same reasoning the choice /
 // record walkers use: it lowers to a {i8, T} wrapper, not the bare layout
-// this walker assumes. A nullable element on a non-nullable array (e.g.
-// `[N]string?`) is therefore a separate concern: the wire path stores an
-// `i8` discriminator alongside each element; the inline-array
-// serialization lane currently rejects nullable element types
-// (isSerializationEligibleType's own gate, see TypeResolution_Checks.cpp),
-// so a nullable-element inline array is not a live shape here.
+// this walker assumes. A NULLABLE `string` element (`[N]string?`) is the
+// one exception, and only when the caller passes `admitNullableString`
+// (fix #10221, §7.1 / §28.9, v0.361): it lowers to the same bare `ptr` slot
+// as `[N]string`, so the `string` arm below releases it (a null slot is a
+// no-op for the null-safe `bz_string_release`). Only the scope-end release
+// of a `[N]string?` LOCAL passes it (the `inlineArrayStringFields` Disposal,
+// registered only for a local inlineArrayLocalCarriesString admits); every
+// record / choice / channel / serialization caller keeps the exclusion.
 //
 // Takes the OUTER array TypeRef (not just the element type) so the
 // per-element loop can derive N from `arraySizeValue` directly. Modern
@@ -6268,7 +6290,8 @@ bool Emitter::inlineArrayElementIsPlainValue(const sema::TypeRef* tr) {
 //     LATER sibling's read throwing — its own entry, parallel to the
 //     recordStringFields / choiceStringFields entries.
 void Emitter::emitInlineArrayStringReleases_impl(
-        llvm::Value* arrAddr, const sema::TypeRef* arrayTy) {
+        llvm::Value* arrAddr, const sema::TypeRef* arrayTy,
+        bool admitNullableString) {
     if (!arrAddr || !arrayTy) return;
     // The element type is the array's `arrayElement`; N is `arraySizeValue`
     // (§15.1.2, folded by sema). §15.1 forbids an inline array of inline
@@ -6279,12 +6302,18 @@ void Emitter::emitInlineArrayStringReleases_impl(
     const sema::TypeRef* elemTy = arrayTy->arrayElement;
     int n_signed = arrayTy->arraySizeValue;
     if (!elemTy || n_signed < 0) return;
-    if (elemTy->nullable) return;
+    // fix #10221: a nullable element passes only when it is `string?` and
+    // the caller is the `[N]string?` local's own release (see above).
+    const bool nullableString =
+        admitNullableString && elemTy->nullable &&
+        elemTy->kind == sema::TypeRef::Kind::Primitive &&
+        elemTy->primitive == sema::PrimitiveType::String;
+    if (elemTy->nullable && !nullableString) return;
     // Guard with the same predicate: if the element type carries no
     // string, there is nothing to release (the caller only ever invokes
     // this when the gate was true, but defense-in-depth matches the
     // emitChoiceStringFieldReleases_impl pattern).
-    if (!inlineArrayElementCarriesString(elemTy)) return;
+    if (!nullableString && !inlineArrayElementCarriesString(elemTy)) return;
     unsigned n = static_cast<unsigned>(n_signed);
 
     llvm::Type* elemLlvmTy = lowerTypeRef(elemTy);
@@ -13397,7 +13426,11 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // (#2398 / #2425 disposal-scope semantics), so this only ever
         // fires on the throw path the scope exists to guard.
         if (it->inlineArrayStringFields) {
-            emitInlineArrayStringReleases(it->slot, it->inlineArrayElemType);
+            // fix #10221: a `[N]string?` local's own release (every other
+            // registration is gated on inlineArrayElementCarriesString,
+            // which never admits a nullable element).
+            emitInlineArrayStringReleases(it->slot, it->inlineArrayElemType,
+                                          /*admitNullableString=*/true);
             continue;
         }
         // fix #3752 (§28.2 / §27.5 / §28.9, v0.286): the DEFERRED CONTENT

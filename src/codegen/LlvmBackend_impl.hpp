@@ -19896,6 +19896,17 @@ private:
     // argument is the same finite-DAG walk over the value-type graph.
     bool inlineArrayElementCarriesString(const sema::TypeRef* tr);
 
+    // fix #10221 (§28.9 / §15.1 / §7.1, v0.361): does an inline-array LOCAL
+    // of type `arrTy` carry strings its own scope-end release gives back?
+    // inlineArrayElementCarriesString(arrTy), plus a `[N]string?` array: a
+    // `string?` element is a plain pointer (§7.1; `lowerTypeRef` answers
+    // `ptr`), not a {i8, T} wrapper, so the slot holds a bare string
+    // reference exactly as a `[N]string` slot does. Read ONLY by the local
+    // release-eligibility collector and the two local Disposal registrations
+    // in lowerLocalDecl; the record / class / choice / channel /
+    // serialization gates keep inlineArrayElementCarriesString.
+    bool inlineArrayLocalCarriesString(const sema::TypeRef* arrTy);
+
     // fix #5882 (§3.6 / §8.3, v0.338; the #6238 limitation): is an inline-
     // array element a PLAIN value — no string, Object, function or choice
     // anywhere in it (through nullable wrappers, nested inline arrays and
@@ -19961,11 +19972,16 @@ private:
     // scope registration (LlvmBackend_Serialization.cpp) for the same
     // shape. Defined in LlvmBackend_Disposal.cpp next to its sibling
     // choice walker.
+    // `admitNullableString` (fix #10221): also release a `[N]string?`
+    // array's slots; passed only by a local's own scope-end release.
     void emitInlineArrayStringReleases_impl(llvm::Value* arrAddr,
-                                            const sema::TypeRef* arrayTy);
+                                            const sema::TypeRef* arrayTy,
+                                            bool admitNullableString = false);
     void emitInlineArrayStringReleases(llvm::Value* arrAddr,
-                                       const sema::TypeRef* arrayTy) {
-        emitInlineArrayStringReleases_impl(arrAddr, arrayTy);
+                                       const sema::TypeRef* arrayTy,
+                                       bool admitNullableString = false) {
+        emitInlineArrayStringReleases_impl(arrAddr, arrayTy,
+                                           admitNullableString);
     }
 
     // fix #3974 (§9.7 / §28.9 / stdlib §4.8, v0.294): the box-mint-side
@@ -20459,6 +20475,15 @@ private:
         const sema::MethodSymbol* ms, const sema::TypeSymbol* recTs,
         bool admitThisPassthrough = false,
         bool admitFactoryParamPassthrough = true) const;
+
+    // fix #10221 (§28.9 / §15.1 / §7.1, v0.361): is `call` a statically
+    // bound call to a local method whose EVERY `return` yields a fresh inline-
+    // array COLLECTION LITERAL? The call-result admission of a `[N]string?`
+    // local (collectInlineArrayStringCallResultReleaseEligible) requires it:
+    // a by-value return is a bit copy that touches no refcount, so a callee
+    // that returns a FIELD or a PARAMETER array hands the caller references
+    // somebody else still releases. See the definition.
+    bool isFreshInlineArrayLiteralFactoryCall(const ast::CallExpr* call) const;
 
     // fix #2428 / §9.8 / §28.9 / §35.4, generalized by fix #2448 / §9.7: is
     // `call` a call to SOME type's own SYNTHESIZED `Deserialize` factory?

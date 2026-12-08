@@ -19997,7 +19997,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                     tr = ctx_.exprType(*cl->elements[0]);
                 if (tr && !tr->nullable &&
                     tr->kind == sema::TypeRef::Kind::InlineArray &&
-                    inlineArrayElementCarriesString(tr) &&
+                    inlineArrayLocalCarriesString(tr) &&
                     currentFn_ == inlineArrayStringCallResultReleaseEligibleFn_ &&
                     inlineArrayStringCallResultReleaseEligible_.count(
                         static_cast<const void*>(declNode)) &&
@@ -22461,7 +22461,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         if (!tr && init) tr = ctx_.exprType(*init);
         if (tr && !tr->nullable &&
             tr->kind == sema::TypeRef::Kind::InlineArray &&
-            inlineArrayElementCarriesString(tr)) {
+            inlineArrayLocalCarriesString(tr)) {
             Disposal d{slot, nullptr};
             d.inlineArrayStringFields = true;
             d.inlineArrayElemType = tr;
@@ -38458,6 +38458,19 @@ struct StringEscapeWalker {
     // opt in (the string / record / choice walks), leaving them bit-identical.
     const std::function<bool(const ast::Expr*, const void*)>*
         freshCollectionProducer = nullptr;
+    // fix #10221 (§28.9 / §15.1, v0.361): OPT-IN gate for the inline-array
+    // release walk of a NULLABLE-`string`-element local (`[N]string?`). A
+    // SLOT assignment into the tracked array (`v[i] := e`) is a bare store
+    // that neither retains `e` nor releases the displaced value (#10178 /
+    // #10189), so the scope-end release of the array's slots is sound only
+    // when `e` hands the slot a reference nobody else releases (the
+    // predicate decides which right-hand sides qualify: a string literal or
+    // `null`, nothing to release). Any other right-hand side — a local, a parameter, a field,
+    // another slot — keeps a second owner of the same reference, so the
+    // assignment is an ESCAPE and the array is left unreleased (the safe,
+    // leak-not-double-free direction). Null for every other walk.
+    const std::function<bool(const ast::Expr*)>*
+        nullableStringSlotStoreFresh = nullptr;
     // fix #3706 (§28.9 / §28.11 / §29.2 "Iterator yield ownership", v0.294):
     // OPT-IN, borrowingArrayMode-ADJACENT gate — a `yield return` of the bare
     // tracked identifier is a borrow-position read, not an escape. Set ONLY
@@ -43002,6 +43015,18 @@ struct StringEscapeWalker {
                         expr(as->value.get(), /*safeRead=*/false);
                         return;
                     }
+                }
+            }
+            // fix #10221: a slot store into the tracked `[N]string?` array
+            // — see `nullableStringSlotStoreFresh`.
+            if (nullableStringSlotStoreFresh) {
+                if (auto* ix =
+                        dynamic_cast<const ast::IndexExpr*>(as->target.get());
+                    ix && ix->target && isTargetIdent(ix->target.get()) &&
+                    (as->op != ":=" ||
+                     !(*nullableStringSlotStoreFresh)(as->value.get()))) {
+                    escaped = true;
+                    return;
                 }
             }
             // §4.6 / §28.9 (#1486): a string compound-assign `X += Y` (the only
@@ -57539,10 +57564,14 @@ void Emitter::collectStringReleaseEligible(
                 // An OWNED element (`[N owned]string`) is a TRANSFER, not a
                 // retained copy, so it is excluded.
                 if (collTy->arrayOwned) return false;
+                // fix #10221 (§28.9 / §7.1, v0.361): a `string?` element
+                // too — the declaration arm retains it the same way, and the
+                // scope-end walker now releases it for a local
+                // (inlineArrayLocalCarriesString), so the source local
+                // keeps its own reference here as well.
                 const sema::TypeRef* el = collTy->arrayElement;
                 return el && el->kind == sema::TypeRef::Kind::Primitive &&
                        el->primitive == sema::PrimitiveType::String &&
-                       !el->nullable &&
                        elementPolicyFor(el, /*owning=*/false).cat ==
                            ElementPolicy::Category::RuntimeManaged;
             }
@@ -60939,10 +60968,102 @@ void Emitter::collectValueLikeChoiceCallResultReleaseEligible(
 }
 
 
+// fix #10221 (§28.9 / §15.1 / §7.1, v0.361): see the declaration. Only a
+// statically bound local method is read (a virtual / abstract / override or
+// interface member runs a body chosen at run time; an imported method has
+// none), and every `return` in its body must be a non-dictionary collection
+// literal whose every element is `null`, a string literal or a +1 producer
+// (transferred into its slot), so the caller's copy is the sole owner of
+// its slots. Anything else — a field, a
+// parameter, a local copy, another call — is answered false, and the caller
+// leaves the `[N]string?` result unreleased (a leak, never a double free).
+bool Emitter::isFreshInlineArrayLiteralFactoryCall(
+        const ast::CallExpr* call) const {
+    if (!call || !call->callee) return false;
+    auto* ms = dynamic_cast<const sema::MethodSymbol*>(
+        ctx_.exprSymbol(*call->callee));
+    if (!ms || ctx_.isImported(ms)) return false;
+    if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface)
+        return false;
+    for (std::string_view mod : ms->modifiers)
+        if (mod == "virtual" || mod == "abstract" || mod == "override")
+            return false;
+    const auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md) return false;
+    // Each ELEMENT must own itself too: the return-literal store does not
+    // retain a borrowed FIELD element (MEASURED on r30-c1 for the non-
+    // nullable `[2]string` twin `return [Name, "z"];`: refcount over-release
+    // abort), so only `null`, a string literal, an interpolation or a `+`
+    // concat is admitted. Any other element leaves the result unreleased.
+    auto freshLiteral = [this](const ast::Expr* e) {
+        auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e);
+        if (!cl || cl->isDict) return false;
+        for (const auto& el : cl->elements) {
+            const ast::Expr* x = el.get();
+            if (dynamic_cast<const ast::NullLiteralExpr*>(x) ||
+                dynamic_cast<const ast::StringLiteralExpr*>(x) ||
+                dynamic_cast<const ast::InterpolatedStringExpr*>(x))
+                continue;
+            auto* bin = dynamic_cast<const ast::BinaryExpr*>(x);
+            if (bin && bin->op == "+" && isPlusOneStringProducer(x)) continue;
+            return false;
+        }
+        return true;
+    };
+    if (md->bodyKind == ast::MethodBodyKind::Expression)
+        return freshLiteral(md->exprBody.get());
+    if (md->bodyKind != ast::MethodBodyKind::Block) return false;
+    bool sawReturn = false;
+    bool allFresh = true;
+    std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
+        if (!s || !allFresh) return;
+        if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            sawReturn = true;
+            if (!freshLiteral(rs->value.get())) allFresh = false;
+        } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            for (auto& b : is->ifBranch.body) scan(b.get());
+            for (auto& br : is->elifBranches)
+                for (auto& b : br.body) scan(b.get());
+            for (auto& b : is->elseBody) scan(b.get());
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            for (auto& b : ws->body) scan(b.get());
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            for (auto& b : fs->body) scan(b.get());
+        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            for (auto& b : d->body) scan(b.get());
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            for (auto& b : ts->body) scan(b.get());
+            for (auto& c : ts->catches) scan(c.body.get());
+            for (auto& b : ts->finallyBody) scan(b.get());
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            for (auto& arm : cs->arms)
+                for (auto& a : arm.stmts) scan(a.get());
+        }
+    };
+    for (auto& st : md->stmts) scan(st.get());
+    return sawReturn && allFresh;
+}
+
+
 void Emitter::collectInlineArrayStringCallResultReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     inlineArrayStringCallResultReleaseEligible_.clear();
     inlineArrayStringDeclareThenAssignSite_.clear();
+
+    // fix #10221 (§28.9 / §15.1, v0.361): the slot-store freshness test the
+    // walk of a `[N]string?` local applies (`nullableStringSlotStoreFresh`).
+    const std::function<bool(const ast::Expr*)> nullableSlotStoreFresh =
+        [](const ast::Expr* e) -> bool {
+            // `null` and a string literal hand the slot nothing to release.
+            // Every other right-hand side, a +1 producer included, is an
+            // escape here (the array stays unreleased: a leak, never a
+            // double free).
+            return e && (dynamic_cast<const ast::NullLiteralExpr*>(e) ||
+                         dynamic_cast<const ast::StringLiteralExpr*>(e));
+        };
+    auto nullableStringElement = [](const sema::TypeRef* tr) {
+        return tr && tr->arrayElement && tr->arrayElement->nullable;
+    };
 
     // fix #4296 (§9.7 / §28.3, v0.298): mirrors
     // collectRecordCallResultReleaseEligible exactly — for the [N]string
@@ -60981,13 +61102,23 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                     const sema::TypeRef* tr = nullptr;
                     if (v.type) tr = ctx_.resolvedType(*v.type);
                     if (!tr) tr = ctx_.exprType(*v.init);
+                    // fix #10221: a `[N]string?` call result is admitted
+                    // only from a literal-returning factory.
+                    const bool nullableElem = nullableStringElement(tr);
+                    auto* initCall =
+                        dynamic_cast<const ast::CallExpr*>(v.init);
                     if (tr && !tr->nullable &&
                         tr->kind == sema::TypeRef::Kind::InlineArray &&
-                        inlineArrayElementCarriesString(tr)) {
+                        inlineArrayLocalCarriesString(tr) &&
+                        !(nullableElem && initCall &&
+                          !isFreshInlineArrayLiteralFactoryCall(initCall))) {
                         // The escape walk for inline arrays uses the same
                         // StringEscapeWalker infrastructure as records.
                         StringEscapeWalker w{ctx_, static_cast<const void*>(s)};
                         w.recordFieldReleaseMode = true;
+                        if (nullableElem)
+                            w.nullableStringSlotStoreFresh =
+                                &nullableSlotStoreFresh;
                         // fix #7804 (§15.1.2 / §26.2, v0.353): the tracked
                         // local is an INLINE ARRAY, whose member surface is
                         // fixed and compiler-provided — so a member read on it
@@ -61013,7 +61144,7 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                     if (const sema::TypeRef* tr = ctx_.resolvedType(*v.type)) {
                         if (!tr->nullable &&
                             tr->kind == sema::TypeRef::Kind::InlineArray &&
-                            inlineArrayElementCarriesString(tr))
+                            inlineArrayLocalCarriesString(tr))
                             noInitDecls[s].declaredType = tr;
                     }
                 }
@@ -61072,11 +61203,20 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
             // soundness argument.
             if (dynamic_cast<const ast::CallExpr*>(as->value.get()) ||
                 dynamic_cast<const ast::CollectionLiteralExpr*>(as->value.get())) {
+                // fix #10221: as on the initializer side above.
+                const bool nullableElem = nullableStringElement(tr);
+                auto* assignCall =
+                    dynamic_cast<const ast::CallExpr*>(as->value.get());
                 if (tr && !tr->nullable &&
                     tr->kind == sema::TypeRef::Kind::InlineArray &&
-                    inlineArrayElementCarriesString(tr)) {
+                    inlineArrayLocalCarriesString(tr) &&
+                    !(nullableElem && assignCall &&
+                      !isFreshInlineArrayLiteralFactoryCall(assignCall))) {
                     StringEscapeWalker w{ctx_, static_cast<const void*>(kv.first)};
                     w.recordFieldReleaseMode = true;
+                    if (nullableElem)
+                        w.nullableStringSlotStoreFresh =
+                            &nullableSlotStoreFresh;
                     // fix #7804 (§15.1.2 / §26.2, v0.353): the INLINE-ARRAY
                     // member-read relaxation — see the init-side candidate
                     // loop's own comment.
