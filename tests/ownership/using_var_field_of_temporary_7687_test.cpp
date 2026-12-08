@@ -1,5 +1,12 @@
-// A `using var` over a field or property read of an UNBOUND OWNED TEMPORARY
-// is a COMPILE ERROR (issue #7687; spec K8.4, §28.10, §28.3, §28.12, v0.350).
+// A `using var` over a field read of an UNBOUND OWNED TEMPORARY is a
+// COMPILE ERROR (issue #7687; spec K8.4, §28.10, §28.3, §28.12, v0.350).
+//
+// fix #8955 (§23.5, v0.361): the PROPERTY spelling this file used to carry
+// (`public property PF: OC => F;`) is GONE — §23.5 refuses a property or
+// indexer whose declared type is a move-only value type ("Properties and
+// indexers whose declared type is a move-only value type (an owning inline
+// array or an owning-classified choice, §15.3) are not admitted"), so no
+// program of that shape exists any more.
 //
 // THE GOVERNING TEXT.
 //
@@ -66,7 +73,6 @@ const char* kDecls =
     "  public A: [2 owned]Res? := [new Res(), null]; "
     "  public N: int := 7; "
     "  public S: string := \"s\"; "
-    "  public property PF: OC => F; "
     "  public method Self(): H => this; "
     "  public constructor() end constructor; "
     "end H; "
@@ -131,15 +137,18 @@ BEZEL_TEST(ownership_using_var_field_of_temporary_7687,
 }
 
 BEZEL_TEST(ownership_using_var_field_of_temporary_7687,
-           spec_k8_4_the_bang_null_conditional_and_property_spellings_are_rejected) {
-    // §17.8 (`!` classifies as the bare read), §7.5 (`?.`), §28.6 (a getter
-    // lends), and a nested field path rooted at the temporary.
+           spec_k8_4_the_bang_null_conditional_and_nested_field_spellings_are_rejected) {
+    // §17.8 (`!` classifies as the bare read), §7.5 (`?.`), and a nested
+    // field path rooted at the temporary.
+    //
+    // fix #8955 (§23.5, v0.361): the PROPERTY spelling this row used to
+    // carry (`Make.MkH().PF`) is GONE — a property whose declared type is a
+    // move-only value type is not admitted (§23.5), so no program of that
+    // shape exists. The row's name changed with it.
     expectRejectedTemporary(
         runAotChecked(mainProg("do using var g := Make.MkH().G!; end; ")));
     expectRejectedTemporary(
         runAotChecked(mainProg("do using var f := Make.MkHN()?.F; end; ")));
-    expectRejectedTemporary(
-        runAotChecked(mainProg("do using var p := Make.MkH().PF; end; ")));
     expectRejectedTemporary(
         runAotChecked(mainProg("do using var b := Make.MkO().B.F; end; ")));
 }

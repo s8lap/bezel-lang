@@ -59,6 +59,16 @@ namespace {
 // `Res.Count` counts disposals. `H` holds two owned `Res`: one in the owning
 // choice field `F` and one in the nullable owning choice field `G`; `A` is an
 // owning inline array whose slot 0 holds a third.
+//
+// fix #8955 (§23.5, v0.361): the move-only-typed PROPERTIES this file used to
+// read (`PF: OC`, `PG: OC?`, `PA: [2 owned]Res?`, `BF: OC`) are GONE — §23.5
+// refuses a property or indexer whose declared type is a move-only value type
+// ("Properties and indexers whose declared type is a move-only value type (an
+// owning inline array or an owning-classified choice, §15.3) are not
+// admitted"), so no such program exists any more. The FIELD spellings carry
+// the same §28.10 semantics (a field read is a borrow — §15.3's field-read
+// rule — and the property getter only ever LENT the same storage, §28.6), so
+// the rows below keep their meaning and their disposal counts.
 const char* kDecls =
     "public class Res "
     "  public static Count: int := 0; "
@@ -70,10 +80,6 @@ const char* kDecls =
     "  public owned F: OC := OC.Text(new Res()); "
     "  public owned G: OC? := OC.Text(new Res()); "
     "  public A: [2 owned]Res? := [new Res(), null]; "
-    "  public property PF: OC => F; "
-    "  public property PG: OC? => G; "
-    "  public property PA: [2 owned]Res? => A; "
-    "  public property BF: OC get => F; end BF; "
     "  public constructor() end constructor; "
     "end H; "
     "public choice Opt Some(owned r: Res), None; end Opt; ";
@@ -134,19 +140,26 @@ BEZEL_TEST(ownership_using_var_field_pin_spellings_7688,
                     "0 600\n");
 }
 
-// --- a property read (§28.6) --------------------------------------------------
+// --- a plain move-only read (§28.10, §28.6) ----------------------------------
 
 BEZEL_TEST(ownership_using_var_field_pin_spellings_7688,
-           spec_28_10_using_var_over_a_move_only_property_read_is_a_pin) {
-    // The issue's s03 shape: expression-bodied and block getters, the
-    // inline-array property, and the `?.` / `!` spellings of a property.
+           spec_28_10_using_var_over_a_move_only_read_is_a_pin) {
+    // The issue's s03 shape, over the FIELD spellings: the owning choice
+    // field, the nullable one, the owning inline array, and the `?.` / `!`
+    // spellings of a nullable read.
+    //
+    // fix #8955 (§23.5, v0.361): the PROPERTY spelling this row used to
+    // carry (`h2.PF`, `h2.PA`, `h2.BF`, `hn?.PF`, `h2.PG!`, `hn?.PG!`) is
+    // GONE — a property or indexer whose declared type is a move-only value
+    // type is not admitted (§23.5), so no program of that shape exists. The
+    // FIELD reads below borrow the SAME storage the property getters only
+    // ever lent (§28.6), so the pin and the disposal counts are unchanged.
     expectRunOutput(runAotChecked(pinProg(
-                        "do using var x := h2.PF; end; "
-                        "do using var y := h2.PA; end; "
-                        "do using var z := h2.BF; end; "
-                        "do using var u := hn?.PF; end; "
-                        "do using var v := h2.PG!; end; "
-                        "do using var w := hn?.PG!; end; ")),
+                        "do using var x := h2.F; end; "
+                        "do using var y := h2.A; end; "
+                        "do using var z := hn?.F; end; "
+                        "do using var u := h2.G!; end; "
+                        "do using var v := hn?.G!; end; ")),
                     "0 600\n");
 }
 
@@ -154,23 +167,34 @@ BEZEL_TEST(ownership_using_var_field_pin_spellings_7688,
 
 BEZEL_TEST(ownership_using_var_field_pin_spellings_7688,
            spec_28_10_using_var_over_an_if_meet_of_move_only_fields_is_a_pin) {
-    // The issue's s07 shape, over both move-only kinds, with a property arm
+    // The issue's s07 shape, over both move-only kinds, with a field arm
     // and a `null` arm (absorbing, K7.5).
+    //
+    // fix #8955 (§23.5, v0.361): the property arm (`h2.PA`) is replaced by
+    // the inline-array FIELD (`h2.A`) — §23.5 refuses a property whose
+    // declared type is a move-only value type, and the field read borrows the
+    // SAME storage the property getter only ever lent (§28.6).
     expectRunOutput(runAotChecked(pinProg(
                         "do using var x := (if c then hn!.F else h2.F); end; "
-                        "do using var y := (if c then hn!.A else h2.PA); end; "
+                        "do using var y := (if c then hn!.A else h2.A); end; "
                         "do using var z := (if c then h2.G else null); end; ")),
                     "0 600\n");
 }
 
 BEZEL_TEST(ownership_using_var_field_pin_spellings_7688,
            spec_28_10_using_var_over_a_coalesce_and_case_meet_of_fields_is_a_pin) {
-    // `??` over two field reads, an expression-`case` whose arms are field and
-    // property reads, and a nested meet examined by its own arms.
+    // `??` over two field reads, an expression-`case` whose arms are field
+    // reads, and a nested meet examined by its own arms.
+    //
+    // fix #8955 (§23.5, v0.361): the two property arms (`hn!.PF`, `h2.BF`)
+    // are replaced by the FIELD reads of the same storage (`hn!.F`, `h2.F`) —
+    // §23.5 refuses a property whose declared type is a move-only value type,
+    // and a field read borrows what the property getter only ever lent
+    // (§28.6).
     expectRunOutput(runAotChecked(pinProg(
                         "do using var x := hn?.G ?? h2.G; end; "
                         "do using var y := (case n of 0 => hn!.F, "
-                        "  1 => (if c then h2.F else hn!.PF), _ => h2.BF); end; ")),
+                        "  1 => (if c then h2.F else hn!.F), _ => h2.F); end; ")),
                     "0 600\n");
 }
 

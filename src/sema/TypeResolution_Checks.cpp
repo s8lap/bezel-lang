@@ -4802,6 +4802,131 @@ void Resolver::checkRefParamMoveOnlyDeclarations() {
     }
 }
 
+// §23.5 (v0.361, #8955): "Properties and indexers whose declared type is a
+// move-only value type (an owning inline array or an owning-classified
+// choice, §15.3) are not admitted."
+//
+// THE RULE, verbatim (§23.5, v0.361): "Properties and indexers whose declared
+// type is a move-only value type (an owning inline array or an owning-
+// classified choice, §15.3) are not admitted. A getter would need to either
+// copy the move-only value (forbidden by move-only semantics) or move it out
+// of the backing storage (which would exchange or empty the storage behind a
+// read, conflicting with the property abstraction). Programs that need to
+// expose an owning inline-array field interactively use a regular public
+// field (with the inline array's `owned` slot marker conveying the ownership)
+// or, for transfer-out semantics, an explicit method that returns the owned
+// value. This is a general principle, named here: accessor read faces are
+// lend-only; transfer-out is a method — a getter never transfers ownership
+// out, while `set(owned)` remains the marker-free write face (axiom A4;
+// §29.1's `TakeCurrent()` is the standard library's instance of the method
+// half)."
+//
+// IT WAS NOT ENFORCED. MEASURED on the base r30-c1 (`af51cca67`), `bezelc -c`
+// on the issue's own repro:
+//
+//     public choice OChoice Text(owned r: Res), Empty; end OChoice;
+//     class H
+//       private _k: int := 0;
+//       public constructor() end constructor;
+//       public property P: OChoice
+//         get => OChoice.Empty;
+//         set => do _k := 1; end;
+//       end P;
+//     end H;
+//
+// compiled with NO diagnostic — the property was ADMITTED, silently. The same
+// held for the owning inline-array kind (`[2 owned]Res` and `[2 owned]Res?`).
+// The rule that would have prevented #8919 outright: the property whose
+// setter moves its implicit `value` is not admitted at all, so that
+// heap-use-after-free has no program to live in.
+//
+// THE DECISION IS `common::isMoveOnlyValueType` — the SINGLE authority for
+// §15.3's two structural facts ("Move-only membership follows from
+// *structure*, never from a declaration form"), so this check cannot give a
+// different answer for the same type than the §8.6 boxing rejection or the
+// §28.11 collection-element check. §15.3 names exactly two kinds: the owning
+// inline array (`[N owned]T` / `[N owned]T?`) and the owning-classified
+// choice (§35.4) — and the choice's NULLABLE WRAPPER `C?` is included
+// (§35.9), because the nullability lives in the TypeRef's own `nullable`
+// flag and `isMoveOnlyValueType` does not read it.
+//
+// THE DECLARED TYPE is read through `sema::storageComponentType` — the #3152
+// both-sources accessor, which consults the AST (`ast::PropertyDecl::type`)
+// for a LOCAL member and the importer's side table otherwise. It is the
+// DECLARED (element) type that the rule names, so an indexer's PARAMETER
+// types are NOT in scope here — an indexer over a move-only parameter is a
+// different question (and is already covered by the §22.3 `ref`-parameter
+// rule for the `ref` shape).
+//
+// SCOPE — LOCAL declarations only. An IMPORTED property's AST decl is null
+// (`Symbol::decl` is null for every imported member), so it is not visited
+// here; the module that DECLARES it rejects its own declaration, exactly as
+// the sibling §23.5 checks do (`checkIndexerParamDefaults`'s SEAM-ACCESSOR
+// note, `checkIndexerEndLabel`). The rule is therefore not lost across the
+// seam: the exporting module's own compilation refuses the declaration, so
+// no artifact carrying it is ever written.
+//
+// THE WALK reaches the types nested at any depth (§11.6) through the shared
+// `visitTypeAndNested` walk (#3574 / #3597), the same one
+// `checkRefParamMoveOnlyDeclarations` uses.
+//
+// WHAT IS NOT REJECTED. A regular public FIELD of a move-only type is
+// admitted — §23.5's own sentence says so ("Programs that need to expose an
+// owning inline-array field interactively use a regular public field"), and
+// §15.3 admits a move-only value as a class field. This check visits
+// `PropertySymbol`s only, so a field is untouched.
+//
+// The rule is a DECLARATION-SITE rejection: the property (or indexer) is
+// refused where it is declared, so the shape never reaches codegen.
+void Resolver::checkMoveOnlyPropertyDeclarations() {
+    if (!ctx_.module()) return;
+    // One property check, shared by a type's own members and an extension
+    // block's (§26: "Only methods and computed read-only properties" — an
+    // extension property is expression-bodied only).
+    auto checkMembers = [&](const std::vector<Symbol*>& members) {
+        for (Symbol* m : members) {
+            auto* ps = dynamic_cast<PropertySymbol*>(m);
+            if (!ps) continue;
+            // The AST decl is null for an IMPORTED property (the seam note
+            // above); the declaring module rejects its own.
+            if (!ps->decl) continue;
+            // The DECLARED type, read through `sema::storageComponentType` —
+            // the #3152 both-sources accessor. It consults the AST
+            // (`ast::PropertyDecl::type`) for a LOCAL member and the
+            // importer's side table otherwise, so this check does not carry
+            // its own AST-gated member read.
+            const TypeRef* declared = sema::storageComponentType(ps, ctx_);
+            if (!declared) continue;
+            const char* moveOnlyKind = nullptr;
+            if (!common::isMoveOnlyValueType(declared, ctx_, moveOnlyKind))
+                continue;
+            ctx_.diagnostics().report(
+                Severity::Error, ps->declLoc,
+                (ps->isIndexer ? std::string("an indexer")
+                               : std::string("property `") +
+                                     std::string(ps->name) + "`") +
+                    " may not be declared at " + moveOnlyKind +
+                    ", a move-only value type — a getter would have to "
+                    "copy the value (forbidden by move-only semantics) "
+                    "or move it out of the backing storage; expose the "
+                    "value through a regular public field, or return it "
+                    "from an explicit method (\xC2\xA7""23.5, \xC2\xA7""15.3)");
+        }
+    };
+    for (Symbol* child : ctx_.module()->children) {
+        // §26: an extension block's members are checked like a type's own.
+        if (auto* ext = dynamic_cast<ExtensionSymbol*>(child)) {
+            checkMembers(ext->members);
+            continue;
+        }
+        auto* top = dynamic_cast<TypeSymbol*>(child);
+        if (!top) continue;
+        // §11.6 (v0.286): nested types at any depth, and nested types of
+        // generic classes, are checked like top-level ones.
+        visitTypeAndNested(top, [&](TypeSymbol* t) { checkMembers(t->members); });
+    }
+}
+
 // §22.3 (v0.338, #5986): "a function type's `ref` slot included" at every
 // position a function type is WRITTEN: a parameter type (#5566), a local, a
 // field, a property, a method return type, a generic argument and an alias.

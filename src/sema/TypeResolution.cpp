@@ -820,6 +820,11 @@ void Resolver::run(const ast::SourceFile& src) {
     // §22.3 (v0.338, #5566): no `ref` parameter at a move-only value type
     // (declaration side; the call-site and ownership rules are separate).
     checkRefParamMoveOnlyDeclarations();
+    // §23.5 (v0.361, #8955): no property or indexer whose DECLARED type is a
+    // move-only value type (§15.3). Runs right after the `ref`-parameter
+    // check, for the same reason: a choice's classification needs every
+    // member type resolved.
+    checkMoveOnlyPropertyDeclarations();
     // §22.3 (v0.338, #5986): the same rule for a function type's `ref` slot
     // wherever that function type is written (not only as a parameter type).
     checkRefSlotFunctionTypes();

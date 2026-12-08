@@ -757,6 +757,11 @@ private:
     // member, or function-type slot) may not be declared at a move-only value
     // type. Runs after every member type and choice classification resolves.
     void checkRefParamMoveOnlyDeclarations();
+    // §23.5 (v0.361, #8955): a property or indexer whose declared type is a
+    // move-only value type (§15.3) is not admitted. Runs right after
+    // checkRefParamMoveOnlyDeclarations, for the same reason: a choice's
+    // classification needs every member type resolved.
+    void checkMoveOnlyPropertyDeclarations();
     // §22.3 (v0.338, #5986): a function type's `ref` slot at a move-only value
     // type, at every position the function type is written (see
     // refSlotFunctionSites_). Runs right after checkRefParamMoveOnlyDeclarations.

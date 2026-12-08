@@ -463,49 +463,43 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
 
 // Row B — ARGUMENTS THE CALLER'S MARK CANNOT GIVE UP (review r42-rev-s76
 // probes c45, c28, c28b, c14a).
-//   * A property setter that forwards its implicit `value` to a plain
-//     move-only formal (`h1.P := b1`). §23.3 (v0.359): "The setter's implicit
-//     `value` parameter has no modifier by default and takes a borrow of the
-//     property's declared type" — the assignment's source still owns the
-//     value, so the forwarded-to callee must not dispose it.
 //   * A getter / expression property that returns a FIELD, passed to a plain
-//     move-only formal (`TakeG(h2.Get())`, `TakeP(h3.P)`): the receiver
-//     still disposes the field, so the call result is not a fresh value the
-//     callee owns. (Whether `return _f` is admitted at all is #6233's
-//     question; the row pins only that the callee adds no second disposal.)
+//     move-only formal (`TakeG(h2.Get())`): the receiver still disposes the
+//     field, so the call result is not a fresh value the callee owns. (Whether
+//     `return _f` is admitted at all is #6233's question; the row pins only
+//     that the callee adds no second disposal.)
 //   * `TakeB(b4!)` at a callee that is NOT admitted (it is formed as a
 //     value): §17.8 (v0.359) classifies `x!` "by its position exactly as the
 //     bare read `x` is", but only an admitted callee takes the value, so the
 //     caller's source must keep it here.
-// RED under the wrong fix 16ca39b96 (heap-use-after-free on the setter and
-// getter shapes, and a 200-of-200 leak on the `!` shape: an argument-mark
-// that peeled `!` for every call).
+// RED under the wrong fix 16ca39b96 (heap-use-after-free: a 200-of-200 leak
+// on the `!` shape: an argument-mark that peeled `!` for every call).
+//
+// fix #8955 (§23.5, v0.361): the row's PROPERTY shapes — a block-form
+// `public property P: OChoice` whose setter forwards its implicit `value` to
+// a plain move-only formal (`h1.P := b1`), and an expression-bodied
+// `public property P: OChoice => _f;` read into one (`TakeP(h3.P)`) — are
+// GONE. §23.5 refuses a property or indexer whose declared type is a move-only
+// value type ("Properties and indexers whose declared type is a move-only
+// value type (an owning inline array or an owning-classified choice, §15.3)
+// are not admitted"), so no program of that shape exists any more: the
+// property's setter CANNOT forward its `value` (§23.3's implicit `value` is a
+// BORROW of the property's declared type, and that type may no longer be
+// move-only). The METHOD shape (`h2.Get()`, which returns the field) and the
+// `!` shape — the two the row still covers — are untouched by §23.5, and the
+// row's expectation is re-measured below: the property shapes disposed two
+// `Res` per iteration, so the count is 600 and not 1000.
 BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
            accessor_value_field_getter_and_bang_arguments_dispose_exactly_once) {
     std::string src = std::string(kFvPrelude) +
-        "class H1 "
-        "  private _k: int := 0; "
-        "  public constructor() end constructor; "
-        "  public property P: OChoice "
-        "    get => OChoice.Empty; "
-        "    set => do _k := Program.TakeS(value); end; "
-        "  end P; "
-        "end H1; "
         "class H2 "
         "  private _f: OChoice := OChoice.Empty; "
         "  public constructor() _f := OChoice.Text(new Res()); end constructor; "
         "  public method Get(): OChoice return _f; end Get; "
         "end H2; "
-        "class H3 "
-        "  private _f: OChoice := OChoice.Empty; "
-        "  public constructor() _f := OChoice.Text(new Res()); end constructor; "
-        "  public property P: OChoice => _f; "
-        "end H3; "
         "class Program "
         "  public static method TakeA(o: OChoice): int return 1; end TakeA; "
-        "  public static method TakeS(o: OChoice): int return 1; end TakeS; "
         "  public static method TakeG(o: OChoice): int return 1; end TakeG; "
-        "  public static method TakeP(o: OChoice): int return 1; end TakeP; "
         "  public static method TakeB(o: OChoice): int return 1; end TakeB; "
         "  public static method Main() "
         "    var fb: (OChoice) -> int := Program.TakeB; "
@@ -513,13 +507,8 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
         "    while i < 200 do "
         "      var a := OChoice.Text(new Res()); "
         "      var ka := TakeA(a); "
-        "      var h1 := new H1(); "
-        "      var b1 := OChoice.Text(new Res()); "
-        "      h1.P := b1; "
         "      var h2 := new H2(); "
         "      var k2 := TakeG(h2.Get()); "
-        "      var h3 := new H3(); "
-        "      var k3 := TakeP(h3.P); "
         "      var b4: OChoice? := OChoice.Text(new Res()); "
         "      var k4 := TakeB(b4!); "
         "      i := i + 1; "
@@ -531,7 +520,7 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(lastNonEmptyLine(r.stdoutText), "1000");
+    BEZEL_EXPECT_EQ(lastNonEmptyLine(r.stdoutText), "600");
     BEZEL_EXPECT_FALSE(
         bezel::test::diagnosticMessageContains(r, "sanitizer fired"));
 }
