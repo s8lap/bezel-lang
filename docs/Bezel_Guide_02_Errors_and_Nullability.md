@@ -1,118 +1,69 @@
 # Bezel Guide 2: Errors and Nullability
 
-*A short, example-first guide. Companion to the Bezel Language Specification — re-validated against v0.359.*
+*For programmers who already know `T?`, `?.`, `??` and `try`/`catch` from C#, Kotlin or Swift. It covers only what Bezel does differently. Companion to the Bezel Language Specification, re-validated against v0.361.*
 
-Most of the syntax here is mainstream: non-nullable by default, `?` for nullable, `?.`, `??`, exceptions with `try`/`catch`. The *emphasis* is not. Bezel has one rule for how an operation reports what went wrong, and the rule asks one question: how will the caller consume the outcome? (The normative statement is the failure-signal rule, stdlib §1; this guide teaches it by example.)
+Bezel reports what went wrong by one rule, stdlib §1's failure-signal rule: **the form follows how the caller consumes the outcome.**
 
-- **The caller branches on an expected absence** — nothing under the key, text that may not parse: the non-throwing form, an `…OrNull` member returning `T?` or a `Try…(out x): bool` member (§2). It is built on nullability, which is why the guide starts there (§1).
-- **The caller branches on an error it gathers or decodes**, and the error's payload is a value: a `Result<T, E>` or a domain choice (§3).
-- **Everything else throws** — the throwing form — and is handled where the program can do something about it, usually a boundary: a request loop, a job runner, `Main` or a supervisor (§4). Code in between names the classes it can answer and lets the rest propagate. A class that implements `IFailure` says the outside world disagreed; it never says what to do.
-- **A guarantee the caller must provide** is a contract: `requires(...)`. A broken one is a bug in the calling code, raised as `ContractViolationException` and fixed there, not handled (Guide 6 §2).
-- A handful of fatal conditions simply terminate (§4).
+| The caller… | The operation offers | § |
+|---|---|---|
+| branches on an expected absence (no entry under the key, text that may not parse) | the non-throwing form: `…OrNull` returning `T?`, or `Try…(out x): bool` | 2 |
+| branches on an error it decodes, whose payload is a plain value | `Result<T, E>` or a domain `choice` | 3 |
+| does not branch: the condition is handled where the program can act, usually a boundary (a request loop, a job runner, `Main`, a supervisor) | the throwing form, a typed exception | 4 |
+| must guarantee a precondition | a contract, `requires(...)`; a broken one is a bug, raised as `ContractViolationException` and fixed, not handled (Guide 6 §2) | — |
 
-So in Bezel application code the common cases are a value return and an exception you do not catch; `catch` lives where the program can act. Beyond the emphasis, two ownership rules will change ingrained habits: a caught exception is a *borrow* (§5), and cleanup is *not* error handling — it runs on every exit without a `try` (§6). Each is headed How Bezel does it. If you skim everything else, read those and the table in §7.
-
-**Contents:** §1 nullability basics · §2 expected absence: the non-throwing form · §3 errors the caller branches on: `Result<T, E>` and domain choices · §4 the throwing form: handling exceptions · §5 a caught exception is a borrow · §6 cleanup is not error handling · §7 choosing the form.
+So most code returns a value or lets an exception pass through, and `catch` lives where the program can act. Two ownership rules break habits from garbage-collected languages: **a caught exception is a borrow** (§5), and **cleanup is not error handling** (§6).
 
 ---
 
-## 1. Non-nullable by default (familiar)
+## 1. Nullability: what differs
 
-A plain reference type cannot be null. `?` makes it nullable. Assigning `null` to a non-nullable target is a compile error, and you cannot dereference a nullable until you have proven it non-null.
+A plain type is non-nullable, and `T?` is nullable. `?.`, `??`, `??=` and the null-forgiving `!` behave as you expect; `!` raises `NullReferenceException` when it is wrong. These are the differences.
+
+**`??` over a non-nullable operand warns.** The right operand is still type-checked, as if the left were nullable, and then the compiler tells you it never runs. The declared type decides, not the flow: `maybe ?? "x"` stays silent even where `maybe` is narrowed. A type-parameter operand counts as possibly null unless its constraints exclude null (`notnull`, `value`, `class` or a type bound; spec §7.7).
 
 ```bezel
-var name: string := "Alice";       // cannot be null
-var maybe: string? := null;        // explicitly nullable
-var n := name.Length;              // fine
-var m := maybe.Length;             // ERROR: maybe might be null
+var name: string := "Alice";
+var shown := name ?? "Anonymous";  // warning: the right operand is never evaluated
+name ??= "Bob";                    // warning: the assignment never happens
 ```
 
-The operators are the ones you expect:
+**Narrowing is by flow on locals, non-`ref` parameters and `readonly` fields.** It never applies to a mutable field, a property or a `ref` parameter, which a call, a closure or a continuation at an `await` could rewrite between the check and the use. Copy the value to a local and test that. A `readonly` field narrows like a local (one field off a tracked root: `this._f`, `TypeName._s`, `v._f`), except inside the declaring type's constructors and initializers (spec §7.4).
 
 ```bezel
-var len := maybe?.Length;                       // len: int?  — null if maybe is null
-var display: string := maybe ?? "Anonymous";    // substitute a default
-var forced := maybe!;                           // assert non-null (throws if wrong)
-```
-
-`?.` short-circuits to null; `??` supplies a fallback; `!` asserts non-null and raises `NullReferenceException` at runtime if you were wrong. `??=` assigns only if currently null.
-
-Over a left operand that cannot be null, `??` and `??=` are not errors, but they do nothing, and the compiler says so. The right operand is still checked as if the left were nullable — for `??` it must convert to `T` or `T?`, and for `??=` to the target's type — and then a warning tells you it never runs (for `??=`, that the assignment never happens). The compiler does not check this yet ([#8596](https://github.com/s8lap/bezel-lang/issues/8596)); write to the rule:
-
-```bezel
-var shown := name ?? "Anonymous";  // warning: name is non-nullable; "Anonymous" never runs
-name ??= "Bob";                    // warning: name is non-nullable; never assigns
-var count := 0;
-count ??= "none";                  // ERROR: "none" does not convert to int
-```
-
-The *declared* type decides, not the flow: `maybe ?? "x"` stays silent even where a check has narrowed `maybe`, and an operand whose type is a type parameter counts as possibly null unless its constraints make it non-nullable — `notnull`, `value`, `class` or a type bound (spec §7.7). Narrowing works by flow analysis on locals:
-
-```bezel
-if maybe <> null then
-  var ok := maybe.Length;          // maybe is narrowed to non-null here
+var local := _field;               // a mutable field: copy it first
+if local <> null then
+  Use(local);                      // narrowed
 end;
 ```
 
-Narrowing is not only for member access. An operator that a nullable operand would reject is admitted *through* the narrowing, and the store leaves the narrowing standing — a compound assignment writes back a non-nullable value:
+**A mutably captured local loses its narrowing** at the next call, function-value invocation or `await`. That is a local assigned, or passed by `ref`/`out`, inside any lambda in the method; the same copy-to-a-local remedy applies.
+
+**Operators work through a narrowing.** An operator that a nullable operand would reject is admitted on a narrowed one, and a compound assignment keeps the narrowing standing:
 
 ```bezel
 var n: int? := counts.GetOrNull(key);
 if n <> null then
-  n += 1;                          // admitted: the narrowed operand is non-nullable
-  n++;                             // the same rule, read through the same desugaring
-  Report(n);                       // n is still narrowed — the stores wrote non-null values
+  n += 1;                          // admitted, and n stays narrowed
+  Report(n);
 end;
 ```
 
-`n += 1` is admitted exactly where `n := n + 1` is, and `n++` with it (spec §6.6, §17.6). Outside a narrowing both are compile errors, and the diagnostic names the three remedies — narrow first, or write `n := (n ?? 0) + 1;` or `n := n! + 1;` (spec §7.11).
-
-One rule that bites people: narrowing applies to locals, non-`ref` parameters, and `readonly` fields only, never to mutable fields, properties, or `ref` parameters. A mutable field can be reassigned between the check and the use by things the compiler cannot see — a method call that writes it, a closure, or another continuation interleaving at an `await` — so the compiler will not narrow it; a `ref` parameter aliases a location the caller can still write the same way. Copy it to a local first:
-
-```bezel
-var local := _field;               // copy
-if local <> null then
-  Use(local);                      // narrowed; safe
-end;
-```
-
-The exception is `readonly` fields. A nullable `readonly` field — instance or static — narrows like a local: nothing can rewrite it after construction, so no call, closure, or `await` can invalidate the fact. The tracked shape is one field directly off a tracked root (`this._f`, `TypeName._s`, or `v._f` off a tracked local or non-`ref` parameter `v`). The rule does not apply inside the declaring type's constructors and initializers, where the field is still being assigned (spec §7.4).
-
-Locals can lose their narrowing too. A local that is mutably captured — assigned, or passed by `ref`/`out`, inside any lambda in the method — is re-widened at the next call, function-value invocation, or `await` in the controlled block, because a closure could run and rewrite it in between (spec §7.4). Copy such a value into a plain, uncaptured local and test *that* — the same remedy as for a mutable field.
+Outside a narrowing, `n += 1` is a compile error whose diagnostic names the three remedies: narrow first, `n := (n ?? 0) + 1;`, or `n := n! + 1;` (spec §6.6, §7.11).
 
 ---
 
-## 2. Expected absence: the non-throwing form — `T?`, `*OrNull`, and `Try`
+## 2. Expected absence: `…OrNull` and `Try`
 
-When the caller will branch on whether there is a value — a cache miss, a lookup with nothing under the key, a parse of input that may legitimately be malformed — return the absence as a value, not a throw. Two shapes cover it; §3 adds the third.
-
-**Nullable return** for "maybe there is a value":
-
-```bezel
-method Find(key: string): User?
-  // ... returns null if absent
-end Find;
-
-var u := directory.Find("alice");
-if u <> null then
-  Greet(u);                        // narrowed
-else
-  Greet(defaultUser);
-end;
-```
-
-Or collapse it with the operators from §1: `directory.Find("alice")?.Name ?? "stranger"`.
-
-The standard library ships this idiom as the **`*OrNull` form** (stdlib §1). Every per-type `Parse` — the stdlib §9 primitives and the `DateTime`/`DateOnly`/`TimeOnly`/`Guid` families — has a `ParseOrNull` returning `T?`; the dictionaries have `GetOrNull`. The composition is one line:
+When the caller branches on whether a value is there, absence is a value, not a throw. Every stdlib `Parse` has a `ParseOrNull` returning null exactly where `Parse` would throw, and the dictionaries have `GetOrNull`, so one `??` covers every failure:
 
 ```bezel
 var port     := int.ParseOrNull(raw) ?? 8080;
 var greeting := config.GetOrNull("greeting") ?? "hello";
 ```
 
-`ParseOrNull` returns null exactly where `Parse` would throw, so one `??` covers every way the parse can fail. (For `int`/`bool` environment variables specifically, `Environment.GetInt`/`GetBool` are the dedicated one-call spelling.) When you must *distinguish* absence from a present null — a dictionary whose value type is itself nullable, say — `T?` collapses the two (the conflation caveat, stdlib §1/§4.8). Use `ContainsKey` or the `Try` form below instead.
+`T?` cannot tell "absent" from "present and null" (a dictionary whose value type is nullable, say). Use `ContainsKey` or the `Try` form there (stdlib §1, §4.8).
 
-When the library has no non-throwing form. A missing `OrNull`/`Try` form is a gap in the library ([#8516](https://github.com/s8lap/bezel-lang/issues/8516)), not a reason for a broader catch. Opening a file is one today: there is no `OpenOrNull` and no `ReadAllTextOrNull`. Do not test `File.Exists` and then open — the file can vanish in between, so the open must handle its absence anyway. Open, and catch the one class that means "not there" at the call:
+**Where the library has no non-throwing form,** that is a library gap ([#8516](https://github.com/s8lap/bezel-lang/issues/8516)), not a licence for a broad `catch`. Opening a file is one: there is no `OpenOrNull`. Don't test `File.Exists` first, because the file can vanish in between. Write the missing form once, catching the one class that means "not there":
 
 ```bezel
 import System.IO;
@@ -128,50 +79,49 @@ end OpenSettingsOrNull;
 method LoadSettings(path: string): Settings
   using var fs := OpenSettingsOrNull(path);
   if fs = null then
-    return Settings.Defaults();              // the absence, answered as a value
+    return Settings.Defaults();
   end;
-  return Settings.Read(fs);                  // fs narrowed; disposed on every exit
+  return Settings.Read(fs);                  // narrowed; disposed on every exit
 end LoadSettings;
 ```
 
-Write the helper once, named as the library would name it, and the rest of the program composes with `??` and narrowing. The arm names `FileNotFoundException` only (stdlib §7.2): a missing directory or a refused permission is not "no settings yet", and it propagates. `File.ReadAllText` raises the same classes (stdlib §7.3) and takes the same arm. The compiler does not raise either yet — a failed open yields a null handle ([#2286](https://github.com/s8lap/bezel-lang/issues/2286)), a missing file reads as empty ([#7057](https://github.com/s8lap/bezel-lang/issues/7057)); write the arm anyway, as the spec requires.
+A missing directory or a refused permission is not "no settings yet", so it propagates. The compiler does not raise these classes yet: a failed open yields a null handle ([#2286](https://github.com/s8lap/bezel-lang/issues/2286)), and `File.ReadAllText` of a missing file returns `""` ([#7057](https://github.com/s8lap/bezel-lang/issues/7057)). Write the arm anyway, as the spec requires.
 
-**The `Try` form** when the failure path and success path differ, and especially when the value is *owned*. A `bool` return plus an `out owned` parameter, with a `when true` postcondition that lets the caller skip the `!`:
+**The `Try` form** fits when the value is owned. It returns `bool`, hands the value out through `out owned`, and states with `when true` that a `true` return means the value is non-null:
 
 ```bezel
 private owned _cache: OwningDictionary<string, Connection>;
 
 method TryPopCached(name: string, out owned conn: Connection? when true): bool
   if not _cache.ContainsKey(name) then
-    conn := null;                  // every out path must assign (throw paths exempt)
+    conn := null;                  // every out path assigns (throw paths exempt)
     return false;
   end;
   conn := _cache.PopValue(name);   // takes ownership out of the cache
   return true;
 end TryPopCached;
-```
 
-The method is named `TryPopCached`, not `TryGetCached`, on purpose. Where the two operations genuinely differ — `Get`/`Peek` leave the entry in place and borrow; `Pop`/`Drain` also remove it and transfer — the stdlib keeps distinct names, so the name alone tells you whether you now owe a disposal (spec §22.6's `out owned` rule; stdlib §1). A pair that differs *only* in ownership — on an ordinary parameter as on an `out` parameter — is not an overload pair either (spec §22.6): the owning form gets its own name. This one transfers: it hands the caller ownership through `out owned`. The parameter is typed `Connection?` (nullable) because the false path must assign *something*, and `default(Connection)` is illegal for a non-nullable reference type. The `when true` clause states the contract in the signature — "a `true` return implies `conn` is non-null" — and the caller's flow analysis picks it up:
-
-```bezel
 if pool.TryPopCached("primary", out using var c) then
-  UseConnection(c);                // owned, and narrowed non-null by `when true`
+  UseConnection(c);                // owned, and narrowed by `when true`
 end;                               // c disposed at the end of the enclosing block
 ```
 
-`out using var c` binds the out value as an owned, scope-disposed local — so a successful call that handed you a `Connection` cannot leak. Its scope is the *enclosing* block, from the call onward — not just the `if` — so the connection is disposed when that block ends. Without the `when true` clause you would still write `UseConnection(c!)`: the bool guard alone does not narrow the nullable; only the postcondition does. `out using var` is accepted only against an `out owned` parameter — against a plain `out` the compiler rejects it, because there is no owned source. Plain `out var c` is accepted against either kind and *adopts* what the signature announces: against `out owned` it is an owned local you discharge yourself (a `move`, a store into an owned slot, or scope-end auto-drop with the must-use warning). This is the ownership-aware `TryGet`: the contract is "on `true`, you now own it," and `out using var` is the form that discharges that obligation for you.
+- **The name says whether you owe a disposal.** `Get`/`Peek` borrow and leave the entry; `Pop`/`Drain` remove it and transfer. A pair that differs only in ownership is never an overload pair, so the owning form gets its own name (spec §22.6, stdlib §1).
+- **`out using var`** binds an owned, scope-disposed local, so a successful call cannot leak. Its scope is the enclosing block, not the `if`. It is accepted only against `out owned`.
+- **Plain `out var`** adopts what the signature announces. Against `out owned`, it gives you an owned local that you discharge yourself.
+- **Without `when true`** the `bool` alone does not narrow, and you would write `c!`.
 
 ---
 
-## 3. Errors the caller branches on: `Result<T, E>` and domain choices
+## 3. Errors the caller branches on: `Result<T, E>` and choices
 
-When the caller needs to know *which* error — at *which* position, of *which* sort — absence is not enough. The `choice` return is the tool when the error is expected, branched on at or near the call site, and its payload is a plain value (spec §35; stdlib §1). Where the nullable return says only "absent" and the `Try` form carries its result in out-parameters, a `choice` names every outcome and carries each one's data. And a `case` over it is proven exhaustive with no `_` arm (spec §19.6). In expression position, a `case` that misses an outcome draws the compiler's missing-arm warning, so adding an outcome flags every such consumer at compile time instead of silently falling through a null check; a statement-position `case`, like the one below, draws no warning and does nothing when no arm matches:
+When the caller needs to know which error, a `choice` names every outcome and carries each one's data. `Result<T, E>` (stdlib §2.20) is the ready-made one, and a domain choice with named cases (`Fetched`/`NotModified`/`Failed`) is often better. A `case` over it needs no `_` arm (spec §19.6). In expression position a missing case draws a warning, so adding an outcome flags every such consumer.
 
 ```bezel
 public method ParsePort(text: string): Result<int, string>
   if not int.TryParse(text, out var value) then
-    return Error($"not a number: {text}");    // bare case name: the declared
-  end;                                        //  return type supplies the choice
+    return Error($"not a number: {text}");    // a bare case name: the declared
+  end;                                        //   return type supplies the choice
   if value < 1 or value > 65535 then
     return Error($"out of range: {value}");
   end;
@@ -181,30 +131,17 @@ end ParsePort;
 case ParsePort(arg) of
   Ok(var p)    => Listen(p),
   Error(var m) => Console.WriteLine($"bad port: {m}")
-end;                                  // exhaustive; no _ arm needed
+end;
 ```
 
-The bare `Ok(value)` / `Error(msg)` spelling is declared-result target-typing (spec §35.3). In a `return` statement — or an expression body, or a lambda with a return-type ascription — whose declared result type is a choice, a bare case name constructs that choice's case; the declared type supplies the type arguments whole. The qualified `Result<int, string>.Ok(value)` remains valid everywhere. The bare form exists for exactly these positions, and if a case name shadows something in scope the compiler warns.
+A bare case name (`Ok(value)`) constructs the declared result type's case in a `return`, an expression body, or a lambda with a return-type ascription (spec §35.3). `Result<int, string>.Ok(value)` works everywhere.
 
-`Result<T, E>` (stdlib §2.20) is the stdlib's ready-made shape; a domain-specific choice with named cases (`Fetched`/`NotModified`/`Failed`) is often better still. When a case's payload is an owned resource, the `case` over a fresh call is an *owning match*: bind the payload and adopt it (`using var conn := move c;`) — see Guide 1 §9.
-
-Pipelining a `Result`. For value-payload results, four compiler-provided members fold and chain outcomes without writing a `case` (stdlib §2.20): `UnwrapOr(fallback)` folds to a plain value, `Map(f)` transforms the success, `MapError(f)` re-codes the error at a boundary, and `AndThen(f)` sequences a second fallible step:
+For value payloads, `UnwrapOr`, `Map`, `MapError` and `AndThen` fold and chain without a `case`:
 
 ```bezel
-var port := ParsePort(raw).UnwrapOr(8080);           // fold: the value, or the fallback
+var port  := ParsePort(raw).UnwrapOr(8080);
+var label := ParsePort(raw).Map(lambda(p) => $"listening on {p}").UnwrapOr($"bad port: {raw}");
 
-var label := ParsePort(raw)
-    .Map(lambda(p) => $"listening on {p}")
-    .UnwrapOr($"bad port: {raw}");
-
-// Re-code the error where a subsystem boundary wants its own error shape:
-public record ConfigError(Key: string, Message: string);
-
-public method PortSetting(raw: string): Result<int, ConfigError>
-  return ParsePort(raw).MapError(lambda(m) => new ConfigError("port", m));
-end PortSetting;
-
-// Sequence two fallible steps without matching in between:
 public method WellKnownPort(text: string): Result<int, string>
   return ParsePort(text).AndThen(lambda(n): Result<int, string> => do
     if n > 1023 then return Error($"not a well-known port: {n}"); end;
@@ -213,52 +150,34 @@ public method WellKnownPort(text: string): Result<int, string>
 end WellKnownPort;
 ```
 
-One trap the `??` of §1 does not prepare you for: a combinator's argument is an ordinary argument, evaluated at the call site before the call — on the success path exactly as on the error path (stdlib §2.20). `??` is conditional, so `a ?? Expensive()` never runs `Expensive()` when `a` is non-null (spec §7.7); `.UnwrapOr($"bad port: {raw}")` builds that string on the `Ok` path as well. There is no lazy `UnwrapOrElse`. Where the fallback must be computed only on error, compute it in the `Error` arm of a `case`.
+Two things to know:
 
-Note the `AndThen` lambda's return-type ascription: it makes the lambda's own returns declared-result positions, so the bare `Ok`/`Error` spelling works inside it too. The combinators exist only at value-like instantiations — payloads of values and strings, the common case. A `Result` carrying an owned resource (`Result<Connection, string>`) has none of them, deliberately. Extraction there is consumption, and consumption is the owning match's job — for owning results, the exhaustive `case` *is* the pipeline. The three idioms compose: the two non-throwing forms — `T?` for plain absence, the `Try` form for value extraction with a boring false path — and the `Result` or choice return where the error is branched on and its payload is a value.
+- **Combinator arguments are eager.** They are evaluated before the call, so `.UnwrapOr($"bad port: {raw}")` builds the string on the `Ok` path too. `??` is the lazy one, and there is no `UnwrapOrElse`. Where the fallback is costly, compute it in the `Error` arm of a `case`.
+- **An owning `Result`** (`Result<Connection, string>`) has no combinators, deliberately. Extracting it consumes it, which is the owning match's job (Guide 1 §9).
+
+Choose a choice over an exception by where the error is consumed and whether its payload can be a plain value, never by how much information it carries.
 
 ---
 
-## 4. The throwing form: handling exceptions
+## 4. The throwing form
 
-Everything the non-throwing forms and `Result` don't cover throws: the condition the caller does not branch on, consumed where the program can do something about it, and the check a `requires` contract cannot state. Most code never catches. An exception propagates through it, and its owned values are cleaned up on the way (§6), until it reaches code that can act. The syntax is the familiar one: `catch` arms look like `case` arms (pattern + optional `when` guard + body), tried top to bottom:
+Most code never catches. An exception propagates, disposing owned values on the way (§6), until it reaches code that can act. Arms are patterns with an optional `when` guard, tried top to bottom, and an arm for a class matches its subclasses. The habits that change are how many arms you write and what they answer.
 
-```bezel
-method ImportAll(paths: Array<string>)
-  for var path in paths do
-    try
-      Import(path);
-    catch
-      var e: FormatException => Log($"{path}: bad data, skipped: {e.Message}"),
-      var f: IFailure        => Log($"{path}: {f.Message}, skipped")
-    end;
-  end;
-end ImportAll;
-```
-
-This loop is a boundary for one file: it can act — log the file and move on to the next — so it names the classes it can answer. A malformed file (`FormatException`) and what the file system did (the `IFailure` arm) are skipped. Everything else — a bug in `Import`, a cancellation — is not this loop's to answer, and it propagates exactly as if the `try` were not there.
-
-**Name the types; let the rest propagate.** An unmatched exception keeps propagating (there is no exhaustiveness warning on `catch`; letting non-matching exceptions through is normal). So an arm that does nothing but re-raise — `Exception => throw` at the end of a list — does nothing at all: leave it out. The built-in hierarchy is what you would expect — `ArgumentException` (with `ArgumentNullException` under it), `InvalidOperationException`, `FormatException`, `OverflowException`, and so on, available without `import` (the full set is spec §31.4). Library exception types live beside their APIs — `IOException` and `FileNotFoundException` with the file APIs, `KeyNotFoundException` with `Dictionary<K, V>` — reached by the producer's `import` where its module is not auto-imported. Arm patterns match subclasses: a `catch` arm for `ArithmeticException` also catches `OverflowException` and `DivideByZeroException`. Order arms most-specific first.
-
-**Never catch a bug to carry on.** An `InvalidOperationException`, an `ArgumentException`, a `NullReferenceException` from a `!` that was wrong: when your own code raised it, the program broke a guarantee it owed, and an arm that logs it and continues hides the bug and runs on in a state nobody planned. Where you expected the condition at the call, the fix is the non-throwing form (§2) or a test before the call; where you did not, let it reach the boundary that reports it.
-
-**What `IFailure` means.** A class that implements the marker interface `IFailure` says the outside world disagreed — a missing file, a refused permission, a peer that closed its channel, a deadline: the `IOException` family, `TimeoutException`, `ChannelClosedException`, `ChannelFullException` and `DomainFailedException` (spec §31.4, stdlib §1). Every other class makes no statement: a `FormatException` may be a user's typo or a bug in your own constant. `OperationCanceledException` is apart — it answers a cancellation you asked for, and an `IFailure` arm never takes it. Keep three things apart: *the class says who could have caused it; the call says whether you expected it; the handler says what happens next.* The compiler does not implement `IFailure` yet ([#8414](https://github.com/s8lap/bezel-lang/issues/8414)), nor `DomainFailedException` ([#8442](https://github.com/s8lap/bezel-lang/issues/8442)): both names are unresolved today, so the `IFailure` arms and the marked class below are the code the spec requires, and until they compile the spelling that does is an arm naming the classes the marker stands for (`IOException`, `TimeoutException`, `ChannelClosedException`).
-
-**The boundary.** That gives a boundary its arms. Where you would have reached for `Exception`, name what this boundary expects — the classes it can answer, and the marker for what the environment and its peers do:
+**A boundary names what it can answer:**
 
 ```bezel
 method Serve(request: Request): Response
   try
     return Dispatch(request);
   catch
-    OperationCanceledException => throw,     // cancellation is never answered: let it through
+    OperationCanceledException => throw,     // never answered: let it through
     var e: FormatException => do             // bad client input: expected here
       return Response.BadRequest(e.Message);
     end,
     var f: IFailure => do                    // the environment or an upstream peer
       return Response.BadGateway(f.Message);
     end,
-    var ex: Exception => do                  // a boundary only: the rest is reported
+    var ex: Exception => do                  // this loop must keep serving
       ReportBug(ex);
       return Response.InternalError();
     end
@@ -266,54 +185,38 @@ method Serve(request: Request): Response
 end Serve;
 ```
 
-The `FormatException` arm is this service's statement that bad client input is expected here; the class itself does not say so, because it also reports a malformed constant in your own code. The `IFailure` arm takes what the environment or an upstream peer did (`f` is an ordinary `Exception` inside the arm). The `Exception` arm is there only because this request loop must keep serving; most boundaries have none, and an uncaught exception ends the program with its report (spec §33.3). A catch-all would also take cancellation, so the first arm re-raises it — the one arm whose only job is to re-raise. One bare-`Exception` arm that answers everything the same way is the habit to drop: it answers a bug as if it were bad input. And the marker is a default, not a verdict: open a file the service cannot run without at start-up, where no `IFailure` arm is above it to answer its absence as routine.
+- **Name the types, and let the rest propagate.** An unmatched exception keeps going, and `catch` has no exhaustiveness check. So an arm that only re-raises, `Exception => throw` at the end, does nothing; leave it out. The one arm whose only job is to re-raise is the cancellation arm above a catch-all.
+- **A catch-all belongs only at a boundary,** with `OperationCanceledException => throw` before it. Most boundaries need none: an uncaught exception ends the program with its report (spec §33.3).
+- **Never catch a bug to carry on.** An `InvalidOperationException`, an `ArgumentException`, or the `NullReferenceException` of a wrong `!` is your program breaking a guarantee it owed. If you expected the condition at the call, use the non-throwing form (§2) or test first. Otherwise let it reach the boundary that reports it.
 
-**Marking your own classes.** An exception class of your own makes no statement until you say otherwise:
+**`IFailure` says the outside world disagreed.** It marks the `IOException` family, `TimeoutException`, `ChannelClosedException`, `ChannelFullException` and `DomainFailedException`. An unmarked class makes no statement: a `FormatException` may be a user's typo or a bug in your own constant. `OperationCanceledException` is never taken by an `IFailure` arm. Keep three things apart: the class says who could have caused it, the call says whether you expected it, and the handler decides what happens next (spec §31.4, stdlib §1).
+
+An `IFailure` binding is an `Exception` inside the arm (spec §31.2.1), so `f.Message` reads directly. The compiler still types it as `IFailure` ([#8415](https://github.com/s8lap/bezel-lang/issues/8415)); until that is fixed, write `(f as Exception)!.Message`. `DomainFailedException` does not resolve yet ([#8442](https://github.com/s8lap/bezel-lang/issues/8442)).
+
+**Mark your own class** when its condition is the outside world's, or when your boundary's `IFailure` arm should take it:
 
 ```bezel
 public class ConfigFileError(message: string): Exception(message), IFailure
 end ConfigFileError;
 ```
 
-A class may list `IFailure` under any base except `OperationCanceledException` (spec §31.4) — `class StaleOrder(message: string): InvalidOperationException(message), IFailure` is taken by an `IFailure` arm and by an `InvalidOperationException` arm — and a class deriving from a marked one (`IOException`) is marked already. Mark a class when its condition is the outside world's, or when your boundary's `IFailure` arm should take it — a `ConfigFileError` for a configuration file the operator wrote, say. When you wrap, wrap a marked exception in a marked class, and let one you cannot vouch for propagate as it is. Where bad text is expected, take `ParseOrNull` and decide at the call (§2), or name what `int.Parse` raises: `FormatException` for a malformed numeral, `OverflowException` for an out-of-range one.
+Any base except `OperationCanceledException` may carry the marker, and a class deriving from a marked one is marked already. When you wrap, wrap a marked exception in a marked class, and let one you cannot vouch for propagate as it is.
 
-**Throwing.**
+**Throwing.** `throw new ArgumentException("Amount must be positive.", nameof(amount));`. Inside an arm, `throw;` re-raises with the original stack trace. Where a correct caller always guarantees the condition, write `requires(amount > 0m)` instead (Guide 6 §2). `ArgumentException` and `InvalidOperationException` are for checks no contract can state.
 
-```bezel
-throw new ArgumentException("Amount must be positive.", nameof(amount));
-```
+**Fatal conditions.** Stack overflow and out-of-memory terminate the process. No arm matches `StackOverflowException`, and there is no `OutOfMemoryException`.
 
-`throw;` with no operand re-raises the current exception (in a catch arm only), preserving the original stack trace. Where a correct caller always guarantees the condition, state it as a contract — `requires(amount > 0m)` — rather than throwing (Guide 6 §2); `ArgumentException` and `InvalidOperationException` are for the checks no contract can state, in interop and pre-contract code.
+**Across `await` and domains** the same arms work:
+- A faulted task re-raises at its `await`. `Task.WhenAll` re-raises the first failing input's exception, in input order, and `TaskScope` re-raises one child's exception, never an aggregate.
+- A domain join raises `DomainFaultedException`, or `DomainFailedException` when the original's class was `IFailure`-marked. A cancelled child domain joins as a plain `DomainFaultedException`, not as cancellation (stdlib §6.8).
 
-**Fatal conditions.** A stack overflow (`StackOverflowException`, which no arm ever matches) and an out-of-memory allocation (not an exception at all: there is no `OutOfMemoryException`, and the process aborts) both terminate the process; a handler would need the stack or heap that just ran out.
-
-**Across `await` and domains.** The same arms work. An exception in an `async` body faults its task and re-raises at the `await` (for `Task.WhenAll`, the first failing input's, in input order); a `TaskScope` re-raises one child's exception at `await scope.Join()`, never an aggregate. A domain join raises `DomainFaultedException` with the original's message and stack-trace text, or `DomainFailedException`, which implements `IFailure`, when the original's class did; a cancelled child domain joins as a plain `DomainFaultedException`, not as cancellation (stdlib §6.8). Guide 4 §3–§5 and §9 teach the concurrency side.
+Guide 4 teaches the concurrency side.
 
 ---
 
-## 5. How Bezel does it: a caught exception is a *borrow*, not yours to keep
+## 5. A caught exception is a borrow
 
-This is the most important rule to internalize. The stash-it habit from garbage-collected languages — assign the caught exception to a field, capture it in a closure, return it — does not transfer. In Bezel a caught exception is a borrow whose lifetime is the catch arm body. The runtime owns the exception and disposes it when the arm completes. You may use `ex` and pass it to methods (they borrow it for the call), but you may not:
-
-- assign it to an `owned` field,
-- return it as `owned`,
-- capture it in a closure that outlives the arm.
-
-```bezel
-private owned _lastError: Exception?;
-
-method Handle()
-  try
-    Risky();
-  catch
-    var ex: Exception => _lastError := ex;   // ERROR: ex is a borrow;
-  end;                                        //  cannot assign to an owned field
-end Handle;
-```
-
-(A note on the shape: arm bodies in `catch` can be an expression, a single statement, or a `do … end` block. The assignment `_lastError := ex;` is a single statement, so it works directly as the arm body — its terminating `;` ends the body and the next arm follows. For multi-statement work the `do … end` form is used; for very compact arms a method call is common. All three forms are equivalent in semantics; pick the one that reads cleanest at the point of use.)
-
-To preserve information about the exception, copy the data you need into owned values *inside the arm*. When the work is more than a line or two, extracting a named helper is usually clearer — the helper gives the action a name a reader can recognize at a glance and localizes any side effects it performs:
+The runtime owns a caught exception and disposes it when the arm completes. `ex` is a borrow for the arm's body: you may read it and pass it to calls, but you may not store it in an `owned` field, return it as `owned`, or capture it in a closure that outlives the arm.
 
 ```bezel
 private _lastErrorText: string?;
@@ -322,65 +225,58 @@ method Handle()
   try
     Risky();
   catch
-    var ex: IFailure => RecordError(ex)   // ex is an Exception here; anything else propagates
+    var ex: FormatException => do
+      _lastErrorText := ex.Message;          // a string: fine to keep
+      Log($"{ex}\n{ex.StackTrace}");         // ToString(): type, message, both chains
+    end
   end;
 end Handle;
-
-private method RecordError(ex: Exception)
-  _lastErrorText := ex.Message;            // string is fine to keep
-  Log($"{ex}\n{ex.StackTrace}");           // the hole dispatches to Exception.ToString():
-                                           //   qualified type name, message, both chains
-end RecordError;
 ```
 
-`ex.Message` is a `string` (runtime-managed, no ownership obligation), so copying it out is fine. The exception *instance* cannot escape. The single exception to the rule is the bare re-throw `throw;`, which hands the in-flight exception back to the runtime rather than capturing it. For a one-call summary of what you *do* copy out there is `ex.ToString()`: it renders the exception's type name, its `Message`, and both diagnostic chains (`CauseChain` and `SupersededChain`) into a single `string` you may keep — deliberately *without* the stack trace, which stays the separate `ex.StackTrace` the example logs above (spec §31.4).
+Copy out what you need: `ex.Message`, `ex.StackTrace`, or `ex.ToString()`, which renders the type name, the message, `CauseChain` and `SupersededChain` without the stack trace (spec §31.4). The rule is uniform, so a `catch` never has to ask whether an exception owns something.
 
-The reasoning: an exception often carries no disposable resources, but the rule is uniform so the language never has to ask "does this exception own something?" at a `catch` boundary. Copy what you need; let the instance go.
-
-The same borrow discipline reaches *inside* an exception you throw: don't stash a borrow of a local in an exception's field. The unwind disposes that local before the handler runs — in checked mode the handler's access to it faults deterministically as `DisposedAccessException`. Give exception classes owned or copied state instead; that is exactly why the built-in cause-chaining constructor (`new Exception(msg, cause)`) *snapshots* the cause rather than pointing at it.
+The same holds inside exceptions you throw: don't put a borrow of a local in an exception's field. The unwind disposes the local before the handler runs, and in the checked build the handler's access faults as `DisposedAccessException`. That is why `new Exception(msg, cause)` snapshots the cause rather than pointing at it.
 
 ---
 
-## 6. How Bezel does it: cleanup is not error handling
+## 6. Cleanup is not error handling
 
-Elsewhere you reach for `try`/`finally` (or a `using` block) to avoid leaking on the exception path. In Bezel cleanup runs on every exit by itself, so it is never what a `try` is for. An owned value live when an exception propagates is disposed automatically during unwinding — every owned local and `owned` parameter behaves as if wrapped in an implicit `try`/`finally`. `using var` stays the default; it declares *intent*, not exception-safety. What you stop writing is the `try`/`finally` *cleanup plumbing*.
+Every owned local and `owned` parameter is disposed on every exit, exceptions included, innermost first. `using var` declares intent, not exception safety. What you stop writing is `try`/`finally` cleanup plumbing:
 
 ```bezel
 method Import(path: string)
   using var fs := new FileStream(path, FileMode.Open);
   using var parser := new Parser(fs);
-  parser.ReadAll();                // if this throws, parser then fs are
-end Import;                        // disposed automatically, innermost first
+  parser.ReadAll();                // if this throws, parser then fs are disposed
+end Import;
 ```
 
-Cleanup that is an *effect* rather than a value — ending a batch, releasing an external lock, restoring global state — gets the same treatment by giving the effect an owner: a small class whose destructor performs it, bound with `using var`.
+- **Cleanup that is an effect** (end a batch, release an external lock, restore global state) gets an owner: a small class whose destructor performs it, bound with `using var`.
 
-```bezel
-public class BatchScope
-  public constructor()
-    Journal.BeginBatch();
-  end constructor;
+  ```bezel
+  public class BatchScope
+    public constructor()
+      Journal.BeginBatch();
+    end constructor;
 
-  destructor
-    Journal.EndBatch();            // runs at disposal: on every exit, exception included
-  end destructor;
-end BatchScope;
+    destructor
+      Journal.EndBatch();          // on every exit, exception included
+    end destructor;
+  end BatchScope;
 
-method Load(rows: Array<Row>)
-  using var batch := new BatchScope();
-  for var r in rows do
-    Store(r);                      // may throw: the batch still ends
-  end;
-end Load;
-```
+  method Load(rows: Array<Row>)
+    using var batch := new BatchScope();
+    for var r in rows do
+      Store(r);                    // may throw: the batch still ends
+    end;
+  end Load;
+  ```
 
-An undo that must run only when the method *fails* — unregister what you registered, roll back what you began — is `ScopeGuard`'s job (stdlib §2.21): arm it after the effect, `Dismiss()` it on success. Guide 1 §10 teaches it; the compiler does not implement it yet ([#4669](https://github.com/s8lap/bezel-lang/issues/4669)), and until it does the commit-flag `try`/`finally` shown there is the spelling that compiles. That flag, and the rare one-off cleanup that is neither a value nor worth a type, are what `finally` is left for. `finally` runs on every exit — normal completion, exception, `return` — and `return` inside it is a compile error.
+- **An undo that must run only on failure** is `ScopeGuard` (stdlib §2.21; Guide 1 §10). Arm it after the effect and `Dismiss()` it on success. The compiler does not have it yet ([#4669](https://github.com/s8lap/bezel-lang/issues/4669)), so until then write the commit-flag `try`/`finally` Guide 1 §10 shows. That, and the rare one-off cleanup that is neither a value nor worth a type, are what `finally` is left for. `return` inside `finally` is a compile error.
+- **Half-built state is covered.** A constructor that throws disposes the `owned` fields it already set, and a call whose argument throws disposes the owned temporaries its earlier arguments made.
+- **Cleanup that throws during an unwind supersedes the in-flight exception.** The new one propagates. The old one's type, message and stack trace go into the new one's `SupersededChain`, earliest first, and the uncaught report prints it (spec §31.2, §31.4). So the exception you see is the last one thrown, and the first, usually the real one, is in that chain.
 
-Even a half-constructed object is safe: if a constructor throws after some `owned` fields are set, those fields are disposed before the exception propagates. The same holds for a half-built *expression*: if one argument throws while an earlier argument has already produced an owned temporary, that temporary is disposed during the unwind — an exception never leaks a half-built argument list. You do not write code for any of this.
-
-One edge worth knowing: what if cleanup itself throws *while an exception is already propagating*? A throw escaping a `finally` (or a disposer that throws during unwinding) supersedes the in-flight exception — the new one propagates, the old one is disposed (spec §31.2/§28.4). The buried exception is not lost: before the drop, the runtime snapshots its type, message, and stack trace into the escaping exception's `SupersededChain` (spec §31.4) — the same three-string snapshot machinery as `CauseChain`, chronological, earliest lost first — and the uncaught-exception report prints it. So the exception you see at the top is always the *last* one thrown, and `SupersededChain` is where the *first* one — usually the real one — went. Read it like `CauseChain`: copy the strings out in the arm if you need them past it.
-
-One diagnostic worth recognizing in this area: disposing a value and then using it. A *straight-line* dispose-then-use — through the variable, or through a borrow of its value — is a compile error (spec §28.2); a use after a *conditional* dispose — disposed on one branch, still live on another — is a compile error at the merge (the value is "maybe-consumed", spec §28.3), while a borrow of that value is left to the run time, where its use is a deterministic fault in the default, checked build. All three are the compiler catching a use-after-free before it can happen.
+Using a value after disposing it is a compile error on a straight line (spec §28.2) and at the merge after a conditional dispose (spec §28.3). Only a borrow of such a value is left to run time, where its use is a deterministic `DisposedAccessException` in the default checked build.
 
 ---
 
@@ -388,19 +284,17 @@ One diagnostic worth recognizing in this area: disposing a value and then using 
 
 | Situation | Use |
 |---|---|
-| The caller branches on a value that may legitimately be absent | the non-throwing form: `T?` (the stdlib's `*OrNull` members: `ParseOrNull`, `GetOrNull`), handled with `?.` / `??` / narrowing |
-| Absent *and* the value would be owned | the `Try` form: `bool` + `out owned T? when true`; the caller uses `out using var` (and drops the `!`) |
-| An expected absence the library has no non-throwing form for (opening a file that may not be there) | catch the one class that means "not there" at the call, in a small `…OrNull` helper — never an `Exists` test before the operation; the missing form is a library gap (#8516) (§2) |
-| The caller branches on an error it gathers or decodes, at or near the call, and the error payload is a plain value | `choice` return (`Result<T, E>` or a domain choice, spec §35); consume with an exhaustive `case`, or — where both payloads are value-like — pipeline with the combinators (`Map`/`MapError`/`AndThen`/`UnwrapOr`, stdlib §2.20) |
-| Nobody branches: the condition is handled at a *boundary* — logged, retried, converted to a protocol answer, reported — or its payload cannot be a plain value (it owns a resource, or carries a borrow; spec §35.4) | throw a typed exception, producer-local (spec §31.4), listing `IFailure` when the environment or a peer produced it; let it propagate to where the program can act, catch it there by name or with an `IFailure` arm, and copy out what you keep (§4, §5) |
-| Handling what reaches a boundary | an arm for each class this boundary can answer (`FormatException` for bad client input) and an `IFailure` arm for what the environment and peers do; at a boundary only — a request loop, a job runner, `Main` or a supervisor — `OperationCanceledException => throw` first and one `Exception` arm last that reports the rest (§4) |
-| Code between the operation and the boundary | no `catch`, or arms only for the classes it can act on; never an arm that only re-raises, never one that catches a bug to carry on (§4) |
-| A guarantee a correct caller always provides (a broken one is a bug, not an outcome) | a `requires(...)` clause (spec §22.16; Guide 6 §2) — always on, raises `ContractViolationException`; never for input from outside the program, whose invalidity is a normal outcome (the rows above) |
-| Invalid argument where no contract is possible (interop, pre-contract code) | `throw new ArgumentException(...)` |
-| Operation invalid in the current state | `throw new InvalidOperationException(...)` (or an `invariant(...)`/`requires(...)` where the condition is a class or caller contract) |
-| Dispose an owned resource on every exit, failure included | nothing beyond `using var` — ownership handles it (§6) |
-| End an effect on every exit (a batch, an external lock) | a small class whose destructor ends it, bound with `using var` (§6) |
-| Undo an effect only on failure | `ScopeGuard` (stdlib §2.21; Guide 1 §10); the commit-flag `try`/`finally` until the compiler implements it (#4669) |
-| Preserve exception details past a `catch` | copy `ex.Message` / `ex.StackTrace` into owned values — or `ex.ToString()`, one string carrying the type name, the message, and both chains; never the exception itself |
+| A value that may legitimately be absent | `T?` (`ParseOrNull`, `GetOrNull`) with `?.`, `??` or narrowing |
+| Absent, and the value would be owned | `bool` + `out owned T? when true`; the caller writes `out using var` |
+| An expected absence the library has no form for | a small `…OrNull` helper catching the one class that means "not there"; never an `Exists` test first (#8516) |
+| An error decoded at or near the call, with a plain-value payload | `Result<T, E>` or a domain choice; an exhaustive `case`, or the combinators for value payloads |
+| A condition handled at a boundary, or a payload that cannot be a plain value | a typed exception, marked `IFailure` when the environment or a peer produced it |
+| A boundary | arms for the classes it can answer and an `IFailure` arm; where it must keep running, `OperationCanceledException => throw` first and one `Exception` arm last |
+| Code between the operation and the boundary | no `catch`, or arms only for what it can act on |
+| A guarantee a correct caller provides | `requires(...)` (Guide 6 §2), never for input from outside the program |
+| An argument or state check no contract can state | `ArgumentException` / `InvalidOperationException` |
+| Cleanup on every exit | `using var`, or a small class whose destructor does the effect |
+| Undo only on failure | `ScopeGuard` (the commit-flag `try`/`finally` until #4669) |
+| Exception details past the arm | copy `Message`, `StackTrace` or `ToString()`; never the instance |
 
-The table mirrors a normative rule, stdlib §1's failure-signal rule. The line between a `choice` and an exception is *where the error is consumed* and *whether its payload can be a plain value*, never how much information it carries: data read once at a boundary rides an exception, however rich. Branching program logic on caught exception types at an interior call site is the signal to look for the non-throwing form, and where the library lacks one, that is a gap to report, not a habit to adopt. Inside a `catch`, copy out the strings you need, never the instance; and in choice-returning code, use the bare case names in return positions and the combinators where a `case` would only fold.
+Branching program logic on caught exception types at an interior call is the signal that a non-throwing form is missing. Where the library lacks one, that is a gap to report, not a habit to adopt.
