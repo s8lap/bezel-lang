@@ -304,3 +304,67 @@ BEZEL_TEST(generic_extension_block_binding_r45,
         "end C;\n";
     didNotCrash(runAot(source), 0, "4/hello/8/7/4/hello\n");
 }
+
+// #10211: a member read on `base` in a PERMUTED block binds the base class's 
+// parameters through the block's head. RED on the base: printed a pointer 
+// fragment for `base.b`.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           permuted_block_base_receiver_member_reads_spec_26_4) {
+    const std::string source =
+        "module M;\n"
+        "class Pair<K, V>\n"
+        "  public a: K;\n"
+        "  public b: V;\n"
+        "  public constructor(x: K, y: V) a := x; b := y; end;\n"
+        "end Pair;\n"
+        "class P3<K, V> : Pair<K, V>\n"
+        "  public constructor(x: K, y: V) base(x, y); end;\n"
+        "end P3;\n"
+        "extension P3<V, K>\n"
+        "  public method B(): string => $\"{base.b}\";\n"
+        "  public method T(): string => $\"{this.b}\";\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var p := new P3<int, string>(4, \"hello\");\n"
+        "    Console.WriteLine(p.B());\n"
+        "    Console.WriteLine(p.T());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "hello\nhello\n");
+}
+
+// #10211 (`base.b`, `base.Bv`, `base.a`, `base.Av` in one hole, and `this.b` / 
+// `this.Bv`). RED on the base.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           permuted_block_base_receiver_field_property_holes_spec_26_4) {
+    const std::string source =
+        "module M;\n"
+        "class Pair<K, V>\n"
+        "  public a: K;\n"
+        "  public b: V;\n"
+        "  public constructor(x: K, y: V) a := x; b := y; end;\n"
+        "  public property Bv: V => this.b;\n"
+        "  public property Av: K => this.a;\n"
+        "  public method GetB(): V => this.b;\n"
+        "end Pair;\n"
+        "class P3<K, V> : Pair<K, V>\n"
+        "  public constructor(x: K, y: V) base(x, y); end;\n"
+        "end P3;\n"
+        "extension P3<V, K>\n"
+        "  public method B(): string => $\"{base.b}/{base.Bv}/{base.a}/{base.Av}\";\n"
+        "  public method T(): string => $\"{this.b}/{this.Bv}\";\n"
+        "  public method U(): string => $\"{base.Bv}\";\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var p := new P3<int, string>(4, \"hello\");\n"
+        "    Console.WriteLine(p.B());\n"
+        "    Console.WriteLine(p.T());\n"
+        "    Console.WriteLine(p.U());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "hello/hello/4/4\nhello/hello\nhello\n");
+}

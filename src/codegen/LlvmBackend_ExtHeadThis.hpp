@@ -84,12 +84,17 @@ inline const sema::TypeRef* extensionHeadType(
     return head;
 }
 
+// `this` and `base` both: `base` inside an extension body is the SAME object
+// viewed as its base class (§12), so its static type, for the purpose of
+// binding a member's owner, is the head too — a member declared on the base
+// is reached through `computeAncestorGenericSubst(head, owner)`, which walks
+// the inheritance clauses (fix #10211).
 inline const sema::TypeRef* extensionHeadThisType(
     const ast::Expr* e, const sema::TypeRef* ownerDirect, bool inFrame,
     const sema::MethodSymbol* specMs, bool substActive,
     const sema::SemaContext& ctx) {
     const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
-    if (!id || (id->name != "this")) return nullptr;
+    if (!id || (id->name != "this" && id->name != "base")) return nullptr;
     return extensionHeadType(ownerDirect, inFrame, specMs, substActive, ctx);
 }
 
@@ -129,7 +134,7 @@ const sema::TypeRef* extensionChainType(
     Subst subst, Ancestor ancestor) {
     if (!e || !head) return nullptr;
     if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
-        if (id->name != "this") return nullptr;
+        if (id->name != "this" && id->name != "base") return nullptr;
         return subst(head, ambient);
     }
     const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
@@ -175,7 +180,7 @@ inline bool extensionChainRootedAtThis(const ast::Expr* e) {
     while (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e))
         e = ma->target.get();
     const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
-    return id && id->name == "this";
+    return id && (id->name == "this" || id->name == "base");
 }
 
 }  // namespace bezel::codegen
