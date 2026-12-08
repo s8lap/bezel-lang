@@ -6,7 +6,7 @@
 //! rule: inside the generic body a `T`-typed value converts to the bound
 //! cites: 5.1, 22.6, 14.2
 //! expect: reject
-//! diagnostic: no applicable overload
+//! diagnostic: converts a type-parameter value only to
 //! issue: 10448
 //! notes: Harvested from the rev-10448 review (corpus-candidates,
 //!   p12_overload_arg).
