@@ -12058,7 +12058,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         // `where T: class` was silently accepted (a soundness hole).
         auto checkMethodGenericConstraints =
             [&](const std::unordered_map<std::string_view,
-                                         TypeRef*>& subst) {
+                                         TypeRef*>& subst,
+                                         bool inferred = false) {
                 // fix #3044 (§17.11 / §3.6 rule 2, v0.242): record this
                 // instantiation's bindings. If `md`'s body takes
                 // `default(T)` of one of these parameters under
@@ -12685,7 +12686,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             // The `where T: U` arm above keeps its own
                             // diagnostic (it names U, not the bound), so
                             // this check sits after it.
-                            if (argRef && argRef->nullable) {
+                            //
+                            // EXPLICIT type arguments only: an INFERRED T
+                            // binds the argument's DECLARED type, but §14.5
+                            // *The argument's static type* gives a read of a
+                            // narrowed binding its NON-NULLABLE type, so
+                            // `if n <> null then Q(n)` must keep admitting
+                            // (review rev-m01 R2).
+                            if (!inferred && argRef && argRef->nullable) {
                                 report(boundSubstituted
                                            ? spellTypeRefWithArgs(boundSubst)
                                            : std::string(
@@ -13820,7 +13828,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // argument-inferred type args (only when no explicit type
                     // args were given — else the explicit check already ran).
                     if (!hadExplicitTypeArgs) {
-                        checkMethodGenericConstraints(argSubst);
+                        checkMethodGenericConstraints(argSubst, true);
                         // §30.1 / #1595: re-check async borrow-bearing
                         // signature rules against the ARGUMENT-INFERRED type
                         // args (only when no explicit type args were given —
@@ -14564,7 +14572,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                       paramNames, argSubst, &inferConflicts);
                     }
                     if (inferConflicts.empty() && !argSubst.empty()) {
-                        checkMethodGenericConstraints(argSubst);
+                        checkMethodGenericConstraints(argSubst, true);
                         checkAsyncInstantiationBorrowBearing(argSubst);
                     }
                     // fix #9956 (§14.5 phase 1 + §22.6, v0.361): the same
@@ -14799,7 +14807,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // `md` here.
                         if (consistent && !argSubst.empty()) {
                             callTy = substituteReturnType(rt, argSubst);
-                            checkMethodGenericConstraints(argSubst);
+                            checkMethodGenericConstraints(argSubst, true);
                             checkAsyncInstantiationBorrowBearing(argSubst);
                         }
                     } else {
