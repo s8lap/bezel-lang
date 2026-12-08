@@ -13002,6 +13002,11 @@ bool typeArgConformsToNoInterface(const TypeRef* arg, const TypeRef* bound) {
 bool builtinGenericConformsToNoBuiltinIface(const TypeRef* arg,
                                             const TypeRef* bound) {
     if (!isConcreteBuiltinGenericRef(arg)) return false;
+    // A built-in GENERIC has type arguments. A NON-generic declaration-less
+    // built-in class (`IOException`, `TimeoutException`) is not covered: the
+    // stdlib declares it implements `IFailure` (stdlib §2.17, §6.1; §14.2
+    // rule 1), and the compiler's own tables decide it.
+    if (arg->genericArgs.empty()) return false;
     // A STDLIB VALUE BUILTIN (DateTime / TimeSpan / DateOnly / TimeOnly /
     // Guid — stdlib §2.5/§2.6) is a DECLARATION-LESS ref too, and it has its
     // OWN §14.2 rule-5 conformance: it conforms to `IComparable<Self>` and
