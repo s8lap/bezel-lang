@@ -16278,9 +16278,62 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                 // rejection exactly as it was. This is the sibling `Length`
                 // rule's own discriminator in the same function (fix
                 // #9214, stdlib §4.19 / §23.3).
+                //
+                // fix #9282 (§2.3 / §2.7 rule 1, stdlib §4.19 / §30.14,
+                // v0.361): a TYPE PARAMETER is never the standard library's
+                // `FrozenArray<T>`.
+                //
+                // The always-available names ARE shadowable by a type
+                // parameter: §2.3 (v0.359) — "every other always-available
+                // name may be shadowed by local declarations under the
+                // normal name-resolution rules" — and §2.7 rule 1 (v0.359)
+                // says explicitly that "the type parameters in scope are
+                // among the types this rule finds, each of arity 0". So a
+                // `class Box<FrozenArray>` binds the name to the type
+                // parameter, the receiver is NOT the built-in, and §4.19's
+                // read-only-indexer rule — a property of THAT type — must
+                // not answer.
+                //
+                // MEASURED on the base r30-c1 (`009b0c5de`): the write
+                // `this.V[0] := 5;` through a receiver whose type is the
+                // type parameter was REJECTED with "cannot assign through a
+                // `FrozenArray<T>` indexer — it is deeply immutable and
+                // declares no setter (§4.19 / §30.14)" — a FALSE REJECTION
+                // (§23.4 / §23.3 should decide it) whose diagnostic also
+                // calls the receiver "deeply immutable", which a type
+                // parameter is not. The UNCONSTRAINED shape (no constraint
+                // at all) produced the same misleading rejection, where the
+                // ordinary §23.4 diagnostic ("type `int` does not declare an
+                // indexer", measured on the SUBSTITUTED spelling) is the
+                // right one.
+                //
+                // The type parameter's TypeRef is `Kind::Named` with
+                // `declaration == nullptr` — the same shape the built-in
+                // carries (see `TypeRef::isAliasQualifiedBuiltin`'s
+                // comment) — and its `astNode` is the type-parameter's
+                // identifier node, so `rt->headName() == "FrozenArray"`
+                // matched. `isUserDeclaredTypeSym` (the discriminator above)
+                // does NOT answer it: a type parameter is not a type
+                // DECLARATION at all.
+                //
+                // THE DISCRIMINATOR is the resolver's own record:
+                // `TypeRef::isResolvedTypeParam()` — the `TypeParamBinding::
+                // Param` stamp (#6530 / #8213), which records that the
+                // spelling bound to a type-parameter marker of the scope it
+                // was resolved in. The built-in's own TypeRefs carry
+                // `NotParam` (the resolver's `resolveNamed` default) or
+                // `Unknown` (a spelling the resolver never resolved), so the
+                // conjunct cannot lose a rejection of the real
+                // `FrozenArray<T>`.
+                //
+                // (The sibling `Length` rule, #9214, has no hole: it reads
+                // `ctx_.exprType(*ma->target)` — the type of `this` — while
+                // this arm reads `ctx_.exprType(*ix->target)` — the type of
+                // the indexer's RECEIVER, here the type parameter itself.)
                 bool isFrozenTy =
                     rt && rt->kind == sema::TypeRef::Kind::Named &&
                     !rt->nullable &&
+                    !rt->isResolvedTypeParam() &&
                     !isUserDeclaredTypeSym(rt->declaration) &&
                     (rt->headName() == "FrozenArray" ||
                      (rt->declaration &&
