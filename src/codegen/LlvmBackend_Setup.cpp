@@ -34149,17 +34149,12 @@ bool Emitter::isPrimitiveToStringCG27c(const ast::Expr* expr) const {
 static bool methodReturnsEnclosingTypeParam(const sema::SemaContext& ctx,
                                              const sema::MethodSymbol* ms) {
     if (!ms || !ms->parent || ms->parent->genericParams.empty() ||
-        ctx.isImported(ms))
+        ctx.isImported(ms) || ms->isOperator)
         return false;
-    // SEAM-DEBT: #10235 a declared-result MethodDecl read added by #10080 —
-    // `ctx.isImported(ms)` returns early above, so an imported method never
-    // reaches it and the predicate fails closed for one; it is counted here
-    // because the ratchet counts every `->decl` classification read past this
-    // file's ceiling, and is drained by reading the declared result (and the
-    // `owned` marker) off the sema symbol instead.
-    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-    if (!md || !md->returnType || md->returnOwned) return false;
-    const sema::TypeRef* rt = ctx.resolvedType(*md->returnType);
+    // The declared result and its `owned` marker are read through sema's
+    // both-sources accessors (sema/Symbol.hpp), not off the declaration node.
+    if (sema::methodReturnsOwned(*ms, ctx)) return false;
+    const sema::TypeRef* rt = sema::methodReturnResolvedType(*ms, ctx);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration ||
         !rt->genericArgs.empty() || rt->headName().empty())
         return false;
