@@ -227,15 +227,29 @@ The same discipline applies to exceptions you throw. Don't store a borrow of a l
 
 ## 6. Cleanup is not error handling
 
-Every owned local and `owned` parameter is disposed on every exit, exceptions included, innermost first. `using var` declares intent rather than providing exception safety, and the `try`/`finally` cleanup plumbing you may be used to simply goes away:
+In C#, `using` disposes the one variable it names, and everything else that holds a resource needs its own `using` or a `finally`. In Bezel every owned value is disposed on every exit, exceptions included, wherever it lives: in a local, in an `owned` field of an object being torn down, in an owning collection, or in a temporary that was never bound to a name. A `using var` declares where a value's lifetime ends; it is not what makes the cleanup happen on an exception. One `using var` at the root is enough here:
 
 ```bezel
-method Import(path: string)
-  using var fs := new FileStream(path, FileMode.Open);
-  using var parser := new Parser(fs);
-  parser.ReadAll();                // if this throws, parser then fs are disposed
-end Import;
+public class Session
+  private owned _conn: Connection;
+  private owned _log: LogFile;
+
+  public constructor(host: string)
+    _conn := new Connection(host);
+    _log := new LogFile($"{host}.log");    // if this throws, _conn is disposed
+  end constructor;
+end Session;
+
+method Sync(hosts: Array<string>)
+  using var sessions := new OwningArray<Session>();
+  for var h in hosts do
+    sessions.Add(new Session(h));          // the array owns each Session
+  end;
+  Upload(new Snapshot(sessions.Count));    // a temporary: disposed after the call
+end Sync;
 ```
+
+If the third `Session` fails to open its log, that session's connection is disposed as the constructor unwinds. Then, as the exception leaves `Sync`, the array disposes the two sessions it holds, last first, and each session disposes its log file and then its connection. No field, element or temporary needed a `using`, and the `try`/`finally` plumbing you may be used to has nothing left to do.
 
 Cleanup that is an effect rather than a value, such as ending a batch, releasing an external lock or restoring global state, gets an owner of its own: a small class whose destructor performs the effect, bound with `using var`.
 
@@ -260,7 +274,7 @@ end Load;
 
 An undo that must run only when the method fails is `ScopeGuard`'s job (stdlib §2.21; Guide 1 §10): arm it after the effect and `Dismiss()` it on success. The compiler does not have it yet ([#4669](https://github.com/s8lap/bezel-lang/issues/4669)), so for now write the commit-flag `try`/`finally` that Guide 1 §10 shows. That flag and the rare one-off cleanup that is neither a value nor worth a type are all `finally` is left for, and `return` inside a `finally` is a compile error.
 
-Half-built state is covered too. A constructor that throws disposes the `owned` fields it has already set, and a call whose argument throws disposes the owned temporaries its earlier arguments produced.
+Half-built calls are covered the same way: a call whose argument throws disposes the owned temporaries its earlier arguments produced.
 
 If cleanup itself throws during an unwind, the new exception supersedes the one in flight and propagates instead. The old one is not lost: its type, message and stack trace go into the new one's `SupersededChain`, earliest first, and the uncaught report prints that chain (spec §31.2, §31.4). So the exception you see is always the last one thrown, and the first one, usually the real cause, is in the chain.
 
