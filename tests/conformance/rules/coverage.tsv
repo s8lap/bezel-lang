@@ -258,7 +258,7 @@ spec	28.6	Leak prevention	3	5	106	17	0	70	0	19	covered
 spec	28.7	Reassigning owned fields and locals — drop-on-overwrite	4	4	58	0	0	12	0	46	covered
 spec	28.8	Ownership transfer	1	1	25	1	1	12	0	11	covered
 spec	28.8.1	The move expression	2	2	65	7	0	30	0	28	covered
-spec	28.9	Runtime-managed types	9	6	376	1	11	5	9	350	covered
+spec	28.9	Runtime-managed types	9	6	387	1	11	5	9	361	covered
 spec	28.10	using var	8	4	88	4	1	28	0	55	covered
 spec	28.11	Collection element ownership	0	4	142	10	3	42	9	78	covered
 spec	28.12	Asynchronous disposal	1	7	81	0	1	5	2	73	covered
