@@ -8158,6 +8158,58 @@ void Resolver::resolveTypesInStmt(const ast::Stmt& s, Scope* scope) {
         }
         for (const auto& m : localType->decl->members) {
             if (!m) continue;
+            // fix #9825 (§21.10 + §11.6 + §14.2 + §5.1, v0.361): a type
+            // NESTED in a local type is resolved with the local type as its
+            // ENCLOSING type.
+            //
+            // THE DEFECT, and why it is this loop's job. `resolveTypeDecl`
+            // resolves a type's base/interface list and RECORDS it on that
+            // type's TypeSymbol (`baseTypes`/`baseTypeRefs`), and it finds the
+            // symbol through the module-children scan or the
+            // `currentOuterType_` member scan in `resolveTypeDecl` itself. A
+            // §21.10 local type
+            // never opens a `resolveTypeDecl` — its body is walked here — so
+            // `currentOuterType_` is the type whose body DECLARES the local
+            // type, never the local type itself, and neither scan reaches a
+            // type nested inside the local type. MEASURED (bezelc in this lane
+            // worktree at bd1506a31): `resolveTypeDecl` reported NO TypeSymbol
+            // for the nested class of a local record, with `currentOuterType_`
+            // = the declaring class; the list stayed empty, so the nested
+            // class conformed to NOTHING and the §5.1 conversion to the
+            // interface it lists was rejected — "the returned value has a type
+            // that is not implicitly convertible to the target type (§5.1)" —
+            // where the SAME declaration nested in a top-level record compiles
+            // and prints 9.
+            //
+            // §21.10 says the nested member types "follow their own rules",
+            // and §11.6's rules are the ones a nested type of a MODULE-LEVEL
+            // type already follows: its enclosing type is the type that
+            // declares it. So the local type IS the enclosing type of the
+            // types it declares, and saying so here is what makes
+            // `resolveTypeDecl`'s own recovery find the symbol — and with it
+            // the recorded interface list, the nested type's own nested types
+            // (§11.3's registration loop), and its own generic-parameter
+            // context.
+            //
+            // ⚠ IT IS SET FOR THE NESTED TYPES ONLY, and the restore is
+            // immediate. The local type's OTHER members are resolved with
+            // `currentOuterType_` = the DECLARING type, which is what §21.10's
+            // "accessibility there is that of the body declaring the local
+            // type, so the `private` members of the type declaring it count as
+            // accessible" (fix #6401) is built on: the declaring type's
+            // `private` members must stay visible in the local type's own
+            // bodies, and a `currentOuterType_` of the local type would take
+            // them out of the §2.7 bare-name search. A nested type's body is
+            // a §11.6 body instead, whose enclosing type is the local type —
+            // the same shape the module-level case has always had.
+            if (tsym &&
+                dynamic_cast<const ast::NestedTypeMember*>(m.get())) {
+                TypeSymbol* savedOuter = currentOuterType_;
+                currentOuterType_ = tsym;
+                resolveMember(*m, &typeScope);
+                currentOuterType_ = savedOuter;
+                continue;
+            }
             resolveMember(*m, &typeScope);
         }
         currentMethodGenericParams_ = savedEnclosingMethodParams;

@@ -38,6 +38,14 @@
 // by bare name is not yet implemented. That is a separate, pre-existing
 // defect. This test pins the REMOVED diagnostic as absent.
 //
+// fix #9825 CLOSED THAT SECOND DEFECT TOO (same root cause), so the program is
+// now ADMITTED: `Box` is a §11.6 nested type of `Deep`, and `Deep` is a §11.6
+// nested type of the local record `Inner` — the nested type's `TypeSymbol` is
+// found now, so `resolveTypeDecl`'s §11.3 registration loop runs for it and
+// `Box` is in scope in `Deep`'s own body. The row's expectation is updated
+// accordingly (the program now RUNS and reads the nested field), and the
+// #6434 subject — the spurious generic-parameter diagnostic — is unchanged.
+//
 // CITATION. §21.10 v0.334: "A local type may not reference an enclosing
 // generic parameter (an enclosing method's or class's `T`) — a compile error
 // naming the rule." The bug reported this for a program with no generic
@@ -56,10 +64,16 @@ namespace {
 constexpr const char* kSpuriousGenericParamDiagnostic =
     "references the enclosing generic parameter";
 
-// The diagnostic that survives the fix — a separate, pre-existing defect
-// where local types nested inside other local types are not resolved by bare
-// name. This is NOT the bug being fixed here; it is documented as the
-// remaining issue.
+// The diagnostic that survived the #6434 fix — a separate, pre-existing defect
+// where a type nested inside a type nested inside a local type was not
+// resolved by bare name. It is NOT the bug #6434 fixed; it was documented as
+// the remaining issue.
+//
+// fix #9825 CLOSED it: the same root cause (a type nested inside a local type
+// was never resolved to its `TypeSymbol`, so `resolveTypeDecl`'s §11.3
+// registration loop never ran for it) made `Deep`'s OWN nested type
+// unregistered. The name is now resolved, so this diagnostic must be ABSENT
+// — and the program is admitted, which is what the row now pins.
 constexpr const char* kSurvivingDiagnostic = "unresolved type name";
 
 }  // namespace
@@ -71,12 +85,23 @@ constexpr const char* kSurvivingDiagnostic = "unresolved type name";
 // still rejected, but with "unresolved type name `Box`" instead — a different
 // defect that exists independently of #6434.
 //
-// This test asserts the BUG IS GONE (kSpuriousGenericParamDiagnostic absent)
-// without asserting the survivor is correct (it is not — local-type-to-local-type
-// resolution by bare name is a pre-existing gap).
+// fix #9825 CLOSED that second defect as well: `Deep` is a type nested inside
+// the local record `Inner`, and `Box` is a type nested inside `Deep`. The
+// nested type's `TypeSymbol` was never found (a local type never opens a
+// `resolveTypeDecl`, so `resolveTypeDecl`'s §11.3 registration loop never ran
+// for it), so `Box` was in no scope and the program was rejected with
+// "unresolved type name `Box`". The program is now ADMITTED — `Box` is a
+// §11.6 nested type of `Deep`, reached by bare name in `Deep`'s own body
+// (§2.7 "Through nesting", §11.3) — so the program carries a `Main` and the
+// row asserts it RUNS and reads the nested field.
+//
+// The row keeps #6434's own subject: the spurious generic-parameter
+// diagnostic must not appear (it did pre-#6434).
 BEZEL_TEST(local_type_isgeneric_false_positive_6434,
            no_generic_param_cannot_be_claimed_as_enclosing_generic) {
     // The r1 probe from the r31-rv-localtype review. No generic parameters.
+    // The `Program`/`Main` is what the probe lacked: with it the program is
+    // admissible, so the row can assert what the compiler DOES with it.
     const std::string src =
         "module M; import System; "
         "public class Outer "
@@ -89,19 +114,22 @@ BEZEL_TEST(local_type_isgeneric_false_positive_6434,
         "    end Inner; "
         "    var d := new Inner.Deep(); return d.Get().W; "
         "  end M; "
-        "end Outer;";
+        "end Outer; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    var o := new Outer(); Console.WriteLine(o.M()); return 0; "
+        "  end Main; "
+        "end Program;";
     auto r = runAot(src);
-
-    // The program should still be rejected — the survivor is a separate defect.
-    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
 
     // THE BUG IS GONE: the spurious generic-parameter diagnostic must not appear.
     // Pre-fix: this message was present. Post-fix: absent.
     BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, kSpuriousGenericParamDiagnostic));
 
-    // The surviving diagnostic is "unresolved type name Box" — a separate bug where
-    // local types nested inside other local types aren't resolved by bare name.
-    // This is NOT what #6434 fixes; it exists independently and is documented
-    // as a pre-existing gap.
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kSurvivingDiagnostic));
+    // AND THE SURVIVOR IS GONE TOO (fix #9825): the nested type's own nested
+    // type resolves, so the program is admitted and RUNS.
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, kSurvivingDiagnostic));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("7\n"));
 }
