@@ -38465,7 +38465,8 @@ struct StringEscapeWalker {
     // #10189), so the scope-end release of the array's slots is sound only
     // when `e` hands the slot a reference nobody else releases (the
     // predicate decides which right-hand sides qualify: a string literal or
-    // `null`, nothing to release). Any other right-hand side — a local, a parameter, a field,
+    // `null`, nothing to release; an interpolation or a `+` concat, a +1
+    // transferred, #10189). Any other right-hand side — a local, a parameter, a field,
     // another slot — keeps a second owner of the same reference, so the
     // assignment is an ESCAPE and the array is left unreleased (the safe,
     // leak-not-double-free direction). Null for every other walk.
@@ -61053,13 +61054,23 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
     // fix #10221 (§28.9 / §15.1, v0.361): the slot-store freshness test the
     // walk of a `[N]string?` local applies (`nullableStringSlotStoreFresh`).
     const std::function<bool(const ast::Expr*)> nullableSlotStoreFresh =
-        [](const ast::Expr* e) -> bool {
+        [this](const ast::Expr* e) -> bool {
+            if (!e) return false;
             // `null` and a string literal hand the slot nothing to release.
-            // Every other right-hand side, a +1 producer included, is an
-            // escape here (the array stays unreleased: a leak, never a
-            // double free).
-            return e && (dynamic_cast<const ast::NullLiteralExpr*>(e) ||
-                         dynamic_cast<const ast::StringLiteralExpr*>(e));
+            if (dynamic_cast<const ast::NullLiteralExpr*>(e) ||
+                dynamic_cast<const ast::StringLiteralExpr*>(e))
+                return true;
+            // fix #10189 (§28.9 / §28.11, v0.361): an interpolation or a `+`
+            // concat mints a fresh +1 that nothing else holds, and the bare
+            // slot store transfers it into the slot, so the array's
+            // scope-end release gives it back exactly once. Only these two
+            // codegen-internal producers are admitted; every other
+            // right-hand side (a local, a parameter, a field, another slot,
+            // a call) stays an escape (a leak, never a double free).
+            if (dynamic_cast<const ast::InterpolatedStringExpr*>(e))
+                return true;
+            auto* bin = dynamic_cast<const ast::BinaryExpr*>(e);
+            return bin && bin->op == "+" && isPlusOneStringProducer(e);
         };
     auto nullableStringElement = [](const sema::TypeRef* tr) {
         return tr && tr->arrayElement && tr->arrayElement->nullable;

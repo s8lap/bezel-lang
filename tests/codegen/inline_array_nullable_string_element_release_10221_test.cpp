@@ -18,9 +18,10 @@
 // slot provably holds its own +1:
 //   - a call result only from a statically bound factory whose every return
 //     is a literal of self-owned elements;
-//   - a slot store `v[i] := e` only for `null` or a string literal;
-//     any other right-hand side is an escape,
-//     because the slot store is bare (#10178).
+//   - a slot store `v[i] := e` only for `null`, a string literal, an
+//     interpolation or a `+` concat (#10189: the +1 is transferred into the
+//     slot); any other right-hand side is an escape, because the slot store
+//     is bare (#10178).
 // Every excluded shape keeps the base behaviour (a leak, never a double free).
 //
 // Every non-CONTROL row is RED on r30-c1 (measured: LSan reports one
@@ -78,7 +79,7 @@ void expectNoLeak(const JitResult& r, const char* out) {
 
 }  // namespace
 
-// 1/7 -- THE ISSUE'S OWN RETURN REPRO: `var v := RF();` where RF returns
+// 1/8 -- THE ISSUE'S OWN RETURN REPRO: `var v := RF();` where RF returns
 // `["ab" + "cd", null, "ef"]`. Base: 7400 B / 400 allocations leaked.
 BEZEL_TEST(inline_array_nullable_string_element_release_10221,
            the_issues_own_return_repro_releases_each_element_spec_28_9) {
@@ -102,7 +103,7 @@ end Program;
                  "n=600\n");
 }
 
-// 2/7 -- A literal initializer `[$"a{k}", null, "ef"]`: the +1 interpolation is
+// 2/8 -- A literal initializer `[$"a{k}", null, "ef"]`: the +1 interpolation is
 // transferred into the slot. Base: leaks one string per iteration.
 BEZEL_TEST(inline_array_nullable_string_element_release_10221,
            literal_init_with_interpolated_element_spec_15_4) {
@@ -123,7 +124,7 @@ end Program;
                  "n=690\n");
 }
 
-// 3/7 -- A BORROWED local stored twice into a literal (`[s, null, s]`): the
+// 3/8 -- A BORROWED local stored twice into a literal (`[s, null, s]`): the
 // declaration arm retains each borrowed element, so the array's release
 // and `s`'s own release are both needed. Base: leaks (the slot's +1 and
 // `s`, whose release was suppressed).
@@ -147,7 +148,7 @@ end Program;
                  "n=1380\n");
 }
 
-// 4/7 -- A copy `var w := v;` of a `[3]string?`: the copy retains every non-null
+// 4/8 -- A copy `var w := v;` of a `[3]string?`: the copy retains every non-null
 // slot, and each array releases its own. Base: leaks.
 BEZEL_TEST(inline_array_nullable_string_element_release_10221,
            copy_of_nullable_string_inline_array_spec_15_1) {
@@ -169,7 +170,7 @@ end Program;
                  "n=1380\n");
 }
 
-// 5/7 -- Declare then assign: `var v: [2]string?; v := RF();` where RF returns a
+// 5/8 -- Declare then assign: `var v: [2]string?; v := RF();` where RF returns a
 // fresh literal. Base: leaks.
 BEZEL_TEST(inline_array_nullable_string_element_release_10221,
            declare_then_assign_from_literal_factory_spec_28_9) {
@@ -194,7 +195,7 @@ end Program;
                  "n=200\n");
 }
 
-// 6/7 -- CONTROL 1 (green on base): `var v := c.Get();` where Get does
+// 6/8 -- CONTROL 1 (green on base): `var v := c.Get();` where Get does
 // `return Tags;`. A by-value return of a FIELD is a bit copy with no +1,
 // so the caller must NOT release it. A wrong fix that admits every
 // `[N]string?` call result (as the non-nullable path does) aborts here with
@@ -225,7 +226,7 @@ end Program;
                  "n=1380\n");
 }
 
-// 7/7 -- CONTROL 2 (green on base): a factory `return [Name, null];` whose
+// 7/8 -- CONTROL 2 (green on base): a factory `return [Name, null];` whose
 // element is a FIELD read. The return-literal store does not retain that
 // element (the non-nullable `[2]string` twin aborts on base), so the caller
 // must not release it. A wrong fix that admits any literal-returning factory
@@ -254,4 +255,26 @@ public class Program
 end Program;
 )BZL"),
                  "n=1380\n");
+}
+
+// 8/8 -- #10189's repro: `v[0] := $"z{k}"` into a `[2]string?` local. The +1
+// producer is transferred into the slot. Base: leaks.
+BEZEL_TEST(inline_array_nullable_string_element_release_10221,
+           slot_store_of_interpolation_10189_repro_spec_28_9) {
+    expectNoLeak(runAotChecked(R"BZL(
+module M;
+public class Program
+  public static method Main(): int
+    var n := 0;
+    for var k in 0..<200 do
+      var v: [2]string? := [null, null];
+      v[0] := $"z{k}";
+      n := n + (v[0]?.Length ?? 0);
+    end;
+    Console.WriteLine($"n={n}");
+    return 0;
+  end Main;
+end Program;
+)BZL"),
+                 "n=690\n");
 }
