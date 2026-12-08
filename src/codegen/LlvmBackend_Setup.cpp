@@ -21786,8 +21786,9 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                      : (init ? ctx_.exprType(*init) : nullptr);
         // An untyped `var q := hn?.M` (§27.6, §7.5): sema records no function
         // type for the `?.` method reference, and its value is the parked
-        // join the reference formed.
-        if (protoFnType(pt) ||
+        // join the reference formed. A specialization's `var t: T` at a
+        // function `T` is a function-typed local like any other (§14.2).
+        if (protoFnType(resolveTypeParamRef(pt)) ||
             (!declType && v && protoTempVals_.count(v) &&
              dynamic_cast<const ast::NullCondMemberExpr*>(init))) {
             protoFnLocal = true;
@@ -37097,6 +37098,7 @@ void Emitter::retainAssignedClosureParams(
             ps->resolvedDeclType
                 ? ps->resolvedDeclType
                 : (ps->declType ? ctx_.resolvedType(*ps->declType) : nullptr);
+        ty = resolveTypeParamRef(ty);  // a `T` formal at a function `T`
         if (!ty || (ty->nullable && !protoUniformFn())) continue;
         if (ty->kind != sema::TypeRef::Kind::Function) continue;
         if (paramSlots_.find(s) == paramSlots_.end()) continue;
@@ -46359,7 +46361,8 @@ bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
     // Must be an actual LOCAL/parameter slot, closure-typed, a bare `ptr` slot.
     if (!localSlot(target)) return false;                  // not a local/param
     if (!elemTy || !elemTy->isPointerTy()) return false;    // not a `ptr` slot
-    const sema::TypeRef* tt = ctx_.exprType(target);
+    // A specialization's `T` slot at a function `T` is this slot too (§14.2).
+    const sema::TypeRef* tt = resolveTypeParamRef(ctx_.exprType(target));
     if (!tt || tt->kind != sema::TypeRef::Kind::Function) return false;  // not closure-typed
     // fix #9365 (§28.9, §27.5, v0.360): a NULLABLE function-typed slot is
     // NOT left as a plain store when the slot OWNS a reference to the value
@@ -46496,7 +46499,7 @@ bool Emitter::lowerCapturedClosureLocalReassign(const ast::Expr& target,
     if (!cellAddr || !newVal) return false;
     if (!newVal->getType()->isPointerTy()) return false;
     // Must be a closure-typed captured local's cell.
-    const sema::TypeRef* tt = ctx_.exprType(target);
+    const sema::TypeRef* tt = resolveTypeParamRef(ctx_.exprType(target));
     if (!tt || tt->kind != sema::TypeRef::Kind::Function) return false;
     // nullable: a plain store, except for a local that owns its reference
     // from the bind (fix #9327, ownedNullableAliasTarget).
