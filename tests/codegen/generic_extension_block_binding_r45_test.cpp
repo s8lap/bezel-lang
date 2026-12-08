@@ -121,3 +121,117 @@ BEZEL_TEST(generic_extension_block_binding_r45,
         "end C;\n";
     didNotCrash(runAot(source), 0, "hello/hello\n4\nhello\n");
 }
+
+// #10243 (an inherited generic base whose clause permutes the parameters: 
+// `class Der<A, B>: Base<B, A>`, `extension Der<Box<T>, U>`). RED on the base: 
+// IR verification failed.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           nested_depth_head_through_permuted_inheritance_clause_spec_26_4) {
+    const std::string source =
+        "module M;\n"
+        "class Box<T>\n"
+        "  public v: T;\n"
+        "  public constructor(x: T) v := x; end;\n"
+        "end Box;\n"
+        "class Base<P, Q>\n"
+        "  public x: P;\n"
+        "  public y: Q;\n"
+        "  public constructor(a: P, b: Q) x := a; y := b; end;\n"
+        "  public property Yv: Q => this.y;\n"
+        "  public property Xv: P => this.x;\n"
+        "end Base;\n"
+        "class Der<A, B>: Base<B, A>\n"
+        "  public constructor(a: A, b: B) base(b, a); end;\n"
+        "end Der;\n"
+        "extension Der<Box<T>, U>\n"
+        "  public method S(): string => $\"{this.x}/{this.Xv}\";\n"
+        "  public method F(): Box<T> => this.y;\n"
+        "  public method G(): Box<T> => this.Yv;\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var bx := new Box<int>(4);\n"
+        "    using var d := new Der<Box<int>, string>(bx, \"hello\");\n"
+        "    Console.WriteLine(d.S());\n"
+        "    Console.WriteLine(d.F().v);\n"
+        "    Console.WriteLine(d.G().v);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "hello/hello\n4\n4\n");
+}
+
+// #10242 (§14.1, §12): a member inherited from `class D<A>: Base<string, A>` 
+// is typed by the base clause (`x: P` is a `string`). RED on the base: IR 
+// verification failed.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           partly_concrete_generic_base_inherited_field_spec_14_1) {
+    const std::string source =
+        "module M;\n"
+        "class Base<P, Q>\n"
+        "  public x: P;\n"
+        "  public y: Q;\n"
+        "  public constructor(a: P, b: Q) x := a; y := b; end;\n"
+        "  public property Yv: Q => this.y;\n"
+        "  public property Xv: P => this.x;\n"
+        "end Base;\n"
+        "class D<A>: Base<string, A>\n"
+        "  public constructor(a: A) base(\"fixed\", a); end;\n"
+        "end D;\n"
+        "extension D<T>\n"
+        "  public method G(): string => $\"{this.x}\";\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var d := new D<int>(7);\n"
+        "    Console.WriteLine(d.G());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "fixed\n");
+}
+
+// #10242 (the same, through every member kind: field, property, an 
+// interpolation hole over each, a method call). RED on the base: IR 
+// verification failed.
+BEZEL_TEST(generic_extension_block_binding_r45,
+           partly_concrete_generic_base_inherited_members_spec_14_1) {
+    const std::string source =
+        "module M;\n"
+        "class Base<P, Q>\n"
+        "  public x: P;\n"
+        "  public y: Q;\n"
+        "  public constructor(a: P, b: Q) x := a; y := b; end;\n"
+        "  public property Yv: Q => this.y;\n"
+        "  public property Xv: P => this.x;\n"
+        "  public method GetX(): P => this.x;\n"
+        "end Base;\n"
+        "class D<A>: Base<string, A>\n"
+        "  public constructor(a: A) base(\"fixed\", a); end;\n"
+        "end D;\n"
+        "extension D<T>\n"
+        "  public method G(): string => $\"{this.x}\";\n"
+        "  public method H(): string => $\"{this.Xv}\";\n"
+        "  public method I(): T => this.y;\n"
+        "  public method J(): T => this.Yv;\n"
+        "  public method K(): string => this.GetX();\n"
+        "  public method L(): string => $\"{this.GetX()}/{this.y}/{this.Yv}\";\n"
+        "  public method M(): string => this.Xv;\n"
+        "  public method N(): string => this.x;\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var d := new D<int>(7);\n"
+        "    Console.WriteLine(d.G());\n"
+        "    Console.WriteLine(d.H());\n"
+        "    Console.WriteLine(d.I());\n"
+        "    Console.WriteLine(d.J());\n"
+        "    Console.WriteLine(d.K());\n"
+        "    Console.WriteLine(d.L());\n"
+        "    Console.WriteLine(d.M());\n"
+        "    Console.WriteLine(d.N());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    didNotCrash(runAot(source), 0, "fixed\nfixed\n7\n7\nfixed\nfixed/7/7\nfixed\nfixed\n");
+}

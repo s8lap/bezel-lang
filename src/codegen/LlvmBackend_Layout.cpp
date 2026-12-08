@@ -12542,11 +12542,24 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
                     }
             }
             const ThisReceiverOwner owner = thisReceiverOwner();
-            const sema::TypeSymbol* cands[2] = { owner.type, hostCls };
-            for (int ci = 0; ci < 2; ++ci) {
+            // fix #10242 (§14.1 / §12, v0.361): the body of a GENERIC EXTENSION
+            // block has neither (no `ms->parent`, and `owner.type` names the
+            // extended class only once a binding is active), so the third
+            // candidate is the extension head's own class — the receiver's
+            // static type when `this` / `base` read a member inherited from
+            // that class's generic base.
+            const sema::TypeSymbol* headCls =
+                (owner.direct && owner.direct->kind ==
+                                     sema::TypeRef::Kind::Named)
+                    ? owner.direct->declaration
+                    : nullptr;
+            const sema::TypeSymbol* cands[3] = { owner.type, hostCls,
+                                                 headCls };
+            for (int ci = 0; ci < 3; ++ci) {
                 const sema::TypeSymbol* c = cands[ci];
                 if (!c || c == ms->parent) continue;
-                if (ci == 1 && cands[0] == c) continue;
+                if (ci >= 1 && cands[0] == c) continue;
+                if (ci == 2 && cands[1] == c) continue;
                 sema::TypeRef synth;
                 synth.kind = sema::TypeRef::Kind::Named;
                 synth.declaration = const_cast<sema::TypeSymbol*>(c);

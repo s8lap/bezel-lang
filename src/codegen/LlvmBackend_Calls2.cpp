@@ -23846,8 +23846,23 @@ bool Emitter::computeAncestorGenericSubst(
         // type-parameter marker in its scope) is the second, name-free test;
         // a ref the resolver did not produce (imported, no AST node) keeps
         // the name test, so this only ADDS refusals, in #2909's direction.
-        if (isBareTypeParamRef(it->second) || it->second->isResolvedTypeParam())
+        if (isBareTypeParamRef(it->second) || it->second->isResolvedTypeParam()) {
+            // fix #10242 (§14.1 / §12, v0.361): with NO active substitution —
+            // the ERASED template body of a generic class or extension block
+            // — a parameter the walk cannot pin (`Q` of `class D<A>:
+            // Base<string, A>`, bound to D's open `A`) says nothing about the
+            // ancestor's OTHER parameters: `P` is the closed `string` however
+            // `A` is later instantiated. Refusing the whole walk left the
+            // ancestor at the all-placeholder layout, so `this.x` (an `x: P`
+            // read) loaded an `i32` while the §18.5 hole formatted it as the
+            // `string` sema had typed it — a malformed module. Bind the
+            // parameters that ARE closed and leave the open one unbound (it
+            // lowers to the placeholder, exactly what the template's own
+            // layout holds for it). Under an ACTIVE substitution an unpinned
+            // parameter is still "cannot prove", as #2909 requires.
+            if (genericSubstSemaTy_.empty()) continue;
             return false;
+        }
         outSubst[gp->name] = lowerTypeRef(it->second);
         outSema[gp->name] = it->second;
     }
