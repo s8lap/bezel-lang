@@ -6246,6 +6246,32 @@ bool MethodOwnership::returnedExprMayBorrow(const ast::Expr& e) const {
                             declIsFunction =
                                 dt && dt->kind == sema::TypeRef::Kind::Function;
                         }
+                    } else if (const sema::TypeRef* dt =
+                                   ctx_.importedMemberType(ps)) {
+                        // fix #9300 (§2.8.2, §28.3, v0.361): an IMPORTED
+                        // property has no `ast::PropertyDecl` (ModuleLoader
+                        // builds the symbol with `decl == nullptr`), so the AST
+                        // walk above answers "not a function" and the read was
+                        // classified as a BORROW of the receiver — which §28.3's
+                        // borrowed-field store rule then rejected at
+                        // `hd.h := b.F`, while the SAME-MODULE path (which can
+                        // read the AST) accepted it. The DECLARED type is a
+                        // member SIGNATURE, and the artifact interface carries
+                        // it (§2.8.2: the interface carries a member's
+                        // signature — `MetaMember::type` →
+                        // `ctx.setImportedMemberType`), so the consumer reads
+                        // the same fact the local path reads and the two paths
+                        // agree — §2.8.2: "Cross-module use … is not
+                        // restricted relative to same-module use".
+                        //
+                        // The verdict the fact decides: §28.3 *Function-typed
+                        // holders* — "A function value read from any holder …
+                        // a property or indexer … carries the empty set" — so
+                        // the read is a capture-free function value, not a
+                        // borrow, and the store into the function-typed field
+                        // is admitted (as the same-module path admits it).
+                        declIsFunction =
+                            dt->kind == sema::TypeRef::Kind::Function;
                     }
                     if (!declIsFunction) return true;
                 }
