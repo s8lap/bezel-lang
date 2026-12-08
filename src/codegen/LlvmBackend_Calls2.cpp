@@ -20465,6 +20465,22 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         thisReceiverFrames_.back().fn == currentFn_,
                     currentSpecMethodSymbol_, !genericSubstSemaTy_.empty(),
                     ctx_);
+            // fix #10253 (§14.2, §14.1, v0.361): a bound call devirtualised
+            // to a GENERIC record's own member (`e.Get(x)` at E := R<string>)
+            // has a bare type-parameter receiver `E`; the member's owner
+            // parameters (`R<T>`'s `T`) bind from the substituted receiver's
+            // arguments, exactly as for a directly typed `R<string>` receiver.
+            // Without it `T` stayed the erased i32 placeholder.
+            if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
+                !recvTy->declaration && recvTy->astNode &&
+                recvTy->astNode->name &&
+                recvTy->astNode->name->parts.size() == 1) {
+                auto sit = substSemaFind(recvTy);
+                if (sit != genericSubstSemaTy_.end() && sit->second &&
+                    sit->second->kind == sema::TypeRef::Kind::Named &&
+                    sit->second->declaration == ms->parent)
+                    recvTy = sit->second;
+            }
             if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
                 recvTy->declaration == ms->parent &&
                 !recvTy->genericArgs.empty()) {
