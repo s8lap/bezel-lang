@@ -544,6 +544,17 @@ BEZEL_TEST(textreader_readtoend_8383, a_user_textreader_subclass_owns_its_read_t
         "module M;\n"
         "public class MyR: TextReader\n"
         "  public constructor() end constructor;\n"
+        // fix #9336 (stdlib §7.4, spec §12.5): §7.4's `Read()` and
+        // `ReadLine()` are ABSTRACT, so a concrete `TextReader` subclass
+        // must implement them (spec §12: "every concrete subclass must
+        // override it"). The two overrides are never called by this row —
+        // it is about `ReadToEnd` — but the class must be legal.
+        "  public override method Read(): int\n"
+        "    return -1;\n"
+        "  end Read;\n"
+        "  public override method ReadLine(): string?\n"
+        "    return null;\n"
+        "  end ReadLine;\n"
         "  public override method ReadToEnd(): string\n"
         "    Console.WriteLine(\"mine\");\n"
         "    return \"mine-text\";\n"

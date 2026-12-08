@@ -9081,6 +9081,83 @@ static std::string spellReturnTypeForDiag(const TypeRef* t) {
     }
 }
 
+// fix #9336 (stdlib §1 *Extensibility* / §7.4 / §7.1 / §3.2, spec §12 /
+// §12.5, v0.361): the ABSTRACT MEMBER SURFACE of a BUILT-IN base class.
+//
+// THE DEFECT (issue #9336). stdlib §1's *Extensibility* row opens four
+// built-in CLASSES to user subclasses — `Encoding` (§3.2), `Stream` (§7.1),
+// `TextReader` and `TextWriter` (§7.4) — and each of them declares ABSTRACT
+// members. Spec §12 says "`abstract` on a member declares it without a body;
+// every concrete subclass must override it", so a user subclass that leaves
+// one of them unimplemented must be REFUSED (spec §12.5), and `new` on such a
+// class must be refused (spec §12, instantiation of an abstract class).
+//
+// A built-in base has NO user TypeSymbol — it resolves to a Named TypeRef
+// with a NULL declaration (TypeResolution_Names.cpp's §12.4 block: "A
+// built-in base resolves with no user TypeSymbol (`declaration ==
+// nullptr`)") — so it never reaches `TypeSymbol::baseTypes`, which is the
+// list the abstract-member BFS in `checkAbstractImplementations` walks. It
+// lands on the deriving class's `nonSymbolBaseRefs` instead (the #3139 side
+// list), and that list was read nowhere near the BFS: a user subclass of
+// `TextReader` that left §7.4's abstract `Read()` unimplemented therefore
+// carried NO obligation at all, and was instantiable.
+//
+// THE TABLE. One entry per abstract member the stdlib declares for these four
+// classes, carrying the member's PARAMETER COUNT (the arity the completeness
+// check matches on) and, for the abstract PROPERTIES, the property NAME.
+// §12.5 draws no distinction between a method and a property for the
+// obligation (the same split the user-declared path already makes — the
+// `abstractNames` / `abstractArities` pair and the `abstractPropertyNames`
+// set), so the table carries both in the shape those two sets want.
+//
+// An OVERLOAD is listed once per declared arity: `TextWriter` declares
+// `Write(string)` and `Write(char)` — two abstract members of the same name
+// and the same arity, which the name+arity matching cannot tell apart (the
+// same limitation the interface path has); `Encoding` declares `GetBytes` at
+// arities 1 and 2 and `GetString` / `GetByteCount` at arity 1.
+struct BuiltinAbstractSurface {
+    std::vector<std::pair<std::string_view, std::size_t>> methods;
+    std::vector<std::string_view> properties;
+};
+
+static bool builtinAbstractSurface(std::string_view cls,
+                                   BuiltinAbstractSurface& out) {
+    if (cls == "TextReader") {
+        // stdlib §7.4: `public abstract method Read(): int;` (next char as
+        // int, -1 at EOF) and `public abstract method ReadLine(): string?;`
+        // (null at EOF).
+        out.methods = {{"Read", 0}, {"ReadLine", 0}};
+        return true;
+    }
+    if (cls == "TextWriter") {
+        // stdlib §7.4: `public abstract method Write(value: string);`,
+        // `public abstract method Write(value: char);` and
+        // `public abstract method Flush();`.
+        out.methods = {{"Write", 1}, {"Write", 1}, {"Flush", 0}};
+        return true;
+    }
+    if (cls == "Stream") {
+        // stdlib §7.1: the abstract WINDOWED `Read` / `Write` (three
+        // parameters each), `Flush()`, `Seek(offset: long, origin:
+        // SeekOrigin): long` (two), and the five abstract properties
+        // `CanRead` / `CanWrite` / `CanSeek` / `Length` / `Position`.
+        out.methods = {{"Read", 3}, {"Write", 3}, {"Flush", 0}, {"Seek", 2}};
+        out.properties = {"CanRead", "CanWrite", "CanSeek", "Length",
+                          "Position"};
+        return true;
+    }
+    if (cls == "Encoding") {
+        // stdlib §3.2: `GetBytes` (one- and two-parameter forms),
+        // `GetString` (one-parameter forms), `GetByteCount` (one-parameter
+        // forms) and the abstract readonly property `Name`.
+        out.methods = {{"GetBytes", 1}, {"GetBytes", 2}, {"GetString", 1},
+                       {"GetByteCount", 1}};
+        out.properties = {"Name"};
+        return true;
+    }
+    return false;
+}
+
 bool Resolver::methodIsAbstract(MethodSymbol* ms) {
     if (ms->parent &&
         ms->parent->kind == ast::TypeDeclKind::Interface) {
@@ -9987,6 +10064,38 @@ void Resolver::checkAbstractImplementations() {
                         }
                     }
                 }
+            }
+            // fix #9336 (stdlib §1 *Extensibility* / §7.4 / §7.1 / §3.2,
+            // spec §12 / §12.5, v0.361): a BUILT-IN base's abstract members
+            // are obligations of the user subclass that names it, exactly as
+            // a user base's are.
+            //
+            // A built-in base resolves with NO user TypeSymbol, so it is not
+            // in `cur->baseTypes` (the list the BFS above walks) but in
+            // `cur->nonSymbolBaseRefs` — the #3139 side list, "the only
+            // place this family lives" (Symbol.hpp). Read it here, so the
+            // completeness check below sees the built-in surface: a user
+            // `TextReader` subclass that leaves §7.4's abstract `Read()`
+            // unimplemented is CONCRETE and must be refused, and `new` on it
+            // must be refused with it (spec §12).
+            //
+            // The walk is over `cur`, not over the root alone, so the
+            // obligation REACHES a concrete subclass of a user subclass of a
+            // built-in (`class A : TextReader` — abstract, so it is excused
+            // (§12.5) — and `class B : A`, which must implement `Read()`
+            // itself): `cur` is every class the BFS reaches, and each carries
+            // its own `nonSymbolBaseRefs`.
+            for (const TypeRef* br : nonSymbolBaseRefsOf(cur)) {
+                if (!br || br->kind != TypeRef::Kind::Named || br->declaration)
+                    continue;
+                BuiltinAbstractSurface surf;
+                if (!builtinAbstractSurface(br->headName(), surf)) continue;
+                for (const auto& [nm, ar] : surf.methods) {
+                    abstractNames.insert(nm);
+                    abstractArities[nm].insert(ar);
+                }
+                for (std::string_view pn : surf.properties)
+                    abstractPropertyNames.insert(pn);
             }
             for (std::size_t bi = 0; bi < cur->baseTypes.size(); ++bi) {
                 TypeSymbol* b = cur->baseTypes[bi];
