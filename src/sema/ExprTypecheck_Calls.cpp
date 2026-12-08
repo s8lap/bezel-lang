@@ -11883,6 +11883,27 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     default:         return "the type argument";
                 }
             }
+            // fix #10245 (§14.2, v0.361): an INLINE ARRAY, a FUNCTION TYPE or
+            // the UNIT type as the type argument of a generic method's `where`
+            // constraint. These three shapes carry neither a `declaration` nor
+            // a name-bearing `astNode` (the compiler knows their shapes
+            // intrinsically — §15.1, §27.1, §4.7), so the two legs above
+            // never fire for them and the lambda fell through to the literal
+            // string "the type argument": the diagnostic read "type argument
+            // `the type argument` does not satisfy the constraint `where T:
+            // class` (§14.2)", naming nothing.
+            //
+            // §14.2 names the constraint, the ARGUMENT and the parameter it
+            // turns on, so the diagnostic must name the offending type. Spell
+            // it with the SHARED speller (`spellTypeRefWithArgs`,
+            // sema/TypeSpelling.hpp) — the one §14.2's other sites read, so
+            // the same shape is spelled the same way everywhere: `[3]int`,
+            // `() -> int`, `unit`.
+            else if (a && (a->kind == TypeRef::Kind::InlineArray ||
+                           a->kind == TypeRef::Kind::Unit ||
+                           a->kind == TypeRef::Kind::Function)) {
+                return spellTypeRefWithArgs(a);
+            }
             else return "the type argument";
             // §7.1 (#741/f13): a nullable type argument displays with its
             // `?` so the diagnostic names the actual offending type
