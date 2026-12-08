@@ -27596,21 +27596,52 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // conforms by rule 3. An empty walk (an imported
                         // symbol with no parallel `baseTypeRefs`) keeps the
                         // NAME answer, as the collection gate's twin does.
+                        // fix #10191 (spec §14.5 *Explicit lists are
+                        // all-or-nothing* / §14.2 *Constraints*, stdlib §2.2,
+                        // v0.361): the T the bound `where T: IComparable<T>`
+                        // is judged at is the WRITTEN type argument whenever
+                        // an explicit list is present — whatever that type's
+                        // KIND or NULLABILITY.
+                        //
+                        // The old guard kept the written T only when it was
+                        // a NON-NULLABLE Named type with a declaration, so
+                        // `Math.Min<Object>(d, o)` (a PRIMITIVE T — `Object`
+                        // is the root class, §8.1) and `Math.Min<Animal?>(d,
+                        // e)` (a NULLABLE T) fell back to the OPERAND's
+                        // type: the bound was judged at `Animal` (which
+                        // conforms), the call was typed `Animal`, and
+                        // `CompareTo` was called with an `Other` operand —
+                        // the issue's type confusion (`Other.Z` read as
+                        // `Animal.K`).
+                        //
+                        // §14.5: "When a full explicit list is supplied, no
+                        // inference runs", and §14.2's constraint
+                        // satisfaction "is checked … on the full
+                        // substitution, exactly as for a written type-argument
+                        // list".
                         auto mathWitnessT = [&](const TypeRef* opTy)
                             -> const TypeRef* {
                             if (ma->typeArgs.size() == 1 && ma->typeArgs[0])
                                 if (const TypeRef* e =
                                         ctx_.resolvedType(*ma->typeArgs[0]))
-                                    if (e->kind == TypeRef::Kind::Named &&
-                                        e->declaration && !e->nullable)
+                                    if (e->kind != TypeRef::Kind::Error)
                                         return e;
                             return opTy;
                         };
-                        auto mathOperandReachesItsWitness =
-                            [&](const TypeRef* opTy,
+                        // fix #10191: the witness question is asked at the T
+                        // the bound is judged at — not at the operand's own
+                        // type. With an explicit list the two are different
+                        // types, and the operand's own conformance says
+                        // nothing about the substitution's (§14.2: "a
+                        // null value satisfies no interface contract"; the
+                        // constraint is on the SUBSTITUTION).
+                        auto mathWitnessReachesItsWitness =
+                            [&](const TypeRef* tTy,
                                 TypeSymbol* icmpSym) -> bool {
                             if (!icmpSym) return true;
-                            const TypeRef* tTy = mathWitnessT(opTy);
+                            if (!tTy || tTy->kind != TypeRef::Kind::Named ||
+                                !tTy->declaration)
+                                return true;
                             if (tTy->declaration->kind ==
                                 ast::TypeDeclKind::Interface)
                                 return selfComparableIfaceArg(ctx_, tTy,
@@ -27815,16 +27846,83 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 // `Dog: IComparable<Dog>` was admitted at a
                                 // `T = Animal` that does not satisfy the
                                 // bound.
+                                //
+                                // fix #10191: with the witness fixed above,
+                                // `boundT` IS the written type argument
+                                // whenever an explicit list is present — of
+                                // ANY kind and ANY nullability — and the
+                                // operand's type otherwise. Every question
+                                // below is therefore asked at `boundT`:
+                                // the NULLABILITY question is T's (§14.2: "A
+                                // type-bound constraint — naming a class or
+                                // interface — implies non-null T"), the NAME
+                                // question is T's, and the INSTANTIATION
+                                // question is T's.
                                 const TypeRef* boundT = mathWitnessT(argTy);
-                                if (argTy->nullable) {
+                                if (boundT->nullable) {
                                     ctx_.diagnostics().report(
                                         Severity::Error, ce.span.begin,
                                         "nullable type `" +
-                                        std::string(argTy->declaration->name) +
-                                        "?` does not satisfy the `where T: "
+                                        mathSpellT(boundT) +
+                                        "` does not satisfy the `where T: "
                                         "IComparable<T>` constraint — nullable "
                                         "types do not implement interface "
                                         "constraints (§14.2)");
+                                } else if (boundT->kind !=
+                                               TypeRef::Kind::Named ||
+                                           !boundT->declaration) {
+                                    // fix #10191 (spec §14.2 *Interface
+                                    // conformance* rule 5, §8.1, stdlib §2.8
+                                    // / §9, v0.361): a PRIMITIVE T conforms
+                                    // to `IComparable<T>` exactly as its
+                                    // standard-library declaration lists it,
+                                    // AT ITS OWN TYPE — `int` conforms
+                                    // through `Int32: IComparable<int>`
+                                    // (stdlib §9.1), `string` through
+                                    // `String: IComparable<string>` (§9.6).
+                                    //
+                                    // `Object` conforms to NOTHING: it is
+                                    // the ROOT CLASS (§8.1) — it lists no
+                                    // interface in an inheritance clause and
+                                    // declares no `CompareTo` — and stdlib
+                                    // §2.8 records that "no
+                                    // `IComparable<Object>` view of them
+                                    // exists", so `Object` is not one of
+                                    // the primitives stdlib §9 declares at
+                                    // all. The collection gate's twin
+                                    // (`Array<Object>.Min()`, #8326) refuses
+                                    // it for exactly this reason.
+                                    //
+                                    // `bool` is the other primitive that
+                                    // conforms to nothing: stdlib §9.4's
+                                    // `Boolean` record declares no
+                                    // `IComparable` conformance — only
+                                    // `IEquatable<bool>` (stdlib §2.9);
+                                    // `stdlibNonComparableValueHead` above
+                                    // already refuses it.
+                                    const bool primSelfComparable =
+                                        boundT->primitive !=
+                                            PrimitiveType::Object &&
+                                        primitiveConformsToBuiltinInstanceIface(
+                                            boundT->primitive, "IComparable",
+                                            std::vector<TypeRef*>{
+                                                const_cast<TypeRef*>(
+                                                    boundT)}) ==
+                                            PrimBuiltinIfaceConformance::
+                                                Conforms;
+                                    if (!primSelfComparable) {
+                                        ctx_.diagnostics().report(
+                                            Severity::Error, ce.span.begin,
+                                            "type argument `" +
+                                            mathSpellT(boundT) +
+                                            "` does not satisfy the constraint "
+                                            "`where T: IComparable<T>` — `Math." +
+                                            std::string(ma->member) +
+                                            "` requires an argument type that "
+                                            "implements `IComparable<T>` "
+                                            "(§14.2, stdlib §2.2)");
+                                        return;
+                                    }
                                 } else if (
                                     boundT->declaration->kind ==
                                         ast::TypeDeclKind::Interface &&
@@ -27872,8 +27970,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                         "stdlib §2.2)");
                                 } else if (boundT->declaration->kind !=
                                                ast::TypeDeclKind::Interface &&
-                                           !mathOperandReachesItsWitness(
-                                               argTy, icomparable)) {
+                                           !mathWitnessReachesItsWitness(
+                                               boundT, icomparable)) {
                                     // fix #10109 (spec §14.2 *Interface
                                     // conformance* rule 1, §14.1, stdlib
                                     // §2.2 / §2.8, v0.361): the NAME test
@@ -27987,6 +28085,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     const bool valueKindAtIface =
                                         uniformValueKind &&
                                         boundT != argTy &&
+                                        // fix #10191: a PRIMITIVE T (the
+                                        // root class `Object`) has no
+                                        // declaration at all, so the
+                                        // interface test reads it only when
+                                        // there IS one.
+                                        boundT->kind ==
+                                            TypeRef::Kind::Named &&
+                                        boundT->declaration &&
                                         boundT->declaration->kind ==
                                             ast::TypeDeclKind::Interface &&
                                         (argTy->declaration->kind ==
