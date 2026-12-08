@@ -14079,10 +14079,51 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                             pty, single))
                                         continue;
                                     gpMentionedInArgs = true;
-                                    if (pi >= ce.args.size() ||
-                                        !ce.args[pi].value)
-                                        continue;
-                                    auto* arg = ce.args[pi].value.get();
+                                    // fix #10240 (§22.5 / §14.5 phase 3,
+                                    // §15.4, v0.361): the walk pairs the
+                                    // FORMAL with the argument §22.5 binds
+                                    // it to, not with the argument at the
+                                    // same WRITTEN index. A named argument
+                                    // binds the parameter it NAMES, whatever
+                                    // its written position (§22.5), so in
+                                    // `Take2(xs := [1, "s"], b := true)` the
+                                    // literal is the argument bound to the
+                                    // formal `xs` (parameter index 1) and the
+                                    // argument at written index 0 is the one
+                                    // bound to `b` (parameter index 0).
+                                    // Pairing by written index read the
+                                    // literal against the formal `b: bool`
+                                    // — a type that mentions no type
+                                    // parameter — and skipped it, so this
+                                    // §14.5 phase-3 collection-literal
+                                    // inference-failure check never fired on
+                                    // the REORDERED spelling of a call the
+                                    // in-order spelling rejects (the two
+                                    // spellings are the SAME call, §22.5).
+                                    //
+                                    // A call that does NOT bind at all
+                                    // (§22.5 reports it below) keeps the
+                                    // positional pairing it always had, so a
+                                    // REJECTED program's diagnostics are
+                                    // unchanged.
+                                    int ai = -1;
+                                    if (callBindingOk) {
+                                        ai = callBinding[pi];
+                                    } else {
+                                        // The call does not bind at all
+                                        // (§22.5 reports it below): keep
+                                        // the positional pairing.
+                                        if (pi < ce.args.size())
+                                            ai = static_cast<int>(pi);
+                                    }
+                                    // A parameter no argument binds (a
+                                    // DEFAULTED one) contributes nothing
+                                    // (§14.5, *Inputs and phases*).
+                                    if (ai < 0) continue;
+                                    const ast::CallArgument& cArg =
+                                        ce.args[static_cast<std::size_t>(ai)];
+                                    if (!cArg.value) continue;
+                                    auto* arg = cArg.value.get();
                                     if (auto* lit =
                                             dynamic_cast<const ast::CollectionLiteralExpr*>(
                                                 arg)) {
