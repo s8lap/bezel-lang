@@ -71380,12 +71380,19 @@ bool Emitter::lowerObjectStringFieldStore(const ast::Expr& target,
     // may be a box this field owns; release it (guarded by the run-time box
     // test -- a displaced string or class instance is left alone).
     sema::Symbol* dynSym = ctx_.exprSymbol(target);
+    // fix #10254 (§28.9, v0.361): a kept dynamic function-value field holds
+    // its own reference to every function value it holds, so the one a
+    // string displaces is given back (run-time fnval test, as the
+    // type-parameter string arm in lowerStmt does).
+    const bool dynBox = isDynBoxStorageMember(dynSym);
+    const bool dynFnval = isDynFnvalStorageMember(dynSym);
     llvm::Value* dynOld =
-        isDynBoxStorageMember(dynSym)
+        (dynBox || dynFnval)
             ? builder_.CreateLoad(ptrTy(), fieldAddr, "dynbox.str.old")
             : nullptr;
     builder_.CreateStore(newVal, fieldAddr);
-    if (dynOld) emitObjectSlotBoxOp(dynOld, /*retain=*/false);
+    if (dynBox) emitObjectSlotBoxOp(dynOld, /*retain=*/false);
+    if (dynFnval) emitObjectSlotFnvalOp(dynOld, /*retain=*/false);
     // narrow #8214 fix-forward: the DISPLACED value is NOT released. It may
     // be a class instance, a box or a function value stored by a lambda body,
     // a `??=`, or another module, and a string release of it corrupts the
@@ -72042,7 +72049,13 @@ struct DynFnvalUseWalk {
         if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
             expr(ix->target.get(), o); args(ix->indices); return; }
         if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
-            expr(pb->operand.get(), o); return; }
+            // fix #10254 (§28.9, v0.361): `x!` is the value of `x`, so an
+            // inspection or a callee cast of it (`(b.o! as F)!(a)`) reads
+            // `x` the same way. Only those two: every other use's lowering
+            // is keyed on the read itself, not on the `!` over it.
+            const bool same = use == Use::Inspect || use == Use::CastCallee;
+            expr(pb->operand.get(), same ? use : o, same ? aux : nullptr);
+            return; }
         if (auto* ne = dynamic_cast<const ast::NewExpr*>(e)) {
             args(ne->args); return; }
         if (auto* be = dynamic_cast<const ast::BinaryExpr*>(e)) {

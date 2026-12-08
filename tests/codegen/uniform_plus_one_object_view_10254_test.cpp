@@ -214,3 +214,112 @@ BEZEL_TEST(codegen_uniform_plus_one_object_view_10254,
            object_local_argument_read_back_in_the_holder_spec_28_9_v0_361) {
     BEZEL_EXPECT_EQ(runOut(k_object_local_arg_read_in_holder), "19900\n");
 }
+
+// fix #10254, the `!` face: the field's one read is a callee cast of the
+// field under a `!` (`(b.o! as Fn)!()`). `x!` is the value of `x`, but the
+// read walk reported the read behind the `!` as an unknown use, so the
+// field was declined (uncounted) and the store kept the producer's
+// reference for good. RED on d7f43e310: leak (600 allocations).
+static const char* k_bang_callee_cast_of_the_field = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class Box
+  public o: Object?;
+  public constructor() this.o := null; end constructor;
+end Box;
+public class Program
+  public static method Mk(n: int): Fn return lambda() => n; end Mk;
+  public static method Main(): int
+    var total := 0;
+    for var i in 0 ..< 200 do
+      using var b := new Box();
+      b.o := Mk(i);
+      total := total + (b.o! as Fn)!();
+    end for;
+    Console.WriteLine(total); return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_object_view_10254,
+           callee_cast_of_the_field_under_a_bang_releases_it_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_bang_callee_cast_of_the_field), "19900\n");
+}
+
+// The same counted field, displaced by the closure it is running (through
+// `this.o!` in the holder and `b.o!` in the caller): the callee cast holds
+// its own reference to the running closure until the full expression ends,
+// so displacing the field cannot free the running cell, and the displacing
+// value is given back at the next store. RED on d7f43e310: leak (2200
+// allocations).
+static const char* k_bang_callee_displaces_the_field = R"BZL(
+module M;
+import System;
+type G := (Box) -> int;
+public class Box
+  public o: Object?;
+  public constructor() this.o := null; end constructor;
+  public method Call(): int return (this.o! as G)!(this); end Call;
+end Box;
+public class Program
+  public static method Mk(n: int): G return lambda(bx: Box) => n; end Mk;
+  public static method Main(): int
+    var total := 0;
+    var b := new Box();
+    for var i in 0 ..< 200 do
+      var k := i;
+      b.o := lambda(bx: Box): int => do
+        bx.o := Program.Mk(1);
+        return k + 100;
+      end;
+      total := total + b.Call();
+      total := total + b.Call();
+      b.o := lambda(bx: Box): int => do
+        bx.o := Program.Mk(2);
+        return k + 7;
+      end;
+      total := total + (b.o! as G)!(b);
+      total := total + (b.o! as G)!(b);
+    end for;
+    Console.WriteLine(total); return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_object_view_10254,
+           field_displaced_by_the_closure_it_runs_under_a_bang_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_bang_callee_displaces_the_field), "61800\n");
+}
+
+// A STRING displacing the function value a counted field holds: the string
+// store (lowerObjectStringFieldStore) gave back a displaced box but not a
+// displaced function value, so every closure the string overwrote leaked.
+// RED on d7f43e310: leak (600 allocations).
+static const char* k_string_displaces_kept_fnval = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class Box
+  public o: Object;
+  public constructor() this.o := "s"; end constructor;
+end Box;
+public class Program
+  public static method Mk(n: int): Fn return lambda() => n; end Mk;
+  public static method Main(): int
+    var total := 0;
+    var b := new Box();
+    for var i in 0 ..< 200 do
+      b.o := Mk(i);
+      total := total + (b.o as Fn)!();
+      b.o := "s";
+    end for;
+    Console.WriteLine(total); return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_object_view_10254,
+           string_store_releases_the_function_value_it_displaces_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_string_displaces_kept_fnval), "19900\n");
+}
