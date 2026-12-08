@@ -7645,6 +7645,22 @@ private:
         if (objectFormalBorrowsFnValue(callee, pi)) return;
         keepFnValueAtObjectSlot(v, formalTy, e);
     }
+    // fix #10254 (§28.9 / §8.1, v0.361): a local bound from a READ of a kept
+    // dynamic function-value field (`var l := sp.last;`) is a counted
+    // `Object` slot: it retains the value it binds when that value is a
+    // function value and releases it at its scope end (a pin, the #9061
+    // mechanism), so the field may be overwritten -- or its holder die --
+    // while the local still reads its old occupant. Only a local every use of
+    // which keeps nothing past its scope qualifies (objectFieldReadPinSafeIn);
+    // the read side then admits the binding (collectDynFnvalReadSides), so
+    // the field stays a counted slot and the formal a value is stored through
+    // stays borrowed (objectFormalBorrowsFnValue).
+    bool objectFieldReadPinSafeIn(const ast::MethodDecl* md,
+                                  const ast::LocalDecl* ld);
+    bool armObjectFieldReadPin(const ast::LocalDecl* ld, const ast::Expr* init,
+                               llvm::Value* v);
+    // ... the bindings the read side admitted on that pin.
+    std::unordered_set<const ast::LocalDecl*> fieldReadPinLocals_;
     // The same for the `Object` element / key position of a built-in
     // collection call that COMPARES its occupants with the argument: with
     // `Object` occupants the comparison is a user `Equals` / `GetHashCode`,

@@ -22009,10 +22009,14 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // LOCALDECL-DEBT: #9061 the mint-pin arm reads a LocalDecl only; a `const` local over a minting call is not handled here (§21.1)
     armDynFnvalMintPin(dynamic_cast<const ast::LocalDecl*>(declNode), init, v);
     // #9543 lane C (§28.9, v0.361): `var o: Object := <function value>`.
+    // fix #10254 (§28.9, v0.361): `var l := x._o;` over a kept field. A
+    // `const` local's read is walked as `Use::Other`, which declines the
+    // field, so it keeps the uncounted base answer.
     // LOCALDECL-DEBT: #9543 a `const` local keeps the base behaviour (no pin): never a release, only the pre-existing leak/borrow (§21.1)
-    if (!armObjectFnvalLocalPin(dynamic_cast<const ast::LocalDecl*>(declNode),
-                                declType, init, v) &&
-        init) {
+    const auto* objViewLd = dynamic_cast<const ast::LocalDecl*>(declNode);
+    if (armObjectFieldReadPin(objViewLd, init, v)) {
+    } else if (!armObjectFnvalLocalPin(objViewLd, declType, init, v) &&
+               init) {
         const ast::Expr* src = fnObjectViewSource(init);
         if (isOwnedFnLocalRead(src) ? !fnLocalReleasedBeforeTheFlip(src)
                                     : fnJoinKeepsItsValue(*src))
@@ -72233,6 +72237,7 @@ struct DynFnvalUseWalk {
 void Emitter::collectDynFnvalReadSides() {
     dynFnvalCastCallees_.clear();
     fnvalMintMethods_.clear();
+    fieldReadPinLocals_.clear();
     // #9543 lane C (§28.9, v0.361): the walk also seeds the methods that
     // return a FUNCTION value boxed at `Object` (boxMintSeeds below), so it
     // runs even when no field is a candidate.
@@ -72372,6 +72377,29 @@ void Emitter::collectDynFnvalReadSides() {
         const sema::TypeRef* t = ctx_.resolvedType(*tt->testType);
         return t && t->kind == sema::TypeRef::Kind::Function;
     };
+    // fix #10254: the read side of armObjectFieldReadPin. The binding is
+    // admitted only where the lowering arms the pin: the initializer itself,
+    // in a non-generic method body lowered once (not a lambda, async,
+    // iterator, constructor or accessor body), of a plain `Object` local.
+    std::unordered_map<const ast::LocalDecl*, bool> fieldPinSafeCache;
+    auto fieldReadPinAdmits = [&](const ast::Expr* read,
+                                  const ast::LocalDecl* ld) {
+        if (!ld || !read || ld->initializer.get() != read) return false;
+        if (bodyUnsupported || !curDecl || !curDeclSym) return false;
+        if (!curDecl->genericParams.empty() ||
+            !curDeclSym->genericParams.empty() ||
+            (curDeclSym->parent && !curDeclSym->parent->genericParams.empty()))
+            return false;
+        if (methodFns_.find(const_cast<sema::MethodSymbol*>(curDeclSym)) ==
+            methodFns_.end())
+            return false;
+        auto pc = fieldPinSafeCache.find(ld);
+        if (pc == fieldPinSafeCache.end())
+            pc = fieldPinSafeCache.emplace(
+                ld, objectFieldReadPinSafeIn(curDecl, ld)).first;
+        if (pc->second) fieldReadPinLocals_.insert(ld);
+        return pc->second;
+    };
     w.onUse = [&](const ast::Expr* e, DynFnvalUseWalk::Use u,
                   const ast::Node* aux, bool inLambda) {
         if (const sema::MethodSymbol* cm = mintCandidateCall(e)) {
@@ -72399,6 +72427,14 @@ void Emitter::collectDynFnvalReadSides() {
         case U::Return:
             if (curMethod) { retReads.emplace_back(f, curMethod); mintSeeds.insert(curMethod); }
             else declined.insert(f);
+            return;
+        case U::LocalInit:
+            // fix #10254 (§28.9 / §8.1, v0.361): `var l := x._o;` binds a
+            // local that holds a reference of its own (armObjectFieldReadPin)
+            // when every use of `l` keeps nothing past its scope.
+            if (fieldReadPinAdmits(e, static_cast<const ast::LocalDecl*>(aux)))
+                return;
+            declined.insert(f);
             return;
         default:
             declined.insert(f);
@@ -72901,6 +72937,110 @@ void Emitter::armDynFnvalMintPin(const ast::LocalDecl* ld,
     Disposal d{pin, nullptr};
     d.objectFnvalRelease = true;
     disposeStack_.back().push_back(d);
+}
+
+
+// fix #10254 (§28.9 / §8.1, v0.361): may `var <ld> := <kept field read>`
+// hold its own reference to the value in a scope-end pin? Only when no use of
+// the local can carry the value past the local's scope, and the local always
+// names the value the pin holds: each use is an inspection (`is`, a
+// comparison with `null`), the operand of a callee cast (`(l! as F)!(a)`,
+// the call runs inside the scope) or a discarded read, outside any lambda;
+// the local is never rebound, captured or transferred. A `!` on the local
+// reads in its parent's position. The local's type is `Object` / `Object?`.
+bool Emitter::objectFieldReadPinSafeIn(const ast::MethodDecl* md,
+                                       const ast::LocalDecl* ld) {
+    if (!md || !ld || !ld->initializer || ld->isUsing || ld->isBindAtomClause)
+        return false;
+    auto isObjectTy = [](const sema::TypeRef* t) {
+        return t && t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive == sema::PrimitiveType::Object;
+    };
+    if (!isObjectTy(ctx_.exprType(*ld->initializer))) return false;
+    if (ld->type && !isObjectTy(ctx_.resolvedType(*ld->type))) return false;
+    auto namesLocal = [&](const ast::Expr* e) {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return false;
+        auto* ls = dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        return ls && ls->decl == ld;
+    };
+    auto stripBang = [](const ast::Expr* e) {
+        while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+            e = pb->operand.get();
+        return e;
+    };
+    bool found = false;
+    bool safe = true;
+    // Every name of the local the walk asked about, and every one it
+    // reported a use of: a name asked about but never reported is the
+    // target of a rebinding.
+    std::unordered_set<const ast::Expr*> probed, reported, covered;
+    DynFnvalUseWalk w;
+    w.tracked = [&](const ast::Expr* e) {
+        if (namesLocal(e)) { probed.insert(e); return true; }
+        return dynamic_cast<const ast::PostfixBangExpr*>(e) &&
+               namesLocal(stripBang(e));
+    };
+    w.castCannotYieldFnval = [](const ast::TypeTestExpr*) { return false; };
+    w.castToFunction = [&](const ast::TypeTestExpr* tt) {
+        if (!tt->testType) return false;
+        const sema::TypeRef* t = ctx_.resolvedType(*tt->testType);
+        return t && t->kind == sema::TypeRef::Kind::Function;
+    };
+    w.onUse = [&](const ast::Expr* e, DynFnvalUseWalk::Use u, const ast::Node*,
+                  bool inLambda) {
+        using U = DynFnvalUseWalk::Use;
+        if (dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+            // the name under the `!` is reported next, as `Other`
+            const ast::Expr* inner = stripBang(e);
+            covered.insert(inner);
+        } else {
+            reported.insert(e);
+            if (covered.count(e)) return;
+        }
+        if (inLambda) { safe = false; return; }
+        if (u == U::Inspect || u == U::CastCallee || u == U::Discard) return;
+        safe = false;
+    };
+    w.onLocal = [&](const ast::LocalDecl* d, bool inLambda) {
+        if (d == ld) { found = true; if (inLambda) safe = false; }
+    };
+    w.expr(md->exprBody.get(), DynFnvalUseWalk::Use::Other);
+    for (const auto& s : md->stmts) w.stmt(s.get());
+    if (!found || !safe || w.incomplete || w.sawYield) return false;
+    for (const ast::Expr* p : probed)
+        if (!reported.count(p)) return false;
+    return true;
+}
+
+
+// fix #10254 (§28.9 / §8.1, v0.361): arm the pin the read side admitted
+// (fieldReadPinLocals_, by objectFieldReadPinSafeIn) -- retain the bound value
+// when it is a function value (a run-time test; a class instance, string or
+// box is left alone), hold it in a hidden entry-block slot, release it at the
+// local's scope end on the normal and the unwind path alike. The field stays
+// a counted slot on that reference, so where this frame has no scope-end list
+// to put the pin in, the retain is still taken: a bounded leak, never a
+// release under a live reader.
+bool Emitter::armObjectFieldReadPin(const ast::LocalDecl* ld,
+                                    const ast::Expr* init, llvm::Value* v) {
+    if (!ld || !init || !v || !v->getType()->isPointerTy()) return false;
+    if (ld->initializer.get() != init || !fieldReadPinLocals_.count(ld))
+        return false;
+    const sema::Symbol* fs = ctx_.exprSymbol(*init);
+    if (!fs || !isDynFnvalStorageMember(fs)) return false;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || terminatorOrNull(bb)) return false;
+    emitObjectSlotFnvalOp(v, /*retain=*/true);
+    if (!currentFn_ || disposeStack_.empty() || smStateStruct_ ||
+        emittingDisposerBody_)
+        return true;
+    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    builder_.CreateStore(v, pin);
+    Disposal d{pin, nullptr};
+    d.objectFnvalRelease = true;
+    disposeStack_.back().push_back(d);
+    return true;
 }
 
 
