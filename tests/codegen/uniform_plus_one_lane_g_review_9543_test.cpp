@@ -143,3 +143,63 @@ BEZEL_TEST(codegen_uniform_plus_one_lane_g_review_9543,
            qq_on_a_captured_lambda_parameter_releases_its_capture_cell_spec_28_9_v0_361) {
     BEZEL_EXPECT_EQ(runOut(k_review_qq_on_a_captured_lambda_parameter_releases_its_capture_cell), "40400\n");
 }
+
+// A closure local stored into an `Array<Object>` and then reassigned: the array's object view keeps one reference and the
+// local releases its own at the reassignment. Reviewer probe d8. On 510a26f99: LeakSanitizer (600 allocations; the
+// call-site scan keep's reference and the store's relieved re-count were both kept). Total: sum over i<200 of i + 7:
+// 19900 + 1400 = 21300.
+static const char* k_review_reassigned_closure_local_added_to_an_object_array_is_released_once = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class Box
+  public o: Object;
+  public constructor(x: Object) o := x; end constructor;
+end Box;
+public class Program
+  public static method Mk(n: int): Fn return lambda() => n; end Mk;
+  public static method Main(): int
+    var total := 0;
+    for var i in 0 ..< 200 do
+      var f := Mk(i);
+      var a := new Array<Object>();
+      a.Add(f);
+      f := Mk(7);
+      total := total + (a[0] as Fn)!() + f();
+    end for;
+    Console.WriteLine(total); return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_g_review_9543,
+           reassigned_closure_local_added_to_an_object_array_is_released_once_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_review_reassigned_closure_local_added_to_an_object_array_is_released_once), "21300\n");
+}
+
+// The dictionary twin: a closure local stored as the `Object` value of a `Dictionary<int, Object>`, then reassigned. On
+// 510a26f99: LeakSanitizer (600 allocations). Total: sum over i<200 of i + 7 = 21300.
+static const char* k_review_reassigned_closure_local_added_as_an_object_dictionary_value_is_released_once = R"BZL(
+module M;
+import System;
+type Fn := () -> int;
+public class Program
+  public static method Mk(n: int): Fn return lambda() => n; end Mk;
+  public static method Main(): int
+    var total := 0;
+    for var i in 0 ..< 200 do
+      var f := Mk(i);
+      var d := new Dictionary<int, Object>();
+      d.Add(1, f);
+      f := Mk(7);
+      total := total + (d[1] as Fn)!() + f();
+    end for;
+    Console.WriteLine(total); return 0;
+  end Main;
+end Program;
+)BZL";
+
+BEZEL_TEST(codegen_uniform_plus_one_lane_g_review_9543,
+           reassigned_closure_local_added_as_an_object_dictionary_value_is_released_once_spec_28_9_v0_361) {
+    BEZEL_EXPECT_EQ(runOut(k_review_reassigned_closure_local_added_as_an_object_dictionary_value_is_released_once), "21300\n");
+}

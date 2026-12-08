@@ -901,6 +901,14 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
     if (!arg || !coll || !v || !coll->getType()->isPointerTy() ||
         !v->getType()->isPointerTy() || !isSeqObjFnSlotPaired(collTy))
         return;
+    // Did keepFnValueAtObjectScan take a reference of its own for the bare
+    // local `a` (an `Object` scan position it did not exempt)?
+    auto objFnScanKeptOwnedLocal = [this](const ast::Expr* a) {
+        auto it = fnAtObject_.find(a);
+        return it != fnAtObject_.end() && !fnAtObjectKeep_.count(a) &&
+               fnAtObjectScan_.count(a) && resolvesToObject(it->second) &&
+               !fnLocalReleasedBeforeTheFlip(a) && !fnLocalAlwaysReturned(a);
+    };
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
     if (protoStealTemp(v)) {
@@ -918,7 +926,15 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
     // reference is re-counted as one the value always had; an unpaired
     // container retains one it never gives back.
     if (!isOwnedFnLocalRead(arg)) return;
-    builder_.CreateCall(declareC("bz_seq_fnval_relieved",
+    // ...unless the argument's scan keep (keepFnValueAtObjectScan) already
+    // took a reference of its own for a local the body reassigns: that
+    // reference is the slot's, handed over as a producer's is. Re-counting
+    // the store's as well left one reference nothing gave back (#9543 lane
+    // G review rev-g45: `a.Add(f); f := Mk(7);` leaked a closure per pass,
+    // where the base lowering was clean).
+    builder_.CreateCall(declareC(objFnScanKeptOwnedLocal(arg)
+                                     ? "bz_seq_fnval_adopt"
+                                     : "bz_seq_fnval_relieved",
                                  llvm::Type::getVoidTy(llvm_),
                                  {ptrTy(), ptrTy()}),
                         {coll, v});
@@ -968,6 +984,13 @@ void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
         !v->getType()->isPointerTy() || !isDictObjFnPaired(dictTy, &sv, &sk) ||
         !(isKey ? sk : sv))
         return;
+    // As in emitSeqObjFnStoreHandoff.
+    auto objFnScanKeptOwnedLocal = [this](const ast::Expr* a) {
+        auto it = fnAtObject_.find(a);
+        return it != fnAtObject_.end() && !fnAtObjectKeep_.count(a) &&
+               fnAtObjectScan_.count(a) && resolvesToObject(it->second) &&
+               !fnLocalReleasedBeforeTheFlip(a) && !fnLocalAlwaysReturned(a);
+    };
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
     const char* fn = nullptr;
@@ -977,7 +1000,13 @@ void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
         // A bare closure LOCAL, which releases its own reference at its
         // scope end: re-count the slot's.
         if (!isOwnedFnLocalRead(arg)) return;
-        fn = isKey ? "bz_dict_objfn_relieved_key" : "bz_dict_objfn_relieved_val";
+        // A reference the scan keep already took is the slot's (see
+        // emitSeqObjFnStoreHandoff).
+        if (objFnScanKeptOwnedLocal(arg))
+            fn = isKey ? "bz_dict_objfn_adopt_key" : "bz_dict_objfn_adopt_val";
+        else
+            fn = isKey ? "bz_dict_objfn_relieved_key"
+                       : "bz_dict_objfn_relieved_val";
     }
     builder_.CreateCall(
         declareC(fn, llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
