@@ -1119,6 +1119,90 @@ under a named wrong fix. Rows already landed are not pruned retroactively.
   locks — it skips every worktree the porcelain list marks `locked`. Unlock and
   `git worktree remove` explicitly at close-out.
 
+### ⚠ A LOST `scripts/__pycache__` ENTRY — REGENERATE IT BY CONTENT, OR DO NOT CLAIM IT IS BACK
+
+`scripts/__pycache__/` holds CPython bytecode caches for the repo's own tooling. It is
+git-ignored (`.gitignore:17`), so it is NOT in the tree — but it IS in the working tree,
+and the review contract's base-leg check (iv) READS it
+(`docs/ops/review-contract.md`): `git ls-files --others --ignored --exclude-standard`
+must list NO ignored file under `src/`, `tests/`, `docs/` or `scripts/`. The sweep's
+own checks IMPORT `scripts/check_ambiguous_ran_false` — `check_timeout_satisfiable_negatives.py`,
+`check_toolchain_skip_surface.py` and `check_uninstrumented_emit_runners.py` each do — so
+running the sweep LEAVES `scripts/__pycache__/check_ambiguous_ran_false.cpython-*.pyc`
+behind, and (iv) then fails on a leg that was clean a moment earlier. So a lane that
+has swept must either put the cache back byte-for-byte or clean it away (the contract
+names `git clean -Xdf -- src tests docs scripts` for the second) — and must be able to
+say WHICH it did.
+
+- **SNAPSHOT THE CACHE BY CONTENT FIRST, NEVER BY COUNT.** Take the snapshot BEFORE
+  anything mutates the tree: for every `.pyc`, its sha256, its size and its
+  `mtime_ns`. A COUNT cannot tell you that one entry's BYTES changed — MEASURED: two
+  caches holding the same NUMBER of files with different CONTENT have the same
+  count. A restore is verified BY CONTENT (the hash), never by count. THE TWO MTIMES
+  ARE NOT THE SAME ONE: the SOURCE's mtime is an INPUT to the `.pyc`'s bytes (below),
+  and the `.pyc`'s OWN `mtime_ns` is not — MEASURED: a regenerated entry with a fresh
+  write time and the source's mtime unchanged is BYTE-IDENTICAL to the original — so
+  a restore that regenerates the bytes must also PUT THE ENTRY'S OWN `mtime_ns`
+  BACK, or the tree no longer looks untouched.
+- **A LOST ENTRY IS REGENERABLE — FROM THE SOURCE AT THAT REVISION, ITS PATH AND
+  ITS MTIME — SO PRESERVE THE MTIMES.** Write that revision's source at its ORIGINAL
+  ABSOLUTE PATH, restore its mtime, delete the stale `.pyc`, and let the IMPORT
+  MACHINERY write the new one — and then PUT THE SOURCE BACK, both its CONTENT and
+  its mtime, because the write left the tracked file at an older revision, and the
+  review contract's base-leg check (ii) (`git diff --quiet` must exit 0) is what
+  catches that. The path is an input because the code object carries it
+  (`co_filename`); the mtime is an input because the header carries it.
+- **THE WRONG MTIME SILENTLY PRODUCES DIFFERENT BYTES.** The header stores the
+  source's mtime as `int(st_mtime)` — WHOLE SECONDS — so a restore whose mtime is off
+  by a whole second writes a `.pyc` that is byte-wise DIFFERENT and still looks
+  perfect: same name, same count, same size, different bytes.
+
+**THE INPUTS, AND THE ARMS THAT MEASURE THEM (MEASURED).** Each arm regenerates the
+cache and changes exactly one input. `BYTE-IDENTICAL` / `DIFFERENT` is the outcome
+against the original entry's bytes.
+
+| arm | the input that changes | the bytes |
+|---|---|---|
+| `same-mtime` | nothing | BYTE-IDENTICAL |
+| `mtime-plus-1s` | the source's mtime, `+1 s` | DIFFERENT |
+| `mtime-plus-half-second` | the source's mtime, `+0.5 s` | BYTE-IDENTICAL — the header stores `int(st_mtime)`, so a sub-second slip is invisible |
+| `different-path` | the source's absolute path | DIFFERENT |
+| `hash-based-mtime-plus-1s` | a PEP 552 hash-based `.pyc`, mtime `+1 s` | BYTE-IDENTICAL — a hash-based header stores a source HASH where a timestamp-based one stores the mtime, so ITS mtime is not an input at all |
+| `optimisation-level-1-name` | the optimisation level, `PYTHONOPTIMIZE=1` | DIFFERENT — the file's NAME differs too (`...cpython-315.pyc` vs `...cpython-315.opt-1.pyc`) |
+| `optimisation-level-1-bytes` | the optimisation level, on a source whose code it changes | DIFFERENT — the level changes the code objects themselves |
+| `different-interpreter` | the interpreter | DIFFERENT — the header's first four bytes are the interpreter's BYTECODE MAGIC and the file NAME carries its cache tag, so a cache is scoped to ONE interpreter |
+
+**THE EXCEPTIONS THAT MAKE THE THREE POINTS ABOVE TRUE, EACH MEASURED.**
+
+- **HASH-BASED (PEP 552) `.pyc`s**: the header's flags are 1 (unchecked hash) or 3
+  (checked hash), and the eight bytes after the flags are the source's HASH, not an
+  mtime. The mtime method does not apply to them; their regeneration key is the
+  source's CONTENT.
+- **THE INTERPRETER'S VERSION**: a different CPython writes a different magic into
+  the header and a different cache tag into the name. A `.pyc` from another
+  interpreter is not a corrupt file — it is a DIFFERENT file.
+- **THE OPTIMISATION LEVEL**: `-O`/`PYTHONOPTIMIZE=1` changes both the code objects
+  and the cache file's NAME. An entry regenerated under the wrong level is a
+  DIFFERENT FILE, not a corrupt one.
+- **THE SOURCE'S SIZE FIELD**: the header's fourth field is the source's byte LENGTH,
+  not a digest — two sources of the same length produce the SAME size field and
+  DIFFERENT bytes, so the size field is a CHECK on the source, not an extra input.
+- **THE WRITER**: `py_compile` and the import machinery do not always write the same
+  bytes — MEASURED on CPython 3.15.2, the same source, path and mtime through
+  `py_compile` gave DIFFERENT bytes from the import machinery's, in the marshalled
+  body only: the two unmarshalled code objects agree on their code, their constants,
+  their names and their filename, and what differs is the marshalled body's reference
+  flag. On CPython 3.12.12 the two writers agreed. So the writer is an input
+  ON SOME INTERPRETERS, and the safe recovery is to REGENERATE BY IMPORTING THE
+  MODULE — the import machinery — and never to assume `py_compile` wrote the file
+  being restored.
+
+**WHAT IS NOT CLAIMED HERE.** "Unrecoverable" is a statement about the METHOD that
+was tried, not a fact about a cache: whether any particular lost cache is recoverable
+is NOT MEASURED until you measure it with the arms above. This section records the
+METHOD and nothing else — it does not adjudicate any lane's report of a lost cache,
+and it makes no claim about whether any particular one could be recovered.
+
 ### Reaping stale processes, worktrees and build dirs
 
 The owner's standing permission (2026-11-05): **a coordinator may reap anything it judges
