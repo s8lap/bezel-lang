@@ -12753,6 +12753,45 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                                      bound->declaration->name));
                                     continue;
                                 }
+                                // fix #10156 (§14.2 *Interface conformance*,
+                                // v0.361): a CONCRETE BUILT-IN GENERIC
+                                // argument conforms to no SYNTHESIZED
+                                // BUILT-IN interface either. The deferral
+                                // above was written for the BUILT-IN BOUND
+                                // case — "the compiler's own conformance
+                                // tables decide that question" — but those
+                                // tables decide the COLLECTION conformances
+                                // (`Array<int>` conforms to
+                                // `IEnumerable<int>`), and NO built-in
+                                // generic's standard-library declaration
+                                // lists the comparison, equality, numeric or
+                                // parsing interface: those are the
+                                // PRIMITIVES' (stdlib §9), the stdlib VALUE
+                                // BUILTINS' (stdlib §2.5/§2.6) and the
+                                // stdlib's own static abstraction set
+                                // (stdlib §2.19). §14.2 rule 1 reads the
+                                // CANDIDATE's own declaration's inheritance
+                                // clause, so the candidate conforms to
+                                // nothing here and the CALL is refused.
+                                //
+                                // MEASURED on r30-c1 (10c393227):
+                                // `Helpers.Repo<Array<int>>()` at `where T:
+                                // IComparable<int>` compiled with NO
+                                // diagnostic.
+                                //
+                                // The predicate is SHARED with the type
+                                // NAMING site (`Resolver::checkOneConstraint`
+                                // in TypeResolution_Checks.cpp), so the two
+                                // cannot drift.
+                                if (builtinGenericConformsToNoBuiltinIface(
+                                        argRef, bound)) {
+                                    report(boundSubstituted
+                                               ? spellTypeRefWithArgs(
+                                                     boundSubst)
+                                               : std::string(
+                                                     bound->declaration->name));
+                                    continue;
+                                }
                                 // stdlib §2.19 / §11.8 (v0.176, #807):
                                 // a PRIMITIVE type argument against a
                                 // static-abstraction bound is decided

@@ -12961,6 +12961,59 @@ bool typeArgConformsToNoInterface(const TypeRef* arg, const TypeRef* bound) {
     return !isBoundParamMarker(bound);
 }
 
+// fix #10156 (§14.2 *Interface conformance*, v0.361): does this type
+// argument — a CONCRETE BUILT-IN GENERIC — conform to NO interface at a
+// SYNTHESIZED BUILT-IN interface bound?
+//
+// The full rationale lives at the declaration
+// (sema/TypeBoundConformance.hpp).
+//
+// §14.2 *Interface conformance* admits a candidate type to an interface
+// exactly by rules 1-4 and 7 (the CANDIDATE's own declaration's inheritance
+// clause, or its extension chain), rule 5 (a PRIMITIVE's standard-library
+// declaration) or rule 6 (a TYPE PARAMETER's own constraints).
+//
+// A CONCRETE BUILT-IN GENERIC — `Array<int>`, `Dictionary<int, int>` — is a
+// class the standard library DECLARES (stdlib §4.4: `public class Array<T>:
+// IList<T>, ICollectionLiteralTarget<Array<T>, T>`), so rule 1 applies and
+// the question is answered by that declaration's own interface list. The
+// list holds the COLLECTION interfaces and nothing else: no built-in
+// generic's standard-library declaration lists the comparison, equality,
+// numeric or parsing interface.
+//
+// The interfaces the compiler SYNTHESIZES are the comparison, equality,
+// numeric and parsing family. The PRIMITIVES declare the comparison and
+// equality pair (stdlib §9), the stdlib VALUE BUILTINS declare the same pair
+// (stdlib §2.5/§2.6) and the numeric family is the stdlib's own static
+// abstraction set (stdlib §2.19) — and NO built-in generic declares any of
+// them: a built-in generic's own declaration lists the COLLECTION
+// interfaces alone.
+//
+// The BOUND's half: a SYNTHESIZED BUILT-IN interface is one of the closed
+// set `SemaContext::builtinInterfaceSym` mints a declaration for
+// (`isSynthesizedBuiltinInterface`, Symbol.hpp). A bound that is NOT one of
+// them is answered elsewhere — a USER-declared bound is refused by #10069's
+// arm, and a DECLARATION-LESS bound (`IEnumerable<int>`) is DEFERRED by both
+// sites, because the compiler's own conformance tables decide it.
+//
+// The answer is therefore true (the candidate conforms to nothing here) for
+// a concrete built-in generic at a synthesized built-in interface bound, and
+// false everywhere else.
+bool builtinGenericConformsToNoBuiltinIface(const TypeRef* arg,
+                                            const TypeRef* bound) {
+    if (!isConcreteBuiltinGenericRef(arg)) return false;
+    // A STDLIB VALUE BUILTIN (DateTime / TimeSpan / DateOnly / TimeOnly /
+    // Guid — stdlib §2.5/§2.6) is a DECLARATION-LESS ref too, and it has its
+    // OWN §14.2 rule-5 conformance: it conforms to `IComparable<Self>` and
+    // `IEquatable<Self>` by its standard-library declaration (#8578). It is
+    // not a built-in GENERIC and must keep its admission.
+    if (isStdlibValueBuiltinType(arg)) return false;
+    if (!bound || bound->kind != TypeRef::Kind::Named) return false;
+    const TypeSymbol* d = bound->declaration;
+    if (!d || !d->isSynthesizedBuiltinInterface) return false;
+    return true;
+}
+
 // fix #8590 (spec §14.2 *Interface conformance* rule 2, v0.357): do the bound's
 // instantiation argument and the CANDIDATE's own instantiation of the same
 // interface name the SAME type?
@@ -14803,6 +14856,32 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         if (!arg->declaration) {
             if (!isOpenParamLeaf(arg) &&
                 isUserDeclaredBoundSym(bound->declaration)) {
+                report(boundText());
+                return;
+            }
+            // fix #10156 (§14.2 *Interface conformance*, v0.361): a CONCRETE
+            // BUILT-IN GENERIC argument conforms to no SYNTHESIZED BUILT-IN
+            // interface either. The deferral above was written for the
+            // BUILT-IN BOUND case — "the compiler's own conformance tables
+            // decide that question" — but the compiler's tables decide the
+            // COLLECTION conformances (`Array<int>` conforms to
+            // `IEnumerable<int>`), and NO built-in generic's standard-library
+            // declaration lists the comparison, equality, numeric or parsing
+            // interface: those are the PRIMITIVES' (stdlib §9), the stdlib
+            // VALUE BUILTINS' (stdlib §2.5/§2.6) and the stdlib's own static
+            // abstraction set (stdlib §2.19). §14.2 rule 1 reads the
+            // CANDIDATE's own declaration's inheritance clause, so the
+            // candidate conforms to nothing here and the naming is refused.
+            //
+            // MEASURED on r30-c1 (10c393227): `Repo<Array<int>>` at
+            // `where T: IComparable<int>` compiled with NO diagnostic, and
+            // the generic body could then call `T.CompareTo(…)` on an
+            // `Array<int>`, which has no such member.
+            //
+            // The predicate is SHARED with the type-argument CALL site
+            // (`ExprTC::checkMethodGenericConstraints`), so the two cannot
+            // drift.
+            if (builtinGenericConformsToNoBuiltinIface(arg, bound)) {
                 report(boundText());
             }
             return;  // built-in bound, or an open parameter marker: defer

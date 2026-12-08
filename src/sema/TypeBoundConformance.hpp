@@ -101,4 +101,40 @@ bool isConcreteBuiltinGenericRef(const TypeRef* t);
 // the two cannot drift.
 bool typeArgConformsToNoInterface(const TypeRef* arg, const TypeRef* bound);
 
+// fix #10156 (§14.2 *Interface conformance*, v0.361): does this type
+// argument — a CONCRETE BUILT-IN GENERIC — conform to NO interface at a
+// SYNTHESIZED BUILT-IN interface bound?
+//
+// §14.2 *Interface conformance* admits a candidate type to an interface
+// exactly by rules 1-4 and 7 (the CANDIDATE's own declaration's inheritance
+// clause, or its extension chain), rule 5 (a PRIMITIVE's standard-library
+// declaration) or rule 6 (a TYPE PARAMETER's own constraints). A CONCRETE
+// BUILT-IN GENERIC — `Array<int>`, `Dictionary<int, int>` — is a class the
+// standard library DECLARES (stdlib §4.4: `public class Array<T>: IList<T>,
+// ICollectionLiteralTarget<Array<T>, T>`), so rule 1 applies and the
+// question is answered by that declaration's own interface list: the
+// COLLECTION interfaces, and no others.
+//
+// The interfaces the compiler SYNTHESIZES are the comparison, equality,
+// numeric and parsing family. The PRIMITIVES declare the comparison and
+// equality pair (stdlib §9), the stdlib VALUE BUILTINS declare the same pair
+// (stdlib §2.5/§2.6) and the numeric family is the stdlib's own static
+// abstraction set (stdlib §2.19) — and NO built-in generic declares any of
+// them: a built-in generic's own declaration lists the COLLECTION
+// interfaces alone.
+//
+// The BOUND's half: a SYNTHESIZED BUILT-IN interface is one of the closed
+// set `SemaContext::builtinInterfaceSym` mints a declaration for
+// (`isSynthesizedBuiltinInterface`, Symbol.hpp). A USER-declared bound is
+// answered by #10069's arm, and a DECLARATION-LESS bound (`IEnumerable<int>`)
+// is DEFERRED by both sites.
+//
+// Exposed as a free function so the type NAMING site
+// (`Resolver::checkOneConstraint`, src/sema/TypeResolution_Checks.cpp) and
+// the type-argument CALL site (`ExprTC::checkMethodGenericConstraints`,
+// src/sema/ExprTypecheck_Calls.cpp) read the SAME answer and the two cannot
+// drift.
+bool builtinGenericConformsToNoBuiltinIface(const TypeRef* arg,
+                                            const TypeRef* bound);
+
 }  // namespace bezel::sema
