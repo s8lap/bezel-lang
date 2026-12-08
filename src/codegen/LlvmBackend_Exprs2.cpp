@@ -2075,6 +2075,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // `bz_cell_release_string`, which releases it when this env is the
         // last holder.
         bool                   cellOwnsContent = false;
+        bool                   protoFnCell = false;  // #9543
         // fix #6721 (§9.4, v0.340, *The receiver value is fixed at the call*):
         // non-null when this is the `this` capture of a COPYABLE value-kind
         // receiver (a record, or a choice that is not owning-classified). The
@@ -2435,9 +2436,19 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         if (writtenSuppressedCell && isStringTypeRef(ce.semaTy) &&
             !isOwnedStringParamSlot(sym))
             cellSeedRetainSlots_[slot] = CellSeedKind::String;
-        else if (writtenSuppressedCell && declSemaTy &&
-                 declSemaTy->kind == sema::TypeRef::Kind::Function &&
-                 !declSemaTy->nullable && !isOwnedClosureParamSlot(sym))
+        else if (protoUniformFn()) {
+            // §27.5 / §28.9 (v0.361): a function parameter is a borrow, so
+            // its cell takes its own reference where it is allocated, and the
+            // scope the parameter is declared in gives it back
+            // (protoAdoptFnCell; the owner scope is recorded below under the
+            // same condition).
+            if (!alreadyBoxed && protoFnType(ce.semaTy) &&
+                !protoOwnedFnDecls_.count(static_cast<const void*>(sym)) &&
+                !disposeStack_.empty() && !hasEnsuresClause(currentMethod_))
+                cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
+        } else if (writtenSuppressedCell && declSemaTy &&
+                   declSemaTy->kind == sema::TypeRef::Kind::Function &&
+                   !declSemaTy->nullable && !isOwnedClosureParamSlot(sym))
             cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
         // fix #9060 (§14.1 / §27.5 / §28.9, v0.359): a parameter declared by a
         // bare type parameter at `string` is classified at `string` by #2689's
@@ -2716,6 +2727,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // transfer and the envdtor's content release both claim the same
         // reference).
         ce.suppressContentRcInEnvdtor =
+            (protoUniformFn() && protoFnType(ce.semaTy)) ||  // #9543
             mutatedSharedCaptureCell(
                 static_cast<const void*>(sym), ce.semaTy,
                 /*freshCellPerIteration=*/false) ||
@@ -3251,6 +3263,14 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 }
             }
         }
+        if (protoUniformFn() && protoFnType(ce.semaTy) && newSlot &&
+            ce.valTy && ce.valTy->isPointerTy()) {  // #9543
+            ce.freeCellInEnvdtor = false;
+            ce.retainCellInEnv = true;
+            ce.protoFnCell = true;
+            protoAdoptFnCell(static_cast<const void*>(sym), newSlot,
+                             ce.envValue);
+        }
         captures.push_back(ce);
     }
     // #1207 / §27.5/§22.3: captured outer ref/out params.
@@ -3468,9 +3488,44 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // accesses of the local's value.
         std::vector<llvm::User*> preCaptureUsers;
         for (llvm::User* u : slot->users()) preCaptureUsers.push_back(u);
+        // A function-typed local: by its declared type, or (an untyped
+        // `var q := hn?.M`, §27.6 / §7.5) by the value it was declared with.
+        bool declIsFn =
+            protoOwnedFnDecls_.count(static_cast<const void*>(decl)) != 0;
+        if (protoUniformFn() && !declIsFn)
+            for (const sema::Symbol* s : capturedSyms)
+                if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(s))
+                    if (loc->decl == decl) {
+                        declIsFn = protoFnType(loc->declType);
+                        break;
+                    }
+        bool outVarDeclaredOutsideCaptureLoop = false;
+        if (!loopStack_.empty()) {
+            auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
+            auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
+            outVarDeclaredOutsideCaptureLoop =
+                ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
+                dd != declScopeDepth_.end() &&
+                dd->second <= loopStack_.back().scopeDepth;
+        }
+        FnCell fnCell = FnCell::No;
+        if (protoUniformFn() && !alreadyBoxed && declIsFn)
+            fnCell = fnCellKind(
+                static_cast<const void*>(decl),
+                fnCellOwnerScopeIdx(static_cast<const void*>(decl)));
+        // §22.4 / §27.5 / §28.9 (v0.361): an inline `out var` recipient
+        // captured inside a loop its introducing call is outside of (#9717).
+        // The call stores through the slot again on its next execution,
+        // dropping what the slot names, so the slot keeps its own reference
+        // and every pass's cell takes one of its own.
+        if (fnCell == FnCell::Inherits && outVarDeclaredOutsideCaptureLoop &&
+            !localOutsideEveryLoop && inlineOutVarSlots_.count(slot))
+            fnCell = FnCell::Seeded;
+        if (fnCell == FnCell::Seeded)
+            cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
         ce.envValue = boxLocalSlot(slot, newSlot, /*forLoopVar=*/forceFresh,
                                    &wasGuardedLocal, declaredOutsideLoop,
-                                   localOutsideEveryLoop);
+                                   localOutsideEveryLoop, fnCell);
         // fix #9691 (§22.3 / §27.5 / §28.9, v0.360): the first capture of an
         // inline-`out` recipient of a `string` / function type MOVES the
         // slot's reference into the fresh cell it just seeded: the env
@@ -3489,15 +3544,6 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // local's does in the same position: the env destructor's content
         // release is deferred to the recipient's own scope (the #3752 route,
         // which the recorded declaration depth now admits).
-        bool outVarDeclaredOutsideCaptureLoop = false;
-        if (!loopStack_.empty()) {
-            auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
-            auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
-            outVarDeclaredOutsideCaptureLoop =
-                ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
-                dd != declScopeDepth_.end() &&
-                dd->second <= loopStack_.back().scopeDepth;
-        }
         bool outVarRefMovedIntoCell = false;
         if (!alreadyBoxed && !wasGuardedLocal &&
             !outVarDeclaredOutsideCaptureLoop && inlineOutVarSlots_.count(slot) &&
@@ -3609,6 +3655,25 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 else last.closureRelease = true;
                 last.nullSlotAfterRelease = true;
                 owner.push_back(last);
+            }
+            // §28.9 (v0.361): the pass's cell is the pass's own. The frame's
+            // reference to it (the recipient's release, which the rebinding
+            // above moved onto the holder) is dropped at the end of the
+            // loop body, not at the end of the block around the loop.
+            if (protoUniformFn() && !isStr &&
+                wcIt->second < disposeStack_.size()) {
+                bool moved = false;
+                for (std::size_t si = 0; si < wcIt->second && !moved; ++si) {
+                    auto& sc = disposeStack_[si];
+                    for (auto di = sc.begin(); di != sc.end(); ++di)
+                        if (di->slot == newSlot && di->closureRelease) {
+                            Disposal passRelease = *di;
+                            sc.erase(di);
+                            disposeStack_[wcIt->second].push_back(passRelease);
+                            moved = true;
+                            break;
+                        }
+                }
             }
         }
         // fix #3503 (§27.5 / §30.9 / §31.2 / §30.1, v0.283): a CATCH-ARM
@@ -4308,6 +4373,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         const bool cellOwnedReturnedString =
             capturedStringReturnedCellOwned(static_cast<const void*>(decl));
         ce.suppressContentRcInEnvdtor =
+            (protoUniformFn() && declIsFn) ||
             ce.suppressedAsMutatedSharedLocal ||
             (returnedLocalTransfers && !storedCapturerTakesRef) ||
             capturedLocalKeptWithoutReference || cellOwnedReturnedString;
@@ -4510,7 +4576,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             emitStringRetain(str);
             contentDeferredToOwner = true;
         }
-        if ((contentIsString || contentIsClosure) &&
+        if ((contentIsString || (contentIsClosure && !protoUniformFn())) &&
             !capturedLocalKeptWithoutReference && !borrowedPatternString &&
             !alreadyBoxed && !isForVar && declScopeDepth > 0 &&
             currentFn_ == cellFreeEligibleFn_ &&
@@ -5497,6 +5563,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     disposeStack_[ownerIdx].push_back(dcr);
                 }
             }
+        }
+        if (protoUniformFn() && declIsFn && newSlot &&
+            ce.valTy && ce.valTy->isPointerTy()) {
+            ce.freeCellInEnvdtor = false;
+            ce.retainCellInEnv = true;
+            ce.protoFnCell = true;
+            protoAdoptFnCell(
+                static_cast<const void*>(decl), newSlot, ce.envValue,
+                fnCellOwnerScopeIdx(static_cast<const void*>(decl)));
         }
         captures.push_back(ce);
     }
@@ -7706,7 +7781,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // Mutually exclusive with `freeCellInEnvdtor` below: that flag
                 // arms only on #694/#3426's proven-sole-holder routes, which
                 // are preconditions this classification excludes.
-                if (ce.retainCellInEnv)
+                if (ce.protoFnCell)  // #9543: last holder drops content
+                    emitCellReleaseClosure(cell);
+                else if (ce.retainCellInEnv)
                     builder_.CreateCall(
                         declareC(ce.cellOwnsContent ? "bz_cell_release_string"
                                                     : "bz_cell_release",
@@ -8435,6 +8512,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
             }
         }
         llvm::Value* v = lowerExpr(*a.value);
+        protoRecordAdopt(v, a.value.get());
         // fix #5978 (§8.1 / §9.5, v0.338): the positional-field conversion of
         // `lowerNew`, at the `with` spelling of the same store.
         v = fnValForObjectTarget(v, recordMemberTypeResolved(m), a.value.get());
@@ -9246,6 +9324,7 @@ void Emitter::storePrimaryCtorPositionalArgs(
                        isTypeParamStringStorageMember(fs)) &&
                       !isPlusOneStringProducer(argExpr))
                       emitStringRetain(v);
+                  protoSlotAdopt(v, argExpr);  // #9543: the field holds +1
                   builder_.CreateStore(
                       v, builder_.CreateStructGEP(
                              st, obj, idxIt->second));
@@ -11750,7 +11829,8 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             auto* relFn = declareC(
                                 "bz_closure_release",
                                 llvm::Type::getVoidTy(llvm_), {ptrTy()});
-                            builder_.CreateCall(relFn, {initClosure});
+                            if (!protoUniformFn())  // #9543: the init arg is a +0 borrow
+                                builder_.CreateCall(relFn, {initClosure});
                         }
                     }
                     stampBuiltinTypeDesc(buf, rt);  // fix #6776 (§8.2)
@@ -15223,7 +15303,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         const std::size_t ai = pi + 1;
                         if (ai < args.size() && ai - 1 < ctorArgExprs.size() &&
                             ctorArgExprs[ai - 1] &&
-                            isPlusOneClosureProducer(ctorArgExprs[ai - 1]))
+                            protoRawProducer(ctorArgExprs[ai - 1]))  // #9543: raw
                             ctorClosureArgs.push_back(args[ai]);
                     }
                 }
@@ -15356,7 +15436,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // boundary) drops these temporaries on the way out.
                     // Mutually exclusive with the normal-path release below.
                     llvm::BasicBlock* savedClArgUnwind = unwindTarget_;
-                    if (!ctorClosureArgs.empty())
+                    if (!ctorClosureArgs.empty() && !protoUniformFn())
                         unwindTarget_ = closureArgUnwindCleanup(ctorClosureArgs);
                     builder_.CreateCall(it->second, args);
                     unwindTarget_ = savedClArgUnwind;
@@ -15407,7 +15487,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // unwind cleanup above).
                     if (!diverged_) {
                         for (llvm::Value* cl : ctorClosureArgs)
-                            emitClosureRelease(cl);
+                            if (!protoUniformFn()) emitClosureRelease(cl);
                         // fix #6628 (§28.14 / §27.5 / §28.9, v0.359): the
                         // CAPTURE-CELL half, as lowerCall's #3498 site. The
                         // pre-scan (collectCellFreeEligible's NewExpr arm)
@@ -17831,6 +17911,7 @@ llvm::Value* Emitter::buildRecordValue(
                 genericSubst_ = argSubst;
                 genericSubstSemaTy_ = argSemaTy;
                 llvm::Value* v = lowerExpr(*fieldArg[i]->value);
+                protoRecordAdopt(v, fieldArg[i]->value.get());  // #9543
                 genericSubst_ = std::move(recSubst);
                 genericSubstSemaTy_ = std::move(recSemaTy);
                 // narrow #8386 (§9.7, §28.9, v0.357): a string the `return`
@@ -17988,6 +18069,7 @@ llvm::Value* Emitter::buildRecordValue(
                     if (!args[ai].value) return nullptr;
                     llvm::Value* v = lowerExpr(*args[ai].value);
                     if (!v) return nullptr;
+                    protoRecordAdopt(v, args[ai].value.get());  // #9543
                     v = coerceNumericToType(
                         v, fnTy->getParamType(ai + 1),
                         isUnsignedTargetExpr(*args[ai].value));
@@ -19447,7 +19529,13 @@ llvm::Value* Emitter::lowerBindExpr(const ast::BindExpr& bx) {
     for (std::size_t i = 0; i < bx.clauses.size(); ++i) {
         const auto& cl = bx.clauses[i];
         if (!cl) continue;
-        lowerLocalDecl(cl.get(), cl->initializer.get(), cl->type.get());
+        {
+            // §28.3.11 K8.1 (v0.361): a clause is a declaration, so its
+            // initializer's statement temps end with it, before the clauses
+            // and the body that follow (and before this scope's disposals).
+            ProtoStmtGuard clauseTemps(this);
+            lowerLocalDecl(cl.get(), cl->initializer.get(), cl->type.get());
+        }
         if (diverged_) {
             // A diverging clause initializer (a `throw` form): the unwind
             // edge disposed the scope's registered entries; nothing more
@@ -19482,8 +19570,17 @@ llvm::Value* Emitter::lowerBindExpr(const ast::BindExpr& bx) {
     }
     // The atom's completion: dispose undischarged owned bindings on the
     // normal edge, after the body's evaluation, in reverse clause order.
+    // §28.9 / §28.3.11 K8.1 (v0.361): a function value that leaves the atom
+    // is a fresh producer of the enclosing statement. A body that is not a
+    // statement temp already (a binding the atom is about to release) takes
+    // a reference before the atom's disposals and is parked after them.
+    const bool fnLeavesAtom =
+        protoUniformFn() && v && v->getType()->isPointerTy() &&
+        !protoTempVals_.count(v) && isFnValuedExpr(*bx.body);
+    if (fnLeavesAtom) emitClosureRetain(v);
     emitDisposals(disposeStack_.back(), /*isUnwind=*/false);
     disposeStack_.pop_back();
+    if (fnLeavesAtom) protoDeferFnTemp(v);
     return v;
 }
 

@@ -2703,7 +2703,10 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         // producer's reference is handed over to the slot.
         if (esz == 8 && isSeqObjFnSlotPaired(recvTy))
             emitSeqObjFnStoreHandoff(
-                recv, builder_.CreateLoad(ptrTy(), slot), recvTy, valueExpr);
+                recv,
+                val->getType()->isPointerTy()
+                    ? val : builder_.CreateLoad(ptrTy(), slot),
+                recvTy, valueExpr);
         // fix #2204 / §28.3 Unbound owned temporaries / §28.11 "Storing a
         // borrow": the SAME fresh-producer argument leak the #1881 Add/Push/
         // Enqueue fix disposes exists here for the borrowing (no-disposer)
@@ -20988,6 +20991,8 @@ void Emitter::recordClosureFieldRefArg(const std::vector<ast::Param>& params,
     if (!isClosureFieldLvalue(target) || isTypeParamFunctionFieldLvalue(target))
         return;
     if (!refClosureParamStoresOnlyArgFieldBorrows(md, idx)) return;
+    // #9543: the callee's ref store retains-new / releases-old itself.
+    if (protoUniformFn()) return;
     AccessorRefArg rec;
     rec.closureFieldAddr = fieldAddr;
     sink.push_back(std::move(rec));
@@ -21892,6 +21897,12 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
     auto calleeClosureStoreFires = [&](std::size_t idx) -> bool {
         if (params[idx].modifier != "ref" && params[idx].modifier != "out")
             return false;
+        if (protoKill()) {
+            // §28.9 (v0.361): every function-typed alias (isFnRefAliasFormal)
+            const sema::TypeRef* pt =
+                params[idx].type ? ctx_.resolvedType(*params[idx].type) : nullptr;
+            return pt && pt->kind == sema::TypeRef::Kind::Function;
+        }
         sema::MethodSymbol* ms = currentCalleeSym_;
         if (!ms) return false;
         if (ctx_.isImported(ms)) return importedClosureRefParamStoreFires(ms, idx);
@@ -22675,8 +22686,10 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             else if (formal0 && formal0->kind == sema::TypeRef::Kind::Unit &&
                      !formal0->nullable)
                 v = llvm::ConstantInt::get(unitPlaceholderTy(), 0);
-            else
+            else {
+                keepFnValueAtObjectSlot(v, formal0, a.value.get());
                 v = boxForTarget(v, formal0, a.value.get());
+            }
         }
         if (!v) {
             // #1386: ICE — lowerExpr returned null for a call argument value;
@@ -22845,6 +22858,11 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             // consult the capture, not the live emitter state.
             llvm::Value* savedBoxMint = lastBoxMint_;
             lastBoxMint_ = nullptr;
+            // §28.9 (v0.361): a function value at an `Object` formal is a
+            // borrow when the callee's body provably keeps nothing; otherwise
+            // the value keeps a reference (objectFormalBorrowsFnValue).
+            keepFnValueAtObjectFormal(v, formalTy, a.value.get(), argBoxCallee,
+                                      idx);
             v = boxForTarget(v, formalTy, a.value.get());
             // fix #2952: if THIS argument just minted a fresh box (lastBoxMint_
             // is now non-null and IS `v`) AND the callee's parameter is

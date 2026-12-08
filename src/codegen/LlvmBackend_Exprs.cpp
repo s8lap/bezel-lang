@@ -372,6 +372,7 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     llvm::Function* thisFn = currentFn_;
     fullExprFn_ = thisFn;
     ++fullExprDepth_;
+    const std::size_t looseFnTempMark = protoLooseTemps_.size();
     noteFnAtObjectChildren(e);   // #5978: see `fnAtObject_`
     // fix #7592 (§8.5, §8.1, §12.7 *Function-typed targets*, stdlib §3.1,
     // v0.353): the `Object`-position
@@ -573,13 +574,26 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         lastFreshFnCell_ = nullptr;
         const sema::TypeRef* formedTy = ctx_.exprType(e);
         stampFnValFormedType(v, formedTy);
-        lastStampedFnCell_ = v;   // #5943: see the member's comment
+        // #9543: a fresh cell is a K8.1 temp; no consumer releases it
+        lastStampedFnCell_ = protoUniformFn() ? nullptr : v;   // #5943
     }
+    // #9543: a +1 function-value rvalue becomes a statement-scoped
+    // temporary; any slot that keeps it retains (the producer predicates now
+    // answer false, so every consumer takes its borrow branch).
+    if (protoUniformFn() && v && v->getType()->isPointerTy() &&
+        (protoValueIsPlusOne(e) || v == freshFnJoin_))
+        protoDeferFnTemp(v);
+    if (v && v == freshFnJoin_) freshFnJoin_ = nullptr;
     // fix #5978: `e` sits where an `Object` is expected (see `fnAtObject_`).
     // After the stamp above, which names the cell base.
     if (v && !fnAtObject_.empty())
-        if (auto it = fnAtObject_.find(&e); it != fnAtObject_.end())
+        if (auto it = fnAtObject_.find(&e); it != fnAtObject_.end()) {
+            if (fnAtObjectKeep_.count(&e))
+                keepFnValueAtObjectSlot(v, it->second, &e);
+            else if (fnAtObjectScan_.count(&e))
+                keepFnValueAtObjectScan(v, it->second, &e);
             v = fnValForObjectTarget(v, it->second, &e);
+        }
     // #4602 (§28.2, v0.338): checked-disposal escape mark — a class-like
     // value at a position not known to leave it in this frame may be retained
     // past the frame, so its block must stay quarantined after disposal.
@@ -589,6 +603,7 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     --fullExprDepth_;
     fullExprFn_ = parentFn;
     const bool atBoundary = (fullExprDepth_ == 0 || parentFn != thisFn);
+    if (atBoundary) protoFlushLooseTemps(looseFnTempMark, v);
     if (!ffiExprTemps_.empty() && atBoundary)
         flushFfiExprTemps();
     // fix #3070 / §30.5 + §28.3 (v0.249): the same K8 boundary discharges an
@@ -7404,6 +7419,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 ncMrefPhi->addIncoming(
                     llvm::ConstantPointerNull::get(ptrTy()), ncMrefEntry);
                 ncMrefPhi->addIncoming(ncMrefCell, ncMrefAccEnd);
+                // §28.9 (v0.361): the join of null with the fresh cell is the
+                // statement temp (parked by `lowerExpr`).
+                freshFnJoin_ = ncMrefPhi;
                 return ncMrefPhi;
             }
         }
@@ -11801,6 +11819,12 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             }
             llvm::Value* obj = lowerExpr(*ma->target);
             if (!obj) return nullptr;
+            // §28.9 (v0.361): a declared property on a function-valued
+            // receiver is an extension on `Object` (§26.5), whose `this` is
+            // a named `Object` slot. See keepFnValueAtObjectSlot.
+            if (protoUniformFn() && propSym && ma->target &&
+                isFnValuedExpr(*ma->target))
+                protoRecordAdopt(obj, ma->target.get());
             // fix #2816 / §28.3 "Unbound owned temporaries" (v0.240): establish
             // the temporary's disposal AT ITS PRODUCTION, so an inlined getter
             // body that throws unwinds through it. Discharged by the reclaim

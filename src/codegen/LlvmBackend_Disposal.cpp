@@ -12879,6 +12879,13 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
     // capture cell through the same funnel. The body of the lambda it replaces
     // moved there verbatim.
     for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
+        // #9543: a captured function-typed variable's cell is released
+        // ONLY through bz_cell_release_closure (the frame's closureRelease
+        // entry below); every other cell-reclaim route stands down for it.
+        if (protoUniformFn() && it->slot && protoFnCellSlots_.count(it->slot) &&
+            (it->boxedCellFree || it->boxedCellFreeDeferred ||
+             it->cellRelease || it->capturedCellContentRelease))
+            continue;
         // fix #3070 / §30.5 + §28.3 *Unbound owned temporaries* (v0.249): an
         // awaited Pattern A `Task<T:class>` temporary produced by an anonymous
         // producer call. Its reclaim belongs at the K8 full-expression boundary
@@ -12962,6 +12969,49 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         if (it->closureRelease) {
             // fix #8824: see Disposal::closureReleaseSkipOnUnwind.
             if (isUnwind && it->closureReleaseSkipOnUnwind) continue;
+            if (protoUniformFn() && protoFnCellSlots_.count(it->slot)) {
+                llvm::Value* cell =
+                    loadCaptureCellHolder(it->slot, "proto.cell.rel");
+                // A path that never ran the capture site has no cell: the
+                // variable's reference is still in its pre-boxing slot.
+                // (Not a `while`-condition `out var` recipient whose
+                // reference the capture MOVES into the pass's cell, #9691:
+                // that slot is null, or holds the value a `break` copied
+                // back for the code after the loop, #9732; the introducing
+                // call's next store, or the release at the end of the block
+                // around the loop, gives its value back.)
+                auto pre = cellVarSyncSlot_.find(it->slot);
+                if (pre != cellVarSyncSlot_.end() && pre->second &&
+                    cellSeedRetainSlots_.count(pre->second) &&
+                    inlineOutVarSlots_.count(pre->second) &&
+                    pre->second->getAllocatedType()->isPointerTy()) {
+                    // An `out var` recipient whose cells each took their
+                    // own reference: the slot gives back the one it kept.
+                    emitClosureRelease(builder_.CreateLoad(
+                        ptrTy(), pre->second, "fn.preslot"));
+                    builder_.CreateStore(
+                        llvm::ConstantPointerNull::get(ptrTy()), pre->second);
+                } else if (pre != cellVarSyncSlot_.end() && pre->second &&
+                           !cellSeedRetainSlots_.count(pre->second) &&
+                           !whileCondMovedOutVars_.count(pre->second) &&
+                           pre->second->getAllocatedType()->isPointerTy()) {
+                    llvm::Value* nullp =
+                        llvm::ConstantPointerNull::get(ptrTy());
+                    llvm::Value* unset =
+                        builder_.CreateICmpEQ(cell, nullp, "fn.cell.unset");
+                    llvm::Value* inSlot = builder_.CreateLoad(
+                        ptrTy(), pre->second, "fn.preslot");
+                    emitClosureRelease(
+                        builder_.CreateSelect(unset, inSlot, nullp));
+                    // Either way the slot no longer holds a reference: a
+                    // callee `out` store on the next pass must not see one.
+                    builder_.CreateStore(nullp, pre->second);
+                }
+                emitCellReleaseClosure(cell);
+                builder_.CreateStore(
+                    llvm::ConstantPointerNull::get(ptrTy()), it->slot);
+                continue;
+            }
             llvm::Value* c = builder_.CreateLoad(ptrTy(), it->slot, "cl.rel");
             emitClosureRelease(c);
             // fix #9551 (§22.4 / §28.9, v0.360): an inline `out var`
@@ -15688,6 +15738,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
     // handling above and Disposal::skipCellFreeOnUnwind's declaration).
     for (const auto& d : scope) {
         if (!d.boxedCellFreeDeferred) continue;
+        if (protoUniformFn() && protoFnCellSlots_.count(d.slot)) continue;
         if (isUnwind && d.skipCellFreeOnUnwind) continue;
         // fix #8463 (§27.5 / §28.9 / §28.14, v0.359): a COUNTED cell
         // (`refcountedCellSlots_`) is RELEASED here by the `cellRelease` arm
@@ -15832,6 +15883,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
     // run, so the holder is genuinely dead at this point.
     for (const auto& d : scope) {
         if (!d.cellRelease) continue;
+        if (protoUniformFn() && protoFnCellSlots_.count(d.slot)) continue;
         llvm::Value* cell =
             loadCaptureCellHolder(d.slot, "cell.rc.ptr");
         // fix #9848: the cell owns a written `string` content - the last drop
@@ -16310,6 +16362,10 @@ Emitter::LaneEPlan Emitter::laneEReturnPlan(const sema::MethodSymbol* ms) {
     if (auto it = laneEPlans_.find(ms); it != laneEPlans_.end())
         return it->second;
     laneEPlans_[ms] = LaneEPlan::None;  // in progress: a cycle sees None
+    // A record / choice cell is a bare alias (the sink is paired at the
+    // return, not at the store): a fresh producer's reference still moves
+    // into the cell, so the plan reads the producer predicates as they are.
+    ProtoRaw raw(this);
     // ---- eligibility of the method itself ----
     // SEAM-DEBT: #10235 an fn-slot sink callee MethodDecl read (#9543 lane E): read off the sema symbol, not its AST decl.
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
@@ -16765,4 +16821,172 @@ void Emitter::laneETakeCallResult(const ast::CallExpr& call, llvm::Value* v) {
 }
 
 
+
+// ---- #9543 (§28.9, v0.361): uniform +1 function values ----
+// Uniform +1 slots for function values (#9543; §28.9 / §28.3.11 K8.1, v0.360).
+
+// A +1 function-value rvalue that no slot adopts: parked in an entry-block
+// slot, released when the enclosing STATEMENT ends (protoFlushFnTemps, via
+// ProtoStmtGuard) or on any earlier exit / unwind edge (the Disposal, which
+// is registered at the statement's own scope so an inner arm/block scope that
+// closes inside the expression does not release it early). A re-executed
+// registration (a loop condition) drops the previous iteration's value first.
+void Emitter::protoDeferFnTemp(llvm::Value* v) {
+    if (!v || !v->getType()->isPointerTy() || !currentFn_) return;
+    if (protoTempVals_.count(v)) return;  // already parked (an inlined getter's own result)
+    // A join of null with a value that is already a parked temp (`a?.P`) is
+    // that temp: one reference, one release.
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+        llvm::AllocaInst* parked = nullptr;
+        bool sole = true;
+        for (llvm::Value* in : phi->incoming_values()) {
+            if (llvm::isa<llvm::ConstantPointerNull>(in)) continue;
+            auto it = protoTempVals_.find(in);
+            if (it == protoTempVals_.end() || (parked && parked != it->second))
+                sole = false;
+            else
+                parked = it->second;
+        }
+        if (parked) {
+            if (sole) protoTempVals_[v] = parked;
+            return;
+        }
+    }
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (emittingDisposerBody_ || !bb || terminatorOrNull(bb) ||
+        bb->getParent() != currentFn_) {
+        protoUntracked_.insert(v);  // nowhere to park: the next slot adopts it
+        return;
+    }
+    llvm::AllocaInst* slot = entryAllocaNullPtr();
+    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "proto.tmp.prev"));
+    builder_.CreateStore(v, slot);
+    protoTempVals_[v] = slot;
+    if (disposeStack_.empty()) {
+        // No statement encloses the expression (a constructor chain call, a
+        // static initialiser): the K8.1 boundary is the end of the outermost
+        // full expression (`lowerExpr`), or of the chain call.
+        protoLooseTemps_.push_back({slot, currentFn_});
+        protoLooseSlots_.insert(slot);
+        return;
+    }
+    Disposal d{slot, nullptr};
+    d.closureRelease = true;
+    d.nullSlotAfterRelease = true;
+    std::size_t idx = disposeStack_.size() - 1;
+    if (protoStmtFn_ == currentFn_ && protoStmtScopeIdx_ < disposeStack_.size())
+        idx = protoStmtScopeIdx_;
+    disposeStack_[idx].push_back(d);
+    protoFnTemps_.push_back({slot, currentFn_});
+}
+
+void Emitter::protoFlushFnTemps(std::size_t mark) {
+    if (protoFnTemps_.size() <= mark) return;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    const bool live = bb && currentFn_ && bb->getParent() == currentFn_ &&
+                      !terminatorOrNull(bb);
+    for (std::size_t i = protoFnTemps_.size(); i-- > mark;) {
+        const ProtoFnTemp& t = protoFnTemps_[i];
+        if (!live || t.fn != currentFn_) continue;
+        emitClosureRelease(builder_.CreateLoad(ptrTy(), t.slot, "proto.tmp"));
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), t.slot);
+    }
+    protoFnTemps_.resize(mark);
+}
+
+// The K8.1 boundary of an expression no statement encloses: every temp parked
+// since `mark` is released, except the one that owns the expression's own
+// value `keep` (its consumer steals it, or an enclosing boundary releases it).
+void Emitter::protoFlushLooseTemps(std::size_t mark, llvm::Value* keep) {
+    if (protoLooseTemps_.size() <= mark) return;
+    llvm::AllocaInst* own = nullptr;
+    if (keep)
+        if (auto it = protoTempVals_.find(keep); it != protoTempVals_.end())
+            own = it->second;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    const bool live = bb && currentFn_ && bb->getParent() == currentFn_ &&
+                      !terminatorOrNull(bb);
+    std::vector<ProtoFnTemp> kept;
+    for (std::size_t i = protoLooseTemps_.size(); i-- > mark;) {
+        const ProtoFnTemp& t = protoLooseTemps_[i];
+        if (t.slot == own) { kept.push_back(t); continue; }
+        if (!live || t.fn != currentFn_) continue;
+        emitClosureRelease(builder_.CreateLoad(ptrTy(), t.slot, "fn.tmp"));
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), t.slot);
+    }
+    protoLooseTemps_.resize(mark);
+    protoLooseTemps_.insert(protoLooseTemps_.end(), kept.rbegin(), kept.rend());
+}
+
+// Does lowering `e` hand back a reference the expression itself OWNS (+1)?
+// The pre-#9543 producer predicates answer exactly that; they answer false
+// to consumers (protoKill), so they are consulted here in raw mode.
+// A conditional / `??` join is never +1 itself: each producer ARM registers
+// its own temp in its own block.
+bool Emitter::protoValueIsPlusOne(const ast::Expr& e) const {
+    const sema::TypeRef* t = ctx_.exprType(e);
+    if (!protoFnType(t)) return false;
+    if (dynamic_cast<const ast::ConditionalExpr*>(&e)) return false;
+    if (dynamic_cast<const ast::BinaryExpr*>(&e)) return false;
+    if (dynamic_cast<const ast::CaseExpr*>(&e)) return false;
+    ProtoRaw raw(this);
+    if (isPlusOneClosureProducer(&e) || isUserMethodClosureReturnCall(&e) ||
+        isLambdaClosureReturnCall(&e) || isAwaitedClosureReturnCall(&e) ||
+        isChainClosureReturnCall(&e))
+        return true;
+    // invoking a function-typed FIELD / property / element whose result is a
+    // function: the invoked closure's return holds +1 (#9554)
+    if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
+        if (call->callee &&
+            !dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call->callee))) {
+            const sema::TypeRef* ct = ctx_.exprType(*call->callee);
+            if (ct && ct->kind == sema::TypeRef::Kind::Function &&
+                protoFnType(ct->funcReturn))
+                return true;
+        }
+    }
+    return false;
+}
+
+// The first capture of a function-typed variable adopts its cell: from here
+// on the CELL owns the content's +1 and every holder (frame + env) holds a
+// cell reference. A variable whose frame slot already owned a +1 (a local
+// with a scope-end closureRelease, now rebound to `holder`) hands that +1 to
+// the cell; any other (a parameter, a for-variable, a pattern binding) is
+// borrowed, so the cell takes its own +1 (the seed) and the frame gets a
+// release entry at the variable's owning scope.
+void Emitter::protoAdoptFnCell(const void* key, llvm::AllocaInst* holder,
+                               llvm::Value* cell, std::size_t ownerIdx) {
+    if (!holder || !cell) return;
+    if (!protoFnCellSlots_.insert(holder).second) return;
+    if (protoOwnedFnDecls_.count(key)) return;
+    std::size_t idx = ownerIdx;
+    if (idx == static_cast<std::size_t>(-1) && !cellOwnerScopeIndex(key, idx))
+        return;
+    if (disposeStack_.empty() || idx >= disposeStack_.size()) return;
+    Disposal d{holder, nullptr};
+    d.closureRelease = true;
+    disposeStack_[idx].push_back(d);
+}
+
+// #9543: a store through a function-typed `ref`/`out` parameter writes
+// the CALLER's +1 slot: the old reference is dropped, the new one adopted.
+bool Emitter::protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,
+                                   llvm::Value* rhs) {
+    if (!protoUniformFn() || !addr || !rhs || !rhs->getType()->isPointerTy())
+        return false;
+    if (!dynamic_cast<const ast::IdentifierExpr*>(&target)) return false;
+    auto* ps = dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(target));
+    if (!ps || (ps->modifier != "ref" && ps->modifier != "out")) return false;
+    // The caller's slot is counted whatever the callee calls its type: a
+    // specialization's `out x: T` at a function `T` is this same slot.
+    if (!protoFnType(resolveTypeParamRef(ctx_.exprType(target)))) return false;
+    llvm::Value* old = builder_.CreateLoad(ptrTy(), addr, "proto.ref.old");
+    if (protoTempVals_.count(rhs)) protoStealTemp(rhs);
+    else emitClosureRetain(rhs);
+    builder_.CreateStore(rhs, addr);
+    emitClosureRelease(old);
+    return true;
+}
 }  // namespace bezel::codegen

@@ -691,10 +691,8 @@ bool Emitter::isClosureSlotProducer(const ast::Expr* e) const {
 // (LlvmBackend_FnSlotSink.hpp); `emitFunctionElementSlotRetain` is its
 // collection-element spelling.
 void Emitter::emitFnSlotTake(llvm::Value* v, const ast::Expr* arg) {
-    if (!v || !v->getType()->isPointerTy()) return;
-    // A +1 producer's reference is transferred into the slot (no retain).
-    if (isClosureSlotProducer(arg)) return;
-    emitClosureRetain(v);
+    (void)arg;
+    takeFnValue(v);
 }
 
 
@@ -741,7 +739,7 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
                                          const sema::TypeRef* collTy,
                                          const ast::Expr* arg) {
     if (!arg || !isSeqFnValueSlotPaired(collTy)) return;
-    if (isClosureSlotProducer(arg)) {
+    if (protoStealTemp(v)) {
         emitSeqFnValueAdopt(coll, v, collTy);
         return;
     }
@@ -803,14 +801,7 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
     // that releases nothing (a `for var f in d` element, an alias) and a
     // parameter (call-bounded, §28.14) keep the store's reference as an extra
     // one, which a give-back releases: re-counting theirs would strand it.
-    auto* id = dynamic_cast<const ast::IdentifierExpr*>(arg);
-    if (!id) return;
-    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
-    if (!loc || !loc->decl || currentFn_ != closureReleaseEligibleFn_) return;
-    const void* key = static_cast<const void*>(loc->decl);
-    if (!closureEscapingScopeEndRelease_.count(key) &&
-        !closureReleaseEligible_.count(key))
-        return;
+    if (!isOwnedFnLocalRead(arg)) return;
     if (!coll || !v || !coll->getType()->isPointerTy() ||
         !v->getType()->isPointerTy())
         return;
@@ -912,7 +903,7 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
         return;
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
-    if (isClosureSlotProducer(arg)) {
+    if (protoStealTemp(v)) {
         // The runtime adopt is occupant-tested and gives nothing back unless
         // the store counted an extra reference.
         builder_.CreateCall(declareC("bz_seq_fnval_adopt",
@@ -926,14 +917,7 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
     // LlvmBackend_Setup.cpp): as `emitSeqFnValueStoreHandoff`, the slot's
     // reference is re-counted as one the value always had; an unpaired
     // container retains one it never gives back.
-    auto* id = dynamic_cast<const ast::IdentifierExpr*>(arg);
-    if (!id) return;
-    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
-    if (!loc || !loc->decl || currentFn_ != closureReleaseEligibleFn_) return;
-    const void* key = static_cast<const void*>(loc->decl);
-    if (!closureEscapingScopeEndRelease_.count(key) &&
-        !closureReleaseEligible_.count(key))
-        return;
+    if (!isOwnedFnLocalRead(arg)) return;
     builder_.CreateCall(declareC("bz_seq_fnval_relieved",
                                  llvm::Type::getVoidTy(llvm_),
                                  {ptrTy(), ptrTy()}),
@@ -987,20 +971,12 @@ void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
     const char* fn = nullptr;
-    if (isClosureSlotProducer(arg)) {
+    if (protoStealTemp(v)) {
         fn = isKey ? "bz_dict_objfn_adopt_key" : "bz_dict_objfn_adopt_val";
     } else {
-        // A released bare closure LOCAL (the escape walk's relief,
-        // `isBuiltinObjectFunctionElementStore`): re-count the slot's.
-        auto* id = dynamic_cast<const ast::IdentifierExpr*>(arg);
-        if (!id) return;
-        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
-        if (!loc || !loc->decl || currentFn_ != closureReleaseEligibleFn_)
-            return;
-        const void* key = static_cast<const void*>(loc->decl);
-        if (!closureEscapingScopeEndRelease_.count(key) &&
-            !closureReleaseEligible_.count(key))
-            return;
+        // A bare closure LOCAL, which releases its own reference at its
+        // scope end: re-count the slot's.
+        if (!isOwnedFnLocalRead(arg)) return;
         fn = isKey ? "bz_dict_objfn_relieved_key" : "bz_dict_objfn_relieved_val";
     }
     builder_.CreateCall(

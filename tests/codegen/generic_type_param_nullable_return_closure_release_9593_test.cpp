@@ -253,18 +253,19 @@ BEZEL_TEST(generic_type_param_nullable_return_closure_release_9593,
     BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("use-after-free") == std::string::npos);
     BEZEL_EXPECT_TRUE(text.find("over-release") == std::string::npos);
-    // The leak is still there — the UNCHANGED verdict.
+    // #9543 lane G (§28.9, v0.361): the field's store takes its own
+    // reference and the caller's local gives its own back at scope end, so
+    // the one cell this row used to leak is released.
     unsigned long long leakedBytes = 0, leakedAllocs = 0;
     const bool sawSummary = bezel::test::aot_detail::parseLeakSummary(
             text, leakedBytes, leakedAllocs);
     if (sawSummary)
         std::cout << "    [ LEAK COUNT ] " << leakedAllocs
                   << " allocation(s) / " << leakedBytes
-                  << " byte(s) leaked (expected the unchanged leak)\n";
-    BEZEL_EXPECT_TRUE(sawSummary);
-    BEZEL_EXPECT_TRUE(leakedAllocs != 0ull);
-    BEZEL_EXPECT_TRUE(leakedBytes <= 64ull);
-    BEZEL_EXPECT_TRUE(leakedAllocs <= 1ull);
+                  << " byte(s) leaked (expected none)\n";
+    BEZEL_EXPECT_FALSE(sawSummary);
+    BEZEL_EXPECT_EQ(leakedAllocs, 0ull);
+    BEZEL_EXPECT_EQ(leakedBytes, 0ull);
 }
 
 // ===========================================================================

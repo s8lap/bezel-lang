@@ -6499,7 +6499,8 @@ void Emitter::noteFnAtObjectArgs(const sema::TypeRef* recv,
         const int slot = fnObjSiteSlot(head, member, i, args[i].name);
         if (slot >= 0 &&
             static_cast<std::size_t>(slot) < recv->genericArgs.size())
-            noteFnAtObject(a, recv->genericArgs[slot]);
+            noteFnAtObject(a, recv->genericArgs[slot], /*namedSlot=*/false,
+                           /*scanned=*/true);
     }
 }
 
@@ -6541,9 +6542,11 @@ void Emitter::noteFnAtObjectChildren(const ast::Expr& e) {
             // and the whole is converted by whichever `Object` position it
             // reaches, if any — see `isFnValuedExpr`.
             const sema::TypeRef* t = ctx_.exprType(e);
+            // The `Object`-typed result is uncounted and outlives the
+            // operand it selected, so the operand keeps a reference (§28.9).
             if (resolvesToObject(t)) {
-                noteFnAtObject(bin->left.get(), t);
-                noteFnAtObject(bin->right.get(), t);
+                noteFnAtObject(bin->left.get(), t, /*namedSlot=*/true);
+                noteFnAtObject(bin->right.get(), t, /*namedSlot=*/true);
             }
         } else if (bin->op == "=" || bin->op == "<>") {
             // §27.7.1 (v0.338): a function value's hash "holds at `Object`,
@@ -6562,7 +6565,8 @@ void Emitter::noteFnAtObjectChildren(const ast::Expr& e) {
                 const int slot = fnObjSiteSlot(head, "Contains", 0, {});
                 if (slot >= 0 &&
                     static_cast<std::size_t>(slot) < ct->genericArgs.size())
-                    noteFnAtObject(bin->left.get(), ct->genericArgs[slot]);
+                    noteFnAtObject(bin->left.get(), ct->genericArgs[slot],
+                                   /*namedSlot=*/false, /*scanned=*/true);
             }
         }
         return;
@@ -6573,7 +6577,8 @@ void Emitter::noteFnAtObjectChildren(const ast::Expr& e) {
         const sema::TypeRef* lt = ctx_.exprType(e);
         if (lt && lt->kind == sema::TypeRef::Kind::Function &&
             !lam->isBlockBody)
-            noteFnAtObject(lam->exprBody.get(), lt->funcReturn);
+            noteFnAtObject(lam->exprBody.get(), lt->funcReturn,
+                           /*namedSlot=*/true);
         return;
     }
     if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
@@ -6595,8 +6600,18 @@ void Emitter::noteFnAtObjectChildren(const ast::Expr& e) {
 void Emitter::noteFnAtObjectStmt(const ast::Stmt& s) {
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
         // `:=` and `??=` into an `Object` location of any shape.
-        if (as->target && as->value && (as->op == ":=" || as->op == "??="))
-            noteFnAtObject(as->value.get(), ctx_.exprType(*as->target));
+        if (as->target && as->value && (as->op == ":=" || as->op == "??=")) {
+            // A dynamic function-value storage field is a counted slot: its
+            // `:=` store takes its own reference (lowerDynFnvalFieldStore).
+            sema::Symbol* tsym = ctx_.exprSymbol(*as->target);
+            const bool countedField =
+                as->op == ":=" && tsym && isDynFnvalStorageMember(tsym) &&
+                !localSlot(*as->target) && !staticFieldGlobal(*as->target);
+            noteFnAtObject(
+                as->value.get(), ctx_.exprType(*as->target),
+                /*namedSlot=*/!countedField &&
+                    !dynamic_cast<const ast::IndexExpr*>(as->target.get()));
+        }
         // An indexer store's key (`d[f] := v`): the target is lowered as a
         // place, not through `lowerExpr`, so its indices are noted here.
         if (auto* ix = dynamic_cast<const ast::IndexExpr*>(as->target.get()))
@@ -6611,7 +6626,8 @@ void Emitter::noteFnAtObjectStmt(const ast::Stmt& s) {
         // A block-bodied lambda's `return` (a method's is converted by
         // `boxForTarget` against its declared return type).
         if (!currentReturnTypeNode_)
-            noteFnAtObject(rs->value.get(), currentLambdaReturnSemaTy_);
+            noteFnAtObject(rs->value.get(), currentLambdaReturnSemaTy_,
+                           /*namedSlot=*/true);
         // §30.5: an async body's `return` stores into its task's result; the
         // declared type is the `Task<Object>`, so `boxForTarget` does not see
         // an `Object` target.
@@ -7379,7 +7395,8 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
                                    bool forLoopVar,
                                    bool* wasGuardedBoxing,
                                    bool declaredOutsideLoop,
-                                   bool localOutsideEveryLoop) {
+                                   bool localOutsideEveryLoop,
+                                   FnCell fnCell) {
     auto it = cellVars_.find(slot);
     if (it != cellVars_.end()) {
         //
@@ -7652,7 +7669,24 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
             eb.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), prevHolder);
             llvm::Value* old =
                 builder_.CreateLoad(ptrTy(), prevHolder, "cell.prev");
-            builder_.CreateCall(freeFn(), {old});
+            if (fnCell == FnCell::Inherits) {
+                // §27.5 / §28.9 (v0.361): the first pass's cell took over the
+                // local's reference; each later pass's cell takes its own.
+                // The frame gives back the previous pass's cell, and that
+                // cell's last holder gives back its value.
+                emitClosureRetain(builder_.CreateSelect(
+                    builder_.CreateICmpEQ(
+                        old, llvm::ConstantPointerNull::get(ptrTy())),
+                    llvm::ConstantPointerNull::get(ptrTy()),
+                    builder_.CreateLoad(ptrTy(), slot, "fn.rebox")));
+                emitCellReleaseClosure(old);
+            } else if (fnCell == FnCell::Seeded) {
+                emitCellReleaseClosure(old);
+            } else if (fnCell == FnCell::Unreleased) {
+                // Counted by its environments only: nothing here frees it.
+            } else {
+                builder_.CreateCall(freeFn(), {old});
+            }
         }
         llvm::Value* cellSize = builder_.CreatePtrToInt(
             builder_.CreateGEP(valTy, llvm::ConstantPointerNull::get(ptrTy()),

@@ -16019,6 +16019,7 @@ void Emitter::emitBuiltinExceptionBaseArgs(
 
 void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                    sema::ConstructorSymbol* cs) {
+    const std::size_t chainLooseFnTempMark = protoLooseTemps_.size();
     const sema::TypeSymbol* targetCls =
         isThis ? cs->parent : baseClassOf(cs->parent);
     if (!targetCls) {
@@ -16596,6 +16597,11 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             if (v) {
                 llvm::Value* savedBoxMint = lastBoxMint_;
                 lastBoxMint_ = nullptr;
+                // §28.9 (v0.361): as buildOrderedArgs, a borrow when the
+                // target's body provably keeps nothing.
+                keepFnValueAtObjectFormal(v, paramTypeOf(target->params[pi]),
+                                          a.value.get(), localCtorDeclOf(*target),
+                                          static_cast<std::size_t>(pi));
                 v = boxForTarget(v, paramTypeOf(target->params[pi]),
                                  a.value.get());
                 if (v && lastBoxMint_ && v == lastBoxMint_) {
@@ -16948,7 +16954,7 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             const int ai = paramToArg[pi];
             if (ai < 0 || static_cast<std::size_t>(ai) >= call->args.size() ||
                 !call->args[ai].value) continue;
-            if (!isPlusOneClosureProducer(call->args[ai].value.get())) continue;
+            if (!protoRawProducer(call->args[ai].value.get())) continue;  // #9543
             const std::size_t argSlot = pi + 1;
             if (argSlot >= args.size() || !args[argSlot]) continue;
             chainClosureArgs.push_back(args[argSlot]);
@@ -17074,7 +17080,7 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
         // Mirrors lowerCall's `closureArgUnwindCleanup` half (mutually
         // exclusive with the post-call release on every concrete edge).
         llvm::BasicBlock* savedClArgUnwind = unwindTarget_;
-        if (!chainClosureArgs.empty())
+        if (!chainClosureArgs.empty() && !protoUniformFn())
             unwindTarget_ = closureArgUnwindCleanup(chainClosureArgs);
         builder_.CreateCall(it->second, args);
         unwindTarget_ = savedClArgUnwind;
@@ -17088,7 +17094,10 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             for (llvm::Value* b : chainArgBoxReleases)
                 emitBoxRelease(b);
             for (llvm::Value* cl : chainClosureArgs)
-                emitClosureRelease(cl);
+                if (!protoUniformFn()) emitClosureRelease(cl);
+            // §28.3.11 K8.1 (v0.361): the chain call is the boundary of the
+            // temps its arguments parked (no statement encloses it).
+            protoFlushLooseTemps(chainLooseFnTempMark, nullptr);
             // fix #4077 (cell half, §27.5 / §28.9, v0.295): the §28.14
             // CAPTURE-CELL half of the closure release above. The closure's
             // ENV pointed at a freshly-allocated capture cell (the boxed `x`
@@ -18192,7 +18201,7 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                                 if (sa >= clsBaseArgs->size()) continue;
                                 const auto& a = (*clsBaseArgs)[sa];
                                 if (!a.value) continue;
-                                if (!isPlusOneClosureProducer(a.value.get()))
+                                if (!protoRawProducer(a.value.get()))  // #9543
                                     continue;
                                 const std::size_t argSlot = pi + 1;
                                 if (argSlot >= args.size() || !args[argSlot])
@@ -18201,7 +18210,7 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                             }
                         }
                         llvm::BasicBlock* savedBCUnwind = unwindTarget_;
-                        if (!baseClauseClosureArgs.empty())
+                        if (!baseClauseClosureArgs.empty() && !protoUniformFn())
                             unwindTarget_ = closureArgUnwindCleanup(
                                 baseClauseClosureArgs);
                         // fix #6741 (§22.10 / §22.8 step 0-1, v0.340): the
@@ -18231,7 +18240,7 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                         unwindTarget_ = savedBCUnwind;
                         if (!diverged_) {
                             for (llvm::Value* cl : baseClauseClosureArgs)
-                                emitClosureRelease(cl);
+                                if (!protoUniformFn()) emitClosureRelease(cl);
                             if (!baseClauseClosureArgs.empty() &&
                                 !disposeStack_.empty())
                                 consumeLastLambdaCapturedCells();
@@ -19956,6 +19965,12 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                         emitStringRetain(ev);
                     }
                 }
+                // §28.9 (v0.361): an inline `[N]F` element keeps the
+                // reference it is given (see the element store in
+                // lowerAssignment).
+                if (protoUniformFn() && elemTy == ptrTy() && cl->elements[i] &&
+                    isFnValuedExpr(*cl->elements[i]))
+                    protoRecordAdopt(ev, cl->elements[i].get());
                 llvm::Value* gep = builder_.CreateGEP(
                     arrTy, slot, {builder_.getInt32(0), builder_.getInt32(i)});
                 // #813 / §15.1: wrap into the nullable-value slot struct
@@ -20237,8 +20252,13 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         // boxForTarget wrap it first would hide the mint from that test.
         if (uv != v)
             v = uv;
-        else if (!isRangeToIEnumerableCoercion(ctx_.exprType(*init), declTy0))
+        else if (!isRangeToIEnumerableCoercion(ctx_.exprType(*init), declTy0)) {
+            // §28.9 (v0.361): the `Object` local takes the temp's reference
+            // (an owned local's is decided where the pin is, below).
+            if (protoTempVals_.count(v))
+                keepFnValueAtObjectSlot(v, declTy0, init);
             v = boxForTarget(v, declTy0, init);
+        }
     }
     // §29.2 (#552): when a user class (implementing IEnumerable<T>) is assigned
     // to a local declared as IEnumerable<T>, wrap it in a thin sm-compatible
@@ -21755,7 +21775,35 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // Deliberately NOT gated on `currentFn_ == closureReleaseEligibleFn_`:
     // the captured-cell overwrite has no such gate, and a reference taken in
     // a body whose release sites are off can only leak.
-    if (v && v->getType()->isPointerTy() &&
+    // #9543: every function-typed local slot holds +1 — retain the
+    // initializer (a producer's +1 stays with its statement temp) and release
+    // at scope end; the escape analysis below only steers the capture cells.
+    bool protoFnLocal = false;
+    if (protoUniformFn() && slot && declNode && !disposeStack_.empty() &&
+        slot->getAllocatedType()->isPointerTy()) {
+        const sema::TypeRef* pt =
+            declType ? ctx_.resolvedType(*declType)
+                     : (init ? ctx_.exprType(*init) : nullptr);
+        // An untyped `var q := hn?.M` (§27.6, §7.5): sema records no function
+        // type for the `?.` method reference, and its value is the parked
+        // join the reference formed.
+        if (protoFnType(pt) ||
+            (!declType && v && protoTempVals_.count(v) &&
+             dynamic_cast<const ast::NullCondMemberExpr*>(init))) {
+            protoFnLocal = true;
+            if (v && v->getType()->isPointerTy()) {
+                emitClosureRetain(v);
+                // #9543 lane B (§28.9, v0.361): a `Dequeue()` / `Pop()`
+                // bind's move-out read is confirmed by the reference just
+                // taken.
+                confirmSeqFnTakeOut(v);
+            } else if (!v)
+                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                     slot);
+            protoOwnedFnDecls_.insert(static_cast<const void*>(declNode));
+        }
+    }
+    if (!protoFnLocal && v && v->getType()->isPointerTy() &&
         closureAliasOwned_.count(static_cast<const void*>(declNode))) {
         emitClosureRetain(v);
         // #9543 lane B (§28.9, v0.361): a `Dequeue()` / `Pop()` bind's
@@ -21799,7 +21847,18 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // `v`-relaxed condition is exactly the same set of locals the existing
     // `v &&` guard accepted, plus the no-init typed case the prior guard
     // excluded.
-    if (currentFn_ == closureReleaseEligibleFn_ &&
+    if (protoFnLocal) {
+        // the cell frees consumeLastLambdaCapturedCells registers must run
+        // AFTER this local's release (LIFO): register them first.
+        if (currentFn_ == closureReleaseEligibleFn_ &&
+            closureReleaseEligible_.count(static_cast<const void*>(declNode)))
+            consumeLastLambdaCapturedCells();
+        else
+            lastLambdaCapturedCells_.clear();
+        Disposal d{slot, nullptr};
+        d.closureRelease = true;
+        disposeStack_.back().push_back(d);
+    } else if (currentFn_ == closureReleaseEligibleFn_ &&
         closureReleaseEligible_.count(static_cast<const void*>(declNode)) &&
         !disposeStack_.empty()) {
         // #429 / §27.5: register boxedCellFree BEFORE closureRelease so that
@@ -21950,8 +22009,16 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     armDynFnvalMintPin(dynamic_cast<const ast::LocalDecl*>(declNode), init, v);
     // #9543 lane C (§28.9, v0.361): `var o: Object := <function value>`.
     // LOCALDECL-DEBT: #9543 a `const` local keeps the base behaviour (no pin): never a release, only the pre-existing leak/borrow (§21.1)
-    armObjectFnvalLocalPin(dynamic_cast<const ast::LocalDecl*>(declNode),
-                           declType, init, v);
+    if (!armObjectFnvalLocalPin(dynamic_cast<const ast::LocalDecl*>(declNode),
+                                declType, init, v) &&
+        init) {
+        const ast::Expr* src = fnObjectViewSource(init);
+        if (isOwnedFnLocalRead(src) ? !fnLocalReleasedBeforeTheFlip(src)
+                                    : fnJoinKeepsItsValue(*src))
+            keepFnValueAtObjectSlot(v, declType ? ctx_.resolvedType(*declType)
+                                                : ctx_.exprType(*init),
+                                    init);
+    }
     // #9543 lane D (§28.9 / §30.5, v0.361): the scope-end release of the
     // reference a sharing `await` read took for this local.
     armSharedObjectAwaitPin(declNode, init);
@@ -35236,6 +35303,7 @@ bool Emitter::closureRefParamDynamicallyDispatched(
 // BORROW of the element's value, exactly as §22.3's copy-in prescribes).
 bool Emitter::importedClosureRefParamStoreFires(const sema::MethodSymbol* m,
                                                  std::size_t idx) {
+    if (protoKill()) return isFnRefAliasFormal(m, idx);
     if (!m || idx >= 64) return false;
     const std::uint64_t mask = refstore::maskOf(m);
     return (mask >> idx) & std::uint64_t(1);
@@ -35341,8 +35409,21 @@ void Emitter::publishLocalRefParamStoreMasks() {
 // The answer is asked of the METHOD (not of a call site), so it does not
 // depend on the order in which the callee's body and its call sites are
 // lowered.
+// §28.9 / §22.3 (v0.361): a function-typed `ref` / `out` formal aliases a +1
+// slot whatever the callee is: every store through it releases the value the
+// slot held and takes a reference to the new one (protoRefParamFnStore), so
+// the caller's copy-in / copy-out bracket always owns the slot's reference.
+bool Emitter::isFnRefAliasFormal(const sema::MethodSymbol* m, std::size_t idx) {
+    if (!m || idx >= sema::formalParamCount(*m)) return false;
+    const std::string_view mod = sema::formalParamModifier(*m, idx);
+    if (mod != "ref" && mod != "out") return false;
+    const sema::TypeRef* pt = resolvedFormalType(m, idx);
+    return pt && pt->kind == sema::TypeRef::Kind::Function;
+}
+
 bool Emitter::closureRefParamStoreDisciplineFires(const sema::MethodSymbol* m,
                                                    std::size_t idx) {
+    if (protoKill()) return isFnRefAliasFormal(m, idx);
     if (!m) return false;
     // Rule 2: an imported callee's body was compiled in another module; the
     // LIBRARY's choice is the metadata bit. It is the answer for BOTH sides:
@@ -37009,7 +37090,7 @@ void Emitter::retainAssignedClosureParams(
     //    invariant: a caller with this gate false emits a plain store that
     //    releases nothing, and a retain would mint a +1 pairing NOTHING — a
     //    leak this fix would have introduced.
-    if (currentFn_ != closureReleaseEligibleFn_) return;
+    if (!protoUniformFn() && currentFn_ != closureReleaseEligibleFn_) return;
     // 1. Candidates: by-value, non-nullable function-typed parameters with a
     //    slot.
     std::unordered_set<const sema::Symbol*> candidates;
@@ -37021,7 +37102,7 @@ void Emitter::retainAssignedClosureParams(
             ps->resolvedDeclType
                 ? ps->resolvedDeclType
                 : (ps->declType ? ctx_.resolvedType(*ps->declType) : nullptr);
-        if (!ty || ty->nullable) continue;
+        if (!ty || (ty->nullable && !protoUniformFn())) continue;
         if (ty->kind != sema::TypeRef::Kind::Function) continue;
         if (paramSlots_.find(s) == paramSlots_.end()) continue;
         candidates.insert(s);
@@ -37107,7 +37188,9 @@ void Emitter::retainAssignedClosureParams(
         // pendingChainOutDisposals_ there), so only a caller whose root
         // lowerScopedBlock follows directly asks for it — the same constraint
         // the `string` twin's `armScopeEndRelease` carries.
-        if (armScopeEndRelease && closureParamReleaseEligible(sym, body)) {
+        if (protoUniformFn()) protoOwnedFnDecls_.insert(sym);  // #9543
+        if (armScopeEndRelease &&
+            (protoUniformFn() || closureParamReleaseEligible(sym, body))) {
             Disposal d{slot, nullptr};
             d.closureRelease = true;
             pendingChainOutDisposals_.push_back(d);
@@ -44156,6 +44239,7 @@ static const ast::Expr* exprGetterBodyOfDecl(const ast::PropertyDecl* pd) {
 // the BORROW arm, not on the producer arm), and `bz_closure_release` is
 // null-safe — so the `?.` read's reference is discharged exactly once.
 bool Emitter::propertyReadMintsClosureRef(const ast::Expr* e) const {
+    if (protoKill()) return false;  // #9543
     if (!e) return false;
     const bool safeNav =
         dynamic_cast<const ast::NullCondMemberExpr*>(e) != nullptr;
@@ -44249,6 +44333,7 @@ static const ast::Expr* peelPostfixBang(const ast::Expr* e) {
 
 bool Emitter::isMixedArmClosureConditional(
         const ast::ConditionalExpr* cond) const {
+    if (protoKill()) return false;  // #9543
     if (!cond || !cond->thenValue || !cond->elseValue) return false;
     // The MERGE must be a function value: §27.6 (v0.359) forms a method
     // reference as a function value and §28.9 (v0.359) puts the backing
@@ -44342,6 +44427,7 @@ bool Emitter::isMixedArmClosureConditional(
 // `isPlusOneClosureProducerPeelingBang` uses — so the discharge sites cannot
 // drift apart in the one thing they must agree on.
 bool Emitter::isPlusOneClosureConditionalOperand(const ast::Expr* e) const {
+    if (protoKill()) return false;  // #9543
     e = peelPostfixBang(e);
     // fix #9639 (§19.2 / §28.9, v0.360): a producer `case` join is the same
     // kind of operand (one merged reference the consumer discharges once).
@@ -44373,6 +44459,7 @@ bool Emitter::isPlusOneClosureConditionalOperand(const ast::Expr* e) const {
 // whether the `!` is there at all (the #5672 "sibling trap" the codebase's
 // own notes warn about).
 bool Emitter::isPlusOneClosureProducerPeelingBang(const ast::Expr* e) const {
+    if (protoKill()) return false;  // #9543
     e = peelPostfixBang(e);
     return isPlusOneClosureProducer(e);
 }
@@ -44407,6 +44494,7 @@ bool Emitter::isClosureArgTemporaryPeelingBang(const ast::Expr* e) const {
 }
 
 bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
+    if (protoKill()) return false;  // #9543
     if (!init) return false;
     if (dynamic_cast<const ast::LambdaExpr*>(init)) return true;
     // fix #9811 (§27.6, v0.360): a type-qualified property reference
@@ -45170,6 +45258,7 @@ bool Emitter::exprMintsClosureCell(const ast::Expr* init) const {
 // extra borrow-retain. (#712 / §28.9 — mirror of #694 for strings.) Parallel
 // to isUserMethodStringReturnCall for strings.
 bool Emitter::isUserMethodClosureReturnCall(const ast::Expr* init) const {
+    if (protoKill()) return false;  // #9543
     auto* call = dynamic_cast<const ast::CallExpr*>(init);
     if (!call || !call->callee) return false;
     // fix #9525 (§27.5 / §28.9, v0.360): the CHAIN-CALL shape — the callee is
@@ -45243,6 +45332,7 @@ bool Emitter::isUserMethodClosureReturnCall(const ast::Expr* init) const {
 // MethodSymbol) and the absence of an `isOperator` / `isImported` branch
 // (those concepts do not apply to a lambda binding).
 bool Emitter::isLambdaClosureReturnCall(const ast::Expr* init) const {
+    if (protoKill()) return false;  // #9543
     auto* call = dynamic_cast<const ast::CallExpr*>(init);
     if (!call || !call->callee) return false;
     // fix #8870 / #8893 (§27.5 / §28.9, v0.359): the IMMEDIATELY-INVOKED
@@ -45422,6 +45512,7 @@ bool Emitter::isLambdaClosureReturnCall(const ast::Expr* init) const {
 // mint (LlvmBackend_Async.cpp ~L2390): the awaited shape is a callee that
 // mints on return, by spec.
 bool Emitter::isAwaitedClosureReturnCall(const ast::Expr* init) const {
+    if (protoKill()) return false;  // #9543
     auto* un = dynamic_cast<const ast::UnaryExpr*>(init);
     if (!un || un->op != "await" || !un->operand) return false;
     // The awaited type — `Task<T>` unwrapped to `T` — must be a non-nullable
@@ -45490,6 +45581,7 @@ bool Emitter::isAwaitedClosureReturnCall(const ast::Expr* init) const {
 // parameter or an alias — which owns its own reference and discharges it at
 // its scope end — can NEVER match, and the chain cannot double-free it.
 bool Emitter::isChainClosureReturnCall(const ast::Expr* init) const {
+    if (protoKill()) return false;  // #9543
     auto* call = dynamic_cast<const ast::CallExpr*>(init);
     if (!call || !call->callee) return false;
     // The CHAIN shape: the callee is itself a CALL.
@@ -45729,6 +45821,46 @@ bool Emitter::isObjectFormalInspectOnlyArgPosition(const ast::CallExpr& call,
 }
 
 
+// §28.9 / §8.1 (v0.361): is a function value bound to the `Object` formal
+// `pi` of `callee` only BORROWED for the call? An `Object` formal is not a
+// counted slot (keepFnValueAtObjectSlot), so the caller's value keeps a
+// reference unless the callee's body provably holds none past the call: the
+// box's proof (isCalleeParamNonEscaping, #2952), or #8843's body walk -- the
+// formal is only tested / invoked, or stored into a dynamic function-value
+// field, whose store takes its own reference (#9061). #8843's walk reads the
+// formal by name, so it holds for a method of a generic class too (#8927);
+// the field-store arm keeps #8843's non-generic bound.
+bool Emitter::objectFormalBorrowsFnValue(const ast::Member* callee,
+                                         std::size_t pi) {
+    if (!callee) return false;
+    if (isCalleeParamNonEscaping(callee, pi)) return true;
+    auto* md = dynamic_cast<const ast::MethodDecl*>(callee);
+    if (!md || pi >= md->params.size()) return false;
+    for (std::string_view mod : md->modifiers)
+        if (mod == "async") return false;
+    if (md->bodyKind == ast::MethodBodyKind::Block && containsYield(md->stmts))
+        return false;
+    if (md->returnType) {
+        const sema::TypeRef* rt = ctx_.resolvedType(*md->returnType);
+        if (!rt || rt->kind != sema::TypeRef::Kind::Primitive) return false;
+    }
+    const ast::Param& p = md->params[pi];
+    if (!p.modifier.empty() || !p.type) return false;
+    const sema::TypeRef* ft = ctx_.resolvedType(*p.type);
+    if (!ft || ft->kind != sema::TypeRef::Kind::Primitive ||
+        ft->primitive != sema::PrimitiveType::Object)
+        return false;
+    if (calleeBodyUsesFormalOnlyByInvocationOrInspection(*md, p.name))
+        return true;
+    const sema::MethodSymbol* ms = currentCalleeSym_;
+    if (!ms || ms->decl != md || !md->genericParams.empty() ||
+        (ms->parent && !ms->parent->genericParams.empty()))
+        return false;
+    return calleeBodyUsesFormalOnlyByInvocationInspectionOrFnvalFieldStore(
+        ctx_, *md, p.name);
+}
+
+
 // #429 (closure RETURN category) / §28.9 / §28.3: see the declaration in
 // LlvmBackend_impl.hpp. A returned IDENTIFIER names a closure-typed LOCAL
 // that owns a +1 in its slot when EITHER its initializer is a +1 closure
@@ -45758,6 +45890,7 @@ bool Emitter::asyncReturnTransfersClosureLocal(
 }
 
 bool Emitter::returnedClosureLocalOwnsPlusOne(const ast::Expr* e) const {
+    if (protoKill()) return false;  // #9543
     if (currentFn_ != closureReleaseEligibleFn_) return false;
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
     if (!id) return false;
@@ -45896,6 +46029,7 @@ bool Emitter::returnedClosureLocalOwnsPlusOne(const ast::Expr* e) const {
 // slot's +1 over (returnedClosureLocalOwnsPlusOne); inside `??` the local
 // keeps its scope-end release, so its value is a borrow the mint must cover.
 bool Emitter::isCoalescedClosureTransfer(const ast::Expr* e) const {
+    if (protoKill()) return false;  // #9543
     auto* bin = dynamic_cast<const ast::BinaryExpr*>(e);
     if (!bin || bin->op != "??" || !bin->left || !bin->right) return false;
     auto transfers = [&](const ast::Expr* x) {
@@ -46251,7 +46385,7 @@ bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
     // reference no release gives back, and releasing there would drop the
     // SOURCE's reference. bz_closure_retain / bz_closure_release are
     // null-safe, so a `null` on either side is a no-op.
-    if (tt->nullable && !ownedNullableAliasTarget(target) &&
+    if (tt->nullable && !protoUniformFn() && !ownedNullableAliasTarget(target) &&
         !closureLocalSlotOwnsRef(target))
         return false;
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), slotAddr, "clol.old");
@@ -46316,7 +46450,17 @@ bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
     // without taking a reference (`fs.Add(b); b := g;`); the slot's
     // reference is then the one keeping it alive. See
     // closureReassignKeepsOld_.
-    if (!closureReassignKeepsOld_.count(static_cast<const void*>(&target)))
+    bool protoBorrowedParam = false;  // #9543: an un-retained param slot
+    if (protoUniformFn())
+        if (auto* psym = dynamic_cast<sema::ParameterSymbol*>(
+                ctx_.exprSymbol(target)))
+            // A captured parameter is written through its cell, and the
+            // cell holds +1 (protoAdoptFnCell seeds it).
+            protoBorrowedParam = !protoOwnedFnDecls_.count(psym) &&
+                                 !llvm::isa<llvm::LoadInst>(slotAddr);
+    if (protoUniformFn() ? !protoBorrowedParam
+                         : !closureReassignKeepsOld_.count(
+                               static_cast<const void*>(&target)))
         emitClosureRelease(oldVal);
     // fix #4422 (§27.5, v0.298): record the reassignment for
     // `emitClosureCall`'s call-site release. fix #8480 (§28.9, v0.357): the
@@ -46361,7 +46505,8 @@ bool Emitter::lowerCapturedClosureLocalReassign(const ast::Expr& target,
     if (!tt || tt->kind != sema::TypeRef::Kind::Function) return false;
     // nullable: a plain store, except for a local that owns its reference
     // from the bind (fix #9327, ownedNullableAliasTarget).
-    if (tt->nullable && !ownedNullableAliasTarget(target)) return false;
+    if (tt->nullable && !protoUniformFn() && !ownedNullableAliasTarget(target))
+        return false;  // #9543
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), cellAddr, "clccr.old");
     bool isProducer = isPlusOneClosureProducer(valueExpr) ||
                       isUserMethodClosureReturnCall(valueExpr);
@@ -53456,6 +53601,7 @@ const ast::Expr* Emitter::objFnScanKeptLocalArg(const ast::CallExpr& call) {
 void Emitter::collectClosureReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     collectSharedObjectAwaitReads(body);  // #9543 lane D
+    ProtoRaw protoRaw(this);  // #9543: analyses keep raw answers
     closureReleaseEligible_.clear();
     closureLocalCandidates_.clear();  // fix #3757 follow-up
     // fix #9333 (§28.11 / §28.9, v0.359): the slot facts the closure
@@ -53791,6 +53937,10 @@ void Emitter::collectClosureReleaseEligible(
         };
         for (auto& s : body) as.stmt(s.get());
     }
+    // Which locals a body reassigns is a fact of the AST, so the record is
+    // insert-only (fnLocalReleasedBeforeTheFlip reads it).
+    closureReassignedLocals_.insert(assignedLocals.begin(),
+                                    assignedLocals.end());
     // fix #9472 (§19.2 / §28.3 / §28.9, v0.360): the ARM of a `case`
     // expression that carries a VALUE is either a borrowed read (a local /
     // parameter / field read) or an ABSORBING arm — a `null` literal or a
@@ -56695,6 +56845,9 @@ const sema::TypeRef* Emitter::valueLikeChoiceLocalMintsClosurePayload(
             continue;  // not released by the walk (emitValueLikeChoice...)
         const ast::Expr* arg = call->args[i].value.get();
         auto* lam = dynamic_cast<const ast::LambdaExpr*>(arg);
+        // The payload slot takes the literal's +1 (§28.9, v0.361), so the
+        // question here is only "is this a literal", asked raw.
+        ProtoRaw raw(this);
         if (!lam || !isPlusOneClosureProducer(arg)) return nullptr;
         // #9543 lane E (§28.9 / §28.3, v0.361): a CAPTURING lambda literal is
         // admitted too, as the record twin (#8964) admits one in a record
@@ -58754,6 +58907,7 @@ void Emitter::collectParamChoiceForeignStoreRetainArgs(
 
 void Emitter::collectRecordCallResultReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    ProtoRaw protoRaw(this);  // #9543: analyses keep raw answers
     recordCallResultReleaseEligible_.clear();
     recordDeclareThenAssignSite_.clear();
     classCallResultWithRecordFieldEligible_.clear();
@@ -67151,13 +67305,19 @@ void Emitter::collectBoxCaptureLocals(
     // nested lambda's own `return` escapes THAT lambda's frame, not this
     // function's, so attributing it to the enclosing function would be a
     // different (and wrong) claim.
+    // #9543 (§28.9, v0.361): the local EVERY `return` of this body names
+    // (`fnLocalAlwaysReturned`).
+    int returns = 0;
+    const void* soleReturned = nullptr;
     std::function<void(const ast::Stmt*)> scanReturn = [&](const ast::Stmt* s) {
         if (!s) return;
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            const void* named = nullptr;
             if (auto* id =
                     dynamic_cast<const ast::IdentifierExpr*>(r->value.get())) {
                 if (sema::Symbol* sym = ctx_.exprSymbol(*id)) {
                     if (auto* loc = dynamic_cast<sema::LocalSymbol*>(sym)) {
+                        named = static_cast<const void*>(loc->decl);
                         if (loc->decl)
                             returnedCaptureVars_.insert(
                                 static_cast<const void*>(loc->decl));
@@ -67167,6 +67327,8 @@ void Emitter::collectBoxCaptureLocals(
                     }
                 }
             }
+            if (returns++ == 0) soleReturned = named;
+            else if (named != soleReturned) soleReturned = nullptr;
             return;
         }
         if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
@@ -67190,6 +67352,7 @@ void Emitter::collectBoxCaptureLocals(
         }
     };
     for (auto& s : body) scanReturn(s.get());
+    if (soleReturned) fnLocalsAlwaysReturned_.insert(soleReturned);
 }
 
 
@@ -67318,6 +67481,7 @@ Emitter::collectTransparentForwardTargets(
 // the cell would UAF the outer scope's later access).
 void Emitter::collectDefinitelyEscapingLambdas(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    ProtoRaw protoRaw(this);  // #9543: analyses keep raw answers
     definitelyEscapingLambdas_.clear();
     // fix #3804 (§27.5 / §15.3 / §28.9, v0.294): resolves `return outer();`
     // (a CALL to a transparently-forwarding local used directly as the
@@ -68205,6 +68369,7 @@ bool Emitter::fieldMayBeStoredAgain9855(
 void Emitter::collectCellFreeEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         const ast::LambdaExpr* ownLambda) {
+    ProtoRaw protoRaw(this);  // #9543: analyses keep raw answers
     cellFreeEligible_.clear();
     unwindUnsafeCellFree_.clear();  // fix #2334
     sharedCellEnvdtorFreeOwner_.clear();  // fix #3426
@@ -72570,11 +72735,18 @@ bool Emitter::isDynFnvalMintCall(const ast::Expr* e) {
 // method's OWN body mints: a `return` in a lambda lowered inside it belongs
 // to the lambda.
 void Emitter::mintDynFnvalReturnRef(llvm::Value* v, const ast::Expr* value) {
-    if (fnvalMintMethods_.empty() || !v || !value || !currentMethod_) return;
-    if (!v->getType()->isPointerTy()) return;
-    if (!fnvalMintMethods_.count(currentMethod_)) return;
-    auto it = methodFns_.find(currentMethod_);
-    if (it == methodFns_.end() || it->second != currentFn_) return;
+    if (!v || !value || !v->getType()->isPointerTy()) return;
+    auto it = currentMethod_ ? methodFns_.find(currentMethod_)
+                             : methodFns_.end();
+    if (it == methodFns_.end() || it->second != currentFn_ ||
+        !fnvalMintMethods_.count(currentMethod_)) {
+        // §28.9 (v0.361): any other method's `Object` return is a named
+        // `Object` slot (see keepFnValueAtObjectSlot).
+        if (currentReturnTypeNode_)
+            keepFnValueAtObjectReturn(
+                v, ctx_.resolvedType(*currentReturnTypeNode_), value);
+        return;
+    }
     if (dynamic_cast<const ast::NullLiteralExpr*>(value)) return;
     if (isDynFnvalMintCall(value)) return;  // its reference transfers
     // #9543 lane C (§28.9, v0.361): a lambda literal boxed at the `Object`
@@ -72599,35 +72771,36 @@ void Emitter::mintDynFnvalReturnRef(llvm::Value* v, const ast::Expr* value) {
 // value is retained (a lambda literal is left to the closure-local release
 // the escape walk already arms for it). The pin slot is separate from `o`'s, so a rebinding does not
 // change what it releases. Any other use leaves the base behaviour.
-void Emitter::armObjectFnvalLocalPin(const ast::LocalDecl* ld,
+bool Emitter::armObjectFnvalLocalPin(const ast::LocalDecl* ld,
                                      const ast::Type* declTypeNode,
                                      const ast::Expr* init, llvm::Value* v) {
-    if (!ld || !init || !v || !v->getType()->isPointerTy()) return;
-    if (ld->isUsing || ld->isBindAtomClause || !declTypeNode) return;
+    if (!ld || !init || !v || !v->getType()->isPointerTy()) return false;
+    if (ld->isUsing || ld->isBindAtomClause || !declTypeNode) return false;
     const sema::TypeRef* declType = ctx_.resolvedType(*declTypeNode);
     if (!declType || declType->kind != sema::TypeRef::Kind::Primitive ||
         declType->primitive != sema::PrimitiveType::Object)
-        return;
+        return false;
     const sema::TypeRef* it = ctx_.exprType(*init);
-    if (!it || it->kind != sema::TypeRef::Kind::Function) return;
+    if (!it || it->kind != sema::TypeRef::Kind::Function) return false;
     if (!currentFn_ || disposeStack_.empty() || smStateStruct_ ||
         emittingDisposerBody_ || !currentMethod_)
-        return;
+        return false;
     auto mf = methodFns_.find(currentMethod_);
-    if (mf == methodFns_.end() || mf->second != currentFn_) return;
+    if (mf == methodFns_.end() || mf->second != currentFn_) return false;
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
-    if (!bb || terminatorOrNull(bb)) return;
+    if (!bb || terminatorOrNull(bb)) return false;
     // A lambda literal's formation +1 is the closure-local discipline's
     // (the escape walk arms the local's own scope-end release when it does
     // not escape): adopting it here as well would release it twice.
-    if (dynamic_cast<const ast::LambdaExpr*>(init)) return;
-    if (!dynFnvalMintPinSafe(ld)) return;
+    if (dynamic_cast<const ast::LambdaExpr*>(init)) return false;
+    if (!dynFnvalMintPinSafe(ld)) return false;
     emitObjectSlotFnvalOp(v, /*retain=*/true);
     llvm::AllocaInst* pin = entryAllocaNullPtr();
     builder_.CreateStore(v, pin);
     Disposal d{pin, nullptr};
     d.objectFnvalRelease = true;
     disposeStack_.back().push_back(d);
+    return true;
 }
 
 

@@ -1459,11 +1459,19 @@ void Emitter::emitDictRetainFnValues(llvm::Value* dict, bool strKey) {
 // confirmed.
 void Emitter::emitDictFnValueTake(llvm::Value* v, const ast::Expr* arg) {
     if (!v || !v->getType()->isPointerTy()) return;
-    if (isClosureSlotProducer(arg)) return;
+    if (protoStealTemp(v)) return;
     builder_.CreateCall(
         declareC("bz_dict_fnval_take", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
         {v});
     confirmFnSlotReadTaken(v);
+    // A bare local releases its own reference at its scope end, so the
+    // slot's is re-counted as one the value always had: the give-back rule
+    // then withholds it while a lent copy may rely on it.
+    if (isOwnedFnLocalRead(arg))
+        builder_.CreateCall(
+            declareC("bz_dict_fnval_relieved", llvm::Type::getVoidTy(llvm_),
+                     {ptrTy()}),
+            {v});
 }
 
 // A fresh +1 producer's reference that the store did not put in a slot after
@@ -5917,6 +5925,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // lambda literal. It is the eager path's copy of the shared question,
         // and the copy is what drifted.)
         auto argIsInlineLambda = [&](size_t i) -> bool {
+            if (protoUniformFn()) return false;  // #9543: a K8.1 temp
             if (i >= call.args.size() || !call.args[i].value) return false;
             const ast::Expr* a = call.args[i].value.get();
             if (dynamic_cast<const ast::LambdaExpr*>(a)) return true;
@@ -12266,6 +12275,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (recvTy &&
                 isFunctionElementSlotPaired(recvTy, arrElemRef))
                 emitFunctionElementSlotRetain(v, call.args[0].value.get());
+            else if (!isSeqFnValueSlotPaired(recvTy) &&
+                     !isSeqObjFnSlotPaired(recvTy))
+                // A slot of a kind no sink pairs keeps a reference it never
+                // gives back (a leak, never a release).
+                protoSlotAdopt(v, call.args[0].value.get());
             // Store elem to stack alloca, pass pointer to runtime
             llvm::AllocaInst* slot = entryAlloca(v->getType());
             builder_.CreateStore(v, slot);
@@ -15235,9 +15249,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             bool dtRelCl = false;
             {
                 const ast::Expr* dtArg = call.args[0].value.get();
-                dtRelCl = dynamic_cast<const ast::LambdaExpr*>(dtArg) != nullptr ||
+                dtRelCl = !protoUniformFn() &&  // #9543
+                          (dynamic_cast<const ast::LambdaExpr*>(dtArg) != nullptr ||
                           isPrimIntrinsicMethodRef(dtArg) ||
-                          isPlusOneClosureProducer(dtArg);
+                          isPlusOneClosureProducer(dtArg));
             }
             // ---- the snapshot (the no-argument tier's own snapshot) ----
             auto* dtFreeFn =
@@ -16822,7 +16837,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // the cell + its env; captures are borrows, never freed — §28.9). On
             // the HIT path the closure was never called, but it was still
             // allocated and must be reclaimed. Null-safe.
-            if (factoryIsInlineLambda) emitClosureRelease(closure);
+            if (factoryIsInlineLambda && !protoUniformFn())  // #9543
+                emitClosureRelease(closure);
             // fix #3703 / §28.9: strKd/strKl (computed once above) alias `k`'s
             // own buffer and are read on the hit path AND, again, the miss
             // path (probe + insert + re-read) — only now, after the join, is
@@ -18570,6 +18586,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         auto* fn = declareC("bz_task_scope_spawn",
                             llvm::Type::getVoidTy(llvm_),
                             {ptrTy(), ptrTy(), ptrTy()});
+                        if (protoUniformFn())  // #9543: the scope owns +1
+                            emitClosureRetain(closure);
                         builder_.CreateCall(fn, {sc, closure, ioeVt});
                         emitPendingCheck();  // Spawn-after-close IOE (§6.10)
                         return nullptr;  // unit
@@ -22874,6 +22892,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         if (m == "FromResult" && !call.args.empty() && call.args[0].value) {
             llvm::Value* val = lowerExpr(*call.args[0].value);
             if (!val) return nullptr;
+            protoRecordAdopt(val, call.args[0].value.get());  // #9543: the task keeps the +1
             llvm::Type* valTy = val->getType();
             // Store the value to a stack slot so we can pass a pointer.
             llvm::AllocaInst* slot = builder_.CreateAlloca(valTy, nullptr,

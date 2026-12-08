@@ -2374,6 +2374,11 @@ extern "C" void bz_dict_objfn_adopt_key(void* dp, void* v) {
 // end (`seq_fnval_relieved`): a stamped side re-counts the store's extra
 // reference as one the value always had; an unstamped side took nothing, so
 // the slot takes one here that it never gives back (a leak, never a release).
+// The dictionary VALUE slot's twin (`Dictionary<K, F>`): the store of a
+// closure local that releases its own reference at its scope end.
+extern "C" void bz_dict_fnval_relieved(void* v) {
+    if (v) seq_fnval_relieved(true, v);
+}
 extern "C" void bz_dict_objfn_relieved_val(void* dp, void* v) {
     auto* d = (bz_dict_t*)dp;
     if (!d || !v || !bz_obj_is_fnval(v)) return;
@@ -4949,6 +4954,25 @@ static void bz_lazy_coown_pooled_strings(void* arr, const bz_lazy_t* e,
 // bz_lazy_dispose). Returns the enumerator for inline threading. Null-safe.
 extern "C" void* bz_lazy_own_closure2(void* lazy) {
     if (lazy) ((bz_lazy_t*)lazy)->own_closure2 = 1;
+    return lazy;
+}
+
+// #9543 (§28.9, v0.361): every enumerator that stores an
+// operator closure holds its own +1 (uniform +1 slots, #9543).
+extern "C" void* bz_lazy_own_closure_retain(void* lazy) {
+    auto* e = (bz_lazy_t*)lazy;
+    if (e && !e->own_closure && e->closure) {
+        bz_closure_retain(e->closure);
+        e->own_closure = 1;
+    }
+    return lazy;
+}
+extern "C" void* bz_lazy_own_closure2_retain(void* lazy) {
+    auto* e = (bz_lazy_t*)lazy;
+    if (e && !e->own_closure2 && e->closure2) {
+        bz_closure_retain(e->closure2);
+        e->own_closure2 = 1;
+    }
     return lazy;
 }
 

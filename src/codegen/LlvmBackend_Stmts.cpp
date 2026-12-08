@@ -465,6 +465,7 @@ bool Emitter::drainReceiverSourceDiesAtScopeEnd(const ast::Expr* recv) const {
 
 
 bool Emitter::lowerStmt(const ast::Stmt& s) {
+    ProtoStmtGuard protoStmtGuard(this);  // #9543: K8.1 temps
     noteFnAtObjectStmt(s);   // #5978: see `fnAtObject_`
     // fix #9851 (§28.3.11 *The full expression boundary*, §21.1, v0.360): a
     // declaration's or an assignment's full expression ends AFTER its store,
@@ -1213,6 +1214,13 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // (e.g. a `byte`/`uint` element assign into a `long?`
                     // slot) widens via ZExt, not the default SExt — mirrors
                     // issue #421/#410 at every other widen-then-wrap site.
+                    // §28.9 (v0.361): an inline `[N]F` element is a slot
+                    // nothing releases; it keeps the reference it is given
+                    // (a bounded leak, never a dangling element).
+                    if (protoUniformFn() && rhsOnce->getType()->isPointerTy() &&
+                        isFnValuedExpr(*as->target) &&
+                        isFnValuedExpr(*as->value))
+                        protoRecordAdopt(rhsOnce, as->value.get());
                     builder_.CreateStore(
                         coerceToNullableSlot(
                             elemTy2, rhsOnce,
@@ -2252,6 +2260,20 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     invRecv4646 ? instrumentedAutoPropertyStoreClass(*as->target)
                                 : nullptr;
                 if (invCls4732) emitInvariantCheck(invRecv4646, invCls4732);
+                // §28.9 (v0.361), §7.7: a function-typed slot holds +1 and
+                // `??=` stores only into a null one, so the store steals the
+                // statement temp or takes a reference. (A plain parameter is
+                // a borrow, not a slot of this frame.)
+                bool fnSlotTakes =
+                    protoUniformFn() && rhs->getType()->isPointerTy() &&
+                    isFnValuedExpr(*as->target);
+                if (fnSlotTakes)
+                    if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(
+                            ctx_.exprSymbol(*as->target)))
+                        fnSlotTakes =
+                            ps->modifier == "ref" || ps->modifier == "out";
+                if (fnSlotTakes)
+                    takeFnValue(rhs);
                 // #429 / §4.6 / §28.9: `field ??= e` stores into a (currently
                 // null) CLASS string field/auto-property only when null, so
                 // there is no old value to release — but the field still takes
@@ -2259,7 +2281,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // released on the owner's disposal. Restricted to class string
                 // field lvalues. The slot is null here, so a plain store is
                 // correct after the retain.
-                if (isStringFieldLvalue(*as->target) &&
+                else if (isStringFieldLvalue(*as->target) &&
                     rhs->getType()->isPointerTy() &&
                     !isPlusOneStringProducer(as->value.get()))
                     emitStringRetain(rhs);
@@ -2621,7 +2643,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // #4174 follow-up, review NEEDS-FIX) gives it its own
                 // independent +1 at bind before this release can ever run
                 // against it — see that function's comment.
-                if (!handled && currentFn_ == closureReleaseEligibleFn_)
+                if (!handled && protoUniformFn())  // #9543
+                    handled = protoRefParamFnStore(*as->target, addr, rhs);
+                if (!handled && (protoUniformFn() ||  // #9543
+                                 currentFn_ == closureReleaseEligibleFn_))
                     handled = lowerClosureLocalReassign(*as->target, addr,
                                                         elemTy, rhs,
                                                         as->value.get());
@@ -3213,7 +3238,19 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     if (elemTy)
                         rhs = coerceInitializerToSlot(
                             rhs, elemTy, isUnsignedTargetExpr(*as->value));
+                    // #9543: a function-typed static field is a +1
+                    // slot: adopt the new value, drop the old one after the store.
+                    llvm::Value* protoStaticOld = nullptr;
+                    if (protoUniformFn() && as->op == ":=" &&
+                        rhs->getType()->isPointerTy() &&
+                        staticFieldGlobal(*as->target) &&
+                        protoFnType(ctx_.exprType(*as->target))) {
+                        protoStaticOld = builder_.CreateLoad(ptrTy(), addr,
+                                                             "proto.sf.old");
+                        protoSlotAdopt(rhs, as->value.get());
+                    }
                     llvm::StoreInst* si = builder_.CreateStore(rhs, addr);
+                    if (protoStaticOld) emitClosureRelease(protoStaticOld);
                     // fix #6566 (§28.11 *The element slot policy*, v0.357):
                     // `t := rows[i]` re-binds a local that holds its own
                     // reference on the strings of the element it copied out
@@ -4316,6 +4353,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // before the disposals below free the array (see
             // retainCoOwnedArrayCopyOutForReturn).
             if (v) retainCoOwnedArrayCopyOutForReturn(rs->value.get(), v);
+            // #9543: a returned statement temp hands its +1 to the
+            // caller (the return slot holds +1); no return arm retains it.
+            if (protoUniformFn() && v && protoTempVals_.count(v)) {
+                protoStealTemp(v);
+                armedClosureLocalReturnMinted = true;
+            }
             // fix-forward #8479 (§28.9 / §27.5, v0.357): `return f;` (or
             // `return f!;`; postfix `!` neither moves nor copies, §17.8) of a
             // closure local whose scope-end release STAYS ARMED across the
@@ -4344,6 +4387,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // minting again. `bz_closure_retain` is null-safe (a nullable
             // local that holds null).
             if (v && v->getType()->isPointerTy() && !diverged_ &&
+                !protoUniformFn() &&  // #9543: the return arms retain
                 currentFn_ == closureReleaseEligibleFn_ &&
                 !terminatorOrNull(builder_.GetInsertBlock())) {
                 const ast::Expr* core = rs->value.get();
@@ -5072,9 +5116,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         rs->value.get()))
                     if (un->op == "await")
                         arrivesFromCallee = true;
+                if (protoUniformFn()) arrivesFromCallee = false;  // #9543
                 if (bodySemaTy &&
                     bodySemaTy->kind == sema::TypeRef::Kind::Function &&
-                    !bodySemaTy->nullable &&
+                    (!bodySemaTy->nullable || protoUniformFn()) &&
                     !arrivesFromCallee &&
                     !isPlusOneClosureProducer(rs->value.get()) &&
                     !isUserMethodClosureReturnCall(rs->value.get()) &&
@@ -5996,8 +6041,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     if (lit != locals_.end()) retSlot = lit->second;
                     retKeepsClosureRelease =
                         loc->decl &&
-                        closureEscapingScopeEndRelease_.count(
-                            static_cast<const void*>(loc->decl)) != 0;
+                        (closureEscapingScopeEndRelease_.count(
+                             static_cast<const void*>(loc->decl)) != 0 ||
+                         (protoUniformFn() &&  // #9543: the return retained
+                          protoOwnedFnDecls_.count(
+                              static_cast<const void*>(loc->decl)) != 0));
                     // fix #9693 (§22.3 / §28.9, v0.360): an `out var`
                     // recipient whose scope-end release is armed although
                     // the body returns it (`Borrow(out var f, src); return
@@ -8396,6 +8444,27 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             }
                             continue;
                         }
+                        // §28.9 / §29.7 (v0.361): the frame's reference on
+                        // a function local's capture cell is a counted cell
+                        // reference like the `cellRelease` above, and Dispose
+                        // drops it the same way. (A cell whose capture site
+                        // has not run yet is null there: the value still in
+                        // the local's slot is not given back on that path.)
+                        if (d.closureRelease && protoUniformFn()) {
+                            auto* alloca =
+                                llvm::dyn_cast_or_null<llvm::AllocaInst>(d.slot);
+                            if (alloca && protoFnCellSlots_.count(alloca)) {
+                                auto fit = smAllocaToField_.find(alloca);
+                                if (fit != smAllocaToField_.end()) {
+                                    IterCleanup act;
+                                    act.kind = IterCleanup::Kind::CellRelease;
+                                    act.disposal = d;
+                                    act.frameField = fit->second;
+                                    actions.push_back(act);
+                                }
+                                continue;
+                            }
+                        }
                         if (d.closureRelease || d.boxedCellFree ||
                             d.boxedCellFreeDeferred || d.inlineOwnedArrayCell ||
                             d.capturedCellContentRelease ||
@@ -10533,6 +10602,10 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
     // the end of each iteration's body.
     llvm::AllocaInst* forVarFreshCell = nullptr;
     bool forVarRefcountCell = false;
+    // §27.5 / §28.9 (v0.361): a captured function-typed loop variable's
+    // per-iteration cell holds +1 and is counted by every environment; the
+    // frame's reference dies with the iteration (protoAdoptFnCell).
+    bool forVarFnCell = false;
     // fix #6953 (§27.5 / §21.4 / §29.3, v0.359): this pre-boxing used to be
     // gated on `!smStateStruct_`, so in an iterator (or async) state-machine
     // body the for-var was boxed lazily by lowerLambda instead — a fresh cell
@@ -10557,6 +10630,16 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
             llvm::AllocaInst* slot = it->second;
             if (slot && !cellVars_.count(slot) && forVarCapturedInBody(fs)) {
                 llvm::AllocaInst* nb = nullptr;
+                // §27.5 / §28.9 (v0.361): the loop variable borrows its
+                // element, so each pass's cell takes its own reference.
+                const bool fnVar =
+                    protoUniformFn() &&
+                    protoFnType(fs.varType
+                                    ? ctx_.resolvedType(*fs.varType)
+                                    : substituteTypeRefLocal(
+                                          sema::forInElementType(ctx_, &fs),
+                                          genericSubstSemaTy_));
+                if (fnVar) cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
                 boxLocalSlot(slot, nb, /*forLoopVar=*/true);
                 locals_[&fs] = nb;
                 // fix #6953 (§27.5 / §30.1 / §30.7, v0.359): in an async
@@ -10602,7 +10685,9 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                 // closure has been released. An ESCAPING capture is NOT in
                 // cellFreeEligible_, so its cell is never freed here (it outlives
                 // the loop — keeps leaking, the safe direction).
-                if (currentFn_ == cellFreeEligibleFn_ &&
+                if (fnVar && nb != slot)
+                    forVarFnCell = true;
+                else if (currentFn_ == cellFreeEligibleFn_ &&
                     cellFreeEligible_.count(static_cast<const void*>(&fs)))
                     forVarFreshCell = nb;
                 // fix #7611 (§27.5 / §28.9, v0.359): an ESCAPING capture of
@@ -10781,7 +10866,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
         terminated = lowerScopedBlock(fs.body);
         if (!terminated) emitDisposals(disposeStack_.back());
         disposeStack_.pop_back();
-    } else if (forVarRefcountCell) {
+    } else if (forVarRefcountCell || forVarFnCell) {
         // fix #7611: the scope a `break`, `continue`, `return` or throw out of
         // the body also unwinds (it sits above the loopStack_ depth the caller
         // recorded), so the frame's release runs on every exit, once per

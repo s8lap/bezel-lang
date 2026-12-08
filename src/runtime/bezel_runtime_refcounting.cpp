@@ -1482,3 +1482,23 @@ extern "C" void bz_cell_release_string(void* cell) {
     bz_string_release(*static_cast<void**>(cell));
     free(cell);
 }
+
+// #9543 (§28.9, v0.361): a function-typed
+// capture cell OWNS its content's +1 (uniform +1 slots, #9543); the last
+// holder to let go of the cell also lets go of the content.
+extern "C" void bz_cell_release_closure(void* cell) {
+    if (!cell) return;
+    {
+        std::lock_guard<std::mutex> lk(g_cell_rc_mtx);
+        auto it = g_cell_rc.find(cell);
+        if (it != g_cell_rc.end()) {
+            if (it->second == BZ_CELL_TOMBSTONE)
+                bz_refcount_overrelease_fail("capture cell");
+            if (--it->second > 0) return;
+            bz_cell_tombstone_record(cell);
+        }
+    }
+    void* content = *(void**)cell;
+    free(cell);
+    bz_closure_release(content);
+}

@@ -4700,14 +4700,24 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         // and null the slot (the entry-block slot is reused by the next
         // iteration's store, which releases what it displaces). Not across a
         // suspend point: there the slot is per-activation (a leak at worst).
+        // §28.9 (v0.361): a function-typed recipient is a local like any
+        // other: its slot owns the reference the callee's store adopted.
+        const bool fnRecipient =
+            protoUniformFn() && loc && protoFnType(loc->declType);
         if (ms && !smStateStruct_ && !disposeStack_.empty() &&
-            currentFn_ == closureReleaseEligibleFn_ &&
-            closureOutVarReleaseEligible_.count(
-                static_cast<const void*>(id))) {
+            (fnRecipient ||
+             (currentFn_ == closureReleaseEligibleFn_ &&
+              closureOutVarReleaseEligible_.count(
+                  static_cast<const void*>(id))))) {
             Disposal d{slot, nullptr};
             d.closureRelease = true;
             d.nullSlotAfterRelease = true;
             outVarDisposeScope().push_back(d);
+            if (fnRecipient && loc->decl)
+                protoOwnedFnDecls_.insert(static_cast<const void*>(loc->decl));
+        } else if (fnRecipient && ms && smStateStruct_ && loc->decl) {
+            fnRecipientsWithoutOwner_.insert(
+                static_cast<const void*>(loc->decl));
         }
         // fix #3842 (§22.4, v0.289 L2; §28.3, §28.11): `out owned var x` is
         // RETIRED, and `out var x` is now the sole inline owned form — it
@@ -8164,6 +8174,7 @@ std::optional<llvm::Value*> Emitter::tryLowerEventCall(const ast::CallExpr& call
         // consume is a harmless no-op.
         if (dynamic_cast<const ast::LambdaExpr*>(call.args[0].value.get()))
             consumeLastLambdaCapturedCells();
+        if (protoUniformFn()) emitClosureRetain(closure);  // #9543
         auto* subFn =
             declareC("bz_event_subscribe", ptrTy(), {ptrTy(), ptrTy()});
         return std::optional<llvm::Value*>(
@@ -12532,8 +12543,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // fix #5978 (§8.1, v0.338): a function value placed
                         // in an `Object` payload takes the object view.
                         const ast::Param& pf = cc->caseDecl->payload[fi];
+                        llvm::Value* raw = lowerExpr(*a->value);
+                        protoRecordAdopt(raw, a->value.get());
                         payloadFields.push_back(fnValForObjectTarget(
-                            lowerExpr(*a->value),
+                            raw,
                             pf.type ? ctx_.resolvedType(*pf.type) : nullptr,
                             a->value.get()));
                         // fix #6170 (§28.9 / §35.3 / §35.4, v0.338): a BORROW
@@ -13344,6 +13357,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     resolveTypeParamRef(rt->funcParams[pi].type);
                 llvm::Value* savedBoxMint = lastBoxMint_;
                 lastBoxMint_ = nullptr;
+                keepFnValueAtObjectSlot(v, boxFormal, a.value.get());
                 v = boxForTarget(v, boxFormal, a.value.get());
                 lastBoxMint_ = savedBoxMint;
                 if (!v) return nullptr;
@@ -13986,7 +14000,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     closureEscapingScopeEndRelease_.count(key) != 0;
                 bool isFirstCall =
                     closureLocalCallCounts_[key]++ == 0;
-                if (!isCapturedCell && isReassigned && !scopeEndArmed &&
+                if (!protoUniformFn() &&  // #9543: every fn local is scope-armed
+                    !isCapturedCell && isReassigned && !scopeEndArmed &&
                     isFirstCall) {
                     emitClosureRelease(closurePtr);
                 }
@@ -18814,6 +18829,12 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (ma->target)
                     recvSemaTy = ctx_.exprType(*ma->target);
             }
+            // §28.9 (v0.361): the body's `this: Object` is a named `Object`
+            // slot for a function-valued receiver.
+            if (targetIsObject && recvSemaTy && recv)
+                if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                        call.callee.get()))
+                    keepFnValueAtObjectSlot(recv, extTgt, ma->target.get());
             if (targetIsObject && recvSemaTy && isBoxableValueType(recvSemaTy) &&
                 !recv->getType()->isPointerTy()) {
                 // §8.6 / §28.9: boxing is a +1 producer; boxValue returns the
@@ -21804,6 +21825,7 @@ bool Emitter::isTypeParamReturnCall(const ast::CallExpr& inner) const {
 Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
     sema::MethodSymbol* ms, const std::vector<llvm::Value*>& args,
     const std::vector<const ast::Expr*>& argExprs, const ast::CallExpr& call) {
+    ProtoRaw protoRaw(this);  // #9543: classify raw; releases are skipped
     CallClosureArgRelease rel;
     // #1864 / §27.5 / §29.2 / §28.9: an inline-closure PRODUCER (a lambda or
     // method reference — isPlusOneClosureProducer) passed DIRECTLY as an
@@ -22731,6 +22753,15 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
     // double-releases. See Emitter::closureArgUnwindCleanup for the
     // exactly-once argument.
     rel.savedUnwindTarget = unwindTarget_;
+    if (protoUniformFn()) {  // #9543: the temp's own unwind entry
+        if (!rel.callBounded.empty()) {
+            std::vector<Disposal> cellFrees;
+            consumeLastLambdaCapturedCells(&cellFrees);
+            if (!cellFrees.empty())
+                unwindTarget_ = captureCellUnwindCleanup(cellFrees);
+        }
+        return rel;
+    }
     if (!rel.syncIter.empty() || !rel.callBounded.empty() ||
         !rel.callBoundedAsync.empty() || !rel.scoped.empty()) {
         std::vector<llvm::Value*> allClosureArgs;
@@ -22956,7 +22987,9 @@ llvm::Value* Emitter::retainForwardedScopedHandler(const ast::Expr* handlerExpr,
     // selected value just as for a bare formal. A conditional with any other
     // arm (a fresh producer) is left as it was: one retain for the selected
     // value would over-count that arm's transferred +1.
-    if (!forwardedScopedFormalRead(handlerExpr)) return closure;
+    // #9543: every storing sink takes its own +1 (uniform slots)
+    if (!protoUniformFn() && !forwardedScopedFormalRead(handlerExpr))
+        return closure;
     emitClosureRetain(closure);  // null-safe; atomic rc inc
     return closure;
 }
@@ -23047,6 +23080,10 @@ bool Emitter::isAsyncCallBoundedArgPosition(std::size_t idx) {
 // producer's evaluation and here, so it runs exactly once per evaluation of
 // the call and is mutually exclusive with the unwind cleanup there.
 void Emitter::releaseCallClosureArgs(const CallClosureArgRelease& rel) {
+    if (protoUniformFn()) {  // #9543: the K8.1 temp releases the closure
+        if (!rel.callBounded.empty()) consumeLastLambdaCapturedCells();
+        return;
+    }
     for (llvm::Value* cl : rel.syncIter) emitClosureRelease(cl);
     // fix #1073 release site (1/2) — the NORMAL-return edge. Straight-line
     // code in the pending check's `cont` block, with no branch between the
@@ -31263,6 +31300,7 @@ llvm::Value* Emitter::emitInlineGenericMethod(
             result = coerceReturnToNullableValue(
                 result, declRet, isUnsignedTargetExpr(*ci.exprBody),
                 srcNullableRef, ci.exprBody);
+            keepFnValueAtObjectReturn(result, declRet, ci.exprBody);
             result = boxForTarget(result, declRet, ci.exprBody);
             // #1916: ownLazyPipeline=true — this is a RETURN position (the caller
             // owns the inlined result), so a lazy pipeline returned as
@@ -31288,8 +31326,11 @@ llvm::Value* Emitter::emitInlineGenericMethod(
             // call through `isUserMethodClosureReturnCall` exactly as it does
             // for the block twin, released the field's only reference. Same
             // predicate and transfer exclusions as emitMethodBody's arrow arm.
+            // §28.9 (v0.361): a body value that is already a statement
+            // temp of the calling statement is the call's own +1 result.
             if (declRet && declRet->kind == sema::TypeRef::Kind::Function &&
                 result->getType()->isPointerTy() &&
+                !(protoUniformFn() && protoTempVals_.count(result)) &&
                 !isPlusOneClosureProducer(ci.exprBody) &&
                 !isUserMethodClosureReturnCall(ci.exprBody) &&
                 !isLambdaClosureReturnCall(ci.exprBody) &&

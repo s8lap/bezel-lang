@@ -6277,7 +6277,10 @@ private:
         llvm::BasicBlock& entry = currentFn_->getEntryBlock();
         llvm::IRBuilder<> tmp(&entry, entry.begin());
         auto* a = tmp.CreateAlloca(ptrTy());
-        if (!smStateStruct_) {
+        // A sync iterator's Dispose body publishes the state struct with no
+        // frame self (emitDisposeBody): its allocas are plain stack slots,
+        // never frame-spilled, so they take the entry-block init (§29.7).
+        if (!smStateStruct_ || !smSelf_) {
             tmp.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), a);
         }
         return a;
@@ -7388,9 +7391,14 @@ private:
     // Null-preserving, and idempotent on a value already converted — several
     // positions run `boxForTarget` twice over one argument.
     llvm::Value* fnValToObjectView(llvm::Value* cell) {
-        return builder_.CreateCall(
+        llvm::Value* view = builder_.CreateCall(
             declareC("bz_fnval_as_object", ptrTy(), {ptrTy()}), {cell},
             "fnval.obj");
+        // The view of a statement temp's value is the same reference: a slot
+        // that takes the view takes the temp's reference (`takeFnValue`).
+        auto it = protoTempVals_.find(cell);
+        if (it != protoTempVals_.end()) protoTempVals_[view] = it->second;
+        return view;
     }
     // The function-source half of `boxForTarget`, for the placements that do
     // not route through it (a positional record field, a choice payload): a
@@ -7422,7 +7430,16 @@ private:
     // monomorphization at apply time, so one generic body's node is converted
     // under `T = Object` and left alone under any other `T`.
     std::unordered_map<const ast::Expr*, const sema::TypeRef*> fnAtObject_;
-    void noteFnAtObject(const ast::Expr* e, const sema::TypeRef* target) {
+    // The positions among them that are an `Object` slot the program names
+    // (see `keepFnValueAtObjectSlot`).
+    std::unordered_set<const ast::Expr*> fnAtObjectKeep_;
+    // The positions among them a built-in collection COMPARES its occupants
+    // against (see `keepFnValueAtObjectScan`).
+    std::unordered_set<const ast::Expr*> fnAtObjectScan_;
+    void noteFnAtObject(const ast::Expr* e, const sema::TypeRef* target,
+                        bool namedSlot = false, bool scanned = false) {
+        if (e && target && namedSlot) fnAtObjectKeep_.insert(e);
+        if (e && target && scanned) fnAtObjectScan_.insert(e);
         if (e && target) fnAtObject_[e] = target;
     }
     bool resolvesToObject(const sema::TypeRef* t) {
@@ -7451,6 +7468,60 @@ private:
                 return rightKeeps && isFnValuedExpr(*bin->left);
             }
         return true;
+    }
+    // The function-valued operand an explicit `x as Object` views (§8.1),
+    // else `e` itself: the explicit conversion is the implicit one, spelled.
+    const ast::Expr* fnObjectViewSource(const ast::Expr* e) {
+        while (auto* te = dynamic_cast<const ast::TypeTestExpr*>(e)) {
+            if (te->op != "as" || !te->operand || !te->testType ||
+                !resolvesToObject(ctx_.resolvedType(*te->testType)) ||
+                !isFnValuedExpr(*te->operand))
+                break;
+            e = te->operand.get();
+        }
+        return e;
+    }
+    // The arms of a `??` / `if`-expression join that own the value they
+    // yield: a statement temp (a fresh producer, §28.3.11 K8.1), or a local
+    // that releases its own reference at its scope end (§28.9). `heldLocal`:
+    // a local arm the join's value may outlive. For a `??` arm the pre-#9543
+    // walk followed the join's reader, so the local it still released
+    // (`fnLocalReleasedBeforeTheFlip`) is not held; an `if`-expression took
+    // a reference of its own there, so its release says nothing (`underIf`).
+    struct FnJoinArms { bool temp = false, local = false, heldLocal = false; };
+    bool fnJoinArms(const ast::Expr& e, FnJoinArms& out,
+                    bool underIf = false) const {
+        const ast::Expr* arms[2] = {nullptr, nullptr};
+        if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+            if (bin->op != "??") return false;
+            arms[0] = bin->left.get();
+            arms[1] = bin->right.get();
+        } else if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+            arms[0] = c->thenValue.get();
+            arms[1] = c->elseValue.get();
+            underIf = true;
+        } else {
+            return false;
+        }
+        for (const ast::Expr* arm : arms) {
+            if (!arm || fnJoinArms(*arm, out, underIf)) continue;
+            if (protoValueIsPlusOne(*arm)) {
+                out.temp = true;
+            } else if (isOwnedFnLocalRead(arm)) {
+                out.local = true;
+                if (underIf || !fnLocalReleasedBeforeTheFlip(arm))
+                    out.heldLocal = true;
+            }
+        }
+        return true;
+    }
+    // Must an uncounted `Object` slot bound to the join `e` keep a reference
+    // of its own? With a local arm the pre-#9543 walk decides (it followed
+    // the join's reader); a join of temps alone is always kept.
+    bool fnJoinKeepsItsValue(const ast::Expr& e) const {
+        FnJoinArms arms;
+        return fnJoinArms(e, arms) &&
+               (arms.local ? arms.heldLocal : arms.temp);
     }
     const sema::TypeRef* fnObjSiteReceiver(const sema::TypeRef* t,
                                            std::string_view& head);
@@ -7481,7 +7552,18 @@ private:
     // Used when a closure is copied into a longer-lived location (not armed in
     // this increment; provided for the symmetric retain-on-copy when it lands).
     void emitClosureRetain(llvm::Value* c) {
+        if (protoUniformFn() && c && protoUntracked_.erase(c)) return;  // #9543: adopt
         if (!c) return;
+        // A reference taken of a temp no statement scope releases is that
+        // temp's own reference: the taker steals it.
+        if (protoUniformFn())
+            if (auto it = protoTempVals_.find(c);
+                it != protoTempVals_.end() &&
+                protoLooseSlots_.count(it->second)) {
+                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                     it->second);
+                return;
+            }
         auto* fn = declareC("bz_closure_retain",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {c});
@@ -7493,10 +7575,243 @@ private:
     // at scope-end release of a non-escaping closure local.
     void emitClosureRelease(llvm::Value* c) {
         if (!c) return;
+        // #9543: a +1 rvalue owned by a K8.1 temp is released by the temp;
+        // every older "caller drops the producer after the call" site is moot.
+        if (protoUniformFn() && protoTempVals_.count(c)) return;
         auto* fn = declareC("bz_closure_release",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {c});
     }
+
+    // ---- #9543 (§28.9, v0.361): uniform +1 function values ----
+    // Every function-value slot (local, field, element, capture cell,
+    // runtime handoff) and every return holds +1; a parameter is +0; a +1
+    // rvalue that no slot adopts is a statement temp released at the
+    // statement's end (§28.3.11 K8.1, v0.361). This is the only scheme: the
+    // branches this guards the other way are the pre-#9543 lowering, kept
+    // until the analyses that still ask it in a ProtoRaw scope (the `Object`
+    // view of a function value, which is not a counted slot) are replaced.
+    static constexpr bool protoUniformFn() { return true; }
+    // The closure PRODUCER predicates answer false to the lowering (every
+    // consumer takes its borrow branch, which retains into its slot); a
+    // ProtoRaw scope restores their original answer for the analyses that
+    // still need it (cell-free eligibility) and for the temp classifier.
+    mutable int protoRawPreds_ = 0;
+    bool protoKill() const { return protoUniformFn() && protoRawPreds_ == 0; }
+    std::unordered_map<const llvm::Value*, llvm::AllocaInst*> protoTempVals_;
+    std::unordered_set<const llvm::Value*> protoUntracked_;
+    // #9543: a slot the old scheme TRANSFERS a +1 producer into (record
+    // component) adopts the temp's reference: the temp slot is nulled.
+    bool protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,
+                              llvm::Value* rhs);
+    void protoRecordAdopt(llvm::Value* v, const ast::Expr* e) {
+        if (!protoUniformFn() || !v || !e) return;
+        if (protoTempVals_.count(v)) { protoStealTemp(v); return; }
+        if (!v->getType()->isPointerTy() || !protoFnType(ctx_.exprType(*e)))
+            return;
+        // a join of +1 arms (each arm's temp drops its own), or a local that
+        // releases its own reference at scope end: the cell is a bare alias
+        // that nothing gives back, so it keeps a reference (a leak, never a
+        // dangling cell).
+        if (protoRawProducer(e) || isOwnedFnLocalRead(e))
+            emitClosureRetain(v);
+    }
+    // §28.9 (v0.361): an `Object` slot the program names (a parameter, a
+    // local, a field, a return value) is NOT a counted slot yet: a store from
+    // `Object` to `Object` takes no reference, so no release can be paired
+    // with it. A function value converted into one therefore keeps a
+    // reference that nothing gives back: the statement temp's own, or a new
+    // one for a local that releases its own at scope end. A bounded leak,
+    // never a dangling cell. A borrowed source (a field read, a parameter)
+    // is left alone, as its holder keeps it.
+    void keepFnValueAtObjectSlot(llvm::Value* v, const sema::TypeRef* slotTy,
+                                 const ast::Expr* e) {
+        if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy)) return;
+        e = fnObjectViewSource(e);
+        if (!isFnValuedExpr(*e)) return;
+        // A join one of whose arms owns its value (`h.F ?? lambda …`,
+        // `n ?? f`) is not that arm's slot: it keeps a reference of its own.
+        if (!protoTempVals_.count(v) && fnJoinKeepsItsValue(*e)) {
+            if (v->getType()->isPointerTy()) emitClosureRetain(v);
+            return;
+        }
+        protoRecordAdopt(v, e);
+    }
+    // The same for an `Object` formal, unless the callee only borrows it.
+    void keepFnValueAtObjectFormal(llvm::Value* v, const sema::TypeRef* formalTy,
+                                   const ast::Expr* e, const ast::Member* callee,
+                                   std::size_t pi) {
+        if (!protoUniformFn() || !resolvesToObject(formalTy)) return;
+        if (objectFormalBorrowsFnValue(callee, pi)) return;
+        keepFnValueAtObjectSlot(v, formalTy, e);
+    }
+    // The same for the `Object` element / key position of a built-in
+    // collection call that COMPARES its occupants with the argument: with
+    // `Object` occupants the comparison is a user `Equals` / `GetHashCode`,
+    // which receives the argument as an `Object` formal and may keep it
+    // anywhere. A statement temp's reference is therefore not given back
+    // (a slot that stores it adopts that same reference), and a local keeps
+    // one unless the pre-#9543 walk released it with this call in place or
+    // every `return` hands it to the caller.
+    void keepFnValueAtObjectScan(llvm::Value* v, const sema::TypeRef* slotTy,
+                                 const ast::Expr* e) {
+        if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy)) return;
+        e = fnObjectViewSource(e);
+        if (!isFnValuedExpr(*e)) return;
+        if (isOwnedFnLocalRead(e) &&
+            (fnLocalReleasedBeforeTheFlip(e) || fnLocalAlwaysReturned(e)))
+            return;
+        keepFnValueAtObjectSlot(v, slotTy, e);
+    }
+    // The locals EVERY `return` of their body names: such a local's reference
+    // leaves with the return, as it did before #9543. A fact of the AST, so
+    // the record is insert-only.
+    std::unordered_set<const void*> fnLocalsAlwaysReturned_;
+    bool fnLocalAlwaysReturned(const ast::Expr* e) const {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        auto* loc = id ? dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id))
+                       : nullptr;
+        return loc && loc->decl &&
+               fnLocalsAlwaysReturned_.count(
+                   static_cast<const void*>(loc->decl)) != 0;
+    }
+    // The same for a returned `Object`, which outlives the frame: a bare
+    // name is kept whatever holds it here (the `v` of
+    // `Pass<T>(v: T): Object => v` at a function `T` is the caller's
+    // statement temp).
+    void keepFnValueAtObjectReturn(llvm::Value* v, const sema::TypeRef* retTy,
+                                   const ast::Expr* e) {
+        if (!protoUniformFn() || !v || !e || !retTy) return;
+        if (!protoTempVals_.count(v) && v->getType()->isPointerTy() &&
+            dynamic_cast<const ast::IdentifierExpr*>(e)) {
+            const sema::TypeRef* t = resolveTypeParamRef(retTy);
+            if (t && t->kind == sema::TypeRef::Kind::Primitive &&
+                t->primitive == sema::PrimitiveType::Object &&
+                isFnValuedExpr(*e))
+                emitClosureRetain(v);
+            return;
+        }
+        keepFnValueAtObjectSlot(v, retTy, e);
+    }
+    // a store into a +1 heap slot whose base lowering MOVED the value in: a
+    // temp's +1 is stolen, anything else (a +0 param / a +1 local that keeps
+    // its own scope-end release) is retained.
+    void protoSlotAdopt(llvm::Value* v, const ast::Expr* e) {
+        if (!protoUniformFn() || !v) return;
+        if (protoTempVals_.count(v)) { protoStealTemp(v); return; }
+        if (e && v->getType()->isPointerTy() && protoFnType(ctx_.exprType(*e)))
+            emitClosureRetain(v);
+    }
+    bool protoStealTemp(llvm::Value* v) {
+        if (!protoUniformFn() || !v) return false;
+        auto it = protoTempVals_.find(v);
+        if (it == protoTempVals_.end()) return false;
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), it->second);
+        return true;
+    }
+    // THE take of a +1 slot (§28.9): the slot steals the statement temp that
+    // owns `v`, or takes a reference of its own.
+    void takeFnValue(llvm::Value* v) {
+        if (!v || !v->getType()->isPointerTy()) return;
+        if (protoStealTemp(v)) return;
+        emitClosureRetain(v);
+    }
+    // Is `e` a bare function-typed LOCAL of this function, whose slot owns a
+    // reference it releases at its scope end (§28.9)? A sink whose give-back
+    // follows the lend rule (LlvmBackend_FnSlotSink.hpp) re-counts the
+    // reference its store took for such a source as one the value always had.
+    bool isOwnedFnLocalRead(const ast::Expr* e) const {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return false;
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        return loc && loc->decl &&
+               protoOwnedFnDecls_.count(static_cast<const void*>(loc->decl));
+    }
+    // An `Object` local is not a counted slot (keepFnValueAtObjectSlot), so
+    // an `Object` alias of a function local still asks the pre-#9543 walk
+    // whether the alias can carry the value past the local's scope: where
+    // that walk released the local with the alias in place, the alias is a
+    // borrow. The one question the uncounted `Object` local leaves open.
+    // A local the body REASSIGNS releases its old value at the assignment
+    // (§28.9, v0.361), so an alias of it is never a borrow (#8863).
+    bool fnLocalReleasedBeforeTheFlip(const ast::Expr* e) const {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id || closureReleaseEligibleFn_ != currentFn_) return false;
+        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        if (!loc || !loc->decl) return false;
+        const void* key = static_cast<const void*>(loc->decl);
+        if (closureReassignedLocals_.count(key)) return false;
+        return closureReleaseEligible_.count(key) != 0 ||
+               closureEscapingScopeEndRelease_.count(key) != 0;
+    }
+    std::unordered_set<const void*> closureReassignedLocals_;
+    struct ProtoRaw {
+        const Emitter* e;
+        explicit ProtoRaw(const Emitter* x) : e(x) { ++e->protoRawPreds_; }
+        ~ProtoRaw() { --e->protoRawPreds_; }
+    };
+    struct ProtoFnTemp {
+        llvm::AllocaInst* slot = nullptr;
+        llvm::Function* fn = nullptr;
+    };
+    std::vector<ProtoFnTemp> protoFnTemps_;
+    llvm::Function* protoStmtFn_ = nullptr;
+    std::size_t protoStmtScopeIdx_ = 0;
+    // cell holders of captured function-typed variables: the CELL owns the
+    // content's +1 and is refcounted by its holders (frame + each env); the
+    // last holder releases the content (bz_cell_release_closure).
+    std::unordered_set<const llvm::AllocaInst*> protoFnCellSlots_;
+    // locals / params whose frame slot already owns a +1 with a scope-end
+    // closureRelease disposal (so a capture cell inherits it, no seed retain)
+    std::unordered_set<const void*> protoOwnedFnDecls_;
+    // `out var h` function recipients of an iterator / async body: the slot
+    // holds the +1 the callee stored and no frame scope releases it, so the
+    // capture cell takes that reference over instead of seeding its own.
+    std::unordered_set<const void*> fnRecipientsWithoutOwner_;
+    static bool protoFnType(const sema::TypeRef* t) {
+        return t && t->kind == sema::TypeRef::Kind::Function;
+    }
+    void protoDeferFnTemp(llvm::Value* v);
+    void protoAdoptFnCell(const void* key, llvm::AllocaInst* holder,
+                          llvm::Value* cell,
+                          std::size_t ownerIdx = static_cast<std::size_t>(-1));
+    void protoFlushFnTemps(std::size_t mark);
+    // Temps parked where no statement scope exists (see protoDeferFnTemp).
+    // The `?.` method reference's join of null with the cell it just formed.
+    llvm::Value* freshFnJoin_ = nullptr;
+    std::vector<ProtoFnTemp> protoLooseTemps_;
+    std::unordered_set<const llvm::AllocaInst*> protoLooseSlots_;
+    void protoFlushLooseTemps(std::size_t mark, llvm::Value* keep);
+    bool protoValueIsPlusOne(const ast::Expr& e) const;
+    bool protoRawProducer(const ast::Expr* e) const {
+        ProtoRaw raw(this);
+        return isPlusOneClosureProducer(e);
+    }
+    void emitCellReleaseClosure(llvm::Value* cell) {
+        if (!cell) return;
+        auto* fn = declareC("bz_cell_release_closure",
+                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        builder_.CreateCall(fn, {cell});
+    }
+    struct ProtoStmtGuard {
+        Emitter* e;
+        std::size_t mark;
+        llvm::Function* savedFn;
+        std::size_t savedIdx;
+        explicit ProtoStmtGuard(Emitter* x)
+            : e(x), mark(x->protoFnTemps_.size()), savedFn(x->protoStmtFn_),
+              savedIdx(x->protoStmtScopeIdx_) {
+            e->protoStmtFn_ = e->currentFn_;
+            e->protoStmtScopeIdx_ =
+                e->disposeStack_.empty() ? 0 : e->disposeStack_.size() - 1;
+        }
+        ~ProtoStmtGuard() {
+            e->protoFlushFnTemps(mark);
+            e->protoStmtFn_ = savedFn;
+            e->protoStmtScopeIdx_ = savedIdx;
+        }
+    };
+    // ----------------------------------------------------------------------
 
     // #422 / §8.6 / §28.9: emit a call to bz_box_retain(b) — increments the box
     // wrapper's rc (no-op on null). Provided for the symmetric retain-on-copy
@@ -25647,6 +25962,7 @@ private:
     // The answer is asked of the METHOD (not of a call site), so it does not
     // depend on the order in which the callee's body and its call sites are
     // lowered.
+    bool isFnRefAliasFormal(const sema::MethodSymbol* m, std::size_t idx);
     bool closureRefParamStoreDisciplineFires(const sema::MethodSymbol* m,
                                              std::size_t idx);
     // fix-forward #9457: the RESOLVED type of formal `idx` of method `m` — the
@@ -26056,6 +26372,7 @@ private:
     // it for a closure LOCAL.
     bool isObjectFormalInspectOnlyArgPosition(const ast::CallExpr& call,
                                               std::size_t ai) const;
+    bool objectFormalBorrowsFnValue(const ast::Member* callee, std::size_t pi);
     // #429 (closure RETURN category) / §28.9 / §28.3: true when the returned
     // expression is an identifier naming a closure-typed local whose slot
     // already owns a +1 — either initialized by a +1 closure producer (lambda /
@@ -27900,7 +28217,7 @@ private:
     // #9543 lane C (§28.9, v0.361): `var o: Object := <function value>` --
     // a scope-end pin of a reference of the local's own, when every use of
     // `o` is pin-safe (see the definition).
-    void armObjectFnvalLocalPin(const ast::LocalDecl* ld,
+    bool armObjectFnvalLocalPin(const ast::LocalDecl* ld,
                                 const ast::Type* declTypeNode,
                                 const ast::Expr* init, llvm::Value* v);
 
@@ -29589,11 +29906,37 @@ private:
     // ONE variable for the activation, exactly as a parameter is — so a store
     // into its slot in the capture site's block is a reassignment, not a
     // fresh binding, and #9648's one-cell (guarded) choice applies to it.
+    // §27.5 / §28.9 (v0.361): the capture cell of a function-typed variable
+    // holds +1 on its value and is counted by the frame and by every
+    // environment. `Inherits`: the cell takes over the reference the
+    // variable's own slot held (a local). `Seeded`: the variable borrows its
+    // value (a parameter, a loop variable), so the cell takes a reference of
+    // its own where it is allocated (cellSeedRetainSlots_). `Unreleased`: no
+    // scope of this frame releases the cell, so it takes none.
+    enum class FnCell { No, Inherits, Seeded, Unreleased };
+    FnCell fnCellKind(const void* key, std::size_t ownerIdx) const {
+        if (protoOwnedFnDecls_.count(key) || fnRecipientsWithoutOwner_.count(key))
+            return FnCell::Inherits;
+        std::size_t idx = ownerIdx;
+        if (idx == static_cast<std::size_t>(-1) && !cellOwnerScopeIndex(key, idx))
+            return FnCell::Unreleased;
+        return idx < disposeStack_.size() ? FnCell::Seeded : FnCell::Unreleased;
+    }
+    // The scope a captured local is declared in, when this frame declares it.
+    std::size_t fnCellOwnerScopeIdx(const void* decl) const {
+        auto pf = declScopeDepthFn_.find(decl);
+        auto dd = declScopeDepth_.find(decl);
+        if (pf != declScopeDepthFn_.end() && pf->second == currentFn_ &&
+            dd != declScopeDepth_.end() && dd->second > 0)
+            return dd->second - 1;
+        return static_cast<std::size_t>(-1);
+    }
     llvm::Value* boxLocalSlot(llvm::AllocaInst* slot, llvm::AllocaInst*& newSlot,
                               bool forLoopVar = false,
                               bool* wasGuardedBoxing = nullptr,
                               bool declaredOutsideLoop = false,
-                              bool localOutsideEveryLoop = false);
+                              bool localOutsideEveryLoop = false,
+                              FnCell fnCell = FnCell::No);
 
     // fix #9004 (§27.5, v0.359): the address a captured local's VALUE is read
     // from and written to once the capture site has been lowered: the cell the

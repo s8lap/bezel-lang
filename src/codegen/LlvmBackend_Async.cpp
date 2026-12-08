@@ -3610,8 +3610,13 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
                     dynamic_cast<const ast::CallExpr*>(be) != nullptr;
                 if (auto* un = dynamic_cast<const ast::UnaryExpr*>(be))
                     if (un->op == "await") arrivesFromCallee = true;
-                if (bodySemaTy->kind == sema::TypeRef::Kind::Function &&
-                    !arrivesFromCallee &&
+                // §28.9 (v0.361): the task's result slot holds +1. A
+                // statement temp hands its reference over; any other source
+                // is a borrow the result takes a reference of.
+                if (protoUniformFn() && protoTempVals_.count(v))
+                    protoStealTemp(v);
+                else if (bodySemaTy->kind == sema::TypeRef::Kind::Function &&
+                    (protoUniformFn() || !arrivesFromCallee) &&
                     !isPlusOneClosureProducer(be) &&
                     !isUserMethodClosureReturnCall(be) &&
                     !returnedClosureLocalOwnsPlusOne(be))
@@ -5577,9 +5582,13 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                             llvm::Value* cell =
                                 builder_.CreateLoad(ptrTy(), fptr, "cell.held");
                             // fix #9848: a cell that owns its written `string`
-                            // content gives it back with the last drop.
+                            // content gives it back with the last drop; a
+                            // function local's cell (§28.9, v0.361) releases
+                            // the value it holds.
                             builder_.CreateCall(
-                                declareC(ac.disposal.cellReleaseString
+                                declareC(ac.disposal.closureRelease
+                                             ? "bz_cell_release_closure"
+                                             : ac.disposal.cellReleaseString
                                              ? "bz_cell_release_string"
                                              : "bz_cell_release",
                                          llvm::Type::getVoidTy(llvm_),
