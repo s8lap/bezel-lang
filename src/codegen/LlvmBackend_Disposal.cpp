@@ -16960,7 +16960,11 @@ void Emitter::protoAdoptFnCell(const void* key, llvm::AllocaInst* holder,
                                llvm::Value* cell, std::size_t ownerIdx) {
     if (!holder || !cell) return;
     if (!protoFnCellSlots_.insert(holder).second) return;
-    if (protoOwnedFnDecls_.count(key)) return;
+    // An owned slot's scope-end release now releases the cell; one no scope
+    // releases (fnRecipientsWithoutOwner_) hands its +1 to the cell, and the
+    // frame's cell reference is released below like a seeded one's.
+    if (protoOwnedFnDecls_.count(key) && !fnRecipientsWithoutOwner_.count(key))
+        return;
     std::size_t idx = ownerIdx;
     if (idx == static_cast<std::size_t>(-1) && !cellOwnerScopeIndex(key, idx))
         return;

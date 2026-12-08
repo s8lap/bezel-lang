@@ -37191,6 +37191,19 @@ void Emitter::retainAssignedClosureParams(
             Disposal d{slot, nullptr};
             d.closureRelease = true;
             pendingChainOutDisposals_.push_back(d);
+            // An inlined emission of the same body may have recorded it.
+            fnRecipientsWithoutOwner_.erase(static_cast<const void*>(sym));
+        } else if (protoUniformFn()) {
+            // §27.5 / §28.9 (v0.361): the slot holds the +1 minted above,
+            // but no scope of this frame gives it back (a lambda, iterator
+            // or async body, or an `ensures` epilogue that still reads the
+            // parameter). The `out var` recipient of a state-machine body is
+            // in the same position, so the parameter joins that set: a
+            // capture cell inherits the slot's +1 without a seed, and its
+            // frame reference is released at the parameter's declaring scope
+            // (protoAdoptFnCell). Without this the cell, and the value it
+            // holds, leaked once per call (#9543 lane G review rev-g45).
+            fnRecipientsWithoutOwner_.insert(static_cast<const void*>(sym));
         }
     }
 }

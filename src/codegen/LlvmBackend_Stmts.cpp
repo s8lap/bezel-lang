@@ -2262,16 +2262,34 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 if (invCls4732) emitInvariantCheck(invRecv4646, invCls4732);
                 // §28.9 (v0.361), §7.7: a function-typed slot holds +1 and
                 // `??=` stores only into a null one, so the store steals the
-                // statement temp or takes a reference. (A plain parameter is
-                // a borrow, not a slot of this frame.)
+                // statement temp or takes a reference.
+                //
+                // A by-value parameter is +0 on entry (§28.9), but `??=` is an
+                // assignment, so the slot it writes is one of this frame's own:
+                // retainAssignedClosureParams minted the frame's +1 in the
+                // prologue and armed the scope-end release
+                // (protoOwnedFnDecls_), and a captured parameter is written
+                // through its cell, which holds the content's +1
+                // (protoAdoptFnCell). Either way the stored value must be
+                // taken, as lowerClosureLocalReassign's `:=` twin takes it
+                // (its protoBorrowedParam test). Treating such a parameter as
+                // a borrow left the slot holding the statement temp that the
+                // K8.1 boundary then released, and the scope-end release
+                // dropped it a second time (#9543 lane G review rev-g45: a
+                // heap-use-after-free from `f ??= Mk(n); return f!();`).
+                // Only a parameter neither of those owns stays a borrow.
                 bool fnSlotTakes =
                     protoUniformFn() && rhs->getType()->isPointerTy() &&
                     isFnValuedExpr(*as->target);
                 if (fnSlotTakes)
                     if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                            ctx_.exprSymbol(*as->target)))
+                            ctx_.exprSymbol(*as->target))) {
+                        llvm::AllocaInst* pslot = localSlot(*as->target);
                         fnSlotTakes =
-                            ps->modifier == "ref" || ps->modifier == "out";
+                            ps->modifier == "ref" || ps->modifier == "out" ||
+                            protoOwnedFnDecls_.count(ps) != 0 ||
+                            (pslot && cellVars_.count(pslot) != 0);
+                    }
                 if (fnSlotTakes)
                     takeFnValue(rhs);
                 // #429 / §4.6 / §28.9: `field ??= e` stores into a (currently
