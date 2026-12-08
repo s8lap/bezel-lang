@@ -438,19 +438,25 @@ BEZEL_TEST(task_combinators_6_7, when_any_yields_winner_index) {
 // used two Task.Delay timers (5ms vs 20ms) — a wall-clock race whose ONLY sync
 // was the fixed timers, mitigated solely by the 3x loop. Replaced with a
 // DETERMINISTIC completion primitive (§6.9 Channel<T>, §30.14 Domain.Spawn):
-// two Channel<int>.Receive() tasks are the inputs, and a spawned producer domain
-// Sends on both channels. Each Send completes its receive cross-thread via the
+// two Channel<int>.Receive() tasks are the inputs, and spawned producer domains
+// Send on both channels. Each Send completes its receive cross-thread via the
 // receiver's domain queue (§30.15); WhenAny completes with whichever fires
 // first. The asserted value (6) is independent of the winner, so the result is
 // now fully deterministic regardless of completion order. The 3x loop is
 // defense-in-depth. Correctness-only.
+//
+// #10241 (stdlib §6.8, v0.361): the rows stdlib §6.8 declares take the entry
+// plus AT MOST ONE `arg`, so a producer domain may no longer take two channel
+// senders. The producer is therefore split into TWO one-argument spawns (one
+// per channel) — the cross-thread completion each row measures is unchanged,
+// and each spawn now binds a declared row.
 BEZEL_TEST(task_combinators_6_7, when_any_with_delay_cross_thread) {
     const std::string src =
         "module M; import System.Threading; class C "
-        "  public static method Signal2("
-        "      owned tx1: ChannelSender<int>, owned tx2: ChannelSender<int>) "
-        "    using var s1 := move tx1; using var s2 := move tx2; s1.Send(1); s2.Send(2); "
-        "  end Signal2; "
+        "  public static method Signal1("
+        "      owned tx: ChannelSender<int>) "
+        "    using var s := move tx; s.Send(1); "
+        "  end Signal1; "
         "  public static async method Main(): Task<int> "
         "    using var ch1 := new Channel<int>(); "
         "    using var ch2 := new Channel<int>(); "
@@ -459,10 +465,12 @@ BEZEL_TEST(task_combinators_6_7, when_any_with_delay_cross_thread) {
         "    using var tasks := new Array<Task>(); "
         "    tasks.Add(pt1); "
         "    tasks.Add(pt2); "
-        "    using var prod := Domain.Spawn(C.Signal2, ch1.NewSender(), ch2.NewSender()); "
+        "    using var prod1 := Domain.Spawn(C.Signal1, ch1.NewSender()); "
+        "    using var prod2 := Domain.Spawn(C.Signal1, ch2.NewSender()); "
         "    using var wa := Task.WhenAny(tasks); "
         "    await wa; "
-        "    await prod; "
+        "    await prod1; "
+        "    await prod2; "
         "    return 6; "
         "  end Main; end C;";
     for (int i = 0; i < 3; ++i)

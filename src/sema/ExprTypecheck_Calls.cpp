@@ -25998,11 +25998,43 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
 
                 // §30.14 (#600): Domain.Spawn — static class, colName == "Domain".
                 // Domain.Spawn(entry, args...) validates:
+                //   0. the call must bind a DECLARED Spawn row: stdlib §6.8's
+                //      rows take the entry plus at most ONE `arg`
                 //   1. entry must be capture-free (static ref or non-capturing lambda)
                 //   2. entry args must be sendable value/string or owned sendable class
                 //   3. entry result type (if any) must be sendable
                 // Returns: OwningTask (void entry) or OwningTask<R> (R = sendable result).
                 if (colName == "Domain" && m == "Spawn" && !ce.args.empty()) {
+                    // fix #10241 (stdlib §6.8 / spec §30.14, v0.361): the call
+                    // must bind a DECLARED Spawn row, and stdlib §6.8's nine
+                    // rows take the entry plus AT MOST ONE `arg`: the
+                    // zero-parameter row binds a zero-parameter entry, the
+                    // one-parameter rows bind a one-parameter entry AND its
+                    // matching `arg`. A call with TWO or more spawn arguments
+                    // binds NO row — and it was ADMITTED: the runtime packs
+                    // the arguments into an array and the spawned domain's
+                    // adapter unpacks one per entry parameter, so two values
+                    // crossed the domain boundary through a call no row
+                    // declares. stdlib §6.8 states the remedy in its own words
+                    // ("For more than one argument, pass a sendable class
+                    // aggregating them, an `OwningArray<T>` of sendable
+                    // elements, or a `ChannelSender<T>` and send the rest"),
+                    // and its §6.8 example aggregates the values into a
+                    // `WorkerCtx` for the same reason.
+                    if (ce.args.size() > 2) {
+                        const ast::Expr* extraArg = ce.args[2].value.get();
+                        ctx_.diagnostics().report(
+                            Severity::Error,
+                            extraArg ? extraArg->span.begin : ce.span.begin,
+                            "Domain.Spawn takes at most one `arg`: stdlib "
+                            "\xC2\xA7""6.8 declares no Spawn row that binds "
+                            "more than one `arg` — for more than one "
+                            "argument, pass a sendable class aggregating "
+                            "them, an `OwningArray<T>` of sendable elements, "
+                            "or a `ChannelSender<T>` and send the rest "
+                            "(stdlib \xC2\xA7""6.8, \xC2\xA7""30.14)");
+                    }
+
                     // Build an OwningTask TypeRef helper (static, reused below).
                     auto makeOwnedTask = [&](const TypeRef* inner) -> TypeRef* {
                         auto* ot = ctx_.makeTypeRef();
@@ -26111,13 +26143,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     }
 
                     // fix #10205 (stdlib §6.8 / spec §30.14, v0.361): every
-                    // Spawn row takes the entry's PARAMETERS as SEPARATE
-                    // arguments: the row `Spawn(entry: () -> ())` binds a
-                    // ZERO-parameter entry, the row
-                    // `Spawn<A>(entry: (A) -> (), arg: A)` binds a
-                    // ONE-parameter entry AND a matching `arg`. A LAMBDA
-                    // entry whose arity matches no row was admitted on the
-                    // no-parameter row: the entry's parameter was silently
+                    // Spawn row takes AT MOST ONE entry parameter, and the
+                    // row that takes one also takes its matching `arg`: the
+                    // row `Spawn(entry: () -> ())` binds a ZERO-parameter
+                    // entry, the row `Spawn<A>(entry: (A) -> (), arg: A)`
+                    // binds a ONE-parameter entry AND a matching `arg`. A
+                    // LAMBDA entry whose arity matches no row was admitted on
+                    // the no-parameter row: the entry's parameter was silently
                     // dropped, and the lowering called the entry's function
                     // with the wrong arity — "Incorrect number of arguments
                     // passed to called function!" and "IR verification
@@ -26140,11 +26172,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     std::to_string(entryArity) +
                                     " parameter(s) but the call passes " +
                                     std::to_string(spawnArgCount) +
-                                    " spawn argument(s): every Domain.Spawn "
-                                    "row binds the entry's parameters as "
-                                    "separate arguments — pass a matching "
-                                    "`arg` for each entry parameter, or "
-                                    "declare the entry with no parameters "
+                                    " spawn argument(s): stdlib \xC2\xA7""6.8's "
+                                    "Spawn rows take a zero-parameter entry "
+                                    "with no `arg`, or a one-parameter entry "
+                                    "with one matching `arg` — declare the "
+                                    "entry with no parameters, or with one "
+                                    "parameter and its `arg` "
                                     "(stdlib \xC2\xA7""6.8, \xC2\xA7""30.14)");
                         }
                     }
@@ -26153,8 +26186,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // METHOD-REFERENCE entry is the twin shape #10205 fixed
                     // for the LAMBDA entry, and it binds no row either when
                     // its arity does not match the number of spawn arguments.
-                    // The Spawn rows take the entry's PARAMETERS as SEPARATE
-                    // arguments — the row `Spawn(entry: () -> ())` binds a
+                    // The Spawn rows take AT MOST ONE entry parameter — the
+                    // row `Spawn(entry: () -> ())` binds a
                     // ZERO-parameter entry, the row
                     // `Spawn<A>(entry: (A) -> (), arg: A)` binds a
                     // ONE-parameter entry AND a matching `arg` — so a
@@ -26207,11 +26240,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                         std::to_string(entryArity) +
                                         " parameter(s) but the call passes " +
                                         std::to_string(spawnArgCount) +
-                                        " spawn argument(s): every Domain.Spawn "
-                                        "row binds the entry's parameters as "
-                                        "separate arguments — pass a matching "
-                                        "`arg` for each entry parameter, or "
-                                        "declare the entry with no parameters "
+                                        " spawn argument(s): stdlib \xC2\xA7""6.8's "
+                                        "Spawn rows take a zero-parameter entry "
+                                        "with no `arg`, or a one-parameter entry "
+                                        "with one matching `arg` — declare the "
+                                        "entry with no parameters, or with one "
+                                        "parameter and its `arg` "
                                         "(stdlib \xC2\xA7""6.8, \xC2\xA7""30.14)");
                             }
                         }

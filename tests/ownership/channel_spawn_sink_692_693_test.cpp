@@ -12,11 +12,23 @@
 //
 // #693 — §30.14: Domain.Spawn sinks ALL entry arguments (argPos >= 1).
 //
-//   §30.14: "Each extra argument is owned-transferred into the spawned
-//   domain; the entry is responsible for disposing them."  builtinOwnedSinkArg
-//   had `argPos == 1`, so only the first extra arg was an owned sink. A
+//   §30.14 (v0.361), Bezel_Language_Spec.md:10126: "Data enters the new
+//   domain only through the explicit `arg` parameters, which must be of
+//   sendable types; class-typed arguments are `owned` and are moved through
+//   the spawn into the entry's parameter."  builtinOwnedSinkArg had
+//   `argPos == 1`, so only the first extra arg was an owned sink. A
 //   second owned arg (e.g. ch.NewSender() at pos 2) was falsely rejected
 //   with "borrow cannot be passed where owned is required".
+//
+// #10241 (stdlib §6.8, v0.361) — the rows stdlib §6.8 declares take the
+// entry plus AT MOST ONE `arg`, so a call with TWO spawn arguments binds NO
+// row and is refused at the call site ("Domain.Spawn takes at most one
+// `arg`").  The pos-2 rows below therefore no longer describe an admitted
+// program: each was flipped to pin the refusal, and the OWNED-SINK subject
+// they carried is now moot for pos 2 (pos 1 — the only `arg` a row binds —
+// is still pinned by `spawn_one_owned_arg_pos1_accepted_30_14` and
+// `spawn_borrow_at_pos1_rejected_30_14`).  The flipped rows are named in
+// the fix's commit body.
 
 #include "support/ownership_support.hpp"
 #include "test_harness.hpp"
@@ -124,18 +136,17 @@ BEZEL_TEST(channel_spawn_sink_692_693,
 // #693 — Domain.Spawn sinks ALL entry args (argPos >= 1), per §30.14
 // ---------------------------------------------------------------------------
 
-// §30.14: Domain.Spawn(entry, owned arg1, owned arg2) — owned-returning calls
-// at BOTH pos 1 and pos 2 must be accepted. This is the headline case for #693:
-// ch.NewSender() (an owned-producing call) at pos 2 was falsely rejected with
-// "borrow cannot be passed where owned is required" because builtinOwnedSinkArg
-// only returned true for argPos == 1.
+// #693's headline case, FLIPPED by #10241 (stdlib §6.8, v0.361): the rows
+// stdlib §6.8 declares take the entry plus AT MOST ONE `arg`, so
+// `Domain.Spawn(Worker.Run, ch1.NewSender(), ch2.NewSender())` binds NO row
+// and is refused at the call site — the pos-2 owned sink the row used to
+// pin is no longer an admitted program.
 //
 // Shape: Worker.Run(owned tx1: ChannelSender<int>, owned tx2: ChannelSender<int>)
 // Domain.Spawn(Worker.Run, ch1.NewSender(), ch2.NewSender())
-//   pos 1: ch1.NewSender() → owned ChannelSender<int>  [was already accepted]
-//   pos 2: ch2.NewSender() → owned ChannelSender<int>  [was falsely rejected]
+//   → refused: "Domain.Spawn takes at most one `arg`" (stdlib §6.8)
 BEZEL_TEST(channel_spawn_sink_692_693,
-           spawn_two_owned_args_both_accepted_30_14) {
+           spawn_two_owned_args_refused_stdlib_6_8) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class Worker "
@@ -157,7 +168,9 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         "    return 0; "
         "  end Main; "
         "end Program;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "Domain.Spawn takes at most one `arg`"));
 }
 
 // §30.14: pos 1 alone still accepted (regression guard for the original
@@ -235,19 +248,16 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         r, "a borrow cannot be passed where an `owned` value is required"));
 }
 
-// §30.14 / #693 residual: Domain.Spawn(entry, move X, ownedProducingCall())
-// — pos 1 is a `move` of an owned local, pos 2 is an owned-returning call.
-// The reopen comment on #693 observed that the pos-2 arg was falsely rejected
-// with "borrow cannot be passed where owned required" when pos-1 was a `move`
-// instead of another call expression. Each arg is checked independently, so
-// a `move` at pos-1 must NOT affect the owned-sink acceptance of pos-2.
+// #693 residual, FLIPPED by #10241 (stdlib §6.8, v0.361): the rows stdlib
+// §6.8 declares take the entry plus AT MOST ONE `arg`, so a call with a
+// `move` at pos 1 AND an owned-producing call at pos 2 binds NO row and is
+// refused at the call site.
 //
 // Shape: Worker.Run(owned tx1: ChannelSender<int>, owned tx2: ChannelSender<int>)
 // Domain.Spawn(Worker.Run, move sender1, ch2.NewSender())
-//   pos 1: move sender1   — explicit move of an owned local (consumed)
-//   pos 2: ch2.NewSender() — owned-returning call (must be accepted)
+//   → refused: "Domain.Spawn takes at most one `arg`" (stdlib §6.8)
 BEZEL_TEST(channel_spawn_sink_692_693,
-           spawn_move_at_pos1_then_owned_call_at_pos2_accepted_30_14) {
+           spawn_move_at_pos1_then_owned_call_at_pos2_refused_stdlib_6_8) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class Worker "
@@ -269,7 +279,9 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         "    return 0; "
         "  end Main; "
         "end Program;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "Domain.Spawn takes at most one `arg`"));
 }
 
 // §30.14 / #693 residual — NEGATIVE boundary: when pos-1 is a `move` and
@@ -310,12 +322,15 @@ BEZEL_TEST(channel_spawn_sink_692_693,
 // When the local entered Domain.Spawn as `move clone`, ownedArgSourceIsBorrow
 // found state==Borrowed and falsely fired the owned-sink diagnostic.
 
-// §30.14 / §28.13: Domain.Spawn(entry, move clone, ch.NewSender())
-//   pos 1: move clone — clone was bound from sm.Clone() (owned Shared<T>)
-//   pos 2: ch.NewSender() — owned-returning call
-// Both must be accepted; this is the exact shm1.bzl repro shape.
+// #693 residual, FLIPPED by #10241 (stdlib §6.8, v0.361): the rows stdlib
+// §6.8 declares take the entry plus AT MOST ONE `arg`, so
+// Domain.Spawn(entry, move clone, ch.NewSender()) binds NO row and is
+// refused at the call site.
+//
+// Shape: Domain.Spawn(Worker.Run, move clone, ch.NewSender())
+//   → refused: "Domain.Spawn takes at most one `arg`" (stdlib §6.8)
 BEZEL_TEST(channel_spawn_sink_692_693,
-           spawn_move_of_clone_bound_local_pos1_then_new_sender_pos2_accepted_30_14) {
+           spawn_move_of_clone_bound_local_pos1_then_new_sender_pos2_refused_stdlib_6_8) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class Worker "
@@ -337,14 +352,16 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         "    return 0; "
         "  end Main; "
         "end Program;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "Domain.Spawn takes at most one `arg`"));
 }
 
-// §30.14 / §28.13: move-of-clone-bound-local at pos 1 + another clone at pos 2.
-// Confirms the fix generalises: both clone-bound locals are accepted as owned
-// producers when each feeds a separate owned entry parameter.
+// #693 residual, FLIPPED by #10241 (stdlib §6.8, v0.361): the rows stdlib
+// §6.8 declares take the entry plus AT MOST ONE `arg`, so a spawn with two
+// clone-bound locals binds NO row and is refused at the call site.
 BEZEL_TEST(channel_spawn_sink_692_693,
-           spawn_move_of_clone_pos1_clone_at_pos2_accepted_30_14) {
+           spawn_move_of_clone_pos1_clone_at_pos2_refused_stdlib_6_8) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class Worker "
@@ -365,7 +382,9 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         "    return 0; "
         "  end Main; "
         "end Program;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "Domain.Spawn takes at most one `arg`"));
 }
 
 // §30.14 NEGATIVE: a borrow at pos 2 when pos 1 is move-of-clone-bound-local.
