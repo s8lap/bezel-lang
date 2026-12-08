@@ -57,33 +57,14 @@ When the caller is going to branch on whether a value is there, absence is retur
 ```bezel
 var port     := int.ParseOrNull(raw) ?? 8080;
 var greeting := config.GetOrNull("greeting") ?? "hello";
+var workers  := Environment.GetInt("WORKERS") ?? 4;
 ```
 
 The one thing `T?` cannot do is tell "absent" from "present and null", as in a dictionary whose value type is itself nullable; use `ContainsKey` or the `Try` form there (stdlib §1, §4.8).
 
-Sometimes the library has no non-throwing form. That is a gap in the library ([#8516](https://github.com/s8lap/bezel-lang/issues/8516)), not a licence for a broad `catch`. Opening a file is the common case, since there is no `OpenOrNull`. Testing `File.Exists` first doesn't help, because the file can vanish in between. Instead, write the missing form once, catching only the class that means "not there":
+Sometimes the library has no non-throwing form for a condition you expect. Opening a file that may not exist is the common case: there is no `OpenOrNull`. That is a gap in the library ([#8516](https://github.com/s8lap/bezel-lang/issues/8516)), and it is not filled by catching the exception and returning null. A helper like that turns an exception into control flow, and every caller inherits a null that no longer says why it is there. Testing `File.Exists` first doesn't help either, because the file can vanish between the test and the open.
 
-```bezel
-import System.IO;
-
-method OpenSettingsOrNull(path: string): owned FileStream?
-  try
-    return new FileStream(path, FileMode.Open, FileAccess.Read);
-  catch
-    FileNotFoundException => return null;    // expected here: no settings file yet
-  end;
-end OpenSettingsOrNull;
-
-method LoadSettings(path: string): Settings
-  using var fs := OpenSettingsOrNull(path);
-  if fs = null then
-    return Settings.Defaults();
-  end;
-  return Settings.Read(fs);                  // narrowed; disposed on every exit
-end LoadSettings;
-```
-
-A missing directory or a refused permission doesn't mean "no settings yet", so those still propagate. (The compiler does not raise these classes yet: a failed open yields a null handle, [#2286](https://github.com/s8lap/bezel-lang/issues/2286), and `File.ReadAllText` of a missing file returns `""`, [#7057](https://github.com/s8lap/bezel-lang/issues/7057). Write the arm anyway, as the spec requires.)
+Treat such an operation as the throwing form it is (§4). Call it directly, and let `FileNotFoundException` reach the code that decides what a missing file means: perhaps start-up code that reports the missing file and stops, or a request loop that answers "not found". (The compiler does not raise these classes yet: a failed open yields a null handle, [#2286](https://github.com/s8lap/bezel-lang/issues/2286), and `File.ReadAllText` of a missing file returns `""`, [#7057](https://github.com/s8lap/bezel-lang/issues/7057).)
 
 When the value is owned, use the `Try` form instead. It returns `bool`, hands the value out through `out owned`, and declares with `when true` that a `true` return means the value is non-null:
 
@@ -288,7 +269,7 @@ Finally, using a value after disposing it is a compile error, both on a straight
 |---|---|
 | A value that may legitimately be absent | `T?` (`ParseOrNull`, `GetOrNull`) with `?.`, `??` or narrowing |
 | Absent, and the value would be owned | `bool` + `out owned T? when true`; the caller writes `out using var` |
-| An expected absence the library has no form for | a small `…OrNull` helper catching the one class that means "not there"; never an `Exists` test first (#8516) |
+| An expected absence the library has no form for | the throwing form, handled where the program decides what the absence means; never an `Exists` test first, never a catch that returns null (#8516) |
 | An error decoded at or near the call, with a plain-value payload | `Result<T, E>` or a domain choice; an exhaustive `case`, or the combinators for value payloads |
 | A condition handled at a boundary, or a payload that cannot be a plain value | a typed exception, marked `IFailure` when the environment or a peer produced it |
 | A boundary | arms for the classes it can answer and an `IFailure` arm; where it must keep running, `OperationCanceledException => throw` first and one `Exception` arm last |
