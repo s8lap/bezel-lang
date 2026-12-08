@@ -20480,6 +20480,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     sit->second->kind == sema::TypeRef::Kind::Named &&
                     sit->second->declaration == ms->parent)
                     recvTy = sit->second;
+                else if (sit != genericSubstSemaTy_.end())
+                    bindBoundReceiverIfaceInst10079(sit->second, ms,
+                                                    recvInstArgs);
             }
             if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
                 recvTy->declaration == ms->parent &&
@@ -27238,7 +27241,8 @@ static const sema::TypeRef* erasedTemplateBoundCallReturnType(
         sema::MethodSymbol* ms, const sema::TypeRef* recvTy,
         const std::unordered_map<std::string_view, llvm::Type*>& genericSubst,
         const std::unordered_map<std::string_view, const sema::TypeRef*>&
-            genericSubstSemaTy) {
+            genericSubstSemaTy,
+        const sema::TypeRef** boundRefOut = nullptr) {
     if (!ms || !ms->parent || !recvTy) return nullptr;
     // The receiver must be a BARE TYPE PARAMETER: a declaration-less
     // single-part Named ref with no generic arguments.
@@ -27331,6 +27335,7 @@ static const sema::TypeRef* erasedTemplateBoundCallReturnType(
     // §14.2), so the guard is defence in depth; the root's universal members
     // are refused by sema/codegen anyway (§8.1's contract, #2457 / #5953).
     const sema::TypeSymbol* bound = nullptr;
+    const sema::TypeRef* boundRef = nullptr;
     std::vector<std::pair<const sema::GenericParamSymbol*, bool>> chain{
         {gp, rootAtTypeLevel}};
     std::unordered_set<const sema::GenericParamSymbol*> visited{gp};
@@ -27375,6 +27380,7 @@ static const sema::TypeRef* erasedTemplateBoundCallReturnType(
                 work.pop_back();
                 if (t == ms->parent) {
                     bound = b->declaration;
+                    boundRef = b;
                     break;
                 }
                 for (sema::TypeSymbol* base : t->baseTypes)
@@ -27387,6 +27393,7 @@ static const sema::TypeRef* erasedTemplateBoundCallReturnType(
     // A bound a PRIMITIVE conforms to keeps the template LIVE — see the
     // comment above.
     if (bound->isSynthesizedBuiltinInterface) return nullptr;
+    if (boundRefOut) *boundRefOut = boundRef;
     // The member's DECLARED RESULT — the placeholder value's type.  The
     // caller lowers it: a type-parameter result is the i32 placeholder here
     // (the same erasure the receiver has), and a reference result is a null
@@ -27973,10 +27980,53 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             // fix #10103 (§14.2 / §11.8 / §22.6, v0.361): the erased
             // template's BOUND-MEMBER call lowers to a placeholder value of
             // the member's declared result instead of not lowering at all.
+            const sema::TypeRef* boundRef = nullptr;
             if (const sema::TypeRef* boundRet =
                         erasedTemplateBoundCallReturnType(
                                 currentMethod_, ctx_, ms, ifaceRecvTy,
-                                genericSubst_, genericSubstSemaTy_)) {
+                                genericSubst_, genericSubstSemaTy_,
+                                &boundRef)) {
+                // fix #10079 (§14.2, v0.361): the placeholder has the
+                // member's result AT THE BOUND'S ARGUMENTS — `Get(x: T): T`
+                // reached through `where E: IGet<string>` returns `string`,
+                // which is the type sema gave the call and the enclosing
+                // expression consumes (`S(e.Get(x))` passes it to a `string?`
+                // formal). The declared, unsubstituted `T` lowered to the i32
+                // placeholder and the template failed IR verification. The
+                // bound's arguments are read positionally (through its
+                // ancestors when the member is inherited), never by name.
+                if (boundRef && boundRef->declaration) {
+                    const std::vector<std::string_view> mpNames =
+                        sema::genericParamNames(ms->parent);
+                    std::vector<const sema::TypeRef*> inst;
+                    if (boundRef->declaration == ms->parent) {
+                        inst.assign(boundRef->genericArgs.begin(),
+                                    boundRef->genericArgs.end());
+                    } else if (!mpNames.empty()) {
+                        const std::vector<std::string_view> bn =
+                            sema::genericParamNames(boundRef->declaration);
+                        if (bn.size() == boundRef->genericArgs.size()) {
+                            std::unordered_map<std::string_view,
+                                               const sema::TypeRef*> bm;
+                            for (std::size_t k = 0; k < bn.size(); ++k)
+                                bm[bn[k]] = boundRef->genericArgs[k];
+                            std::vector<std::vector<const sema::TypeRef*>> got;
+                            bool unk = false;
+                            collectIfaceInstantiations(boundRef->declaration,
+                                                       bm, ms->parent, got,
+                                                       unk);
+                            if (!unk && got.size() == 1) inst = got[0];
+                        }
+                    }
+                    if (!mpNames.empty() && inst.size() == mpNames.size()) {
+                        std::unordered_map<std::string_view,
+                                           const sema::TypeRef*> im;
+                        for (std::size_t k = 0; k < mpNames.size(); ++k)
+                            if (inst[k]) im[mpNames[k]] = inst[k];
+                        if (im.size() == mpNames.size())
+                            boundRet = substituteTypeRefLocal(boundRet, im);
+                    }
+                }
                 // A UNIT result has no value to lower to — the call's value is
                 // null on the ordinary path too, and the enclosing statement
                 // reads that as "no value" (§4.7).
@@ -29833,6 +29883,69 @@ void Emitter::collectIfaceInstantiations(
         }
         collectIfaceInstantiations(b, bm, iface, out, unknown, depth + 1);
     }
+}
+
+// fix #10079 (§14.2 / §11.2, v0.361): the bound receiver's interface
+// instantiation. §14.2: "Inside the generic body, T's surface includes IFoo's
+// members", so `e.Get(x)` under `where E: IGet<string>` is `IGet<string>`'s
+// `Get` — the interface's `T` is `string` at that call. The receiver-binding
+// arm of lowerCallDispatch installs exactly that environment for a receiver
+// WRITTEN `IGet<string>` (or `IGet<A>` with `A := string`), and the itable
+// call then reads the slot's real signature from the interface method under
+// it. A BARE `E` receiver carried no arguments for that arm to read, so the
+// interface's `T` stayed the erased i32 placeholder and the call into the
+// witness (`R.Get(x: string): string`, a `ptr` return) was typed `i32`:
+// `ret i32` in a `ptr` function (issue #10079).
+//
+// The arguments come from the RECEIVER, never from a name lookup in the
+// enclosing method's map: the substituted receiver `S` (`E := R`) implements
+// the interface at one instantiation, which `collectIfaceInstantiations`
+// reads off its base clauses (through the class chain and interface
+// inheritance, each level's arguments composed), positionally. That is the
+// instantiation whose witness the itab slot holds (§11.2 *Generic members*:
+// "The interface's substitution maps each of the interface's type parameters
+// to the implementing type's argument"), and `S` conforms to the bound, so
+// it is the bound's instantiation as well. `S` was resolved in the CALLER's
+// scope (it is the active substitution's value), so nothing it names is
+// captured by the callee environment installed here.
+//
+// Installs nothing when `S` implements the interface at several
+// instantiations or at an unresolvable one — the call then lowers exactly as
+// before.
+bool Emitter::bindBoundReceiverIfaceInst10079(
+        const sema::TypeRef* recvSubst, const sema::MethodSymbol* ms,
+        std::vector<const sema::TypeRef*>& instArgs) {
+    if (!recvSubst || !ms || !ms->parent) return false;
+    const sema::TypeSymbol* iface = ms->parent;
+    if (iface->kind != ast::TypeDeclKind::Interface) return false;
+    const std::vector<std::string_view> gpNames =
+        sema::genericParamNames(iface);
+    if (gpNames.empty()) return false;
+    if (recvSubst->kind != sema::TypeRef::Kind::Named ||
+        !recvSubst->declaration || recvSubst->declaration == iface)
+        return false;
+    const sema::TypeSymbol* sd = recvSubst->declaration;
+    const std::vector<std::string_view> sn = sema::genericParamNames(sd);
+    if (sn.size() != recvSubst->genericArgs.size()) return false;
+    std::unordered_map<std::string_view, const sema::TypeRef*> sm;
+    for (std::size_t k = 0; k < sn.size(); ++k)
+        sm[sn[k]] = recvSubst->genericArgs[k];
+    std::vector<std::vector<const sema::TypeRef*>> got;
+    bool unknown = false;
+    collectIfaceInstantiations(sd, sm, iface, got, unknown);
+    if (unknown || got.size() != 1 || got[0].size() != gpNames.size() ||
+        !descArgsConcrete(got[0]))
+        return false;
+    std::unordered_map<std::string_view, llvm::Type*> newSubst;
+    std::unordered_map<std::string_view, const sema::TypeRef*> newSema;
+    for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
+        newSubst[gpNames[gi]] = lowerTypeRef(got[0][gi]);
+        newSema[gpNames[gi]] = got[0][gi];
+        instArgs.push_back(got[0][gi]);
+    }
+    genericSubst_ = std::move(newSubst);
+    genericSubstSemaTy_ = std::move(newSema);
+    return true;
 }
 
 llvm::Value* Emitter::emitVirtualGenericDispatch(
@@ -33021,12 +33134,44 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             genericSubstSemaTy_ = std::move(extSema);
         }
     };
+    // fix #10079 (§14.2, §7.5, v0.361): `e?.Get(x)` on a bare type-parameter
+    // receiver is `e.Get(x)` when `e` is non-null (§7.5), so it binds the
+    // interface's type parameters to the instantiation the receiver's
+    // substituted type implements, through the `.` spelling's own helper
+    // (`bindBoundReceiverIfaceInst10079`), for the result shape below and
+    // for the call. The substituted receiver is read HERE, in the CALLER's
+    // substitution, before any callee environment is installed.
+    const sema::TypeRef* ncBoundRecv = nullptr;
+    {
+        const sema::TypeRef* rt = ctx_.exprType(*nm.target);
+        if (rt && rt->kind == sema::TypeRef::Kind::Named &&
+            !rt->declaration && rt->genericArgs.empty() && rt->astNode &&
+            rt->astNode->name && rt->astNode->name->parts.size() == 1 &&
+            ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface &&
+            !ms->parent->genericParams.empty()) {
+            auto sit = substSemaFind(rt);
+            if (sit != genericSubstSemaTy_.end()) ncBoundRecv = sit->second;
+        }
+    }
+    auto installNcBoundRecv = [&]() {
+        std::vector<const sema::TypeRef*> ignored;
+        if (ncBoundRecv)
+            bindBoundReceiverIfaceInst10079(ncBoundRecv, ms, ignored);
+    };
     if (auto* md0 = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
-        if (!md0->genericParams.empty() || ncExtBnd) {
+        if (!md0->genericParams.empty() || ncExtBnd || ncBoundRecv) {
             auto savedShapeSubst = genericSubst_;
             auto savedShapeSema = genericSubstSemaTy_;
             installNcExtBinding();
-            if (!md0->genericParams.empty()) applyMethodGenericSubst(call, ms);
+            installNcBoundRecv();
+            // The method's OWN type arguments are spelled in the caller's
+            // scope: under a bound-receiver environment they resolve
+            // against the saved caller maps, as lowerCallDispatch does.
+            if (!md0->genericParams.empty())
+                ncBoundRecv ? applyMethodGenericSubst(call, ms,
+                                                      &savedShapeSubst,
+                                                      &savedShapeSema)
+                            : applyMethodGenericSubst(call, ms);
             if (auto* specFnTy = methodFnType(ms))
                 retTy = specFnTy->getReturnType();
             genericSubst_ = std::move(savedShapeSubst);
@@ -33733,7 +33878,10 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     auto savedNcSubst = genericSubst_;
     auto savedNcSemaTy = genericSubstSemaTy_;
     installNcExtBinding();
-    applyMethodGenericSubst(call, ms);
+    installNcBoundRecv();  // fix #10079: see the result-shape block above
+    ncBoundRecv ? applyMethodGenericSubst(call, ms, &savedNcSubst,
+                                          &savedNcSemaTy)
+                : applyMethodGenericSubst(call, ms);
     pendingMethodCallExpr_ = &call;  // fix #6779: see lowerCall
     // fix #7538: the `?.` twin of lowerCallDispatch's call-site zero-store
     // (see `markMoveOnlyChoiceArgsMovedFrom`); this block runs on the

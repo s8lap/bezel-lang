@@ -34095,6 +34095,18 @@ private:
         const sema::TypeSymbol* iface,
         std::vector<std::vector<const sema::TypeRef*>>& out, bool& unknown,
         int depth = 0);
+    // fix #10079 (§14.2 / §11.2, v0.361): a member of a GENERIC INTERFACE
+    // called on a bare type-parameter receiver (`e.Get(x)`, `where E:
+    // IGet<string>`) whose active substitution is `recvSubst` (`E := R`).
+    // Installs the CALLEE environment that binds the interface's own type
+    // parameters to the instantiation `recvSubst` implements (`T := string`),
+    // positionally, and appends it to `instArgs` — what the receiver-binding
+    // arm does for a receiver written `IGet<string>`. Installs nothing and
+    // returns false unless that instantiation is unique and concrete. The
+    // caller saves and restores the substitution maps around the call.
+    bool bindBoundReceiverIfaceInst10079(
+        const sema::TypeRef* recvSubst, const sema::MethodSymbol* ms,
+        std::vector<const sema::TypeRef*>& instArgs);
 
     // CG-generic: emit a method body inline with the current genericSubst_
     // active, binding `this` and the parameters to the actual arguments.
