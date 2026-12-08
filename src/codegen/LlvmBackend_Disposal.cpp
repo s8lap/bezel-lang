@@ -16981,12 +16981,22 @@ bool Emitter::protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,
     if (!ps || (ps->modifier != "ref" && ps->modifier != "out")) return false;
     // The caller's slot is counted whatever the callee calls its type: a
     // specialization's `out x: T` at a function `T` is this same slot.
-    if (!protoFnType(resolveTypeParamRef(ctx_.exprType(target)))) return false;
-    llvm::Value* old = builder_.CreateLoad(ptrTy(), addr, "proto.ref.old");
+    const sema::TypeRef* declTy = ctx_.exprType(target);
+    if (!protoFnType(resolveTypeParamRef(declTy))) return false;
+    // A `ref x: T` slot at a function `T`: only that slot owns the value it
+    // held on entry, and a bare-`T` return hands back a borrow (§28.3 caller-side
+    // clause 1, v0.361), so `var old := a; a := x; return old;` would return
+    // a freed cell. The displaced reference is kept, as the type-parameter
+    // field store keeps it, until the bare-`T` return carries +1 (#9239).
+    // An `out` slot is not readable before the callee's own store.
+    const bool keepDisplaced = ps->modifier == "ref" && !protoFnType(declTy);
+    llvm::Value* old = keepDisplaced
+        ? nullptr
+        : builder_.CreateLoad(ptrTy(), addr, "proto.ref.old");
     if (protoTempVals_.count(rhs)) protoStealTemp(rhs);
     else emitClosureRetain(rhs);
     builder_.CreateStore(rhs, addr);
-    emitClosureRelease(old);
+    if (old) emitClosureRelease(old);
     return true;
 }
 }  // namespace bezel::codegen
