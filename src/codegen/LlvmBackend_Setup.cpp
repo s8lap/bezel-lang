@@ -60989,7 +60989,9 @@ bool Emitter::isFreshInlineArrayLiteralFactoryCall(
     for (std::string_view mod : ms->modifiers)
         if (mod == "virtual" || mod == "abstract" || mod == "override")
             return false;
-    const auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    // The body is read through calleeBodyDecl, the sanctioned AST read (a
+    // body walk needs the AST; an imported callee was declined above).
+    const ast::MethodDecl* md = calleeBodyDecl(ms);
     if (!md) return false;
     // Each ELEMENT must own itself too: the return-literal store does not
     // retain a borrowed FIELD element (MEASURED on r30-c1 for the non-
