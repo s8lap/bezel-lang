@@ -12641,6 +12641,42 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 }
                                 continue;
                             }
+                            // fix #10107 (§14.2 *Constraints*, v0.361): a
+                            // type-bound constraint — naming a class or
+                            // interface — IMPLIES NON-NULL T: a nullable type
+                            // argument satisfies NO type bound (the arm's own
+                            // rule, stated above). A nullable type is a
+                            // distinct type from its non-nullable form
+                            // (§7.1), so the rule is DECIDABLE on the
+                            // argument alone — it needs no conformance
+                            // knowledge — and it is read HERE, before the
+                            // arms that decide conformance and before the
+                            // declaration-less-bound deferral below.
+                            //
+                            // BEFORE THE FIX the PRIMITIVE arm read
+                            // `primitiveConformsToBuiltinInstanceIface`
+                            // without consulting `argRef->nullable`, so
+                            // `Helpers.Cmp<int?>()` at a stdlib `where T:
+                            // IComparable<T>` bound was ADMITTED (MEASURED
+                            // on r30-c1, 10c393227) where the type-naming
+                            // site refused the same argument.
+                            //
+                            // The `where T: U` arm above keeps its own
+                            // diagnostic (it names U, not the bound), so
+                            // this check sits after it.
+                            if (argRef && argRef->nullable) {
+                                report(boundSubstituted
+                                           ? spellTypeRefWithArgs(boundSubst)
+                                           : std::string(
+                                                 bound && bound->declaration
+                                                     ? bound->declaration->name
+                                                     : (bound
+                                                            ? std::string(
+                                                                  bound->headName())
+                                                            : std::string(
+                                                                  "?"))));
+                                continue;
+                            }
                             if (!bound || !bound->declaration) continue;
                             if (!argDecl) {
                                 // fix #10125 (§14.2 *Interface conformance*,

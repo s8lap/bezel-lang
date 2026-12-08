@@ -14613,6 +14613,27 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
             return bound->declaration ? std::string(bound->declaration->name)
                                       : std::string(bound->headName());
         };
+        // fix #10107 (§14.2 *Constraints*, v0.361): a type-bound constraint —
+        // naming a class or interface — IMPLIES NON-NULL T: "a nullable type
+        // argument satisfies NO type bound" (the arm's own rule, stated in
+        // the comment above). A nullable type is a distinct type from its
+        // non-nullable form (§7.1), so the rule is DECIDABLE on the argument
+        // alone — it needs no conformance knowledge — and it is read HERE,
+        // before every arm that decides conformance and before the
+        // declaration-less-bound deferral below.
+        //
+        // BEFORE THE FIX the check sat at the BOTTOM of the arm, in the
+        // named-argument leg only, so every arm that RETURNS EARLIER
+        // admitted a nullable argument: the PRIMITIVE arm (the stdlib
+        // `where T: IComparable<T>` / `IEquatable<T>` family, §14.2 rule 5)
+        // and the BUILT-IN-GENERIC arm. MEASURED on r30-c1 (10c393227):
+        // `C<int?>` and `C<string?>` were ADMITTED where `C<Plain>` was
+        // refused, and the call site (ExprTypecheck_Calls.cpp) admitted
+        // `Helpers.Cmp<int?>()` at the same bound.
+        //
+        // The diagnostic is the one the late check produced — the bound as
+        // §14.2 names it — so no diagnostic text changes.
+        if (arg->nullable) { report(boundText()); return; }
         // #1867 / §14.2 clause 5 + §28.2/§9.7: a PRIMITIVE argument against
         // `IDisposable`/`IAsyncDisposable` — which only classes implement — can
         // never conform. These auto-imported builtin interfaces resolve to a
@@ -14787,7 +14808,8 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
             return;  // built-in bound, or an open parameter marker: defer
         }
         const std::string boundName = boundText();
-        if (arg->nullable) { report(boundName); return; }
+        // fix #10107: the non-null rule is read at the TOP of this arm now,
+        // so a nullable argument never reaches this point.
         // §11.8 (v0.176, #807): a failed BFS here may be an ORDERING artifact —
         // the recurrence `class Meters: INumber<Meters>` checks this bound while
         // Meters' base list is mid-resolution (baseTypes not yet pushed). Defer
