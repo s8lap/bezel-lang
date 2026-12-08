@@ -8,7 +8,6 @@
 //! cites: 28.9
 //! expect: run
 //! output: 121500
-//! issue: 10439
 //! notes: Run(n): r = 0; the loop adds f()+1 when r is even and always f(). Traced
 //!   per n with f in n, n+1, n+2, n+3: f0 (r = 0, even): r = (n+1) + n = 2n+1;
 //!   f1: r is odd, r = 3n+2; f2: r = 3n+2 has the parity of n, then adds
