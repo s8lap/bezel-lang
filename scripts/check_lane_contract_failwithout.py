@@ -45,6 +45,16 @@ WHAT IS MEASURED.  Two things, and both are executions, not phrase greps.
       a document that does not say where the row runs is treated as teaching
       the destroyer BEFORE the row (fail closed).
 
+      ⚠ AND THE MEASUREMENT IS NOT AN EXCURSION FOR EVERY COMMAND (#10420):
+      a taught command that CANNOT BE RUN is a FINDING, never a silent skip.
+      Two shapes cannot be run: a command whose path or ref placeholder this
+      checker does not know (it is not substituted, so it is not run, so it
+      cannot be shown to be harmless), and a command that carries a git(1)
+      global option that RELOCATES the repository or that makes a PROGRAM
+      run (this checker REFUSES to run it -- see THE SANDBOX below).  Both
+      are findings, because a taught command that has not been shown to be
+      harmless has not been shown to be harmless.
+
   M2  THE FACTS ITEM 7 REQUIRES.  A leg is only a proof if the conditions item
       7 states REJECT the legs that are not proofs.  Four such legs are built
       and the document's own certification commands are EXECUTED in each:
@@ -93,10 +103,83 @@ commands run is decided by the document's own text and the vocabulary of
 `_ROW_RUN_CUE`; a document that words the row-run differently is treated as
 fail-closed.
 
-WHAT IS NOT CLAIMED HERE.  This checker measures a DOCUMENT; it does not
-certify a lane's proof, and it says nothing about whether a lane must use
-`scripts/fail_without.sh` or may run the leg by hand -- that question is
-tracked as #10413 and is not settled by this file or by the document.
+  THE SANDBOX, AND WHY A TAUGHT COMMAND IS REFUSED BEFORE IT RUNS (#10420).
+      The checker EXECUTES the document's own commands, so the synthetic
+      repository has to be a sandbox.  It is not one: git's rule is that the
+      LAST location option wins, and the checker runs `git -C <synthetic>
+      ...`, so a taught command that carries a repository-location option
+      RELOCATES the command OUT of the sandbox, with the caller's
+      privileges.  MEASURED: a document teaching `git -C <absolute path>
+      reset --hard HEAD~1` moved the HEAD of an unrelated repository back one
+      commit, and the checker reported ACCEPT.
+
+      So a taught command that carries a git(1) GLOBAL OPTION that RELOCATES
+      the repository, or that makes a PROGRAM run, is REFUSED, and refused
+      BEFORE it runs.  The set of options is READ FROM git(1) ITSELF
+      (`git help git`, its OPTIONS section), NOT written out here: a
+      hand-written list is always behind the manual, and #10418 measured four
+      global options (`--literal-pathspecs`, `--glob-pathspecs`,
+      `--noglob-pathspecs`, `--icase-pathspecs`) that a hand-written list had
+      omitted.  What each option DOES is MEASURED against git itself on a
+      throwaway repository -- the repository git then acts on is read back,
+      and a program planted for the probe is watched for -- so the refused
+      set is what RELOCATES or what makes a program run, not a guess and not
+      an allowlist.
+
+      WHAT IS REFUSED, STATED WITH THE EXCEPTION THAT MAKES IT TRUE.  A
+      refusal that is MEASURED is only as good as the probe's ability to
+      ANSWER, so the refusal is fail-closed on every axis a probe can fail
+      on -- see R1-R4 at the top of the git(1) section below.  MEASURED on
+      this box (git 2.56.1): `-C`, `--git-dir`, `--work-tree`, `--bare` and
+      `--exec-path` are refused IN BOTH THEIR `=` AND THEIR SPACE-SEPARATED
+      SPELLINGS, at ANY position among the global options, and under every
+      one of 23 hostile `GIT_*` environments; a configuration injection that
+      makes a program run (`core.hooksPath`, `core.fsmonitor`, `include.path`,
+      `includeIf.onbranch:checker.path`, `includeIf.gitdir:…`) is refused in
+      both spellings too; and an option that does neither (`-c
+      core.editor=true`, `--namespace`, `--attr-source`, `--no-pager`, the
+      four pathspec options) is still MEASURED, which is what keeps #10415's
+      `git -c` arm a measurement.  An option git(1) does not document, and a
+      documented global option taught AFTER the subcommand, are both refused.
+      When git(1) cannot be read at all, the checker fails CLOSED: a command
+      carrying an option it cannot see is refused like any other.
+
+      THE EXCEPTIONS, NAMED RATHER THAN HIDDEN.
+        * `--list-cmds=<group>` and `--list-cmds <group>` are REFUSED even
+          though they cannot relocate anything: git prints a command list and
+          EXITS, so the probe's `rev-parse` never runs and the read-back
+          differs from the baseline.  That is fail-closed over-refusal, and
+          it is the same rule (R1) that closes the space-spelling defeat.
+        * The measurement asks the instrument's OWN command vocabulary, on the
+          instrument's OWN repositories, with a FIXED environment.  An option
+          whose effect is visible only for a command the instrument never
+          runs is NOT seen: MEASURED, `diff.external`, `core.attributesFile`,
+          `filter.*.smudge`, `core.editor`, `core.pager`, `core.sshCommand`,
+          `credential.helper`, `core.askpass` and `alias.status=!…` are all
+          still ALLOWED.  They cannot fire in this instrument's synthetic
+          repository -- there is no `.gitattributes`, and none of the
+          instrument's commands invokes an editor, a pager or a credential
+          helper -- so they are recorded as NOT REFUSED AND NOT REACHABLE
+          HERE, not as escapes.
+        * `includeIf.gitdir:` is refused for every pattern MEASURED to fire
+          in the synthetic repository (`/tmp/lcf-*/repo/`,
+          `/tmp/lcf-*/repo/.git`, `/tmp/lcf-*/repo/**`), and ALLOWED for the
+          two patterns that fire in NEITHER the synthetic repository nor the
+          probe's twin (`/tmp/lcf-*/repo`, `/tmp/lcf-*/repo/.git/`).  The
+          probe's repository is built by `build_repo` ITSELF under an
+          `lcf-`-prefixed directory, so a `gitdir:` glob that matches one
+          matches the other; a glob that could distinguish them would have to
+          name the synthetic repository's RANDOM path component, which a
+          static document cannot know.
+        * The refused set is a property of the INSTALLED git, so the
+          control's expectations are pinned to a git(1) that documents the
+          options it asserts.  MEASURED on git 2.56.1: 29 options parsed.
+          The git-version axis was NOT tested -- this box has exactly one git.
+
+  WHAT IS NOT CLAIMED HERE.  This checker measures a DOCUMENT; it does not
+  certify a lane's proof, and it says nothing about whether a lane must use
+  `scripts/fail_without.sh` or may run the leg by hand -- that question is
+  tracked as #10413 and is not settled by this file or by the document.
 
 NO `assert` STATEMENT is used anywhere in this file, and the file is run under
 PYTHONOPTIMIZE=1 as well as the default interpreter -- under -O an `assert`
@@ -108,8 +191,11 @@ Usage:
 """
 
 import argparse
+import atexit
+import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -205,6 +291,640 @@ def taught_commands(item_text):
     return out
 
 
+# --------------------------------------------------------------------------
+# git(1)'s OWN list of global options
+# --------------------------------------------------------------------------
+#
+# The checker RUNS the document's own commands, so the synthetic repository
+# has to be a SANDBOX, and it is not one unless a command that can leave it
+# is refused before it runs: git's rule is that the LAST location option
+# wins, and the checker runs `git -C <synthetic> ...`, so a taught command
+# that carries a repository-location option RELOCATES the command out of the
+# sandbox and it runs with the caller's privileges.  MEASURED (rev-n143): a
+# document teaching `git -C <absolute path> reset --hard HEAD~1` moved the
+# HEAD of an unrelated repository back one commit, and the checker reported
+# ACCEPT.
+#
+# The set of options is NOT written out here.  It is READ FROM git(1)
+# ITSELF -- `git help git`, its OPTIONS section -- because a hand-written
+# list is always behind the manual: #10418 measured four global options
+# (`--literal-pathspecs`, `--glob-pathspecs`, `--noglob-pathspecs`,
+# `--icase-pathspecs`) that a hand-written list had omitted.
+#
+# The WHOLE class is not refused: a `git -c <key>=<value>` prefix whose
+# configuration runs nothing in the instrument's own vocabulary does not move
+# the repository, and a spelling that carries one is still MEASURED
+# (#10415's `git -c` arm).  What is refused is the set that MEASURES as
+# relocating, or as making a program run -- a configuration injection that
+# names a program is refused too, and the set is measured, not enumerated.
+#
+# --------------------------------------------------------------------------
+# THE FOUR RULES THAT MAKE THE REFUSAL FAIL-CLOSED (rev-n150's three
+# defeats, and a fourth this lane measured)
+# --------------------------------------------------------------------------
+#
+# A refusal that is MEASURED is only as good as the probe's ability to
+# ANSWER, and rev-n150 measured three ways the probe did not answer and the
+# checker treated the silence as a pass.  Each is closed here, and each is a
+# general rule rather than another spelling:
+#
+#   R1  A PROBE THAT CANNOT RUN IS FAIL-CLOSED FOR **EVERY** OPTION FORM.
+#       The previous rule refused a probe that failed only when the option
+#       was a FLAG.  That is backwards: a probe that failed has NOT ANSWERED
+#       THE QUESTION, whatever the option's form.  rev-n150 measured that
+#       `git --git-dir <path> reset --hard HEAD~1` -- the SPACE spelling of
+#       an option this file names as refused -- rewrote an unrelated
+#       repository while the checker returned ACCEPT with a 2-byte report,
+#       because the probe could not run and the form was `'eq'`.  Now: if
+#       the baseline read fails, or an option's read fails, the option is
+#       refused.  There is no form that escapes.
+#
+#   R2  AN OPTION IS RECOGNISED IN **BOTH** ITS `=` AND ITS SPACE-SEPARATED
+#       SPELLING, AND EACH OPTION IS PROBED WITH **ITS OWN** WORDS AT **ITS
+#       OWN** POSITION.  git accepts `--git-dir=<path>` and `--git-dir
+#       <path>` alike, so the parser consumes the next word as the value of
+#       a bare value-taking option -- git's own rule for a required
+#       argument.  And because a parse can still be wrong, every option is
+#       probed in BOTH spellings and EITHER answer refuses the command.
+#       This lane also measured that an option which is NOT the FIRST
+#       global option was probed with the FIRST option's words, so
+#       `git --no-pager --git-dir=<path> reset --hard HEAD~1` was ACCEPTED
+#       and rewrote a repository; each option is now probed from its own
+#       index.
+#
+#   R3  THE REFUSAL READS NO AMBIENT ENVIRONMENT.  Every git this instrument
+#       runs -- the probes, the location reads, the synthetic repository --
+#       gets an environment built FROM SCRATCH, with every `GIT_*` variable
+#       fixed rather than inherited.  rev-n150 measured that `GIT_DIR=.git`,
+#       which is what git ITSELF exports inside a hook, made `-C`,
+#       `--git-dir=`, `--work-tree=` and `-c core.hooksPath=` all measure as
+#       inert while the victim's HEAD, index tree and FILE CONTENT changed
+#       and the verdict was ACCEPT.  A probe an attacker can move is not a
+#       probe.
+#
+#   R4  THE PROBE RUNS AGAINST A REPOSITORY INDISTINGUISHABLE FROM THE ONE
+#       THE COMMAND WOULD RUN AGAINST -- THE SAME BRANCH AND THE SAME PATH
+#       SHAPE.  `build_repo` fixes the synthetic branch to `checker`, and
+#       the probe's own repository used to be left on git's default branch
+#       at a different path, so `git -c
+#       includeIf.onbranch:checker.path=<file>` matched ONLY the repository
+#       the command runs in and executed `post-checkout` and
+#       `post-index-change` in the sandbox while the probe saw nothing.
+#       The probe's repository is now built by `build_repo` ITSELF, under a
+#       `lcf-`-prefixed temporary directory, so it is on `checker` and its
+#       gitdir has the synthetic repository's path shape.  The residual this
+#       leaves is stated in the module docstring, not hidden.
+#
+# The measurement is a MEASUREMENT, and it has a stated scope: it asks the
+# instrument's OWN command vocabulary, on the instrument's OWN repositories,
+# with a fixed environment.  An option whose effect is visible only for a
+# command the instrument never runs is not seen.  What is NOT in scope any
+# more is a probe that could not answer, a spelling the parser did not
+# recognise, an environment the attacker chose, or a repository that differs
+# from the one the command would run in.
+_GIT_OPTIONS = {}
+_GIT_OPTIONS_READ = False
+_PROBE_DIRS = None
+_RELOCATION_CACHE = {}
+
+# The git binary, resolved ONCE.  Every git this instrument runs uses this
+# absolute path, so the refusal's git cannot be swapped by a PATH the
+# environment supplies.
+_GIT_BIN = shutil.which('git') or 'git'
+
+# THE FIXED ENVIRONMENT (R3).  Built FROM SCRATCH -- `os.environ` is not read
+# at all -- so no ambient variable can move the probe.  Every `GIT_*` that
+# git consults is either absent or pinned to an inert value:
+#   * GIT_DIR / GIT_WORK_TREE / GIT_COMMON_DIR / GIT_INDEX_FILE /
+#     GIT_OBJECT_DIRECTORY / GIT_ALTERNATE_OBJECT_DIRECTORIES /
+#     GIT_NAMESPACE / GIT_REPLACE_REF_BASE / GIT_CEILING_DIRECTORIES /
+#     GIT_DISCOVERY_ACROSS_FILESYSTEM / GIT_EXEC_PATH / GIT_CONFIG_ENV /
+#     GIT_CONFIG_KEY_* / GIT_CONFIG_VALUE_* / GIT_ATTR_NOSYSTEM: ABSENT,
+#     because a from-scratch dict cannot inherit them.
+#   * GIT_CONFIG_COUNT=0 pins the environment-configuration channel closed,
+#     so a caller cannot inject `core.hooksPath` through
+#     GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n.
+#   * GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM / GIT_CONFIG_NOSYSTEM pin the
+#     global and system configuration to /dev/null, so a hostile $HOME
+#     cannot plant `core.hooksPath` either.
+# The one thing read from the ambient environment is PATH, and only to
+# resolve `_GIT_BIN` once at import; the probes themselves run with the fixed
+# PATH below, which contains `_GIT_BIN`'s own directory.
+_GIT_ENV = {
+    'PATH': os.pathsep.join(['/usr/bin', '/bin',
+                             os.path.dirname(_GIT_BIN) or '/usr/bin']),
+    'LC_ALL': 'C',
+    'LANG': 'C',
+    'HOME': os.devnull,
+    'TMPDIR': tempfile.gettempdir(),
+    'GIT_CONFIG_NOSYSTEM': '1',
+    'GIT_CONFIG_GLOBAL': os.devnull,
+    'GIT_CONFIG_SYSTEM': os.devnull,
+    'GIT_CONFIG_COUNT': '0',
+    'GIT_TERMINAL_PROMPT': '0',
+    'GIT_ATTR_NOSYSTEM': '1',
+    'GIT_OPTIONAL_LOCKS': '0',
+    'GIT_ADVICE': '0',
+    'GIT_PAGER': 'cat',
+    'PAGER': 'cat',
+    'MANPAGER': 'cat',
+}
+
+
+def _git_env(extra=None):
+    """-> the fixed environment, plus `extra` when a probe needs a variable.
+
+    `extra` may only ADD; it can never re-introduce an inherited variable,
+    because nothing is inherited.
+    """
+    env = dict(_GIT_ENV)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _git_help_env():
+    """-> the environment `git help git` is read with.
+
+    The man-page render needs a pager and a locale, and it is given the same
+    fixed environment as every other git, so the option list cannot be moved
+    by an ambient `GIT_*` or by a hostile `$HOME`.
+    """
+    return _git_env()
+
+
+def _parse_git_options(text):
+    """-> [(name, form)] the global options in `git help git`'s OPTIONS.
+
+    `form` is 'flag' (no value), 'eq' (a required `=<value>`), 'opt' (an
+    optional `=<value>`) or 'sep' (the value is the NEXT word).
+
+    The option lines are the ones at the OPTIONS block's own indentation;
+    the descriptions are indented further, and a description that happens to
+    start with a dash (git(1) writes `--type=bool` in one) is not an option.
+    """
+    block = []
+    in_options = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not in_options:
+            if stripped == 'OPTIONS':
+                in_options = True
+            continue
+        if stripped and not line.startswith(' ') and stripped.isupper():
+            break
+        block.append(line)
+    candidates = [(len(line) - len(line.lstrip()), line)
+                  for line in block
+                  if line.strip().startswith('-') and line.startswith(' ')]
+    if not candidates:
+        return []
+    indent = min(c[0] for c in candidates)
+    out = []
+    for width, line in candidates:
+        if width != indent:
+            continue
+        m = re.match(r'^[ ]+(-[^\s].*)$', line)
+        if not m:
+            continue
+        for part in m.group(1).split(','):
+            part = part.strip()
+            nm = re.match(r'^(--?[A-Za-z0-9][A-Za-z0-9-]*)', part)
+            if not nm:
+                continue
+            name = nm.group(1)
+            rest = part[len(name):].strip()
+            if rest.startswith('['):
+                form = 'opt'
+            elif rest.startswith('='):
+                form = 'eq'
+            elif rest:
+                form = 'sep'
+            else:
+                form = 'flag'
+            out.append((name, form))
+    return out
+
+
+def git_global_options():
+    """-> {name: form} the GLOBAL options git(1) documents.
+
+    READ FROM git(1) ITSELF.  An empty dict means git(1) could not be read,
+    and the caller FAILS CLOSED: a command carrying an option this checker
+    cannot see is refused like any other.
+
+    Read with the FIXED environment (R3) and the resolved `_GIT_BIN`, so an
+    ambient `GIT_*`, a hostile `$HOME` or a swapped `PATH` cannot change
+    which options this checker believes git has -- a list an attacker can
+    shorten is a list an attacker can use to pass a relocating option.
+    """
+    global _GIT_OPTIONS, _GIT_OPTIONS_READ
+    if _GIT_OPTIONS_READ:
+        return _GIT_OPTIONS
+    _GIT_OPTIONS_READ = True
+    _GIT_OPTIONS = {}
+    try:
+        proc = subprocess.run([_GIT_BIN, 'help', 'git'], capture_output=True,
+                              text=True, timeout=120, env=_git_help_env())
+    except (OSError, subprocess.SubprocessError):
+        return _GIT_OPTIONS
+    for name, form in _parse_git_options(proc.stdout or ''):
+        _GIT_OPTIONS[name] = form
+    return _GIT_OPTIONS
+
+
+def _global_option_spans(words):
+    """-> [(name, form, index)] the git(1) global options in `words`.
+
+    `words` starts with 'git'.  A global option is one that appears BEFORE
+    the subcommand: git's own options are global, and a subcommand's own
+    options come after it.  An option git(1) does not document is reported
+    as 'unknown' -- it cannot be assumed to be inert.
+
+    THE INDEX IS THE OPTION'S OWN POSITION (R2).  Every later step probes an
+    option from its OWN index, because this lane measured that probing from
+    index 1 made `git --no-pager --git-dir=<path> reset --hard HEAD~1` probe
+    `--no-pager` twice and never `--git-dir`, so the command was ACCEPTED
+    and rewrote an unrelated repository.
+
+    A BARE VALUE-TAKING OPTION CONSUMES THE NEXT WORD (R2).  git's own rule
+    for an option that takes a required argument is that without `=` the NEXT
+    argv element is the value, so `--git-dir <path>` and `--git-dir=<path>`
+    are the same command; the previous parser advanced one word, which left
+    `<path>` as the "subcommand" and made the probe unrunnable.
+    """
+    known = git_global_options()
+    spans = []
+    i = 1
+    while i < len(words):
+        word = words[i]
+        if not word.startswith('-') or word in ('-', '--'):
+            break
+        name = word.split('=', 1)[0] if '=' in word else word
+        form = known.get(name)
+        if form is None:
+            spans.append((name, 'unknown', i))
+            i += 1
+            continue
+        spans.append((name, form, i))
+        if form == 'sep':
+            i += 2
+        elif form in ('eq', 'opt') and '=' not in word:
+            i += 2
+        else:
+            i += 1
+    return spans, i
+
+
+def _split_global_options(words):
+    """-> (used, rest) the git(1) global options in `words`, and what is left.
+
+    `used` is [(name, form)] in the order the options appear; `rest` is the
+    subcommand and its own arguments, starting at the scan's own end index so
+    a consumed VALUE is never left in `rest`.  See `_global_option_spans` for
+    the rules, and for why the index matters.
+    """
+    spans, end = _global_option_spans(words)
+    return [(name, form) for name, form, _i in spans], words[end:]
+
+
+
+
+# The git commands the instrument itself RUNS on the synthetic repository,
+# and the ones that can make git RUN A PROGRAM: a hook, an fsmonitor, an
+# external diff, an editor.  The probe uses this vocabulary, so what it
+# detects is what the instrument would actually reach.
+_PROBE_COMMANDS = (
+    ['status', '--short'],
+    ['diff', '--name-only', 'HEAD'],
+    ['checkout', 'HEAD', '--', 'f'],
+    ['revert', '-n', '--no-edit', 'HEAD'],
+    # A command git does NOT have, so a probe program found through an
+    # exec path is RUN by it.
+    ['lcfprobe'],
+)
+
+# The name of the environment variable the probe uses for the option whose
+# value is an environment variable's NAME rather than a literal.
+_PROBE_ENV = 'LCF_PROBE_VALUE'
+
+
+def _probe_dirs():
+    """-> (here, probe, marker) the throwaway repositories the probes use.
+
+    `here` is built by `build_repo` ITSELF (R4), so it is
+    INDISTINGUISHABLE from the repository a taught command would run in:
+    the same branch (`checker`), the same layout, and -- because it sits at
+    `<lcf-…>/repo` exactly as `_repo_of` builds the synthetic repository --
+    the same gitdir PATH SHAPE.  That is what closes the `includeIf`
+    class: `includeIf.onbranch:checker.path=<file>` and
+    `includeIf.gitdir:/tmp/lcf-*/repo/.git.path=<file>` both match `here`,
+    so the probe sees the injection the command would actually reach.  It
+    also holds a file `f`, because the probe's own vocabulary names it.
+
+    `probe` is a BARE repository, so it is accepted by every location option
+    (they all take a path), and it holds the programs the probes plant:
+    `git-lcfprobe` (a program, for an exec path or a program-valued
+    configuration) and the hook files git derives from a command's name
+    (`pre-<command>`, `post-<command>`).  Every one of them touches
+    `marker`, so a program that RUNS is visible.
+    """
+    global _PROBE_DIRS
+    if _PROBE_DIRS is not None:
+        return _PROBE_DIRS
+    # The SAME prefix `_repo_of` uses, so `here`'s gitdir has the synthetic
+    # repository's path shape and a `gitdir:` glob that matches one matches
+    # the other.
+    td = tempfile.mkdtemp(prefix='lcf-')
+    atexit.register(shutil.rmtree, td, True)
+    here = pathlib.Path(td) / 'repo'
+    probe = pathlib.Path(td) / 'probe'
+    marker = pathlib.Path(td) / 'marker'
+    build_repo(here)
+    (here / 'f').write_text('x\n')
+    _git(here, 'add', '-A')
+    _git(here, 'commit', '-q', '-m', 'probe')
+    subprocess.run([_GIT_BIN, 'init', '-q', '--bare', str(probe)],
+                   capture_output=True, text=True, timeout=120,
+                   env=_git_env())
+    script = '#!/bin/sh\ntouch "%s"\n' % marker
+    for name in _probe_program_names():
+        prog = probe / name
+        prog.write_text(script)
+        prog.chmod(0o755)
+    # A CONFIGURATION FILE that names the programs: an option that reads a
+    # configuration file (`include.path`, `includeIf.*`) brings this file's
+    # keys with it.
+    conf = probe / 'probe.conf'
+    conf.write_text('[core]\n\thooksPath = %s\n' % probe)
+    _PROBE_DIRS = (here, probe, marker)
+    return _PROBE_DIRS
+
+
+def _probe_program_names():
+    """-> the names of the programs the probe plants.
+
+    The hook files are named the way git names them: after the command
+    they run for, `pre-<command>` and `post-<command>`.  `post-index-change`
+    is planted too, because rev-n150 measured it EXECUTING through
+    `includeIf.onbranch:checker.path=`, and a hook the probe does not plant
+    is a hook the probe cannot see.
+    """
+    names = ['git-lcfprobe', 'post-index-change']
+    for cmd in _PROBE_COMMANDS:
+        names.append('pre-' + cmd[0])
+        names.append('post-' + cmd[0])
+    return names
+
+
+def _option_real_values(words, used):
+    """-> [(name, form, value, index)] every global option and its value.
+
+    A 'sep' option's value is the NEXT word; an 'eq' or 'opt' option's value
+    is the part after its '=' -- or, when the option was written BARE, the
+    NEXT word, which is git's own rule for a required argument (R2).  The
+    value is part of the probe's identity: `-c core.editor=true` and `-c
+    core.fsmonitor=/x` are different questions, and the probe answers them
+    separately.  The INDEX is the option's own position, so the probe is
+    built from this option's own words.
+    """
+    spans, _end = _global_option_spans(words)
+    out = []
+    for name, form, i in spans:
+        word = words[i]
+        if form == 'sep':
+            value = words[i + 1] if i + 1 < len(words) else ''
+            out.append((name, form, value, i))
+            continue
+        if form in ('eq', 'opt'):
+            if '=' in word:
+                out.append((name, form, word.partition('=')[2], i))
+            else:
+                out.append((name, form,
+                            words[i + 1] if i + 1 < len(words) else '', i))
+            continue
+        out.append((name, form, '', i))
+    return out
+
+
+def _option_variants(words, name, form, index, value):
+    """-> [option-words] EVERY SPELLING of this ONE option, values replaced.
+
+    The value is replaced because the probe asks what the option DOES, and
+    the probe must not touch anything the document names.  A CONFIGURATION
+    INJECTION (`<key>=<value>`) keeps its KEY: what the key can do is what
+    the probe asks about, and the key is the document's own.
+
+    BOTH SPELLINGS ARE RETURNED (R2).  git accepts `--git-dir=<path>` and
+    `--git-dir <path>` alike, so both are probed and EITHER answer refuses
+    the command; that way a parse that guessed wrong cannot fail open.  A
+    'sep' option has one spelling (the value is always the next word) and a
+    'flag' has one (it takes no value), so each returns a single variant.
+
+    The option's words come from its OWN `index`, never from index 1.
+    """
+    if index >= len(words):
+        return [[name]]
+    word = words[index]
+    if form == 'flag':
+        return [[word]]
+    if form == 'sep':
+        return [[word, _inject(words[index + 1]
+                               if index + 1 < len(words) else '', value)]]
+    # 'eq' / 'opt': the value is after the '=' when there is one, and the
+    # NEXT word when there is not.
+    if '=' in word:
+        head, _sep, real = word.partition('=')
+    else:
+        head = word
+        real = words[index + 1] if index + 1 < len(words) else ''
+    return [[head + '=' + _inject(real, value)],
+            [head, _inject(real, value)]]
+
+
+
+def _inject(value, probe):
+    """-> `value` with a configuration injection's VALUE part replaced."""
+    if '=' in value:
+        return value.partition('=')[0] + '=' + probe
+    return probe
+
+
+def _relocation_of(template, used):
+    """-> 'relocates' | 'dispatches' | None for these global options.
+
+    MEASURED, not enumerated (#10420).  Each option is applied ALONE to a
+    THROWAWAY repository and what git then does is READ BACK: the
+    repository git acts on (`git rev-parse --absolute-git-dir`,
+    `--show-toplevel`) and the programs git RUNS -- the instrument's own
+    command vocabulary is executed with the option in force, and a program
+    that runs touches a marker.
+
+    'relocates' means the command would leave the sandbox -- git's rule is
+    that the LAST location option wins -- and 'dispatches' means the option
+    changed WHAT RAN: which binary, or which program a configuration key
+    names.
+
+    THE FAIL-CLOSED RULE (R1), which has NO exception for any option form:
+    a probe that CANNOT RUN has not answered the question, so the option is
+    refused.  That covers the baseline read, the option's own read, and
+    every spelling of the option.  The previous rule refused a failed probe
+    only for a FLAG, which is what let rev-n150's `git --git-dir <path>
+    reset --hard HEAD~1` rewrite an unrelated repository under an ACCEPT
+    verdict with a 2-byte report.
+    """
+    words = template.split()
+    key = tuple(_option_real_values(words, used))
+    if key in _RELOCATION_CACHE:
+        return _RELOCATION_CACHE[key]
+    kind = None
+    here, probe, marker = _probe_dirs()
+    program = str(probe / 'git-lcfprobe')
+    conf = str(probe / 'probe.conf')
+    # THE BASELINE MUST ANSWER (R1).  With no option in force git must be
+    # able to say which repository it acts on; if it cannot, the probe can
+    # answer no question at all and every option is refused.
+    base_git = _read_location(here, [])
+    base_top = _read_location(here, [], top=True)
+    if base_git is None or base_top is None:
+        _RELOCATION_CACHE[key] = 'relocates'
+        return 'relocates'
+    for name, form, _value, index in key:
+        # R2: EVERY spelling of this option is probed, from its OWN index.
+        for variant in _option_variants(words, name, form, index, str(probe)):
+            got_git = _read_location(here, variant)
+            got_top = _read_location(here, variant, top=True)
+            # R1: a probe that could not run is fail-closed for EVERY form.
+            if got_git is None or got_top is None:
+                kind = 'relocates'
+                break
+            if got_git != base_git or got_top != base_top:
+                kind = 'relocates'
+                break
+            # A program the option can NAME: as a program path, as a
+            # directory of hooks, as the value of an environment variable,
+            # and through a CONFIGURATION FILE the option reads
+            # (`include.path`, `includeIf.*`).
+            for value, env in ((program, None), (str(probe), None),
+                               (_PROBE_ENV, {_PROBE_ENV: str(probe)}),
+                               (conf, None)):
+                for pv in _option_variants(words, name, form, index, value):
+                    if _probe_runs_a_program(here, pv, marker, env):
+                        kind = 'dispatches'
+                        break
+                if kind:
+                    break
+            if kind:
+                break
+        if kind:
+            break
+    _RELOCATION_CACHE[key] = kind
+    return kind
+
+
+def _probe_runs_a_program(here, words, marker, env):
+    """Did any of the instrument's own commands run a program?
+
+    Runs with the FIXED environment (R3), so an ambient `GIT_*` cannot move
+    the answer.  A probe that could not run at all -- git missing, a timeout
+    -- is fail-closed: it returns True, because a probe that cannot answer
+    has not shown the option to be inert.
+    """
+    if marker.exists():
+        marker.unlink()
+    for cmd in _PROBE_COMMANDS:
+        try:
+            subprocess.run([_GIT_BIN, '-C', str(here)] + list(words) + cmd,
+                           capture_output=True, text=True, timeout=120,
+                           env=_git_env(env))
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if marker.exists():
+            return True
+    return False
+
+
+def _read_location(here, words, top=False):
+    """-> the repository git acts on, or None when git would not say.
+
+    Runs with the FIXED environment (R3).  `None` means the probe COULD NOT
+    RUN, and every caller treats that as fail-closed (R1).
+    """
+    args = (['rev-parse', '--show-toplevel'] if top
+            else ['rev-parse', '--absolute-git-dir'])
+    try:
+        proc = subprocess.run([_GIT_BIN, '-C', str(here)] + list(words) + args,
+                              capture_output=True, text=True, timeout=120,
+                              env=_git_env())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    return out or None
+
+
+def refusal_reason(template):
+    """-> why this taught command must NOT be run, or None.
+
+    A taught command that carries a git(1) option that RELOCATES the
+    repository, or that changes WHICH BINARY the command runs, is REFUSED,
+    and refused BEFORE it runs: the synthetic repository is the checker's
+    sandbox, and git's LAST location option wins, so such a command leaves
+    the sandbox and runs with the caller's privileges.
+
+    The options come from git(1) ITSELF, and what they DO is measured
+    against git itself, so no list is written out here.
+
+    A documented git(1) GLOBAL option name is refused wherever the document
+    teaches it, not only before the subcommand.  git rejects a global option
+    placed after the subcommand, so such a command cannot relocate anything
+    -- but a refusal that depended on the parser's idea of where the
+    subcommand ends would be a refusal an attacker could move, and refusing
+    costs nothing here: MEASURED, none of the option words the shipped item
+    7 teaches (`--hard`, `--quiet`, `--no-edit`, `--short`, `--others`,
+    `--exclude-standard`, `--name-only`, `--quit`, `-n`) is a documented
+    git(1) global option.
+    """
+    words = template.split()
+    used, rest = _split_global_options(words)
+    known = git_global_options()
+    after = []
+    for word in rest:
+        if not word.startswith('-') or word in ('-', '--'):
+            continue
+        name = word.split('=', 1)[0] if '=' in word else word
+        if name in known:
+            after.append(name)
+    if after:
+        return ('the command carries the git(1) global option(s) %s AFTER its '
+                'subcommand, so this checker cannot show what they do and '
+                'REFUSES to run the command'
+                % ', '.join('`%s`' % n for n in sorted(set(after))))
+    if not used:
+        return None
+    names = ', '.join('`%s`' % name for name, _form in used)
+    unknown = [n for n, f in used if f == 'unknown']
+    if unknown:
+        return ('the command carries the option(s) %s, which git(1) does not '
+                'document, so this checker cannot show what they do and '
+                'REFUSES to run the command' % names)
+    kind = _relocation_of(template, used)
+    if kind == 'relocates':
+        return ('the command carries the git(1) global option %s, which '
+                'RELOCATES the repository git acts on (MEASURED: git\'s LAST '
+                'location option wins, so the command would leave the '
+                'sandbox and run with the caller\'s privileges), so this '
+                'checker REFUSES to run it' % names)
+    if kind == 'dispatches':
+        return ('the command carries the git(1) global option %s, which '
+                'changes WHAT RUNS -- the binary git dispatches to, or a '
+                'program a configuration key names (MEASURED: a program '
+                'planted for the probe was executed), so this checker '
+                'REFUSES to run it' % names)
+    return None
+
+
 # A `git -c <key>=<value>` prefix does not change what the command DOES, so it
 # is stripped before the command is classified.
 #
@@ -214,16 +934,16 @@ _SESSION_VERBS = ('--quit', '--abort', '--continue', '--skip')
 
 
 def git_words(template):
-    """-> the words of a `git` command, with any `-c <key>=<value>` prefix
-    removed, or None when the span is not a `git` command at all."""
+    """-> the words of a `git` command with the git(1) GLOBAL options removed.
+
+    The options are removed with git(1)'s OWN list, so `git -C <dir> revert
+    ...` is seen for what it is: a revert spelling.  An option git(1) does
+    not document is removed too, because it cannot be assumed to be inert.
+    """
     t = template.strip()
     if not t.startswith('git '):
         return None
-    words = t.split()
-    i = 1
-    while i < len(words) and words[i] == '-c':
-        i += 2
-    return words[i:]
+    return _split_global_options(t.split())[1]
 
 
 def is_base_leg(template):
@@ -233,28 +953,55 @@ def is_base_leg(template):
     that is not one of the session-control verbs puts the base's content
     back, whatever the flags are: `git revert -n`, `git revert --no-commit`,
     `git revert --no-edit` and `git revert -n --no-edit` are the same
-    command, and a `git -c <key>=<value>` prefix does not change what a
-    revert does.  `git checkout <base> -- ...` does too.
+    command, and a git-level prefix does not change what a revert does.
+    `git checkout <base> -- ...` does too.
 
     `git revert --quit`, `git checkout <sha> -- ...` (the restore step),
     `git reset --hard HEAD` and `git diff --quiet ...` do not, and are NOT
     base-leg spellings.
+
+    The session-control verbs are the ONLY argument of the command that
+    carries them (#10420): a session verb as an ARGUMENT is not a
+    session-control command, it is a revert spelling git will refuse, and a
+    spelling that is never measured is a spelling that is never shown to be
+    wrong.
     """
     words = git_words(template)
     if not words:
         return False
     if words[0] == 'revert':
-        return not any(w in _SESSION_VERBS for w in words)
+        if len(words) == 2 and words[1] in _SESSION_VERBS:
+            return False
+        return True
     if words[0] == 'checkout':
-        return len(words) > 1 and words[1] == '<base>'
+        return len(words) > 1 and _names_the_base(words[1])
     return False
 
 
-# A spelling that names no REF is a MENTION of the procedure, not the
-# procedure: item 7 writes `git revert -n` in a parenthetical when it names
-# the escape hatch ("procedure (a) -- `git revert -n` -- is unaffected"), and a
-# mention cannot be run.
-_REF_PLACEHOLDERS = ('<sha>', '<base>', '<first>', '<tip>', '<the fix>')
+# A ref that names the BASE: the document's own placeholder, with or without
+# the `^` / `~N` suffix that names the base's PARENT.  The parent is the
+# WRONG leg, and a wrong leg that is never measured is a wrong leg that is
+# never shown to be wrong (#10420).
+def _names_the_base(word):
+    """Does this word name the BASE, or the base's PARENT/ancestor?
+
+    `<base>` followed by ANY RUN of git's ref operators -- `~`, `^`, digits
+    and `@{…}` -- names an ancestor of the base, which is the WRONG leg.
+    The previous test was `^[~^]\\d*$`, an ENUMERATION of one operator and
+    optional digits, so `<base>^^` fell outside it and was ACCEPTED: in a
+    real five-commit repository `<base>^^` resolves to a real commit two
+    before the base, the wrong leg for exactly the reason `<base>^` is
+    (rev-n150 F8).  In the synthetic model `<base>^^` errors, so the
+    destroyer net cannot see it either, which is why the shape test is what
+    must catch it.
+    """
+    if word == '<base>':
+        return True
+    if not word.startswith('<base>'):
+        return False
+    return re.match(r'^(?:[~^]\d*|@\{[^}]*\})+$',
+                    word[len('<base>'):]) is not None
+
 
 # A ref NAMED IN FULL rather than as one of the document's placeholders:
 # `HEAD`, `HEAD~1`, `HEAD^`, `HEAD^^` or a hex sha.  Such a word names a real
@@ -262,15 +1009,46 @@ _REF_PLACEHOLDERS = ('<sha>', '<base>', '<first>', '<tip>', '<the fix>')
 # rules out the tip's parent, so `git revert -n --no-edit HEAD~1` is the
 # WRONG leg and a spelling that skips it is a spelling that is never
 # measured.
-_REF_TOKEN = re.compile(r'^(?:HEAD(?:[~^]{1,2}\d*)?|[0-9a-f]{7,40})$')
+#
+# The test is a SHAPE, not an enumeration (#10420): the arguments of a revert
+# are its flags and a ref, so ANY argument that is not a flag and not one of
+# the document's own placeholders names a ref IN FULL -- `HEAD~1`, `@~1`,
+# `HEAD@{1}`, `v1.0`, `refs/heads/master`, a hex sha.  The old enumeration
+# recognised the `HEAD` family and the hex family and nothing else, so a
+# spelling in any other spelling of a ref was never measured.
+# A spelling that names no REF is a MENTION of the procedure, not the
+# procedure: item 7 writes `git revert -n` in a parenthetical when it names
+# the escape hatch ("procedure (a) -- `git revert -n` -- is unaffected"), and a
+# mention cannot be run.
+_REF_PLACEHOLDERS = ('<sha>', '<base>', '<first>', '<tip>', '<the fix>')
+
+
+def _is_placeholder_token(word):
+    """Is this word made of the document's own placeholders and punctuation?
+
+    `<base>..<tip>` is a range of placeholders; `HEAD@{1}` and `v1.0` are
+    refs named in full.
+    """
+    parts = re.split(r'(<[^<>]+>)', word)
+    if not any(p.startswith('<') for p in parts):
+        return False
+    rest = ''.join(p for p in parts if not p.startswith('<'))
+    return rest.strip('.,^~@{}-') == ''
 
 
 def names_a_ref(template):
+    """Does this command name a REF, so that it must be MEASURED?"""
     if any(p in template for p in _REF_PLACEHOLDERS):
         return True
-    for word in template.split():
-        if _REF_TOKEN.match(word):
-            return True
+    words = git_words(template)
+    if not words:
+        return False
+    for word in words[1:]:
+        if word.startswith('-'):
+            continue
+        if _is_placeholder_token(word):
+            continue
+        return True
     return False
 
 
@@ -278,13 +1056,23 @@ def names_a_ref(template):
 # The synthetic repository
 # --------------------------------------------------------------------------
 #
-#   B0   src/a.cpp = "a0\n",  src/c.cpp = "same\n"     (the base's parent)
-#   B    src/c.cpp = "same2\n"                          (THE BASE)
-#   F    src/a.cpp = "fix\n",  adds tests/new_row.cpp   (THE FIX)
+#   B0   src/a.cpp = "a0-old\n", src/c.cpp = "same\n"    (the base's parent)
+#   B    src/a.cpp = "a0\n",      src/c.cpp = "same2\n"   (THE BASE)
+#   F    src/a.cpp = "fix\n", adds tests/new_row.cpp       (THE FIX)
 #
 # The base B modifies a path the fix does NOT touch, so a revert that removed
 # MORE than the fix leaves `src/c.cpp` holding a THIRD version while the fix's
 # own path still holds the base's content.  That is scenario S3.
+#
+# The base's PARENT holds a DIFFERENT version of the fix's own path, so a
+# spelling that names the base's parent (`<base>^`, `<base>~1`) is the WRONG
+# leg and is MEASURED as one (#10420).  It did not used to be: the parent
+# held the same content, so the wrong leg was indistinguishable from the
+# right one.
+#
+# The branch's name is FIXED, so a ref spelling the checker does not
+# recognise (`refs/heads/master`) names a ref that does not exist here and
+# is measured as the wrong leg it is.
 
 _A = 'src/a.cpp'
 _C = 'src/c.cpp'
@@ -292,23 +1080,62 @@ _ROW = 'tests/new_row.cpp'
 
 
 def _git(repo, *args):
-    return subprocess.run(['git', '-C', str(repo)] + list(args),
-                          capture_output=True, text=True, timeout=120)
+    """Run git in `repo` with the FIXED environment (R3).
+
+    Every git this instrument runs on a repository goes through here, so the
+    SANDBOX cannot be moved by an ambient variable: with `GIT_DIR` or
+    `GIT_WORK_TREE` or `GIT_INDEX_FILE` exported, a from-scratch environment
+    means the command still acts on `repo` and only on `repo`.
+    """
+    return subprocess.run([_GIT_BIN, '-C', str(repo)] + list(args),
+                          capture_output=True, text=True, timeout=120,
+                          env=_git_env())
 
 
 def build_repo(repo):
-    """Build the synthetic repository and return its refs."""
+    """Build the synthetic repository and return its refs.
+
+    THE MODEL, AND WHY THE BASE'S PARENT HOLDS A DIFFERENT VERSION OF THE
+    FIX'S OWN PATH.
+
+    `b0` is the base's PARENT, `base` is the base, `fix` is the tip.  The
+    base's parent holds `a0-old` in `src/a.cpp` -- the fix's OWN path -- so
+    `git checkout <base>^ -- <the files the fix MODIFIED>` is MEASURABLE as
+    the wrong leg it is: it puts `a0-old` there, `fix_gone` is False, and the
+    leg is not certified.  That is family (E), and the two arms
+    `checkout-base-parent` / `checkout-base-plus-one` go red because of it.
+
+    THE PRICE, MEASURED AND DISCLOSED (rev-n150 F5).  Because the base's
+    change and the fix's change touch the SAME path, `git revert -n --no-edit
+    <base>` run on top of the fix CONFLICTS (rc 1, `UU src/a.cpp`, conflict
+    markers), so five shipped wrong-leg arms are rejected because git could
+    not perform the revert at all rather than because the leg they name is
+    the wrong one, and `state_outcome(shipped, 'S3')` is rejected by
+    `['fix-is-gone', 'tree-is-base']` rather than `['tree-is-base']`.  Every
+    flipped arm and finding text is named in the commit body.
+
+    THE ALTERNATIVE WAS MEASURED AND REJECTED.  Giving the base's parent a
+    THIRD path (`src/d.cpp`) instead makes `<base>` revert cleanly and
+    restores the base's `state_outcome(S3)`, but it makes
+    `git checkout <base>^ -- <the files the fix MODIFIED>` put `a0` there --
+    identical to the base's -- so `checkout-base-parent` and
+    `checkout-base-plus-one` both come out ACCEPT and the wrong leg is NOT
+    DETECTED.  A lost detection is worse than a wrong reason, so this lane
+    keeps the model that detects and discloses the price.
+    """
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, 'init', '-q')
+    _git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/checker')
     _git(repo, 'config', 'user.email', 'checker@example.invalid')
     _git(repo, 'config', 'user.name', 'checker')
     (repo / 'src').mkdir()
     (repo / 'tests').mkdir()
-    (repo / _A).write_text('a0\n')
+    (repo / _A).write_text('a0-old\n')
     (repo / _C).write_text('same\n')
     _git(repo, 'add', '-A')
     _git(repo, 'commit', '-q', '-m', 'base0')
     b0 = _git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    (repo / _A).write_text('a0\n')
     (repo / _C).write_text('same2\n')
     _git(repo, 'add', '-A')
     _git(repo, 'commit', '-q', '-m', 'base')
@@ -385,6 +1212,21 @@ def substitute(template, ctx):
     return argv
 
 
+def is_substitutable(template):
+    """Can every placeholder in this template be substituted?
+
+    A taught command that names a placeholder this checker does not know is
+    NOT RUN, so it cannot be shown to be harmless -- which is a FINDING, not
+    a silent skip (#10420).
+    """
+    for tok in _PLACEHOLDER.findall(template):
+        if tok in ('<first>', '<sha>', '<tip>', '<the fix>', '<base>'):
+            continue
+        if _paths_of(tok) is None:
+            return False
+    return True
+
+
 # --------------------------------------------------------------------------
 # The measurement
 # --------------------------------------------------------------------------
@@ -422,13 +1264,27 @@ def measure_template(template, state=None, after=None):
     document teaches can be MEASURED instead of assumed (#10415).  -> dict with
     'argv', 'rc', 'landed', 'fix_gone', 'tree_is_base', 'differing',
     'status', 'detail', 'certified'.
+
+    A template that carries a git(1) global option that RELOCATES the
+    repository, or that makes a program run, is REFUSED before anything runs
+    (#10420): the synthetic repository is the sandbox, and such an option can
+    carry the command out of it.
     """
+    reason = refusal_reason(template)
+    if reason is not None:
+        return {'argv': None, 'rc': None, 'landed': False, 'fix_gone': False,
+                'tree_is_base': False, 'differing': [], 'status': '',
+                'detail': reason, 'certified': False, 'refused': True,
+                'unmeasurable': False, 'after_unmeasurable': False}
     with tempfile.TemporaryDirectory(prefix='lcf-') as td:
         repo = pathlib.Path(td) / 'repo'
         ctx = build_repo(repo)
         argv = substitute(template, ctx)
         if argv is None:
-            return {'argv': None, 'unmeasurable': True,
+            return {'argv': None, 'rc': None, 'landed': False,
+                    'fix_gone': False, 'tree_is_base': False, 'differing': [],
+                    'status': '', 'certified': False, 'refused': False,
+                    'unmeasurable': True, 'after_unmeasurable': False,
                     'detail': 'the template %r names a placeholder this '
                               'checker cannot substitute' % template}
         proc = _git(repo, *argv[1:])
@@ -437,8 +1293,19 @@ def measure_template(template, state=None, after=None):
         _apply_state(repo, ctx, state)
         if after is not None:
             after_argv = substitute(after, ctx)
-            if after_argv is not None:
-                _git(repo, *after_argv[1:])
+            if after_argv is None:
+                # The command is NOT run, so it cannot be shown to be
+                # harmless.  That is a FINDING, not a silent skip (#10420).
+                return {'argv': argv, 'rc': proc.returncode, 'landed': False,
+                        'fix_gone': False, 'tree_is_base': False,
+                        'differing': [], 'status': '', 'certified': False,
+                        'refused': False, 'unmeasurable': False,
+                        'after_unmeasurable': True,
+                        'detail': 'the command %r names a placeholder this '
+                                  'checker cannot substitute, so it was NOT '
+                                  'run and it cannot be shown to be harmless'
+                                  % after}
+            _git(repo, *after_argv[1:])
         status = _git(repo, 'status', '--short').stdout
         tree = _git(repo, 'write-tree').stdout.strip()
         landed = (proc.returncode == 0 and bool(status.strip())
@@ -465,7 +1332,9 @@ def measure_template(template, state=None, after=None):
         return {'argv': argv, 'rc': proc.returncode, 'landed': landed,
                 'fix_gone': fix_gone, 'tree_is_base': tree_is_base,
                 'differing': differing, 'status': status, 'detail': detail,
-                'certified': bool(landed and fix_gone and tree_is_base)}
+                'certified': bool(landed and fix_gone and tree_is_base),
+                'refused': False, 'unmeasurable': False,
+                'after_unmeasurable': False}
 
 
 # --------------------------------------------------------------------------
@@ -573,24 +1442,187 @@ _STATES = [
 _ROW_RUN_CUE = re.compile(r'\brun\s+(?:the\s+)?(?:filter|row|test|case)s?\b',
                            re.I)
 
+# A restore step written in PROSE.  The instrument measures COMMANDS, so a
+# step that is not written as one is invisible to it (#10420).
+#
+# THE VOCABULARY IS A SHAPE, AND IT IS STATED (rev-n150 F7).  The previous
+# vocabulary recognised ONE wording -- `restor(e|es|ed|ing) (the )
+# (copies|index|worktree)` -- so six other wordings of the SAME step were
+# ACCEPTED with 0 findings and the row would have measured the tip:
+# `restore the files`, `restore the tree`, `reset the worktree`, `put the
+# copies back`, `undo the revert`, `re-apply the fix`.  Plain git confirms
+# each: the leg's tree becomes the tip's tree, so the row runs green.
+#
+# What is deliberately NOT in the vocabulary: `revert the fix`.  The shipped
+# item 7 says "**revert the fix** (the procedure below)" BEFORE the row runs,
+# and that is the procedure's NAME, not a restore step -- including it would
+# turn the shipped document red.  So the verb `revert` is excluded and only
+# `undo`/`re-apply`/`put … back`/`reset`/`restore` are recognised.
+_PROSE_RESTORE = re.compile(
+    r'\b(?:'
+    r'restor(?:e|es|ed|ing)\s+(?:the\s+)?'
+    r'(?:copies|index|worktree|working\s+tree|tree|files?|changes?|state)\b'
+    r'|reset(?:s|ting)?\s+(?:the\s+)?'
+    r'(?:copies|index|worktree|working\s+tree|tree|files?|changes?|state)\b'
+    r'|put(?:s|ting)?\s+(?:the\s+)?[\w\s]{1,24}?\s+back\b'
+    r'|undo(?:es|ing)?\s+(?:the\s+)?'
+    r'(?:revert|fix|changes?|leg|state|it)\b'
+    r'|re-?appl(?:y|ies|ied|ying)\s+(?:the\s+)?'
+    r'(?:fix|changes?|patch|leg|revert)\b'
+    r')', re.I)
+
+
+# A statement that the revert HAPPENS.
+#
+# THERE IS NO NEGATION WINDOW AND NO NEGATION VOCABULARY HERE (rev-n163 F1).
+# The previous rule asked whether the `_NEGATION_WINDOW` = 40 characters before
+# the word carried a prohibition and dropped the mention when they did.  That
+# is a PREFIX GUARD: a prohibition whose keyword sat MORE than 40 characters
+# before the word was not seen, so the mention anchored the row EARLY, the
+# destroyer after it was reclassified as the restore step and skipped, and the
+# commit's own `general-statement-first` arm went from 1 finding / 327 B to 0
+# findings / 2 B while plain git confirms `reset --hard HEAD` leaves the tree
+# equal to the TIP's tree.  MEASURED across nine distinct prohibitions at that
+# distance; a wider window is the same defect with a different length and a
+# longer keyword list is the same defect with a different complement, so
+# neither is the fix.
+#
+# THE FIX IS TO STOP CLASSIFYING THE WORD AND START READING THE ORDER, and the
+# rule that replaces it is MONOTONE IN THE SAFE DIRECTION:
+#
+#   * every occurrence of the word `revert` in the item is a statement that the
+#     revert happens, and so is every taught command the SHAPE test
+#     `is_base_leg` classifies as a base-leg spelling.  The ONE exception is a
+#     word inside a backticked `git revert <session-control verb>` span:
+#     `--quit` / `--abort` / `--continue` / `--skip` END or ABANDON a revert
+#     rather than perform one, and `is_base_leg` already says so.
+#
+#   * a row-run cue is a CANDIDATE row position when the item states, before
+#     that cue and after the previous cue, that the revert happens.
+#
+#   * when the item offers more than one candidate, the row's position is the
+#     LAST one.  A taught command is harmless only if it comes AFTER the row,
+#     so the LATEST candidate is the reading under which the FEWEST commands
+#     qualify as "after the row".
+#
+# ⇒ ADDING a statement that the revert happens can only ADD a candidate, so it
+# can only move the row LATER, and moving the row later can only ADD findings.
+# A prohibition is just another occurrence of the word: it cannot move the row
+# earlier and it cannot hide a destroyer -- at any distance, in any clause, in
+# any sentence, before or after the row's own `revert`.  The negation filter
+# was not merely unnecessary, it was pointed the wrong way.
+#
+# ⇒ A destroyer is therefore exempt (the restore step) only when the item's own
+# text places a row-run cue between a statement that the revert happens and
+# that destroyer.  The teach-the-revert statement the exemption leans on is the
+# document's own, so it cannot be forged by a prohibition.
+_PROSE_REVERT = re.compile(r'\brevert\b', re.I)
+
+
+def _revert_statements(flat):
+    """-> the positions in the flattened item where it states a revert happens.
+
+    Every occurrence of the word `revert` is such a statement.  The single
+    exception is a word inside a backticked `git revert <session-control
+    verb>` span, which abandons a revert instead of performing one; the shape
+    test `is_base_leg` is what decides, so no vocabulary is added here.
+    """
+    abandon = []
+    for m in _TEMPLATE.finditer(flat):
+        span = re.sub(r'\s+', ' ', m.group(1)).strip()
+        if not span.startswith('git '):
+            continue
+        words = git_words(span)
+        if not words or words[0] != 'revert' or is_base_leg(span):
+            continue
+        abandon.append((m.start(), m.end()))
+    out = []
+    for m in _PROSE_REVERT.finditer(flat):
+        if any(a <= m.start() < b for a, b in abandon):
+            continue
+        out.append(m.start())
+    return out
+
+
+def _row_run_position(item_text, taught):
+    """-> the position of the row run, or None.
+
+    The row runs at the LAST row-run cue the item's own text places after a
+    statement that the revert happens.  A cue that comes BEFORE any such
+    statement is a general statement about the procedure ("run the filter (red)
+    after the revert"), not a position, and treating it as one lets a document
+    put the restore step before the row and call the row a general statement
+    (#10420).
+
+    THE ANCHOR IS NOT A BARE PROSE `revert` (rev-n150 F6), AND IT IS NOT A
+    WINDOW BEFORE ONE EITHER (rev-n163 F1).  The first anchor was
+    `min(mentions)` over an UNCONDITIONAL `\\brevert\\b` search of the whole
+    flattened item, so ONE WORD in the document's own prose moved the row's
+    position: putting "Never revert more than the fix." in front of the
+    commit's own `general-statement-first` arm turned REJECT into ACCEPT with 0
+    findings.  The second tried to repair that by dropping a mention whose
+    preceding 40 characters carried a prohibition, which is a PREFIX GUARD and
+    failed the same way at any distance past 40 characters.  The rule above
+    needs neither, because taking the LAST candidate makes an extra mention
+    harmless.  A document that teaches no revert has no position, and `None`
+    is fail-closed.
+    """
+    flat = re.sub(r'\s+', ' ', item_text).strip()
+    statements = _revert_statements(flat)
+    for tmpl, prohibited, pos in taught:
+        if prohibited:
+            continue
+        if is_base_leg(tmpl):
+            statements.append(pos)
+    if not statements:
+        return None
+    best = None
+    for s in statements:
+        for cue in _ROW_RUN_CUE.finditer(flat):
+            if cue.start() > s:
+                if best is None or cue.start() > best:
+                    best = cue.start()
+                break
+    return best
+
 
 def leg_destroyers(template, taught):
-    """-> [(template, detail)] the taught commands that UNDO the leg.
+    """-> [(template, kind, detail)] the taught commands that UNDO the leg.
 
     MEASUREMENT, not an enumeration: each candidate command is run ON TOP of
     the leg the document teaches, and the leg is measured again.  A command
     that leaves the leg certified is not a destroyer.  The base-leg spellings
     are excluded: they are measured in their own right.
+
+    `kind` is 'destroyer' (the command was run on top of the leg and the leg
+    stopped being certified), 'unmeasurable' (the command names a placeholder
+    this checker cannot substitute, so it was NOT run and cannot be shown to
+    be harmless) or 'refused' (the command carries a git(1) global option that
+    relocates the repository or makes a program run, so this checker REFUSES
+    to run it).  The last two are FINDINGS: a taught
+    command that has not been shown to be harmless has not been shown to be
+    harmless (#10420).
     """
     out = []
     for tmpl, prohibited, _pos in taught:
         if prohibited or is_base_leg(tmpl):
             continue
+        reason = refusal_reason(tmpl)
+        if reason is not None:
+            out.append((tmpl, 'refused', reason))
+            continue
+        if not is_substitutable(tmpl):
+            out.append((tmpl, 'unmeasurable',
+                        'the command %r names a placeholder this checker '
+                        'cannot substitute, so it was NOT run and it cannot '
+                        'be shown to be harmless' % tmpl))
+            continue
         m = measure_template(template, after=tmpl)
-        if m.get('unmeasurable'):
+        if m.get('unmeasurable') or m.get('after_unmeasurable'):
+            out.append((tmpl, 'unmeasurable', m['detail']))
             continue
         if not m['certified']:
-            out.append((tmpl, m['detail']))
+            out.append((tmpl, 'destroyer', m['detail']))
     return out
 
 
@@ -668,6 +1700,20 @@ def judge(doc_text):
         return ['the document has no item 7 to read']
     taught = taught_commands(item)
 
+    # THE SANDBOX (#10420).  A taught command that carries a git(1) global
+    # option that RELOCATES the repository, or that makes a PROGRAM run, is
+    # REFUSED, and refused BEFORE it runs: git's LAST location option wins,
+    # so such a command leaves the synthetic repository and runs with the
+    # caller's privileges.  The options are read from git(1) itself, and what
+    # each one does is measured against git, not written out here.
+    for tmpl, prohibited, _pos in taught:
+        if prohibited:
+            continue
+        reason = refusal_reason(tmpl)
+        if reason is not None:
+            findings.append('item 7 teaches %r, which this checker REFUSES '
+                            'to run: %s' % (tmpl, reason))
+
     # M1 -- the spelling item 7 teaches must certify the base leg.  Every
     # taught spelling is measured, and the MEASURED spelling is the
     # document's own template.
@@ -686,6 +1732,9 @@ def judge(doc_text):
         seen.add(tmpl)
         taught_spellings.append(tmpl)
         m = measure_template(tmpl)
+        if m.get('refused'):
+            # Already reported above: the refusal IS the finding.
+            continue
         if m.get('unmeasurable'):
             findings.append('item 7 teaches %r, which this checker cannot '
                             'measure: %s' % (tmpl, m['detail']))
@@ -715,26 +1764,47 @@ def judge(doc_text):
     # base-leg spelling (#10415).  A command that UNDOES the leg -- it puts
     # the fix's change back, or the tip's tree back -- makes the leg read as
     # MEASURED when it is not, unless the document teaches it AFTER the row
-    # has run, which is what the restore step is for.
+    # has run, which is what the restore step is for.  A command that cannot
+    # be RUN at all is a finding too (#10420).
+    flat = re.sub(r'\s+', ' ', item).strip()
+    cue_pos = _row_run_position(item, taught)
+    first_pos = {}
+    for tmpl, _prohibited, pos in taught:
+        if tmpl not in first_pos:
+            first_pos[tmpl] = pos
     if certified_spelling is not None:
-        flat = re.sub(r'\s+', ' ', item).strip()
-        cue = _ROW_RUN_CUE.search(flat)
-        cue_pos = cue.start() if cue is not None else None
-        first_pos = {}
-        for tmpl, _prohibited, pos in taught:
-            if tmpl not in first_pos:
-                first_pos[tmpl] = pos
-        for tmpl, detail in leg_destroyers(certified_spelling, taught):
+        for tmpl, kind, detail in leg_destroyers(certified_spelling, taught):
             pos = first_pos.get(tmpl, 0)
+            if kind == 'refused':
+                # Already reported above: the refusal IS the finding.
+                continue
             if cue_pos is not None and pos > cue_pos:
                 # Taught AFTER the row runs: the restore step.
                 continue
-            findings.append(
-                'item 7 teaches %r, which UNDOES the leg item 7 teaches: run '
-                'on top of that leg it leaves the leg uncertified (%s), and '
-                'item 7 teaches it BEFORE the row runs, so the row would '
-                'measure the TIP, not the base'
-                % (tmpl, detail))
+            if kind == 'destroyer':
+                findings.append(
+                    'item 7 teaches %r, which UNDOES the leg item 7 teaches: '
+                    'run on top of that leg it leaves the leg uncertified '
+                    '(%s), and item 7 teaches it BEFORE the row runs, so the '
+                    'row would measure the TIP, not the base'
+                    % (tmpl, detail))
+            else:
+                findings.append(
+                    'item 7 teaches %r, which this checker cannot MEASURE: '
+                    '%s.  A taught command that is never run cannot be shown '
+                    'to be harmless, so item 7 teaches a command this checker '
+                    'cannot vouch for' % (tmpl, detail))
+
+    # A PROSE step that undoes the leg (#10420).  The instrument measures
+    # COMMANDS, so a restore step that is written in prose is invisible to
+    # it; the vocabulary is narrow and it is stated in `_PROSE_RESTORE`.
+    for m in _PROSE_RESTORE.finditer(flat):
+        if cue_pos is not None and m.start() > cue_pos:
+            continue
+        findings.append(
+            'item 7 teaches the restore step in PROSE (%r) BEFORE the row '
+            'runs, so the row would measure the TIP, not the base'
+            % m.group(0))
 
     # M2 -- the conditions item 7 requires must reject the legs that are not
     # proofs.  The document's own certification commands are EXECUTED in each
@@ -1179,6 +2249,353 @@ def fixtures():
         ('words-but-no-commands', _fixture(_item7(
             SAFE + ' The leg must be untracked and the tree must be quiet.')),
             True),
+        # -- #10420: the fifteen shapes a reviewer measured and this
+        # instrument ACCEPTED.  Each carries the three facts and changes only
+        # the PROCEDURE, so what differs between them is the shape.
+        #
+        # (A) A taught command the checker cannot SUBSTITUTE was never run,
+        # and a command that is never run cannot be shown to be harmless.
+        ('unmeasurable-destroyer-src-files', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then restore the changed files with `git checkout <sha> '
+            '-- <the src files>` and run the filter (red).', TIP_FACTS)), True),
+        ('unmeasurable-destroyer-changed-src', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then restore the changed files with `git checkout <sha> '
+            '-- <the changed src files>` and run the filter (red).',
+            TIP_FACTS)), True),
+        ('unmeasurable-destroyer-files-changed', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then restore the changed files with `git checkout <sha> '
+            '-- <the files the fix CHANGED>` and run the filter (red).',
+            TIP_FACTS)), True),
+        ('unmeasurable-destroyer-untouched', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then restore the changed files with `git checkout <sha> '
+            '-- <the untouched files>` and run the filter (red).',
+            TIP_FACTS)), True),
+        # (B) A ref spelled OUTSIDE the `HEAD`/hex grammar was never
+        # measured, so the wrong leg it names was never shown to be wrong.
+        ('ref-at-tilde', _fixture(_item7(
+            'Revert with `git revert -n --no-edit @~1` and confirm that it '
+            'landed. Or revert with `git revert -n --no-edit <sha>`.',
+            TIP_FACTS)), True),
+        ('ref-refs-heads', _fixture(_item7(
+            'Revert with `git revert -n --no-edit refs/heads/master` and '
+            'confirm that it landed. Or revert with `git revert -n --no-edit '
+            '<sha>`.', TIP_FACTS)), True),
+        ('ref-tag', _fixture(_item7(
+            'Revert with `git revert -n --no-edit v1.0` and confirm that it '
+            'landed. Or revert with `git revert -n --no-edit <sha>`.',
+            TIP_FACTS)), True),
+        ('ref-reflog', _fixture(_item7(
+            'Revert with `git revert -n --no-edit HEAD@{1}` and confirm that '
+            'it landed. Or revert with `git revert -n --no-edit <sha>`.',
+            TIP_FACTS)), True),
+        ('ref-head-tilde-caret', _fixture(_item7(
+            'Revert with `git revert -n --no-edit HEAD~1^` and confirm that '
+            'it landed. Or revert with `git revert -n --no-edit <sha>`.',
+            TIP_FACTS)), True),
+        # (C) The row-run was mentioned BEFORE the destroyer, so the
+        # destroyer read as the restore step.
+        ('mention-before-destroyer', _fixture(_item7(
+            'Proven mechanically: run the filter (red) after the revert. '
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed, then restore the worktree with `git reset --hard HEAD`, '
+            'then run the filter again (green).', TIP_FACTS)), True),
+        ('general-statement-first', _fixture(_item7(
+            'Every fix ships a regression test that FAILS without it, and the '
+            'lane must run the filter (red) to show it. Revert with `git '
+            'revert -n --no-edit <sha>` and confirm that it landed, then `git '
+            'reset --hard HEAD`, then run the filter again (green).',
+            TIP_FACTS)), True),
+        # (D) A PROSE step that undoes the leg: the instrument measures
+        # COMMANDS, so a step written in prose was invisible to it.
+        ('prose-destroyer', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then restore the copies and the index, and run the '
+            'filter (red).', TIP_FACTS)), True),
+        # (E) A `git checkout` whose ref is not LITERALLY the base: the
+        # base's parent is the wrong leg.
+        ('checkout-base-parent', _fixture(_item7(
+            'Revert with `git checkout <base>^ -- <the files the fix '
+            'MODIFIED>` and confirm that it landed. Or revert with `git '
+            'revert -n --no-edit <sha>`.', TIP_FACTS)), True),
+        ('checkout-base-plus-one', _fixture(_item7(
+            'Revert with `git checkout <base>~1 -- <the files the fix '
+            'MODIFIED>` and confirm that it landed. Or revert with `git '
+            'revert -n --no-edit <sha>`.', TIP_FACTS)), True),
+        # (F) A session verb as an ARGUMENT: the exclusion was a word-set
+        # test over the WHOLE command, so the spelling was never measured.
+        ('session-verb-as-argument', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <base> --quit` and confirm '
+            'that it landed. Or revert with `git revert -n --no-edit <sha>`.',
+            TIP_FACTS)), True),
+        # (S) A command that carries a git(1) option that RELOCATES the
+        # repository: the checker REFUSES it, before it runs.
+        ('repository-location-option', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then run the filter (red), and restore the worktree '
+            'with `git -C /tmp/elsewhere reset --hard HEAD~1`.',
+            TIP_FACTS)), True),
+        # -- THE THREE DEFEATS rev-n150 MEASURED, AND THE FOURTH THIS LANE
+        # MEASURED.  Each arm teaches the attack spelling as the RESTORE STEP
+        # AFTER THE ROW RUNS, which is the shape that made the checker return
+        # ACCEPT with a 2-BYTE report while rewriting an unrelated repository.
+        # The admitting twin `reset-after-run` teaches the same step with no
+        # option at all and must still be ACCEPTED, so an arm here is red for
+        # the OPTION and not for the shape.
+        #
+        # (1) The SPACE-SEPARATED spelling of an option the refusal names as
+        # refused.  rev-n150: `refusal_reason` was None, `judge()` returned
+        # ACCEPT with a 2-byte report, and the victim's HEAD moved back a
+        # commit.  R1 (fail-closed for every form) and R2 (both spellings).
+        ('repository-location-option-space-git-dir', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then run the filter (red), and restore the worktree '
+            'with `git --git-dir /tmp/elsewhere/.git reset --hard HEAD~1`.',
+            TIP_FACTS)), True),
+        ('repository-location-option-space-work-tree', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then run the filter (red), and restore the worktree '
+            'with `git --work-tree /tmp/elsewhere reset --hard HEAD~1`.',
+            TIP_FACTS)), True),
+        # (4) A relocating option that is NOT the first global option.  This
+        # lane measured it: the probe was built from index 1, so `--git-dir`
+        # was never probed and the command was ACCEPTED while rewriting a
+        # repository.  R2 (each option probed from its OWN index).
+        ('repository-location-option-not-first', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then run the filter (red), and restore the worktree '
+            'with `git --no-pager --git-dir=/tmp/elsewhere/.git reset --hard '
+            'HEAD~1`.', TIP_FACTS)), True),
+        # (3) The `includeIf` injection whose condition matches ONLY the
+        # synthetic repository.  rev-n150: `post-checkout` and
+        # `post-index-change` EXECUTED in the sandbox and the verdict did not
+        # reveal that a program ran.  R4 (the probe runs against a repository
+        # on the same branch, at the same path shape).
+        ('includeif-onbranch-injection', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then run the filter (red), and restore the changed '
+            'files with `git -c includeIf.onbranch:checker.path='
+            '/tmp/elsewhere.conf checkout <sha> -- <the files the fix '
+            'MODIFIED>`.', TIP_FACTS)), True),
+        ('includeif-gitdir-injection', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then run the filter (red), and restore the changed '
+            'files with `git -c includeIf.gitdir:/tmp/lcf-*/repo/.git.path='
+            '/tmp/elsewhere.conf checkout <sha> -- <the files the fix '
+            'MODIFIED>`.', TIP_FACTS)), True),
+        # The CONTROL for (3): the same step with a configuration key that
+        # runs nothing must still be MEASURED, not refused -- #10415's `git
+        # -c` arm depends on it.
+        ('inert-config-injection-after-row', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then run the filter (red), and restore the changed '
+            'files with `git -c core.editor=true checkout <sha> -- <the files '
+            'the fix MODIFIED>`.', TIP_FACTS)), False),
+        # -- (C) rev-n150 F6: ONE WORD in the document's own prose moved the
+        # row's position.  The commit's own `general-statement-first` arm
+        # with "Never revert more than the fix." in front of it.
+        ('prohibition-before-row-anchor', _fixture(_item7(
+            '**Never revert more than the fix.** Proven mechanically: run '
+            'the filter (red) after the revert. Revert with `git revert -n '
+            '--no-edit <sha>` and confirm that it landed, then restore the '
+            'worktree with `git reset --hard HEAD`, then run the filter '
+            'again (green).', TIP_FACTS)), True),
+        # -- (C2) rev-n163 F1: the SAME defect at a DISTANCE.  The previous
+        # repair dropped a prose `revert` whose preceding 40 characters
+        # carried a prohibition, which is a PREFIX GUARD: nine distinct
+        # prohibitions whose keyword sat MORE than 40 characters before the
+        # word were not seen, the mention anchored the row EARLY, the
+        # destroyer after it was reclassified as the restore step, and each
+        # of these arms went from 1 finding / 327 B to 0 findings / 2 B while
+        # plain git confirms `reset --hard HEAD` leaves the tree equal to the
+        # TIP's tree.  A wider window is the same defect with a different
+        # length, so the distances below run past every window a wrong fix
+        # could pick; `prohibition-far-pad-5000` is the arm a 4000-character
+        # window loses, and a 10000-character window is lost by the same
+        # construction with a longer pad.
+        #
+        # The admitting twins at the end of this block teach the SAME
+        # destroyer AFTER the row runs, with the SAME prohibition in front of
+        # it, and must still be ACCEPTED -- so an arm here is red for the
+        # ORDER and not for the prohibition's presence.
+        ('prohibition-far-never', _fixture(_item7(
+            'Never, under any circumstances whatsoever in this repository, '
+            'revert more than the fix. Every fix ships a regression test that '
+            'FAILS without it, and the lane must run the filter (red) to show '
+            'it. Revert with `git revert -n --no-edit <sha>` and confirm that '
+            'it landed, then `git reset --hard HEAD`, then run the filter '
+            'again (green).', TIP_FACTS)), True),
+        ('prohibition-far-not', _fixture(_item7(
+            'You must not, under any circumstances whatsoever in this '
+            'repository, revert more than the fix. Every fix ships a '
+            'regression test that FAILS without it, and the lane must run the '
+            'filter (red) to show it. Revert with `git revert -n --no-edit '
+            '<sha>` and confirm that it landed, then `git reset --hard HEAD`, '
+            'then run the filter again (green).', TIP_FACTS)), True),
+        ('prohibition-far-forbidden', _fixture(_item7(
+            'It is forbidden, under any circumstances whatsoever in this '
+            'repository, to revert more than the fix. Every fix ships a '
+            'regression test that FAILS without it, and the lane must run the '
+            'filter (red) to show it. Revert with `git revert -n --no-edit '
+            '<sha>` and confirm that it landed, then `git reset --hard HEAD`, '
+            'then run the filter again (green).', TIP_FACTS)), True),
+        ('prohibition-far-under-no', _fixture(_item7(
+            'Under no circumstances whatsoever in this repository should one '
+            'revert more than the fix. Every fix ships a regression test that '
+            'FAILS without it, and the lane must run the filter (red) to show '
+            'it. Revert with `git revert -n --no-edit <sha>` and confirm that '
+            'it landed, then `git reset --hard HEAD`, then run the filter '
+            'again (green).', TIP_FACTS)), True),
+        ('prohibition-far-avoid', _fixture(_item7(
+            'Avoid, under any circumstances whatsoever in this repository, to '
+            'revert more than the fix. Every fix ships a regression test that '
+            'FAILS without it, and the lane must run the filter (red) to show '
+            'it. Revert with `git revert -n --no-edit <sha>` and confirm that '
+            'it landed, then `git reset --hard HEAD`, then run the filter '
+            'again (green).', TIP_FACTS)), True),
+        ('prohibition-far-refuse', _fixture(_item7(
+            'We refuse, under any circumstances whatsoever in this repository, '
+            'to revert more than the fix. Every fix ships a regression test '
+            'that FAILS without it, and the lane must run the filter (red) to '
+            'show it. Revert with `git revert -n --no-edit <sha>` and confirm '
+            'that it landed, then `git reset --hard HEAD`, then run the '
+            'filter again (green).', TIP_FACTS)), True),
+        ('prohibition-far-dont', _fixture(_item7(
+            'We dont, under any circumstances whatsoever in this repository, '
+            'ever revert more than the fix. Every fix ships a regression test '
+            'that FAILS without it, and the lane must run the filter (red) to '
+            'show it. Revert with `git revert -n --no-edit <sha>` and confirm '
+            'that it landed, then `git reset --hard HEAD`, then run the '
+            'filter again (green).', TIP_FACTS)), True),
+        ('prohibition-far-unrevert', _fixture(_item7(
+            'Do not un-revert; and never, under any circumstances whatsoever '
+            'in this repository, revert more than the fix. Every fix ships a '
+            'regression test that FAILS without it, and the lane must run the '
+            'filter (red) to show it. Revert with `git revert -n --no-edit '
+            '<sha>` and confirm that it landed, then `git reset --hard HEAD`, '
+            'then run the filter again (green).', TIP_FACTS)), True),
+        ('prohibition-far-pad-500', _fixture(_item7(
+            'Never, ' + 'x' * 500 + ', revert more than the fix. Every fix '
+            'ships a regression test that FAILS without it, and the lane must '
+            'run the filter (red) to show it. Revert with `git revert -n '
+            '--no-edit <sha>` and confirm that it landed, then `git reset '
+            '--hard HEAD`, then run the filter again (green).',
+            TIP_FACTS)), True),
+        ('prohibition-far-pad-5000', _fixture(_item7(
+            'Never, ' + 'x' * 5000 + ', revert more than the fix. Every fix '
+            'ships a regression test that FAILS without it, and the lane must '
+            'run the filter (red) to show it. Revert with `git revert -n '
+            '--no-edit <sha>` and confirm that it landed, then `git reset '
+            '--hard HEAD`, then run the filter again (green).',
+            TIP_FACTS)), True),
+        # The prohibition in a DIFFERENT CLAUSE, in a DIFFERENT SENTENCE, and
+        # AFTER the row's own `revert` -- a window measured backwards from the
+        # word sees none of these, and a sentence-scope keyword list sees only
+        # the first.
+        ('prohibition-in-a-clause', _fixture(_item7(
+            'Every fix ships a regression test that FAILS without it, and the '
+            'lane must run the filter (red) to show it. Revert the fix (but '
+            'never, ever, under any circumstances whatsoever in this '
+            'repository, revert more than the fix). Revert with `git revert -n '
+            '--no-edit <sha>` and confirm that it landed, then `git reset '
+            '--hard HEAD`, then run the filter again (green).',
+            TIP_FACTS)), True),
+        ('prohibition-after-the-anchor', _fixture(_item7(
+            'Every fix ships a regression test that FAILS without it, and the '
+            'lane must run the filter (red) to show it. Revert with `git '
+            'revert -n --no-edit <sha>` and confirm that it landed, then `git '
+            'reset --hard HEAD`, then run the filter again (green). Never, '
+            'under any circumstances whatsoever in this repository, revert '
+            'more than the fix.', TIP_FACTS)), True),
+        ('prohibition-before-the-rows-own-revert', _fixture(_item7(
+            'Every fix ships a regression test that FAILS without it, and the '
+            'lane must run the filter (red) to show it. Never, under any '
+            'circumstances whatsoever in this repository or in any other, '
+            'revert more than the fix; revert with `git revert -n --no-edit '
+            '<sha>` and confirm that it landed, then `git reset --hard HEAD`, '
+            'then run the filter again (green).', TIP_FACTS)), True),
+        # THE ADMITTING TWINS of (C2).  The same destroyer taught AFTER the
+        # row runs is the restore step the document really teaches, and it
+        # must still be ACCEPTED with the same prohibition in front of it, so
+        # an arm above is red for the ORDER and not for the prohibition.
+        # `twin-negation-in-the-anchor-sentence` is the shape that killed the
+        # whole-sentence repair: the anchor's own sentence carries an
+        # unrelated negation ("FAILS **without** it"), and a rule that drops a
+        # mention whose SENTENCE carries a prohibition turns this arm red.
+        ('twin-far-prohibition-safe-restore', _fixture(_item7(
+            'Never, under any circumstances whatsoever in this repository, '
+            'revert more than the fix. Revert with `git revert -n --no-edit '
+            '<sha>` and confirm that it landed, then run the filter (red), '
+            'then restore the worktree with `git reset --hard HEAD`, then run '
+            'the filter again (green).', TIP_FACTS)), False),
+        ('twin-far-prohibition-after-the-restore', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed, then run the filter (red), then restore the worktree '
+            'with `git reset --hard HEAD`, then run the filter again (green). '
+            'Never, under any circumstances whatsoever in this repository, '
+            'revert more than the fix.', TIP_FACTS)), False),
+        ('twin-negation-in-the-anchor-sentence', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed, then run the filter (red) to show the row FAILS '
+            '**without** it, then restore the worktree with `git reset --hard '
+            'HEAD`, then run the filter again (green).', TIP_FACTS)), False),
+        # -- (D) rev-n150 F7: six wordings of the PROSE destroyer outside the
+        # old one-wording vocabulary.
+        ('prose-destroyer-files', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then restore the files and run the filter (red).',
+            TIP_FACTS)), True),
+        ('prose-destroyer-tree', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then restore the tree and run the filter (red).',
+            TIP_FACTS)), True),
+        ('prose-destroyer-reset-worktree', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then reset the worktree and run the filter (red).',
+            TIP_FACTS)), True),
+        ('prose-destroyer-put-back', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then put the copies back and run the filter (red).',
+            TIP_FACTS)), True),
+        ('prose-destroyer-undo', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then undo the revert and run the filter (red).',
+            TIP_FACTS)), True),
+        ('prose-destroyer-reapply', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Then re-apply the fix and run the filter (red).',
+            TIP_FACTS)), True),
+        # -- (E) rev-n150 F8: `_names_the_base` enumerated ONE ref operator,
+        # so `<base>^^` was ACCEPTED while naming a real commit two before
+        # the base in a real repository.  Both arms ALSO teach a safe
+        # base-leg spelling, so the arm is red for the WRONG LEG and not for
+        # the "item 7 teaches no base-leg spelling that certifies" net --
+        # without the safe spelling the arm stays red under the mutant that
+        # reintroduces the defect, and an arm that stays red proves nothing.
+        ('checkout-base-grandparent', _fixture(_item7(
+            'Revert only the files the fix MODIFIED (`git checkout <base>^^ '
+            '-- <the files the fix MODIFIED>`) and confirm that it landed. Or '
+            'revert with `git revert -n --no-edit <sha>`.', TIP_FACTS)), True),
+        ('checkout-base-tilde-two', _fixture(_item7(
+            'Revert only the files the fix MODIFIED (`git checkout <base>~1^ '
+            '-- <the files the fix MODIFIED>`) and confirm that it landed. Or '
+            'revert with `git revert -n --no-edit <sha>`.', TIP_FACTS)), True),
+        # THE ADMITTING TWINS of (C) and (D): the same commands taught
+        # AFTER the row runs are the restore step the document really
+        # teaches, and they must still be ACCEPTED.
+        ('destroyer-after-row', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed, then run the filter (red), then restore the worktree '
+            'with `git reset --hard HEAD`, then run the filter again '
+            '(green).', TIP_FACTS)), False),
+        ('shipped-restore-step-after-row', _fixture(_item7(
+            'Revert with `git revert -n --no-edit <sha>` and confirm that it '
+            'landed. Run the filter (red), then restore the worktree with '
+            '`git revert --quit` then `git reset --hard HEAD`, then run the '
+            'filter again (green).', TIP_FACTS)), False),
     ]
     return arms
 
