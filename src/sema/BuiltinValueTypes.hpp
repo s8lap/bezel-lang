@@ -82,11 +82,43 @@ inline bool isStdlibGuidType(const TypeRef* t) {
 // IComparable<T>`. Returns the spelling to name in the diagnostic, or an
 // empty view when `t` is not one of them. A user type of the same name, and
 // any nullable (§7's question), is not one.
+//
+// fix #10442 (spec §14.2 *Interface conformance* rules 1 and 5, §8.1, stdlib
+// §2.2 / §2.8, v0.361): the ROOT CLASS `Object` joins that list — it is the
+// one built-in that conforms to NOTHING.
+//
+//   * §8.1 declares `public class Object` with NO inheritance clause and NO
+//     `CompareTo`, so §14.2 rule 1 ("T is a class that lists I (or any
+//     interface extending I) in its inheritance clause …") does not admit it.
+//   * `Object` is modelled here as a PRIMITIVE lookup key
+//     (`PrimitiveType::Object` — "§4 Object class — treated as a primitive
+//     lookup key"), so §14.2 rule 5 ("T is a primitive. A primitive conforms
+//     to the interfaces its standard-library declaration lists …") is the
+//     second rule that refuses it: stdlib §9 declares no `Object` record at
+//     all, so its standard-library declaration lists NO interface.
+//   * stdlib §2.8 records the same from the other side: "no
+//     `IComparable<Object>`/`IEquatable<Object>` view of them exists" —
+//     object-keyed equality is `Equals`/`GetHashCode` (spec §8.3), not a
+//     comparison.
+//
+// The collection gate's twin already refuses it for exactly this ground —
+// `Array<Object>.Min()` (#8326): "rule 1 (a class that LISTS I in its
+// inheritance clause — `Object` lists none) and rule 5 (a primitive conforms
+// to the interfaces its standard-library declaration lists — `Object`'s
+// lists none). So `Object` does NOT conform to `IComparable<Object>`".
+//
+// The root is the ONLY `Object`: §8.1 — "User code cannot redeclare or
+// replace `Object`" — and a nested type or a type parameter named `Object`
+// SHADOWS the root (§8.1's shadowing rule, §2.7), so it resolves as a
+// Named type, never as this primitive; a user's own `Object` is therefore
+// NOT refused here.
 inline std::string_view stdlibNonComparableValueHead(const TypeRef* t) {
     if (!t || t->nullable) return {};
-    if (t->kind == TypeRef::Kind::Primitive)
-        return t->primitive == PrimitiveType::Bool ? "bool"
-                                                   : std::string_view{};
+    if (t->kind == TypeRef::Kind::Primitive) {
+        if (t->primitive == PrimitiveType::Bool) return "bool";
+        if (t->primitive == PrimitiveType::Object) return "Object";
+        return {};
+    }
     if (t->kind != TypeRef::Kind::Named) return {};
     std::string_view name;
     if (t->declaration) {
