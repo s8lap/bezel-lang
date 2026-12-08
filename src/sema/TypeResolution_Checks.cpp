@@ -9646,23 +9646,17 @@ void Resolver::checkAbstractImplementations() {
     // (a §21.10 local type is a module child, and its own nested types are
     // its members) is reached exactly like a type nested in a module-level
     // class.
-    struct TypeUnderCheck {
-        TypeSymbol* type;  // the type the obligations are judged for
-        bool nested;       // §11.6 nested (vs a module-level / §21.10 local one)
-    };
-    std::vector<TypeUnderCheck> underCheck;
+    std::vector<TypeSymbol*> underCheck;
     for (Symbol* child : ctx_.module()->children) {
         auto* root = dynamic_cast<TypeSymbol*>(child);
         if (!root) continue;
-        underCheck.push_back({root, false});
+        underCheck.push_back(root);
         bezel::sema::visitTypeAndNested(root, [&](TypeSymbol* nested) {
             if (nested == root) return;  // the root itself, already pushed
-            underCheck.push_back({nested, true});
+            underCheck.push_back(nested);
         });
     }
-    for (TypeUnderCheck& uc : underCheck) {
-        TypeSymbol* t = uc.type;
-        const bool nested = uc.nested;
+    for (TypeSymbol* t : underCheck) {
         // #2416 / §11.2 / §9.6: records may implement interfaces exactly like
         // classes ("A record may implement any number of interfaces" — §9.6)
         // and are bound by the identical §11.2 conformance obligations, but
@@ -10371,13 +10365,6 @@ void Resolver::checkAbstractImplementations() {
                     std::string(name) + "` (§12.5)");
             }
         }
-        // fix #10440 (§11.2 / §14.2, v0.361): the §11.2 / §14.2 interface-
-        // CONFORMANCE arms below — the signature match, the property and
-        // indexer obligations, the publicity rule — are still judged for a
-        // MODULE-LEVEL type only; #10440's commit reaches them for a nested
-        // type too. The §12.5 arm above (the one #10434 is about) is judged
-        // for every type this walk visits.
-        if (nested) continue;
         // R39 / §11.2 + §12.1: the implementing method must match the abstract/
         // interface member's signature — at minimum its parameter COUNT. If the
         // class provides a method of the right name but no overload with the

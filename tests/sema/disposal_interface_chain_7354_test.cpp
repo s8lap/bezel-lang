@@ -595,13 +595,30 @@ BEZEL_TEST(disposal_interface_chain_7354,
 }
 
 // The nested enum's "a non-disposal interface is still admitted" control.
+//
+// fix #10440 (§11.2 / §10.5 / §14.2 rule 4, v0.361): the enum now declares
+// the matching PUBLIC member for the interface member it lists — "The enum
+// must provide matching public members for every interface member" (§10.5;
+// §14.2 rule 4) — so an enum that lists `IFoo` and declares no `Bar` is
+// rejected at the DECLARATION, for a reason unrelated to the §28.12 disposal
+// chain this row controls. This is the NESTED twin of the module-level row
+// above, which #9398 already spelled this way; the nested enum was still
+// spelled the non-conforming way because the §11.2 conformance obligation
+// was never judged for a NESTED type (the check's outer walk read
+// `ctx_.module()->children` only), so this row measured nothing of §11.2.
+// The row's subject is unchanged: a nested enum that lists a NON-disposal
+// interface is still admitted; it now spells the enum the way the rule
+// requires (the conforming form), so the row still measures the disposal
+// check's scope and nothing else.
 BEZEL_TEST(disposal_interface_chain_7354,
            nested_enum_listing_a_non_disposal_interface_is_still_admitted_spec_9_7) {
     const std::string p = prog({
         "module Conf;",
         "public interface IFoo method Bar(): int; end IFoo;",
         "public class Outer",
-        "  public enum E: IFoo A, B; end E;",
+        "  public enum E: IFoo A, B;",
+        "    public method Bar(): int => 0;",
+        "  end E;",
         "end Outer;",
         "public class Program",
         "  public static method Main()",
@@ -613,13 +630,20 @@ BEZEL_TEST(disposal_interface_chain_7354,
 }
 
 // The nested choice's "a non-disposal interface is still admitted" control.
+//
+// The CHOICE twin of the row above, and the NESTED twin of the module-level
+// choice row, which #9493 (§14.2 rule 7 — a choice conforms by the "enum
+// model", the same direct, public-member obligation) already spelled in the
+// conforming form. The nested choice was still spelled the non-conforming
+// way for the same reason as the nested enum above (fix #10440): the §11.2
+// conformance obligation was never judged for a nested type.
 BEZEL_TEST(disposal_interface_chain_7354,
            nested_choice_listing_a_non_disposal_interface_is_still_admitted_spec_9_7) {
     const std::string p = prog({
         "module Conf;",
         "public interface IFoo method Bar(): int; end IFoo;",
         "public class Outer",
-        "  public choice C: IFoo A, B; end C;",
+        "  public choice C: IFoo A, B; public method Bar(): int => 1; end C;",
         "end Outer;",
         "public class Program",
         "  public static method Main()",
