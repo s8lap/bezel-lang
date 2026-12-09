@@ -36498,6 +36498,18 @@ static const sema::TypeRef* calleeTypeParamBindingAtCall(
     return nullptr;
 }
 
+// fix #10447 (§14.1 / §28.9, v0.361): the Emitter-level entry to the ONE
+// binding reader above (`calleeTypeParamBindingAtCall`) — the type THIS call
+// binds the callee's k-th own type parameter to. It is the same reader the
+// walker's own `genericTFormalBoundToString` admission uses (#10130), so the
+// by-value argument gate (`genericValueParamNonEscaping`,
+// LlvmBackend_Assign.cpp) and the string admission cannot drift.
+const sema::TypeRef* Emitter::calleeTypeParamBinding(
+        const sema::MethodSymbol* ms, const ast::Expr* callee,
+        const std::vector<ast::CallArgument>& args, std::size_t k) {
+    return calleeTypeParamBindingAtCall(ctx_, ms, callee, args, k);
+}
+
 // fix #10176 (§29.3 / §29.4 / §29.7 / §28.3, v0.361): a GENERIC method whose
 // declared result is a SYNCHRONOUS deferred-activation FRAME — one of the four
 // iterator-format heads (`IEnumerable<T>`, `IEnumerator<T>`,

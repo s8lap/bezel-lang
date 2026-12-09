@@ -15636,10 +15636,43 @@ private:
     // onward pass of the parameter is an ESCAPE, and a §27.6 method reference
     // over it is NOT (the capture takes its own +1 — see
     // LlvmBackend_ValueShapedMRef.hpp).
-    bool isCalleeValueParamNonEscaping(const ast::Member* callee,
-                                        size_t paramIdx);
+    //
+    // fix #10447 (§14.1 / §28.3 / §28.9, v0.361): `typeParamSubst`, when
+    // non-empty, binds the CALLEE's OWN type parameters to the types ONE call
+    // site supplies — the same map `isCalleeParamNonEscaping` reads (#6149).
+    // A formal declared at one of them is, at that instantiation, an ordinary
+    // by-value parameter of the SUBSTITUTED type (§14.1), so the walk reads
+    // the substituted type's rules. A walk made for one instantiation
+    // answers for that call site only, so it neither reads nor writes the
+    // per-callee cache, whose entries hold the instantiation-independent
+    // answer.
+    bool isCalleeValueParamNonEscaping(
+        const ast::Member* callee, size_t paramIdx,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>*
+            typeParamSubst = nullptr);
     std::unordered_map<const ast::Member*, std::unordered_set<size_t>>
         calleeValueParamNonEscape_;
+    // fix #10447 (§14.1 / §28.3 / §28.9, v0.361): the by-value argument of a
+    // GENERIC callee whose formal is declared at one of the callee's own type
+    // parameters. §14.1: "an instantiation of a generic declaration is the
+    // constructed type or constructed member obtained by substituting type
+    // arguments for its type parameters" — so at the instantiation the formal
+    // is an ordinary by-value parameter of the SUBSTITUTED type, and the
+    // callee's copy is the raw aggregate copy §9.7 describes. The caller's
+    // own reference therefore survives the call, and the caller's scope-end
+    // release is sound exactly when the callee provably keeps NOTHING of the
+    // formal — the question `isCalleeValueParamNonEscaping` answers for the
+    // substitution.
+    bool genericValueParamNonEscaping(const sema::MethodSymbol* ms,
+                                       const ast::Expr* callee,
+                                       const std::vector<ast::CallArgument>& args,
+                                       size_t i);
+    // fix #10447 (§14.1 / §28.9, v0.361): the type THIS CALL binds one of the
+    // CALLEE's own type parameters to — the ONE reader `calleeTypeParamBindingAtCall`
+    // (LlvmBackend_Setup.cpp) owns, exposed to the by-value argument gate.
+    const sema::TypeRef* calleeTypeParamBinding(
+        const sema::MethodSymbol* ms, const ast::Expr* callee,
+        const std::vector<ast::CallArgument>& args, std::size_t k);
     // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): does the callee leave an
     // UNOWNED alias of its RECEIVER's runtime-managed payload behind? The
     // callee-body analysis the by-value parameter walk already models

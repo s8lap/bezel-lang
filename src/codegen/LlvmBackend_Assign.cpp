@@ -24494,6 +24494,13 @@ struct ValueParamEscapeWalker {
         operatorArgNonEscaping;
     bool escaped = false;
     int lambdaDepth = 0;
+    // fix #10447 (§14.1 / §28.9, v0.361): the callee's OWN type parameters,
+    // bound to the types ONE call site supplies — the same map
+    // `ParamEscapeWalker` reads (#6149). Null for the cached,
+    // instantiation-independent walk, which reads a type parameter as no
+    // value kind at all — the answer that holds for every binding.
+    const std::unordered_map<std::string_view, const sema::TypeRef*>*
+        typeParamSubst = nullptr;
     // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY mode
     // — the walk is over a `DictionaryEntry<string,V>` PARAMETER, whose
     // rebuilt Key is a runtime-managed reference (§28.9) that the entry's
@@ -24707,7 +24714,18 @@ struct ValueParamEscapeWalker {
         if (trackReceiver)
             return isTarget(m->target.get()) &&
                    isValueShapedMethodSymbolOf(ms, receiverOwner);
-        return isValueShapedMethodSymbol(ms, ctx.exprType(*m->target.get()));
+        // fix #10447 (§14.1 / §28.9, v0.361): inside a walk made for ONE
+        // instantiation of a generic callee, a receiver typed by the callee's
+        // own type parameter is read as the type that call binds it to — the
+        // monomorphized body the call runs is that type's (§14.1), so the
+        // §27.6 method-reference rule over it is that type's rule (the same
+        // reading `ParamEscapeWalker::isValueKindExpr` gives — #6149).
+        const sema::TypeRef* tt = ctx.exprType(*m->target.get());
+        if (tt && typeParamSubst && tt->isResolvedTypeParam() && !tt->nullable) {
+            auto it = typeParamSubst->find(tt->headName());
+            if (it != typeParamSubst->end() && it->second) tt = it->second;
+        }
+        return isValueShapedMethodSymbol(ms, tt);
     }
 
     // fix-forward 2 #9492 (§27.6 / §28.9 / §9 "Value receivers are borrows",
@@ -25627,7 +25645,9 @@ bool Emitter::isSynthesizedRecordValueMemberCall(const ast::CallExpr& c) {
 // (the capture takes its own +1) — see ValueParamEscapeWalker's
 // MemberAccessExpr arm.
 bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
-                                             size_t paramIdx) {
+                                             size_t paramIdx,
+            const std::unordered_map<std::string_view, const sema::TypeRef*>*
+                typeParamSubst) {
     auto* md = dynamic_cast<const ast::MethodDecl*>(callee);
     // fix-forward #9368 (§25 / §28.3 / §28.9, v0.360): an OPERATOR OVERLOAD
     // is a `public static` METHOD (§25: "Operators are declared as `public
@@ -25655,7 +25675,7 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
     const std::vector<std::unique_ptr<ast::Stmt>>& stmts =
         md ? md->stmts : od->stmts;
     auto it = calleeValueParamNonEscape_.find(callee);
-    if (it != calleeValueParamNonEscape_.end())
+    if (!typeParamSubst && it != calleeValueParamNonEscape_.end())
         return it->second.count(paramIdx) != 0;
     calleeValueParamNonEscape_[callee];  // seed: every parameter escapes
     bool refused = containsYield(stmts);
@@ -25698,6 +25718,20 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         const ast::Param& p = params[i];
         if (!p.type) continue;
         const sema::TypeRef* pt = ctx_.resolvedType(*p.type);
+        // fix #10447 (§14.1 / §28.3 / §28.9, v0.361): a formal declared at
+        // one of the CALLEE's own type parameters is, at the instantiation
+        // this walk is made for, an ordinary by-value parameter of the
+        // SUBSTITUTED type (§14.1: "an instantiation of a generic declaration
+        // is the constructed type or constructed member obtained by
+        // substituting type arguments for its type parameters"). The walk
+        // therefore reads the substituted type's rules — a record's, a
+        // choice's — and the substituted type is what decides whether the
+        // parameter is a value-shaped one at all.
+        const sema::TypeRef* effPt = pt;
+        if (pt && pt->isResolvedTypeParam() && typeParamSubst) {
+            auto sit = typeParamSubst->find(pt->headName());
+            if (sit != typeParamSubst->end() && sit->second) effPt = sit->second;
+        }
         // fix #9719 (§28.9, §28.3, v0.360): an `owned` parameter of a
         // value-like CHOICE is a by-value copy the callee never discharges
         // (a choice has no disposer, §9.7), so the same body walk answers
@@ -25705,9 +25739,9 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         // argument discharge (`freshTempArgNonEscaping`); every other
         // consumer reads a plain parameter. Any other modifier stays out.
         if (!p.modifier.empty()) {
-            if (p.modifier != "owned" || !pt || pt->nullable ||
-                pt->kind != sema::TypeRef::Kind::Named || !pt->declaration ||
-                pt->declaration->kind != ast::TypeDeclKind::Choice)
+            if (p.modifier != "owned" || !effPt || effPt->nullable ||
+                effPt->kind != sema::TypeRef::Kind::Named || !effPt->declaration ||
+                effPt->declaration->kind != ast::TypeDeclKind::Choice)
                 continue;
         }
         // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): the DICTIONARY-ENTRY
@@ -25721,11 +25755,11 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         // read is a read — while every other occurrence (a store, a return,
         // an onward pass) stays an escape, the conservative (leak-over-UAF)
         // direction.
-        const bool dictEntryParam = pt && !pt->nullable &&
-                                    isDictEntryStringKeyTypeRef(pt);
+        const bool dictEntryParam = effPt && !effPt->nullable &&
+                                    isDictEntryStringKeyTypeRef(effPt);
         if (!dictEntryParam) {
-            if (!pt || pt->nullable ||
-                pt->kind != sema::TypeRef::Kind::Named || !pt->declaration)
+            if (!effPt || effPt->nullable ||
+                effPt->kind != sema::TypeRef::Kind::Named || !effPt->declaration)
                 continue;
             // fix #9442 (§27.6 / §28.9, v0.360): the VALUE-SHAPED parameters — a
             // record's or a choice's — are the ones whose by-value pass copies the
@@ -25735,13 +25769,17 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
             // below would answer "escapes" for it anyway, because the walker's
             // rules are the copyable-value ones — the leak direction, which is
             // the safe one.)
-            if (pt->declaration->kind != ast::TypeDeclKind::Record &&
-                pt->declaration->kind != ast::TypeDeclKind::Choice)
+            if (effPt->declaration->kind != ast::TypeDeclKind::Record &&
+                effPt->declaration->kind != ast::TypeDeclKind::Choice)
                 continue;
         }
         ValueParamEscapeWalker w{ctx_, p.type.get(), captures, synth, onward,
                                  opOnward};
         w.dictEntryMode = dictEntryParam;
+        // fix #10447 (§14.1 / §28.9, v0.361): the instantiation this walk is
+        // made for — the callee's own type parameters bound to the types this
+        // call supplies (the same map `ParamEscapeWalker` reads — #6149).
+        w.typeParamSubst = typeParamSubst;
         // fix #9542 (§27.6 / §28.9, v0.360): a §27.6 reference over the
         // parameter is admitted only when invoking it leaves no unowned alias
         // of the captured payload behind.
@@ -25753,7 +25791,8 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         // CALL on a by-value RECORD parameter is a read when the callee is
         // receiver-non-escaping — the parameter spelling of the same rule the
         // target-local walk applies to `b.Key()`.
-        if (!dictEntryParam && pt->declaration->kind == ast::TypeDeclKind::Record)
+        if (!dictEntryParam &&
+            effPt->declaration->kind == ast::TypeDeclKind::Record)
             w.targetReceiverCallNonEscaping =
                 [this](const sema::MemberSymbol* ms) {
                     return isCalleeValueReceiverNonEscaping(ms);
@@ -25767,8 +25806,73 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         if (!w.escaped) nonEscape.insert(i);
     }
     const bool result = nonEscape.count(paramIdx) != 0;
-    calleeValueParamNonEscape_[callee] = std::move(nonEscape);
+    // fix #10447 (§14.1 / §28.3 / §28.9, v0.361): a walk made for ONE
+    // instantiation answers for that call site only, so it is NOT cached —
+    // the cache holds the instantiation-independent answer (the #6149
+    // discipline, the same one `isCalleeParamNonEscaping` follows).
+    if (!typeParamSubst) calleeValueParamNonEscape_[callee] = std::move(nonEscape);
     return result;
+}
+
+
+// fix #10447 (§14.1 / §28.3 / §28.9, v0.361): the by-value argument of a
+// GENERIC callee whose formal is declared at one of the callee's OWN type
+// parameters.
+//
+// §14.1: "an instantiation of a generic declaration is the constructed type or
+// constructed member obtained by substituting type arguments for its type
+// parameters" — so at the instantiation the formal is an ordinary by-value
+// parameter of the SUBSTITUTED type, and §9.7's raw-aggregate-copy rule
+// (§28.3's plain parameter is a borrow SOURCE) makes the callee's copy share
+// the caller's own +1. The caller's scope-end release is therefore sound
+// exactly when the callee provably keeps NOTHING of the formal — the
+// question `isCalleeValueParamNonEscaping` answers for the substitution.
+//
+// WHY THIS IS NEEDED (the leak of issue #10447). The by-value argument gate
+// (`valueArgToUserCallNonEscaping`) refused EVERY generic callee outright, so
+// the caller's record local was read as an ESCAPE: its scope-end release was
+// never armed and the record's string field leaked on every call (MEASURED,
+// ASan/LSan, 200 iterations: 7327 B / 402 allocations). The non-generic twin
+// of the same body is clean, and §14.1 makes the two the same method — the
+// generic spelling must not change the ownership.
+//
+// THE GATE. The binding must be a RECORD: at `T = string` the formal is an
+// ordinary `string` parameter, whose accounting is #10130's; at a class or
+// interface binding the callee's copy is a BOX (§8.6), whose accounting is
+// the #2952 summary's; only the record's by-value copy is the raw aggregate
+// copy this walk models. A binding this method cannot resolve is refused —
+// the conservative direction (a leak, never a use-after-free).
+bool Emitter::genericValueParamNonEscaping(const sema::MethodSymbol* ms,
+        const ast::Expr* callee,
+        const std::vector<ast::CallArgument>& args, size_t i) {
+    if (!ms || ms->genericParams.empty() || i >= ms->params.size())
+        return false;
+    const sema::TypeRef* ft = sema::formalParamResolvedType(*ms, i);
+    if (!ft) {
+        const ast::Type* dt = sema::formalParamDeclType(*ms, i);
+        if (dt) ft = ctx_.resolvedType(*dt);
+    }
+    if (!ft || !ft->isResolvedTypeParam()) return false;
+    // the type parameter of the CALLEE's own declaration (a formal declared at
+    // the ENCLOSING CLASS's type parameter is not resolved here — the binding
+    // is the class's, not the call's — and is refused: the conservative
+    // direction).
+    size_t k = ms->genericParams.size();
+    for (size_t j = 0; j < ms->genericParams.size(); ++j) {
+        const sema::Symbol* gp = ms->genericParams[j];
+        if (gp && gp->name == ft->headName()) { k = j; break; }
+    }
+    if (k >= ms->genericParams.size()) return false;
+    const sema::TypeRef* bound = calleeTypeParamBinding(ms, callee, args, k);
+    if (!bound || bound->nullable || bound->kind != sema::TypeRef::Kind::Named ||
+        !bound->declaration ||
+        bound->declaration->kind != ast::TypeDeclKind::Record)
+        return false;
+    std::unordered_map<std::string_view, const sema::TypeRef*> subst;
+    subst.emplace(ft->headName(), bound);
+    auto* decl = dynamic_cast<const ast::Member*>(ms->decl);
+    if (!decl) return false;
+    return isCalleeValueParamNonEscaping(decl, i, &subst);
 }
 
 
@@ -26052,7 +26156,17 @@ bool Emitter::valueArgToUserCallNonEscaping(
         if (i >= args.size()) return false;
         return importedValueParamNonEscaping(ctx_, ims, i);
     }
-    if (!ms->genericParams.empty()) return false;
+    if (!ms->genericParams.empty()) {
+        // fix #10447 (§14.1 / §28.3 / §28.9, v0.361): a GENERIC callee is not
+        // a blanket escape — a formal declared at one of the callee's own
+        // type parameters, bound at THIS call to a RECORD, is an ordinary
+        // by-value record parameter of the instantiation (§14.1), and the
+        // callee's copy is the raw aggregate copy §9.7 describes. The
+        // callee-side walk answers the question that decides the caller's
+        // own scope-end release; every other generic signature keeps the
+        // conservative ESCAPE (the leak direction).
+        return genericValueParamNonEscaping(ms, callee, args, i);
+    }
     return isCalleeValueParamNonEscaping(
         dynamic_cast<const ast::Member*>(ms->decl), i);
 }
