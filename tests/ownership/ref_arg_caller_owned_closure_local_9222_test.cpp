@@ -131,35 +131,6 @@ void expectOutput(const JitResult& r, int exitCode, const std::string& out) {
     BEZEL_EXPECT_EQ(r.stdoutText, out);
 }
 
-// The leak the RETAIN control documents: the caller's own +1 on the closure
-// is NOT released (the callee kept the value past the call), so the local
-// leaks one 64-byte closure cell per iteration — the SAFE direction, and the
-// bound the control pins.
-//
-// NOTE: the checked leg reports the leak as a FINDING (the leak oracle is
-// strict), so `r.ran` is false BY DESIGN on this row — the leak is the
-// expected result, not a failure. What must NOT happen is an
-// AddressSanitizer error: an early release of the closure the field still
-// points at would be a heap-use-after-free.
-void expectBoundedResidualLeak(const JitResult& r, unsigned long long maxBytes,
-                               unsigned long long maxAllocs) {
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
-    const std::string text = diagnosticText(r);
-    unsigned long long leakedBytes = 0, leakedAllocs = 0;
-    const bool sawSummary =
-        bezel::test::aot_detail::parseLeakSummary(text, leakedBytes, leakedAllocs);
-    if (sawSummary)
-        std::cout << "    [ LEAK COUNT ] " << leakedAllocs
-                  << " allocation(s) / " << leakedBytes
-                  << " byte(s) leaked (bound " << maxAllocs << " / "
-                  << maxBytes << ")\n";
-    BEZEL_EXPECT_TRUE(sawSummary);
-    BEZEL_EXPECT_TRUE(leakedAllocs <= maxAllocs);
-    BEZEL_EXPECT_TRUE(leakedBytes <= maxBytes);
-    // A use-after-free would be an AddressSanitizer error, not a leak.
-    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
-}
-
 // =====================================================================
 // (A1) The issue's verbatim repro: a caller-owned closure local passed as
 // a `ref` argument to a callee that never touches the formal. 200
@@ -367,16 +338,22 @@ BEZEL_TEST(ownership_ref_arg_caller_owned_closure_local_9222,
 }
 
 // (B1) CONTROL — the callee retains the value past the call. The relief
-// must not fire: an early release would be a heap-use-after-free. The
-// documented residual is the caller's own +1, one 64-byte cell per
-// iteration.
+// must not fire: an early release would be a heap-use-after-free.
+//
+// #9543 lane G (§28.9, v0.361): this row used to pin a residual LEAK of the
+// caller's own +1 (one 64-byte cell per iteration, a bound of 200). Under the
+// uniform +1 slot discipline the field store `h.cb := x` takes a reference of
+// its own and the holder releases it, so the caller's local drops its own
+// reference at scope end and nothing leaks. The row now pins the balanced
+// count: exact output, no LeakSanitizer report, no AddressSanitizer error
+// (an early release of the cell the field still names is still caught here).
 BEZEL_TEST(ownership_ref_arg_caller_owned_closure_local_9222,
            ref_arg_retaining_callee_keeps_the_value_alive_spec_28_9) {
     auto r = runAot(kRetainingCallee);
     expectOutput(r, 0, "400\n");
     auto c = runAotChecked(kRetainingCallee);
-    // 200 iterations x one 64-byte closure cell.
-    expectBoundedResidualLeak(c, /*maxBytes=*/12800, /*maxAllocs=*/200);
+    expectOutput(c, 0, "400\n");
+    assertNoLeak(c);
 }
 
 // (B2) CONTROL — the by-value twin stays clean.
