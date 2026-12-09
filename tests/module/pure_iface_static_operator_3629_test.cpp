@@ -247,7 +247,10 @@ BEZEL_TEST(pure_iface_static_operator_3629,
     BEZEL_EXPECT_TRUE(!iDiags.hasErrors());
 
     const sema::TypeSymbol* localT = localINum(*e);
-    const sema::TypeSymbol* impT = ictx.lookupImportedTypeByName("INum");
+    // fix #10463 (§2.8.3 rule 3, v0.361): the imported type is looked up by
+    // its IDENTITY — the qualified name WITH the generic arity — and
+    // `INum<T>` declares ONE type parameter, so the arity is 1.
+    const sema::TypeSymbol* impT = ictx.lookupImportedTypeByName("INum", 1);
     BEZEL_EXPECT_TRUE(localT != nullptr);
     BEZEL_EXPECT_TRUE(impT != nullptr);
     if (!localT || !impT) return;

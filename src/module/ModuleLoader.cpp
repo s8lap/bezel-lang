@@ -363,7 +363,19 @@ struct Loader {
     // `resolvePendingNamed` after every type of the module — including every
     // §11.6 NESTED type, which only comes into existence while pass 2 walks
     // its enclosing type's member list — has been registered in `localTypes`.
-    std::vector<std::pair<sema::TypeRef*, std::string>> pendingNamed;
+    //
+    // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): each pending entry also
+    // carries the arity the reference fixes — §2.2: "a reference resolves to
+    // the first, in that rule's order, whose arity its type-argument list
+    // fixes" — so the retry selects by arity exactly as the first lookup
+    // does. One record per pending reference (not a parallel vector), so the
+    // name and the arity cannot drift apart.
+    struct PendingNamed {
+        sema::TypeRef* ref = nullptr;
+        std::string name;
+        std::size_t arity = 0;
+    };
+    std::vector<PendingNamed> pendingNamed;
 
     sema::TypeRef* convert(const MetaType& mt) {
         auto* ref = ctx.makeImportedTypeRef();
@@ -404,7 +416,11 @@ struct Loader {
                         }
                     }
                 }
-                ref->declaration = lookupNamed(mt.namedName);
+                // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the lookup is
+                // keyed by the referent's IDENTITY (qualified name + the
+                // arity the reference fixes — the size of its own
+                // type-argument list).
+                ref->declaration = lookupNamed(mt.namedName, mt.genericArgs.size());
                 // §2.5 / §29.3 (issue #495): when the named type is a builtin
                 // interface or stdlib class (IEnumerable<T>, Array<T>, Task,
                 // etc.) it is NOT an exported user type in the dependency, so
@@ -472,8 +488,13 @@ struct Loader {
                 // it may be a type of THIS module that pass 2 has not created
                 // yet, which is the whole nested-type population. Record it and
                 // retry once at the end of pass 2; see `resolvePendingNamed`.
-                if (ref->declaration == nullptr && !mt.namedName.empty())
-                    pendingNamed.emplace_back(ref, mt.namedName);
+                if (ref->declaration == nullptr && !mt.namedName.empty()) {
+                    PendingNamed pending;
+                    pending.ref = ref;
+                    pending.name = mt.namedName;
+                    pending.arity = mt.genericArgs.size();
+                    pendingNamed.push_back(std::move(pending));
+                }
                 for (const MetaType& ga : mt.genericArgs)
                     ref->genericArgs.push_back(convert(ga));
                 break;
@@ -536,10 +557,26 @@ struct Loader {
         return ref;
     }
 
-    sema::TypeSymbol* lookupNamed(const std::string& name) {
+    sema::TypeSymbol* lookupNamed(const std::string& name,
+                                  std::size_t arity = 0) {
         if (name.empty()) return nullptr;
+        // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the lookup is keyed by
+        // the type's IDENTITY KEY — the qualified type name WITH the generic
+        // arity the reference fixes — so two modules exporting the same name
+        // at two arities are two DIFFERENT types and each reference reaches
+        // its own (§2.2: "arity selects among the types rule 1 of §2.7 finds
+        // for an identifier").
+        //
+        // `arity` is the size of the reference's own type-argument list, which
+        // is the arity it fixes (§2.2) — and, in a well-formed program, the
+        // arity the referent DECLARES. The metadata carries no separate arity
+        // field, and none is needed: a reference that supplies no type
+        // arguments fixes arity 0, and a reference to a GENERIC type that
+        // supplies none is Appendix C.1's arity error in the exporting
+        // module, so it never reaches the artifact.
+        const std::string key = sema::TypeSymbol::arityKeyFor(name, arity);
         // Local types (the current module's own exported types) take priority.
-        auto it = localTypes.find(name);
+        auto it = localTypes.find(key);
         if (it != localTypes.end()) return it->second;
         // §2.5 / §12 / §11.3 (issue #1223): fall back to types already loaded
         // from OTHER modules (e.g. a base class from a dependency when
@@ -548,7 +585,34 @@ struct Loader {
         // walk up to `Base`'s members (BAD_REJECT on GetX()) AND
         // collectInstanceStorage misses the base-subobject prefix → wrong
         // field offsets (Sum() returns 400 instead of 300).
-        return ctx.lookupImportedTypeByName(name);
+        if (sema::TypeSymbol* t = ctx.lookupImportedTypeByName(name, arity))
+            return t;
+        // §2.2's SECOND clause (the arity-error case), v0.361: "where none
+        // has that arity, it resolves to the first of them and is Appendix
+        // C.1's arity error". The importer cannot report that error — the
+        // reference lives in a DEPENDENCY's metadata, with no source location
+        // to point at — so the reference resolves to the first type of that
+        // NAME, exactly as it did before the fix, and the arity error stays
+        // the EXPORTING module's to report (its own source-level check fires
+        // there first). Without this clause the fix would REJECT a program
+        // the base ran: a dependency whose signature names a generic type
+        // without its type arguments (an ill-formed reference, Appendix C.1)
+        // would bind to nothing at all here, and the consumer's IR would
+        // stop verifying.
+        //
+        // The local types come first (the base's precedence: the module's own
+        // type of that name before any imported one), and the name-only match
+        // is the LAST resort — after BOTH identity matches — so an arity
+        // match always wins over the fallback.
+        for (const auto& entry : localTypes) {
+            if (entry.second && entry.second->qualifiedTypeName() == name)
+                return entry.second;
+        }
+        for (sema::Symbol* s : ctx.importedSymbols()) {
+            auto* t = dynamic_cast<sema::TypeSymbol*>(s);
+            if (t && t->qualifiedTypeName() == name) return t;
+        }
+        return nullptr;
     }
 
     // fix #3540 (§11.6 / §2.8.3 rule 3 / §2.8.2, v0.285): retry every Named
@@ -577,9 +641,9 @@ struct Loader {
     // name.
     void resolvePendingNamed() {
         for (auto& entry : pendingNamed) {
-            sema::TypeRef* ref = entry.first;
+            sema::TypeRef* ref = entry.ref;
             if (ref->declaration != nullptr) continue;
-            if (sema::TypeSymbol* ts = lookupNamed(entry.second)) {
+            if (sema::TypeSymbol* ts = lookupNamed(entry.name, entry.arity)) {
                 ref->declaration = ts;
                 ref->importedName = std::string_view{};
             }
@@ -826,11 +890,19 @@ struct Loader {
         qn = parent.arityEnclosingPath();
         if (!qn.empty()) qn += '.';
         qn += std::string(tdName);
+        // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the shell's IDENTITY KEY
+        // — the qualified name with the nested type's OWN generic arity
+        // appended — so a nested type and its arity twin are two DIFFERENT
+        // types (§2.8.3 rule 3) and the shell table keeps both. The arity
+        // comes from the METADATA (`MetaTypeDecl::genericParams`), which is
+        // where it is known before the parameter symbols are built.
+        const std::size_t arity = td.genericParams.size();
+        const std::string key = sema::TypeSymbol::arityKeyFor(qn, arity);
         sema::TypeSymbol* t = nullptr;
-        if (auto it = localTypes.find(qn); it != localTypes.end() && it->second)
+        if (auto it = localTypes.find(key); it != localTypes.end() && it->second)
             t = it->second;
         if (!t)
-            t = ctx.lookupImportedTypeByName(qn);
+            t = ctx.lookupImportedTypeByName(qn, arity);
         sema::TypeSymbol* fresh = nullptr;
         if (!t) {
             // Defensive: no shell was pre-registered (e.g. the recursive
@@ -849,7 +921,10 @@ struct Loader {
             t->memberScope = ctx.newScope();
             t->moduleName = parent.moduleName;
             t->enclosingTypePath = parent.arityEnclosingPath();
-            localTypes[t->qualifiedTypeName()] = t;
+            // fix #10463: the arity, before the identity key is read off
+            // the symbol (`arityEnclosingPath`).
+            t->genericArity = arity;
+            localTypes[t->arityEnclosingPath()] = t;
             ctx.registerImportedType(parent.moduleName, t);
         }
         // §9.2 (issue #501): propagate positional-record flag.
@@ -869,6 +944,9 @@ struct Loader {
         t->importedNonTrivialDispose = td.nonTrivialDispose;
         t->invariantContracts = toContractRecords(td.invariants);
         t->genericParams = convertGenericParams(td.genericParams, t->memberScope);
+        // fix #10463 (§2.8.3 rule 3, v0.361): the arity, alongside the
+        // parameter symbols — the same count pass 1 took from the metadata.
+        t->genericArity = td.genericParams.size();
         // fix #3151 (§2.8.3 rule 4, v0.252): the LOCAL side at
         // TypeResolution_Names.cpp L604 pushes to `baseTypes` AND
         // `baseTypeRefs` under ONE guard
@@ -3782,13 +3860,23 @@ static bool collectRenderableConstraintTypes(
             // Try to find as a sibling of the exporting module (the path
             // that requires the synthetic source to `import <moduleName>` to
             // name it). If found, register the sibling for the import.
+            //
+            // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the sibling is
+            // matched by its IDENTITY — the qualified type name WITH the
+            // generic arity the constraint fixes (§2.2: "the arity its
+            // type-argument list fixes") — so a sibling that has an arity
+            // twin is matched by its OWN arity, not by its name alone.
+            const std::size_t sibArity = ct.genericArgs.size();
+            const std::string sibKey =
+                sema::TypeSymbol::arityKeyFor(ct.namedName, sibArity);
             sema::TypeSymbol* found = nullptr;
             if (const std::vector<sema::TypeSymbol*>* sibs =
                     mainCtx.importedTypesOf(moduleName)) {
                 for (sema::TypeSymbol* sib : *sibs) {
                     if (!sib) continue;
-                    if (sib->qualifiedTypeName() == ct.namedName ||
-                        std::string(sib->name) == simple) {
+                    if (sib->arityEnclosingPath() == sibKey ||
+                        (std::string(sib->name) == simple &&
+                         sib->genericArity == sibArity)) {
                         found = sib;
                         break;
                     }
@@ -4172,7 +4260,13 @@ static bool parseAndAttachMethodBody(
                 mainCtx.importedTypesOf(moduleName)) {
             for (sema::TypeSymbol* sib : *siblings) {
                 if (!sib || sib->name.empty()) continue;
-                if (sib->name == td.name) continue;
+                // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): skip the sibling
+                // that IS the type being reconstructed — by its IDENTITY (the
+                // simple name AND the generic arity), since a same-named
+                // sibling at a DIFFERENT arity is a DIFFERENT type.
+                if (sib->name == td.name &&
+                    sib->genericArity == td.genericParams.size())
+                    continue;
                 freshCtx.registerImportedType(moduleName, sib);
                 carrySiblingSignatureTypes5160(mainCtx, freshCtx, sib);
             }
@@ -5696,7 +5790,14 @@ static bool parseAndAttachFieldInit(
             mainCtx.importedTypesOf(moduleName)) {
         for (sema::TypeSymbol* sib : *siblings) {
             if (!sib || sib->name.empty()) continue;
-            if (sib->name == td.name) continue;
+            // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the sibling that IS
+            // the type being reconstructed is skipped by its IDENTITY — the
+            // simple name AND the generic arity. A sibling with the same name
+            // at a DIFFERENT arity is a DIFFERENT type (§2.8.3 rule 3) and
+            // stays visible to the re-parsed body.
+            if (sib->name == td.name &&
+                sib->genericArity == td.genericParams.size())
+                continue;
             freshCtx.registerImportedType(moduleName, sib);
             // fix #3748 (§22.8 / §2.8.2 / §18.5, v0.286): a sibling
             // TypeSymbol registered above is the real imported one, so its
@@ -6183,7 +6284,13 @@ static bool parseAndAttachInvariants(const MetaTypeDecl& td,
             mainCtx.importedTypesOf(moduleName)) {
         for (sema::TypeSymbol* sib : *siblings) {
             if (!sib || sib->name.empty()) continue;
-            if (sib->name == td.name) continue;
+            // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): skip the sibling
+            // that IS the type being reconstructed — by its IDENTITY (the
+            // simple name AND the generic arity), since a same-named sibling
+            // at a DIFFERENT arity is a DIFFERENT type (§2.8.3 rule 3).
+            if (sib->name == td.name &&
+                sib->genericArity == td.genericParams.size())
+                continue;
             registerForFreshCtx(sib);
         }
     }
@@ -6462,7 +6569,15 @@ static void registerNestedTypeShells(
         t->moduleName = parent.moduleName;
         // fix #3529 (§11.6 / §2.8.3 rule 3, v0.283): enclosing-type path.
         t->enclosingTypePath = parentPath;
-        localTypes[t->qualifiedTypeName()] = t;
+        // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the nested type's own
+        // generic arity — from the METADATA, which is where it is known
+        // before the parameter symbols are built (pass 2 builds them).
+        t->genericArity = ntd.genericParams.size();
+        // fix #10463: the shell table is keyed by the type's IDENTITY KEY —
+        // the qualified name WITH the generic arity — so a nested type and
+        // its arity twin are two DIFFERENT types (§2.8.3 rule 3) and the
+        // table keeps both.
+        localTypes[t->arityEnclosingPath()] = t;
         ctx.registerImportedType(parent.moduleName, t);
         // Recurse: a §11.6 type may itself contain nested types.
         registerNestedTypeShells(ntd, ctx, *t, localTypes);
@@ -6534,7 +6649,19 @@ static void loadMetadataPass1(
         // an importer's external symbol declarations and the exporter's
         // definitions always agree.
         t->moduleName = md.moduleName;
-        localTypes[td.name] = t;
+        // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the type's OWN generic
+        // arity, taken from the METADATA — this is the point in the load
+        // where the arity is known but the parameter SYMBOLS are not (pass 2
+        // builds them, and a parameter's §14.2 constraint may only be
+        // resolved once every shell exists). §2.8.3 rule 3 makes the arity
+        // part of a type's identity, and the import path's tables are keyed
+        // by that identity — so the arity has to be on the symbol HERE.
+        t->genericArity = td.genericParams.size();
+        // fix #10463: the shell table is keyed by the type's IDENTITY KEY —
+        // the qualified type name WITH the generic arity ("Box" vs "Box.1")
+        // — so a module that exports two arity twins keeps BOTH of them
+        // instead of the second replacing the first.
+        localTypes[t->arityEnclosingPath()] = t;
         created.push_back(t);
         ctx.registerImportedType(md.moduleName, t);
         // fix #3581: register this type's §11.6 NESTED-type shells in both
@@ -6571,6 +6698,9 @@ static void loadMetadataPass2(
         sema::TypeSymbol* t = created[i];
         t->genericParams =
             loader.convertGenericParams(td.genericParams, t->memberScope);
+        // fix #10463 (§2.8.3 rule 3, v0.361): the arity, alongside the
+        // parameter symbols — the same count pass 1 took from the metadata.
+        t->genericArity = td.genericParams.size();
         // fix #7094 (§17.11 / §2.8.2 clause 2, v0.343): the CLASS-level
         // §17.11 obligation — a class-level type parameter whose substitution
         // must have a well-defined `default` value, because the class's body

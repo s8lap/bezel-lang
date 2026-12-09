@@ -904,11 +904,28 @@ public:
     // duplicate qualified entries if a future caller ever does write twice
     // (a second copy would either shadow the first, wasting the lookup,
     // or pin a stale symbol in place).
+    //
+    // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the key is the type's
+    // IDENTITY KEY — its qualified type name WITH its generic arity — not
+    // the bare qualified name. §2.8.3 rule 3 identifies a type by "its
+    // declaring module name, its qualified type name ..., and its generic
+    // arity", so a module's non-generic `Box` and its generic `Box<T>` are
+    // TWO types: the bare-name key made the second REPLACE the first, and
+    // the non-generic twin was then unreachable from every importer (the
+    // module's export list held one of the two). With the identity key both
+    // twins are published, and §2.2's arity selection among a module's
+    // exports (#10446's `selectExportedTypeByArity`) can finally reach the
+    // one a reference fixes.
+    //
+    // The key is `TypeSymbol::arityEnclosingPath()`, which reads the arity
+    // from `genericArity` — the field the importer fills in PASS 1, before
+    // the parameter SYMBOLS exist (the arity is in the METADATA from the
+    // first moment).
     void registerImportedType(const std::string& moduleName, TypeSymbol* t) {
         auto& vec = importedByModule_[moduleName];
-        const std::string qn = t->qualifiedTypeName();
+        const std::string key = t->arityEnclosingPath();
         for (TypeSymbol*& slot : vec) {
-            if (slot && slot->qualifiedTypeName() == qn) {
+            if (slot && slot->arityEnclosingPath() == key) {
                 slot = t;
                 return;
             }
@@ -1039,10 +1056,25 @@ public:
     // is empty), so the byte shape of every pre-#3581 lookup is unchanged for
     // every top-level and builtin reference — only the NEWLY-reachable nested
     // population is affected.
-    TypeSymbol* lookupImportedTypeByName(std::string_view name) const {
+    //
+    // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the match is on the type's
+    // IDENTITY KEY — the qualified type name WITH the generic arity the
+    // reference fixes — so a reference to a module's non-generic `Box` and a
+    // reference to another module's generic `Box<T>` reach their OWN types.
+    // The bare-name match bound BOTH to the same symbol (whichever module the
+    // walk reached first), which made the consumer's own view of the
+    // dependency's signature disagree with the source-level resolution of the
+    // same name. `arity` is the arity the reference fixes — §2.2: "a
+    // reference resolves to the first, in that rule's order, whose arity its
+    // type-argument list fixes" — so a reference with no type arguments fixes
+    // arity 0, and a caller with no arity to state (a bare name) uses the
+    // default.
+    TypeSymbol* lookupImportedTypeByName(std::string_view name,
+                                         std::size_t arity = 0) const {
+        const std::string key = TypeSymbol::arityKeyFor(name, arity);
         for (const auto& [modName, types] : importedByModule_) {
             for (TypeSymbol* t : types) {
-                if (t && t->qualifiedTypeName() == name) return t;
+                if (t && t->arityEnclosingPath() == key) return t;
             }
         }
         return nullptr;
@@ -2301,6 +2333,10 @@ inline TypeSymbol* SemaContext::builtinInterfaceSym(std::string_view name) {
         auto* tparam = makeSymbol<GenericParamSymbol>();
         tparam->name = "T";
         ts->genericParams.push_back(tparam);
+        // fix #10463 (§2.8.3 rule 3, v0.361): the generic arity, as the
+        // symbol's own field — every site that fills `genericParams` fills
+        // this with the same count.
+        ts->genericArity = ts->genericParams.size();
         for (std::size_t i = 0; i < smembers.size(); ++i) {
             const SMember& sm = smembers[i];
             const RawM& rm = raws[i];
@@ -2537,6 +2573,10 @@ inline TypeSymbol* SemaContext::builtinInterfaceSym(std::string_view name) {
     auto* tparam = makeSymbol<GenericParamSymbol>();
     tparam->name = "T";
     ts->genericParams.push_back(tparam);
+    // fix #10463 (§2.8.3 rule 3, v0.361): the generic arity, as the symbol's
+    // own field — every site that fills `genericParams` fills this with the
+    // same count.
+    ts->genericArity = ts->genericParams.size();
     for (std::size_t i = 0; i < methods.size(); ++i) {
         const MethodSpec& spec = methods[i];
         const RawMethod& rm = raws[i];

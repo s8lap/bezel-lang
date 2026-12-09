@@ -150,6 +150,29 @@ struct TypeSymbol : Symbol {
     // Read through the predicates below, not by hand — see their comment.
     std::vector<std::string_view> modifiers;
     std::vector<Symbol*> genericParams;      // GenericParamSymbol*
+
+    // §2.8.3 rule 3 (v0.361): this type's own GENERIC ARITY — the number of
+    // type parameters it declares — as the identity component rule 3 adds to a
+    // type's identifier ("its declaring module name, its qualified type name
+    // (including any enclosing-type path, §11.6), and its generic arity").
+    //
+    // WHY A FIELD BESIDE `genericParams`: the arity is needed BEFORE the
+    // parameter SYMBOLS exist. The importer registers an imported type's
+    // shell and keys the import path's tables by the type's identity in
+    // PASS 1 (#1487's order-independent binding), and pass 1 runs before
+    // pass 2 builds the parameter symbols — a parameter's §14.2 CONSTRAINT
+    // may only be resolved once every shell exists, so the symbols cannot be
+    // built that early. The arity itself, on the other hand, is in the
+    // METADATA from the first moment (`MetaTypeDecl::genericParams`), so the
+    // loader records it here in pass 1.
+    //
+    // Every site that fills `genericParams` fills this with the same count
+    // (the local collector, the importer's pass 1 and pass 2, and the
+    // synthesized built-in interfaces), so the two never disagree — read the
+    // arity through `arityEnclosingPath()` / `genericArity` below, never by
+    // counting `genericParams` where the count may not be filled yet.
+    std::size_t genericArity = 0;
+
     std::vector<Symbol*> members;            // Field/Method/Property/...
     // §22.16 / #2054: invariant records carried by an imported class, in
     // base-first order. Local classes derive these from their AST; imported
@@ -305,15 +328,34 @@ struct TypeSymbol : Symbol {
     // suffix for generic enclosing types so that Outer<T>.Inner and Outer.Inner
     // do not collide in linker symbols. Non-generic enclosing types are
     // unchanged (ABI stability).
+    //
+    // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the arity suffix is the
+    // type's OWN arity as well as its enclosing types' — so the string is the
+    // type's §2.8.3 rule 3 IDENTITY KEY: "Box" (arity 0) and "Box.1" (arity 1)
+    // are two DIFFERENT types and must not share one key. It reads
+    // `genericArity` (not `genericParams.size()`) because the importer needs
+    // this key in PASS 1, before the parameter symbols are built.
     std::string arityEnclosingPath() const {
-        if (genericParams.empty()) {
+        if (genericArity == 0) {
             return qualifiedTypeName();
         }
-        std::string arityStr = std::to_string(genericParams.size());
+        std::string arityStr = std::to_string(genericArity);
         if (enclosingTypePath.empty())
             return std::string(name) + "." + arityStr;
         else
             return enclosingTypePath + "." + std::string(name) + "." + arityStr;
+    }
+
+    // §2.8.3 rule 3 (v0.361): the identity key of a type whose qualified type
+    // name is `name` and whose generic arity is `arity` — the qualified name
+    // with the arity appended ("Box" vs "Box.1"). `arityEnclosingPath()`
+    // builds the SAME shape from the symbol's own fields, so a key built here
+    // (by a reader that knows only the name and the arity) and a key read
+    // from a symbol cannot drift.
+    static std::string arityKeyFor(std::string_view name,
+                                   std::size_t arity) {
+        if (arity == 0) return std::string(name);
+        return std::string(name) + "." + std::to_string(arity);
     }
 
     // §12 / §31.4 (#2950): the name of the BUILT-IN exception type this class

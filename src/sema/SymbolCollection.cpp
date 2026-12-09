@@ -699,6 +699,12 @@ inline TypeSymbol* collectTypeDecl(const ast::TypeDecl& td, SemaContext& ctx,
     sym->genericParams =
         collectGenericParams(td.genericParams, ctx, sym->memberScope,
                              &td.genericConstraints);
+    // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the type's §2.8.3 rule 3
+    // identity component — its generic arity — as the symbol's own field, so
+    // the arity is readable from the symbol itself (the local collector fills
+    // it here, the importer in its pass 1 — where the parameter SYMBOLS do
+    // not exist yet — and every other site that fills `genericParams`).
+    sym->genericArity = sym->genericParams.size();
     for (const auto& m : td.members) {
         if (!m) continue;
         if (auto* member = collectMember(*m, *sym, ctx)) {
