@@ -10805,6 +10805,35 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                                     const ast::Expr& argExpr) -> llvm::Value* {
                 return ctorIntTo(v, argExpr, i32());
             };
+            // fix #10236 (§5.1 "Implicit conversions", stdlib §4.8 / §4.9,
+            // v0.361): bring a builtin ENTRY constructor's argument to the
+            // slot of its type COMPONENT. The entry types are the `{K, V}`
+            // struct, so an argument is stored in the slot of its component's
+            // own type -- the construction's CONCRETE generic argument -- and
+            // §5.1's table makes `int` -> `float` / `double` / `decimal` (and
+            // `float` -> `double`) IMPLICIT conversions. The arms below
+            // converted an argument to its slot only between INTEGER types
+            // (`ctorIntTo`), so a numeric widening never happened: the arm
+            // declined and the #2974 closed-constructor-surface gate REFUSED a
+            // legal construction (`new DrainedEntry<double, R>(5, new R(1))` --
+            // "`new DrainedEntry(...)` produced no value").
+            //
+            // `coerceNumericToType` IS §5.1's own widening helper (the one
+            // every other §5.1 numeric site uses), and it returns the value
+            // UNCHANGED when no §5.1 conversion applies -- so a shape no
+            // conversion reaches (`double` -> `float`, a `decimal` slot from a
+            // binary float, a `string` slot from an `int`) still declines,
+            // exactly as before. An INTEGER slot keeps the integer arm's own
+            // `ctorIntTo`, which also NARROWS: that is this arm's existing
+            // behaviour and it is unchanged here.
+            auto coerceCtorSlot = [&](llvm::Value* v, const ast::Expr& argExpr,
+                                       llvm::Type* slotTy) -> llvm::Value* {
+                if (!v || !slotTy || v->getType() == slotTy) return v;
+                if (slotTy->isIntegerTy() && v->getType()->isIntegerTy())
+                    return ctorIntTo(v, argExpr, slotTy);
+                return coerceNumericToType(v, slotTy,
+                                           isUnsignedTargetExpr(argExpr));
+            };
             // fix #7819 (stdlib §2.5, v0.350): the OR of "component `v` lies
             // outside [lo, hi]" over the listed i32 components -- one unsigned
             // compare of `v - lo` against `hi - lo` per component.
@@ -11071,12 +11100,18 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                                 // i32 while the field slot is an i64 — so the
                                 // value is converted to the FIELD's type, the
                                 // same `ctorIntTo` the span arm above uses.
-                                llvm::Value* k0 = vals[0];
-                                llvm::Value* v0 = vals[1];
-                                if (kTy->isIntegerTy() && k0->getType()->isIntegerTy())
-                                    k0 = ctorIntTo(k0, *valExprs[0], kTy);
-                                if (vTy->isIntegerTy() && v0->getType()->isIntegerTy())
-                                    v0 = ctorIntTo(v0, *valExprs[1], vTy);
+                                //
+                                // fix #10236 (§5.1, stdlib §4.8, v0.361): the
+                                // same conversion for a NON-integer component
+                                // — an `int` argument at a `double` / `float` /
+                                // `decimal` K (or V) takes §5.1's implicit
+                                // numeric widening, so the argument is brought
+                                // to the slot's type before the type test
+                                // below.
+                                llvm::Value* k0 =
+                                    coerceCtorSlot(vals[0], *valExprs[0], kTy);
+                                llvm::Value* v0 =
+                                    coerceCtorSlot(vals[1], *valExprs[1], vTy);
                                 if (k0->getType() != kTy || v0->getType() != vTy)
                                     return nullptr;
                                 // §28.9 / §9.7: the record's OWN reference on a
@@ -11256,8 +11291,18 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // i32 while the field slot is an i64 — so the value is
                 // converted to the FIELD's type, the same `ctorIntTo` the
                 // span arm above uses.
-                if (kTy->isIntegerTy() && keyVal->getType()->isIntegerTy())
-                    keyVal = ctorIntTo(keyVal, *valExprs[0], kTy);
+                //
+                // fix #10236 (§5.1 "Implicit conversions", stdlib §4.9,
+                // v0.361): the KEY's slot is the construction's CONCRETE K,
+                // and §5.1's table makes `int` → `double` / `float` /
+                // `decimal` an IMPLICIT conversion — so the argument is
+                // brought to the slot's type by §5.1's own numeric widening
+                // (`coerceCtorSlot`) before the type test below. Without it
+                // the arm declined every non-integer K and the #2974
+                // closed-constructor-surface gate REFUSED the legal
+                // construction `new DrainedEntry<double, R>(5, new R(1))`
+                // with "`new DrainedEntry(…)` produced no value".
+                keyVal = coerceCtorSlot(keyVal, *valExprs[0], kTy);
                 if (keyVal->getType() != kTy) return nullptr;
                 // The VALUE field is the owned class instance: the `V` slot is
                 // a pointer (§4.9's `where V: class`), so the argument must
