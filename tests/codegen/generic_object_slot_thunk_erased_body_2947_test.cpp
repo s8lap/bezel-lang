@@ -90,21 +90,36 @@ namespace {
 // ⚠ MAINTENANCE NOTE — THE PREMISE OF EVERY CASE BELOW, AND HOW IT EXPIRES.
 //
 // These programs are only about anything while the instantiation's instance
-// layout genuinely MOVES relative to the erased `T -> i32` template. That is why
-// every generic class here declares TWO type-parameter-typed fields before the
-// concrete ones: with a SINGLE `v: T`, the i32 placeholder and the `ptr` occupy
-// the same 8-byte-aligned slot, so `cell` and `a` land at IDENTICAL offsets
-// under both layouts and every case silently becomes vacuous — it would pass
-// with and without the fix. #2906 hit exactly that trap with #2907's filed
-// repro (measured: the right answer, 44, on the unfixed parent), and #2928
-// carries the same note for the same reason.
+// layout genuinely MOVES relative to the erased `T -> i32` template. MEASURED on
+// this file's own object code (objdump, the ordered receiver-relative field
+// operands of the erased template body against the per-instantiation
+// `…$spec` body):
 //
-// So: do NOT narrow these classes back to one `T` field, and do not reorder
-// `v`/`v2` after `cell`. If a future change makes the two layouts agree again,
-// these tests must FAIL LOUDLY rather than quietly stop testing anything —
-// which is what T0 is for: it asserts a value only reachable through the
-// composed (moved) offsets, and is the first case to break if the premise is
-// lost.
+//   * `v: T;` + `constructor(x: T) v := x;`   — the template body reads `a` at
+//     0x20(%rdi) and `cell` at 0x18(%rdi); the specialised body reads them at
+//     0x28(%rdi) and 0x20(%rdi)   → the layout MOVES.
+//     (MEASURED on this file's own object code: `bz$H.GBase$ToString` 0x20 vs
+//     0x28, `bz$H.GBase$DisposeCore` 0x18 vs 0x20.) The erased `T` is a 4-byte
+//     i32 and `string` is an 8-byte pointer, so every field after the
+//     type-parameter-typed one shifts by 8.
+//   * `v: T?;` — template and specialised body read the SAME offsets (`a` at
+//     0x28(%rdi) and `cell` at 0x18(%rdi) in both; MEASURED on the tip this
+//     note replaced) → the layout does NOT move, and every case below
+//     silently becomes VACUOUS: it passes with and without the fix.
+//
+// So the NULLABLE spelling of a type-parameter-typed field — the one §7.10
+// accepts for a field the constructor does not initialize — is precisely the
+// WRONG one here, even though it is the legal one. Two fields are declared
+// (`v`, `v2`) so that the shift is unambiguous, and both are BARE `T`, both
+// assigned by the constructor: a bare `T` field is §7.9-strict (§7.10), so the
+// constructor must initialize it.
+//
+// Do NOT spell these fields `T?`, do NOT drop the constructor's assignment,
+// and do not reorder `v`/`v2` after `cell`. If a future change makes the two
+// layouts agree again, these tests must FAIL LOUDLY rather than quietly stop
+// testing anything — which is what T0 is for: it asserts a value only
+// reachable through the composed (moved) offsets, and is the first case to
+// break if the premise is lost.
 //
 // A SECOND PREMISE, equally load-bearing and equally quiet if lost: the
 // receiver at the dispatch site must be `Object`-typed (or an interpolation
@@ -115,10 +130,11 @@ namespace {
 const char* kGBaseToString =
     "class Cell public tag: int := 3; end Cell; "
     "class GBase<T> "
-    "  public v: T?; "
-    "  public v2: T?; "
+    "  public v: T; "
+    "  public v2: T; "
     "  public owned cell: Cell := new Cell(); "
     "  public a: int := 41; "
+    "  public constructor(x: T) v := x; v2 := x; end constructor; "
     "  public override method ToString(): string "
     "    return \"a=\" + a.ToString() + \",tag=\" + cell.tag.ToString(); "
     "  end ToString; "
@@ -127,10 +143,11 @@ const char* kGBaseToString =
 const char* kGBaseHash =
     "class Cell public tag: int := 3; end Cell; "
     "class GBase<T> "
-    "  public v: T?; "
-    "  public v2: T?; "
+    "  public v: T; "
+    "  public v2: T; "
     "  public owned cell: Cell := new Cell(); "
     "  public a: int := 41; "
+    "  public constructor(x: T) v := x; v2 := x; end constructor; "
     "  public override method GetHashCode(): int "
     "    return a + cell.tag; "
     "  end GetHashCode; "
@@ -142,10 +159,11 @@ const char* kGBaseHash =
 const char* kGBaseEquals =
     "class Cell public tag: int := 3; end Cell; "
     "class GBase<T> "
-    "  public v: T?; "
-    "  public v2: T?; "
+    "  public v: T; "
+    "  public v2: T; "
     "  public owned cell: Cell := new Cell(); "
     "  public a: int := 41; "
+    "  public constructor(x: T) v := x; v2 := x; end constructor; "
     "  public override method Equals(other: Object?): bool "
     "    return a + cell.tag = 44; "
     "  end Equals; "
@@ -167,7 +185,7 @@ BEZEL_TEST(generic_object_slot_thunk_2947, layout_premise_canary_spec_22_8) {
     auto r = runAotChecked(
         std::string("module H; ") + kGBaseToString +
         "class C public static method Main(): int "
-        "  using var g := new GBase<string>(); "
+        "  using var g := new GBase<string>(\"s\"); "
         "  return g.a + g.cell.tag; "
         "end Main; end C;");
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
@@ -190,7 +208,7 @@ BEZEL_TEST(generic_object_slot_thunk_2947, tostring_slot_object_receiver_spec_8_
     auto r = runAotChecked(
         std::string("module H; ") + kGBaseToString +
         "class C public static method Main(): int "
-        "  using var g := new GBase<string>(); "
+        "  using var g := new GBase<string>(\"s\"); "
         "  var o: Object := g; "
         "  var s: string := o.ToString(); "
         "  if s <> \"a=41,tag=3\" then return 91; end; "
@@ -213,7 +231,7 @@ BEZEL_TEST(generic_object_slot_thunk_2947, gethashcode_slot_object_receiver_spec
     auto r = runAotChecked(
         std::string("module H2; ") + kGBaseHash +
         "class C public static method Main(): int "
-        "  using var g := new GBase<string>(); "
+        "  using var g := new GBase<string>(\"s\"); "
         "  var o: Object := g; "
         "  return o.GetHashCode(); "
         "end Main; end C;");
@@ -238,7 +256,7 @@ BEZEL_TEST(generic_object_slot_thunk_2947, equals_slot_object_receiver_spec_8_3)
     auto r = runAotChecked(
         std::string("module H3; ") + kGBaseEquals +
         "class C public static method Main(): int "
-        "  using var g := new GBase<string>(); "
+        "  using var g := new GBase<string>(\"s\"); "
         "  var o: Object := g; "
         "  if o.Equals(o) then return 44; end; "
         "  return 91; "
@@ -270,7 +288,7 @@ BEZEL_TEST(generic_object_slot_thunk_2947, tostring_slot_interpolation_spec_18_5
     auto r = runAotChecked(
         std::string("module H4; ") + kGBaseToString +
         "class C public static method Main(): int "
-        "  using var g := new GBase<string>(); "
+        "  using var g := new GBase<string>(\"s\"); "
         "  var o: Object := g; "
         "  var s: string := $\"v={o}\"; "
         "  if s <> \"v=a=41,tag=3\" then return 91; end; "
@@ -294,7 +312,7 @@ BEZEL_TEST(generic_object_slot_thunk_2947, concrete_typed_interpolation_hole_is_
     auto r = runAotChecked(
         std::string("module H4b; ") + kGBaseToString +
         "class C public static method Main(): int "
-        "  using var g := new GBase<string>(); "
+        "  using var g := new GBase<string>(\"s\"); "
         "  var s: string := $\"v={g}\"; "
         "  if s <> \"v=a=41,tag=3\" then return 91; end; "
         "  return 44; "
@@ -319,8 +337,8 @@ BEZEL_TEST(generic_object_slot_thunk_2947, two_instantiations_each_get_a_thunk_s
     auto r = runAotChecked(
         std::string("module H5; ") + kGBaseToString +
         "class C public static method Main(): int "
-        "  using var gs := new GBase<string>(); "
-        "  using var gi := new GBase<int>(); "
+        "  using var gs := new GBase<string>(\"s\"); "
+        "  using var gi := new GBase<int>(1); "
         "  var os: Object := gs; "
         "  var oi: Object := gi; "
         "  if os.ToString() <> \"a=41,tag=3\" then return 91; end; "
@@ -345,6 +363,7 @@ BEZEL_TEST(generic_object_slot_thunk_2947, inherited_not_overridden_slot_spec_12
         std::string("module H6; ") + kGBaseToString +
         "class D<U>: GBase<string> "
         "  public d: int := 5; "
+        "  public constructor() base(\"s\"); end constructor; "
         "end D; "
         "class C public static method Main(): int "
         "  using var d := new D<int>(); "
@@ -368,7 +387,7 @@ BEZEL_TEST(generic_object_slot_thunk_2947, layout_identical_instantiation_unchan
     auto r = runAotChecked(
         std::string("module H7; ") + kGBaseHash +
         "class C public static method Main(): int "
-        "  using var g := new GBase<int>(); "
+        "  using var g := new GBase<int>(1); "
         "  var o: Object := g; "
         "  return o.GetHashCode(); "
         "end Main; end C;");
@@ -417,12 +436,13 @@ BEZEL_TEST(generic_object_slot_thunk_2947, no_override_keeps_default_thunk_spec_
     auto r = runAotChecked(
         "module H9; "
         "class GPlain<T> "
-        "  public v: T?; "
-        "  public v2: T?; "
+        "  public v: T; "
+        "  public v2: T; "
         "  public a: int := 41; "
+        "  public constructor(x: T) v := x; v2 := x; end constructor; "
         "end GPlain; "
         "class C public static method Main(): int "
-        "  using var g := new GPlain<string>(); "
+        "  using var g := new GPlain<string>(\"s\"); "
         "  var o: Object := g; "
         "  if o.ToString().Length = 0 then return 91; end; "
         "  if not o.Equals(o) then return 92; end; "

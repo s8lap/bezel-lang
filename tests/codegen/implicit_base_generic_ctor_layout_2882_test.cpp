@@ -55,10 +55,40 @@ namespace {
 
 // The shared generic base of most cases below: a type-parameter field AHEAD of
 // an owned class field, so a non-placeholder-compatible T shifts `cell`.
+//
+// ⚠ WHY THE FIELD IS SPELLED `T := default(T)` AND NOT `T?` — and why it is
+// not `T` assigned by a constructor.
+//
+// The erased `T` is a 4-byte i32 and `string` is an 8-byte pointer, so a BARE
+// `T` field moves every field after it (MEASURED: the template body reads
+// `cell` at 0x10(%rdi), the specialised body at 0x18(%rdi)). The NULLABLE form
+// `T?` does NOT: the erased `T?` is `{i8,i32}` (8 bytes, align 4) and
+// `string?` is a pointer (8 bytes, align 8) — the same size — so `cell` lands
+// at the SAME offset under both layouts and every case below silently becomes
+// VACUOUS (it would pass with and without the fix). MEASURED, on the migrated
+// tree: template 0x18(%rdi) and specialised 0x18(%rdi) — identical.
+//
+// So `T?` is the WRONG spelling here, even though it is the §7.10-legal one
+// for a field the constructor does not initialize. The remaining legal option
+// is `T` assigned BY THE CONSTRUCTOR (`constructor(x: T) v := x;`) — but this
+// file's rows are exactly the ones whose SUBJECT is the IMPLICIT base chain:
+// §12.8 requires an explicit `base()` call once the base's constructor takes a
+// parameter ("implicit `base()` chain: base class `GCtor` has no parameterless
+// constructor; the chain must be explicit"), which would replace the chain
+// these rows exist to pin with an explicit one. `T := default(T)` keeps the
+// shape AND moves the layout.
+//
+// ⚠ `default(T)` AT A REFERENCE TYPE IS THE OPEN accepts-INVALID #5962. It is
+// accepted here only because the reference type reaches the generic class
+// through a BASE CLAUSE; `default(string)` at a DIRECT instantiation is a hard
+// error ("type argument `string` is not defaultable (§17.11)"), which is why
+// the two control rows that construct the generic class directly instantiate it
+// at `long` (a defaultable value type). The rows that depend on #5962 are
+// named in the commit that introduced this spelling.
 const char* kGCtor =
     "class Cell public tag: int := 3; end Cell; "
     "class GCtor<T> "
-    "  public v: T?; "
+    "  public v: T := default(T); "
     "  public owned cell: Cell; "
     "  public a: int; "
     "  public constructor() cell := new Cell(); a := 41; end constructor; "
@@ -116,7 +146,7 @@ BEZEL_TEST(implicit_base_generic_ctor_2882, field_order_and_type_arg_axes_spec_2
         "module H; "
         "class Cell public tag: int := 3; end Cell; "
         "class GPre<T> "
-        "  public v: T?; public owned cell: Cell; public name: string; "
+        "  public v: T := default(T); public owned cell: Cell; public name: string; "
         "  public a: int; "
         "  public constructor() "
         "    cell := new Cell(); name := \"pre\"; a := 41; "
@@ -124,7 +154,7 @@ BEZEL_TEST(implicit_base_generic_ctor_2882, field_order_and_type_arg_axes_spec_2
         "end GPre; "
         "class GPost<T> "
         "  public name: string; public owned cell: Cell; public a: int; "
-        "  public v: T?; "
+        "  public v: T := default(T); "
         "  public constructor() "
         "    cell := new Cell(); name := \"post\"; a := 17; "
         "  end constructor; "
@@ -181,7 +211,7 @@ BEZEL_TEST(implicit_base_generic_ctor_2882, own_ctor_throwing_base_and_this_dele
         "  destructor Cell.live := Cell.live - 1; end destructor; "
         "end Cell; "
         "class GCtor<T> "
-        "  public v: T?; public owned cell: Cell; public a: int; "
+        "  public v: T := default(T); public owned cell: Cell; public a: int; "
         "  public constructor() cell := new Cell(); a := 41; end constructor; "
         "end GCtor; "
         "class DOwnCtor : GCtor<string> "
@@ -189,7 +219,7 @@ BEZEL_TEST(implicit_base_generic_ctor_2882, own_ctor_throwing_base_and_this_dele
         "  public constructor() own := 9; end constructor; "
         "end DOwnCtor; "
         "class GThrow<T> "
-        "  public v: T?; public owned cell: Cell; public a: int; "
+        "  public v: T := default(T); public owned cell: Cell; public a: int; "
         "  public constructor() "
         "    cell := new Cell(); a := 41; "
         "    throw new InvalidOperationException(\"base boom\"); "
@@ -197,7 +227,7 @@ BEZEL_TEST(implicit_base_generic_ctor_2882, own_ctor_throwing_base_and_this_dele
         "end GThrow; "
         "class DThrow : GThrow<string> end DThrow; "
         "class GDelegate<T> "
-        "  public v: T?; public owned cell: Cell; public a: int; "
+        "  public v: T := default(T); public owned cell: Cell; public a: int; "
         "  public constructor(k: int) cell := new Cell(); a := k; end constructor; "
         "  public constructor() this(23); end constructor; "
         "end GDelegate; "
@@ -240,7 +270,7 @@ BEZEL_TEST(implicit_base_generic_ctor_2882, loop_amplified_owned_base_field_disp
         "  destructor Cell.live := Cell.live - 1; end destructor; "
         "end Cell; "
         "class GCtor<T> "
-        "  public v: T?; public owned cell: Cell; public a: int; "
+        "  public v: T := default(T); public owned cell: Cell; public a: int; "
         "  public constructor(seed: T) "
         "    cell := new Cell(); a := 41; v := seed; "
         "  end constructor; "
@@ -289,7 +319,7 @@ BEZEL_TEST(implicit_base_generic_ctor_2882, control_no_ctor_base_and_direct_new_
     auto r = runAotChecked(
         std::string("module H; ") + kGCtor +
         "class GNoCtor<T> "
-        "  public v: T?; "
+        "  public v: T := default(T); "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
         "end GNoCtor; "
@@ -298,7 +328,7 @@ BEZEL_TEST(implicit_base_generic_ctor_2882, control_no_ctor_base_and_direct_new_
         "  var n := 0; "
         "  do "
         "    using var d := new DNoCtor(); "
-        "    using var g := new GCtor<string>(); "
+        "    using var g := new GCtor<long>(); "
         "    n := d.a + d.cell.tag + g.a + g.cell.tag; "
         "  end; "
         "  return n; "

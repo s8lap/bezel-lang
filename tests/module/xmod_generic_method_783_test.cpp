@@ -193,6 +193,19 @@ static int xmodAsan783(const std::string& aObj, const std::string& bSrc,
 
 // ===========================================================================
 // T1 — Box<string>.Get() returns the string at the correct offset (#783 repro).
+//
+// ⚠ THE FIELD IS A BARE `T` ASSIGNED BY THE CONSTRUCTOR, NOT `T?` — otherwise
+// this row is VACUOUS. MEASURED (objdump, the receiver-relative field operand
+// of the LIBRARY's erased template body against the APPLICATION's
+// per-instantiation specialised body):
+//   * `v: T?;`  → the template reads 0x10(%rdi) and the specialised body reads
+//     0x10(%rdi): IDENTICAL. The erased `T?` is `{i8,i32}` (8 bytes, align 4)
+//     and `string?` is a pointer (8 bytes, align 8) — the same size — so the
+//     two layouts agree and an offset regression would go unnoticed.
+//   * `v: T;` + `constructor(x: T) v := x;` → the template reads 0xc(%rdi) and
+//     the specialised body reads 0x10(%rdi): they DIFFER, so the row still
+//     discriminates the erased-layout defect it exists to pin.
+// Do NOT spell this field `T?`.
 // ===========================================================================
 BEZEL_TEST(xmod_generic_method_783, t1_box_string_get_returns_value_14_1) {
     namespace fs = std::filesystem;
@@ -204,9 +217,9 @@ BEZEL_TEST(xmod_generic_method_783, t1_box_string_get_returns_value_14_1) {
     writeSource783(aSrc.path,
         "module Lib783A; "
         "public class Box<T> "
-        "  public v: T?; "
-        "  public constructor() end constructor; "
-        "  public method Get(): T return this.v!; end Get; "
+        "  public v: T; "
+        "  public constructor(x: T) v := x; end constructor; "
+        "  public method Get(): T return this.v; end Get; "
         "end Box;");
     BEZEL_EXPECT_TRUE(compileToObj783(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;
@@ -215,8 +228,7 @@ BEZEL_TEST(xmod_generic_method_783, t1_box_string_get_returns_value_14_1) {
         "module App; import Lib783A; "
         "public class C "
         "  public static method Main(): int "
-        "    using var b := new Box<string>(); "
-        "    b.v := \"hello\"; "
+        "    using var b := new Box<string>(\"hello\"); "
         "    return b.Get().Length; "  // 5
         "  end Main; "
         "end C;";
@@ -232,6 +244,11 @@ BEZEL_TEST(xmod_generic_method_783, t1_box_string_get_returns_value_14_1) {
 
 // ===========================================================================
 // T2 — a SECOND reference type (a class) — Box<Widget>.Get().Size.
+//
+// ⚠ THE FIELD IS A BARE `T` ASSIGNED BY THE CONSTRUCTOR, NOT `T?` — otherwise
+// this row is VACUOUS (same measurement and the same reason as T1: the erased
+// `T?` and `Widget?` are the same size, so the library's erased template body
+// and the application's specialised body read the SAME field offset).
 // ===========================================================================
 BEZEL_TEST(xmod_generic_method_783, t2_box_class_get_second_reftype_14_1) {
     namespace fs = std::filesystem;
@@ -247,9 +264,9 @@ BEZEL_TEST(xmod_generic_method_783, t2_box_class_get_second_reftype_14_1) {
         "  public constructor(s: int) Size := s; end constructor; "
         "end Widget; "
         "public class Box<T> "
-        "  public v: T?; "
-        "  public constructor() end constructor; "
-        "  public method Get(): T return this.v!; end Get; "
+        "  public v: T; "
+        "  public constructor(x: T) v := x; end constructor; "
+        "  public method Get(): T return this.v; end Get; "
         "end Box;");
     BEZEL_EXPECT_TRUE(compileToObj783(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;
@@ -263,8 +280,7 @@ BEZEL_TEST(xmod_generic_method_783, t2_box_class_get_second_reftype_14_1) {
         "module App; import Lib783B; "
         "public class C "
         "  public static method UseBox(w: Widget): int "
-        "    var b := new Box<Widget>(); "
-        "    b.v := w; "
+        "    var b := new Box<Widget>(w); "
         "    return b.Get().Size; "  // 99
         "  end UseBox; "
         "  public static method Main(): int "

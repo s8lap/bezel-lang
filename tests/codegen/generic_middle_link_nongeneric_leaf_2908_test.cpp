@@ -185,12 +185,12 @@ BEZEL_TEST(generic_middle_link_2908, exactly_once_disposal_loop_spec_28_4) {
     auto r = runAotChecked(
         std::string("module H; ") + kCountedCell +
         "class Base<T> "
-        "  public bv: T?; "
+        "  public bv: T := default(T); "
         "  public owned cell: Cell := new Cell(); "
         "  public ba: int := 41; "
         "end Base; "
         "class Mid<U> : Base<string> "
-        "  public mv: U?; "
+        "  public mv: U := default(U); "
         "  public ma: int := 6; "
         "end Mid; "
         "class Leaf : Mid<int> "
@@ -202,7 +202,7 @@ BEZEL_TEST(generic_middle_link_2908, exactly_once_disposal_loop_spec_28_4) {
         "    using var c := new Leaf(); "
         "    c.bv := \"abcd\"; "
         "    c.mv := 9; "
-        "    acc := acc + c.ba + c.cell.tag + c.ma + c.bv!.Length + c.mv! + c.la; "
+        "    acc := acc + c.ba + c.cell.tag + c.ma + c.bv.Length + c.mv + c.la; "
         "  end; "
         "  return (acc - 780) + Cell.live * 100 + (Cell.made - 12); "
         "end Main; end C;");

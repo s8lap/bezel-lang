@@ -92,27 +92,42 @@ namespace {
 // ⚠ MAINTENANCE NOTE — THE PREMISE OF EVERY CASE BELOW, AND HOW IT EXPIRES.
 //
 // These programs are only about anything while the instantiation's instance
-// layout genuinely MOVES relative to the erased `T -> i32` template. That is why
-// `GBase<T>` declares TWO type-parameter-typed fields before the concrete ones:
-// with a SINGLE `v: T`, the i32 placeholder and the `ptr` occupy the same
-// 8-byte-aligned slot, so `cell` and `a` land at IDENTICAL offsets under both
-// layouts and every case here silently becomes vacuous — it would pass with and
-// without the fix. #2906 hit exactly that trap with #2907's filed repro
-// (measured: the right answer, 44, on the unfixed parent).
+// layout genuinely MOVES relative to the erased `T -> i32` template. MEASURED on
+// this file's own object code (objdump, the ordered receiver-relative field
+// operands of the erased template body against the per-instantiation
+// `…$spec` body):
 //
-// So: do NOT narrow `GBase` back to one `T` field, and do not reorder `v`/`v2`
-// after `cell`. If a future change makes the two layouts agree again, these
-// tests must FAIL LOUDLY rather than quietly stop testing anything — which is
-// what T0 is for: it asserts the layouts differ by asserting a value that is
-// only reachable through the composed (moved) offsets, and it is the first case
-// to break if the premise is lost.
+//   * `v: T;` + `constructor(x: T) v := x;`   — the template body reads `cell`
+//     at 0x18(%rdi), the specialised body at 0x20(%rdi)   → the layout MOVES.
+//     (MEASURED on this file's own object code: `bz$H.GBase$DisposeCore`
+//     0x18 vs 0x20.) The erased `T` is a 4-byte i32 and `string` is an 8-byte
+//     pointer, so every field after the type-parameter-typed one shifts by 8.
+//   * `v: T?;` — template and specialised body read the SAME offsets
+//     (0x18(%rdi) each; MEASURED on the tip this note replaced) → the layout
+//     does NOT move, and every case here silently becomes VACUOUS: it passes
+//     with and without the fix.
+//
+// So the NULLABLE spelling of a type-parameter-typed field — the one §7.10
+// accepts for a field the constructor does not initialize — is precisely the
+// WRONG one here, even though it is the legal one. Two fields are declared
+// (`v`, `v2`) so that the shift is unambiguous, and both are BARE `T`, both
+// assigned by the constructor: a bare `T` field is §7.9-strict (§7.10), so the
+// constructor must initialize it.
+//
+// Do NOT spell these fields `T?`, do NOT drop the constructor's assignment,
+// and do not reorder `v`/`v2` after `cell`. If a future change makes the two
+// layouts agree again, these tests must FAIL LOUDLY rather than quietly stop
+// testing anything — which is what T0 is for: it asserts the layouts differ by
+// asserting a value that is only reachable through the composed (moved)
+// offsets, and it is the first case to break if the premise is lost.
 const char* kGBase =
     "class Cell public tag: int := 3; end Cell; "
     "class GBase<T> "
-    "  public v: T?; "
-    "  public v2: T?; "
+    "  public v: T; "
+    "  public v2: T; "
     "  public owned cell: Cell := new Cell(); "
     "  public a: int := 41; "
+    "  public constructor(x: T) v := x; v2 := x; end constructor; "
     "  public virtual property Score: int "
     "    get => a + cell.tag; "
     "  end; "
@@ -131,7 +146,7 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, layout_premise_canary_spec_22_8) 
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class C public static method Main(): int "
-        "  using var g := new GBase<string>(); "
+        "  using var g := new GBase<string>(\"s\"); "
         "  return g.a + g.cell.tag; "
         "end Main; end C;");
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
@@ -150,6 +165,7 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, virtual_property_getter_via_base_
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<string> "
+        "  public constructor() base(\"s\"); end constructor; "
         "  public dv: U?; "
         "  public own: int := 5; "
         "  public override property Score: int "
@@ -179,16 +195,18 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, virtual_property_setter_writes_sp
         "module H; "
         "class Cell public tag: int := 3; end Cell; "
         "class GBase<T> "
-        "  public v: T?; "
-        "  public v2: T?; "
+        "  public v: T; "
+        "  public v2: T; "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
+        "  public constructor(x: T) v := x; v2 := x; end constructor; "
         "  public virtual property Score: int "
         "    get => a; "
         "    set => do a := value; end; "
         "  end; "
         "end GBase; "
         "class D2<U> : GBase<string> "
+        "  public constructor() base(\"s\"); end constructor; "
         "  public dv: U?; "
         "  public own: int := 5; "
         "  public override property Score: int "
@@ -222,15 +240,17 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, virtual_indexer_getter_via_base_s
         "module H; "
         "class Cell public tag: int := 3; end Cell; "
         "class GBase<T> "
-        "  public v: T?; "
-        "  public v2: T?; "
+        "  public v: T; "
+        "  public v2: T; "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
+        "  public constructor(x: T) v := x; v2 := x; end constructor; "
         "  public virtual property [i: int]: int "
         "    get => a + i; "
         "  end; "
         "end GBase; "
         "class D2<U> : GBase<string> "
+        "  public constructor() base(\"s\"); end constructor; "
         "  public dv: U?; "
         "  public own: int := 5; "
         "  public override property [i: int]: int "
@@ -238,6 +258,7 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, virtual_indexer_getter_via_base_s
         "  end; "
         "end D2; "
         "class D3<U> : GBase<string> "
+        "  public constructor() base(\"s\"); end constructor; "
         "  public dv3: U?; "
         "  public override property [i: int]: int "
         "    get => 200 + a + i; "
@@ -266,16 +287,17 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, interface_property_getter_spec_13
         "interface IScore property Score: int get; end; end IScore; "
         "class Cell public tag: int := 3; end Cell; "
         "class GBase<T> : IScore "
-        "  public v: T?; "
-        "  public v2: T?; "
+        "  public v: T; "
+        "  public v2: T; "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
+        "  public constructor(x: T) v := x; v2 := x; end constructor; "
         "  public property Score: int "
         "    get => a + cell.tag; "
         "  end; "
         "end GBase; "
         "class C public static method Main(): int "
-        "  using var g := new GBase<string>(); "
+        "  using var g := new GBase<string>(\"s\"); "
         "  var i: IScore := g; "
         "  return i.Score; "
         "end Main; end C;");
@@ -298,10 +320,11 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, interface_property_setter_spec_23
         "interface IScore property Score: int get; set; end; end IScore; "
         "class Cell public tag: int := 3; end Cell; "
         "class GBase<T> : IScore "
-        "  public v: T?; "
-        "  public v2: T?; "
+        "  public v: T; "
+        "  public v2: T; "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
+        "  public constructor(x: T) v := x; v2 := x; end constructor; "
         "  public note: string := \"keep\"; "
         "  public property Score: int "
         "    get => a + cell.tag; "
@@ -309,7 +332,7 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, interface_property_setter_spec_23
         "  end; "
         "end GBase; "
         "class C public static method Main(): int "
-        "  using var g := new GBase<string>(); "
+        "  using var g := new GBase<string>(\"s\"); "
         "  var i: IScore := g; "
         "  i.Score := 10; "
         "  Console.WriteLine(\"note=\" + g.note); "
@@ -340,10 +363,12 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, inherited_not_overridden_accessor
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<string> "
+        "  public constructor() base(\"s\"); end constructor; "
         "  public dv: U?; "
         "  public own: int := 5; "
         "end D2; "
         "class D3<U> : GBase<string> "
+        "  public constructor() base(\"s\"); end constructor; "
         "  public dv3: U?; "
         "  public override property Score: int get => 900; end; "
         "end D3; "
@@ -369,6 +394,7 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, two_instantiations_via_one_base_s
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<string> "
+        "  public constructor() base(\"s\"); end constructor; "
         "  public dv: U?; "
         "  public own: int := 5; "
         "  public override property Score: int "
@@ -401,6 +427,7 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, accessor_constructs_own_instantia
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<string> "
+        "  public constructor() base(\"s\"); end constructor; "
         "  public dv: U?; "
         "  public own: int := 5; "
         "  public depth: int := 0; "
@@ -414,6 +441,7 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, accessor_constructs_own_instantia
         "  end; "
         "end D2; "
         "class D3<U> : GBase<string> "
+        "  public constructor() base(\"s\"); end constructor; "
         "  public dv3: U?; "
         "  public override property Score: int get => 900; end; "
         "end D3; "
@@ -439,6 +467,7 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, int_instantiation_keeps_shared_ac
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<int> "
+        "  public constructor() base(1); end constructor; "
         "  public dv: U := default(U); "
         "  public own: int := 5; "
         "  public override property Score: int "
@@ -446,6 +475,7 @@ BEZEL_TEST(generic_virtual_accessor_slot_2928, int_instantiation_keeps_shared_ac
         "  end; "
         "end D2; "
         "class D3<U> : GBase<int> "
+        "  public constructor() base(1); end constructor; "
         "  public dv3: U := default(U); "
         "  public override property Score: int get => 900; end; "
         "end D3; "

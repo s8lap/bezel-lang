@@ -64,6 +64,31 @@ namespace {
 // the strengthening. Every substantive assertion in every row (r.ran and the
 // exitCode pins) stays exactly where it was.
 
+// ⚠ WHY THE TYPE-PARAMETER FIELD IS SPELLED `T := default(T)` AND NOT `T?`.
+//
+// The erased `T` is a 4-byte i32 and `string` is an 8-byte pointer, so a BARE
+// `T` field moves every field after it (MEASURED: the template body reads
+// `cell` at 0x10(%rdi), the specialised body at 0x18(%rdi)), and with it the
+// ALLOCATION this file is about differs from the erased one. The NULLABLE form
+// `T?` does NOT move: the erased `T?` is `{i8,i32}` (8 bytes, align 4) and
+// `string?` is a pointer (8 bytes, align 8) — the same size — so `cell` and
+// `a` land at the SAME offsets under both layouts and every case below
+// silently becomes VACUOUS (it would pass with and without the fix).
+//
+// The other legal spelling — `T` assigned BY THE CONSTRUCTOR — is not
+// available here: this file's rows are the ones with NO CONSTRUCTOR ANYWHERE
+// (the base's own field initializers are the subject), and §12.8 refuses the
+// implicit base chain once the base's constructor takes a parameter.
+// `T := default(T)` keeps the shape AND moves the layout.
+//
+// ⚠ `default(T)` AT A REFERENCE TYPE IS THE OPEN accepts-INVALID #5962: it is
+// accepted only because the reference type reaches the generic class through a
+// BASE CLAUSE, while `default(string)` at a DIRECT instantiation is a hard
+// error (§17.11) — which is why the one control row that constructs the
+// generic class directly instantiates it at `long` (a defaultable value type).
+// The rows that depend on #5962 are named in the commit that introduced this
+// spelling.
+
 // A `Cell` whose live count is the exactly-once disposal oracle.
 const char* kCountedCell =
     "class Cell "
@@ -88,7 +113,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, no_ctor_reference_type_arg_spec_14
         "module H; "
         "class Cell public tag: int := 3; end Cell; "
         "class GNoCtor<T> "
-        "  public v: T?; "
+        "  public v: T := default(T); "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
         "end GNoCtor; "
@@ -113,7 +138,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, explicit_base_call_spec_22_8_step_
         "module H; "
         "class Cell public tag: int := 3; end Cell; "
         "class GCtor<T> "
-        "  public v: T?; public owned cell: Cell; public a: int; "
+        "  public v: T := default(T); public owned cell: Cell; public a: int; "
         "  public constructor() cell := new Cell(); a := 41; end constructor; "
         "end GCtor; "
         "class DGenChain<U> : GCtor<U> "
@@ -139,7 +164,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, concrete_base_instantiation_spec_1
         "module H; "
         "class Cell public tag: int := 3; end Cell; "
         "class GCtor<T> "
-        "  public v: T?; public owned cell: Cell; public a: int; "
+        "  public v: T := default(T); public owned cell: Cell; public a: int; "
         "  public constructor() cell := new Cell(); a := 41; end constructor; "
         "end GCtor; "
         "class DConc<U> : GCtor<string> public extra: U?; end DConc; "
@@ -168,7 +193,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, three_level_renamed_params_spec_12
     auto r = runAotChecked(
         std::string("module H; ") + kCountedCell +
         "class B3<T> "
-        "  public v: T?; "
+        "  public v: T := default(T); "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
         "end B3; "
@@ -207,7 +232,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, field_order_and_type_arg_axes_spec
     auto r = runAotChecked(
         std::string("module H; ") + kCountedCell +
         "class GPre<T> "
-        "  public v: T?; "
+        "  public v: T := default(T); "
         "  public owned cell: Cell := new Cell(); "
         "  public name: string := \"pre\"; "
         "  public a: int := 41; "
@@ -216,7 +241,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, field_order_and_type_arg_axes_spec
         "  public name: string := \"post\"; "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 17; "
-        "  public v: T?; "
+        "  public v: T := default(T); "
         "end GPost; "
         "class DPre<U> : GPre<U> public own: int := 5; end DPre; "
         "class DPost<U> : GPost<U> public own: int := 5; end DPost; "
@@ -265,7 +290,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, permuted_two_param_base_spec_14_1)
         "end Pair; "
         "class Swap<X, Y> : Pair<Y, X> public own: int := 6; end Swap; "
         "class GArgs<T> "
-        "  public v: T?; public owned cell: Cell; public a: int; "
+        "  public v: T := default(T); public owned cell: Cell; public a: int; "
         "  public constructor(k: int) cell := new Cell(); a := k; end constructor; "
         "  public constructor() this(41); end constructor; "
         "end GArgs; "
@@ -308,7 +333,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, throwing_generic_base_ctor_spec_22
     auto r = runAotChecked(
         std::string("module H; ") + kCountedCell +
         "class GThrow<T> "
-        "  public v: T?; public owned cell: Cell; public a: int; "
+        "  public v: T := default(T); public owned cell: Cell; public a: int; "
         "  public constructor() "
         "    cell := new Cell(); a := 41; "
         "    throw new InvalidOperationException(\"base boom\"); "
@@ -316,7 +341,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, throwing_generic_base_ctor_spec_22
         "end GThrow; "
         "class DThrow<U> : GThrow<U> end DThrow; "
         "class GOk<T> "
-        "  public v: T?; public owned cell: Cell; public a: int; "
+        "  public v: T := default(T); public owned cell: Cell; public a: int; "
         "  public constructor() cell := new Cell(); a := 41; end constructor; "
         "end GOk; "
         "class DOk<U> : GOk<U> public own: int := 4; end DOk; "
@@ -355,7 +380,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, control_non_generic_derived_unchan
         "module H; "
         "class Cell public tag: int := 3; end Cell; "
         "class GNoCtor<T> "
-        "  public v: T?; "
+        "  public v: T := default(T); "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
         "end GNoCtor; "
@@ -368,7 +393,7 @@ BEZEL_TEST(generic_derived_generic_base_2889, control_non_generic_derived_unchan
         "  do "
         "    using var d := new DNoCtor(); "
         "    using var l := new LeafC(); "
-        "    using var g := new GNoCtor<string>(); "
+        "    using var g := new GNoCtor<long>(); "
         "    using var i := new DInt(); "
         "    n := d.a + d.cell.tag + l.a + l.cell.tag + l.own "
         "       + g.a + g.cell.tag + i.a + i.cell.tag; "

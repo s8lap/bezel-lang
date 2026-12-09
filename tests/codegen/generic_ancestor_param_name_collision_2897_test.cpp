@@ -169,7 +169,7 @@ BEZEL_TEST(generic_ancestor_param_collision_2897, exactly_once_disposal_loop_spe
     auto r = runAotChecked(
         std::string("module H; ") + kCountedCell +
         "class Base<T> "
-        "  public bv: T?; "
+        "  public bv: T := default(T); "
         "  public owned cell: Cell := new Cell(); "
         "  public ba: int := 41; "
         "end Base; "
@@ -185,7 +185,7 @@ BEZEL_TEST(generic_ancestor_param_collision_2897, exactly_once_disposal_loop_spe
         "    c.bv := \"abcd\"; "
         "    c.dv := 9; "
         "    acc := acc + c.ba + c.cell.tag + c.own.tag + c.da "
-        "         + c.bv!.Length + c.dv; "
+        "         + c.bv.Length + c.dv; "
         "  end; "
         "  return (acc - 792) + Cell.live * 100 + (Cell.made - 24); "
         "end Main; end C;");
