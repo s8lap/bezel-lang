@@ -1,4 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/LlvmBackend_Console.hpp"  // fix #9255: the ONE SYNTACTIC console-writer
+                                    // receiver classifier (`Console.Out` / `Console.Error`),
+                                    // shared with the NULL-CONDITIONAL spelling
 #include "codegen/LlvmBackend_DictEntry.hpp"  // fix #10023 / #8169: the ONE §4.8
                                     // entry-shaped `Dictionary<K, V>` probe — the
                                     // CALL path's `Contains(entry)` /
@@ -252,17 +255,21 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
     if (!id) {
         // Try Console.Error.Write/WriteLine: target is MemberAccess "Console.Error"
-        auto* innerMA = dynamic_cast<const ast::MemberAccessExpr*>(ma->target.get());
-        auto* innerID = innerMA && innerMA->target
-            ? dynamic_cast<const ast::IdentifierExpr*>(innerMA->target.get())
-            : nullptr;
+        //
+        // fix #9255 (stdlib §2.1 / §7.4, §7.5, v0.361): the ONE classifier
+        // for the SYNTACTIC console writer receiver — `LlvmBackend_Console.hpp`'s
+        // `syntacticConsoleWriterFd` — so this recognition and the
+        // NULL-CONDITIONAL spelling's own (LlvmBackend_Calls2.cpp) cannot
+        // drift: the two spellings of ONE member (§7.5) must agree about
+        // which stream they write to.
+        //
         // fix #8126 (§2.3 / §2.7 rule 1, v0.355): a local / parameter / field
         // named `Console` is a VALUE, so `Console.Out.WriteLine(x)` is member
-        // access on it, not the built-in stream.
-        if (innerID && innerID->name == "Console" &&
-            receiverMayReachBuiltinStaticArm(*innerID) &&
-            (innerMA->member == "Error" || innerMA->member == "Out")) {
-            stdfd = (innerMA->member == "Error") ? 2 : 1;
+        // access on it, not the built-in stream — the classifier asks sema
+        // whether the identifier may reach the built-in static arm.
+        const int syntacticFd = syntacticConsoleWriterFd(ctx_, ma->target.get());
+        if (syntacticFd != 0) {
+            stdfd = syntacticFd;
             id = nullptr;  // mark as Error/Out path
         } else {
             // fix #7792: any other receiver expression (`h.W`, `Pick()`).

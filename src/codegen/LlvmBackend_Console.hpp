@@ -51,6 +51,48 @@
 // whether this particular run produced a value. A NULL result carries no
 // reference, and the runtime's string release is null-safe, so the
 // consumer-side release needs no extra guard.
+//
+// fix #9255 (stdlib §2.1 / §7.4, §7.5, v0.361): the ONE classifier for the
+// SYNTACTIC built-in console WRITER receiver — the `Console.Out` /
+// `Console.Error` PROPERTY READS.
+//
+// WHY A SECOND CLASSIFIER. The one above classifies a member CALL of the
+// built-in `Console` CLASS (`Console.ReadLine()`). This one classifies the
+// console's STREAM PROPERTY READS — a DIFFERENT shape (a property read, not
+// a call) — and the question is asked from TWO translation units that must
+// agree:
+//
+//   1. the LOWERING (`tryLowerConsoleCall`, LlvmBackend_Calls.cpp): "is this
+//      receiver the standard output, or the standard error?"; and
+//
+//   2. the NULL-CONDITIONAL lowering (fix #9255, LlvmBackend_Calls2.cpp):
+//      "is this `?.` receiver the syntactic console writer?", whose `.`
+//      twin the `.` spelling's own console lowering then serves.
+//
+// ⇒ ONE classifier, so the two spellings of ONE member (§7.5) cannot drift.
+//
+// THE RECEIVER. stdlib §2.1 (v0.361) declares, on the built-in `Console`,
+//
+//   public static readonly property In: TextReader;
+//   public static readonly property Out: TextWriter;
+//   public static readonly property Error: TextWriter;
+//
+// The read itself is left UNTYPED by sema outside a call-argument position
+// (§2.1's rule — `consoleStreamArgumentType`), so the receiver is
+// recognised SYNTACTICALLY, exactly as `tryLowerConsoleCall` recognises
+// `Console.Out.WriteLine(x)`.
+//
+// ⇒ A VALUE named `Console` is member access, not the built-in class (fix
+// #8126, §2.7 rule 1, v0.355): the receiver test asks sema whether the
+// identifier may reach the built-in static arm.
+//
+// ⇒ A USER class named `Console` has its OWN member surface and its own
+// dispatch: `receiverMayReachBuiltinStaticArm` is false for it.
+//
+// THE ANSWER. The standard stream's file descriptor — 1 for `Console.Out`,
+// 2 for `Console.Error` — or 0 when the receiver is not one of the two. The
+// descriptor is the console lowering's own: `Console.Out` lowers to 1 and
+// `Console.Error` to 2 (fix #7792, LlvmBackend_Exprs.cpp).
 
 #include "ast/Node.hpp"
 #include "sema/SemaContext.hpp"
@@ -72,6 +114,28 @@ inline bool isBuiltinConsoleReadLine(const ast::CallExpr& call,
     // fix #8126 (§2.7 rule 1, v0.355): a VALUE named `Console` is member
     // access, not the built-in class.
     return sema::receiverMayReachBuiltinStaticArm(ctx.exprSymbol(*id));
+}
+
+// fix #9255 (stdlib §2.1 / §7.4, §7.5, v0.361): the standard stream a
+// SYNTACTIC console writer receiver denotes — 1 for `Console.Out`, 2 for
+// `Console.Error`, 0 when the receiver is not one of the two.
+//
+// The classifier is SYNTACTIC because sema leaves the built-in console
+// stream property read UNTYPED outside a call-argument position (§2.1's
+// rule — `consoleStreamArgumentType`), exactly as `tryLowerConsoleCall`
+// recognises `Console.Out.WriteLine(x)`.
+inline int syntacticConsoleWriterFd(const sema::SemaContext& ctx,
+                                     const ast::Expr* target) {
+    if (!target) return 0;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(target);
+    if (!ma || !ma->target) return 0;
+    if (ma->member != "Out" && ma->member != "Error") return 0;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+    if (!id || id->name != "Console") return 0;
+    // fix #8126 (§2.7 rule 1, v0.355): a VALUE named `Console` is member
+    // access, not the built-in class.
+    if (!sema::receiverMayReachBuiltinStaticArm(ctx.exprSymbol(*id))) return 0;
+    return ma->member == "Error" ? 2 : 1;
 }
 
 }  // namespace bezel::codegen

@@ -32697,6 +32697,79 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     for (const auto& a : call.args)
         if (a.value) hoistSkippableOutVarSlots(*a.value);
     auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee));
+
+    // fix #9255 (stdlib §2.1 / §7.4, §7.5, v0.361): the SYNTACTIC console
+    // writer receiver — `Console.Out?.WriteLine(x)` /
+    // `Console.Error?.WriteLine(x)`.
+    //
+    // THE DEFECT (issue #9255). §7.5 (v0.361): "`x?.M` returns null if `x` is
+    // null; otherwise it performs the access." The built-in console stream
+    // property read (`Console.Out`) is left UNTYPED outside a call-argument
+    // position (stdlib §2.1's rule — sema's `consoleStreamArgumentType`), so
+    // the null-conditional resolver (`resolveNullCondMember`) had NO receiver
+    // type to resolve against, found no member, and codegen lowered the whole
+    // access to NOTHING: the write NEVER HAPPENED. The `.` spelling has its
+    // OWN syntactic lowering for the same receiver (`tryLowerConsoleCall`),
+    // which is why it performs the access — so the two spellings of ONE
+    // member disagreed about whether the member was performed at all.
+    // MEASURED on the base (r30-c1 @ dd0381abb): `Console.Out?.WriteLine("NC")`
+    // compiled, exited 0, and printed nothing where the byte-identical
+    // `.` spelling printed `NC`.
+    //
+    // THE RULE. §7.5 (v0.361): "otherwise it performs the access" — the `?.`
+    // spelling performs the SAME access the `.` spelling does, so the two
+    // spellings of ONE member may not disagree. stdlib §2.1 (v0.361)
+    // declares `Out` / `Error` as `public static readonly property` of the
+    // NON-NULLABLE type `TextWriter`, so the receiver is never null and
+    // §7.5's short-circuit never fires: the access is always performed.
+    //
+    // THE FIX. The `.` spelling's OWN console lowering (`tryLowerConsoleCall`)
+    // runs over a synthetic `.` call whose receiver is the ORIGINAL
+    // `Console.Out` / `Console.Error` node — the very node the `.` spelling
+    // hands it — so the two spellings share ONE lowering and cannot drift:
+    // the member's shape, the stream it writes to, and the argument's
+    // rendering are all the `.` spelling's own.
+    //
+    // THE MEMBER SET is stdlib §7.4's `TextWriter` surface — `Write(value)`,
+    // `WriteLine()`, `WriteLine(value)` and `Flush()` — and the `.` spelling's
+    // own lowering decides what each of them does (`Flush()` is the no-op it
+    // is on the `.` spelling: the console lowering writes through write(2)
+    // with no user-space buffer, so there is nothing to flush). A member
+    // §7.4 does NOT declare is REFUSED in sema (#9223) and never reaches here.
+    if (!ms && nm.target && nm.typeArgs.empty() &&
+        (nm.member == "Write" || nm.member == "WriteLine" ||
+         nm.member == "Flush") &&
+        syntacticConsoleWriterFd(ctx_, nm.target.get()) != 0) {
+        // The receiver is the syntactic console writer, so the `.` spelling's
+        // own console lowering serves it — over the ORIGINAL receiver node,
+        // moved in and back out (the #6664 / #7747 pattern).
+        auto& mutNm = const_cast<ast::NullCondMemberExpr&>(nm);
+        auto dotted = std::make_unique<ast::MemberAccessExpr>();
+        dotted->span = nm.span;
+        dotted->member = nm.member;
+        dotted->target = std::move(mutNm.target);
+        ast::MemberAccessExpr* dottedRaw = dotted.get();
+        auto synth = std::make_unique<ast::CallExpr>();
+        synth->span = call.span;
+        synth->callee = std::move(dotted);
+        auto& mutCall = const_cast<ast::CallExpr&>(call);
+        synth->args = std::move(mutCall.args);
+        const bool emitted = tryLowerConsoleCall(*synth);
+        mutCall.args = std::move(synth->args);
+        mutNm.target = std::move(dottedRaw->target);
+        nullCondGroupingCallSynth_.push_back(std::move(synth));
+        // A shape the `.` spelling's own lowering DECLINES is the `.` spelling's
+        // own verdict, and this arm adds no verdict of its own: an argument
+        // count stdlib §7.4 does not declare (`WriteLine("a", "b")`) is
+        // refused in SEMA for the `.` spelling (ExprTypecheck_Calls.cpp's
+        // console arity check), and the `?.` spelling does not reach that
+        // check — so the call lowers to NOTHING here, exactly as it did
+        // before this fix. Likewise `Flush()`, which the `.` spelling's own
+        // lowering declines (the console has no user-space buffer to flush):
+        // the two spellings agree on it by both declining.
+        (void)emitted;
+        return nullptr;  // a procedure's result is nothing to lift (§4.7)
+    }
     // §28.11 / §28.2 / #889: `local?.Dispose()` — the canonical null-safe
     // discharge of a conservatively-Owned local (e.g. an `out owned` item that is
     // null on a Try* false path). `Dispose()` is compiler-synthesized and has NO

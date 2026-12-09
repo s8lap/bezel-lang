@@ -15834,27 +15834,78 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         // Similarly, Console.Error.Write / Console.Error.WriteLine (and the
         // .Out. variants) follow the same overload set; reject wrong-arity
         // calls on those as well.
+        //
+        // fix #9255 (stdlib §2.1 / §7.4, §7.5, v0.361): the NULL-CONDITIONAL
+        // spelling of the SAME members reaches the SAME check.
+        //
+        // §7.5 (v0.361): "`x?.M` returns null if `x` is null; otherwise it
+        // performs the access" — the `?.` spelling performs the same access
+        // the `.` spelling does, so the two spellings of ONE member may not
+        // disagree about its ADMISSIBILITY either. This block is the `.`
+        // spelling's admission check for the built-in console's `Write` /
+        // `WriteLine` (the overload set, the `Object` overload's boxing
+        // position, and the non-nullable `value` parameter of stdlib §7.4);
+        // the `?.` spelling has its own AST node (`ast::NullCondMemberExpr`)
+        // and reached none of it — so `Console.Out?.WriteLine("a", "b")` and
+        // `Console.Out?.WriteLine(null)` were admitted where the `.` spelling
+        // REFUSES them ("Console.WriteLine has no overload that accepts 2
+        // argument(s)" / "the argument to `Console.Out.WriteLine` is nullable
+        // but the target type is non-nullable (§7)").
+        //
+        // The `?.` spelling's receiver is the SYNTACTIC console stream
+        // property read (`Console.Out` / `Console.Error`), which sema leaves
+        // UNTYPED outside a call-argument position (§2.1's rule), so the
+        // `onConsole` test below — which recognises the `Console.Out` /
+        // `Console.Error` shape — answers for it exactly as it answers for
+        // the `.` spelling's receiver.
+        //
+        // The two callee shapes are read through ONE pair of variables, so the
+        // check's BODY is shared and the two spellings cannot drift.
+        //
+        // THE `?.` SHAPE ENTERS THIS CHECK ONLY FOR THE SYNTACTIC CONSOLE
+        // STREAM RECEIVER — `Console.Out` / `Console.Error` — the one cell
+        // #9255 is about. The `?.` spelling of a `TextWriter`-TYPED receiver
+        // (`var w: TextWriter := Console.Out; w?.WriteLine(x)`) keeps the
+        // behaviour it has always had: the block's OTHER arm (the #7713
+        // `TextWriter`-typed receiver's boxing-position checks) is the `.`
+        // spelling's, and the `?.` spelling of that receiver is a different
+        // cell — not this fix's, and not touched here.
+        const ast::Expr* consoleTarget = nullptr;
+        std::string consoleMember;
+        bool nullCondShape = false;
         if (auto* consoleMA =
                 dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get())) {
-            const auto& mbr = consoleMA->member;
+            consoleTarget = consoleMA->target.get();
+            consoleMember = consoleMA->member;
+        } else if (auto* consoleNM =
+                       dynamic_cast<const ast::NullCondMemberExpr*>(
+                           ce.callee.get())) {
+            nullCondShape = true;
+            consoleTarget = consoleNM->target.get();
+            consoleMember = consoleNM->member;
+        }
+        if (consoleTarget) {
+            const auto& mbr = consoleMember;
             bool isWrite     = (mbr == "Write");
             bool isWriteLine = (mbr == "WriteLine");
-            if ((isWrite || isWriteLine) && consoleMA->target) {
+            if (isWrite || isWriteLine) {
                 // Direct Console.Write/WriteLine.
                 bool onConsole = false;
-                if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
-                        consoleMA->target.get())) {
-                    // fix #8126 (§2.7 rule 1, v0.355): a VALUE named `Console`
-                    // is member access on the user's object; the built-in
-                    // console arity rule is not its business.
-                    onConsole = (id->name == "Console" &&
-                                 receiverMayReachBuiltinStaticArm(
-                                     ctx_.exprSymbol(*id)));
+                if (!nullCondShape) {
+                    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                            consoleTarget)) {
+                        // fix #8126 (§2.7 rule 1, v0.355): a VALUE named
+                        // `Console` is member access on the user's object; the
+                        // built-in console arity rule is not its business.
+                        onConsole = (id->name == "Console" &&
+                                     receiverMayReachBuiltinStaticArm(
+                                         ctx_.exprSymbol(*id)));
+                    }
                 }
                 // Console.Error.Write/WriteLine or Console.Out.Write/WriteLine.
                 if (!onConsole) {
                     if (auto* innerMA = dynamic_cast<const ast::MemberAccessExpr*>(
-                            consoleMA->target.get())) {
+                            consoleTarget)) {
                         if (innerMA->target) {
                             if (auto* id2 = dynamic_cast<const ast::IdentifierExpr*>(
                                     innerMA->target.get())) {
@@ -15958,7 +16009,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         std::string spelled = "Console.";
                         if (auto* innerMA =
                                 dynamic_cast<const ast::MemberAccessExpr*>(
-                                    consoleMA->target.get()))
+                                    consoleTarget))
                             spelled += std::string(innerMA->member) + ".";
                         spelled += std::string(mbr);
                         reportBuiltinArgIfNullable(
@@ -15976,7 +16027,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             " — for composite formatting use string interpolation"
                             " (`$\"{...}\"`) instead");
                     }
-                } else if (ce.args.size() == 1 && ce.args[0].value &&
+                } else if (!nullCondShape && ce.args.size() == 1 &&
+                           ce.args[0].value &&
                            !ce.args[0].isDiscard &&
                            ce.args[0].modifier.empty()) {
                     // fix #7713 (stdlib §7.4, §2.1; §8.6, §9.7, v0.350): the
@@ -15988,7 +16040,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // borrow-holding one may not reach it (§9.7, #5659). These
                     // builtins carry no MethodSymbol, so the check is made
                     // here, beside the Console arm above.
-                    const TypeRef* recvTy7713 = ctx_.exprType(*consoleMA->target);
+                    const TypeRef* recvTy7713 = ctx_.exprType(*consoleTarget);
                     if (recvTy7713 && recvTy7713->kind == TypeRef::Kind::Named &&
                         !recvTy7713->declaration && !recvTy7713->nullable &&
                         recvTy7713->headName() == "TextWriter") {

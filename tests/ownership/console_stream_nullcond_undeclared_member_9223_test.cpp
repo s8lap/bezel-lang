@@ -224,13 +224,20 @@ BEZEL_TEST(console_stream_nullcond_undeclared_member_9223,
 // string)` IS on stdlib §7.4's `TextWriter` surface), so the access is
 // admitted and must NOT be refused.
 //
-// The `?.` spelling's ACCESS itself is a separate, pre-existing gap — the
+// The `?.` spelling's ACCESS itself was a separate, pre-existing gap — the
 // console stream property read is untyped outside a call-argument position,
-// so the null-conditional resolver finds no member and codegen lowers the
-// access to NOTHING (`Console.Out?.WriteLine("x")` prints nothing where the
-// `.` spelling prints `x`). That is NOT what this issue is about, and this
-// row deliberately does not assert the write's effect either way: it pins
-// the refusal this fix adds, nothing more.
+// so the null-conditional resolver found no member and codegen lowered the
+// access to NOTHING (`Console.Out?.WriteLine("x")` printed nothing where the
+// `.` spelling printed `x`). That gap is NOT what this issue is about, and
+// this row deliberately does not assert the write's effect either way: it
+// pins the refusal this fix adds, nothing more.
+//
+// fix #9255 (stdlib §2.1 / §7.4, §7.5, v0.361) CLOSED that gap: the `?.`
+// spelling of a DECLARED stdlib §7.4 member on the built-in console stream
+// now PERFORMS the access, as the `.` spelling does. This row's ASSERTIONS
+// are unchanged (the program compiles, it runs, it exits 0, `after` is
+// reached) — but its stdout now ALSO carries the `x` line, which is the
+// point of that fix.
 BEZEL_TEST(console_stream_nullcond_undeclared_member_9223,
            null_conditional_declared_member_on_console_out_is_admitted_26_5) {
     auto r = runAot(kDeclaredMember);
