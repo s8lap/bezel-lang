@@ -9138,7 +9138,16 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     // maps, so the two keying regimes cannot mint the same name.
     std::string suffix =
         "$spec" + std::to_string(specMap.size() + descMap.size());
-    std::string tsName = std::string(ts->name);
+    // fix #10469 (§2.8.3 rule 3, v0.361): the SPECIALIZED vtable / descriptor /
+    // disposer families are named from the type's MANGLED linker name, not from
+    // its SIMPLE name. Two same-named generic types (`Outer1.Box<T>` and
+    // `Outer2.Box<T>`, or `LibA.Box<T>` and `LibB.Box<T>`) otherwise mint the
+    // SAME `vt$Box$spec0` / `bz$Box$Dispose$spec0` / `td$Box$spec0`, and only
+    // LLVM's auto-unique suffix keeps them apart — which is not benign: the
+    // NAME LOOKUP below (and its counterpart in `emitSpecializedDisposer`)
+    // resolves one type's core by NAME, so the second type's lookup finds the
+    // FIRST type's function and disposes an object with the wrong layout.
+    std::string tsMangled = mangledTypeName(ts);
 
     // fix #2943 (§2.8.3 rule 4 / §12.1 / §13 / §14.1 / §2.5, v0.240): CREATE AND
     // REGISTER THE GLOBAL BEFORE EMITTING ANY BODY, which is #2906's change to
@@ -9167,7 +9176,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         *module_, arrTy, /*isConstant=*/true,
         llvm::GlobalValue::InternalLinkage,
         llvm::ConstantAggregateZero::get(arrTy),
-        "vt$" + tsName + suffix);
+        "vt$" + tsMangled + suffix);
     allVtables_.push_back(gv);  // §8.6 #417: string discriminator
     if (instDesc) descMap[instDesc] = gv;
     else specMap[specFieldTys] = gv;
@@ -9248,7 +9257,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         auto* privDesc = new llvm::GlobalVariable(
             *module_, descArrTy, /*isConstant=*/true,
             llvm::GlobalValue::InternalLinkage, /*init=*/nullptr,
-            "td$" + tsName + suffix);
+            "td$" + tsMangled + suffix);
         // Self-referential initializer: [self, null, name].
         std::vector<llvm::Constant*> descElems = {
             llvm::cast<llvm::Constant>(privDesc),
@@ -9608,8 +9617,18 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     // created by emitSpecializedDisposer (named bz$<T>$DisposeCore<suffix>).
     // We reach it by walking the module's function list — or, more robustly,
     // by looking it up by name.
+    //
+    // fix #10469 (§2.8.3 rule 3, v0.361): the lookup name MUST be minted from
+    // the type's MANGLED linker name (`mangledTypeName(ts)`), the same string
+    // `emitSpecializedDisposer` mints the core under — the SIMPLE name
+    // (`ts->name`) let two same-named generic types share one base name, and
+    // LLVM's auto-unique renamed the SECOND type's core to `…$spec0.N`. This
+    // lookup then found the FIRST type's core and bound it to the SECOND
+    // type's base — disposing an object of one layout with the disposer of
+    // another (measured: an ASan heap-buffer-overflow, the wrong field read
+    // past the end of the object).
     {
-        std::string coreName = "bz$" + tsName + "$DisposeCore" + suffix;
+        std::string coreName = "bz$" + tsMangled + "$DisposeCore" + suffix;
         if (llvm::Function* coreFn = module_->getFunction(coreName))
             if (!disposerCoreFns_.count(ts))
                 disposerCoreFns_[ts] = coreFn;
@@ -10458,11 +10477,17 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
         elems.push_back(sharedInit->getAggregateElement(i));
     if (instDesc)
         elems[0] = instDesc;  // #1843: slot 0 = per-monomorphization descriptor
+    // fix #10469 (§2.8.3 rule 3, v0.361): mint-qualify the specialized vtable
+    // name with the owning type's MANGLED linker name (`mangledTypeName(ts)`),
+    // the same identity the OTHER specialized families now carry. The SIMPLE
+    // name (`ts->name`) let two same-named generic types (`Outer1.Box<T>` and
+    // `Outer2.Box<T>`) mint the SAME `vt$Box$spec0`, with LLVM's auto-unique
+    // suffix (`.3`) the only thing keeping them apart.
     auto* gv = new llvm::GlobalVariable(
         *module_, arrTy, /*isConstant=*/true,
         llvm::GlobalValue::InternalLinkage,
         llvm::ConstantArray::get(arrTy, elems),
-        "vt$" + std::string(ts->name) + suffix);
+        "vt$" + mangledTypeName(ts) + suffix);
     // §8.6 #417: a specialized vtable is a word-0 vtable an object can carry, so
     // register it in the string discriminator's whitelist (bz$vtable$table) —
     // otherwise bz_obj_is_string misreads such an instance as a string and

@@ -2884,12 +2884,23 @@ llvm::Function* Emitter::emitSpecializedDisposer(const sema::TypeSymbol* ts,
                                                  const std::string& suffix) {
     auto* fnType = llvm::FunctionType::get(
         llvm::Type::getVoidTy(llvm_), {ptrTy()}, /*isVarArg=*/false);
+    // fix #10469 (§2.8.3 rule 3, v0.361): mint-qualify the specialized
+    // disposer names with the owning type's MANGLED linker name
+    // (`mangledTypeName(ts)`) — the same identity the specialized VTABLE
+    // family now carries. The SIMPLE name (`ts->name`) let two same-named
+    // generic types (`Outer1.Box<T>` and `Outer2.Box<T>`, or `LibA.Box<T>`
+    // and `LibB.Box<T>`) mint the SAME `bz$Box$Dispose$spec0` /
+    // `bz$Box$DisposeCore$spec0`; LLVM's auto-unique renamed the second
+    // type's core to `…$spec0.N`, and the NAME LOOKUP of that core in
+    // `buildImportedGenericVtable` then bound the FIRST type's core to the
+    // SECOND type's base — disposing an object of one layout with the
+    // disposer of another.
     auto* pubFn = llvm::Function::Create(
         fnType, llvm::Function::InternalLinkage,
-        "bz$" + std::string(ts->name) + "$Dispose" + suffix, module_.get());
+        "bz$" + mangledTypeName(ts) + "$Dispose" + suffix, module_.get());
     auto* coreFn = llvm::Function::Create(
         fnType, llvm::Function::InternalLinkage,
-        "bz$" + std::string(ts->name) + "$DisposeCore" + suffix, module_.get());
+        "bz$" + mangledTypeName(ts) + "$DisposeCore" + suffix, module_.get());
 
     // Save all state the disposer-emit clobbers, plus the builder insert point.
     llvm::Function* savedFn = currentFn_;
@@ -2999,9 +3010,14 @@ llvm::Function* Emitter::emitSpecializedReclaim(const sema::TypeSymbol* ts,
                                                 const std::string& suffix) {
     auto* fnType = llvm::FunctionType::get(
         llvm::Type::getVoidTy(llvm_), {ptrTy()}, /*isVarArg=*/false);
+    // fix #10469 (§2.8.3 rule 3, v0.361): mint-qualify with the owning type's
+    // MANGLED linker name (`mangledTypeName(ts)`), the same identity the
+    // specialized disposer family above now carries — the SIMPLE name
+    // (`ts->name`) let two same-named generic types mint the SAME
+    // `bz$Box$DisposeReclaim$spec0`.
     auto* fn = llvm::Function::Create(
         fnType, llvm::Function::InternalLinkage,
-        "bz$" + std::string(ts->name) + "$DisposeReclaim" + suffix,
+        "bz$" + mangledTypeName(ts) + "$DisposeReclaim" + suffix,
         module_.get());
 
     // Save all state the reclaim emission clobbers, plus the builder insert
@@ -9273,9 +9289,15 @@ llvm::Function* Emitter::specializedDisposerCoreFor(const sema::TypeSymbol* ts) 
     std::string suffix = "$baseSpec" + std::to_string(specMap.size());
     auto* fnType = llvm::FunctionType::get(
         llvm::Type::getVoidTy(llvm_), {ptrTy()}, /*isVarArg=*/false);
+    // fix #10469 (§2.8.3 rule 3, v0.361): mint-qualify with the owning type's
+    // MANGLED linker name (`mangledTypeName(ts)`), the same identity the
+    // specialized disposer family now carries — the SIMPLE name (`ts->name`)
+    // let two same-named generic types mint the SAME
+    // `bz$Box$DisposeCore$baseSpec0`, and LLVM's auto-unique was the only
+    // thing keeping the two bases' core disposers apart.
     auto* coreFn = llvm::Function::Create(
         fnType, llvm::Function::InternalLinkage,
-        "bz$" + std::string(ts->name) + "$DisposeCore" + suffix, module_.get());
+        "bz$" + mangledTypeName(ts) + "$DisposeCore" + suffix, module_.get());
     specMap[specFieldTys] = coreFn;  // register before emit (self/diamond safety)
 
     // Save the caller's (derived-disposer) emit state + insert point.
