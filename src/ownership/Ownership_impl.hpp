@@ -725,6 +725,32 @@ public:
     void setScopedAdmissionMemberExported(bool exported) {
         scopedAdmissionMemberExported_ = exported;
     }
+    // fix #10474 (§27.6, §9.4, §28.14, v0.361): the receiver of the analysed
+    // body for the §27.6/§9.4 CAPTURE-FREEDOM question — does a capture of
+    // `this` in this body contribute a source?
+    //
+    // §27.6 (v0.361): an instance method's reference captures the instance
+    // "by reference for class- or interface-typed receivers, by copy for
+    // value-shaped receivers — a record, an enum, a copyable choice, a
+    // non-owning inline array, a primitive, the unit value, and the two
+    // identity-free reference values, `string` and a function value". §9.4
+    // (v0.340): the copy "contributes to the closure's source set exactly
+    // what a captured local of the receiver's type contributes: nothing where
+    // the type holds no borrows (§3.6), so such a closure is capture-free".
+    //
+    // So the RECEIVER'S KIND decides the capture, and the receiver is the
+    // enclosing type for a declared member's body and the block's TARGET
+    // type for an extension's body — the one receiver kind with no
+    // TypeSymbol of its own (`extension int`, whose head is a primitive).
+    //
+    // The question is asked for a METHOD body only. A CONSTRUCTOR body is
+    // not asked: §22.7's whole-value read of `this` in a value kind's
+    // constructor is its own question, and no rule asks it here. A STATIC
+    // member has no receiver at all, so nothing can capture it.
+    void setReceiverCaptureScope(const ast::ExtensionDecl* ext) {
+        receiverExtension_ = ext;
+        receiverCaptureAsked_ = true;
+    }
     // fix #6767: the instance member whose body is analysed, named by the
     // per-instantiation receiver-capture diagnostic.
     void setReceiverMemberName(std::string name) {
@@ -6304,7 +6330,9 @@ private:
     // module, or one an imported generic forms without this compilation
     // naming it, is never judged here (the #6767 cross-module residual).
     enum class ScopedReceiverCapture { Free, Bearing, PerInstantiation };
-    ScopedReceiverCapture scopedReceiverCaptureReading() const;
+    // fix #10474 (§27.6, §9.4, §28.14, v0.361): not const — the extension
+    // arm asks receiverCaptureContributesSource, which is not const.
+    ScopedReceiverCapture scopedReceiverCaptureReading();
     // fix #9293 fix-forward 3 (§9.7, §35.4, §28.9, §28.14, v0.361): does a
     // value of type `t` hold a borrow — the reading every §28.14
     // receiver-capture judgement uses (the declaration's, each
@@ -6750,6 +6778,12 @@ private:
     const sema::ConstructorSymbol* enclosingCtor_ = nullptr;
     // fix #6630 / #6634: see setReceiverType above.
     sema::TypeSymbol* receiverType_ = nullptr;
+    // fix #10474 (§27.6, §9.4, §28.14, v0.361): see setReceiverCaptureScope
+    // above. The analysed body's EXTENSION block (null for a declared
+    // member's body) — its TARGET type is the receiver's type; and whether
+    // the §27.6/§9.4 capture-freedom question is asked for this body at all.
+    const ast::ExtensionDecl* receiverExtension_ = nullptr;
+    bool receiverCaptureAsked_ = false;
     // fix #6767: see setReceiverMemberName above.
     std::string receiverMemberName_;
     // fix #9053: see setGenericScope above — the owning-collection
@@ -8873,6 +8907,23 @@ private:
     bool captureTypeHoldsNoBorrow(
         const sema::TypeRef* t, std::unordered_set<const sema::TypeRef*>& seen,
         const common::RecordSubstEnv* env, bool topLevel);
+    // fix #10474 (§27.6, §9.4, §28.14, v0.361): does the §27.6 capture of
+    // THIS body's receiver contribute a source to the formed function value's
+    // source set?
+    //
+    // The receiver is the enclosing type for a declared member's body and the
+    // block's target type for an extension's body; the capture is BY COPY for
+    // a value-shaped receiver (§27.6) and BY REFERENCE for a class- or
+    // interface-typed one, and §9.4 reads the by-copy capture as "exactly
+    // what a captured local of the receiver's type contributes — nothing
+    // where the type holds no borrows (§3.6)". The verdict is therefore
+    // `captureTypeHoldsNoBorrow` over the receiver's own type: a class or an
+    // interface holds borrows (counted), a primitive or an enum or a
+    // borrow-free record or choice holds none (contributes nothing), and a
+    // GENERIC receiver is never positively no-borrow (§3.6 rule 2 reads it
+    // per instantiation, and the body is not re-checked at one) — so it
+    // stays COUNTED and the capture keeps needing a bound.
+    bool receiverCaptureContributesSource();
     void scopedCollectCaptures(const ast::LambdaExpr& lam,
                                std::vector<const ast::IdentifierExpr*>& out);
     void scopedCaptureWalkStmt(const ast::Stmt& s,

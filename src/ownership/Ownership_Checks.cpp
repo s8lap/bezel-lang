@@ -11347,7 +11347,7 @@ bool MethodOwnership::scopedCaptureTypeHoldsBorrow(
 }
 
 MethodOwnership::ScopedReceiverCapture
-MethodOwnership::scopedReceiverCaptureReading() const {
+MethodOwnership::scopedReceiverCaptureReading() {
     using R = ScopedReceiverCapture;
     // The receiver the §28.14 admission judges: the enclosing type for an
     // ordinary member, the EXTENDED type — its resolved head, type arguments
@@ -11362,8 +11362,26 @@ MethodOwnership::scopedReceiverCaptureReading() const {
         self.declaration = receiverType_;
         head = &self;
     }
-    if (head->kind != sema::TypeRef::Kind::Named || !head->declaration)
-        return R::Bearing;
+    if (head->kind != sema::TypeRef::Kind::Named || !head->declaration) {
+        // fix #10474 (§27.6, §9.4, §28.14, v0.361): a receiver with NO
+        // TypeSymbol of its own — an EXTENSION over a PRIMITIVE (`extension
+        // int`, whose head is a primitive) — is still a VALUE-SHAPED receiver
+        // (§27.6): the capture is BY COPY, and it contributes exactly what a
+        // captured local of the receiver's type contributes (§9.4) — nothing
+        // where the type holds no borrows (§3.6). The reading above needs a
+        // TypeSymbol to place the receiver, so it answered "capture-bearing"
+        // here, and the issue's own repro — an `extension int` block passing
+        // `this.Twice` to a `scoped` parameter — was over-rejected.
+        //
+        // So the §27.6/§9.4 question is asked here through the compiler's own
+        // closed, positive "a value type that holds no borrow" test
+        // (receiverCaptureContributesSource — §28.3 provenance clause 1,
+        // §3.6, §9.7, §35.4): a primitive holds no borrow, so the capture is
+        // capture-free and §28.14 admits a capture-free callback ALWAYS; a
+        // `string` receiver (a captured `string` binding is counted — #8806's
+        // shape, an OPEN issue) and `Object` (a class, §9.7) still count.
+        return receiverCaptureContributesSource() ? R::Bearing : R::Free;
+    }
     sema::TypeSymbol* rt = head->declaration;
     // A class- or interface-typed receiver is captured BY REFERENCE (§27.6) —
     // a borrow of the caller's object, whose source it contributes. Every
@@ -36155,6 +36173,55 @@ bool MethodOwnership::captureContributesSource(const sema::Symbol* sym) {
                                      /*topLevel=*/true);
 }
 
+// fix #10474 (§27.6, §9.4, §28.14, v0.361): does the §27.6 capture of THIS
+// body's receiver contribute a source? See the header declaration.
+//
+// THE RECEIVER. A declared member's body has the enclosing type as its
+// receiver (`receiverType_`); an EXTENSION body's receiver is the block's
+// TARGET type — the one receiver kind with no TypeSymbol of its own
+// (`extension int`, whose head is a primitive). An extension's target type is
+// resolved by sema before the ownership pass runs (the §26.7 receiver-store
+// check reads the same resolved type — Ownership_Extension.cpp's
+// `receiverIsReference`).
+//
+// THE VERDICT. §27.6 captures a value-shaped receiver BY COPY and §9.4 reads
+// that copy as contributing "exactly what a captured local of the receiver's
+// type contributes — nothing where the type holds no borrows (§3.6)", so the
+// verdict is `captureTypeHoldsNoBorrow` over the receiver's own type: a class
+// or an interface holds borrows (COUNTED — the capture is a borrow of the
+// caller's object and needs a bound); a primitive, an enum, or a record or a
+// copyable choice that holds none holds no borrow (contributes NOTHING — the
+// formed function value is capture-free, and §28.14 admits a capture-free
+// callback always); and a GENERIC receiver is never positively no-borrow
+// (§3.6 rule 2 reads the property at each instantiation and the body is not
+// re-checked at one), so it stays COUNTED.
+//
+// EVERYTHING ELSE COUNTS. A body the question is not asked for (a
+// constructor's — §22.7's whole-value read of `this` is its own question —
+// or a static member's, which has no receiver), a receiver the compiler
+// cannot place (an unresolved target type, a type parameter), and every
+// capture the predicate cannot positively place all COUNT: the §28.14
+// admission then needs a bound, as it did before.
+bool MethodOwnership::receiverCaptureContributesSource() {
+    if (!receiverCaptureAsked_) return true;
+    const sema::TypeRef* t = nullptr;
+    sema::TypeRef local;
+    if (receiverExtension_) {
+        if (!receiverExtension_->targetType) return true;
+        t = ctx_.resolvedType(*receiverExtension_->targetType);
+        if (!t) return true;
+    } else if (receiverType_) {
+        local.kind = sema::TypeRef::Kind::Named;
+        local.declaration = receiverType_;
+        t = &local;
+    } else {
+        return true;  // no receiver the compiler can place
+    }
+    std::unordered_set<const sema::TypeRef*> seen;
+    return !captureTypeHoldsNoBorrow(t, seen, /*env=*/nullptr,
+                                     /*topLevel=*/true);
+}
+
 // fix #8785 (§28.3 *Provenance* clause 1, v0.359; §3.6; §9.7; §35.4): is `t`
 // POSITIVELY a value type that holds no borrow? A CLOSED, positive test —
 // `false` (the capture is counted) for every type it cannot positively place:
@@ -37490,6 +37557,13 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             // holds no borrows contributes nothing (§9.4), so the closure is
             // capture-free. (A class- or interface-typed receiver is captured
             // by reference and contributes its source: unchanged.)
+            //
+            // fix #10474 (§27.6, §9.4, §28.14, v0.361): the reading is the
+            // RECEIVER'S, and it now places a receiver with no TypeSymbol of
+            // its own — an EXTENSION over a PRIMITIVE (`extension int`) — by
+            // the receiver's own TYPE, so `this.Twice` over an `int` receiver
+            // is capture-free and §28.14 admits it (see
+            // scopedReceiverCaptureReading's extension arm).
             judgeReceiverCapture(id);  // a borrow of the receiver (when
                                        // capture-bearing) — needs a bound,
                                        // but always precedes every local

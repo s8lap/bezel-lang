@@ -23120,6 +23120,14 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                 enclosingExtension &&
                 md->visibility == ast::Visibility::Public);
             mo.setReceiverMemberName(std::string(md->name));
+            // fix #10474 (§27.6, §9.4, §28.14, v0.361): the §27.6/§9.4
+            // receiver-capture question is asked for a METHOD body: the
+            // receiver is the enclosing type for a declared member's body
+            // and the block's TARGET type for an extension's body (the one
+            // receiver kind with no TypeSymbol of its own — `extension int`).
+            // A constructor body is not asked (§22.7's whole-value read of
+            // `this` is its own question).
+            mo.setReceiverCaptureScope(enclosingExtension);
             // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, v0.359): the
             // body's generic scope, for the owning-collection element-category
             // question (a type-parameter element type is a class/interface at
