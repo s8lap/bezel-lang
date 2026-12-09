@@ -28299,11 +28299,37 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
 // deliberately narrow, and the wording is the #8687 wording — the SAME
 // diagnostic text the method site reports, so one rule, one needle.
 //
-// The general (non-type-parameter) assignability check — the
-// `!mentionsUnsubstitutedTypeParam(pty)` arm the method site also runs — is
-// NOT added here: that is a DIFFERENT defect (a concrete-typed primary-ctor
-// parameter whose default has an unrelated type, e.g. `class Box(x: int, y:
-// string := 5)`, is admitted and segfaults at runtime), filed separately.
+// fix #10475 (§5.1, §22.5, §22.10, v0.361): the general (non-type-parameter)
+// assignability check — the `!mentionsUnsubstitutedTypeParam(pty)` arm the
+// method site also runs — now runs HERE too. It was NOT added by #10470: a
+// concrete-typed primary-ctor parameter whose default has an unrelated type
+// (e.g. `class Box(x: int, y: string := 5)`) was admitted and segfaulted at
+// runtime — a DIFFERENT defect, filed separately as #10475.
+//
+// §22.5 requires the default-value expression to be "type-compatible with the
+// parameter's declared type", and §5.1 is the rule that decides that
+// compatibility: its conversion table is CLOSED, its "never implicit" bullets
+// exclude `string` → `int` and `int` → `string`, and its constant-narrowing
+// clause admits a constant "to any integer type whose range contains its
+// value" — a constant whose value does not fit is "a compile error at the
+// conversion site — never a silent truncation". §5.1's constant narrowing
+// "applies at every position where this section's implicit conversions
+// apply — there is no position carve-out: … and default arguments", so the
+// §22.10 position is one of them.
+//
+// MEASURED on r30-c1 (dd0381abb), `class Box(x: int, y: string := 5)`
+// compiled clean and `new Box(1)` SEGFAULTED at runtime (rc 139) — the `int`
+// default was stored into the `string` slot; `class Box(x: int, y: int :=
+// "abc")` compiled clean and printed a POINTER (2470208) — a `string` stored
+// in an `int` slot; and `class Box(x: int, y: byte := 300)` compiled clean and
+// printed 44 — §5.1's constant narrowing never ran. The METHOD / declared
+// -constructor twin rejects all three ("the default value of parameter `y`
+// has a type that is not implicitly convertible to the target type (§5.1)").
+//
+// The §14.1 deferral (#2926) still guards every target that names an
+// UNSUBSTITUTED type parameter: only the arm the method site runs is added,
+// so a default whose target is a bare type parameter keeps its deferral (and
+// the #10470 / #10453 gates decide that shape).
 void ExprTC::visitPrimaryCtorDefaults(const ast::TypeDecl& td) {
     if (td.kind != ast::TypeDeclKind::Class || !td.hasPositionalFields)
         return;
@@ -28374,17 +28400,24 @@ void ExprTC::visitPrimaryCtorDefaults(const ast::TypeDecl& td) {
         // The wording is the #8687 wording, unchanged: the same site phrase
         // ("the default value of parameter `z`") and the same general-arm
         // text the #4810 arm owns, so one rule, one needle.
+        //
+        // fix #10475 (§5.1, §22.5, §22.10, v0.361): the GENERAL §5.1
+        // screen — the `!mentionsUnsubstitutedTypeParam(pty)` arm the method
+        // / declared-constructor parameter default site runs — now runs at
+        // the §22.10 position too, so a CONCRETE-typed primary-constructor
+        // parameter's default is checked against the parameter's declared
+        // type (§22.5) exactly as a method parameter's is.
         if (pf.type) {
             if (TypeRef* pty = ctx_.resolvedType(*pf.type)) {
                 const TypeRef* dvTy = ctx_.exprType(*pf.defaultValue);
-                if (paramDefaultIsPrimitiveIntoTypeParam(pty, dvTy)) {
+                if (paramDefaultIsPrimitiveIntoTypeParam(pty, dvTy) ||
+                    !mentionsUnsubstitutedTypeParam(pty))
                     checkAssignable(
                         ctx_.exprType(*pf.defaultValue), pty,
                         pf.defaultValue->span.begin,
                         std::string("default value of parameter `") +
                             std::string(pf.name) + "`",
                         pf.defaultValue.get());
-                }
             }
         }
     }
