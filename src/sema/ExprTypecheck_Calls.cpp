@@ -29626,6 +29626,54 @@ void ExprTC::checkImportedCallArity(const ast::CallExpr& ce, MethodSymbol* ms) {
         if (pt && recvTarget && recvParent)
             pt = substituteMemberType(pt, recvTarget, recvParent,
                                     &calleeMethodGenericParamNames);
+        // fix #10460 (§14.2 *Type-parameter bounds*, §11.2 *Generic members*,
+        // v0.361): the imported twin of the local path's `constraintReceiverSubst`
+        // step (`checkArgsAgainstParams`'s value arm, ~L37199).
+        //
+        // THE DEFECT. A call on a BARE type-parameter receiver (`e: T`, under
+        // `where T: IGet<A>`) reaches the BOUND interface's member, and §14.2
+        // reads that member at the bound's own instantiation: `IGet<A>.Get`
+        // (§11.2: "The interface's substitution maps each of the interface's
+        // type parameters to the implementing type's argument"), so the
+        // interface's own `T` IS the caller's `A` at that call.
+        //
+        // The LOCAL path applied that substitution and the IMPORTED path did
+        // not: `checkImportedCallArity` ran only `substituteMemberType` (the
+        // receiver CLASS's own params) and the explicit call-site type
+        // arguments, never the §14.2 bound substitution. The imported
+        // interface's own `T` therefore reached `checkAssignable` UNSUBSTITUTED
+        // — a bare, declaration-less parameter whose only identity is its
+        // SPELLING — and `checkAssignable`'s two-type-parameter arm compares
+        // the two sides by that spelling (§5.1's identity row is decided on
+        // the name). So the interface's `T` was matched against the CALLER's
+        // own same-named `T` and the call was rejected: "the type parameter
+        // `A` is not implicitly convertible to the type parameter `T`".
+        //
+        // MEASURED on r30-c1 (`build/bezelc`, two modules): the literal repro
+        // `DT<T, A>(e: T, a: A): A where T: IGet<A> { return e.Get(a); }` was
+        // REJECTED across the boundary, while the character-identical ONE
+        // module program compiled clean and printed `t`, and the RENAMED
+        // cross-module twin (`IGet<U>` / `DT<T, A>`) compiled and ran — the
+        // name collision was the whole trigger.
+        //
+        // THE FIX. Run the same substitution the local path runs, on the same
+        // imported formal, BEFORE `checkAssignable`. The map is built by
+        // `constraintReceiverSubst` from the bound's own arguments, PAIRED BY
+        // POSITION with the DECLARING interface's type parameters (the
+        // interface's `genericParams[i]` against the bound's `genericArgs[i]`)
+        // — never by looking a name up in the caller's scope. The callee's OWN
+        // type parameters are erased from the map first, so a method-level
+        // parameter that shadows an interface-level one keeps the method's
+        // meaning (the same shadowing exclusion the local path and #10097's
+        // return-type arm apply).
+        if (pt && recvTarget && recvParent) {
+            auto constraintSubst =
+                constraintReceiverSubst(recvTarget, recvParent);
+            for (Symbol* gp : ms->genericParams)
+                if (gp) constraintSubst.erase(gp->name);
+            if (!constraintSubst.empty())
+                pt = substituteReturnType(pt, constraintSubst);
+        }
         if (!explicitSubst.empty())
             pt = substituteReturnType(pt, explicitSubst);  // narrow #4915
         // fix #5328 (§15.4, v0.313): the §15.4 collection-literal TARGET
