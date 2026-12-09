@@ -10615,6 +10615,84 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 llvm::ConstantArray::get(newItabArrTy, newItabElems),
                 "itab$" + mangledTypeName(ts) + "$" +
                     mangledTypeName(iface) + suffix);
+            // fix #10501 (§14.2 / §11.1 / §11.2, v0.361): the per-
+            // INSTANTIATION itables of a generic class whose bases, read
+            // under THIS instantiation, reach one generic interface at two or
+            // more instantiations (`G2<X>: IGet<X>, IGet<int>` at
+            // `X = string`: `IGet<string>` and `IGet<int>`) — Pass D's #5115
+            // twin for a specialized class, which it cannot emit for the
+            // erased template (`IGet<X>` is not concrete there). Without them
+            // the single itab above holds ONE witness per slot (the `int`
+            // overload's, the only concrete instantiation Pass D saw), and a
+            // dispatch through `IGet<string>` falls back to it
+            // (bz_itable_lookup_inst): the call ran `Get(x: int)` with a
+            // `string`, whose result the caller then released as a string —
+            // "refcount over-release (string)". Each entry is keyed by the
+            // instantiation's descriptor and placed BEFORE the shared td$I
+            // entry, exactly as Pass D places its own.
+            if (!iface->genericParams.empty() && !ifaceMethods.empty()) {
+                std::unordered_map<std::string_view, const sema::TypeRef*>
+                    ownSubst;
+                for (const sema::Symbol* gp : ts->genericParams) {
+                    auto git = genericSubstSemaTy_.find(gp->name);
+                    if (git != genericSubstSemaTy_.end() && git->second)
+                        ownSubst[gp->name] = git->second;
+                }
+                std::vector<std::pair<llvm::GlobalVariable*,
+                                      std::vector<const sema::TypeRef*>>>
+                    insts;
+                std::unordered_set<llvm::GlobalVariable*> seenInst;
+                if (!ownSubst.empty() &&
+                    ownSubst.size() == ts->genericParams.size())
+                    for (auto& [bsym, bargs] :
+                         collectConcreteGenericBaseInsts(ts, &ownSubst)) {
+                        if (bsym != iface || !descArgsConcrete(bargs))
+                            continue;
+                        llvm::GlobalVariable* instTd =
+                            instanceDescriptorFor(iface, bargs);
+                        auto sit = descArray_.find(iface);
+                        if (!instTd ||
+                            (sit != descArray_.end() && instTd == sit->second))
+                            continue;
+                        if (seenInst.insert(instTd).second)
+                            insts.emplace_back(instTd, bargs);
+                    }
+                if (insts.size() >= 2) {
+                    unsigned instIdx = 0;
+                    for (auto& [instTd, bargs] : insts) {
+                        std::vector<llvm::Constant*> instElems = newItabElems;
+                        for (unsigned mi = 0;
+                             mi < ifaceMethods.size() && mi < numSlots; ++mi) {
+                            sema::MethodSymbol* impl = findInterfaceImplAt(
+                                ts, ifaceMethods[mi], bargs, &ownSubst);
+                            if (!impl) continue;  // keep the shared pick
+                            auto mit = methodFns_.find(impl);
+                            if (mit == methodFns_.end()) continue;
+                            llvm::FunctionType* concFnTy = methodFnType(impl);
+                            CallableInfo ici;
+                            if (!concFnTy || !callableInfo(impl, ici))
+                                continue;
+                            std::vector<llvm::Type*> iparamTys(
+                                concFnTy->param_begin(), concFnTy->param_end());
+                            if (llvm::Function* specFn =
+                                    buildSpecializedMethodFn(impl, ici,
+                                                             iparamTys))
+                                instElems[mi] =
+                                    llvm::cast<llvm::Constant>(specFn);
+                        }
+                        auto* instGV = new llvm::GlobalVariable(
+                            *module_, newItabArrTy, /*isConstant=*/true,
+                            llvm::GlobalValue::InternalLinkage,
+                            llvm::ConstantArray::get(newItabArrTy, instElems),
+                            "itab$" + mangledTypeName(ts) + "$" +
+                                mangledTypeName(iface) + suffix + "$inst" +
+                                std::to_string(instIdx++));
+                        newItmapElems.push_back(instTd);
+                        newItmapElems.push_back(
+                            llvm::ConstantExpr::getPointerCast(instGV, ptrTy()));
+                    }
+                }
+            }
             auto dit = descArray_.find(iface);
             if (dit != descArray_.end()) {
                 newItmapElems.push_back(llvm::cast<llvm::Constant>(dit->second));
@@ -11478,7 +11556,10 @@ bool Emitter::rejectCollapsedTypeTestTarget(const sema::TypeRef* rt,
 // a descriptor global before Pass C fills it.
 std::vector<std::pair<const sema::TypeSymbol*,
                       std::vector<const sema::TypeRef*>>>
-Emitter::collectConcreteGenericBaseInsts(const sema::TypeSymbol* ts) {
+Emitter::collectConcreteGenericBaseInsts(
+        const sema::TypeSymbol* ts,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>*
+            initialSubst) {
     std::vector<std::pair<const sema::TypeSymbol*,
                           std::vector<const sema::TypeRef*>>> out;
     if (!ts) return out;
@@ -11487,7 +11568,14 @@ Emitter::collectConcreteGenericBaseInsts(const sema::TypeSymbol* ts) {
         std::unordered_map<std::string_view, const sema::TypeRef*> subst;
     };
     std::vector<Pending> frontier;
-    frontier.push_back(Pending{ts, {}});
+    // fix #10501: a specialized instantiation of a generic `ts` reads its own
+    // bases under its own arguments (`G2<X>: IGet<X>, IGet<int>` at
+    // `X = string` reaches `IGet<string>` AND `IGet<int>`).
+    frontier.push_back(Pending{
+        ts, initialSubst
+                ? *initialSubst
+                : std::unordered_map<std::string_view,
+                                     const sema::TypeRef*>{}});
     std::unordered_set<const sema::TypeSymbol*> seenPlain{ts};
     std::unordered_set<std::string> seenInst;  // structural (sym, args) key
     const std::size_t kMaxWalk = 4096;         // defensive bound (#1624 class)

@@ -12518,9 +12518,18 @@ private:
     // overload whose parameter types equal `iface`'s under `T := int`.
     // Returns nullptr when no same-arity candidate matches exactly; the
     // caller then keeps findInterfaceImpl's arity-based pick.
+    //
+    // fix #10501 (§14.2 / §11.2, v0.361): `classSubst`, when given, is the
+    // active monomorphization of `cls` itself (its own type parameters ->
+    // concrete types); each candidate's parameter types are read through it,
+    // so `Get(x: X)` of `G2<X>: IGet<X>, IGet<int>` is the witness of
+    // `IGet<string>.Get` at `X = string`. Null (Pass D, the erased template)
+    // compares the declared types, as before.
     sema::MethodSymbol* findInterfaceImplAt(
         const sema::TypeSymbol* cls, const sema::MethodSymbol* iface,
-        const std::vector<const sema::TypeRef*>& args) {
+        const std::vector<const sema::TypeRef*>& args,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>*
+            classSubst = nullptr) {
         if (!iface || !iface->parent) return nullptr;
         const sema::TypeSymbol* idecl = iface->parent;
         if (idecl->genericParams.size() != args.size() || args.empty())
@@ -12603,6 +12612,8 @@ private:
                             cp ? cp->resolvedDeclType : nullptr;
                         if (!ct && cp && cp->declType)
                             ct = ctx_.resolvedType(*cp->declType);
+                        if (ct && classSubst)
+                            ct = substituteTypeRefLocal(ct, *classSubst);
                         const sema::TypeRef* it =
                             ip ? ifaceParamTy(ip) : nullptr;
                         if (!ct || !it) { match = false; break; }
@@ -17227,7 +17238,10 @@ private:
     // `is K<string>` / catch-arm target. Mints nothing (usable for sizing).
     std::vector<std::pair<const sema::TypeSymbol*,
                           std::vector<const sema::TypeRef*>>>
-    collectConcreteGenericBaseInsts(const sema::TypeSymbol* ts);
+    collectConcreteGenericBaseInsts(
+        const sema::TypeSymbol* ts,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>*
+            initialSubst = nullptr);
 
     // #816: per-instantiation CORE disposer (unguarded destructor body + owned-
     // field disposal + base chain) for a class reached as a BASE of a specialized
