@@ -20262,20 +20262,81 @@ static bool isBuiltinCollectionInterfaceHead(std::string_view head) {
 // absent): the built-in's own name, whichever TypeRef shape a receiver carries
 // (a by-name call result carries `builtinClassSym`, an annotation a null
 // declaration, and the matcher compares those two shapes as unequal), and
-// `Object`, which the matcher reaches only for a user-declared receiver.
+// `Object`.
+//
+// `objectHeadByMatcher` (#9244, §26.5 rule 2, v0.361) replaces that SECOND
+// over-approximation with the matcher itself: the `Object` head is then a
+// candidate only for a receiver that REACHES `Object`. It is OFF by default
+// (the closed-surface check over-approximates on purpose — see the `applies`
+// lambda's comment) and ON for the built-in console-stream check, whose
+// receiver carries no `Object` view to dispatch through.
 bool ExprTC::anyExtensionAppliesToBuiltin(const TypeRef* recv,
                                           std::string_view head,
                                           std::string_view name,
-                                          bool* importedBlockApplies) {
+                                          bool* importedBlockApplies,
+                                          bool objectHeadByMatcher) {
     std::vector<std::unique_ptr<TypeRef>> owned;
     auto applies = [&](const ExtensionSymbol* e) {
         auto* decl = dynamic_cast<const ast::ExtensionDecl*>(e->decl);
         if (!decl || !decl->targetType) return false;
         const TypeRef* target = ctx_.resolvedType(*decl->targetType);
         if (!target) return false;
+        // fix #9244 (§26.5 rule 2, §2, §8.1, §26.2, v0.361): with
+        // `objectHeadByMatcher` the `Object` head is NOT an automatic
+        // candidate — it is a candidate for a receiver that REACHES `Object`,
+        // which is the very question the matcher
+        // (`extensionFindMatchingAncestor`, the one `lookupExtensionMember`
+        // uses) answers.
+        //
+        // WHY. The unconditional `true` this replaces OVER-APPROXIMATED: it
+        // stood the "no member" refusal down for EVERY built-in receiver,
+        // including the ones whose `Object` view this compiler does not have.
+        // §2 ("every type derives from `Object`") and §12 ("the implicit base
+        // is `Object`") make `Object` a base type of a CLASS — but a built-in
+        // whose value is NOT a heap object reference has no `Object` view to
+        // dispatch through, and the compiler already draws that line for the
+        // dictionary / set / linked-list families and the collection interface
+        // heads (#7822: "their `Object` view reads freed or foreign memory").
+        // The built-in I/O classes belong to that family: stdlib §2.1 / §7.4
+        // declare `Console.In` a `TextReader` and `Console.Out` / `Console.Error`
+        // `TextWriter`s, and a value of those types is the i32 standard-stream
+        // DESCRIPTOR (codegen's `lowerTypeRef`), not an object reference — so
+        // the callee's `this: Object` (an object pointer, §8.1) cannot carry
+        // it. MEASURED on this tree: an `extension Object` member over a
+        // `TextReader` / `TextWriter` receiver is admitted by this predicate
+        // and then LOWERED TO NOTHING (the call's value never reaches the
+        // program), while the same block over an `Array<int>` / `StringBuilder`
+        // receiver dispatches (prints 1). The `Dictionary` / `IEnumerable`
+        // receivers are REFUSED with the ordinary no-member diagnostic
+        // ("no member `Xyz` on `Dictionary` (stdlib §4.8) -- ..."), which is
+        // the verdict this predicate must reach for the built-in I/O classes
+        // too.
+        //
+        // WHY THE FLAG IS OFF BY DEFAULT. The closed-surface check (#7661)
+        // asks this predicate to decide whether an UNDECLARED name on a
+        // closed built-in surface may still be an extension's, and it
+        // over-approximates ON PURPOSE: a refusal must never claim an
+        // applicable block absent. The built-in VALUE records' annotation-
+        // shaped receivers are not all in the `Object`-reachability table yet
+        // (#7936 added `DateTime` / `DateOnly` / `TimeOnly`; `TimeSpan` /
+        // `Guid` are still open), so deciding the `Object` head by the matcher
+        // would turn their `#2457`-style refusal into a "no member" one —
+        // claiming an applicable block absent, exactly what this predicate
+        // must not do. The console-stream check is the one caller that needs
+        // the exact answer: the receiver's static type is known there, and the
+        // over-approximation stood the refusal down for a member this
+        // compiler CANNOT dispatch, leaving the access ADMITTED and DROPPED
+        // with no diagnostic at all (#9244).
         if (target->kind == TypeRef::Kind::Primitive &&
-            target->primitive == PrimitiveType::Object)
-            return true;
+            target->primitive == PrimitiveType::Object) {
+            if (!objectHeadByMatcher) return true;
+            if (!recv) return false;
+            std::unordered_set<std::string_view> objectFreeVars;
+            for (const auto& gc : decl->genericConstraints)
+                objectFreeVars.insert(gc.typeParam);
+            return extensionFindMatchingAncestor(target, recv, objectFreeVars,
+                                                  owned) != nullptr;
+        }
         if (target->kind == TypeRef::Kind::Named &&
             namedTypeSimpleName(target) == head)
             return true;

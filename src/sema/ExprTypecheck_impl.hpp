@@ -6462,10 +6462,19 @@ private:
     // of the by-name built-ins (DateTime, TimeSpan, DateOnly, TimeOnly, Guid,
     // Random, StringBuilder), asked for every receiver spelling.
     std::string_view builtinClosedRecordHead(const ast::Expr* target);
+    // fix #9244 (§26.5 rule 2, §2, §12, v0.361): `objectHeadByMatcher` replaces
+    // the `Object` head's NAME over-approximation with the §26.5 matcher
+    // itself, so the head is a candidate only for a receiver that REACHES
+    // `Object`. It is OFF by default — the closed-surface check over-
+    // approximates on purpose (a refusal must never claim an applicable block
+    // absent) — and ON for the built-in console-stream check, and there only
+    // for the two console-stream classes (`TextReader` / `TextWriter`), whose
+    // value carries no `Object` view to dispatch through.
     bool anyExtensionAppliesToBuiltin(const TypeRef* recv,
                                       std::string_view head,
                                       std::string_view name,
-                                      bool* importedBlockApplies = nullptr);
+                                      bool* importedBlockApplies = nullptr,
+                                      bool objectHeadByMatcher = false);
     std::string builtinClosedRecordMemberReason(const ast::Expr* target,
                                                 std::string_view mbr);
     void checkBuiltinClosedRecordMember(const ast::MemberAccessExpr& ma,

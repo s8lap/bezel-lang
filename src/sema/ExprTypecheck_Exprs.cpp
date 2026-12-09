@@ -3660,6 +3660,37 @@ std::string consoleStreamDeclaredType(SemaContext& ctx,
     return std::string(d->type);
 }
 
+// fix #9244 (stdlib §2.1 / §7.4, §26.5 rule 2, v0.361): the DECLARED type of
+// a SYNTACTIC console stream property read, as a TypeRef — for the §26.5
+// rule-2 extension APPLICABILITY test only.
+//
+// The property READ is left UNTYPED outside a call-argument position
+// (stdlib §2.1's rule — the chained `Console.Out.Write` paths stay
+// syntactic, #7924), so the member lookup has no receiver type to resolve
+// against. §26.5 rule 2 resolves an EXTENSION member against the receiver's
+// compile-time type, and that type is known: stdlib §2.1 declares
+// `public static readonly property In: TextReader;` and the `Out` / `Error`
+// pair as `TextWriter`s, and the compiler carries that declaration verbatim
+// in `common::builtinDeclaredProperty`.
+//
+// The TypeRef has the SAME SHAPE `consoleStreamArgumentType` mints for the
+// call-argument position (a Named ref with a null declaration and the name in
+// `importedName`), so the two cannot drift apart in the checks that read it.
+//
+// It is NOT set on the expression: the read stays untyped, so the member
+// lookup, the chained `?.` / postfix-`!` spellings and codegen's syntactic
+// receiver handling are all untouched.
+const TypeRef* consoleStreamDeclaredTypeRef(SemaContext& ctx,
+                                            const ast::Expr* target) {
+    std::string name = consoleStreamDeclaredType(ctx, target);
+    if (name.empty()) return nullptr;
+    TypeRef* ref = ctx.makeTypeRef();
+    ref->kind = TypeRef::Kind::Named;
+    ref->declaration = nullptr;
+    ref->importedName = name;
+    return ref;
+}
+
 // fix #9323 (stdlib §7.1 / §7.4, §26.5 rule 2, v0.359): the stdlib-DECLARED
 // type of a TYPED built-in I/O-class receiver — a VALUE whose static type is
 // one of the three compiler-known built-in I/O classes:
@@ -3699,6 +3730,29 @@ const TypeRef* builtinIoClassReceiverType(SemaContext& ctx,
     if (head == "TextReader" || head == "TextWriter" || head == "Stream")
         return tt;
     return nullptr;
+}
+
+// fix #9244 (stdlib §2.1 / §7.1 / §7.4, §26.5 rule 2, v0.361): does a value of
+// this built-in I/O class have an `Object` view an `extension Object` block
+// could be DISPATCHED through?
+//
+// stdlib §7.4's `TextReader` / `TextWriter` are the CONSOLE STREAM classes:
+// stdlib §2.1 declares `Console.In` a `TextReader` and `Console.Out` /
+// `Console.Error` `TextWriter`s, and a value of either is the i32
+// standard-stream DESCRIPTOR (codegen's `lowerTypeRef`), NOT a heap object
+// reference — so the callee's `this: Object` (an object pointer, §8.1) has
+// nothing to carry, and the compiler already draws that line for the
+// dictionary / set / linked-list families and the collection interface heads
+// (#7822: "their `Object` view reads freed or foreign memory").
+//
+// stdlib §7.1's `Stream` is the OTHER shape: a heap object reference
+// (codegen's `lowerTypeRef` answers `ptr` for it), so it HAS an `Object` view.
+// The compiler's `Object`-reachability table does not admit it yet — a
+// separate gap, which this lane does not touch — so the applicability
+// predicate keeps its over-approximation there and the verdict stays the one
+// codegen draws.
+bool builtinIoClassHasNoObjectView(std::string_view typeName) {
+    return typeName == "TextReader" || typeName == "TextWriter";
 }
 
 // The stdlib-DECLARED member surface of the three compiler-known built-in I/O
@@ -3838,17 +3892,50 @@ void ExprTC::checkConsoleStreamMemberAccessOn(const ast::Expr* target,
         recvTy = builtinIoClassReceiverType(ctx_, target);
         if (!recvTy) return;
         typeName = std::string(recvTy->headName());
+    } else {
+        // fix #9244 (§26.5 rule 2, stdlib §2.1 / §7.4, v0.361): the SYNTACTIC
+        // receiver hands the applicability test the property's DECLARED type.
+        //
+        // The property READ is left UNTYPED (stdlib §2.1's rule — the chained
+        // `Console.Out.Write` paths stay syntactic, #7924), so this caller had
+        // no TypeRef to offer the §26.5 matcher and passed `nullptr`. With no
+        // receiver the matcher cannot run, and the `Object`-headed block was
+        // admitted on the predicate's over-approximation — so the name was
+        // ADMITTED and then DROPPED with no diagnostic at all (the issue's
+        // repro: `Console.In.Xyz()` over `extension Object` compiled, printed
+        // NOTHING and exited 0). The DECLARED type (stdlib §2.1: `In:
+        // TextReader`, `Out` / `Error: TextWriter`) is what §26.5 rule 2
+        // resolves against — "extension blocks on `x`'s type, base types, or
+        // implemented interfaces" — so the test is asked with it.
+        //
+        // The TypeRef is minted FOR THE TEST ONLY: the read stays untyped, so
+        // no other path changes (the member lookup, the chained `?.` and
+        // postfix-`!` spellings, and codegen's syntactic receiver handling are
+        // all untouched).
+        recvTy = consoleStreamDeclaredTypeRef(ctx_, target);
     }
     if (builtinIoSurfaceDeclares(typeName, member)) return;
     // §26.5 rule 2's extension search: a member an extension block whose
     // head applies to the receiver's type declares IS a member of it, so the
-    // name is not "no member". The SYNTACTIC receiver has no TypeRef to offer
-    // the matcher (the property read is untyped), so the head's NAME is what
-    // the predicate is asked — the same escape the #7661 closed-surface check
-    // takes (`anyExtensionAppliesToBuiltin`). The TYPED receiver has one, and
-    // it is handed over: the matcher is strictly more permissive with a
-    // receiver than without one, so it can only stand this check down.
-    if (anyExtensionAppliesToBuiltin(recvTy, typeName, member, nullptr))
+    // name is not "no member". The head's NAME is what the predicate is asked
+    // — the same escape the #7661 closed-surface check takes
+    // (`anyExtensionAppliesToBuiltin`) — and the RECEIVER TypeRef is what
+    // decides a head on a BASE type (`Object`), for the syntactic receiver as
+    // much as for the typed one (#9244).
+    //
+    // fix #9244 (§26.5 rule 2, stdlib §2.1 / §7.4, v0.361): for the two
+    // CONSOLE-STREAM classes the `Object` head's APPLICABILITY is decided by
+    // the §26.5 matcher itself (`objectHeadByMatcher`), because a value of
+    // those classes is the i32 stream descriptor and has no `Object` view to
+    // dispatch through — so the matcher is the authority and its answer is
+    // the one to give. `Stream` (stdlib §7.1) keeps the predicate's
+    // over-approximation (see `builtinIoClassHasNoObjectView`).
+    //
+    // With the receiver in hand the matcher is strictly more permissive than
+    // without one, so it can only stand this check down.
+    if (anyExtensionAppliesToBuiltin(recvTy, typeName, member, nullptr,
+                                     /*objectHeadByMatcher=*/
+                                         builtinIoClassHasNoObjectView(typeName)))
         return;
     // The access span is degenerate (line 0) when the access is a call callee
     // (`x.M()`); fall back to the receiver's span.
