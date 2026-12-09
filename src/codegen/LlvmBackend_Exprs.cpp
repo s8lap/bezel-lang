@@ -267,7 +267,7 @@ static bool isCollectionSurfaceMemberName(std::string_view m) {
            m == "Contains" || m == "Remove" || m == "Insert";
 }
 
-static sema::TypeRef* genericParamSoundAtI32ForPlaceholder(
+sema::TypeRef* genericParamSoundAtI32ForPlaceholder(
         sema::SemaContext& ctx, sema::MethodSymbol* currentMethod,
         std::string_view paramName) {
     if (!currentMethod || paramName.empty()) return nullptr;
@@ -285,11 +285,23 @@ static sema::TypeRef* genericParamSoundAtI32ForPlaceholder(
         if (c.kind == "new") return nullptr;
         if (c.kind != "type") continue;
         const sema::TypeSymbol* d = nullptr;
+        const sema::TypeRef* bound = nullptr;
         if (c.importedBound) {
-            d = c.importedBound->declaration;
+            bound = c.importedBound;
         } else if (c.astBound) {
-            const sema::TypeRef* b = ctx.resolvedType(*c.astBound);
-            if (b) d = b->declaration;
+            bound = ctx.resolvedType(*c.astBound);
+        }
+        if (bound) d = bound->declaration;
+        // fix #10493 (§14.2, stdlib §2.18, v0.361): `IFormattable` is a builtin
+        // interface HEAD with no declaration (unlike `IEquatable<T>` /
+        // `IComparable<T>`, whose synthesized declaration the test below
+        // reads), and a bound of it is as sound at i32 as theirs: the
+        // placeholder body executes only for a binding that passed the width
+        // gate, and the primitive-width types conform to it (§2.19).
+        if (!d && bound && bound->kind == sema::TypeRef::Kind::Named &&
+            bound->headName() == "IFormattable") {
+            sawTypeBound = true;
+            continue;
         }
         if (!d || !d->isSynthesizedBuiltinInterface)
             return nullptr;  // unresolved, or a genuine user-type bound

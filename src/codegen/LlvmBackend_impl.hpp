@@ -417,6 +417,14 @@ int consoleWriterLocalStdFdOf(const sema::SemaContext& ctx,
 // LlvmBackend_Calls.cpp.
 bool isBuiltinTextWriterTypeRef(const sema::TypeRef* ty);
 
+// fix #5035 / #10493 (§14.1, v0.361): `int` when `paramName` names a generic
+// parameter of `currentMethod` whose "type" constraints are all sound at the
+// erased template's i32 placeholder (defined in LlvmBackend_Exprs.cpp, which
+// documents the soundness argument); nullptr otherwise.
+sema::TypeRef* genericParamSoundAtI32ForPlaceholder(
+    sema::SemaContext& ctx, sema::MethodSymbol* currentMethod,
+    std::string_view paramName);
+
 // fix #7741 (stdlib §9.6, v0.353; spec §28.3.4 *Producers*, v0.353): is
 // argument `i` of a call whose callee is `callee` a `string`
 // argument at a PLAIN (borrow) parameter position of a BUILT-IN string member
@@ -32416,6 +32424,30 @@ private:
         if (!isBareTypeParamRef(t)) return false;
         auto it = substSemaFind(t);
         return it != genericSubstSemaTy_.end() && isStr(it->second);
+    }
+
+    // fix #10493 (§14.1 / §14.2 / §7.5 rule 2, stdlib §2.18, v0.361): the
+    // ERASED TEMPLATE's reading of a NULLABLE bare type parameter `T?` — the
+    // `int?` the template's `{i8, i32}` placeholder carrier stands for. The
+    // active monomorphization resolves such a receiver to its concrete type
+    // (`resolveTypeParamRef`); the template has NO substitution, yet it is
+    // LIVE for the one binding that crosses a module boundary (`int`, see the
+    // #6933 / #5035 comments), so its `e?.ToString(..)` must lower as the
+    // `T = int` specialization does. Only a parameter of the method being
+    // emitted whose bounds are sound at i32 qualifies
+    // (`genericParamSoundAtI32ForPlaceholder`); otherwise nullptr.
+    sema::TypeRef* templatePlaceholderNullableIntFor(
+        const sema::TypeRef* t) {
+        if (!emittingGenericTemplateBody_ || !genericSubstSemaTy_.empty())
+            return nullptr;
+        if (!t || !t->nullable || !isBareTypeParamRef(t)) return nullptr;
+        if (!templateGenericParamNames_.count(t->headName())) return nullptr;
+        sema::TypeRef* p = genericParamSoundAtI32ForPlaceholder(
+            ctx_, currentMethod_, t->headName());
+        if (!p) return nullptr;
+        sema::TypeRef* n = ctx_.makeTypeRef(*p);
+        n->nullable = true;
+        return n;
     }
 
     bool isBareTypeParamRef(const sema::TypeRef* t) const {

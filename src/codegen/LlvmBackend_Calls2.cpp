@@ -31958,6 +31958,14 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
             substRcvTy->nullable = true;
         }
     }
+    // fix #10493 (§14.1 / §7.5 rule 2, v0.361): the erased TEMPLATE has no
+    // substitution; it reads `e?.ToString(format)` over a `T?` whose bound is
+    // sound at the i32 placeholder as the `T = int` specialization does.
+    // Without it the `.` twin got the `{ i8, i32 }` carrier where its static
+    // type said `int` ("SExt only operates on integer") and a call-argument
+    // position hard-failed with #1386.
+    if (!substRcvTy && nm.member == "ToString")
+        substRcvTy = templatePlaceholderNullableIntFor(rcvTy);
     const sema::TypeRef* valueRcvTy = substRcvTy ? substRcvTy : rcvTy;
     // fix #8501 (§7.5, v0.357): a UNIT-returning built-in procedure reached
     // through `?.` -- `arr?.Add(5)`, `arr?.Sort()`, `arr?.Clear()`,
@@ -32773,6 +32781,12 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                     substRecvTy0->nullable = true;
                 }
             }
+            // fix #10493 (§14.1 / §7.5 rule 2, v0.361): the erased template's
+            // `e?.ToString()` over a `T?` sound at the i32 placeholder reads
+            // as the `T = int` specialization does (see
+            // `lowerNullCondBuiltinCall` for the argument-carrying shape).
+            if (!substRecvTy0 && isToString)
+                substRecvTy0 = templatePlaceholderNullableIntFor(recvTy0);
             if (substRecvTy0) recvTy0 = substRecvTy0;
             // fix #9523 (§8.1 / §8.3 / §7.5, v0.360): the `?.` spelling of
             // `Equals` / `GetHashCode` on a `this` receiver. `this` carries NO
