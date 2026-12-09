@@ -113,8 +113,18 @@ BEZEL_TEST(builtin_exception_module_path_5177,
 }
 
 // Sanity: a genuinely `System`-declared exception is unaffected by this fix.
+//
+// fix #8552 (§31.4, v0.361): `ArgumentException`'s declaration SHOWS
+// constructors — `(message: string)` and `(message: string, paramName:
+// string)` — so it carries exactly those and the PARAMETERLESS form is a
+// compile error (§31.4's own words: "which is why `new ArgumentException()`
+// is a compile error"). The row's construction is therefore the one-argument
+// form with an EMPTY message, which is the same observable value the
+// parameterless form carried: `ToString()` renders the qualified type name
+// and the message, and an empty message contributes nothing — so the
+// EXPECTED STDOUT is unchanged.
 BEZEL_TEST(builtin_exception_module_path_5177, argument_exception_stays_system) {
-    auto r = runAot(prog("", "new ArgumentException()"));
+    auto r = runAot(prog("", "new ArgumentException(\"\")"));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("System.ArgumentException\n"));
 }

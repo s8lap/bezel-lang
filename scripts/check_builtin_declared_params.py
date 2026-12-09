@@ -230,6 +230,8 @@ BLOCKS = [
     ("public class TimeoutException:", "TimeoutException", "TimeoutException"),
     ("public class ArgumentOutOfRangeException:", "ArgumentOutOfRangeException",
      "ArgumentOutOfRangeException"),
+    ("public class KeyNotFoundException:", "KeyNotFoundException",
+     "KeyNotFoundException"),
 ]
 
 
@@ -244,6 +246,8 @@ BLOCKS = [
 SPEC_BLOCKS = [
     ("public class Exception", "Exception", "Exception"),
     ("public class ArgumentException:", "ArgumentException", "ArgumentException"),
+    ("public class ContractViolationException:", "ContractViolationException",
+     "ContractViolationException"),
 ]
 
 # The RECORDs whose POSITIONAL parameters are their constructor's — spec
@@ -325,6 +329,12 @@ KIND_BITS = {
     # (exit 2), and the row is on a head this ratchet does not cover, so
     # the name is never compared against a declaration.
     "kBPTComparer": "IEqualityComparer<T>",
+    # fix #8552 (§31.4, §17.7, v0.361): the built-in exception constructors'
+    # SECOND parameter — `cause: Exception` (spec §31.4) and `inner:
+    # Exception` (stdlib §6.1).  The vocabulary named the scalar and
+    # interface kinds only, so this position carried NO type opinion and
+    # the §5.1 admission gate could not fire there.
+    "kBPTException": "Exception",
 }
 
 # ── the §-citations (fix #8021) ────────────────────────────────────────────
@@ -371,8 +381,10 @@ BLOCK_CITATIONS = {
     "Shared": ("stdlib", "2.16", "declares"),
     "TimeoutException": ("stdlib", "6.1", "declares"),
     "ArgumentOutOfRangeException": ("stdlib", "2.5", "declares"),
+    "KeyNotFoundException": ("stdlib", "4.8", "declares"),
     "Exception": ("spec", "31.4", "declares"),
     "ArgumentException": ("spec", "31.4", "declares"),
+    "ContractViolationException": ("spec", "31.4", "declares"),
     "ExceptionInfo": ("spec", "31.4", "declares"),
     # the heads the checker does NOT cover — their §-numbers are printed too
     "Boolean": ("stdlib", "9.4", "declares"),
@@ -495,23 +507,12 @@ NOT_TRANSCRIBED = _bind({
 # cannot silently lose its named-argument surface.
 #
 #   (head, argument count) -> why the form carries no row
+# fix #8552 (§31.4, v0.361): the table now carries the ONE-argument form
+# (`constructor(message: string)`) for every head of the §31.4 hierarchy, so
+# there is no form left that is deliberately not transcribed — the registry
+# answers it from the hierarchy no longer, and the DOCUMENT's own spelling
+# is checked against the table's row like every other form.
 CTOR_FORMS_NOT_TRANSCRIBED = _bind({
-    ("TimeoutException", 1):
-        "{exceptions} declares `constructor(message: string)` for every "
-        "standard exception type, and the registry answers that one form "
-        "from the exception hierarchy rather than from a row per name",
-    ("ArgumentOutOfRangeException", 1):
-        "{exceptions} declares `constructor(message: string)` for every "
-        "standard exception type, and the registry answers that one form "
-        "from the exception hierarchy rather than from a row per name",
-    ("Exception", 1):
-        "{exceptions} declares `constructor(message: string)` for every "
-        "standard exception type, and the registry answers that one form "
-        "from the exception hierarchy rather than from a row per name",
-    ("ArgumentException", 1):
-        "{exceptions} declares `constructor(message: string)` for every "
-        "standard exception type, and the registry answers that one form "
-        "from the exception hierarchy rather than from a row per name",
 })
 
 # The heads whose MEMBER surface the table carries NO row for at all (only
@@ -654,12 +655,6 @@ NO_OPINION = _bind({
     ("Shared", "", 0):
         "{sec} declares `owned value: T`, a TYPE PARAMETER, and the "
         "vocabulary names the concrete kinds only",
-    ("TimeoutException", "", 1):
-        "{sec} declares `inner: Exception`, a CLASS, and the "
-        "vocabulary names the scalar and interface kinds only",
-    ("Exception", "", 1):
-        "{sec} declares `cause: Exception`, a CLASS, and the vocabulary "
-        "names the scalar and interface kinds only",
     ("Array", "", 0):
         "{sec} declares `capacity: int`; the capacity form's own "
         "admission is owned by #6893's dedicated check, and the table "
@@ -895,6 +890,62 @@ KNOWN_UNCOVERED_HEADS = _bind({
               "`Int32`, so there is no `UInt64` block to compare a row "
               "against",
 })
+
+
+# fix #8552 (§31.4 "Constructor surface, for every type in the taxonomy",
+# §17.7, v0.361): the built-in exception types whose own DECLARATION SHOWS
+# NO CONSTRUCTOR.
+#
+# §31.4: "An exception type this specification or the standard library
+# declares whose declaration shows no constructor carries exactly
+# `Exception`'s three — `()`, `(message: string)`, and `(message: string,
+# cause: Exception)`." So the table's rows for these heads are transcribed
+# from that RULE — not from a block this checker parses: the §31.4 tree
+# carries no constructor declaration at all, and the standard library's own
+# sections (§2.15, §6.8, §6.9, §7.5) state these types in prose.
+#
+# So the checker COMPARES no row for these heads — which it says so, rather
+# than claiming (as the default reason would) that a block it does not parse
+# exists. The six heads whose declaration DOES show constructors — `Exception`
+# (spec §31.4), `ArgumentException` (spec §31.4),
+# `ContractViolationException` (spec §31.4), `ArgumentOutOfRangeException`
+# (stdlib §2.5), `KeyNotFoundException` (stdlib §4.8) and `TimeoutException`
+# (stdlib §6.1) — ARE covered, and their rows are compared against the
+# documents' own declarations.
+KNOWN_UNCOVERED_RULE_HEADS = (
+    "ArgumentNullException",
+    "ArithmeticException",
+    "ChannelClosedException",
+    "ChannelFullException",
+    "DirectoryNotFoundException",
+    "DisposedAccessException",
+    "DivideByZeroException",
+    "DomainFaultedException",
+    "EndOfStreamException",
+    "FileNotFoundException",
+    "FormatException",
+    "IOException",
+    "IndexOutOfRangeException",
+    "InvalidOperationException",
+    "MatchFailureException",
+    "NotImplementedException",
+    "NullReferenceException",
+    "OperationCanceledException",
+    "OverflowException",
+    "PathTooLongException",
+    "SerializationException",
+    "StackOverflowException",
+    "TypeInitializationException",
+)
+
+for _rule_head in KNOWN_UNCOVERED_RULE_HEADS:
+    KNOWN_UNCOVERED_HEADS.setdefault(
+        _rule_head,
+        "spec §31.4 gives this built-in exception type exactly `Exception`'s "
+        "three constructor forms, because its declaration shows no "
+        "constructor — so the table's rows for it are transcribed from that "
+        "RULE and not from a declaration block this checker parses; the "
+        "head's rows are NOT checked")
 
 
 def die(msg, code=2):

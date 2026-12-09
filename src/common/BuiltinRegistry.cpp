@@ -6,6 +6,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 // #1414 Stage 3 — the data-only builtin registry (see BuiltinRegistry.hpp).
 //
@@ -753,7 +755,7 @@ struct BuiltinParamRow {
     std::string_view sig;
 };
 
-constexpr std::array<BuiltinParamRow, 390> kBuiltinParams = {{
+constexpr std::array<BuiltinParamRow, 468> kBuiltinParams = {{
     // fix #7421 (stdlib §9.6, §5.1, §7.3, v0.345): the §9.6 `String` head's
     // DECLARED PARAMETER TYPES, transcribed from the standard library's own
     // listing.
@@ -1123,10 +1125,141 @@ constexpr std::array<BuiltinParamRow, 390> kBuiltinParams = {{
     {"Semaphore", "", 1, 1, 0x00, {"initialCount", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, ""},
     {"Semaphore", "", 2, 2, 0x00, {"initialCount", "maxCount", "", "", "", "", "", ""}, {kBPTInt, kBPTInt, 0, 0, 0, 0, 0, 0}, ""},
     {"Channel", "", 1, 1, 0x00, {"capacity", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, ""},
-    {"Exception", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, ""},
-    {"ArgumentException", "", 2, 2, 0x03, {"message", "paramName", "", "", "", "", "", ""}, {kBPTString, kBPTString, 0, 0, 0, 0, 0, 0}, ""},
-    {"ArgumentOutOfRangeException", "", 2, 2, 0x03, {"message", "paramName", "", "", "", "", "", ""}, {kBPTString, kBPTString, 0, 0, 0, 0, 0, 0}, ""},
-    {"TimeoutException", "", 2, 2, 0x03, {"message", "inner", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, ""},
+    // fix #8552 (§31.4 "Constructor surface, for every type in the taxonomy",
+    // §17.7 "Standard-library builtins have a closed constructor surface",
+    // v0.361): the built-in EXCEPTION types' constructor surface — the arity
+    // AND the argument types.
+    //
+    // §31.4, verbatim: "An exception type this specification or the standard
+    // library declares WHOSE DECLARATION SHOWS NO CONSTRUCTOR carries exactly
+    // `Exception`'s three — `()`, `(message: string)`, and `(message: string,
+    // cause: Exception)` — with the purity classification and the snapshot
+    // chaining stated above; a type whose declaration DOES show constructors
+    // carries exactly the ones it shows, under §17.7's closed-constructor-
+    // surface rule, which is why `new ArgumentException()` is a compile
+    // error."
+    //
+    // So the surface is PER TYPE, and these rows are that surface, one row
+    // per DECLARED FORM (§22.5's parameter names, §5.1's parameter types,
+    // §7.3's nullability):
+    //
+    //   * `Exception` (spec §31.4) and the twenty-three types whose
+    //     declaration shows no constructor — the §31.4 tree's own entries
+    //     (`ArgumentNullException`, `ArithmeticException`, `OverflowException`,
+    //     `DivideByZeroException`, `InvalidOperationException`,
+    //     `DisposedAccessException`, `NotImplementedException`,
+    //     `NullReferenceException`, `IndexOutOfRangeException`,
+    //     `MatchFailureException`, `OperationCanceledException`,
+    //     `TypeInitializationException`, `FormatException`,
+    //     `StackOverflowException`) and the standard library's own
+    //     (`SerializationException` §2.15, `DomainFaultedException` §6.8,
+    //     `ChannelClosedException` / `ChannelFullException` §6.9, and the
+    //     §7.5 IO family) — carry EXACTLY `Exception`'s three forms;
+    //
+    //   * `ArgumentException` (spec §31.4) and `ArgumentOutOfRangeException`
+    //     (stdlib §2.5) show `(message: string)` and `(message: string,
+    //     paramName: string)` — exactly those two, so the PARAMETERLESS form
+    //     is a compile error;
+    //
+    //   * `ContractViolationException` (spec §31.4) shows ONE constructor,
+    //     `(message: string)` — exactly that one;
+    //
+    //   * `KeyNotFoundException` (stdlib §4.8) shows `()` and `(message:
+    //     string)` — exactly those two;
+    //
+    //   * `TimeoutException` (stdlib §6.1) shows `()`, `(message: string)`
+    //     and `(message: string, inner: Exception)` — exactly those three.
+    //
+    // The `kinds` column is the §5.1 admission gate's own vocabulary: the
+    // `message` and `paramName` positions are `string`, and the SECOND
+    // position of the cause-chaining form is an `Exception`-DERIVED CLASS
+    // (`kBPTException`) — the bit fix #8552 added, because the vocabulary
+    // named the scalar and interface kinds only, so this position carried NO
+    // type opinion at all: `new Exception("a", "b")` was ADMITTED and
+    // `new Exception("a", 42)` reached CODEGEN and aborted the LLVM
+    // verifier.
+    {"Exception", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"Exception", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"Exception", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"ArgumentNullException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"ArgumentNullException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"ArgumentNullException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"ArithmeticException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"ArithmeticException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"ArithmeticException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"OverflowException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"OverflowException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"OverflowException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"DivideByZeroException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"DivideByZeroException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"DivideByZeroException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"InvalidOperationException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"InvalidOperationException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"InvalidOperationException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"DisposedAccessException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"DisposedAccessException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"DisposedAccessException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"NotImplementedException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"NotImplementedException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"NotImplementedException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"NullReferenceException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"NullReferenceException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"NullReferenceException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"IndexOutOfRangeException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"IndexOutOfRangeException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"IndexOutOfRangeException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"MatchFailureException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"MatchFailureException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"MatchFailureException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"OperationCanceledException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"OperationCanceledException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"OperationCanceledException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"TypeInitializationException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"TypeInitializationException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"TypeInitializationException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"FormatException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"FormatException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"FormatException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"StackOverflowException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"StackOverflowException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"StackOverflowException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"SerializationException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"SerializationException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"SerializationException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"DomainFaultedException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"DomainFaultedException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"DomainFaultedException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"ChannelClosedException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"ChannelClosedException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"ChannelClosedException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"ChannelFullException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"ChannelFullException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"ChannelFullException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"IOException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"IOException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"IOException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"FileNotFoundException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"FileNotFoundException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"FileNotFoundException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"DirectoryNotFoundException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"DirectoryNotFoundException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"DirectoryNotFoundException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"EndOfStreamException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"EndOfStreamException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"EndOfStreamException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"PathTooLongException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"PathTooLongException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"PathTooLongException", "", 2, 2, 0x03, {"message", "cause", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, cause: Exception)"},
+    {"ArgumentException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"ArgumentException", "", 2, 2, 0x03, {"message", "paramName", "", "", "", "", "", ""}, {kBPTString, kBPTString, 0, 0, 0, 0, 0, 0}, "constructor(message: string, paramName: string)"},
+    {"ArgumentOutOfRangeException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"ArgumentOutOfRangeException", "", 2, 2, 0x03, {"message", "paramName", "", "", "", "", "", ""}, {kBPTString, kBPTString, 0, 0, 0, 0, 0, 0}, "constructor(message: string, paramName: string)"},
+    {"ContractViolationException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"KeyNotFoundException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"KeyNotFoundException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"TimeoutException", "", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "constructor()"},
+    {"TimeoutException", "", 1, 1, 0x01, {"message", "", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, "constructor(message: string)"},
+    {"TimeoutException", "", 2, 2, 0x03, {"message", "inner", "", "", "", "", "", ""}, {kBPTString, kBPTException, 0, 0, 0, 0, 0, 0}, "constructor(message: string, inner: Exception)"},
     {"FileStream", "", 2, 2, 0x03, {"path", "mode", "", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, ""},
     {"FileStream", "", 3, 2, 0x07, {"path", "mode", "access", "", "", "", "", ""}, {kBPTString, 0, 0, 0, 0, 0, 0, 0}, ""},
     {"JsonSerializer", "", 1, 1, 0x01, {"options", "", "", "", "", "", "", ""}, {kBPTJsonOptions, 0, 0, 0, 0, 0, 0, 0}, ""},
@@ -2993,10 +3126,12 @@ std::vector<BuiltinFormals> builtinCtorParamNameCandidates(
     std::vector<BuiltinFormals> out;
     collectRows(typeHead, /*member=*/"", argCount, out);
     // Spec §31.4: every standard exception type declares `constructor(message:
-    // string)`; the arity-2 forms disagree across the family and are the rows
-    // above. Answered from the hierarchy rather than one row per name so a new
-    // built-in exception cannot silently lose its named-argument surface.
-    if (argCount == 1 && isBuiltinExceptionName(typeHead)) {
+    // string)`. fix #8552 (§31.4, v0.361): the table now carries that form
+    // for every head of the §31.4 hierarchy, so the ROW answers it; the
+    // hierarchy answer stays for a head the table does not carry yet, so a
+    // new built-in exception cannot silently lose its named-argument
+    // surface.
+    if (argCount == 1 && out.empty() && isBuiltinExceptionName(typeHead)) {
         BuiltinFormals f;
         f.names.push_back("message");
         f.required = 1;
@@ -3004,6 +3139,68 @@ std::vector<BuiltinFormals> builtinCtorParamNameCandidates(
     }
     return out;
 }  // per §22.5 / §17.7 / §31.4 / stdlib §2.5 / §3.1 / §4 / §6 / §7.2
+
+// fix #8552 (§31.4 "Constructor surface, for every type in the taxonomy",
+// v0.361): does this built-in exception type's own declaration SHOW
+// constructors?
+//
+// §31.4, verbatim: "An exception type this specification or the standard
+// library declares whose declaration shows no constructor carries exactly
+// `Exception`'s three — `()`, `(message: string)`, and `(message: string,
+// cause: Exception)` — with the purity classification and the snapshot
+// chaining stated above; a type whose declaration does show constructors
+// carries exactly the ones it shows, under §17.7's closed-constructor-surface
+// rule, which is why `new ArgumentException()` is a compile error."
+//
+// The two arms of that sentence need the question answered, so it is
+// answered FROM THE ONE TABLE — never from a second list of names: a head
+// whose declared forms ARE `Exception`'s own three carries them because
+// §31.4 gives a type that shows no constructor exactly those; a head whose
+// forms DIFFER shows its OWN constructors, and carries exactly those
+// (`ArgumentException`, `ArgumentOutOfRangeException`,
+// `ContractViolationException`, `KeyNotFoundException`, `TimeoutException`).
+// So the answer cannot drift from the surface the table carries — the table
+// IS the surface.
+//
+// THE COMPARISON IS OF THE WHOLE FORM SET, not of form by form. §31.4's
+// question is whether the head's DECLARATION shows a constructor, and a
+// declaration that shows TWO of `Exception`'s three (`KeyNotFoundException`
+// — stdlib §4.8 declares `()` and `(message: string)`, and no cause form)
+// DOES show constructors: it carries exactly the two it shows, so its
+// two-argument form is a compile error and the diagnostic must say so. A
+// form-by-form comparison would call such a head "shows no constructor"
+// (every one of its forms matches an `Exception` form) and then name the
+// wrong arm of §31.4 in the diagnostic.
+bool builtinExceptionShowsOwnConstructors(std::string_view head) {
+    if (head == "Exception") return true;
+    if (!isBuiltinExceptionName(head)) return false;
+    // The head's own declared forms, as a comparable string per form.
+    auto formKey = [](const BuiltinParamRow& r) {
+        std::string k = std::to_string(r.total) + "/" +
+                        std::to_string(r.required) + "/";
+        for (std::size_t i = 0; i < r.total; ++i) {
+            k += std::string(r.names[i]);
+            k += ":";
+            k += std::to_string(r.kinds[i]);
+            k += ",";
+        }
+        return k;
+    };
+    std::vector<std::string> mine;
+    for (const auto& r : kBuiltinParams) {
+        if (r.head != head || !r.member.empty()) continue;
+        mine.push_back(formKey(r));
+    }
+    std::vector<std::string> base;
+    for (const auto& b : kBuiltinParams) {
+        if (b.head != "Exception" || !b.member.empty()) continue;
+        base.push_back(formKey(b));
+    }
+    // The two sets must be EQUAL for the head to carry `Exception`'s three.
+    std::sort(mine.begin(), mine.end());
+    std::sort(base.begin(), base.end());
+    return mine != base;
+}  // per §31.4 (v0.361) / §17.7
 
 // fix #6782 (spec §7 "parameter pass" and §7.3 "Assigning `null` to a
 // non-nullable target", v0.340): the built-in members and constructors whose

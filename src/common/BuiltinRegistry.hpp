@@ -679,6 +679,23 @@ std::string_view builtinExceptionParentOf(std::string_view name);
 // and so is not caught by a `declaration`-gated class/interface test (§19.5).
 bool isBuiltinExceptionName(std::string_view name);
 
+// fix #8552 (§31.4 "Constructor surface, for every type in the taxonomy",
+// §17.7, v0.361): does this built-in exception type's own declaration SHOW
+// constructors? §31.4's constructor-surface rule has two arms — a type whose
+// declaration shows no constructor carries exactly `Exception`'s three
+// (`()`, `(message: string)`, `(message: string, cause: Exception)`), and a
+// type whose declaration shows constructors carries exactly the ones it shows
+// (which is why `new ArgumentException()` is a compile error) — so the
+// diagnostic that refuses a non-declared argument list has to say WHICH arm
+// the type falls under.
+//
+// Answered from the ONE built-in parameter table (`kBuiltinParams`), never
+// from a second list of names: the table IS the declared surface, so the
+// answer cannot drift from it. A head whose declared forms are `Exception`'s
+// own three carries them because §31.4 gives it exactly those; a head whose
+// forms differ shows its own constructors.
+bool builtinExceptionShowsOwnConstructors(std::string_view head);
+
 // §31.4 (v0.360, #8414) / stdlib §1 *The failure marker* and §2.17: true when
 // the built-in exception class `name` implements the failure marker
 // `IFailure` — it is one of the library classes the stdlib DECLARES with
@@ -906,6 +923,20 @@ enum BuiltinParamType : std::uint32_t {
     // `std::uint32_t` and the `kinds` column is a `std::uint32_t` too, so
     // the vocabulary has room for 32.
     kBPTSpanByte        = 1u << 23,  // `Span<byte>`
+    // fix #8552 (§31.4, §17.7, v0.361): an `Exception`-DERIVED CLASS — the
+    // declared type of the built-in exception constructors' SECOND
+    // parameter: `cause: Exception` (spec §31.4's base `Exception` and every
+    // type whose declaration shows no constructor) and `inner: Exception`
+    // (stdlib §6.1's `TimeoutException`).
+    //
+    // The vocabulary named the SCALAR and INTERFACE kinds only, so this
+    // position carried NO type opinion and the §5.1 admission gate could not
+    // fire there: `new Exception("a", "b")` — a `string` where an `Exception`
+    // is declared — was ADMITTED, and `new Exception("a", 42)` reached
+    // CODEGEN, which read the `cause` slot as an exception object from an
+    // `int` slot and aborted the LLVM verifier ("Load operand must be a
+    // pointer"). A class-typed position needs a class-typed bit.
+    kBPTException       = 1u << 24,  // `Exception` (or a class deriving from it)
 };
 
 // ONE declared form of a built-in member or constructor, read out of the ONE

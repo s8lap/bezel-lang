@@ -64,7 +64,7 @@ BEZEL_TEST(codegen_catch_588, two_stmt_body_arms_second_matches_spec_31_2_2) {
     BEZEL_EXPECT_EQ(run(
         "module M; class C public static method Main(): int "
         "  try "
-        "    throw new ArgumentException(); "
+        "    throw new ArgumentException(\"boom\"); "
         "  catch "
         "    OverflowException => return 1;, "
         "    Exception => return 2; "
@@ -166,7 +166,7 @@ BEZEL_TEST(codegen_catch_588, unmatched_exception_propagates_spec_31_2) {
         "module M; class C public static method Main(): int "
         "  try "
         "    try "
-        "      throw new ArgumentException(); "
+        "      throw new ArgumentException(\"boom\"); "
         "    catch "
         "      OverflowException => return 1; "
         "    end; "

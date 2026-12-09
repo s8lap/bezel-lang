@@ -2175,50 +2175,85 @@ void ExprTC::checkBuiltinClosedConstructorSurface(const ast::NewExpr& ne) {
         }
     }
 
-    // fix #3261 (§17.7 / §31.4, v0.357): the built-in exception types'
-    // CONSTRUCTOR SURFACE is closed — §17.7: "the constructor surface is
-    // exactly what that document declares — `new T(...)` resolves only against
-    // a declared constructor, never against a compiler-supplied fallback."
-    // §31.4 declares, for every built-in exception type, only the ONE- and
-    // TWO-argument forms — `(message: string)` and either `(message: string,
-    // cause: Exception)` (the form of a type that declares no constructor of
-    // its own) or `(message: string, paramName: string)`
-    // (`ArgumentException`, `ArgumentOutOfRangeException`), with
-    // `TimeoutException` spelling the second `inner: Exception` — and
-    // `Exception` itself adds the parameterless form. NO built-in exception
-    // type declares a constructor of THREE or more parameters.
+    // fix #8552 (§31.4 "Constructor surface, for every type in the taxonomy",
+    // §17.7 "Standard-library builtins have a closed constructor surface",
+    // v0.361): the built-in exception types' CONSTRUCTOR SURFACE is closed —
+    // and it is closed PER TYPE, because §31.4's rule has two arms.
     //
-    // WHY THIS LANE FIXES IT (and it is this lane's, not a drive-by). §31.4
-    // says of the member this lane implements: "No constructor populates or
-    // accepts `SupersededChain`". Before #3261 the surface was UNCHECKED, so
-    // `new Exception("m", cause, cause.SupersededChain)` — the very spelling
-    // that clause forbids — was ADMITTED, and so was every other
-    // three-argument built-in exception construction. The rule corpus case
-    // `s31_4_0007` ("no Exception constructor accepts a SupersededChain
-    // argument", banked `pass`) was rejected on the base only because
-    // `cause.SupersededChain` was ITSELF an error ("no member
-    // `SupersededChain`"); #3261 makes that member exist, and without this
-    // arm the case COMPILES — a §31.4 violation and a corpus REGRESSION.
+    // §31.4, verbatim: "An exception type this specification or the standard
+    // library declares whose declaration shows no constructor carries exactly
+    // `Exception`'s three — `()`, `(message: string)`, and `(message: string,
+    // cause: Exception)` — with the purity classification and the snapshot
+    // chaining stated above; a type whose declaration does show constructors
+    // carries exactly the ones it shows, under §17.7's closed-constructor-
+    // surface rule, which is why `new ArgumentException()` is a compile
+    // error."
     //
-    // The arm rejects three or more arguments only. The one- and
-    // two-argument forms are untouched: the parameterless form is declared for
-    // `Exception` itself, and whether every derived built-in declares it is a
-    // separate question this lane does not answer.
-    if (common::isBuiltinExceptionName(n) && ne.args.size() >= 3) {
-        ctx_.diagnostics().report(
-            Severity::Error, ne.span.begin,
-            "`new " + n + "(...)` with " + std::to_string(ne.args.size()) +
-            " arguments matches no constructor the standard library declares "
-            "for `" + n + "`: no built-in exception type declares a "
-            "constructor of three or more parameters \xE2\x80\x94 \xC2\xA7"
-            "31.4 declares only the one- and two-argument forms "
-            "(`(message: string)` and either `(message: string, cause: "
-            "Exception)` or `(message: string, paramName: string)`), and "
-            "`Exception` itself adds the parameterless one (\xC2\xA7""17.7 "
-            "closed constructor surface)");
-        // fix #3425: the arity is already wrong, so binding names against a
-        // declared list would only cascade. One diagnostic per `new`.
-        return;
+    // So the surface of a built-in exception type is the ONE parameter
+    // table's rows for the head (`common::builtinParamForms`), and this arm
+    // asks the §17.7 question of the ARGUMENT LIST: does it match one of the
+    // DECLARED forms? The parameterless form is admitted for the types that
+    // carry `Exception`'s three and refused for the ones whose declaration
+    // shows constructors (`ArgumentException`, `ArgumentOutOfRangeException`,
+    // `ContractViolationException` — which is §31.4's own worked example,
+    // "which is why `new ArgumentException()` is a compile error"); the
+    // two-argument form is admitted for every type but the two whose
+    // declaration shows fewer forms (`KeyNotFoundException` shows `()` and
+    // `(message: string)`, `ContractViolationException` shows one).
+    //
+    // WHAT THIS ARM REPLACES. fix #3261 (v0.357) added the three-or-more
+    // arm — the MINIMUM that restored the rule-corpus case `s31_4_0007`
+    // ("no Exception constructor accepts a SupersededChain argument"), which
+    // the base rejected only because `cause.SupersededChain` was ITSELF an
+    // error. That arm refused three or more arguments and NOTHING else: the
+    // parameterless form and the argument TYPES were unchecked, so
+    // `new ArgumentException()` compiled and `new Exception("a", "b")` — a
+    // `string` where an `Exception` is declared — compiled too.
+    //
+    // MEASURED on the base (r30-c1 @ 8fa9c705b): `new ArgumentException()`
+    // compiled; `new Exception("a", "b")` compiled; `new Exception("a", 42)`
+    // compiled and then reached CODEGEN, which read the `cause` slot as an
+    // exception object from an `int` slot and aborted the LLVM verifier
+    // ("Load operand must be a pointer") — a miscompile, not a diagnostic.
+    if (common::isBuiltinExceptionName(n)) {
+        const auto forms = common::builtinParamForms(
+            n, /*member=*/"", common::kBuiltinAnyArity);
+        const std::size_t argc = ne.args.size();
+        bool admitted = false;
+        for (const auto& f : forms) {
+            if (argc >= f.required && argc <= f.total) {
+                admitted = true;
+                break;
+            }
+        }
+        if (!admitted) {
+            std::string declared;
+            for (const auto& f : forms) {
+                if (!declared.empty()) declared += ", ";
+                declared += f.sig.empty() ? (n + "(...)") : std::string(f.sig);
+            }
+            // §31.4's two arms, named: the reader learns WHY this type has
+            // the surface it has, not merely that the argument list misses.
+            const bool showsOwn =
+                common::builtinExceptionShowsOwnConstructors(n);
+            ctx_.diagnostics().report(
+                Severity::Error, ne.span.begin,
+                "`new " + n + "(...)` with " + std::to_string(argc) +
+                (argc == 1 ? " argument" : " arguments") +
+                " matches no constructor \xC2\xA7""31.4 declares for `" + n +
+                "`: " +
+                (showsOwn
+                     ? "its declaration shows constructors, so it carries "
+                       "exactly the ones it shows"
+                     : "its declaration shows no constructor, so it carries "
+                       "exactly `Exception`'s three") +
+                " \xE2\x80\x94 declared: " + declared +
+                " (\xC2\xA7""31.4, v0.361; \xC2\xA7""17.7 closed constructor "
+                "surface)");
+            // fix #3425: the arity is already wrong, so binding names against a
+            // declared list would only cascade. One diagnostic per `new`.
+            return;
+        }
     }
 
     // fix #7502 (spec §22.5 "Every parameter that declares no default must be
@@ -2925,6 +2960,12 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
         // nullability half of the position either way.
         std::vector<PrimitiveType> primTargets;
         const char* namedTarget = nullptr;
+        // fix #8552 (§31.4, §17.7, v0.361): the `cause` / `inner` position of
+        // a built-in exception constructor is declared as an `Exception`-
+        // DERIVED CLASS — §31.4's `cause: Exception` and stdlib §6.1's
+        // `inner: Exception`. It has no PRIMITIVE target, so it is carried
+        // beside the two other target shapes.
+        bool exceptionTarget = false;
         for (std::uint32_t bit = 1; bit; bit <<= 1) {
             if (!(kind & bit)) continue;
             switch (bit) {
@@ -2946,10 +2987,12 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
                 // fix #8005 (stdlib §2.15): the JSON agents' `options`
                 // parameter — a NAMED (record) type, so it has no primitive.
                 case common::kBPTJsonOptions: namedTarget = "JsonOptions"; break;
+                case common::kBPTException: exceptionTarget = true; break;
                 default: break;
             }
         }
-        if (primTargets.empty() && namedTarget == nullptr) continue;
+        if (primTargets.empty() && namedTarget == nullptr && !exceptionTarget)
+            continue;
         // The declared type the ARGUMENT reaches: the IDENTITY match first
         // (stdlib §9.6 declares `Contains(value: char)` beside
         // `Contains(value: string)`), then the first declared type — the
@@ -2984,6 +3027,33 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
         // The narrowed read's payload must be extracted by codegen, as at the
         // gate's own positions (fix #7621 / #7692, §22.6).
         publishNarrowedBuiltinArg(arg.value.get());
+        // fix #8552 (§31.4, §17.7, v0.361): the DECLARED TYPE of the
+        // `cause` / `inner` position is `Exception` — a CLASS, or a class
+        // deriving from it. §5.1's reference conversions admit "a class to a
+        // base class, transitively, up to `Object`", so the admitted set is
+        // `Exception` itself, every built-in exception type, and every user
+        // class deriving from one — `isExceptionDerivedClass` is §31.1's own
+        // predicate for "an `Exception`-derived class" (the one the `throw`
+        // operand rule reads), so the two cannot drift.
+        //
+        // Before this the position carried NO type opinion at all (the
+        // vocabulary named the scalar and interface kinds only), so
+        // `new Exception("a", "b")` — a `string` where an `Exception` is
+        // declared — was ADMITTED, and `new Exception("a", 42)` reached
+        // CODEGEN, which read the `cause` slot as an exception object from
+        // an `int` slot and aborted the LLVM verifier.
+        if (exceptionTarget) {
+            if (isExceptionDerivedClass(argTy)) continue;  // admitted
+            ctx_.diagnostics().report(
+                Severity::Error, arg.value->span.begin,
+                "the `" + std::string(pname) + "` argument of the `" + head +
+                    "` constructor has a type that is not implicitly "
+                    "convertible to the target type (\xC2\xA7""5.1): the "
+                    "declared type is `Exception` (or a class deriving from "
+                    "it), and the argument's type is `" +
+                    spellTypeRefWithArgs(argTy) + "`");
+            continue;
+        }
         if (target == PrimitiveType::None) {
             // fix #8015 (spec §5.1, stdlib §2.15, v0.350): the argument
             // reaches a NAMED declared type when its own type IS THE SAME

@@ -53,7 +53,7 @@ BEZEL_TEST(contract_clause_throw_location_3998,
         "module M;\n"
         "class C\n"
         "  public method M(x: int, b: bool?)\n"
-        "    requires(x > 0 or (b ?? throw new ArgumentException()))\n"
+        "    requires(x > 0 or (b ?? throw new ArgumentException(\"boom\")))\n"
         "    => 0;\n"
         "end C;\n");
     // The correct-verdict half: this program IS rejected (accept/reject was
@@ -84,7 +84,7 @@ BEZEL_TEST(contract_clause_throw_location_3998,
         "module M;\n"
         "class C\n"
         "  public method M(x: int): int\n"
-        "    ensures((if x < 0 then (throw new ArgumentException()) else x > 0))\n"
+        "    ensures((if x < 0 then (throw new ArgumentException(\"boom\")) else x > 0))\n"
         "    => x;\n"
         "end C;\n");
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
@@ -106,7 +106,7 @@ BEZEL_TEST(contract_clause_throw_location_3998,
         "class C\n"
         "  public static method Main(): int\n"
         "    var b: bool? := true;\n"
-        "    var v: bool := b ?? throw new ArgumentException();\n"
+        "    var v: bool := b ?? throw new ArgumentException(\"boom\");\n"
         "    return (if v then 1 else 0);\n"
         "  end Main;\n"
         "end C;\n");

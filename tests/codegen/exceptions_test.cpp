@@ -247,7 +247,7 @@ BEZEL_TEST(codegen_cg20, builtin_exception_catch_base) {
     BEZEL_EXPECT_EQ(run(
         "module M; class C public static method Main(): int "
         "  var r := 0; "
-        "  try throw new ArgumentException(); "
+        "  try throw new ArgumentException(\"boom\"); "
         "  catch var e: Exception => r := 7; end; "
         "  return r; "
         "end Main; end C;"), 7);
@@ -271,7 +271,7 @@ BEZEL_TEST(codegen_cg20, builtin_exception_no_match_falls_through) {
         "module M; class C public static method Main(): int "
         "  var r := 0; "
         "  try "
-        "    try throw new ArgumentException(); "
+        "    try throw new ArgumentException(\"boom\"); "
         "    catch var e: DivideByZeroException => r := 99; end; "
         "  catch var e: Exception => r := 3; end; "
         "  return r; "

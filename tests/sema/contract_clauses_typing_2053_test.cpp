@@ -106,7 +106,7 @@ BEZEL_TEST(contract_clauses_typing_2053,
 // to spell it as a "statement sneaking into clause position", but Appendix
 // A's `"do" Statement* "end"` expression alternative (grammar `ArmBody`) is
 // "valid only in a CaseStmt or in a catch arm" — it is NOT a general
-// parenthesized-expression atom, so `(do throw new ArgumentException();
+// parenthesized-expression atom, so `(do throw new ArgumentException("boom");
 // end))` never parsed at all; this row was reaching sema on parseSemaAll's
 // ungated, error-recovery-truncated AST. VERIFIED against the real
 // `bezelc -c` (see also the `do`-block grammar note at ArmBody).
@@ -125,7 +125,7 @@ BEZEL_TEST(contract_clauses_typing_2053,
         "module M; "
         "class C "
         "  public method M(x: int, b: bool?) "
-        "    requires(x > 0 or (b ?? throw new ArgumentException())) "
+        "    requires(x > 0 or (b ?? throw new ArgumentException(\"boom\"))) "
         "    => 0; "
         "end C;");
     BEZEL_EXPECT_TRUE(hasMsg(r, "throw"));
@@ -138,7 +138,7 @@ BEZEL_TEST(contract_clauses_typing_2053,
         "module M; "
         "class C "
         "  public method M(x: int): int "
-        "    ensures((if x < 0 then (throw new ArgumentException()) else x > 0)) "
+        "    ensures((if x < 0 then (throw new ArgumentException(\"boom\")) else x > 0)) "
         "    => x; "
         "end C;");
     BEZEL_EXPECT_TRUE(hasMsg(r, "throw"));

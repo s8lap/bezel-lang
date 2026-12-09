@@ -113,7 +113,7 @@ BEZEL_TEST(contract_clauses_ensures_runtime_2053,
         "module M; class C "
         "  public method M(x: int): int "
         "    ensures (false) "
-        "    throw new ArgumentException(); "
+        "    throw new ArgumentException(\"boom\"); "
         "  end M; "
         "  public static method Main(): int "
         "    var c := new C(); var r: int := 0; "
