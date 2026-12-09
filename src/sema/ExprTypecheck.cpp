@@ -28521,7 +28521,7 @@ void ExprTC::visitPrimaryCtorDefaults(const ast::TypeDecl& td) {
         //
         // The gate is deliberately NARROW: it fires ONLY for the #5469 arm's
         // own trigger set (the shared predicate
-        // `sourceIsConcreteClassRecordIntoBareTypeParam`), so the arm it
+        // `sourceIsConcreteTypeIntoBareTypeParam`), so the arm it
         // unblocks is the arm that decides the verdict and owns the wording
         // — the SAME wording the local-variable site already emits for this
         // shape. Every other shape keeps the §14.1 deferral: #2926's
@@ -28534,7 +28534,7 @@ void ExprTC::visitPrimaryCtorDefaults(const ast::TypeDecl& td) {
         if (pf.type) {
             if (TypeRef* pty = ctx_.resolvedType(*pf.type)) {
                 TypeRef* dvTy = ctx_.exprType(*pf.defaultValue);
-                if (sourceIsConcreteClassRecordIntoBareTypeParam(dvTy, pty))
+                if (sourceIsConcreteTypeIntoBareTypeParam(dvTy, pty))
                     checkAssignable(
                         dvTy, pty, pf.defaultValue->span.begin,
                         std::string("default value of parameter `") +

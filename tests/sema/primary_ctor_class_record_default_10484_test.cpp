@@ -100,7 +100,7 @@ constexpr const char* kClassRecordArmWording =
 
 // The #5469 arm's rule clause — the §5.1 sentence that decides the shape.
 constexpr const char* kClassRecordRuleClause =
-    "§5.1 lists no conversion from a concrete class or record to a bare "
+    "§5.1 lists no conversion from a concrete type to a bare "
     "type parameter";
 
 // The §22.5 site's own `what` — the default value of a PARAMETER. A row
