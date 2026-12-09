@@ -7802,7 +7802,7 @@ static void materializeConstraintUpChain(
                         GenericParamConstraint c;
                         c.kind = ci.kind;
                         c.astBound = ci.typeArg.get();
-                        c.scopeClass = cur->parent;  // fix #8678: the writer
+                        c.scopeMethod = cur;  // fix #8678: the writer
                         dgp->constraints.push_back(c);
                     }
                 }
@@ -7866,7 +7866,7 @@ static void materializeConstraintUpChain(
                             GenericParamConstraint c;
                             c.kind = "type";
                             c.importedBound = bound;
-                            c.scopeClass = ms->parent;  // fix #8678
+                            c.scopeMethod = ms;  // fix #8678
                             dgp->constraints.push_back(c);
                         }
                     }
@@ -7900,7 +7900,7 @@ static void materializeConstraintUpChain(
                 GenericParamConstraint c;
                 c.kind = "type";
                 c.importedBound = bound;
-                c.scopeClass = cur->parent;  // fix #8678
+                c.scopeMethod = cur;  // fix #8678
                 dgp->constraints.push_back(c);
             }
         }

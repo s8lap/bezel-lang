@@ -1187,8 +1187,9 @@ void fillParamDefaults(std::vector<MetaParam>& out,
 // recommended spelling and means exactly the inherited set"), and
 // `materializeConstraintUpChain` (#5039 / #5075 / #5091) copies that clause
 // onto the override's own `GenericParamSymbol::constraints` verbatim, in the
-// scope of the WRITING class (`GenericParamConstraint::scopeClass`). A name in
-// the bound is that class's type parameter, whatever name another level of
+// scope of the WRITING method (`GenericParamConstraint::scopeMethod`) and its
+// class (`scopeMethod->parent`). A class-level name in the bound is that
+// class's type parameter, whatever name another level of
 // the chain gives the same position: `class G<K>` over `class G2<K, V>: G<V>`
 // over `class G3: G2<Num, Str2>` reads `where S: IBox<K>` written in `G` as
 // `IBox<Str2>` in `G3`'s scope, not `IBox<Num>`.
@@ -1248,6 +1249,30 @@ bool ownerScopeSubstFor(const sema::TypeSymbol* owner,
         }
     }
     return false;
+}
+
+// fix #8678 fix-forward 2 (§14.2, v0.361): a bare reference to the exporting
+// method's own type parameter `name`, the target of the positional method
+// type-parameter rename below. The same shape as the resolver's own
+// type-parameter TypeRef (and `ExprTC::typeParamTypeRef`): a Named ref with no
+// declaration, an astNode carrying the name, and the `Param` binding, so
+// `convertType` carries it as the bare name the importer resolves in the
+// exporting method's scope. `name` views the parameter symbol's own storage,
+// which outlives the compilation. The synthetic node is leaked on purpose, as
+// a compiler's synthetic AST node lives for the whole compilation.
+sema::TypeRef* methodTypeParamRef(sema::SemaContext& ctx,
+                                  std::string_view name) {
+    auto* qn = new ast::QualifiedName;
+    qn->parts.push_back(name);
+    auto* node = new ast::Type;
+    node->kind = ast::TypeKind::Named;
+    node->name.reset(qn);
+    sema::TypeRef* tr = ctx.makeTypeRef();
+    tr->kind = sema::TypeRef::Kind::Named;
+    tr->declaration = nullptr;
+    tr->astNode = node;
+    tr->typeParam = sema::TypeRef::TypeParamBinding::Param;
+    return tr;
 }
 
 // Convert a method's/type's generic parameters. Variance comes from the symbol;
@@ -1329,7 +1354,7 @@ std::vector<MetaGenericParam> convertGenericParams(
                     //
                     // fix #8678 (§14.2, v0.361): the materialized set is
                     // copied VERBATIM from the scope of the class that WRITES
-                    // the clause (`c.scopeClass`), so before it crosses the
+                    // the clause (`c.scopeMethod`), so before it crosses the
                     // artifact boundary the bound is re-expressed in the
                     // OWNING class's scope, one base clause at a time
                     // (`ownerScopeSubstFor`). Otherwise the exported bound
@@ -1337,19 +1362,61 @@ std::vector<MetaGenericParam> convertGenericParams(
                     // either cannot resolve it (a violating type argument is
                     // admitted) or binds it to a same-named parameter of a
                     // different level (a legal argument is rejected).
+                    //
+                    // fix #8678 fix-forward 2 (§14.2, v0.361): the bound is
+                    // written in the scope of the writing METHOD, so its own
+                    // type parameters are renamed too, positionally, to the
+                    // exporting method's (`gps`): §14.2 reads the inherited
+                    // set "under ... the overridden base's substitution, its
+                    // method type parameters renamed positionally". Without
+                    // the rename the exported bound kept the writer's method
+                    // parameter name (`T` of `Repo<K>.Max<T> where T:
+                    // IComparable<T>`), and the importer resolved that stray
+                    // `T` in the exporting class's scope, where `class
+                    // Mid<T>: Repo<T>` makes it the CLASS parameter: a legal
+                    // `d.Max("s")` read the bound as `IComparable<int>` and
+                    // was rejected. Both maps go into ONE substitution, so a
+                    // name is rewritten once: the writer's class and method
+                    // parameters never share a name (§14.1 *Type-parameter
+                    // names*), and a value of one map may be a key of the
+                    // other (`Mid<S>: G<S>` over `Y<S> where S: IBox<S>`
+                    // renamed to `Y<R>`).
                     sema::TypeRef* bound = nullptr;
                     if (c.astBound) bound = ctx.resolvedType(*c.astBound);
                     else if (c.importedBound) bound = c.importedBound;
-                    if (bound) {
+                    if (bound && c.scopeMethod) {
                         std::unordered_map<std::string_view, sema::TypeRef*>
                             toOwner;
-                        if (ownerScopeSubstFor(owner, c.scopeClass, ctx,
-                                               toOwner) &&
-                            !toOwner.empty())
+                        if (!ownerScopeSubstFor(owner, c.scopeMethod->parent,
+                                                ctx, toOwner))
+                            toOwner.clear();
+                        const auto& wgps = c.scopeMethod->genericParams;
+                        if (wgps.size() == gps.size()) {
+                            for (std::size_t k = 0; k < wgps.size(); ++k) {
+                                auto* wgp =
+                                    dynamic_cast<const sema::GenericParamSymbol*>(
+                                        wgps[k]);
+                                auto* ogp =
+                                    dynamic_cast<const sema::GenericParamSymbol*>(
+                                        gps[k]);
+                                if (!wgp || !ogp || wgp->name.empty() ||
+                                    ogp->name.empty())
+                                    continue;
+                                // A method parameter shadows a same-named
+                                // class one (§2.7), so its entry replaces a
+                                // class entry; an unrenamed one maps to itself.
+                                if (wgp->name == ogp->name)
+                                    toOwner.erase(wgp->name);
+                                else
+                                    toOwner[wgp->name] =
+                                        methodTypeParamRef(ctx, ogp->name);
+                            }
+                        }
+                        if (!toOwner.empty())
                             bound = sema::substituteGenericArgs(
                                 bound, sema::SubstArgs{ctx, toOwner});
-                        mg.constraintTypes.push_back(convertType(bound));
                     }
+                    if (bound) mg.constraintTypes.push_back(convertType(bound));
                 } else {
                     mg.specialConstraints.emplace_back(c.kind);
                 }

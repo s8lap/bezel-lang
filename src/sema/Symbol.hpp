@@ -856,6 +856,7 @@ struct TypeAliasSymbol : Symbol {
 // read them off the wire and threw them away, because `GenericParamSymbol` had
 // nowhere to put them — so `ast::TypeDecl::genericConstraints` was the only
 // source, and it is null for every imported type.
+struct MethodSymbol;  // fix #8678: `GenericParamConstraint::scopeMethod`
 struct GenericParamConstraint {
     // The `ast::ConstraintItem` kinds — "class" / "value" / "notnull" / "new" /
     // "type" — plus the §14.2 derived-property spellings ("sendable",
@@ -874,13 +875,15 @@ struct GenericParamConstraint {
     const ast::Type* astBound = nullptr;
     TypeRef* importedBound = nullptr;
     // fix #8678 (§14.2, v0.361): for a constraint MATERIALIZED from an
-    // overridden declaration (`materializeConstraintUpChain`), the class whose
-    // type-parameter scope the bound is written in: the class of the level
-    // that WRITES the clause. The copy is verbatim, so a name inside the bound
-    // means that class's parameter, whichever name the overriding class (or a
-    // class between them) gives the same position. Null for a clause written on
-    // the symbol's own declaration (already in the owner's scope).
-    const TypeSymbol* scopeClass = nullptr;
+    // overridden declaration (`materializeConstraintUpChain`), the method
+    // declaration that WRITES the clause. The copy is verbatim, so the bound
+    // is written in THAT method's scope: a name inside it is that method's own
+    // type parameter or a type parameter of its class (`scopeMethod->parent`),
+    // whatever names the overriding method, its class, or a class between them
+    // give the same positions (§14.2: the two declarations' method type
+    // parameters correspond by position). Null for a clause written on the
+    // symbol's own declaration (already in the owner's scope).
+    const MethodSymbol* scopeMethod = nullptr;
 };
 
 // A.3 GenericParam (`Variance? Identifier`). Lives in the parent type or

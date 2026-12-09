@@ -348,3 +348,154 @@ BEZEL_TEST(xmod_override_omitted_where_generic_chain_8678,
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("5\n"));
 }
+
+// ===========================================================================
+// THE WRITER'S METHOD TYPE PARAMETERS (fix-forward 2 of #8678; review
+// rev-m46-ff1).
+//
+// The exported inherited bound is written in the scope of the METHOD that
+// writes the clause: a name in it is that method's own type parameter or a
+// parameter of its class. §14.2 reads the inherited set "under the ...
+// overridden base's substitution, its method type parameters renamed
+// positionally", so the exporter renames the writer's method type parameters
+// to the exporting override's own, in the same substitution as the class
+// parameters. Without the rename the bound kept the writer's name, and the
+// importer resolved it in the exporting class's scope — where a CLASS
+// parameter of the same name (extremely common: `T`) took it. The reference
+// verdict is the ONE-MODULE twin of the same declarations.
+// ===========================================================================
+
+namespace {
+
+// Shape F-bound: `Repo<K>.Max<T> where T: IComparable<T>`; `Mid<T>: Repo<T>`
+// omits the clause and renames its method parameter to `W`, so `Mid`'s CLASS
+// parameter is the writer's METHOD parameter's name. The inherited bound of
+// `Mid.Max<W>` is `IComparable<W>`, NOT `IComparable<T>` (= `Mid`'s `T`).
+const char* kLibFBound =
+    "module Dep; "
+    "public class QI: IComparable<int> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public method CompareTo(other: int): int => 0; "
+    "end QI; "
+    "public class Repo<K> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public virtual method Max<T>(a: T): int where T: IComparable<T> => 1; "
+    "end Repo; "
+    "public class Mid<T>: Repo<T> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public override method Max<W>(a: W): int => 2; "
+    "end Mid; ";
+
+std::string appCallingFBound(const std::string& arg) {
+    return "module App; import Dep; "
+           "class D: Mid<int> "
+           "  public constructor() "
+           "  end constructor; "
+           "  public override method Max<V>(a: V): int => 5; "
+           "end D; "
+           "class P "
+           "  public static method Main(): int "
+           "    var d := new D(); "
+           "    Console.WriteLine(d.Max(" + arg + ")); "
+           "    return 0; "
+           "  end Main; "
+           "end P; ";
+}
+
+// Shape self-bound: `G<X>.Y<S> where S: IBox<S>`; `G2<S>: G<S>` renames its
+// method parameter to `R`; the importer's `D: G2<Num>` renames it to `T`. The
+// inherited bound is `IBox<R>` at `G2` (the argument's own box), NOT
+// `IBox<S>` read as `G2`'s class `S` (= `Num`).
+const char* kLibSelfBound =
+    "module Dep; "
+    "public interface IBox<T> "
+    "  static method Make(): owned T; "
+    "end IBox; "
+    "public class Num: IBox<Num> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public static method Make(): owned Num => new Num(); "
+    "end Num; "
+    "public class Str2: IBox<Str2> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public static method Make(): owned Str2 => new Str2(); "
+    "end Str2; "
+    "public class Fo: IBox<Num> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public static method Make(): owned Num => new Num(); "
+    "end Fo; "
+    "public class G<X> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public virtual method Y<S>(a: S): int where S: IBox<S> => 1; "
+    "end G; "
+    "public class G2<S>: G<S> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public override method Y<R>(a: R): int => 2; "
+    "end G2; ";
+
+std::string appCallingSelfBound(const std::string& arg) {
+    return "module App; import Dep; "
+           "class D: G2<Num> "
+           "  public constructor() "
+           "  end constructor; "
+           "  public override method Y<T>(a: T): int => 5; "
+           "end D; "
+           "class P "
+           "  public static method Main(): int "
+           "    var d := new D(); "
+           "    Console.WriteLine(d.Y(" + arg + ")); "
+           "    return 0; "
+           "  end Main; "
+           "end P; ";
+}
+
+}  // namespace
+
+// The legal call: `string` implements `IComparable<string>`. Pre-fix-forward
+// (96c458479) REJECTED: "type argument `string` does not satisfy the
+// constraint `where V: IComparable`" (the bound read `IComparable<int>`).
+BEZEL_TEST(xmod_override_omitted_where_generic_chain_8678,
+           method_param_renamed_over_same_named_class_param_legal_admitted) {
+    JitResult r = compileAndRun8678(kLibFBound, appCallingFBound("\"s\""));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("5\n"));
+}
+
+// The violating call: `QI` implements `IComparable<int>`, not the inherited
+// `IComparable<QI>`. Pre-fix-forward ADMITTED (the misread bound
+// `IComparable<int>` is exactly what `QI` implements); the one-module twin
+// REJECTS it.
+BEZEL_TEST(xmod_override_omitted_where_generic_chain_8678,
+           method_param_renamed_over_same_named_class_param_violating_rejected) {
+    JitResult r = compileAndRun8678(kLibFBound, appCallingFBound("new QI()"));
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(hasSection142ConstraintDiagnostic(r, "QI"));
+}
+
+// The self-bound legal call: `Str2` implements `IBox<Str2>`. Pre-fix-forward
+// REJECTED (the bound read `IBox<Num>`).
+BEZEL_TEST(xmod_override_omitted_where_generic_chain_8678,
+           self_bound_method_param_over_same_named_class_param_legal_admitted) {
+    JitResult r = compileAndRun8678(kLibSelfBound,
+                                    appCallingSelfBound("new Str2()"));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("5\n"));
+}
+
+// The self-bound violating call: `Fo` implements `IBox<Num>`, not
+// `IBox<Fo>`. Pre-fix-forward ADMITTED (silent acceptance; the one-module
+// twin REJECTS it).
+BEZEL_TEST(xmod_override_omitted_where_generic_chain_8678,
+           self_bound_method_param_over_same_named_class_param_violating_rejected) {
+    JitResult r = compileAndRun8678(kLibSelfBound,
+                                    appCallingSelfBound("new Fo()"));
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(hasSection142ConstraintDiagnostic(r, "Fo"));
+}
