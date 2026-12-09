@@ -28420,6 +28420,59 @@ void ExprTC::visitPrimaryCtorDefaults(const ast::TypeDecl& td) {
                         pf.defaultValue.get());
             }
         }
+        // fix #10484 (§5.1, §3.6 rule 2, §14.2, §22.5, §22.10, v0.361): the
+        // #5469 FORWARD direction — a CONCRETE class/record SOURCE at a
+        // BARE type-parameter TARGET — the arm the class field initializer,
+        // the auto-property initializer and the optional-parameter default
+        // (§22.5) already run, at the §22.10 position.
+        //
+        // THE RULE. §22.5 "Permitted default-value expressions" requires the
+        // default-value expression to be "type-compatible with the
+        // parameter's declared type", and §5.1's conversion rule is what
+        // decides that compatibility. §5.1's implicit-conversion list is
+        // CLOSED and its reference-conversion list names a type parameter
+        // only as the SOURCE of a conversion ("a type parameter to an
+        // interface or class its constraints guarantee conformance to",
+        // §14.2); no row converts a concrete class or record to a bare type
+        // parameter. A constraint ADMITS substitutions (§14.2) and creates
+        // NO conversion, and §3.6 rule 2 type-checks a generic body under
+        // the WEAKEST assumption its constraints establish — so the default
+        // must be assignable to EVERY admitted substitution, and a record is
+        // not one of them under `notnull` (an `int` is admitted too), nor
+        // under `value` (an `int` is admitted too), nor under `class` (no
+        // record is a class), nor under an interface or a class bound (a
+        // conforming class is admitted too).
+        //
+        // The deferral has NO mechanism for this direction: the body is NOT
+        // re-checked at the instantiation. MEASURED on r30-c1 (dd0381abb),
+        // `class Box<T>(x: T, z: T := new Point(3, 4))` compiled clean, and at
+        // `Box<int>` the record was stored into an `int` slot — the program
+        // read the record's FIRST FIELD (3) out of the `int` (a silent type
+        // confusion).
+        //
+        // The gate is deliberately NARROW: it fires ONLY for the #5469 arm's
+        // own trigger set (the shared predicate
+        // `sourceIsConcreteClassRecordIntoBareTypeParam`), so the arm it
+        // unblocks is the arm that decides the verdict and owns the wording
+        // — the SAME wording the local-variable site already emits for this
+        // shape. Every other shape keeps the §14.1 deferral: #2926's
+        // measurement recorded a false reject at the field site when the
+        // deferral was dropped wholesale (`public V: U := Box.Noop;` reached
+        // checkAssignable's Function→non-Function arm), and the same
+        // deferral guards this site for the same reason. A source that is
+        // itself a type parameter (`z: T := x`) or a `default(T)` (§17.11)
+        // is NOT this arm's trigger set and stays deferred.
+        if (pf.type) {
+            if (TypeRef* pty = ctx_.resolvedType(*pf.type)) {
+                TypeRef* dvTy = ctx_.exprType(*pf.defaultValue);
+                if (sourceIsConcreteClassRecordIntoBareTypeParam(dvTy, pty))
+                    checkAssignable(
+                        dvTy, pty, pf.defaultValue->span.begin,
+                        std::string("default value of parameter `") +
+                            std::string(pf.name) + "`",
+                        pf.defaultValue.get());
+            }
+        }
     }
     currentScope_ = saveScope;
 }
