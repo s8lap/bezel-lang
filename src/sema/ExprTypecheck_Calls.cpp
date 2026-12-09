@@ -43619,11 +43619,43 @@ bool builtinHeadReachesObjectExtension(std::string_view head) {
     // view is the ordinary vtable dispatch (nothing of the #7822 freed /
     // foreign-memory hazard the dictionary / set / linked-list families
     // carry).
+    //
+    // fix #10513 (§26.5 rule 2, §2, §12, §8.1, stdlib §7.1/§7.2, v0.361): the
+    // built-in STREAM classes join them.
+    //
+    // stdlib §7.1 declares `public abstract class Stream` and stdlib §7.2
+    // `public class FileStream: Stream` — real CLASSES, so §2 ("every type
+    // derives from `Object`") and §12 ("if no base class is specified, the
+    // implicit base is `Object`") make `Object` a BASE TYPE of a `Stream` /
+    // `FileStream` receiver, and §26.5 rule 2 searches "extension blocks on
+    // `x`'s type, base types, or implemented interfaces". MEASURED on the
+    // base: an `extension Object` block's member over a `Stream` receiver was
+    // REFUSED — "`Xyz` on built-in type `Stream` produced no value, and no
+    // dispatch arm emitted any code for this call" (#1394) — while the very
+    // same block over an `Array<int>` / `Random` receiver dispatched.
+    //
+    // THE `Object` VIEW IS SOUND — a `Stream` / `FileStream` value is a heap
+    // object REFERENCE (codegen's `lowerTypeRef` answers `ptr` for both,
+    // stdlib §7.1 / §7.2), NOT a descriptor: the runtime stamps the concrete
+    // object's class slot with that class's descriptor (`bz_filestream_desc`
+    // for the `FileStream`), so the ordinary vtable dispatch IS the `Object`
+    // view — exactly the `Random` case's shape (§2.7), and nothing of the
+    // #7822 freed / foreign-memory hazard the dictionary / set / linked-list
+    // families carry. MEASURED: an `extension Object { method Describe():
+    // string => this.ToString(); }` over a `Stream` receiver prints
+    // "System.IO.FileStream" — the descriptor's own `ToString` thunk
+    // (`bz_filestream_obj_tostring`), read through the object pointer the
+    // extension's `this: Object` carries.
+    //
+    // The CONSOLE-STREAM classes (stdlib §7.4's `TextReader` / `TextWriter`)
+    // are deliberately NOT here: a value of either is the i32 standard-stream
+    // DESCRIPTOR, not a heap object reference, so their `this: Object` has
+    // nothing to carry (#9244's line, kept).
     return head == "StringBuilder" || head == "Array" ||
            head == "OwningArray" || head == "Stack" || head == "OwningStack" ||
            head == "Queue" || head == "OwningQueue" ||
            head == "DateTime" || head == "DateOnly" || head == "TimeOnly" ||
-           head == "Random";
+           head == "Random" || head == "Stream" || head == "FileStream";
 }
 
 // fix #7373 (§26.5 rule 1, §27.1, §27.7, v0.350; stdlib §9.6): the NAMED

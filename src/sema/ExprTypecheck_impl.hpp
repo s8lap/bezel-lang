@@ -320,6 +320,15 @@ std::string otherValueTypePatternMessage(std::string_view patName);
 // out: ExprTypecheck_Calls.cpp.
 bool builtinHeadReachesObjectExtension(std::string_view head);
 
+// fix #10513 (§26.5 rule 1, §26.5 rule 2, stdlib §7.1/§7.2, v0.361): the
+// §26.5 rule-1 test for a built-in STREAM-class receiver — does the
+// receiver's OWN stdlib-declared surface (stdlib §7.1's `Stream`, stdlib
+// §7.2's `FileStream`) declare this member name? True for the built-in
+// classes only (a user class of the same name keeps its own surface).
+// Definition: ExprTypecheck_Exprs.cpp.
+bool builtinStreamClassDeclaresMember(const TypeRef* recvTy,
+                                       std::string_view member);
+
 // fix #7756 (§26.5 rules 1-2, v0.355): is `head` a built-in whose DECLARED
 // instance surface sema can answer BY NAME — a stdlib §2.5-§2.7 value record
 // or a concrete collection head (stdlib §4.4-§4.11, §4.17-§4.19)? Only such a

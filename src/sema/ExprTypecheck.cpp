@@ -20760,6 +20760,39 @@ Symbol* ExprTC::lookupExtensionMember(
     bool* outAmbiguous) {
     if (outAmbiguous) *outAmbiguous = false;
     if (!receiver) return nullptr;
+    // fix #10513 (§26.5 rule 1, §26.5 rule 2, stdlib §7.1/§7.2, v0.361): the
+    // built-in STREAM classes' OWN rule-1 commitment — the same commitment the
+    // task family makes just below, and for the same reason.
+    //
+    // §26.5 rule 1 (v0.361): "If `x`'s declared type (or any base type)
+    // *declares* any instance member named `Foo` — of any arity,
+    // applicability, or accessibility — instance resolution is committed and
+    // extension blocks are **never consulted** for that name on that receiver."
+    //
+    // A `Stream` receiver's declared type is stdlib §7.1's `Stream` and a
+    // `FileStream` receiver's is stdlib §7.2's `FileStream`; both declare
+    // instance members by name (`Read` / `Write` / `Flush` / `Seek` /
+    // `ReadAll` / the async pair / `CanRead` / `CanWrite` / `CanSeek` /
+    // `Length` / `Position`, and §7.2's `Path`), and `Object` — their base
+    // (§2, §12) — declares the universal members (§8.1). So an extension
+    // member of one of those NAMES is not a candidate on such a receiver, for
+    // ANY block's head: instance resolution is committed to the declared
+    // member.
+    //
+    // WHY IT IS NEEDED NOW. The built-in STREAM classes had NO rule-1
+    // commitment because the `Object`-reachability table did not admit them
+    // (`builtinHeadReachesObjectExtension`), so no extension could reach a
+    // `Stream` receiver at all. fix #10513 admits them — §26.5 rule 2 searches
+    // "extension blocks on `x`'s type, base types, or implemented interfaces",
+    // and `Object` is a base type of a class (§2, §12) — and with them the
+    // commitment is needed: MEASURED on the table change alone, an
+    // `extension Object { method Flush(): int => 77; }` bound `s.Flush()` on a
+    // `Stream` receiver, where stdlib §7.1 declares `Flush`.
+    //
+    // The commitment is the DECLARED member's own, not the extension's: the
+    // extension's value is never produced, and the extension's arity is never
+    // what the call is measured against (the house pattern, #7775's rows).
+    if (builtinStreamClassDeclaresMember(receiver, name)) return nullptr;
     // fix #7763 (§26.5 rule 1, §30.3, §8.1, v0.350): instance members win BY
     // NAME. A task type has no TypeSymbol, so the ordinary member walk cannot
     // tell this lookup that `Task` DECLARES `IsCompleted` / `IsFaulted` /

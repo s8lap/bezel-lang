@@ -3908,10 +3908,14 @@ const TypeRef* builtinIoClassReceiverType(SemaContext& ctx,
 //
 // stdlib §7.1's `Stream` is the OTHER shape: a heap object reference
 // (codegen's `lowerTypeRef` answers `ptr` for it), so it HAS an `Object` view.
-// The compiler's `Object`-reachability table does not admit it yet — a
-// separate gap, which this lane does not touch — so the applicability
-// predicate keeps its over-approximation there and the verdict stays the one
-// codegen draws.
+// fix #10513 (§26.5 rule 2, §2, §12, stdlib §7.1/§7.2, v0.361): the
+// `Object`-reachability table now admits it (`builtinHeadReachesObjectExtension`),
+// so the `Object` head IS a §26.5 rule-2 candidate for a `Stream` /
+// `FileStream` receiver — the value is a heap object reference whose class
+// slot carries the runtime descriptor, so the ordinary vtable dispatch is its
+// `Object` view (the `Random` shape, §2.7). The applicability predicate keeps
+// its over-approximation there either way: the head's APPLICABILITY is
+// decided by the matcher, which now answers TRUE for these receivers.
 bool builtinIoClassHasNoObjectView(std::string_view typeName) {
     return typeName == "TextReader" || typeName == "TextWriter";
 }
@@ -3961,6 +3965,61 @@ bool builtinIoSurfaceDeclares(std::string_view typeName,
 }
 
 }  // namespace
+
+// fix #10513 (§26.5 rule 1, §26.5 rule 2, stdlib §7.1/§7.2, v0.361): the
+// §26.5 rule-1 test for a built-in STREAM-class receiver — does the
+// receiver's OWN stdlib-declared surface declare this member name?
+//
+// §26.5 rule 1 (v0.361): "If `x`'s declared type (or any base type) *declares*
+// any instance member named `Foo` — of any arity, applicability, or
+// accessibility — instance resolution is committed and extension blocks are
+// **never consulted** for that name on that receiver." A `Stream` receiver's
+// declared type is stdlib §7.1's `Stream`, which declares `Read` / `Write` /
+// `Flush` / `Seek` / `ReadAll` / the async pair / `CanRead` / `CanWrite` /
+// `CanSeek` / `Length` / `Position`; a `FileStream` receiver's declared type
+// is stdlib §7.2's `FileStream`, which declares `Path` and INHERITS §7.1's
+// surface. So an extension member of one of those NAMES is NOT a candidate on
+// such a receiver — instance resolution is committed to the declared member.
+//
+// WHY THE COMPILER NEEDS THIS. The compiler's §26.5 rule-1 commitments for the
+// built-in heads are BY NAME, each from its own surface table
+// (`builtinStringBuilderDeclaresMember`, `concreteCollectionSurfaces`,
+// `valueRecordSurfaceOf`), and the built-in STREAM classes had NONE: the
+// `Object`-reachability table (`builtinHeadReachesObjectExtension`) did not
+// admit them, so no extension could reach a `Stream` receiver at all and the
+// commitment was never needed. fix #10513 admits them, and with them the
+// commitment is needed: MEASURED on the table change alone, an
+// `extension Object { method Flush(): int => 77; }` bound `s.Flush()` on a
+// `Stream` receiver — where stdlib §7.1 declares `Flush` — and the declared
+// member lost to the extension.
+//
+// SCOPE: the built-in STREAM classes only. The CONSOLE-STREAM classes
+// (stdlib §7.4's `TextReader` / `TextWriter`) are NOT here: their behaviour
+// is #9244's, and this lane does not touch it. (They need no commitment for
+// the `Object` head either — a value of either is the i32 stream DESCRIPTOR,
+// so `Object` is not a base type they reach.)
+//
+// The UNIVERSAL members (§8.1's `ToString` / `Equals` / `GetHashCode` /
+// `GetType`, and `Dispose` — §8.7's generated class member) are part of the
+// surface: `Object` is a base type of every class, and it declares them, so
+// rule 1 commits them on a `Stream` receiver too.
+bool builtinStreamClassDeclaresMember(const TypeRef* recvTy,
+                                       std::string_view member) {
+    // A USER class of the same name keeps its own declaration and its own
+    // surface: the null-declaration test excludes it (the same test
+    // `builtinIoClassReceiverType` asks for).
+    if (!recvTy || recvTy->kind != TypeRef::Kind::Named || recvTy->declaration)
+        return false;
+    const std::string_view head = recvTy->headName();
+    if (head == "Stream")
+        return builtinIoSurfaceDeclares("Stream", member);
+    if (head == "FileStream") {
+        // stdlib §7.2 declares `Path` and inherits stdlib §7.1's surface.
+        if (member == "Path") return true;
+        return builtinIoSurfaceDeclares("Stream", member);
+    }
+    return false;
+}
 
 // fix #9184: the check itself. Asked for every member access, so it is
 // independent of which arm of `resolveMemberAccess` the access took (the
