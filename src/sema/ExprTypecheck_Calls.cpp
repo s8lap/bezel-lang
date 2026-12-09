@@ -52588,9 +52588,30 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // only as a callable static; a §27.6 method-reference form for it is
         // unspecified, and accepting one here would leave codegen with nothing
         // to lower.
+        //
+        // fix #8557 (§10.4 / §11.3 / §12.1, v0.361): the exemption must ALSO
+        // require the RECEIVER TO NAME THE TYPE — the same gate the two
+        // sibling members of the tier got in #3862's fix-forward
+        // (`1516fc13b`, review r42-rev-m10-3862 FINDING 2), below.
+        // §10.4 declares the tier `public static method …`, so the receiver
+        // is the enum's TYPE NAME, never an instance of it, and codegen's
+        // own gate (`codegenEnumTypeNamedBy`, LlvmBackend_EnumMembers.hpp)
+        // says exactly that. The exemption's own gate
+        // (`targetType->kind == Enum`) is satisfied by an INSTANCE receiver
+        // too (an instance's TypeRef names the same declaration), so
+        // `c.FromUnderlyingOrNull(1)` was admitted by sema and then declined
+        // by codegen — which has no lowering for that shape and fell back to
+        // the #2434 zero-init slot (a Warning, not an Error): a SILENT WRONG
+        // PROGRAM (`x` was `null` where the constant is `Color.Green`) where
+        // the ordinary "no member" reject is the right answer (§11.3 /
+        // §12.1) and is what the base gives for every member that does NOT
+        // exist. The receiver must now NAME the type (`enumTypeNamedBy` —
+        // sema's twin of codegen's gate, so the two agree), so the instance
+        // form is rejected exactly as the base rejected it.
         if (targetType->kind == ast::TypeDeclKind::Enum &&
             ma.member == "FromUnderlyingOrNull" &&
-            calleeOfCallCtx_ == &ma)
+            calleeOfCallCtx_ == &ma &&
+            ma.target && enumTypeNamedBy(*ma.target))
             return;
         // fix #3862 (§10.4, v0.293; stdlib §9.9, v0.293): the OTHER TWO
         // members of the compiler-provided tier — `E.FromNameOrNull(name:
@@ -52624,11 +52645,11 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // of codegen's gate, so the two agree), so the instance form is
         // rejected exactly as the base rejected it.
         //
-        // The PRE-EXISTING instance-receiver hole for the SIBLING member
-        // `E.FromUnderlyingOrNull` (its own arm above, which does not carry
-        // this gate) is NOT fixed here — it predates this lane and is filed
-        // separately; this arm only stops this lane's two members from
-        // widening it.
+        // The instance-receiver hole for the SIBLING member
+        // `E.FromUnderlyingOrNull` (its own arm above) carried the same
+        // gate from #8557 — its own exemption arm now requires the receiver
+        // to NAME the type too, so all THREE members of the tier share the
+        // one rule: the receiver is the enum's TYPE NAME (§10.4).
         if (targetType->kind == ast::TypeDeclKind::Enum &&
             (ma.member == "FromNameOrNull" || ma.member == "NameOf") &&
             calleeOfCallCtx_ == &ma &&
