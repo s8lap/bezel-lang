@@ -96,9 +96,32 @@ inline const sema::TypeRef* extensionHeadThisType(
 
 // Is `e` a member-access chain whose root is `this` or `base`? Cheap, so a
 // caller can skip the head recovery for every ordinary receiver.
+//
+// fix #10432 (§7.5 / §7.8 / §26.4, v0.361): the null-forgiving `!`
+// (`ast::PostfixBangExpr`) and the null-conditional `?.`
+// (`ast::NullCondMemberExpr`) are part of the chain's SPELLING, not its end:
+// `this.pn!.Bv` and `this.pn?.Bv` name the SAME receiver as `this.pn`
+// (§7.8: "`x!` asserts non-nullness ... the result is the non-nullable form
+// of the expression"; §7.5: the null-conditional access reads the member of
+// the same receiver). Stepping through them is what lets the chain walker
+// type the receiver POSITIONALLY (§26.4) instead of falling back to sema's
+// name-bound spelling.
 inline bool extensionChainRootedAtThis(const ast::Expr* e) {
-    while (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e))
-        e = ma->target.get();
+    while (e) {
+        if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            e = ma->target.get();
+            continue;
+        }
+        if (const auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
+            e = nm->target.get();
+            continue;
+        }
+        if (const auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+            e = pb->operand.get();
+            continue;
+        }
+        break;
+    }
     const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
     return id && (id->name == "this" || id->name == "base");
 }

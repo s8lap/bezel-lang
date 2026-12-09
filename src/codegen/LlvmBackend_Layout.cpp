@@ -3427,11 +3427,54 @@ const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
     if (!e || !extensionChainRootedAtThis(e)) return nullptr;
     if (dynamic_cast<const ast::IdentifierExpr*>(e))
         return extensionReceiverHead();
-    const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
-    if (!ma) return nullptr;
-    const sema::TypeRef* recvTy = extensionReceiverChainType(ma->target.get());
+    // fix #10432 (§7.8 / §26.4, v0.361): the null-forgiving `!` is
+    // TRANSPARENT to the chain — §7.8: "`x!` asserts non-nullness ... the
+    // result is the non-nullable form of the expression" — so the step reads
+    // the operand's type and drops the nullability. Before this the `!` (and
+    // the `?.` of the null-conditional access) ended the walk with null, and
+    // the consumer fell back to sema's type — which spells the owner in the
+    // OWNER's parameter names — so the member was read at the BLOCK's
+    // name-keyed substitution instead of the receiver's instantiation.
+    if (const auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+        const sema::TypeRef* inner =
+            extensionReceiverChainType(bang->operand.get());
+        if (!inner || !inner->nullable) return inner;
+        sema::TypeRef unwrapped = *inner;
+        unwrapped.nullable = false;
+        return ctx_.makeTypeRef(unwrapped);
+    }
+    // fix #10432 (§7.5 / §26.4, v0.361): the null-conditional access `?.`
+    // names the SAME member of the SAME receiver as the `.` spelling —
+    // §7.5 rule 2: "`x?.M` resolves `M` as `x.M` does" — so it is the SAME
+    // step of the walk; only the RESULT differs (§7.5: "The result type is
+    // always nullable"). Before this the `?.` ended the walk with null, so
+    // the consumer fell back to sema's type — which spells the owner in the
+    // OWNER's parameter names — and the member was read at the BLOCK's
+    // name-keyed substitution instead of the receiver's instantiation.
+    const ast::Expr* recvExpr = nullptr;
+    const sema::Symbol* sym = nullptr;
+    bool liftNullable = false;
+    if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+        recvExpr = ma->target.get();
+        sym = ctx_.exprSymbol(*ma);
+    } else if (const auto* nm =
+                   dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
+        recvExpr = nm->target.get();
+        sym = ctx_.exprSymbol(*nm);
+        liftNullable = true;
+    } else {
+        return nullptr;
+    }
+    // §7.5: "The result type is always nullable" — the `?.` spelling's type
+    // is the member's type, lifted.
+    auto lifted = [&](const sema::TypeRef* t) -> const sema::TypeRef* {
+        if (!liftNullable || !t || t->nullable) return t;
+        sema::TypeRef nn = *t;
+        nn.nullable = true;
+        return ctx_.makeTypeRef(nn);
+    };
+    const sema::TypeRef* recvTy = extensionReceiverChainType(recvExpr);
     if (!recvTy) return nullptr;
-    const sema::Symbol* sym = ctx_.exprSymbol(*ma);
     const auto* member = dynamic_cast<const sema::MemberSymbol*>(sym);
     if (!member || !member->parent ||
         (!dynamic_cast<const sema::FieldSymbol*>(sym) &&
@@ -3441,7 +3484,7 @@ const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
     if (!declTy) return nullptr;
     const std::vector<std::string_view> gpNames =
         sema::genericParamNames(member->parent);
-    if (gpNames.empty()) return declTy;
+    if (gpNames.empty()) return lifted(declTy);
     if (recvTy->kind != sema::TypeRef::Kind::Named || !recvTy->declaration)
         return nullptr;
     std::unordered_map<std::string_view, const sema::TypeRef*> binding;
@@ -3456,7 +3499,7 @@ const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
             binding[gpNames[gi]] = recvTy->genericArgs[gi];
         }
     }
-    return substituteTypeRefLocal(declTy, binding);
+    return lifted(substituteTypeRefLocal(declTy, binding));
 }
 
 

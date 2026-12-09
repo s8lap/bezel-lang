@@ -2105,17 +2105,38 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // `extension Pair<Box<T>, U>`) — so one substitution of the
                 // head class's parameters turns sema's type into the concrete
                 // one the member read loaded.
-                if (auto* ma =
+                // fix #10432 (§7.5 / §7.8 / §26.4, v0.361): the hole's
+                // operand may be a `?.` access (`ast::NullCondMemberExpr`) or
+                // a `!` chain (`ast::PostfixBangExpr`) — both name the SAME
+                // member of the SAME receiver as the `.` spelling (§7.5 rule 2,
+                // §7.8), so the hole's type is re-bound from the SAME walk for
+                // them too. Without this the `?.` hole kept sema's type — the
+                // owner's parameter NAME — while its VALUE was the lifted
+                // (§7.5) member, so the hole rendered a carrier it could not
+                // read (MEASURED: `$"{this.pn?.Bv}"` printed an EMPTY string
+                // where the value was `4`).
+                const ast::Expr* holeAccess = nullptr;
+                const ast::Expr* holeReceiver = nullptr;
+                if (const auto* ma =
                         dynamic_cast<const ast::MemberAccessExpr*>(
                             part.expr.get())) {
-                    sema::Symbol* holeSym = ctx_.exprSymbol(*ma);
+                    holeAccess = ma;
+                    holeReceiver = ma->target.get();
+                } else if (const auto* nm =
+                               dynamic_cast<const ast::NullCondMemberExpr*>(
+                                   part.expr.get())) {
+                    holeAccess = nm;
+                    holeReceiver = nm->target.get();
+                }
+                if (holeAccess) {
+                    sema::Symbol* holeSym = ctx_.exprSymbol(*holeAccess);
                     const bool holeMember =
                         storageMemberOf(holeSym) ||
                         dynamic_cast<const sema::PropertySymbol*>(holeSym);
-                    if (ma->target && holeTy && holeMember &&
-                        extensionChainRootedAtThis(ma->target.get())) {
+                    if (holeReceiver && holeTy && holeMember &&
+                        extensionChainRootedAtThis(holeReceiver)) {
                         // The member read's own type, by the SAME walk
-                        // `fieldAddr` and the getter inline type its receiver
+                        // `fieldAddr` and the getter inline type their receiver
                         // with (`extensionReceiverChainType`), so the hole's
                         // type and the loaded value agree by construction.
                         // Where that walk cannot prove a step, sema's type is
@@ -2123,7 +2144,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         // substitution of the head class's parameters, read
                         // from the SAME resolved head (`extensionReceiverHead`).
                         if (const sema::TypeRef* chainTy =
-                                extensionReceiverChainType(ma)) {
+                                extensionReceiverChainType(holeAccess)) {
                             holeTy = chainTy;
                         } else if (const sema::TypeRef* head =
                                        extensionReceiverHead();
@@ -7546,8 +7567,25 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         auto ncSavedSubst = genericSubst_;
                         auto ncSavedSemaTy = genericSubstSemaTy_;
                         if (ncPropSym->parent) {
+                            // fix #10432 (§26.4 *Type-parameter binding* /
+                            // §7.5, v0.361): the receiver of a `?.` access
+                            // inside a GENERIC extension body is the SAME
+                            // receiver a `.` access names, so it is typed by
+                            // the SAME walk — `extensionReceiverChainType`,
+                            // which binds each step's owner POSITIONALLY
+                            // (§26.4) instead of by NAME. Sema's own type
+                            // spells the owner in the OWNER's parameter names
+                            // (`Pair<V, K>` for `this.pn` over `class
+                            // Holder<K, V>`), and the block's name-keyed
+                            // substitution resolves those names to the
+                            // BLOCK's arguments — the wrong instantiation under
+                            // a PERMUTED head. The `.` spelling's getter path
+                            // already reads the chain type (fix #10233 /
+                            // #10242); the `?.` spelling read sema's, so the
+                            // same member was read at two different types.
                             const sema::TypeRef* ncRecvTy =
-                                ctx_.exprType(*nm->target);
+                                extensionReceiverChainType(nm->target.get());
+                            if (!ncRecvTy) ncRecvTy = ctx_.exprType(*nm->target);
                             // fix #3143 (§14.1 / §2.5, v0.254): parameter names
                             // through the one both-sources accessor (and the
                             // `parent->decl` pre-guard dropped with it). Built
@@ -8175,6 +8213,64 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             memTy = i1();  // stdlib §9.6: IsEmpty: bool, IsAscii: bool
         } else {
             if (!ms || !ms->parent) return nullptr;
+            // fix #10432 (§26.4 *Type-parameter binding* / §12 / §14.1,
+            // v0.361): the `?.` member is read at the RECEIVER's
+            // INSTANTIATION, not at the owner's CURRENT specialization.
+            //
+            // §26.4: the head's bare identifiers bind the block's parameters
+            // POSITIONALLY ("the binding rule applies at any nesting depth"),
+            // so under a PERMUTED head (`extension Holder<V, K>` over
+            // `class Holder<K, V>`) the block's name-keyed substitution spells
+            // the receiver's class in the BLOCK's parameter names, and the
+            // owner's parameters read out of that map by NAME are the WRONG
+            // instantiation. The `.` spelling binds them positionally
+            // (`Emitter::fieldAddr` installs the receiver's arguments); the
+            // `?.` spelling did not, so `this.pn?.b` read `b` at the owner's
+            // current specialization — a different layout, a different byte
+            // offset, and a different member type (MEASURED: a `?.` on a
+            // reference member of a class with TWO instantiations read an i32
+            // where the member is a pointer, and the interpolation hole then
+            // rendered the tagged carrier as a string — malformed IR, the
+            // compiler aborted).
+            //
+            // The receiver's type is recovered by the SAME walk
+            // (`extensionReceiverChainType`), and the owner's parameters bind
+            // to the receiver's ARGUMENTS — positionally for the receiver's own
+            // class, through the inheritance clause for an ancestor
+            // (§12 / §14.1). The substitution is installed only for the
+            // layout computation below and restored right after, so every
+            // other reader keeps the ambient one.
+            const sema::TypeRef* ncRecvTy =
+                extensionReceiverChainType(nm->target.get());
+            std::unordered_map<std::string_view, llvm::Type*> ncSubst;
+            std::unordered_map<std::string_view, const sema::TypeRef*> ncSema;
+            if (ncRecvTy && ncRecvTy->kind == sema::TypeRef::Kind::Named &&
+                ncRecvTy->declaration && !ms->parent->genericParams.empty()) {
+                if (ncRecvTy->declaration == ms->parent) {
+                    const std::vector<std::string_view> ncGpNames =
+                        sema::genericParamNames(ms->parent);
+                    if (!ncGpNames.empty() &&
+                        ncGpNames.size() == ncRecvTy->genericArgs.size()) {
+                        for (std::size_t ncGi = 0; ncGi < ncGpNames.size();
+                             ++ncGi) {
+                            if (!ncRecvTy->genericArgs[ncGi]) continue;
+                            ncSubst[ncGpNames[ncGi]] =
+                                lowerTypeRef(ncRecvTy->genericArgs[ncGi]);
+                            ncSema[ncGpNames[ncGi]] = resolveTypeParamRef(
+                                ncRecvTy->genericArgs[ncGi]);
+                        }
+                    }
+                } else {
+                    computeAncestorGenericSubst(ncRecvTy, ms->parent, ncSubst,
+                                                ncSema);
+                }
+            }
+            auto ncSavedSubst = genericSubst_;
+            auto ncSavedSemaTy = genericSubstSemaTy_;
+            if (!ncSubst.empty()) {
+                genericSubst_ = ncSubst;
+                genericSubstSemaTy_ = ncSema;
+            }
             auto idxIt = fieldIndex_.find(ms);
             // fix #3218 (§7.5 / §2.5, v0.254): a `?.` on a CLASS-TYPED FIELD of
             // an IMPORTED receiver silently dropped the enclosing statement
@@ -8192,10 +8288,16 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 classStruct(ms->parent);
                 idxIt = fieldIndex_.find(ms);
             }
-            if (idxIt == fieldIndex_.end()) return nullptr;
+            if (idxIt == fieldIndex_.end()) {
+                genericSubst_ = ncSavedSubst;
+                genericSubstSemaTy_ = ncSavedSemaTy;
+                return nullptr;
+            }
             st = classStruct(ms->parent);
             memIdx = idxIt->second;
             memTy = st->getElementType(memIdx);
+            genericSubst_ = ncSavedSubst;
+            genericSubstSemaTy_ = ncSavedSemaTy;
         }
         // The §7.5 result form the member lifts to. A reference-typed member is a
         // (possibly-null) pointer; a value-typed member is the tagged
@@ -8203,7 +8305,17 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // it from the member's LLVM type matches the consumer's slot type). The
         // `?.` TypeRef recorded by sema (the nullable member type) tells us when
         // the member is ITSELF already nullable.
-        const sema::TypeRef* resultTy = ctx_.exprType(e);
+        //
+        // fix #10432 (§26.4 / §7.5, v0.361): the RESULT type is the member's
+        // type at the RECEIVER's instantiation, lifted to nullable (§7.5: "The
+        // result type is always nullable") — the same walk the layout above
+        // used. Sema's own type spells the member's owner in the OWNER's
+        // parameter names, so under a permuted head it named the WRONG
+        // instantiation, and a member that is ITSELF nullable (`int?`) was
+        // wrapped in a second tagged carrier instead of passing its own
+        // through.
+        const sema::TypeRef* resultTy = extensionReceiverChainType(nm);
+        if (!resultTy) resultTy = ctx_.exprType(e);
         bool refMember = memTy->isPointerTy();
         // A member that is ITSELF nullable (`int?` field) already loads as the
         // tagged {i8 hasValue; T} struct; its own LLVM type equals the result's
