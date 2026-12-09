@@ -31878,7 +31878,16 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                     call->callee.get())) {
                 if (ncm->member == "ToString" && ncm->target &&
                     ncm->typeArgs.empty() && !calleeResolvedBySema(*call, ctx_)) {
-                    auto* tt = ctx_.exprType(*ncm->target);
+                    // fix #10492 (§14.1 / §28.9, v0.361): the receiver's
+                    // CONCRETE type under the active monomorphization, as the
+                    // primitive arms above read it. A receiver spelled `T`
+                    // (bound `IFormattable`) and instantiated at Guid /
+                    // TimeSpan / DateTime lowers through the value-builtin
+                    // dispatch and mints a fresh rc := 1 string; the SPELLED
+                    // type is a bare type parameter whose builtin head name
+                    // is not in the family, so the consumer took the minted
+                    // string for a borrow and stranded the +1.
+                    auto* tt = resolveTypeParamRef(ctx_.exprType(*ncm->target));
                     if (tt && tt->kind == sema::TypeRef::Kind::Named) {
                         std::string_view bn = builtinTypeName(tt);
                         if (call->args.empty() &&
@@ -32362,7 +32371,10 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
                 if (ma->member == "ToString" && ma->target) {
-                    auto* tt = ctx_.exprType(*ma->target);
+                    // fix #10492 (§14.1 / §28.9, v0.361): the CONCRETE
+                    // receiver type under the active monomorphization (a
+                    // concrete receiver resolves to itself).
+                    auto* tt = resolveTypeParamRef(ctx_.exprType(*ma->target));
                     if (tt && tt->kind == sema::TypeRef::Kind::Named &&
                         builtinTypeName(tt) == "Guid")
                         return true;  // bz_guid_to_string → rc=1 heap string
@@ -32404,7 +32416,10 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
                 if (ma->member == "ToString" && ma->target) {
-                    auto* tt = ctx_.exprType(*ma->target);
+                    // fix #10492 (§14.1 / §28.9, v0.361): the CONCRETE
+                    // receiver type under the active monomorphization (a
+                    // concrete receiver resolves to itself).
+                    auto* tt = resolveTypeParamRef(ctx_.exprType(*ma->target));
                     if (tt && tt->kind == sema::TypeRef::Kind::Named) {
                         std::string_view bn = builtinTypeName(tt);
                         // No-arg ToString() on any of the four → rc=1 producer.
