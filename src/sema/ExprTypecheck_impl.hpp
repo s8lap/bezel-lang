@@ -1784,6 +1784,34 @@ private:
         const std::unordered_set<std::string_view>* freeTypeParamNames =
             nullptr);
 
+    // fix #10522 (§15.4, §5.1, §22.5, §22.10, v0.361): bind a DEFAULT-VALUE
+    // expression's COLLECTION LITERAL to the parameter's declared type — the
+    // ONE funnel that decides §15.4's admissibility list, §15.4's inline-array
+    // arity rule and §5.1's per-element convertibility at a default-value
+    // position.
+    //
+    // A collection literal has NO standalone type (§15.4: "A collection
+    // literal has no standalone type. It is well-typed only in a context that
+    // provides the target type"), so a default value's literal arrives
+    // UNTYPED and every rule decided against the target has nothing to
+    // decide. This function supplies the target: it types the literal with
+    // the parameter's declared type, reports a target that is not on §15.4's
+    // list, and then runs the per-element assignability check (which also
+    // carries §15.4's inline-array arity rule).
+    //
+    // The METHOD / declared-constructor parameter default site has run this
+    // since #4332 (§15.4, v0.298); the CLASS primary-constructor parameter
+    // default site (§22.10) did NOT, so `class Box(xs: Array<int> := ["a"])`
+    // and `class Box(a: [3]int := [1, 2])` were ADMITTED while their method
+    // twins were rejected (#10522). One funnel, one rule, one needle.
+    //
+    // `param` is the PARAMETER (an `ast::Param`): its `type` is the declared
+    // type and its `defaultValue` the `:= Expr` default. A parameter with no
+    // declared type, no default, or a default that is not a collection
+    // literal is a no-op; a literal that already carries a type (a
+    // target-aware caller set it) is left alone.
+    void bindDefaultCollectionLiteral(const ast::Param& param);
+
     // stdlib §5 (D7): the source element type T of a LINQ operator/aggregate
     // call whose lambda argument is `(T) -> …` (Where/Select/Count/Any/All/
     // First/OrderBy/…), or null otherwise. Used to set pendingLambdaParamType_

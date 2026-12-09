@@ -28500,6 +28500,34 @@ void ExprTC::visitPrimaryCtorDefaults(const ast::TypeDecl& td) {
                     "it, or use a trivial-dispose default "
                     "(§22.5)");
         }
+        // fix #10522 (§15.4, §5.1, §22.5, §22.10, v0.361): the §22.10
+        // position is the same §22.5 rule at a different place in the syntax,
+        // so it runs the SAME collection-literal binding the METHOD /
+        // declared-constructor parameter default site runs
+        // (`bindDefaultCollectionLiteral`, the #4332 wiring extracted).
+        //
+        // §15.4: "A collection literal has no standalone type. It is
+        // well-typed only in a context that provides the target type" — the
+        // target here is the parameter's declared type, and §22.5 requires the
+        // default to be "type-compatible with the parameter's declared type".
+        // Without the binding, a class primary-constructor default's literal
+        // stayed UNTYPED, so §15.4's admissibility list, §15.4's inline-array
+        // arity rule ("The list must contain exactly N elements; mismatch is a
+        // compile error") and §5.1's per-element convertibility had nothing
+        // to decide — and the class site ADMITTED shapes its method twin
+        // rejects (#10522):
+        //
+        //     class Box(xs: Array<int> := ["a"])  -> admitted (the method twin
+        //         is rejected: "the collection-literal element has a type that
+        //         is not implicitly convertible to the target type (§5.1)")
+        //     class Box(a: [3]int := [1, 2])      -> admitted (the method twin
+        //         is rejected: "inline-array initializer has 2 element(s) but
+        //         the type requires exactly 3 (`[3]…`) (§15.4)")
+        //
+        // The binding types the literal with the parameter's declared type, so
+        // the §5.1 checkAssignable arm below then compares the literal's own
+        // type with the target — the same type — and adds nothing of its own.
+        bindDefaultCollectionLiteral(pf);
         // fix #10470 (§5.1, §3.6 rule 2, §14.2, §22.5, §22.10, v0.361):
         // the §5.1 screen the method / declared-constructor parameter
         // default site runs (#8687), at the §22.10 position. §5.1's
@@ -29012,41 +29040,12 @@ void ExprTC::runMethodBody(
         // already uses: set the literal's exprType to the parameter's declared
         // type before visiting, then gate on admissibility and run per-element
         // assignability checking.
-        if (params[i].type) {
-            if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
-                    params[i].defaultValue.get())) {
-                if (!ctx_.exprType(*cl)) {
-                    if (auto* pty = ctx_.resolvedType(*params[i].type)) {
-                        ctx_.setExprType(params[i].defaultValue.get(), pty);
-                        const bool isEmpty =
-                            !cl->isDict && cl->elements.empty();
-                        const bool admitted = isEmpty
-                            ? isCollectionLiteralEmptyAdmissibleTarget(pty)
-                            : isCollectionLiteralAdmissibleTarget(pty,
-                                                                  cl->isDict);
-                        if (pty->kind != TypeRef::Kind::Error && !admitted) {
-                            if (isCollectionLiteralInterfaceTarget(pty))
-                                reportCollectionLiteralInterfaceTarget(
-                                    ctx_.diagnostics(),
-                                    params[i].defaultValue->span.begin,
-                                    namedTypeSimpleName(pty));
-                            else if (cl->isDict &&
-                                     isCollectionLiteralAdmissibleTarget(
-                                         pty, /*isDict=*/false))
-                                reportCollectionLiteralDictFormBadTarget(
-                                    ctx_.diagnostics(),
-                                    params[i].defaultValue->span.begin, pty);
-                            else
-                                reportCollectionLiteralBadTarget(
-                                    ctx_.diagnostics(),
-                                    params[i].defaultValue->span.begin, pty);
-                        }
-                        checkBorrowingFamilyLiteralElements(*cl, pty);
-                        checkCollectionLiteralElementAssignability(*cl, pty);
-                    }
-                }
-            }
-        }
+        //
+        // fix #10522 (§15.4, §5.1, §22.5, v0.361): the wiring itself is the
+        // ONE funnel `bindDefaultCollectionLiteral` — the CLASS
+        // primary-constructor parameter default site (§22.10) now runs it too,
+        // so the two default-value sites decide the same rule the same way.
+        bindDefaultCollectionLiteral(params[i]);
         // fix #4208 (§17.7, v0.298): a default parameter value is one of the
         // FOUR written-declared-type positions §17.7 authorises for the
         // new() shorthand ("field initializers, typed local-variable
@@ -30174,6 +30173,80 @@ void ExprTC::checkCollectionLiteralElementAssignability(
     for (const auto& k : cl.keys) checkOne(k.get(), elemTy, "key");
     for (const auto& v : cl.elements)
         checkOne(v.get(), valueTy, cl.isDict ? "value" : "element");
+}
+
+// fix #10522 (§15.4, §5.1, §22.5, §22.10, v0.361): bind a DEFAULT-VALUE
+// expression's COLLECTION LITERAL to the parameter's declared type.
+//
+// THE RULE. §22.5 *Permitted default-value expressions* requires the
+// default-value expression to be "type-compatible with the parameter's
+// declared type", and §15.4 says where a collection literal's type comes
+// from: "A collection literal has no standalone type. It is well-typed only
+// in a context that provides the target type" — the target type is the
+// parameter's declared type. §15.4 then decides, against that target, (i)
+// which targets admit a literal, (ii) that "The list must contain exactly N
+// elements; mismatch is a compile error" for an inline-array target `[N]T`,
+// and (iii) the per-element typing — §5.1's own list of the positions its
+// conversions apply at names "collection-literal elements ([§15.4])" and
+// "default arguments", and says "there is no position carve-out".
+//
+// A default value's literal arrives UNTYPED (§15.4), so without this binding
+// NONE of those rules has anything to decide.
+//
+// THE SITE. The METHOD / declared-constructor parameter default site has run
+// this binding since #4332 (§15.4, v0.298) and rejects both shapes the issue
+// names:
+//
+//     method M(xs: Array<int> := ["a"])  -> "the collection-literal element
+//         has a type that is not implicitly convertible to the target type
+//         (§5.1)"
+//     method M(a: [3]int := [1, 2])      -> "inline-array initializer has 2
+//         element(s) but the type requires exactly 3 (`[3]…`) (§15.4)"
+//
+// The CLASS primary-constructor parameter default site (§22.10) — the same
+// §22.5 rule at a different place in the syntax — did NOT run it, so
+// `class Box(xs: Array<int> := ["a"])` and `class Box(a: [3]int := [1, 2])`
+// were ADMITTED (#10522). This function is that binding, extracted from the
+// method site unchanged: ONE funnel, one rule, one needle — the diagnostic
+// texts are the §15.4 / §5.1 texts the method site already reports, so the
+// two sites cannot drift apart.
+//
+// The body is the method site's #4332 block verbatim: type the literal with
+// the parameter's declared type, report a target that is not on §15.4's list
+// (or the wrong FORM of literal for that target), then run the borrowing-family
+// and per-element assignability checks — the last of which is the funnel that
+// carries §15.4's inline-array arity rule (#10224).
+void ExprTC::bindDefaultCollectionLiteral(const ast::Param& param) {
+    if (!param.type || !param.defaultValue) return;
+    auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+        param.defaultValue.get());
+    if (!cl) return;
+    // A literal that already carries a type was typed by a target-aware
+    // caller (the `as` operand arm, the lambda-body materialisation path);
+    // that target is the one it was checked against, so leave it alone.
+    if (ctx_.exprType(*cl)) return;
+    TypeRef* pty = ctx_.resolvedType(*param.type);
+    if (!pty) return;
+    ctx_.setExprType(param.defaultValue.get(), pty);
+    const bool isEmpty = !cl->isDict && cl->elements.empty();
+    const bool admitted = isEmpty
+        ? isCollectionLiteralEmptyAdmissibleTarget(pty)
+        : isCollectionLiteralAdmissibleTarget(pty, cl->isDict);
+    if (pty->kind != TypeRef::Kind::Error && !admitted) {
+        if (isCollectionLiteralInterfaceTarget(pty))
+            reportCollectionLiteralInterfaceTarget(
+                ctx_.diagnostics(), param.defaultValue->span.begin,
+                namedTypeSimpleName(pty));
+        else if (cl->isDict &&
+                 isCollectionLiteralAdmissibleTarget(pty, /*isDict=*/false))
+            reportCollectionLiteralDictFormBadTarget(
+                ctx_.diagnostics(), param.defaultValue->span.begin, pty);
+        else
+            reportCollectionLiteralBadTarget(
+                ctx_.diagnostics(), param.defaultValue->span.begin, pty);
+    }
+    checkBorrowingFamilyLiteralElements(*cl, pty);
+    checkCollectionLiteralElementAssignability(*cl, pty);
 }
 
 // stdlib §4.13 (v0.196, #1645): the owning-enumeration interfaces
