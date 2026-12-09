@@ -10826,9 +10826,34 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             // exactly as before. An INTEGER slot keeps the integer arm's own
             // `ctorIntTo`, which also NARROWS: that is this arm's existing
             // behaviour and it is unchanged here.
+            // fix #10098 (§5.1 "Nullable conversions", §7.2, stdlib §4.8 /
+            // §4.9, v0.361): a NULLABLE VALUE component's slot is the tagged
+            // `{i8 hasValue; T}` carrier (§7.2) and the argument is the BARE
+            // payload `T` (or the `null` literal), so the argument must be
+            // WRAPPED into the carrier before it reaches the slot. The arms
+            // below required the argument's own LLVM type to ALREADY be the
+            // slot's, so the wrapping never happened and the #2974
+            // closed-constructor-surface gate refused a legal construction
+            // (`new DrainedEntry<int?, R>(1, new R(1))` -- "`new
+            // DrainedEntry(...)` produced no value").
+            //
+            // `wrapNullablePositionalPayload` IS that wrap -- the ONE
+            // definition the record positional constructors already use
+            // (#5037) -- and it also carries §5.1's numeric widening to the
+            // carrier's PAYLOAD width, so a `double?` slot takes an `int`
+            // argument by the same rule the non-nullable slot does.
+            //
+            // A NULLABLE REFERENCE component is NOT wrapped: §8.3 / §9.1 lower
+            // a nullable reference type to a plain `ptr` whose null is a real
+            // null pointer, so its slot IS the pointer and the argument
+            // already has the slot's type.
             auto coerceCtorSlot = [&](llvm::Value* v, const ast::Expr& argExpr,
+                                       const sema::TypeRef* compTy,
                                        llvm::Type* slotTy) -> llvm::Value* {
-                if (!v || !slotTy || v->getType() == slotTy) return v;
+                if (!v || !slotTy) return v;
+                if (compTy && isNullableValueTy(compTy))
+                    return wrapNullablePositionalPayload(v, compTy, &argExpr);
+                if (v->getType() == slotTy) return v;
                 if (slotTy->isIntegerTy() && v->getType()->isIntegerTy())
                     return ctorIntTo(v, argExpr, slotTy);
                 return coerceNumericToType(v, slotTy,
@@ -11108,10 +11133,15 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                                 // numeric widening, so the argument is brought
                                 // to the slot's type before the type test
                                 // below.
-                                llvm::Value* k0 =
-                                    coerceCtorSlot(vals[0], *valExprs[0], kTy);
-                                llvm::Value* v0 =
-                                    coerceCtorSlot(vals[1], *valExprs[1], vTy);
+                                //
+                                // fix #10098 (§5.1, §7.2, stdlib §4.8,
+                                // v0.361): a NULLABLE VALUE component's slot is
+                                // the tagged carrier, so the argument is
+                                // wrapped into it.
+                                llvm::Value* k0 = coerceCtorSlot(
+                                    vals[0], *valExprs[0], rt->genericArgs[0], kTy);
+                                llvm::Value* v0 = coerceCtorSlot(
+                                    vals[1], *valExprs[1], rt->genericArgs[1], vTy);
                                 if (k0->getType() != kTy || v0->getType() != vTy)
                                     return nullptr;
                                 // §28.9 / §9.7: the record's OWN reference on a
@@ -11302,7 +11332,14 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // closed-constructor-surface gate REFUSED the legal
                 // construction `new DrainedEntry<double, R>(5, new R(1))`
                 // with "`new DrainedEntry(…)` produced no value".
-                keyVal = coerceCtorSlot(keyVal, *valExprs[0], kTy);
+                //
+                // fix #10098 (§5.1 "Nullable conversions", §7.2, stdlib §4.9,
+                // v0.361): a NULLABLE K's slot is the tagged
+                // `{i8 hasValue; K}` carrier, so the argument is wrapped into
+                // it — the same wrap `new DrainedEntry<int?, R>(1, new R(1))`
+                // needs to be admitted at all.
+                keyVal = coerceCtorSlot(keyVal, *valExprs[0],
+                                        rt->genericArgs[0], kTy);
                 if (keyVal->getType() != kTy) return nullptr;
                 // The VALUE field is the owned class instance: the `V` slot is
                 // a pointer (§4.9's `where V: class`), so the argument must
