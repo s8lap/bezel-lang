@@ -29838,6 +29838,35 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                     /*outWrapMade=*/nullptr,
                     /*srcOwnedByCallee=*/
                     returnSourceIsCalleeOwnedCollection(ci.exprBody));
+            // fix #9921 (§22.2 / §28.9, v0.361): the STRING twin of the
+            // closure mint just below — emitMethodBody's arrow arm's "#694
+            // residue-1" mint (and the `string?` half, #2262), which this
+            // monomorphized face never had; #9874 gave it to the inlined face
+            // (emitInlineGenericMethod). §22.2: "`=> expression` replaces the
+            // block", so the body IS the method's `return` operand and must
+            // mint what `return <expr>;` mints — which the block twin of this
+            // very function (the ReturnStmt arm, lowered under the same
+            // `currentReturnTypeNode_`) already does. The caller cannot tell
+            // the spellings apart: `isUserMethodStringReturnCall` classifies
+            // every call to a user method with a declared `string` / `string?`
+            // return as a +1 producer and releases the result once, so a
+            // borrow body (`=> _s`) handed back at +0 was over-released
+            // ("refcount over-release (string)"). Same predicate and the same
+            // transfer exclusions as emitMethodBody's arm (a +1 producer body
+            // or an owned local transfers its own reference). A bare
+            // type-parameter result (`Id<T>(x: T): T => x` at `T = string`)
+            // never reaches this arm: its declared type is not the primitive
+            // `string`, and its copy is minted at the call site (#5301).
+            if (rv && currentReturnTypeNode_ && rv->getType()->isPointerTy()) {
+                const sema::TypeRef* declRetStr =
+                    ctx_.resolvedType(*currentReturnTypeNode_);
+                if (declRetStr &&
+                    declRetStr->kind == sema::TypeRef::Kind::Primitive &&
+                    declRetStr->primitive == sema::PrimitiveType::String &&
+                    !isPlusOneStringProducer(ci.exprBody) &&
+                    !returnedStringLocalOwnsPlusOne(ci.exprBody))
+                    emitStringRetain(rv);
+            }
             // fix #8141 (§22.2 / §28.9 / §21.7, v0.355): the closure +1 mint
             // of the ReturnStmt arm's "#429 (closure RETURN category)"
             // (LlvmBackend_Stmts.cpp), which this face — the monomorphized
