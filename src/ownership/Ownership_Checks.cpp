@@ -10977,8 +10977,9 @@ bool MethodOwnership::receiverCarriesBorrowForSink(
 }
 
 // fix #9293 (§9.4 *The receiver value is fixed at the call*, §27.6, §28.14,
-// v0.361): true when the capture of the receiver contributes NOTHING to a
-// closure's source set — a VALUE-KIND receiver whose type holds no borrows.
+// v0.361): what the capture of the receiver contributes to a closure's
+// source set — NOTHING (Free) for a VALUE-KIND receiver whose type holds no
+// borrows.
 //
 // §27.6 (v0.361) captures the instance "by reference for class- or
 // interface-typed receivers, by copy for value-shaped receivers — a record, an
@@ -10997,31 +10998,182 @@ bool MethodOwnership::receiverCarriesBorrowForSink(
 // while a value-shaped receiver that holds no borrow contributes nothing and
 // the closure is capture-free.
 //
-// The receiver's type is read at its DECLARATION, exactly as the sink rule's
-// own leg reads it (receiverCarriesBorrowForSink above): a generic value
-// kind's counts are read at each instantiation (§3.6 rule 2), and the
-// declaration-site reading of a generic record's type-parameter field is the
-// borrow-free one (the per-instantiation question is the sink leg's to
-// record). // per §9.4, §27.6, §28.14
-bool MethodOwnership::receiverCaptureContributesNothing() const {
+// fix-forward 2 (§9.4, §3.6 rule 2, §9.7, §13.2, v0.361): the verdict is
+// THREE-valued, because the first reading of this predicate — "the
+// receiver's type is read at its DECLARATION" — was wrong for a GENERIC
+// record. §9.4: "For a generic value kind both counts are read at each
+// instantiation (§3.6 rule 2)", and §9.7: "Reference-typed fields in records
+// are always borrows". A `record Rec<T>(x: T)` holds no borrow at `Rec<int>`
+// and holds one at `Rec<C>` for a class `C`; reading the declaration (where a
+// bare `T` component reads as borrow-free) admitted `this.Get`, a lambda over
+// `this`, and the bare `Get` at a `return`ed `scoped` construction, and at
+// `Rec<C>` the closure kept a copy of a borrow of a dead `C` — a
+// heap-use-after-free (MEASURED by review rev-m25). The extension channel
+// dropped the head's type arguments, so `extension Rec<C>` read as `Rec`'s
+// declaration too.
+//
+// The three verdicts:
+//   - Free: a value kind that holds no borrow at every instantiation the
+//     receiver can denote — a non-generic borrow-free record, an enum, a
+//     borrow-free copyable choice, a generic record whose type-parameter
+//     components carry no borrow even at a REFERENCE substitution (the
+//     strongest one: a class argument makes every reference-typed slot a
+//     borrow, §9.7), or an extension head whose arguments are all concrete
+//     and hold none (`extension Rec<int>`).
+//   - Bearing: a class or interface (captured by reference, §27.6), a value
+//     kind that holds a borrow as read here (`extension Rec<C>`, a record
+//     with a class component), and — conservatively — an instantiation-
+//     dependent receiver some of whose instantiations this compilation
+//     cannot see: a `public` record (§13.1: visible to "anyone who can see
+//     the enclosing context", so an importing module may form `Rec<C>`, and
+//     no pass ever judges that site — the #6767 cross-module residual), a
+//     `public` extension member, an imported record, or an extension head
+//     whose argument nests a type parameter (`extension Rec<Box<T>>`).
+//   - PerInstantiation: an instantiation-dependent receiver whose every
+//     instantiation that can reach the body is named in this compilation — a
+//     member of a local, non-`public` generic record (§13.2: the default
+//     top-level visibility is `internal`, and §2.8.1: "`internal` is closed
+//     by compilation"), or a non-`public` extension member over such a
+//     record. The admission records an obligation, and each
+//     instantiation site decides it
+//     (checkGenericScopedAdmissionInstantiations).
+// per §9.4, §27.6, §28.14
+namespace {
+// A bare type-parameter reference: a declaration-less, argument-less,
+// non-nullable Named TypeRef (`T`).
+bool isBareTypeParamRef(const sema::TypeRef* t) {
+    return t && t->kind == sema::TypeRef::Kind::Named && !t->declaration &&
+           t->genericArgs.empty() && !t->nullable;
+}
+// Does `t` name, at any depth of its type arguments or inline-array element,
+// a declaration-less argument-less head — a type parameter (or a name this
+// pass cannot classify)? Such a type is not a concrete instantiation.
+bool mentionsOpenTypeName(const sema::TypeRef* t, int depth = 0) {
+    if (!t || depth > 32) return t != nullptr;
+    switch (t->kind) {
+        case sema::TypeRef::Kind::Named:
+            if (!t->declaration && t->genericArgs.empty()) return true;
+            for (const sema::TypeRef* a : t->genericArgs)
+                if (mentionsOpenTypeName(a, depth + 1)) return true;
+            return false;
+        case sema::TypeRef::Kind::InlineArray:
+            return mentionsOpenTypeName(t->arrayElement, depth + 1);
+        default:
+            return false;
+    }
+}
+}  // namespace
+
+MethodOwnership::ScopedReceiverCapture
+MethodOwnership::scopedReceiverCaptureReading() const {
+    using R = ScopedReceiverCapture;
     // The receiver the §28.14 admission judges: the enclosing type for an
-    // ordinary member, the EXTENDED type for an extension member (§26.7).
-    sema::TypeSymbol* rt = scopedAdmissionReceiverType_
-                                ? scopedAdmissionReceiverType_
-                                : receiverType_;
-    // No receiver (a static member): there is no receiver value to copy, so
-    // nothing is read here — the capture stays capture-bearing.
-    if (!rt) return false;
+    // ordinary member, the EXTENDED type — its resolved head, type arguments
+    // included — for an extension member (§26.7).
+    sema::TypeRef self;
+    const sema::TypeRef* head = scopedAdmissionReceiverHead_;
+    if (!head) {
+        // No receiver (a static member): there is no receiver value to copy,
+        // so nothing is read here — the capture stays capture-bearing.
+        if (!receiverType_) return R::Bearing;
+        self.kind = sema::TypeRef::Kind::Named;
+        self.declaration = receiverType_;
+        head = &self;
+    }
+    if (head->kind != sema::TypeRef::Kind::Named || !head->declaration)
+        return R::Bearing;
+    sema::TypeSymbol* rt = head->declaration;
     // A class- or interface-typed receiver is captured BY REFERENCE (§27.6) —
-    // a borrow of the caller's object, whose source it contributes.
-    if (rt->kind == ast::TypeDeclKind::Class ||
-        rt->kind == ast::TypeDeclKind::Interface)
-        return false;
-    // A value kind: the capture is a COPY of the receiver value (§27.6), and
-    // the copy contributes what the type holds — nothing where it holds no
-    // borrow (§9.4). A borrow-bearing record or choice, and a move-only
-    // choice, hold borrows, so their capture contributes sources.
-    return !receiverCarriesBorrowForSink(rt);
+    // a borrow of the caller's object, whose source it contributes. Every
+    // other non-record value kind (an enum; a choice, read at its
+    // declaration, its type-parameter payloads holding borrows there — the
+    // #6767 residual, conservative) keeps the first reading: the copy
+    // contributes what the type holds — nothing where it holds no borrow
+    // (§9.4); a borrow-bearing or move-only choice holds borrows.
+    if (rt->kind != ast::TypeDeclKind::Record)
+        return receiverCarriesBorrowForSink(rt) ? R::Bearing : R::Free;
+    // A record, read under the head's substitution (§9.7's field kinds over
+    // every instance storage member, each bare-parameter component resolved
+    // to its type argument): a borrow held there is held at every
+    // instantiation the receiver denotes.
+    if (recordInstantiationCarriesBorrow(head)) return R::Bearing;
+    if (rt->genericParams.empty()) return R::Free;
+    // The parameters the receiver leaves OPEN, substituted by a reference
+    // type: a member body's receiver leaves every parameter of its record
+    // open; an extension head leaves open each argument that is a bare type
+    // parameter of the block. An argument that NESTS one (`Rec<Box<T>>`)
+    // reaches no instantiation site this pass can follow — conservative.
+    sema::TypeSymbol probeClass;
+    probeClass.kind = ast::TypeDeclKind::Class;
+    probeClass.name = "a reference type";
+    sema::TypeRef probeRef;
+    probeRef.kind = sema::TypeRef::Kind::Named;
+    probeRef.declaration = &probeClass;
+    sema::TypeRef probeInst;
+    probeInst.kind = sema::TypeRef::Kind::Named;
+    probeInst.declaration = rt;
+    bool anyOpen = false;
+    if (head->genericArgs.empty()) {
+        probeInst.genericArgs.assign(rt->genericParams.size(), &probeRef);
+        anyOpen = !rt->genericParams.empty();
+    } else {
+        for (sema::TypeRef* a : head->genericArgs) {
+            if (isBareTypeParamRef(a)) {
+                probeInst.genericArgs.push_back(&probeRef);
+                anyOpen = true;
+            } else if (mentionsOpenTypeName(a)) {
+                return R::Bearing;
+            } else {
+                probeInst.genericArgs.push_back(a);
+            }
+        }
+    }
+    // Every argument concrete (decided above), or no type-parameter-typed
+    // component holds a borrow even at a reference substitution: no
+    // instantiation holds one.
+    if (!anyOpen || !recordInstantiationCarriesBorrow(&probeInst))
+        return R::Free;
+    // Instantiation-dependent. Decided per instantiation only when every
+    // instantiation that can reach this body is named in this compilation and
+    // a collector is installed to join the obligation against them;
+    // otherwise the conservative reading (r30-c1's verdict for `this.Get`):
+    //   - an imported record (no local declaration): an imported generic can
+    //     hand this compilation an instantiation it never names;
+    //   - a `public` record: an importing module may name any instantiation
+    //     of it (§13.1);
+    //   - a `public` extension member: an importing module may call it at any
+    //     instantiation of the extended record;
+    //   - any member, extension members included, over a `public` record.
+    if (!activeGenericReceiverCaptureObligations() || !rt->decl)
+        return R::Bearing;
+    if (rt->visibility == ast::Visibility::Public ||
+        (scopedAdmissionReceiverHead_ && scopedAdmissionMemberExported_))
+        return R::Bearing;
+    return R::PerInstantiation;
+}
+
+// fix-forward 2 (§9.4, §3.6 rule 2, §28.14, v0.361): the PerInstantiation
+// verdict's obligation — joined by checkGenericScopedAdmissionInstantiations
+// at the end of the pass.
+void MethodOwnership::recordScopedAdmissionObligation(
+    const ast::IdentifierExpr& cap) {
+    std::vector<GenericReceiverCaptureObligation>* sink =
+        activeGenericReceiverCaptureObligations();
+    if (!sink) return;
+    const sema::TypeSymbol* rec =
+        scopedAdmissionReceiverHead_ ? scopedAdmissionReceiverHead_->declaration
+                                     : receiverType_;
+    if (!rec) return;
+    for (const GenericReceiverCaptureObligation& o : *sink)
+        if (o.scopedAdmission && o.id == &cap) return;
+    GenericReceiverCaptureObligation o;
+    o.record = rec;
+    o.member = receiverMemberName_;
+    o.capture = std::string(cap.name);
+    o.loc = cap.span.begin;
+    o.id = &cap;
+    o.scopedAdmission = true;
+    sink->push_back(std::move(o));
 }
 
 // fix #6721 (§9.4, v0.340): "In a move-only receiver's member body a lambda's
@@ -11593,6 +11745,242 @@ void MethodOwnership::checkGenericReceiverCaptureInstantiations(
                                    "`");
                 work.push_back(std::move(q));
             }
+        }
+    }
+}
+
+// fix #9293 fix-forward 2 (§9.4, §3.6 rule 2, §9.7, §28.14, v0.361): the
+// join of the §28.14 admission's PerInstantiation obligations
+// (scopedReceiverCaptureReading). §9.4: "For a generic value kind both counts
+// are read at each instantiation (§3.6 rule 2)", and §3.6 rule 2 makes it "a
+// requirement of the constructed type, checked at every site that names it
+// whether or not the program reaches that member". Each site naming the
+// obligated record is followed to a CONCRETE instantiation:
+//   - its arguments concrete: the instantiation is judged — a receiver value
+//     that holds a borrow there makes the closure capture-bearing, and the
+//     site is rejected;
+//   - an argument that is a bare type parameter of the generic type whose
+//     body the site sits in (`Outer<U>` holding `Rec<U>`): followed through
+//     that type's own sites, when that type is local and not `public` (so
+//     every one of its instantiations is formed here too); the record's own
+//     `Rec<T>` inside `Rec` is the identity and is decided by `Rec`'s sites;
+//   - anything else (an argument naming a generic METHOD's parameter, whose
+//     instantiations are not recorded; a nested open argument; a chain into
+//     a `public` or imported generic type): no concrete instantiation is
+//     reachable here, so the obligation cannot be discharged and the closure
+//     is rejected where it is formed — the conservative reading.
+void MethodOwnership::checkGenericScopedAdmissionInstantiations(
+    const std::vector<GenericReceiverCaptureObligation>& obligations,
+    const std::vector<sema::RecordedTypeInstantiation>& sites,
+    const std::vector<ExtensionHeadSpan>& extensionHeads) {
+    // The obligated records, in the order their obligations were recorded.
+    std::vector<const sema::TypeSymbol*> records;
+    for (const GenericReceiverCaptureObligation& o : obligations) {
+        if (!o.scopedAdmission || !o.record) continue;
+        if (std::find(records.begin(), records.end(), o.record) ==
+            records.end())
+            records.push_back(o.record);
+    }
+    std::set<std::pair<const void*, const sema::TypeSymbol*>> reported;
+    std::set<const ast::IdentifierExpr*> reportedClosure;
+    for (const sema::TypeSymbol* rec : records) {
+        const GenericReceiverCaptureObligation* first = nullptr;
+        for (const GenericReceiverCaptureObligation& o : obligations)
+            if (o.scopedAdmission && o.record == rec) {
+                first = &o;
+                break;
+            }
+        // One template slot of `rec`'s argument list: a concrete type, or the
+        // index of a type parameter of the generic type being followed.
+        struct Slot {
+            const sema::TypeRef* concrete = nullptr;
+            std::size_t param = 0;
+        };
+        const sema::RecordedTypeInstantiation* undecidedAt = nullptr;
+        std::set<std::pair<const sema::TypeSymbol*, std::vector<std::uintptr_t>>>
+            followed;
+        // Judge `args` (rec's arguments) at `site`, following a chain through
+        // `site.enclosingType`'s own sites when the arguments name its
+        // parameters. `depth` bounds the chain.
+        std::function<void(const std::vector<const sema::TypeRef*>&,
+                           const sema::RecordedTypeInstantiation&, int)>
+            follow = [&](const std::vector<const sema::TypeRef*>& args,
+                         const sema::RecordedTypeInstantiation& site,
+                         int depth) {
+            if (undecidedAt) return;
+            for (const sema::TypeRef* a : args)
+                if (!a || a->kind == sema::TypeRef::Kind::Error) return;
+            bool allConcrete = true;
+            for (const sema::TypeRef* a : args)
+                if (mentionsOpenTypeName(a)) allConcrete = false;
+            if (allConcrete) {
+                sema::TypeRef inst;
+                inst.kind = sema::TypeRef::Kind::Named;
+                inst.declaration = const_cast<sema::TypeSymbol*>(rec);
+                for (const sema::TypeRef* a : args)
+                    inst.genericArgs.push_back(const_cast<sema::TypeRef*>(a));
+                if (!recordInstantiationCarriesBorrow(&inst)) return;
+                if (!reported
+                         .insert({site.siteKey ? site.siteKey : &site, rec})
+                         .second)
+                    return;
+                std::string offending;
+                for (std::size_t i = 0; i < args.size(); ++i) {
+                    std::unordered_set<const sema::TypeRef*> seenArg;
+                    if (!recordFieldIsBorrowCarrying(args[i], seenArg, nullptr))
+                        continue;
+                    std::string pn =
+                        i < rec->genericParams.size() && rec->genericParams[i]
+                            ? std::string(rec->genericParams[i]->name)
+                            : std::string("?");
+                    if (!offending.empty()) offending += ", ";
+                    offending += "`" + spellTypeArgForDiag(args[i]) +
+                                 "` for `" + pn + "`";
+                }
+                // Reached through a chain, the site names the OUTER type.
+                std::string named = "`" + spellTypeArgForDiag(&inst) + "`,";
+                if (depth > 0 && site.type) {
+                    sema::TypeRef outerInst;
+                    outerInst.kind = sema::TypeRef::Kind::Named;
+                    outerInst.declaration = site.type;
+                    for (sema::TypeRef* a : site.argRefs)
+                        outerInst.genericArgs.push_back(a);
+                    named = "`" + spellTypeArgForDiag(&outerInst) +
+                            "`, which instantiates " + named;
+                }
+                report(Severity::Error, site.loc,
+                       std::string("this site names ") + named +
+                           " an instantiation of the generic record `" +
+                           std::string(rec->name) +
+                           "` whose receiver value holds borrows" +
+                           (offending.empty()
+                                ? std::string()
+                                : " — the type argument " + offending +
+                                      " is or holds a reference, and a "
+                                      "record's reference-typed fields are "
+                                      "borrows (§9.7)") +
+                           "; `" + std::string(rec->name) + "`'s member `" +
+                           (first->member.empty() ? std::string("?")
+                                                  : first->member) +
+                           "` passes a closure that captures " +
+                           (first->capture == "this" || first->capture == "base"
+                                ? "`" + first->capture + "`"
+                                : "the receiver (`" + first->capture +
+                                      "` reads `this`)") +
+                           " (line " + std::to_string(first->loc.line) +
+                           ") to a `scoped` parameter whose call's bounding "
+                           "object does not resolve to a `using var`/`await "
+                           "using var` local or to `this`, and at this "
+                           "instantiation that closure captures a copy of the "
+                           "receiver value carrying those borrows, so it is a "
+                           "capture-bearing closure, which §28.14 admits only "
+                           "under such a bounding object (§9.4, v0.361: for a "
+                           "generic value kind both counts are read at each "
+                           "instantiation; §3.6 rule 2: the requirement "
+                           "belongs to the constructed type and is checked at "
+                           "every site that names it, whether or not the "
+                           "member is reached). Bind the receiving object in "
+                           "a `using var`, or copy the data the closure needs "
+                           "into a local and capture that");
+                return;
+            }
+            const sema::TypeSymbol* outer = site.enclosingType;
+            // `Rec<T>` inside `extension Rec<T>` (the head itself, or a body
+            // naming the receiver's own type): the block's parameters are
+            // bound by the receiver, whose instantiation the sites that name
+            // it decide — the identity.
+            if (!outer && !site.methodGenericParams) {
+                for (const ExtensionHeadSpan& eh : extensionHeads) {
+                    if (eh.head != rec || site.loc.offset < eh.begin ||
+                        site.loc.offset >= eh.end ||
+                        eh.params.size() != args.size())
+                        continue;
+                    bool same = true;
+                    for (std::size_t k = 0; k < args.size(); ++k)
+                        if (!isBareTypeParamRef(args[k]) ||
+                            args[k]->headName() != eh.params[k])
+                            same = false;
+                    if (same) return;
+                }
+            }
+            std::vector<Slot> tmpl;
+            bool identity = outer == rec && args.size() == rec->genericParams.size();
+            for (std::size_t k = 0; k < args.size(); ++k) {
+                const sema::TypeRef* a = args[k];
+                if (!mentionsOpenTypeName(a)) {
+                    tmpl.push_back({a, 0});
+                    identity = false;
+                    continue;
+                }
+                const std::size_t pi = chainedParamIndex(
+                    a, outer, site.methodGenericParams);
+                if (pi == static_cast<std::size_t>(-1) || !isBareTypeParamRef(a)) {
+                    undecidedAt = &site;
+                    return;
+                }
+                if (pi != k) identity = false;
+                tmpl.push_back({nullptr, pi});
+            }
+            if (identity) return;  // `Rec<T>` in `Rec`: Rec's own sites decide
+            if (!outer || !outer->decl ||
+                outer->visibility == ast::Visibility::Public || depth > 16) {
+                undecidedAt = &site;
+                return;
+            }
+            std::vector<std::uintptr_t> key;
+            for (const Slot& sl : tmpl)
+                key.push_back(sl.concrete
+                                  ? reinterpret_cast<std::uintptr_t>(sl.concrete)
+                                  : static_cast<std::uintptr_t>(sl.param));
+            if (!followed.insert({outer, key}).second) return;
+            for (const sema::RecordedTypeInstantiation& s2 : sites) {
+                if (s2.type != outer) continue;
+                std::vector<const sema::TypeRef*> next;
+                bool ok = true;
+                for (const Slot& sl : tmpl) {
+                    if (sl.concrete) {
+                        next.push_back(sl.concrete);
+                    } else if (sl.param < s2.argRefs.size()) {
+                        next.push_back(s2.argRefs[sl.param]);
+                    } else {
+                        ok = false;
+                    }
+                }
+                if (!ok) continue;
+                follow(next, s2, depth + 1);
+                if (undecidedAt) return;
+            }
+        };
+        for (const sema::RecordedTypeInstantiation& site : sites) {
+            if (site.type != rec) continue;
+            std::vector<const sema::TypeRef*> args(site.argRefs.begin(),
+                                                   site.argRefs.end());
+            follow(args, site, 0);
+            if (undecidedAt) break;
+        }
+        if (!undecidedAt) continue;
+        for (const GenericReceiverCaptureObligation& o : obligations) {
+            if (!o.scopedAdmission || o.record != rec) continue;
+            if (!reportedClosure.insert(o.id).second) continue;
+            report(Severity::Error, o.loc,
+                   std::string("a capture-bearing closure is not admitted "
+                               "here: the call's bounding object does not "
+                               "resolve to a `using var`/`await using var` "
+                               "local or to `this` (§28.14), and the closure "
+                               "captures a copy of the receiver value of the "
+                               "generic record `") +
+                       std::string(rec->name) +
+                       "`, which holds borrows at an instantiation whose "
+                       "type argument is or holds a reference (§9.4, §9.7: "
+                       "for a generic value kind both counts are read at "
+                       "each instantiation) — and the site at line " +
+                       std::to_string(undecidedAt->loc.line) + " names `" +
+                       std::string(rec->name) +
+                       "` at a type argument this compilation cannot follow "
+                       "to a concrete instantiation (§3.6 rule 2), so no "
+                       "instantiation can admit it; bind the receiving "
+                       "object in a `using var`, or copy the data the "
+                       "closure needs into a local and capture that");
         }
     }
 }
@@ -36665,8 +37053,28 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
     // captured by reference — a borrow of the caller's object — and the
     // capture stays capture-bearing, so the bounding-object resolution below
     // judges it.
-    if (capturesImplicitThis && !receiverCaptureContributesNothing())
-        anyCapture = true;
+    //
+    // fix-forward 2 (§9.4, §3.6 rule 2, v0.361): a GENERIC record receiver
+    // whose verdict is each instantiation's (PerInstantiation) is not counted
+    // here; if nothing else makes the argument capture-bearing and the
+    // bounding object resolves to nothing, the closure is admitted exactly at
+    // the instantiations that hold no borrow, and an obligation is recorded
+    // for the instantiation sites to decide (below).
+    const ast::IdentifierExpr* perInstantiationCapture = nullptr;
+    auto judgeReceiverCapture = [&](const ast::IdentifierExpr* cap) {
+        switch (scopedReceiverCaptureReading()) {
+            case ScopedReceiverCapture::Free:
+                break;
+            case ScopedReceiverCapture::Bearing:
+                anyCapture = true;
+                break;
+            case ScopedReceiverCapture::PerInstantiation:
+                if (!perInstantiationCapture) perInstantiationCapture = cap;
+                break;
+        }
+    };
+    if (capturesImplicitThis)
+        judgeReceiverCapture(dynamic_cast<const ast::IdentifierExpr*>(&arg));
     for (const ast::IdentifierExpr* id : rawIds) {
         if (id->name == "this" || id->name == "base") {
             // fix #9293 follow-up (§9.4, §27.6, §28.14, v0.361): the SAME
@@ -36676,9 +37084,9 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             // holds no borrows contributes nothing (§9.4), so the closure is
             // capture-free. (A class- or interface-typed receiver is captured
             // by reference and contributes its source: unchanged.)
-            if (!receiverCaptureContributesNothing())
-                anyCapture = true;  // a borrow of the receiver — needs a bound,
-                                    // but always precedes every local
+            judgeReceiverCapture(id);  // a borrow of the receiver (when
+                                       // capture-bearing) — needs a bound,
+                                       // but always precedes every local
             continue;
         }
         sema::Symbol* sym = ctx_.exprSymbol(*id);
@@ -36788,14 +37196,29 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
         // TypeSymbol / const / enum constant / module: not a capture.
     }
 
-    if (!anyCapture) return;  // capture-free callbacks are always admitted
-
     // §28.14 (v0.180): an `event += handler` store carries the event member-
     // access as `eventTarget`; its chain head is the bounding object (form 4).
     // Every other admission resolves through the call's callee/using-var path.
-    const ScopedBound bound =
-        eventTarget ? resolveChainHead(eventTarget)
-                    : scopedBoundingLocal(callNode, callee, ne);
+    auto resolveBound = [&]() {
+        return eventTarget ? resolveChainHead(eventTarget)
+                           : scopedBoundingLocal(callNode, callee, ne);
+    };
+    if (!anyCapture) {
+        // fix-forward 2 (§9.4, §3.6 rule 2, §28.14, v0.361): the receiver's
+        // capture is the only one, and whether it is capture-bearing is each
+        // instantiation's question. Where the bounding object resolves, the
+        // argument is admitted at every instantiation (a capture-bearing one
+        // included: the receiver precedes every local, so no order or freeze
+        // constraint arises). Where it resolves to nothing, the closure is
+        // admitted only at the instantiations whose receiver value holds no
+        // borrow: record the obligation.
+        if (perInstantiationCapture &&
+            resolveBound().kind == ScopedBound::Kind::None)
+            recordScopedAdmissionObligation(*perInstantiationCapture);
+        return;  // capture-free callbacks are always admitted
+    }
+
+    const ScopedBound bound = resolveBound();
     if (bound.kind == ScopedBound::Kind::None) {
         report(Severity::Error, arg.span.begin,
                "a capture-bearing closure is not admitted here: the call's "

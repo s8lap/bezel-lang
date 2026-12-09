@@ -56,6 +56,14 @@ struct GenericReceiverCaptureObligation {
     SourceLocation loc;    // the capturing identifier
     const ast::IdentifierExpr* id = nullptr;  // dedup key (a body may be
                                               // walked more than once)
+    // fix #9293 fix-forward 2 (§9.4, §3.6 rule 2, §28.14, v0.361): TRUE for
+    // the §28.14 caller-side ADMISSION's obligation, not the §28.3 sink
+    // rule's: a closure over the receiver of a generic record, passed to a
+    // `scoped` parameter whose bounding object resolves to nothing, is
+    // capture-free exactly at the instantiations whose receiver value holds
+    // no borrow. Joined by checkGenericScopedAdmissionInstantiations; `what`
+    // is unused.
+    bool scopedAdmission = false;
 };
 // The collector checkOwnership installs for the duration of one pass (null
 // outside one: a MethodOwnership run elsewhere records nothing).
@@ -705,8 +713,17 @@ public:
     // extended value (§26.7), and §9.4 reads a value-kind extension receiver
     // exactly as a value-kind member's. Unset for an ordinary member, whose
     // receiver type is the enclosing type (receiverType_).
-    void setScopedAdmissionReceiverType(sema::TypeSymbol* ts) {
-        scopedAdmissionReceiverType_ = ts;
+    //
+    // fix-forward 2: the RESOLVED head, type arguments included (§9.4: "For a
+    // generic value kind both counts are read at each instantiation").
+    void setScopedAdmissionReceiverHead(const sema::TypeRef* head) {
+        scopedAdmissionReceiverHead_ = head;
+    }
+    // fix #9293 fix-forward 2 (§26.3, §2.8.1, v0.361): the member is an
+    // EXTENSION member declared `public`, so an importing module may call it
+    // at an instantiation this compilation never forms.
+    void setScopedAdmissionMemberExported(bool exported) {
+        scopedAdmissionMemberExported_ = exported;
     }
     // fix #6767: the instance member whose body is analysed, named by the
     // per-instantiation receiver-capture diagnostic.
@@ -735,6 +752,27 @@ public:
         genericScopeEnclosingParams_ = enclosingParams;
         genericScopeEnclosingConstraints_ = enclosingConstraints;
     }
+    // fix #9293 fix-forward 2 (§9.4, §3.6 rule 2, §28.14, v0.361): the
+    // end-of-pass join of the §28.14 admission's per-instantiation
+    // obligations (GenericReceiverCaptureObligation::scopedAdmission). A
+    // site naming a concrete instantiation whose receiver value holds a
+    // borrow is rejected at that site; an obligation some site cannot decide
+    // (its argument names a type parameter this compilation cannot follow to
+    // a concrete instantiation) is rejected at the closure.
+    //
+    // `extensionHeads` are the source file's extension blocks over a generic
+    // record, so the block's own head site (`extension Rec<T>`, which names
+    // `Rec` at the block's parameters and sits in no type body) reads as the
+    // identity it is.
+    struct ExtensionHeadSpan {
+        std::uint32_t begin = 0, end = 0;  // the block's source offsets
+        const sema::TypeSymbol* head = nullptr;
+        std::vector<std::string_view> params;  // its head's argument names
+    };
+    void checkGenericScopedAdmissionInstantiations(
+        const std::vector<GenericReceiverCaptureObligation>& obligations,
+        const std::vector<sema::RecordedTypeInstantiation>& sites,
+        const std::vector<ExtensionHeadSpan>& extensionHeads);
     // fix #6767: the end-of-pass join — every site naming an instantiation
     // of an obligated record (directly, or through a chain of generic types
     // whose parameter it is substituted by) whose receiver holds a borrow
@@ -6252,8 +6290,27 @@ private:
     // is capture-free". A class- or interface-typed receiver is captured BY
     // REFERENCE — a borrow of the caller's object — and contributes its
     // source, so the closure stays capture-bearing.
-    bool receiverCaptureContributesNothing() const;
-    sema::TypeSymbol* scopedAdmissionReceiverType_ = nullptr;
+    //
+    // fix #9293 fix-forward 2 (§9.4 "For a generic value kind both counts are
+    // read at each instantiation (§3.6 rule 2)", §9.7, v0.361): the verdict
+    // is THREE-valued. A generic record receiver whose type-parameter-typed
+    // storage would hold a borrow at a reference substitution is neither
+    // capture-free nor capture-bearing at its declaration: its verdict is
+    // each instantiation's. It is PerInstantiation when every instantiation
+    // that can reach the closure is named in this compilation — a member of
+    // a local record that is not `public` (§2.8.1: `internal` "is closed by
+    // compilation"), or a non-`public` extension member over such a record —
+    // and capture-bearing otherwise: an instantiation formed in an importing
+    // module, or one an imported generic forms without this compilation
+    // naming it, is never judged here (the #6767 cross-module residual).
+    enum class ScopedReceiverCapture { Free, Bearing, PerInstantiation };
+    ScopedReceiverCapture scopedReceiverCaptureReading() const;
+    const sema::TypeRef* scopedAdmissionReceiverHead_ = nullptr;
+    bool scopedAdmissionMemberExported_ = false;
+    // Records the PerInstantiation verdict's obligation for the closure whose
+    // receiver capture is `cap` (the `this`/`base` identifier, or the bare
+    // method group).
+    void recordScopedAdmissionObligation(const ast::IdentifierExpr& cap);
     // Reports the sink-rule rejection for a receiver capture at `site`
     // (`what` names the position, e.g. "returned from the method").
     void reportReceiverCaptureAtSink(const ast::IdentifierExpr& id,

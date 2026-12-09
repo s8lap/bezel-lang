@@ -99,7 +99,24 @@
 // conformance-corpus candidate under the lane's `probes/corpus-candidates/`
 // directory.
 
+// THE GENERIC RECORD RECEIVER (fix-forward 2, the rows from `generic_` on).
+// The value-kind guard above read a GENERIC record receiver at its
+// DECLARATION, where a bare `T` component reads as borrow-free. §9.4 (v0.361):
+// "For a generic value kind both counts are read at each instantiation (§3.6
+// rule 2)", and §9.7: "Reference-typed fields in records are always borrows".
+// So `record Rec<T>(x: T) where T: class, IGet` holds a borrow at `Rec<C>`,
+// and a closure over its receiver — `this.Get`, a lambda over `this`, the bare
+// `Get` — captures a copy of that borrow: capture-bearing, so §28.14 rejects
+// it at a `return`ed construction. MEASURED on the guard's tree (review
+// rev-m25): each such program is ADMITTED and is a heap-use-after-free at
+// run time; the same through `extension Rec<T>` and through an extension over
+// an imported `RG<T> where T: class`. Every such row is RED on that tree (the
+// program compiles) and GREEN with the fix (rejected, with the §28.14
+// diagnostic). The `Rec<int>` admit twin is spec-decided and green on the
+// base, so it is a conformance-corpus candidate, not a row.
+
 #include <string>
+#include <vector>
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
@@ -108,7 +125,9 @@
 using bezel::test::checkedToolchainSkipped;
 using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::JitResult;
+using bezel::test::ModuleSource;
 using bezel::test::runAot;
+using bezel::test::runAotModules;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -168,6 +187,168 @@ const char kValueReceiverRepro[] =
     "    return 0; "
     "  end Main; "
     "end P;";
+
+// The review's generic-record repro (rev-m25 g06): a record over a class
+// type parameter, whose member hands a closure over its receiver to the
+// `scoped` ctor parameter of a `return`ed construction. `%VIS%` is the
+// record's visibility, `%ARG%` the closure argument.
+std::string genericRecordRepro(const std::string& vis, const std::string& arg) {
+    return "module M; "
+           "public class H "
+           "  private scoped cb: () -> int; "
+           "  public constructor(scoped f: () -> int) this.cb := f; end constructor; "
+           "  public method Run(): int => cb(); "
+           "end H; "
+           "public interface IGet "
+           "  method Get(): int; "
+           "end IGet; "
+           "public class C: IGet "
+           "  public v: int; "
+           "  public constructor(x: int) v := x; end constructor; "
+           "  public method Get(): int => v; "
+           "end C; " +
+           vis +
+           "record Rec<T>(x: T) where T: class, IGet "
+           "  public method Get(): int => x.Get(); "
+           "  public method Make(): owned H "
+           "    return new H(" + arg + "); "
+           "  end Make; "
+           "end Rec; "
+           "public static class Program "
+           "  public static method Mk(): owned H "
+           "    var c := new C(7); "
+           "    var r := new Rec<C>(c); "
+           "    return r.Make(); "
+           "  end Mk; "
+           "  public static method Main(): int "
+           "    using var h := Mk(); "
+           "    Console.WriteLine(h.Run()); "
+           "    return 0; "
+           "  end Main; "
+           "end Program;";
+}
+
+// The review's extension repro (rev-m25 g04_ext_generic_lambda): the closure
+// is formed in a `public` member of `extension Rec<T>`; `Rec<C>`'s component
+// is a borrow of `holder.c`, which is replaced (and disposed) before the
+// closure runs.
+const char kGenericExtensionRepro[] =
+    "module M; "
+    "public class H "
+    "  private scoped cb: () -> int; "
+    "  public constructor(scoped f: () -> int) this.cb := f; end constructor; "
+    "  public method Run(): int => cb(); "
+    "end H; "
+    "public interface IGet "
+    "  method Get(): int; "
+    "end IGet; "
+    "public class C: IGet "
+    "  public v: int; "
+    "  public constructor(x: int) v := x; end constructor; "
+    "  public method Get(): int => v; "
+    "end C; "
+    "public record Rec<T>(x: T) where T: IGet "
+    "  public method Get(): int => x.Get(); "
+    "end Rec; "
+    "extension Rec<T> where T: IGet "
+    "  public method Make(): owned H "
+    "    return new H(lambda(): int => this.Get()); "
+    "  end Make; "
+    "end; "
+    "public class Holder "
+    "  public owned c: C; "
+    "  public constructor() c := new C(7); end constructor; "
+    "end Holder; "
+    "public static class Program "
+    "  public static method Main(): int "
+    "    var holder := new Holder(); "
+    "    var r := new Rec<C>(holder.c); "
+    "    var h := r.Make(); "
+    "    holder.c := new C(8); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+
+// The review's cross-module repro (rev-m25 x3): the generic record is
+// IMPORTED (`RG<T> where T: class`), and the importer's extension over it
+// forms the closure.
+const char kImportedGenericLib[] =
+    "module Lib9293G; "
+    "public class Log "
+    "  public v: int; "
+    "  public constructor(x: int) v := x; end constructor; "
+    "end Log; "
+    "public record RG<T>(x: T) where T: class "
+    "  public method Get(): int => 3; "
+    "end RG;";
+const char kImportedGenericApp[] =
+    "module App9293G; "
+    "import Lib9293G; "
+    "public class H "
+    "  private scoped cb: () -> int; "
+    "  public constructor(scoped f: () -> int) this.cb := f; end constructor; "
+    "  public method Run(): int => cb(); "
+    "end H; "
+    "extension RG<T> where T: class "
+    "  public method Make(): owned H "
+    "    return new H(lambda(): int => this.Get()); "
+    "  end Make; "
+    "end; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var l := new Log(7); "
+    "    var r := new RG<Log>(l); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+
+// A CHAIN: an internal generic record `Outer<U>` names `Rec<U>`, and only
+// `Outer<C>`'s site makes `Rec`'s argument a reference type.
+const char kChainedInstantiationRepro[] =
+    "module M; "
+    "public class H "
+    "  private scoped cb: () -> int; "
+    "  public constructor(scoped f: () -> int) this.cb := f; end constructor; "
+    "  public method Run(): int => cb(); "
+    "end H; "
+    "public interface IGet "
+    "  method Get(): int; "
+    "end IGet; "
+    "public class C: IGet "
+    "  public v: int; "
+    "  public constructor(x: int) v := x; end constructor; "
+    "  public method Get(): int => v; "
+    "end C; "
+    "record Rec<T>(x: T) where T: class, IGet "
+    "  public method Get(): int => x.Get(); "
+    "  public method Make(): owned H "
+    "    return new H(this.Get); "
+    "  end Make; "
+    "end Rec; "
+    "record Outer<U>(u: U) where U: class, IGet "
+    "  public method Mk(): owned H "
+    "    var r := new Rec<U>(u); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "end Outer; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var c := new C(7); "
+    "    var o := new Outer<C>(c); "
+    "    return o.Mk(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
 
 bool diagContains(const JitResult& r, const char* sub) {
     for (const auto& d : r.diagnostics.diagnostics())
@@ -244,4 +425,77 @@ BEZEL_TEST(scoped_bare_instance_method_group_9293,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, "7\n");
     assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// fix-forward 2: the GENERIC record receiver (§9.4 "For a generic value kind
+// both counts are read at each instantiation (§3.6 rule 2)", §9.7, §27.6,
+// §28.14, v0.361). Each row is the review's measured heap-use-after-free:
+// RED on the value-kind guard's tree (the program compiles, and runs reading
+// a disposed `C`), GREEN with the fix (rejected at compile time with the
+// §28.14 diagnostic). The common needle is the rule's own phrase — the
+// closure is a capture-bearing closure §28.14 does not admit here.
+// ---------------------------------------------------------------------------
+namespace {
+void expectGenericReceiverRejected(const JitResult& r) {
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagContains(r, "capture-bearing closure"));
+    BEZEL_EXPECT_TRUE(diagContains(r, "§28.14"));
+}
+}  // namespace
+
+// `public record Rec<T>` at `Rec<C>`: the QUALIFIED `this.Get`.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           generic_record_receiver_this_method_group_at_class_arg_rejected) {
+    expectGenericReceiverRejected(
+        runAot(genericRecordRepro("public ", "this.Get")));
+}
+
+// The same, through a LAMBDA over `this`.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           generic_record_receiver_lambda_over_this_at_class_arg_rejected) {
+    expectGenericReceiverRejected(runAot(
+        genericRecordRepro("public ", "lambda(): int => this.Get()")));
+}
+
+// The same, through the BARE method group `Get`.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           generic_record_receiver_bare_method_group_at_class_arg_rejected) {
+    expectGenericReceiverRejected(runAot(genericRecordRepro("public ", "Get")));
+}
+
+// An INTERNAL generic record is decided at each instantiation (§3.6 rule 2):
+// the `Rec<C>` site names the instantiation whose receiver value holds a
+// borrow, and is rejected there.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           internal_generic_record_rejected_at_the_class_instantiation_site) {
+    JitResult r = runAot(genericRecordRepro("", "this.Get"));
+    expectGenericReceiverRejected(r);
+    BEZEL_EXPECT_TRUE(diagContains(r, "this site names `Rec<C>`"));
+}
+
+// The instantiation reached through a CHAIN (`Outer<C>` names `Rec<U>` at
+// `U = C`) is rejected at the `Outer<C>`-reached `Rec<U>` site.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           internal_generic_record_rejected_through_a_chained_instantiation) {
+    JitResult r = runAot(kChainedInstantiationRepro);
+    expectGenericReceiverRejected(r);
+    BEZEL_EXPECT_TRUE(
+        diagContains(r, "this site names `Outer<C>`, which instantiates `Rec<C>`"));
+}
+
+// `extension Rec<T>`: the extension head carries the type arguments, so the
+// extended receiver is read at each instantiation too (§26.7, §9.4).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           generic_extension_receiver_lambda_over_this_at_class_arg_rejected) {
+    expectGenericReceiverRejected(runAot(kGenericExtensionRepro));
+}
+
+// An extension over an IMPORTED generic record: `RG<Log>` holds a borrow.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           imported_generic_record_extension_lambda_at_class_arg_rejected) {
+    const std::vector<ModuleSource> mods{
+        ModuleSource{"Lib9293G", kImportedGenericLib},
+        ModuleSource{"App9293G", kImportedGenericApp}};
+    expectGenericReceiverRejected(runAotModules(mods, "App9293G"));
 }

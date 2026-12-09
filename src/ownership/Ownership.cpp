@@ -22978,13 +22978,17 @@ static sema::TypeSymbol* receiverTypeSymbolOf(const ast::TypeDecl* td,
 // The §28.14 caller-side admission reads the receiver's KIND to judge the
 // receiver capture; the sink rule's own receiver (receiverType_) is NOT set
 // for an extension member, and this rule does not read that one.
-static sema::TypeSymbol* extensionTargetSymbolOf(const ast::ExtensionDecl& ext,
-                                                 sema::SemaContext& ctx) {
+//
+// fix #9293 fix-forward 2 (§9.4, §3.6 rule 2, v0.361): the RESOLVED head
+// itself, type arguments included — not its bare declaration. §9.4: "For a
+// generic value kind both counts are read at each instantiation (§3.6 rule
+// 2)", so `extension Rec<C>` and `extension Rec<int>` receive different
+// verdicts, and `extension Rec<T>`'s verdict is the instantiations'.
+// Dropping the arguments read every one of them as `Rec`'s declaration.
+static const sema::TypeRef* extensionTargetHeadOf(const ast::ExtensionDecl& ext,
+                                                  sema::SemaContext& ctx) {
     if (!ext.targetType) return nullptr;
-    const sema::TypeRef* t = ctx.resolvedType(*ext.targetType);
-    if (!t || t->kind != sema::TypeRef::Kind::Named || !t->declaration)
-        return nullptr;
-    return t->declaration;
+    return ctx.resolvedType(*ext.targetType);
 }
 
 void checkMember(const ast::Member& m, sema::SemaContext& ctx,
@@ -23103,14 +23107,17 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // does not name. §9.4 reads a value-kind extension receiver exactly as
         // it reads a value-kind member's, so the extended type is what this
         // rule needs.
-        sema::TypeSymbol* scopedAdmissionReceiverType =
+        const sema::TypeRef* scopedAdmissionReceiverHead =
             enclosingExtension
-                ? extensionTargetSymbolOf(*enclosingExtension, ctx)
+                ? extensionTargetHeadOf(*enclosingExtension, ctx)
                 : nullptr;
         if (md->bodyKind == ast::MethodBodyKind::Block) {
             MethodOwnership mo(ctx);
             mo.setReceiverType(receiverType);
-            mo.setScopedAdmissionReceiverType(scopedAdmissionReceiverType);
+            mo.setScopedAdmissionReceiverHead(scopedAdmissionReceiverHead);
+            mo.setScopedAdmissionMemberExported(
+                enclosingExtension &&
+                md->visibility == ast::Visibility::Public);
             mo.setReceiverMemberName(std::string(md->name));
             // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, v0.359): the
             // body's generic scope, for the owning-collection element-category
@@ -24504,9 +24511,46 @@ bool checkOwnership(const ast::SourceFile& src, sema::SemaContext& ctx) {
     }
     std::vector<sema::RecordedTypeInstantiation> sites =
         sema::takeTypeInstantiations(ctx);
-    if (!obligations.empty() && !sites.empty()) {
+    // fix #9293 fix-forward 2 (§9.4, §3.6 rule 2, §28.14, v0.361): the same
+    // collector carries the §28.14 admission's per-instantiation obligations;
+    // each rule joins its own. An admission obligation is joined even when no
+    // site was recorded (a record never instantiated admits at no site).
+    std::vector<GenericReceiverCaptureObligation> sinkObligations;
+    std::vector<GenericReceiverCaptureObligation> admissionObligations;
+    for (GenericReceiverCaptureObligation& o : obligations)
+        (o.scopedAdmission ? admissionObligations : sinkObligations)
+            .push_back(std::move(o));
+    if (!sinkObligations.empty() && !sites.empty()) {
         MethodOwnership mo(ctx);
-        mo.checkGenericReceiverCaptureInstantiations(obligations, sites);
+        mo.checkGenericReceiverCaptureInstantiations(sinkObligations, sites);
+    }
+    if (!admissionObligations.empty()) {
+        MethodOwnership mo(ctx);
+        std::vector<MethodOwnership::ExtensionHeadSpan> extensionHeads;
+        for (const auto& d : src.topDecls) {
+            auto* ext = dynamic_cast<const ast::ExtensionDecl*>(d.get());
+            if (!ext || !ext->targetType) continue;
+            const sema::TypeRef* head = extensionTargetHeadOf(*ext, ctx);
+            if (!head || head->kind != sema::TypeRef::Kind::Named ||
+                !head->declaration || head->genericArgs.empty())
+                continue;
+            MethodOwnership::ExtensionHeadSpan eh;
+            eh.begin = ext->span.begin.offset;
+            eh.end = ext->span.end.offset;
+            eh.head = head->declaration;
+            bool allBare = true;
+            for (const sema::TypeRef* a : head->genericArgs) {
+                if (!a || a->kind != sema::TypeRef::Kind::Named ||
+                    a->declaration || !a->genericArgs.empty() || a->nullable) {
+                    allBare = false;
+                    break;
+                }
+                eh.params.push_back(a->headName());
+            }
+            if (allBare) extensionHeads.push_back(std::move(eh));
+        }
+        mo.checkGenericScopedAdmissionInstantiations(admissionObligations,
+                                                     sites, extensionHeads);
     }
     return !ctx.diagnostics().hasErrors();
 }
