@@ -33102,6 +33102,18 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                     if (tt && tt->kind == sema::TypeRef::Kind::Named &&
                         !tt->declaration && tt->headName() == "TextReader")
                         return true;
+                    // fix #10504 (stdlib §2.1 / §7.4, §7.5 / §28.9, v0.361):
+                    // the SAME `?.` member over the SYNTACTIC console reader
+                    // — `Console.In?.ReadLine()` / `Console.In?.ReadToEnd()`.
+                    //
+                    // The `?.` lowering (fix #10504, LlvmBackend_Calls2.cpp)
+                    // runs the `.` spelling's own read over the syntactic
+                    // receiver, which mints the same fresh rc := 1 string —
+                    // so without this arm the bind would take the BORROW
+                    // reading and every read would leak its line (the #9812
+                    // story, over the syntactic receiver).
+                    if (syntacticConsoleReader(ctx_, ncm->target.get()))
+                        return true;
                 }
             }
         }

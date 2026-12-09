@@ -75,6 +75,63 @@ enum class TextReaderReceiverKind {
     TypedValue, // `r.ReadToEnd()` on a value of the built-in `TextReader` type
 };
 
+// fix #10504 (stdlib §2.1 / §7.4, §7.5, v0.361): the ONE classifier for the
+// SYNTACTIC built-in console READER receiver — the `Console.In` PROPERTY READ.
+//
+// WHY A SECOND CLASSIFIER. The one above classifies a member CALL of the
+// built-in `Console` CLASS (`Console.ReadLine()`). This one classifies the
+// console's standard-input PROPERTY READ — a DIFFERENT shape (a property
+// read, not a call) — and the question is asked from TWO translation units
+// that must agree:
+//
+//   1. the NULL-CONDITIONAL lowering (fix #10504, LlvmBackend_Calls2.cpp):
+//      "is this `?.` receiver the syntactic console reader?", whose `.`
+//      twin the `.` spelling's own reader lowering then serves; and
+//
+//   2. the CONSUMER-SIDE classification (LlvmBackend_Setup.cpp's
+//      `Emitter::isPlusOneStringProducer`): "does this call mint a FRESH
+//      `string` the CALLER owns?" — the `?.` spelling of §7.4's `ReadLine` /
+//      `ReadToEnd` mints the same fresh rc := 1 production the `.` spelling
+//      does, so the `?.` spelling's line must be released too.
+//
+// ⇒ ONE classifier, so the two spellings of ONE member (§7.5) cannot drift.
+//
+// THE RECEIVER. stdlib §2.1 (v0.361) declares, on the built-in `Console`,
+//
+//   public static readonly property In: TextReader;
+//
+// The read itself is left UNTYPED by sema outside a call-argument position
+// (§2.1's rule — `consoleStreamArgumentType`), so the receiver is
+// recognised SYNTACTICALLY, exactly as `tryLowerConsoleCall` recognises
+// `Console.Out.WriteLine(x)`.
+//
+// ⇒ A VALUE named `Console` is member access, not the built-in class (fix
+// #8126, §2.7 rule 1, v0.355): the receiver test asks sema whether the
+// identifier may reach the built-in static arm.
+//
+// ⇒ A USER class named `Console` has its OWN member surface and its own
+// dispatch: `receiverMayReachBuiltinStaticArm` is false for it.
+//
+// THE ANSWER. Whether the node IS the standard-input property read — the
+// `Console.In` receiver of the `.` spelling's member access, and the
+// `Console.In` receiver of the `?.` spelling's null-conditional member
+// access (the two nodes differ in shape: the `.` spelling's receiver is the
+// `Console.In` read's PARENT, the `?.` spelling's is the `Console.In` read
+// itself).
+inline bool syntacticConsoleReader(const sema::SemaContext& ctx,
+                                   const ast::Expr* target) {
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(target);
+    if (!ma || !ma->target) return false;
+    if (ma->member != "In") return false;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+    if (!id || id->name != "Console") return false;
+    // fix #8126 (§2.7 rule 1, v0.355): a VALUE named `Console` is member
+    // access, not the built-in class.
+    if (!sema::receiverMayReachBuiltinStaticArm(ctx.exprSymbol(*id)))
+        return false;
+    return true;
+}
+
 // The RECEIVER of a built-in `TextReader` member access (§7.4): the ONE
 // recognition every member of the built-in reader shares.
 //
@@ -101,20 +158,8 @@ inline TextReaderReceiverKind classifyTextReaderReceiver(
     const ast::MemberAccessExpr& ma, const sema::SemaContext& ctx) {
     if (!ma.target) return TextReaderReceiverKind::None;
     // (1) `Console.In.<member>()` — the syntactic receiver.
-    if (auto* inner = dynamic_cast<const ast::MemberAccessExpr*>(
-            ma.target.get())) {
-        if (inner->member == "In" && inner->target) {
-            if (auto* cid = dynamic_cast<const ast::IdentifierExpr*>(
-                    inner->target.get())) {
-                // fix #8126 (§2.7 rule 1, v0.355): a VALUE named `Console` is
-                // member access, not the built-in class.
-                if (cid->name == "Console" &&
-                    sema::receiverMayReachBuiltinStaticArm(
-                        ctx.exprSymbol(*cid)))
-                    return TextReaderReceiverKind::ConsoleIn;
-            }
-        }
-    }
+    if (syntacticConsoleReader(ctx, ma.target.get()))
+        return TextReaderReceiverKind::ConsoleIn;
     // (2) a value of the built-in `TextReader` type.
     const sema::TypeRef* rt = ctx.exprType(*ma.target);
     if (rt && rt->kind == sema::TypeRef::Kind::Named && !rt->declaration &&

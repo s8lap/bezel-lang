@@ -44637,27 +44637,62 @@ static bool lazySentinelCommitsMemberName(std::string_view m) {
 //     surface.
 //
 // ⇒ BOTH receivers denote the same reader — standard input.
+//
+// fix #10504 (stdlib §2.1 / §7.4, §7.5, v0.361): the SYNTACTIC receiver's
+// OWN test, lifted out so the `?.` spelling can ask the same question.
+//
+// The `?.` spelling's receiver node IS the `Console.In` PROPERTY READ (the
+// `NullCondMemberExpr`'s own target), where the `.` spelling's receiver node
+// is the `Console.In` PROPERTY READ's PARENT (`Console.In.ReadLine()`). So
+// the two spellings ask about DIFFERENT NODES, and the question — "is this
+// the built-in console's standard-input property read?" — must have ONE
+// answer: §7.5 says the two spellings of ONE member may not disagree.
+static bool syntacticConsoleInReceiver(SemaContext& ctx,
+                                       const ast::Expr* target) {
+    auto* inner = dynamic_cast<const ast::MemberAccessExpr*>(target);
+    if (!inner || inner->member != "In" || !inner->target) return false;
+    auto* cid = dynamic_cast<const ast::IdentifierExpr*>(
+        inner->target.get());
+    if (!cid || cid->name != "Console") return false;
+    // fix #8126 (§2.7 rule 1, v0.355): a VALUE named `Console` is member
+    // access on the user's own object, not on the built-in class.
+    return receiverMayReachBuiltinStaticArm(ctx.exprSymbol(*cid));
+}
+
 static bool builtinTextReaderReceiver(SemaContext& ctx,
                                       const ast::MemberAccessExpr& ma) {
     if (!ma.target) return false;
     // (1) `Console.In.<member>()` — the syntactic receiver.
-    if (auto* inner =
-            dynamic_cast<const ast::MemberAccessExpr*>(ma.target.get())) {
-        if (inner->member == "In" && inner->target) {
-            if (auto* cid = dynamic_cast<const ast::IdentifierExpr*>(
-                    inner->target.get())) {
-                if (cid->name == "Console" &&
-                    receiverMayReachBuiltinStaticArm(ctx.exprSymbol(*cid)))
-                    return true;
-            }
-        }
-    }
+    if (syntacticConsoleInReceiver(ctx, ma.target.get())) return true;
     // (2) `r.<member>()` on a value of the built-in `TextReader` type.
     const TypeRef* rt = ctx.exprType(*ma.target);
     if (rt && rt->kind == TypeRef::Kind::Named && !rt->declaration &&
         rt->headName() == "TextReader")
         return true;
     return false;
+}
+
+// fix #10504 (stdlib §2.1 / §7.4, §7.5, v0.361): the DECLARED type of a
+// member of the built-in `TextReader` (stdlib §7.4) — the ONE table the `.`
+// spelling's #9057 / #9260 arms and the `?.` spelling's #10504 arm read, so
+// the two spellings of ONE member (§7.5) cannot disagree about its type.
+//
+//     public abstract method Read(): int;         // next char as int, or
+//                                                 //   -1 at EOF
+//     public abstract method ReadLine(): string?; // null at EOF
+//     public method ReadToEnd(): string;
+//
+// Null when the name is not one of §7.4's three.
+static TypeRef* builtinTextReaderMemberType(SemaContext& ctx,
+                                            std::string_view member) {
+    if (member == "ReadLine")
+        return ctx.primitiveTypeRef(PrimitiveType::String,
+                                    /*nullable=*/true);
+    if (member == "Read")
+        return ctx.primitiveTypeRef(PrimitiveType::Int);
+    if (member == "ReadToEnd")
+        return ctx.primitiveTypeRef(PrimitiveType::String);
+    return nullptr;
 }
 
 // fix #10446 (§2.2 / §2.8.3 rule 3, v0.361): the arity a reference fixes
@@ -44858,9 +44893,15 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // two tests this arm spelled out, so the three members of the built-in
         // reader cannot drift on WHICH call is the built-in one.
         if (builtinTextReaderReceiver(ctx_, ma)) {
-            ctx_.setExprType(&ma,
-                             ctx_.primitiveTypeRef(PrimitiveType::String));
-            return;
+            // fix #10504: the member's DECLARED type comes from the ONE table
+            // (`builtinTextReaderMemberType`, above) the `?.` spelling's arm
+            // reads too — so the two spellings of ONE member (§7.5) cannot
+            // disagree about its type.
+            if (TypeRef* declTy =
+                    builtinTextReaderMemberType(ctx_, ma.member)) {
+                ctx_.setExprType(&ma, declTy);
+                return;
+            }
         }
     }
     // fix #9260 (stdlib §7.4, §2.1, v0.359): `TextReader.ReadLine(): string?`
@@ -44908,14 +44949,16 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         if (builtinTextReaderReceiver(ctx_, ma)) {
             // §7.4: `ReadLine(): string?` — NULL at EOF; `Read(): int` — the
             // next code point, -1 at EOF.
-            if (ma.member == "ReadLine")
-                ctx_.setExprType(
-                    &ma,
-                    ctx_.primitiveTypeRef(PrimitiveType::String,
-                                          /*nullable=*/true));
-            else
-                ctx_.setExprType(&ma, ctx_.primitiveTypeRef(PrimitiveType::Int));
-            return;
+            //
+            // fix #10504: the member's DECLARED type comes from the ONE table
+            // (`builtinTextReaderMemberType`, above) the `?.` spelling's arm
+            // reads too — so the two spellings of ONE member (§7.5) cannot
+            // disagree about its type.
+            if (TypeRef* declTy =
+                    builtinTextReaderMemberType(ctx_, ma.member)) {
+                ctx_.setExprType(&ma, declTy);
+                return;
+            }
         }
     }
     // fix #4961 (spec §28.14, v0.307): "forming a method reference over
@@ -55397,6 +55440,71 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                                                /*nullable=*/true));
                 return;
             }
+        }
+    }
+    // fix #10504 (stdlib §2.1 / §7.4, §7.5, v0.361): the SYNTACTIC console
+    // READER receiver — `Console.In?.ReadLine()` / `Console.In?.Read()` /
+    // `Console.In?.ReadToEnd()`.
+    //
+    // THE DEFECT (issue #10504). stdlib §2.1 (v0.361) declares, on the
+    // built-in `Console`,
+    //
+    //     public static readonly property In: TextReader;
+    //
+    // and stdlib §7.4 (v0.361) declares the reader's member surface:
+    //
+    //     public abstract method Read(): int;         // next char as int, or
+    //                                                 //   -1 at EOF
+    //     public abstract method ReadLine(): string?; // null at EOF
+    //     public method ReadToEnd(): string;
+    //
+    // The property READ is left UNTYPED outside a call-argument position
+    // (§2.1's rule — `consoleStreamArgumentType`, ExprTypecheck_Exprs.cpp),
+    // so this resolver had NO receiver type to resolve against, found no
+    // member, and left the `?.` node UNTYPED: `Console.In?.ReadLine()`
+    // compiled, ran, exited 0 and read NOTHING (the local it initialised was
+    // degraded to a zero behind #2434's warning), while the byte-identical
+    // `.` spelling read the line. The `?.` CALL's type is this resolver's
+    // node's type (typeCall's `!calleeSym` arm), so an untyped node leaves
+    // the whole call untyped too.
+    //
+    // THE RULE. §7.5 (v0.361): "`x?.M` resolves `M` as `x.M` does" and "The
+    // result type is always nullable" — so the `?.` spelling's type is the
+    // `.` spelling's DECLARED type (§7.4's `string?` / `int` / `string`),
+    // lifted to nullable: `string?` / `int?` / `string?`. The DECLARED type
+    // comes from the ONE table the `.` spelling's own #9057 / #9260 arms read
+    // (`builtinTextReaderMemberType`, above), so the two spellings of ONE
+    // member cannot disagree about its type.
+    //
+    // THE MEMBER SET is stdlib §7.4's reader surface — the three members
+    // §7.4 declares. A member §7.4 does NOT declare is NOT typed here: it
+    // stays untyped, and the §26.5 rule-2 refusal
+    // (`checkConsoleStreamMemberAccess`) draws the ordinary no-member
+    // diagnostic — exactly as #9223 / #9244 / #10509 require.
+    //
+    // §26.5 rule 1 commits the lookup to the receiver's DECLARED member, so
+    // the extension blocks are not consulted for these names — the same
+    // commitment the `.` spelling makes.
+    //
+    // THE ARITY GATE, exactly the `.` spelling's (#9057 / #9260): §7.4's three
+    // declarations take NO parameter, so only the zero-argument call is the
+    // built-in member, and a BARE reference (`var f := Console.In?.ReadLine;`)
+    // is not a call and is not typed here either.
+    if (&nm == calleeOfCallCtx_ && currentCallArity_ == 0 &&
+        syntacticConsoleInReceiver(ctx_, nm.target.get())) {
+        if (TypeRef* declTy =
+                builtinTextReaderMemberType(ctx_, nm.member)) {
+            // §7.5: "The result type is always nullable." A member whose
+            // DECLARED type is already nullable (`ReadLine(): string?`) is
+            // unchanged by the lift.
+            if (declTy->nullable) {
+                ctx_.setExprType(&nm, declTy);
+            } else {
+                TypeRef* nn = ctx_.makeTypeRef(*declTy);
+                nn->nullable = true;
+                ctx_.setExprType(&nm, nn);
+            }
+            return;
         }
     }
     if (!member) {

@@ -32770,6 +32770,93 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         (void)emitted;
         return nullptr;  // a procedure's result is nothing to lift (§4.7)
     }
+    // fix #10504 (stdlib §2.1 / §7.4, §7.5, v0.361): the SYNTACTIC console
+    // READER receiver — `Console.In?.ReadLine()` / `Console.In?.Read()` /
+    // `Console.In?.ReadToEnd()` — the READER half of #9255's WRITER half.
+    //
+    // THE DEFECT (issue #10504). §7.5 (v0.361): "`x?.M` returns null if `x`
+    // is null; otherwise it performs the access." The built-in console stream
+    // property read (`Console.In`) is left UNTYPED outside a call-argument
+    // position (stdlib §2.1's rule — sema's `consoleStreamArgumentType`),
+    // so the null-conditional resolver (`resolveNullCondMember`) had NO
+    // receiver type to resolve against, found no member, and codegen lowered
+    // the whole access to NOTHING: the READ NEVER HAPPENED. The `.` spelling
+    // has its OWN syntactic lowering for the same receiver
+    // (`classifyTextReaderReadLine` / `classifyTextReaderRead` /
+    // `classifyTextReaderReadToEnd`, `src/codegen/LlvmBackend_TextReader.hpp`),
+    // which is why it performs the access — so the two spellings of ONE
+    // member disagreed about whether the member was performed at all.
+    // MEASURED on the base: `Console.In?.ReadLine()` compiled, exited 0, and
+    // read NOTHING (the local it initialised was degraded to a zero behind
+    // #2434's warning), while the byte-identical `.` spelling read the line.
+    //
+    // THE RULE. §7.5 (v0.361): "otherwise it performs the access" — the `?.`
+    // spelling performs the SAME access the `.` spelling does, so the two
+    // spellings of ONE member may not disagree. stdlib §2.1 (v0.361)
+    // declares `In` as a `public static readonly property` of the
+    // NON-NULLABLE type `TextReader`, so the receiver is never null and
+    // §7.5's short-circuit never fires: the access is always performed.
+    //
+    // THE FIX. The `.` spelling's OWN reader lowering runs over a synthetic
+    // `.` call whose receiver is the ORIGINAL `Console.In` node — the very
+    // node the `.` spelling hands it, moved in and back out (the #6664 /
+    // #7747 / #9255 pattern) — so the two spellings share ONE lowering and
+    // cannot drift: the member's shape, the stream it reads and the result's
+    // rendering are all the `.` spelling's own.
+    //
+    // THE MEMBER SET is stdlib §7.4's reader surface — `Read()`,
+    // `ReadLine()` and `ReadToEnd()` — and the `.` spelling's own lowering
+    // decides what each of them does. A member §7.4 does NOT declare is
+    // REFUSED in sema (#9223 / #9244 / #10509) and never reaches here.
+    if (!ms && nm.target && nm.typeArgs.empty() && call.args.empty() &&
+        (nm.member == "Read" || nm.member == "ReadLine" ||
+         nm.member == "ReadToEnd") &&
+        syntacticConsoleReader(ctx_, nm.target.get())) {
+        // The receiver is the syntactic console reader, so the `.` spelling's
+        // own reader lowering serves it — over the ORIGINAL receiver node,
+        // moved in and back out (the #6664 / #7747 / #9255 pattern).
+        auto& mutNm = const_cast<ast::NullCondMemberExpr&>(nm);
+        auto dotted = std::make_unique<ast::MemberAccessExpr>();
+        dotted->span = nm.span;
+        dotted->member = nm.member;
+        dotted->target = std::move(mutNm.target);
+        ast::MemberAccessExpr* dottedRaw = dotted.get();
+        auto synth = std::make_unique<ast::CallExpr>();
+        synth->span = call.span;
+        synth->callee = std::move(dotted);
+        auto& mutCall = const_cast<ast::CallExpr&>(call);
+        synth->args = std::move(mutCall.args);
+        llvm::Value* inner = lowerExpr(*synth);
+        mutCall.args = std::move(synth->args);
+        mutNm.target = std::move(dottedRaw->target);
+        nullCondGroupingCallSynth_.push_back(std::move(synth));
+        if (!inner) return nullptr;  // the `.` spelling's own verdict
+        // §7.5 (v0.361): "The result type is always nullable." The `.`
+        // spelling's own result is the member's DECLARED type — `string` for
+        // `ReadLine` / `ReadToEnd`, `int` for `Read` — and the `?.`
+        // spelling's result is that type lifted to nullable: a `string` is a
+        // REFERENCE (its nullable form is the same pointer), while `int` is a
+        // VALUE (its nullable form is the `{i8 hasValue; i32}` carrier).
+        //
+        // The receiver is never null (§2.1's non-nullable `TextReader`), so
+        // there is no null edge to merge: the `.` spelling's own result IS
+        // the `?.` spelling's result.
+        //
+        // The type comes from SEMa (the `?.` node's own §7.5-lifted type, and
+        // the call's type it propagated to), so the two spellings agree about
+        // the result's type by construction.
+        const sema::TypeRef* resultTy = ctx_.exprType(call);
+        if (!resultTy) resultTy = ctx_.exprType(nm);
+        if (!resultTy) return nullptr;  // sema typed no result — no value
+        if (isNullableValueTy(resultTy) &&
+            !inner->getType()->isStructTy()) {
+            // A VALUE-typed member (`Read(): int`) — wrap the payload in the
+            // nullable carrier, exactly as the `?.` lowering's own value path
+            // does (`lowerNullCondBuiltinCall`).
+            return wrapNullableValue(resultTy, inner);
+        }
+        return inner;  // a REFERENCE-typed member (`string`) — the pointer
+    }
     // §28.11 / §28.2 / #889: `local?.Dispose()` — the canonical null-safe
     // discharge of a conservatively-Owned local (e.g. an `out owned` item that is
     // null on a Try* false path). `Dispose()` is compiler-synthesized and has NO
