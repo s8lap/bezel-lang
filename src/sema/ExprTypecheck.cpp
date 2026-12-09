@@ -15162,6 +15162,11 @@ static bool receiverChainStaysInsideValue(SemaContext& ctx,
 // argument (`Reset(out F)`, §22.3). The `++`/`--` IncrementStmt sibling
 // reaches the same check.
 //
+// fix #8088 (§9.4, v0.355): the check also covers the INLINE-ARRAY-FIELD
+// chain `this._arr[i] := e` — the rule's own third spelling. The array is
+// stored inline in the record (§15), so the slot the store lands in is
+// storage inside the receiver's own value.
+//
 // Constructor bodies are NOT receiver positions (§9.4: "Constructor bodies
 // are not receiver positions") — the check is silent there. Static methods
 // have no `this`. An inline-array-field chain that hops through a class-
@@ -15207,19 +15212,42 @@ bool ExprTC::checkRecordReceiverStore(const ast::Expr& target,
     // that storage IS the receiver's own storage.
     if (!receiverChainStaysInsideValue(ctx_, target)) return false;
 
+    // fix #8088 (§9.4, v0.355): the chain's storage ROOT. A chain that ends
+    // in an INDEX hop stores into an inline-array SLOT, and the slot is
+    // storage INSIDE the array value (§15.1.1) — inside the receiver when the
+    // array is a field of the receiver's own record. Peel the trailing index
+    // hops to reach the member that holds the array: `this._a[i]` and
+    // `this._a[i][j]` name `_a`'s storage, the §9.4 rule's own
+    // "inline-array-field chain `this._arr[i] := e`". The walk above has
+    // already established that every index hop in the chain is an inline-array
+    // slot: any other indexer is a CALL, and the chain leaves the value
+    // there (§9.4's mediating shape).
+    const ast::Expr* storageRoot = &target;
+    while (auto* ix = dynamic_cast<const ast::IndexExpr*>(storageRoot)) {
+        if (!ix->target) break;
+        storageRoot = ix->target.get();
+    }
+
     // The terminal symbol of the chain must be a field or auto-property of a
     // RECORD — the receiver's own storage, or a record's storage nested
     // inside it. A computed property (block / expression-bodied), an indexer
     // that lands through a method call, or a non-record member all fall
     // through to "not own storage" — these are either computed and legal or
     // covered by other checks.
-    Symbol* sym = ctx_.exprSymbol(target);
+    Symbol* sym = ctx_.exprSymbol(*storageRoot);
     if (!sym) return false;
     const TypeSymbol* owner = nullptr;
     if (auto* fs = dynamic_cast<FieldSymbol*>(sym)) {
         owner = fs->parent;
     } else if (auto* ps = dynamic_cast<PropertySymbol*>(sym)) {
         if (!ps->isAutoProperty) return false;
+        // fix #8088 (§9.4, v0.355): an element store through an auto-property
+        // of inline-array type lands in a discarded COPY, not in the
+        // receiver's own storage — the property get returns the array by
+        // value (§15.1), so the element write is lost and the setter is
+        // bypassed (§23.5's own diagnostic). §9.4 keys on where the store
+        // WOULD LAND, so it does not reach that chain.
+        if (storageRoot != &target) return false;
         owner = ps->parent;
     } else {
         return false;
