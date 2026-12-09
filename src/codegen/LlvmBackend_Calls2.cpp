@@ -20717,9 +20717,25 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // the accessor case (its step 4: the indexer accessor
                         // memos; its step 0: the frame the block-bodied getter
                         // pushes).
+                        //
+                        // fix #10433 (§12 / §14.1, v0.361): the class of the
+                        // METHOD whose body is being lowered
+                        // (`owner.methodClass`) is the RECEIVER's static type,
+                        // and it is what the ancestor walk must start from: the
+                        // receiver's base clause names the ancestor's
+                        // instantiation (§14.1). It is consulted FIRST because
+                        // `indexReceiverDecl`'s `currentFn_` reverse-lookup
+                        // names the CALLER's class when the body is INLINED
+                        // into a caller (`emitInlineGenericMethod` lowers it
+                        // into the caller's function) — the receiver's class is
+                        // then the INLINED method's own class, and the walk
+                        // from the caller's class finds no path to the
+                        // ancestor, so the inherited method ran at the erased
+                        // (T→i32) layout — a silent wrong value.
+                        const ThisReceiverOwner owner = thisReceiverOwner();
+                        if (owner.methodClass && owner.methodClass != ms->parent)
+                            enclosingCls = owner.methodClass;
                         if (!enclosingCls) {
-                            const ThisReceiverOwner owner =
-                                thisReceiverOwner();
                             if (owner.type) enclosingCls = owner.type;
                         }
                         if (enclosingCls && enclosingCls != ms->parent) {
@@ -20753,14 +20769,29 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // the `this`/`base` keyword branch above.
             const sema::TypeSymbol* enclosingCls = nullptr;
             if (currentFn_) {
+                // fix #10433 (§12 / §14.1, v0.361): the class of the METHOD
+                // whose body is being lowered — the RECEIVER's static type, and
+                // so the class whose base clause names the ancestor's
+                // instantiation (§14.1). It is consulted FIRST because the
+                // `currentFn_` reverse-lookup below names the CALLER's class
+                // when the body is INLINED into a caller
+                // (`emitInlineGenericMethod` lowers it into the caller's
+                // function): the receiver's class is then the INLINED method's
+                // own class, and the walk from the caller's class finds no
+                // path to the ancestor — the inherited member ran at the
+                // erased (T→i32) layout, a silent wrong value.
+                if (currentSpecMethodSymbol_ && currentSpecMethodSymbol_->parent)
+                    enclosingCls = currentSpecMethodSymbol_->parent;
                 // §22.12 / §14.1 (v0.313, #5226): inside a LAMBDA body
                 // `currentFn_` is the lambda's own function (never in
                 // methodFns_); its LEXICAL enclosing type was recorded by sema
                 // and registered by lowerLambda. Keyed by function, so a body
                 // emitted lazily from another member cannot see a stale one.
-                auto lit = lambdaFnEnclosingType_.find(currentFn_);
-                if (lit != lambdaFnEnclosingType_.end())
-                    enclosingCls = lit->second;
+                if (!enclosingCls) {
+                    auto lit = lambdaFnEnclosingType_.find(currentFn_);
+                    if (lit != lambdaFnEnclosingType_.end())
+                        enclosingCls = lit->second;
+                }
                 if (!enclosingCls)
                     for (const auto& [m2, fn] : methodFns_)
                         if (fn == currentFn_ && m2->parent) {
@@ -21044,14 +21075,29 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // Mirrors the #1101-C bare instance arm above.
             const sema::TypeSymbol* enclosingCls = nullptr;
             if (currentFn_) {
+                // fix #10433 (§12 / §14.1, v0.361): the class of the METHOD
+                // whose body is being lowered — the RECEIVER's static type, and
+                // so the class whose base clause names the ancestor's
+                // instantiation (§14.1). It is consulted FIRST because the
+                // `currentFn_` reverse-lookup below names the CALLER's class
+                // when the body is INLINED into a caller
+                // (`emitInlineGenericMethod` lowers it into the caller's
+                // function): the receiver's class is then the INLINED method's
+                // own class, and the walk from the caller's class finds no
+                // path to the ancestor — the inherited member ran at the
+                // erased (T→i32) layout, a silent wrong value.
+                if (currentSpecMethodSymbol_ && currentSpecMethodSymbol_->parent)
+                    enclosingCls = currentSpecMethodSymbol_->parent;
                 // §22.12 / §14.1 (v0.313, #5226): inside a LAMBDA body
                 // `currentFn_` is the lambda's own function (never in
                 // methodFns_); its LEXICAL enclosing type was recorded by sema
                 // and registered by lowerLambda. Keyed by function, so a body
                 // emitted lazily from another member cannot see a stale one.
-                auto lit = lambdaFnEnclosingType_.find(currentFn_);
-                if (lit != lambdaFnEnclosingType_.end())
-                    enclosingCls = lit->second;
+                if (!enclosingCls) {
+                    auto lit = lambdaFnEnclosingType_.find(currentFn_);
+                    if (lit != lambdaFnEnclosingType_.end())
+                        enclosingCls = lit->second;
+                }
                 if (!enclosingCls)
                     for (const auto& [m2, fn] : methodFns_)
                         if (fn == currentFn_ && m2->parent) {

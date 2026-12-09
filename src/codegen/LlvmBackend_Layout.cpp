@@ -3231,6 +3231,19 @@ bool Emitter::receiverSubstIsLive(const sema::TypeSymbol* ts) const {
 // emitted inline inside a specialization), and declines otherwise.
 Emitter::ThisReceiverOwner Emitter::thisReceiverOwner() {
     ThisReceiverOwner o;
+    // fix #10433 (§12 / §14.1, v0.361): the class of the METHOD whose body is
+    // being lowered — the RECEIVER's class for a `this`-rooted access. It is
+    // computed BEFORE the frame check below, because the frame that an INLINED
+    // getter pushes names the PROPERTY's declaring class (the body's own
+    // owner), which is NOT the receiver's class: the object the getter reads
+    // is an instance of the class that DECLARES the method whose body the
+    // getter was inlined into, and THAT class's base clause names the
+    // ancestor's instantiation (§14.1). An INLINED / SPECIALIZED generic
+    // method's body is lowered into the CALLER's function, so the
+    // `currentFn_` reverse-lookup names the CALLER's class and cannot see
+    // this one.
+    o.methodClass = (currentSpecMethodSymbol_ && currentSpecMethodSymbol_->parent)
+                        ? currentSpecMethodSymbol_->parent : nullptr;
     // 0. a frame pushed for a body lowered into / out of another context.
     //    A frame whose owner is unknown (`type` and `direct` both null — an
     //    extension property has no parent TypeSymbol) answers UNKNOWN rather
@@ -12726,13 +12739,26 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
                                      sema::TypeRef::Kind::Named)
                     ? owner.direct->declaration
                     : nullptr;
-            const sema::TypeSymbol* cands[3] = { owner.type, hostCls,
-                                                 headCls };
-            for (int ci = 0; ci < 3; ++ci) {
+            // fix #10433 (§12 / §14.1, v0.361): the FIRST candidate is the
+            // class of the METHOD whose body is being lowered
+            // (`owner.methodClass`) — the RECEIVER's static type, and so the
+            // class whose BASE CLAUSE names the ancestor's instantiation
+            // (§14.1). The candidates below cannot name it when the body is
+            // INLINED into a caller: the `currentFn_` reverse-lookup names the
+            // CALLER's class, and the body's own owner names the PROPERTY's
+            // declaring class (an inlined getter's owner). The order mirrors
+            // `implicitFieldAddr`'s twin above, which already consults the
+            // specialized/inlined method's own class first.
+            const sema::TypeSymbol* methodCls = owner.methodClass;
+            const sema::TypeSymbol* cands[4] = { methodCls, owner.type,
+                                                 hostCls, headCls };
+            for (int ci = 0; ci < 4; ++ci) {
                 const sema::TypeSymbol* c = cands[ci];
                 if (!c || c == ms->parent) continue;
                 if (ci >= 1 && cands[0] == c) continue;
                 if (ci == 2 && cands[1] == c) continue;
+                if (ci == 3 && (cands[0] == c || cands[1] == c ||
+                                cands[2] == c)) continue;
                 sema::TypeRef synth;
                 synth.kind = sema::TypeRef::Kind::Named;
                 synth.declaration = const_cast<sema::TypeSymbol*>(c);
@@ -12740,9 +12766,18 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
                 std::unordered_map<std::string_view, const sema::TypeRef*>
                     ancSema;
                 if (!computeAncestorGenericSubst(&synth, ms->parent, ancSubst,
-                                                 ancSema))
+                                                 ancSema)) {
                     continue;
-                if (ci == 0 && owner.type != hostCls) {
+                }
+                // fix #10433: the RECEIVER's class MERGES like the body's own
+                // owner does — the ancestor's binding wins per name (#10010)
+                // and the ambient's own names (the receiver class's type
+                // parameters) are kept, because the ancestor's map binds only
+                // the ANCESTOR's parameters.
+                const bool mergeCand =
+                    (methodCls && c == methodCls) ||
+                    (c == owner.type && owner.type != hostCls);
+                if (mergeCand) {
                     // fix #10010 (§14.1 / §12.1, v0.361): the same rule as
                     // `implicitFieldAddr`'s twin above — the ANCESTOR's binding
                     // WINS over an ambient binding of the same SPELLING, because

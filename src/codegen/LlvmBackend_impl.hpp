@@ -11073,6 +11073,20 @@ private:
         const sema::TypeSymbol* type = nullptr;
         const sema::TypeRef* direct = nullptr;
         bool genericLayoutLive = false;
+        // fix #10433 (§12 / §14.1, v0.361): the class of the METHOD whose body
+        // is being lowered — an INLINED or SPECIALIZED generic method's own
+        // class (`currentSpecMethodSymbol_->parent`). It is the RECEIVER's
+        // class, which `type` does not always name: an INLINED getter's owner
+        // (`type`) is the PROPERTY's declaring class, while the object the
+        // getter reads is an instance of the class that DECLARES the method
+        // whose body the getter was inlined into — and that class's BASE
+        // CLAUSE is what names the ancestor's instantiation (§14.1).
+        //
+        // Null when the body is not an inlined / specialized method body (an
+        // ordinary method body, a constructor body, an accessor body): for
+        // those the `currentFn_` reverse-lookup (`hostCls` /
+        // `indexReceiverDecl`) already names the body's own class.
+        const sema::TypeSymbol* methodClass = nullptr;
     };
     ThisReceiverOwner thisReceiverOwner();
     // True when every generic parameter `ts` declares is bound in the active
