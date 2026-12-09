@@ -41,6 +41,10 @@
 //     "`x?.M` returns null if `x` is null; otherwise it performs the access".
 //   * spec §14.2 *Interface conformance* rule 6 — a type parameter whose
 //     constraints guarantee conformance to `I` has `I`'s members.
+//   * spec §14.1 — a generic body is monomorphized per instantiation, and the
+//     type parameter STANDS FOR the concrete type the instantiation binds it
+//     to.
+//   * spec §28.9 — a +1 producer's reference is discharged exactly once.
 //   * stdlib §2.18 / §8.1 — `IFormattable.ToString(format: string): string`.
 //   * spec §8.1 — the universal `Object` surface.
 //
@@ -67,21 +71,43 @@
 //   (malformed IR emitted)"). It is the SAME root cause — the carrier where
 //   the payload belongs — and it is pinned here so it cannot come back.
 //
-// THE ORACLE. `runAot` — the real AOT path — over a program that loops 200
-// times, so a leak of the `?.` result (a minted string) is visible to
-// LeakSanitizer in the `BEZEL_AOT_FORCE_SANITIZE=address` leg. The rows
-// assert the program's EXACT stdout and its exit code: a wrong rendering's
-// oracle is the text, never the exit code.
+//   ROW G — the issue's LITERAL repro at T = int and T = long, ZERO-argument
+//   spelling, with a NULL receiver: on the base this shape COMPILED and
+//   printed the CARRIER's tag byte ("1" for 7, "0" for null — the `{ i8, T }`
+//   carrier's first byte, read as a value) where §7.5 rule 2 requires "7" and
+//   the `?? "n"` fallback. The base's abort (the shape above) and this
+//   shape's silent wrong output are the SAME defect seen from two ends.
+//
+// THE ORACLE — AND WHY IT IS NOT `runAot`.
+//
+//   `runAot` runs every sanitized program with
+//   `ASAN_OPTIONS=detect_leaks=0` (tests/README.md, "Which helper?"), so a
+//   leak oracle that only parses an LSan SUMMARY can NEVER fire there: the
+//   oracle is VACUOUS, and a correctly-amplified leak row on `runAot` passes
+//   on BOTH sides of its fix. The leak rows therefore run through
+//   `runAotChecked` — the SAME AOT path with the GENERATED code under
+//   AddressSanitizer/LeakSanitizer (`detect_leaks=1`), where a leak FAILS the
+//   row (`ran` flips to false and the report lands in the diagnostics) —
+//   over a program that loops 200 times, so the leak of the minted result
+//   string (ONE string per call) is visible to LeakSanitizer.
+//
+//   Every leak row asserts the program's EXACT stdout and its exit code as
+//   well: a wrong rendering's oracle is the text, never the exit code. The
+//   rows also assert that the native toolchain was NOT skipped, so a box
+//   that cannot build an ASan executable fails LOUDLY instead of passing
+//   silently.
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
+#include <iostream>
 #include <string>
 
 using bezel::test::JitResult;
 using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::runAot;
+using bezel::test::runAotChecked;
 
 namespace {
 
@@ -118,21 +144,26 @@ void didNotCrash(const JitResult& r, int exitCode, const std::string& out) {
 }
 
 // LeakSanitizer counted nothing: 0 leaked allocations, 0 leaked bytes. LSan
-// prints a SUMMARY line only when it finds a leak, so "no summary" is 0.
+// prints a SUMMARY line only when it finds a leak, so "no summary" is 0 —
+// and this row's harness (`runAotChecked`) runs the program with
+// `detect_leaks=1`, so a SUMMARY here is a REAL leak and the row fails.
+//
+// The toolchain check is the other half of the oracle: a row that cannot
+// build its ASan executable must FAIL, never pass silently.
 void assertNoLeak(const JitResult& r) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     unsigned long long leakedBytes = 0, leakedAllocs = 0;
     const bool sawSummary =
         bezel::test::aot_detail::parseLeakSummary(diagnosticText(r),
                                                    leakedBytes, leakedAllocs);
-    const unsigned long long leakedAllocations = sawSummary ? leakedAllocs : 0ull;
-    const unsigned long long leakedByteCount = sawSummary ? leakedBytes : 0ull;
     if (sawSummary)
-        std::cout << "    [ LEAK COUNT ] " << leakedAllocations
-                  << " allocation(s) / " << leakedByteCount
+        std::cout << "    [ LEAK COUNT ] " << leakedAllocs
+                  << " allocation(s) / " << leakedBytes
                   << " byte(s) leaked (expected 0 / 0)\n";
-    BEZEL_EXPECT_EQ(leakedAllocations, 0ull);
-    BEZEL_EXPECT_EQ(leakedByteCount, 0ull);
+    BEZEL_EXPECT_FALSE(sawSummary);
     BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: LeakSanitizer") ==
+                      std::string::npos);
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: AddressSanitizer") ==
                       std::string::npos);
 }
 
@@ -180,7 +211,8 @@ std::string agreementProgram(const std::string& format,
 // `System.FormatException` (exit 70) instead.
 BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
            nullcond_tostring_format_at_double_answers_as_the_dot_spelling) {
-    const JitResult r = runAot(agreementProgram("\"F2\"", "1.5", "double"));
+    const JitResult r =
+        runAotChecked(agreementProgram("\"F2\"", "1.5", "double"));
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     didNotCrash(r, 0, "1.50\n1.50\n");
     assertNoLeak(r);
@@ -191,7 +223,7 @@ BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
 // spelling ABORTED the compiler (a `sext` of the `{ i8, i32 }` carrier).
 BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
            nullcond_tostring_format_at_int_answers_as_the_dot_spelling) {
-    const JitResult r = runAot(agreementProgram("\"D3\"", "7", "int"));
+    const JitResult r = runAotChecked(agreementProgram("\"D3\"", "7", "int"));
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     didNotCrash(r, 0, "007\n007\n");
     assertNoLeak(r);
@@ -203,7 +235,7 @@ BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
 // (the `hasValue` tag was never tested) and raised `System.FormatException`.
 BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
            nullcond_tostring_format_over_a_null_receiver_prints_the_fallback) {
-    const JitResult r = runAot(
+    const JitResult r = runAotChecked(
         "module M;\n"
         "public class Program\n"
         "  static method Q<T>(e: T?): string where T: IFormattable\n"
@@ -233,6 +265,9 @@ BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
 // requires the `?.` spelling to be refused EXACTLY as the `.` spelling is —
 // the same gap, reported the same way — and NOT with the §8.1 arity
 // complaint (which is what the base produced).
+//
+// A REFUSAL row: nothing runs, so there is no heap to leak-check — it stays
+// on `runAot`, whose contract is the program's own behaviour.
 BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
            nullcond_tostring_format_over_a_user_class_is_refused_as_the_dot_spelling_is) {
     const std::string userClass =
@@ -289,7 +324,7 @@ BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
 // render.
 BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
            nullcond_tostring_without_a_format_answers_as_the_dot_spelling) {
-    const JitResult r = runAot(
+    const JitResult r = runAotChecked(
         "module M;\n"
         "public class Program\n"
         "  static method D<T>(e: T): string where T: IFormattable\n"
@@ -320,7 +355,7 @@ BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
 // the call was performed on the carrier and the compiler aborted.)
 BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
            nullcond_tostring_without_a_format_over_a_null_receiver_prints_the_fallback) {
-    const JitResult r = runAot(
+    const JitResult r = runAotChecked(
         "module M;\n"
         "public class Program\n"
         "  static method Q<T>(e: T?): string where T: IFormattable\n"
@@ -338,5 +373,56 @@ BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
         "end Program;\n");
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     didNotCrash(r, 0, "n\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// #10033 — ROW G: the issue's LITERAL repro, at T = int and T = long.
+// ---------------------------------------------------------------------------
+
+// The ZERO-ARGUMENT `?.` spelling over a bound `T` at an INTEGER type, with
+// a NULL receiver, over a 200-iteration loop.
+//
+// THE FLIP THIS ROW PINS. On the base this shape COMPILED and printed the
+// CARRIER's tag byte: "1" for 7 and "0" for the null receiver (the `{ i8, T }`
+// carrier's FIRST byte read as the value — the `hasValue` tag, not the
+// payload). §7.5 rule 2 requires "7" and the `?? "n"` fallback: "x?.M
+// returns null if x is null; otherwise it performs the access". The base's
+// ABORT (the double-typed sibling) and this shape's SILENT WRONG OUTPUT are
+// the same defect seen from two ends.
+//
+// THE LEAK. On the tip this row's shape compiled and printed the RIGHT text
+// but leaked the minted string — one per non-null call, 200 calls = 200
+// leaked strings — because the producer recognizer read the receiver's
+// SPELLED type (`T`, a bare type parameter) while the lowering dispatched on
+// the CONCRETE type the instantiation binds it to (§14.1), so the consumer
+// took the minted string for a borrow and stranded the producer's +1
+// (§28.9). `runAotChecked`'s memory net is what observes it.
+BEZEL_TEST(iformattable_typeparam_nullcond_tostring_10033,
+           nullcond_tostring_without_a_format_at_int_and_long_answers_with_the_payload) {
+    const JitResult r = runAotChecked(
+        "module M;\n"
+        "public class Program\n"
+        "  static method Q<T>(e: T?): string where T: IFormattable\n"
+        "    return e?.ToString() ?? \"n\";\n"
+        "  end Q;\n"
+        "  public static method Main(): int\n"
+        "    var nothing: int? := null;\n"
+        "    var atInt: string := \"\";\n"
+        "    var atLong: string := \"\";\n"
+        "    var atNull: string := \"\";\n"
+        "    for var i in 0..<200 do\n"
+        "      atInt := Q<int>(7);\n"
+        "      atLong := Q<long>(7);\n"
+        "      atNull := Q<int>(nothing);\n"
+        "    end for;\n"
+        "    Console.WriteLine(atInt);\n"
+        "    Console.WriteLine(atLong);\n"
+        "    Console.WriteLine(atNull);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    didNotCrash(r, 0, "7\n7\nn\n");
     assertNoLeak(r);
 }

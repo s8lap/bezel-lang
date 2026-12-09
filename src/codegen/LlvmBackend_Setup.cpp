@@ -31775,12 +31775,50 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
         // result is the same fresh rc=1 string (a bare null on the null path,
         // which every release tolerates). Bool (sentinel), String (identity) and
         // Object (receiver-shape dependent) stay excluded, as for the `.` form.
-        if (call->args.empty() && call->callee) {
+        // fix #10033 (§14.1 / §28.9, v0.361): the `?.` spelling over a
+        // receiver whose CONCRETE type this instantiation binds to a primitive
+        // is the SAME shape as the concrete spelling — the `?.` lowering runs
+        // the `.` twin's own dispatch, and that dispatch resolves the
+        // receiver's STATIC type through the active monomorphization (§14.1),
+        // so it mints the same fresh rc := 1 string.
+        //
+        // BEFORE, this arm read the receiver's SPELLED type: a receiver
+        // spelled `T` is a bare type parameter (a Named type with no
+        // declaration), so the arm did not recognize a producer while the
+        // lowering minted one — and every consumer took the minted string for
+        // a BORROW and stranded the producer's +1 (the leak #10033 measured:
+        // 200 calls = 200 leaked strings, for `e?.ToString("D3")` and
+        // `e?.ToString()` alike).
+        //
+        // The ARITY is decided INSIDE the one receiver-type test (the #7312
+        // shape), and the ONE-ARGUMENT (format) spelling is admitted ONLY
+        // where the lowering actually mints it: a CONCRETE receiver's
+        // `x?.ToString(format)` DEGRADES (it renders nothing — #7332, still
+        // open), so claiming it a producer would hand the consumer a +1 that
+        // was never minted. A receiver whose CONCRETE type the active
+        // substitution resolved (a receiver spelled with a bare type parameter)
+        // takes the `.` twin's dispatch and mints the string, so it is a
+        // producer for both spellings.
+        if (call->args.size() <= 1 && call->callee) {
             if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
                     call->callee.get())) {
                 if (ncm->member == "ToString" && ncm->target &&
                     ncm->typeArgs.empty() && !calleeResolvedBySema(*call, ctx_)) {
-                    auto* tt = ctx_.exprType(*ncm->target);
+                    const sema::TypeRef* spelled = ctx_.exprType(*ncm->target);
+                    // fix #10033 (§14.1 / §28.9, v0.361): the receiver's
+                    // CONCRETE type under the active monomorphization — the
+                    // SAME resolution the lowering uses (the `#730`
+                    // substitution in LlvmBackend_Exprs.cpp for the `.`
+                    // spelling, the `?.` lowering's own receiver resolution
+                    // in LlvmBackend_Calls2.cpp for `?.`), so the recognizer
+                    // and the lowering cannot disagree about what the
+                    // receiver IS. A CONCRETE receiver resolves to ITSELF, so
+                    // the concrete-receiver arms are unchanged.
+                    const sema::TypeRef* tt = resolveTypeParamRef(spelled);
+                    // The resolution CHANGED the receiver's type exactly when
+                    // the receiver was spelled with a bare type parameter and
+                    // this instantiation binds it (§14.1).
+                    const bool viaTypeParam = spelled && tt && spelled != tt;
                     if (tt && tt->kind == sema::TypeRef::Kind::Primitive) {
                         using P = sema::PrimitiveType;
                         switch (tt->primitive) {
@@ -31789,7 +31827,18 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                             case P::ULong: case P::UShort:
                             case P::Float: case P::Double: case P::Decimal:
                             case P::Char:
-                                return true;
+                                // The NO-ARGUMENT spelling:
+                                // emitPrimitiveToString → rc=1 heap string, for
+                                // every receiver in the family (concrete or
+                                // substituted).
+                                if (call->args.empty())
+                                    return true;
+                                // The ONE-ARGUMENT (format) spelling: minted
+                                // only for a receiver whose concrete type the
+                                // substitution resolved (#7332 for the rest).
+                                if (viaTypeParam)
+                                    return true;
+                                break;
                             default:
                                 break;
                         }
@@ -31857,7 +31906,21 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
                 if (ma->member == "ToString" && ma->target) {
-                    auto* tt = ctx_.exprType(*ma->target);
+                    // fix #10033 (§14.1 / §28.9, v0.361): the receiver's
+                    // CONCRETE type under the active monomorphization. The
+                    // `.` spelling's dispatch resolves the receiver's STATIC
+                    // type through the active substitution (the `#730` block
+                    // in LlvmBackend_Exprs.cpp), so a receiver spelled `T`
+                    // mints the same fresh rc := 1 string a concrete `int`
+                    // receiver mints. Reading the SPELLED type instead left
+                    // the recognizer saying "not a producer" while the
+                    // lowering minted one — the consumer then took it for a
+                    // borrow and stranded the producer's +1 (the leak #10033
+                    // measured on the `.` spelling too: 200 calls = 200
+                    // leaked strings). A CONCRETE receiver resolves to itself,
+                    // so that arm's behaviour is unchanged.
+                    const sema::TypeRef* tt =
+                        resolveTypeParamRef(ctx_.exprType(*ma->target));
                     if (tt && tt->kind == sema::TypeRef::Kind::Primitive) {
                         using P = sema::PrimitiveType;
                         switch (tt->primitive) {
