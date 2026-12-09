@@ -688,6 +688,68 @@ const char kScalarValueBuiltinArgumentBody[] =
     "  end Main; "
     "end Program;";
 
+// fix-forward 4 (review rev-9293-ff3 F1, probes f02/f05): a record whose
+// FUNCTION-TYPED component holds a bound method reference over a local
+// (`new Plain(2, d.Val)`, §27.6 — "the instance is captured at formation — by
+// reference for class- or interface-typed receivers"). The local `d` dies at
+// `Mk`'s return; the `this.Get` closure's copy of `p` (§9.4) still calls
+// `d.Val` through `f`.
+const char kFunctionComponentMethodRefBody[] =
+    "record Plain(n: int, f: () -> int) "
+    "  public method Get(): int => n + f(); "
+    "  public method Make(): owned H "
+    "    return new H(this.Get); "
+    "  end Make; "
+    "end Plain; "
+    "public class D "
+    "  public v: int; "
+    "  public constructor(x: int) v := x; end constructor; "
+    "  public method Val(): int => v; "
+    "end D; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var d := new D(40); "
+    "    var p := new Plain(2, d.Val); "
+    "    return p.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    var t := 0; "
+    "    for var i in 0..<200 do "
+    "      using var h := Mk(); "
+    "      var junk := new D(9); "
+    "      t := t + h.Run(); "
+    "    end; "
+    "    Console.WriteLine(t); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+
+// fix-forward 4: the standard library's value record and choice heads whose
+// components are their type arguments or runtime-managed scalars (stdlib
+// §2.20 `Result<T, E>`, §4.8 `DictionaryEntry<K, V>`, §3.3
+// `ReadOnlyStringSpan`). Each body prints 600 over 200 formations.
+std::string stdlibValueHeadBody(const char* component, const char* get,
+                                const char* value) {
+    return std::string("record R(x: ") + component + ") "
+           "  public method Get(): int => " + get + "; "
+           "  public method Make(): owned H "
+           "    return new H(this.Get); "
+           "  end Make; "
+           "end R; "
+           "public static class Program "
+           "  public static method Main(): int "
+           "    var t := 0; "
+           "    for var i in 0..<200 do "
+           "      var r := new R(" + value + "); "
+           "      using var h := r.Make(); "
+           "      t := t + h.Run(); "
+           "    end; "
+           "    Console.WriteLine(t); "
+           "    return 0; "
+           "  end Main; "
+           "end Program;";
+}
+
 std::string classKindProgram(const char* body) {
     return std::string(kClassKindPrelude) + body;
 }
@@ -1004,4 +1066,71 @@ BEZEL_TEST(scoped_bare_instance_method_group_9293,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, "1400\n");
     assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// fix-forward 4: the FUNCTION-TYPED component (review rev-9293-ff3 F1).
+// §9.7 / §35.4 (v0.361) read a function type as runtime-managed and so as
+// holding no borrow, on the strength of §28.3 *Function-typed holders*, which
+// keeps a capture-bearing function value out of a record component. This
+// compiler enforces that rule for the lambda spelling only: a bound METHOD
+// REFERENCE over a local is still stored there (#10510, pre-existing). So the
+// §28.14 receiver-capture reading fails closed on a function-typed component:
+// `Plain`'s copy in the `this.Get` closure is borrow-bearing and the
+// `return`ed construction, which resolves no bounding object, is rejected.
+//
+// RED on fix-forward 3's tree: admitted, and the closure calls `d.Val` on a
+// freed `D` (heap-use-after-free under ASan, 200 formations). r30-c1 rejects
+// it with the same §28.14 diagnostic.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           function_component_holding_method_reference_this_method_group_rejected) {
+    JitResult r = runAotChecked(classKindProgram(kFunctionComponentMethodRefBody));
+    expectGenericReceiverRejected(r);
+}
+
+// The other direction (review rev-9293-ff3, b02/b03/b04). Fix-forward 3's
+// fail-closed reading counted every built-in head it could not see the
+// storage of as holding a borrow, so it rejected these spec-admitted
+// programs. §9.7 reads a record's components "after substitution at the
+// instantiation (§3.6 rule 2)" and §35.4 a choice's payloads the same way:
+// `Result<int, string>` (`Ok(owned value: T)`, `Error(owned error: E)`),
+// `DictionaryEntry<int, int>` (`Key: K`, `Value: V`) and `ReadOnlyStringSpan`
+// ("not a borrow-bearing record …, its only reference-typed field being a
+// runtime-managed `string`", §9.7) hold no borrow. So `this.Get` is
+// capture-free (§9.4) and "capture-free callbacks are always admitted"
+// (§28.14). RED on r30-c1 (which rejects every `this.Get` at an unbounded
+// `scoped` parameter) and on fix-forward 3's tree; 200 formations, no leak.
+namespace {
+void expectStdlibValueHeadAdmitted(const JitResult& r) {
+    BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "600\n");
+    assertNoLeak(r);
+}
+}  // namespace
+
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           result_int_string_component_this_method_group_admitted) {
+    expectStdlibValueHeadAdmitted(runAotChecked(classKindProgram(
+        stdlibValueHeadBody("Result<int, string>", "3",
+                            "Result<int, string>.Ok(4)")
+            .c_str())));
+}
+
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           dictionaryentry_int_int_component_this_method_group_admitted) {
+    expectStdlibValueHeadAdmitted(runAotChecked(classKindProgram(
+        stdlibValueHeadBody("DictionaryEntry<int, int>", "x.Key + x.Value",
+                            "new DictionaryEntry<int, int>(1, 2)")
+            .c_str())));
+}
+
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           readonlystringspan_component_this_method_group_admitted) {
+    expectStdlibValueHeadAdmitted(runAotChecked(classKindProgram(
+        stdlibValueHeadBody("ReadOnlyStringSpan", "x.Length",
+                            "new ReadOnlyStringSpan(\"hello\", 1, 3)")
+            .c_str())));
 }

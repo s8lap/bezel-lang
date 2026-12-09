@@ -11101,9 +11101,12 @@ bool mentionsOpenTypeName(const sema::TypeRef* t, int depth = 0) {
 // hold none are exactly:
 //   - the primitive scalars and `string` (§28.9: runtime-managed), nullable
 //     or not — but not `Object` (§9.7, above);
-//   - a function type and `Type` (§9.7: "Reference-typed fields whose
-//     declared types are runtime-managed (`string`, `Type`, function types)
-//     do not make the record borrow-bearing"), and the unit type;
+//   - `Type` (§9.7: "Reference-typed fields whose declared types are
+//     runtime-managed (`string`, `Type`, function types) do not make the
+//     record borrow-bearing"), and the unit type. A FUNCTION type is NOT
+//     here, although §9.7 names it: that sentence rests on §28.3's storage
+//     rule, which #10510 leaves open for a bound method reference
+//     (fix-forward 4, below);
 //   - an enum;
 //   - the standard library's scalar value records (`DateTime`, `TimeSpan`,
 //     `DateOnly`, `TimeOnly`, `Guid`, `IntPtr`, `UIntPtr`, and a `Range<T>`
@@ -11116,7 +11119,8 @@ bool mentionsOpenTypeName(const sema::TypeRef* t, int depth = 0) {
 //     instantiation (§3.6 rule 2)" (§9.7; §35.4 for the choice);
 //   - an inline array without the `owned` marker whose element holds none
 //     (§9.7's second bullet, §15.1.2).
-// EVERYTHING ELSE holds one: a class or an interface, user-declared or
+// EVERYTHING ELSE holds one: a function type (#10510, above); a class or an
+// interface, user-declared or
 // built-in (every collection, `StringBuilder`, a task, an iterator
 // interface, a span view); `Object`; a type parameter no substitution
 // reaches; an `owned` payload or slot (a move-only value is not copied into
@@ -11143,6 +11147,22 @@ bool isBorrowFreeValueBuiltinName(std::string_view n) {
            n == "TimeOnly" || n == "Guid" || n == "Range" || n == "IntPtr" ||
            n == "UIntPtr";
 }
+// fix #9293 fix-forward 4: the standard library's declaration-less value
+// records whose every component is a TYPE ARGUMENT or a runtime-managed
+// `string` / scalar, so each holds a borrow exactly when an argument does
+// (§9.7 "after substitution at the instantiation (§3.6 rule 2)"):
+//   - `ReadOnlyStringSpan(Source: string, Start: int, Length: int)` (stdlib
+//     §3.3) — §9.7: "`ReadOnlyStringSpan` is not a borrow-bearing record …,
+//     its only reference-typed field being a runtime-managed `string`";
+//   - `DictionaryEntry<K, V>(Key: K, Value: V)` (stdlib §4.8);
+// (`Result<T, E>` is not here: it is a declared choice, injected from its
+// stdlib §2.20 source, and read by the choice arm below.)
+// The arity is checked, so an error-recovery spelling stays fail-closed.
+bool isBorrowFreeOverArgumentsBuiltinName(std::string_view n,
+                                          std::size_t arity) {
+    return (n == "ReadOnlyStringSpan" && arity == 0) ||
+           (n == "DictionaryEntry" && arity == 2);
+}
 // A declaration-less Named ref's head: alias-transparent (#1462), the LAST
 // path part of a qualified spelling, else the metadata name.
 std::string_view declarationLessHeadName(const sema::TypeRef* t) {
@@ -11163,8 +11183,19 @@ bool MethodOwnership::scopedCaptureTypeHoldsBorrowImpl(
             return ft->primitive == sema::PrimitiveType::Object ||
                    ft->primitive == sema::PrimitiveType::None;
         case sema::TypeRef::Kind::Function:
+            // fix #9293 fix-forward 4 (review rev-9293-ff3, MEASURED under
+            // ASan): FAIL CLOSED. §9.7 counts a function type as
+            // runtime-managed only because §28.3 *Function-typed holders*
+            // keeps every capture-bearing function value out of a record
+            // component. This compiler enforces that for the lambda spelling
+            // but not for a bound method reference (`new Plain(2, d.Val)`,
+            // #10510), so a function-typed component CAN hold a borrow of a
+            // local here, and a `this.Get` closure's copy of the record
+            // outlived it (heap-use-after-free). An admission must not lean on
+            // a rule another pass leaves open.
+            return true;
         case sema::TypeRef::Kind::Unit:
-            return false;  // runtime-managed (§28.9) / no storage
+            return false;  // no storage
         case sema::TypeRef::Kind::InlineArray:
             if (ft->arrayOwned || !ft->arrayElement) return true;
             return scopedCaptureTypeHoldsBorrowImpl(ft->arrayElement, path,
@@ -11204,6 +11235,8 @@ bool MethodOwnership::scopedCaptureTypeHoldsBorrowImpl(
         const std::string_view head = declarationLessHeadName(ft);
         if ((ft->isResolvedNonTypeParam() || env) &&
             (isBorrowFreeValueBuiltinName(head) ||
+             isBorrowFreeOverArgumentsBuiltinName(head,
+                                                  ft->genericArgs.size()) ||
              (head == "Type" && ft->genericArgs.empty())))
             return anyArgumentHolds();  // `Range<T>`: what its bounds hold
         return true;
@@ -11266,7 +11299,25 @@ bool MethodOwnership::scopedCaptureTypeHoldsBorrowImpl(
             for (const auto& pf : ccs->caseDecl->payload) {
                 const sema::TypeRef* pt =
                     pf.type ? ctx_.resolvedType(*pf.type) : nullptr;
-                if (pf.modifier == "owned" || !pt ||
+                // fix-forward 4: an `owned` payload makes the choice OWNING
+                // (move-only, never copied into a closure) — except one
+                // declared as a bare type parameter, which §35.4 rule 1 makes
+                // owning only "at a class or interface instantiation". Such a
+                // payload is read at its substitution instead (§3.6 rule 2),
+                // and this reading answers "holds" for every class, interface
+                // and move-only value type there, so only a value argument
+                // that holds no borrow (`Result<int, string>`, stdlib §2.20)
+                // gets through.
+                bool ownedAtTypeParam = false;
+                if (pf.modifier == "owned" && pt &&
+                    pt->kind == sema::TypeRef::Kind::Named &&
+                    !pt->declaration && pt->genericArgs.empty() &&
+                    !pt->nullable) {
+                    const sema::TypeRef* sub =
+                        common::resolveRecordFieldSubst(pt, envp).ty;
+                    ownedAtTypeParam = sub && sub != pt;
+                }
+                if ((pf.modifier == "owned" && !ownedAtTypeParam) || !pt ||
                     scopedCaptureTypeHoldsBorrowImpl(pt, path, envp,
                                                      depth + 1)) {
                     holds = true;
