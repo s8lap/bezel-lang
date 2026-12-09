@@ -12854,6 +12854,55 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                                      bound->declaration->name));
                                     continue;
                                 }
+                                // fix #8755 (spec §14.2 *Interface
+                                // conformance* rule 2, stdlib §2.5/§2.6,
+                                // v0.361): a STDLIB VALUE BUILTIN is judged
+                                // by the STANDARD LIBRARY's own declaration:
+                                // the temporal records and the guid declare
+                                // `IComparable<Self>` (stdlib §2.8) and
+                                // `IEquatable<Self>` (stdlib §2.9) at their
+                                // own type, and NOTHING else. The bound is
+                                // read SUBSTITUTED (`boundSubst`), so a bound
+                                // naming the ENCLOSING TYPE's parameter
+                                // (`where S: IComparable<Y>`) is read under
+                                // the RECEIVER's class instantiation
+                                // (§14.1 *Instantiation and its site*).
+                                //
+                                // BEFORE THE FIX this arm DEFERRED every
+                                // declaration-less argument that is not a
+                                // PRIMITIVE (`if (argRef->kind !=
+                                // TypeRef::Kind::Primitive) continue;`), so
+                                // the stdlib value builtin was admitted
+                                // silently: it reaches the site in the
+                                // DECLARATION-LESS shape, and #8578's arm
+                                // inside the §14.2 walk (which answers
+                                // exactly this question) needs the
+                                // candidate's DECLARATION to run.
+                                //
+                                // MEASURED on r30-c1 (6c537eb2b):
+                                // `Helpers.Repo<TimeSpan>()` at `where T:
+                                // IComparable<DateTime>` compiled with NO
+                                // diagnostic, and so did
+                                // `new C<DateTime>().Z<TimeSpan>(...)` at
+                                // `where S: IComparable<Y>` — the INFERRED
+                                // shape of the same call is refused, so the
+                                // two paths disagreed.
+                                //
+                                // The predicate is SHARED with the type
+                                // NAMING site (`Resolver::checkOneConstraint`
+                                // in TypeResolution_Checks.cpp), so the two
+                                // cannot drift.
+                                if (stdlibValueBuiltinConformsToBuiltinIface(
+                                        argRef, boundSubst, &ctx_) ==
+                                    StdlibValueBuiltinIfaceConformance::
+                                        Rejects) {
+                                    report(boundSubstituted
+                                               ? spellTypeRefWithArgs(
+                                                     boundSubst)
+                                               : std::string(
+                                                     bound->declaration->name));
+                                    continue;
+                                }
                                 // stdlib §2.19 / §11.8 (v0.176, #807):
                                 // a PRIMITIVE type argument against a
                                 // static-abstraction bound is decided

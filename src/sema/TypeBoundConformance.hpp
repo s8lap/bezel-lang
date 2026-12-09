@@ -137,4 +137,63 @@ bool typeArgConformsToNoInterface(const TypeRef* arg, const TypeRef* bound);
 bool builtinGenericConformsToNoBuiltinIface(const TypeRef* arg,
                                             const TypeRef* bound);
 
+// fix #8755 (§14.2 *Interface conformance*, v0.361): does this STDLIB VALUE
+// BUILTIN type argument conform to this SYNTHESIZED BUILT-IN interface
+// bound — judged by the STANDARD LIBRARY's own declaration?
+//
+// The verdict is three-valued, so a shape this predicate cannot decide is
+// DEFERRED (the house rule: a refusal needs a decided answer, never a guess):
+//
+//   * `Conforms` — the standard library declares the conformance (stdlib §2.5
+//     / §2.6: `public record TimeSpan: IComparable<TimeSpan>,
+//     IEquatable<TimeSpan>`), so the argument satisfies the bound;
+//   * `Rejects` — the standard library declares NO such conformance for this
+//     type, so the argument does not satisfy the bound;
+//   * `Defer` — the question is not this predicate's to answer (the argument
+//     is not a stdlib value builtin, or the bound is not a synthesized
+//     built-in interface), and the site's own arm decides it.
+//
+// THE STANDARD LIBRARY'S DECLARATIONS (docs/Bezel_Standard_Library.md, v0.361)
+// — the table this predicate reads:
+//
+//   line 293  public record DateTime: IComparable<DateTime>, IEquatable<DateTime>
+//   line 365  public record TimeSpan: IComparable<TimeSpan>, IEquatable<TimeSpan>
+//   line 421  public record DateOnly: IComparable<DateOnly>, IEquatable<DateOnly>
+//   line 436  public record TimeOnly: IComparable<TimeOnly>, IEquatable<TimeOnly>
+//   line 482  public record Guid: IComparable<Guid>, IEquatable<Guid>
+//
+// §14.2 rule 2 admits a RECORD that lists the interface in its inheritance
+// clause, and rule 5 reads the SAME standard-library declaration for a
+// PRIMITIVE (stdlib §9 declares the primitives in record syntax, so `int`
+// conforms to `IComparable<int>`). The stdlib value builtins are RECORDS in
+// that same sense, so rule 2 is their conformance source — at their OWN type
+// only (stdlib §2.8: "The stdlib's primitives and `string` conform to
+// `IComparable<T>`/`IEquatable<T>` at their own type only ... both interfaces
+// are invariant"; §2.9 for the equality pair).
+//
+// The OTHER stdlib value builtins the compiler knows declare NO interface at
+// all — `CancellationToken` (stdlib §6.1), `Range<T>` (stdlib §9.8, which
+// lists only `IEnumerable<T>`), `IntPtr` / `UIntPtr` (stdlib §10.0) and the
+// span family (stdlib §4.14/§4.15/§3.3; §4.16: "They implement no common
+// interface") — so each conforms to no synthesized built-in interface.
+//
+// WHY A NEW PREDICATE AND NOT ANOTHER ARM OF #10156's. #10156's predicate
+// (`builtinGenericConformsToNoBuiltinIface`) answers "does this BUILT-IN
+// GENERIC conform to NO synthesized built-in interface", and it carves the
+// stdlib value builtins out wholesale ("it must keep its admission"). That
+// carve-out is too broad: the stdlib value builtins keep their admission at
+// the ONE interface their standard-library declaration names, and lose it
+// everywhere else. This predicate answers that narrower question, and the
+// #10156 arm keeps its own.
+//
+// Exposed as a free function so the type NAMING site
+// (`Resolver::checkOneConstraint`, src/sema/TypeResolution_Checks.cpp) and
+// the type-argument CALL site (`ExprTC::checkMethodGenericConstraints`,
+// src/sema/ExprTypecheck_Calls.cpp) read the SAME answer and the two cannot
+// drift.
+enum class StdlibValueBuiltinIfaceConformance { Conforms, Rejects, Defer };
+
+StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
+    const TypeRef* arg, const TypeRef* bound, SemaContext* ctx);
+
 }  // namespace bezel::sema

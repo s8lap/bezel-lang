@@ -13183,6 +13183,69 @@ bool builtinGenericConformsToNoBuiltinIface(const TypeRef* arg,
     return true;
 }
 
+// fix #8755 (spec §14.2 *Interface conformance* rule 2, stdlib §2.5/§2.6,
+// v0.361): does this STDLIB VALUE BUILTIN type argument conform to this
+// SYNTHESIZED BUILT-IN interface bound, judged by the STANDARD LIBRARY's own
+// declaration?
+//
+// The full rationale and the standard library's table live at the declaration
+// (sema/TypeBoundConformance.hpp). The shape of the answer:
+//
+//   * the ARGUMENT must be a stdlib value builtin — a compiler-intrinsic
+//     value type the standard library declares as a `public record`
+//     (`isStdlibValueBuiltinType`, SemaContext.hpp);
+//   * the BOUND must be a SYNTHESIZED BUILT-IN interface — one of the closed
+//     set `SemaContext::builtinInterfaceSym` mints a declaration for
+//     (`isSynthesizedBuiltinInterface`, Symbol.hpp). A USER-declared bound is
+//     #10125's arm, and a DECLARATION-LESS bound (`IEnumerable<int>`,
+//     `IFormattable`) is DEFERRED by both sites, because the compiler's own
+//     conformance tables decide it.
+//
+// THE ANSWER IS #8578's, READ ON THE DECLARATION-LESS SHAPE. §14.2 rule 2
+// admits a record that lists the interface in its inheritance clause, and
+// #8578's arm inside `argSatisfiesTypeBound` answers exactly this question
+// for the five stdlib value builtins the standard library declares
+// `: IComparable<Self>, IEquatable<Self>` — it needs the CANDIDATE's
+// DECLARATION to do it. The stdlib value builtin reaches the two deferring
+// sites in the DECLARATION-LESS shape (`declaration == nullptr`), so the walk
+// never sees it: the arm is skipped and the site defers.
+//
+// The compiler-intrinsic symbol the stdlib value builtin carries
+// (`SemaContext::builtinClassSym` — `isValueBuiltin`, no `decl`, no
+// `moduleName`) IS that type: it is the same type the compiler mints for the
+// inferred shape, and it is what #8578's arm reads. So the ref is REPAIRED
+// with it and the SHIPPED walk is asked the question — the naming site, the
+// EXPLICIT call site and the INFERRED call site then answer it identically,
+// because they all read the same walk.
+//
+// The repair is a COPY of the ref: the caller's ref is not mutated.
+//
+// The OTHER stdlib value builtins (`CancellationToken`, `Range<T>`,
+// `IntPtr`, `UIntPtr`, the span family) declare NO interface at all, so the
+// repaired walk reaches an empty closure and answers "does not conform" —
+// which is the right answer for them, and the reason the #10156 carve-out
+// ("a stdlib value builtin must keep its admission") was too broad.
+StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
+    const TypeRef* arg, const TypeRef* bound, SemaContext* ctx) {
+    if (!arg || arg->kind != TypeRef::Kind::Named) return
+        StdlibValueBuiltinIfaceConformance::Defer;
+    if (!isStdlibValueBuiltinType(arg))
+        return StdlibValueBuiltinIfaceConformance::Defer;
+    if (!bound || bound->kind != TypeRef::Kind::Named || !bound->declaration)
+        return StdlibValueBuiltinIfaceConformance::Defer;
+    if (!bound->declaration->isSynthesizedBuiltinInterface)
+        return StdlibValueBuiltinIfaceConformance::Defer;
+    if (!ctx) return StdlibValueBuiltinIfaceConformance::Defer;
+    // The compiler-intrinsic symbol IS the type: the same pointer the
+    // inferred shape carries, so the walk's identity comparisons and #8578's
+    // name comparison read the same type the stdlib declares.
+    TypeRef repaired = *arg;
+    repaired.declaration = ctx->builtinClassSym(namedLeafName(arg));
+    return argSatisfiesTypeBound(&repaired, bound, ctx)
+               ? StdlibValueBuiltinIfaceConformance::Conforms
+               : StdlibValueBuiltinIfaceConformance::Rejects;
+}
+
 // fix #8590 (spec §14.2 *Interface conformance* rule 2, v0.357): do the bound's
 // instantiation argument and the CANDIDATE's own instantiation of the same
 // interface name the SAME type?
@@ -13239,7 +13302,32 @@ bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
              bound->declaration->name == "IEquatable") &&
             bound->genericArgs.size() == 1 && bound->genericArgs[0]) {
             const TypeRef* bArg = bound->genericArgs[0];
-            if (isOpenParamLeaf(bArg)) return true;  // the constraint's param
+            // fix #8755 (spec §14.2 *Interface conformance* rule 2, v0.361):
+            // the bound's argument is the CONSTRAINT'S OWN parameter — the
+            // candidate is substituted for it, so the question is
+            // `IComparable<Candidate>`, the instantiation the standard library
+            // declares.
+            //
+            // The test is `isBoundParamMarker` — the ONE the walk below reads
+            // — and NOT the looser `isOpenParamLeaf` this arm used: an open
+            // marker is ANY type parameter, and the ENCLOSING TYPE's
+            // parameter is one too. #8741 (v0.359) settled that a bound
+            // naming the enclosing type's parameter, read at a receiver whose
+            // class argument is an OPAQUE type parameter in scope, is checked
+            // at that INSTANTIATION — so the substituted leaf is marked
+            // concrete (`TypeRef::TypeParamBinding::NotParam`) and the walk
+            // compares it by what it names. The loose test read that marked
+            // leaf as "the constraint's own parameter" and admitted the
+            // candidate at an instantiation it does not conform to.
+            //
+            // MEASURED on r30-c1 (6c537eb2b): at an open receiver
+            // (`new C<T>()` with `T` in scope) `c.Z<TimeSpan>(...)` at
+            // `where S: IComparable<Y>` compiled — while the same call with a
+            // PRIMITIVE argument is REFUSED (the primitive's own arm reads
+            // the same marked leaf). `TimeSpan` conforms to
+            // `IComparable<TimeSpan>` only (stdlib §2.5), so it conforms to
+            // no other instantiation, and the call is refused.
+            if (isBoundParamMarker(bArg)) return true;  // the constraint's param
             // The candidate spelled out. A built-in name resolves WITHOUT a
             // declaration, so the spelling is compared by NAME; a bound that
             // names a USER type (which HAS a declaration) is compared by
@@ -15051,6 +15139,33 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
             // (`ExprTC::checkMethodGenericConstraints`), so the two cannot
             // drift.
             if (builtinGenericConformsToNoBuiltinIface(arg, bound)) {
+                report(boundText());
+            }
+            // fix #8755 (spec §14.2 *Interface conformance* rule 2, stdlib
+            // §2.5/§2.6, v0.361): a STDLIB VALUE BUILTIN is judged by the
+            // STANDARD LIBRARY's own declaration — it conforms to
+            // `IComparable<Self>` and `IEquatable<Self>` (stdlib §2.5
+            // lines 293/365/421/436, §2.6 line 482) and to NOTHING else, so
+            // `Repo<TimeSpan>` at `where T: IComparable<DateTime>` conforms to
+            // nothing and the naming is refused.
+            //
+            // BEFORE THE FIX this arm DEFERRED every declaration-less
+            // argument against a built-in bound, so the question was never
+            // asked: the stdlib value builtin reached the site in the
+            // DECLARATION-LESS shape, and #8578's arm inside the §14.2 walk
+            // (which answers exactly this question) needs the candidate's
+            // DECLARATION to run.
+            //
+            // MEASURED on r30-c1 (6c537eb2b): `Repo<TimeSpan>` at
+            // `where T: IComparable<DateTime>` compiled with NO diagnostic,
+            // and so did `Repo<Guid>` at `where T: IEquatable<DateTime>`.
+            //
+            // The predicate is SHARED with the type-argument CALL site
+            // (`ExprTC::checkMethodGenericConstraints`), so the two cannot
+            // drift.
+            if (stdlibValueBuiltinConformsToBuiltinIface(arg, bound,
+                                                         &ctx_) ==
+                StdlibValueBuiltinIfaceConformance::Rejects) {
                 report(boundText());
             }
             return;  // built-in bound, or an open parameter marker: defer
