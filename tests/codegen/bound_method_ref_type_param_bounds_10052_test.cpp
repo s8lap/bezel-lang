@@ -49,12 +49,28 @@
 // lowering cannot pass. ROW 2 LOOPS (200 iterations inside the program) so a
 // per-capture leak cannot hide under the sanitizer's noise.
 //
-// FAIL-WITHOUT / PASS-WITH. Both rows below are RED on the base (r30-c1 @
+// THE RECORD ARM (rows 3 and 4) — the fix-forward. The guard above lifts the
+// rejection for EVERY receiver category at once, and the VALUE-shaped one
+// (a RECORD type argument) then SEGFAULTED: the §27.6 capture holds the
+// receiver's VALUE by copy ("by copy for value-shaped receivers — a record,
+// an enum, a copyable choice, …", §27.6), while the thunk — built for the
+// INTERFACE member — loaded a POINTER, so the record's first field was read
+// as an address (ASan on 56b2ddf0f: "SEGV on unknown address
+// 0x000000000007 … in bz$mref$…IA$Get…bound" — 0x7 is the record's `N`).
+// §14.2 decides the shape: "the body cannot tell whether T was satisfied by
+// a class, a record, an enum, an interface, a primitive, or another type
+// parameter, and does not need to" — so the record instantiation must behave
+// as the class one, and §27.6's "the member resolved on the value exactly as
+// the call `v.Scaled()` is" (§26.5) says the reference resolves to the
+// record's WITNESS, exactly as the direct call does. Rows 3 and 4 pin that.
+//
+// FAIL-WITHOUT / PASS-WITH. All four rows below are RED on the base (r30-c1 @
 // 96d960296 — the program is REJECTED, so it never runs and never prints) and
-// GREEN with the fix. The other shapes of the issue (the `(int) -> int`
-// target, the same-identity merge, the bound chain, the single-bound variant
-// and the genuinely-absent member) are in the lane's probe directory under
-// `corpus-candidates/`, not here.
+// GREEN with the fix. Rows 3 and 4 are ALSO red on the first fix's tip
+// (56b2ddf0f), where the record program compiles and SEGFAULTS. The other
+// shapes of the issue (the `(int) -> int` target, the same-identity merge,
+// the bound chain, the single-bound variant and the genuinely-absent member)
+// are in the lane's probe directory under `corpus-candidates/`, not here.
 
 #include <iostream>
 #include <string>
@@ -167,6 +183,44 @@ std::string issueProgram(const char* body) {
            "end Prog;\n";
 }
 
+// The RECORD arm of the same shape: the receiver's type argument is a
+// RECORD — a VALUE-shaped receiver — instead of a class.
+//
+// §14.2 (v0.361): "Inside the generic body, T's surface includes IFoo's
+// members, regardless of which conformance category T belongs to; the body
+// cannot tell whether T was satisfied by a class, a record, an enum, an
+// interface, a primitive, or another type parameter, and does not need to."
+// — so `D<Rec>` must behave exactly as `D<Impl>` does: the reference forms,
+// the capture is BY COPY (§27.6: "by copy for value-shaped receivers — a
+// record, an enum, a copyable choice, …"), and the record's own member runs.
+//
+// The record holds no runtime-managed payload (one `int` component), so the
+// capture's ownership (§28.9) has nothing to own and the loop row's leak
+// oracle measures the CAPTURE, not a payload.
+std::string recordProgram(const char* body) {
+    return std::string(
+        "module M; import System;\n"
+        "public interface IA\n"
+        "  method Get(s: string): string;\n"
+        "end IA;\n"
+        "public record Rec(N: int): IA\n"
+        "  public method Get(s: string): string\n"
+        "    return s + this.N.ToString();\n"
+        "  end Get;\n"
+        "end Rec;\n"
+        "public class Prog\n"
+        "  static method Apply(f: (string) -> string, s: string): string\n"
+        "    return f(s);\n"
+        "  end Apply;\n"
+        "  static method D<T>(e: T): string where T: IA\n"
+        "    var f: (string) -> string := e.Get;\n"
+        "    return Apply(f, \"p\");\n"
+        "  end D;\n"
+        "  public static method Main()\n") + body +
+           "  end Main;\n"
+           "end Prog;\n";
+}
+
 }  // namespace
 
 // ---- ROW 1: the issue's own repro ------------------------------------------
@@ -207,4 +261,58 @@ BEZEL_TEST(bound_method_ref_type_param_bounds_10052,
         "    end;\n"
         "    Console.WriteLine(total);\n");
     expectClean(runAotChecked(source), 0, "400\n");
+}
+
+// ---- ROW 3: the RECORD receiver — the value-shaped arm ----------------------
+//
+// §14.2 (v0.361): "the body cannot tell whether T was satisfied by a class,
+// a record, an enum, an interface, a primitive, or another type parameter, and
+// does not need to" — so the reference over `where T: IA` must behave the
+// same at `D<Rec>` as at `D<Impl>`: it forms, the capture is BY COPY (§27.6:
+// "by copy for value-shaped receivers — a record, an enum, a copyable choice,
+// …"), and the record's own member runs (the witness — §27.6: "the member
+// resolved on the value exactly as the call `v.Scaled()` is", §26.5; §12.4:
+// the value kinds are sealed and "always dispatched statically").
+//
+// The program prints `p7`: the capture is `Rec.Get`, `Apply` calls it with
+// "p", and `Rec.Get` returns "p" + "7".
+//
+// RED on the tip of the first fix (56b2ddf0f, rebased as cc9260bcd): the
+// program COMPILES and SEGFAULTS — the capture held the record's VALUE while
+// the thunk loaded a POINTER, so the record's `N` field (7) was read as an
+// address. ASan: "SEGV on unknown address 0x000000000007 … in
+// bz$mref$…IA$Get…bound". RED on the base (r30-c1): the program is REJECTED,
+// so it never runs. GREEN with this fix: "p7", ASan clean.
+BEZEL_TEST(bound_method_ref_type_param_bounds_10052,
+           method_reference_over_a_type_parameter_bound_to_a_record_runs_spec_27_6_14_2) {
+    const std::string source = recordProgram(
+        "    var r := new Rec(7);\n"
+        "    Console.WriteLine(D<Rec>(r));\n");
+    expectRan(runAot(source), 0, "p7\n");
+}
+
+// ---- ROW 4: the RECORD receiver, 200 iterations ------------------------------
+//
+// The same shape, looped: 200 by-copy captures of 200 record values must
+// leave nothing behind and must print the same total every time.
+//
+// The total is the sum of the lengths of "p" + the record's `N`: 2 for
+// N < 10, 3 for N < 100, 4 above — 10×2 + 90×3 + 100×4 = 690.
+//
+// RED on the tip of the first fix (56b2ddf0f): the program SEGFAULTS on the
+// first capture, so it never reaches the total. RED on the base (r30-c1): the
+// program is REJECTED. GREEN with this fix: "690", LSan clean, no
+// AddressSanitizer report.
+BEZEL_TEST(bound_method_ref_type_param_bounds_10052,
+           method_reference_over_a_type_parameter_bound_to_a_record_looped_is_leak_free_spec_27_6_28_9) {
+    const std::string source = recordProgram(
+        "    var i := 0;\n"
+        "    var total := 0;\n"
+        "    while i < 200 do\n"
+        "      var r := new Rec(i);\n"
+        "      total := total + D<Rec>(r).Length;\n"
+        "      i := i + 1;\n"
+        "    end;\n"
+        "    Console.WriteLine(total);\n");
+    expectClean(runAotChecked(source), 0, "690\n");
 }

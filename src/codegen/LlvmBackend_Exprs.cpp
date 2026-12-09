@@ -13516,7 +13516,52 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         captureRecvTy = nonNullableReceiverType(ctx_, recvTy);
                     }
             }
-            llvm::Value* cell = makeMethodThunk(emitMs, recv, recvTy, &e);
+            // fix #10052-ff1 (§14.2 / §27.6 / §26.5 / §11.2 / §12.4,
+            // v0.361): the §27.6 reference resolves the member on the value
+            // EXACTLY as the call does — §27.6: the receiver-qualified
+            // reference forms "the member resolved on the value exactly as the
+            // call `v.Scaled()` is" (§26.5). So a receiver whose CONCRETE
+            // type at this instantiation is a RECORD — a value-shaped
+            // receiver (§27.6) — resolves to the record's WITNESS, exactly
+            // as the direct call does (LlvmBackend_Calls2.cpp's
+            // `emitMethodCall` devirtualization arm, which now shares this
+            // ONE predicate, `valueReceiverWitness`).
+            //
+            // §14.2 (v0.361): "Inside the generic body, T's surface includes
+            // IFoo's members, regardless of which conformance category T
+            // belongs to; the body cannot tell whether T was satisfied by a
+            // class, a record, an enum, an interface, a primitive, or
+            // another type parameter, and does not need to." — so the body's
+            // `e.Get` must behave the SAME whether T is a class or a record.
+            //
+            // §27.6 (v0.361): "the instance is captured at formation — by
+            // reference for class- or interface-typed receivers, by copy for
+            // value-shaped receivers — a record, an enum, a copyable choice,
+            // …" — so a record receiver's capture holds the record's VALUE.
+            //
+            // WITHOUT the devirtualization the capture held the record's
+            // VALUE while the thunk (built for the INTERFACE member) loaded a
+            // POINTER — the record's first field read as an address.
+            // MEASURED on the tip of #10052 (56b2ddf0f): the issue's own
+            // repro SEGVs under ASan — "SEGV on unknown address
+            // 0x000000000007 ... in bz$mref$...IA$Get...bound" — 0x7 being
+            // the record's `N` field.
+            const sema::TypeRef* thunkRecvTy = recvTy;
+            if (recv && !recv->getType()->isPointerTy()) {
+                if (sema::MethodSymbol* witness =
+                        valueReceiverWitness(emitMs, captureRecvTy)) {
+                    emitMs = witness;
+                    // The capture's OWNERSHIP is computed from the CONCRETE
+                    // receiver type (§28.9: a by-copy capture of a value that
+                    // owns a runtime-managed reference takes its own +1) —
+                    // the same type the CONCRETE-record reference (`r.Get`
+                    // over `r: Rec`) uses, so the two spellings own the same
+                    // payload.
+                    captureRecvTy = concreteReceiverType(captureRecvTy);
+                    thunkRecvTy = captureRecvTy;
+                }
+            }
+            llvm::Value* cell = makeMethodThunk(emitMs, recv, thunkRecvTy, &e);
             // fix #6057 (§27.6 / §8.6 / §28.9, v0.338): a reference over a
             // local that holds a §8.6 box captures the BOX pointer. The
             // escape walker no longer counts that as an escape (same

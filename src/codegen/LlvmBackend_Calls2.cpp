@@ -18759,32 +18759,25 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // declaration) through the active substitution to its
                     // concrete sema type, then take its record/enum/choice
                     // declaration.
-                    const sema::TypeRef* concrete = recvTy;
-                    if (recvTy->kind == sema::TypeRef::Kind::Named &&
-                        !recvTy->declaration && recvTy->astNode &&
-                        recvTy->astNode->name &&
-                        recvTy->astNode->name->parts.size() == 1) {
-                        auto sit = substSemaFind(recvTy);
-                        if (sit != genericSubstSemaTy_.end() && sit->second)
-                            concrete = sit->second;
-                    }
-                    if (concrete && concrete->declaration &&
-                        (concrete->declaration->kind ==
-                             ast::TypeDeclKind::Record ||
-                         concrete->declaration->kind ==
-                             ast::TypeDeclKind::Enum ||
-                         concrete->declaration->kind ==
-                             ast::TypeDeclKind::Choice)) {
-                        // fix #10062 (§14.2, §11.2, §22.6, v0.361): the
-                        // implementing member is the WITNESS of the bound's
-                        // method `ms` (same name, same parameter types), not
-                        // the first same-name member: a record that declares
-                        // two overloads of `Get` (one per bound) would run
-                        // the wrong one and emit a mistyped call.
-                        if (sema::MethodSymbol* impl = findInterfaceImpl(
-                                concrete->declaration, ms))
-                            ms = impl;  // devirtualize to the value type's method
-                    }
+                    //
+                    // fix #10052-ff1 (§14.2 / §27.6 / §11.2, v0.361): the
+                    // predicate is now the ONE shared one
+                    // (`valueReceiverWitness`, LlvmBackend_impl.hpp), so the
+                    // CALL's devirtualization and the §27.6 REFERENCE's
+                    // (LlvmBackend_Exprs.cpp's §27.6 formation site) cannot
+                    // drift — §27.6: the reference forms "the member resolved
+                    // on the value exactly as the call `v.Scaled()` is"
+                    // (§26.5).
+                    //
+                    // fix #10062 (§14.2, §11.2, §22.6, v0.361): the
+                    // implementing member is the WITNESS of the bound's
+                    // method `ms` (same name, same parameter types), not
+                    // the first same-name member: a record that declares
+                    // two overloads of `Get` (one per bound) would run
+                    // the wrong one and emit a mistyped call.
+                    if (sema::MethodSymbol* impl =
+                            valueReceiverWitness(ms, recvTy))
+                        ms = impl;  // devirtualize to the value type's method
                 }
             }
         }

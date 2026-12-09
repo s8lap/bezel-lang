@@ -12435,6 +12435,71 @@ private:
         return nameOnly;
     }
 
+    // fix #10052-ff1 (§14.2 / §14.1, v0.361): the receiver's CONCRETE type at
+    // the active instantiation — a bare type parameter `T` resolved through
+    // the active monomorphization.
+    //
+    // §14.2 (v0.361): "Inside the generic body, T's surface includes IFoo's
+    // members, regardless of which conformance category T belongs to; the
+    // body cannot tell whether T was satisfied by a class, a record, an enum,
+    // an interface, a primitive, or another type parameter, and does not need
+    // to." — so the body is lowered ONCE PER INSTANTIATION (§14.1) and what
+    // the receiver IS at that instantiation (a class, a record, an enum, …)
+    // is decided THERE, never in the body. A member access over `T` therefore
+    // has TWO types: the body's own (`T`) and the instantiation's (the
+    // substitution), and the LOWERING reads the second one wherever the
+    // receiver's SHAPE decides it.
+    //
+    // The SHAPE of the substitution is read exactly where the direct call
+    // reads it (LlvmBackend_Calls2.cpp's `emitMethodCall` devirtualization
+    // arm), so the two spellings cannot drift.
+    const sema::TypeRef* concreteReceiverType(const sema::TypeRef* recvTy) const {
+        if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
+            recvTy->declaration)
+            return recvTy;
+        if (!recvTy->astNode || !recvTy->astNode->name ||
+            recvTy->astNode->name->parts.size() != 1)
+            return recvTy;
+        auto sit = substSemaFind(recvTy);
+        if (sit == genericSubstSemaTy_.end() || !sit->second) return recvTy;
+        return sit->second;
+    }
+
+    // fix #10052-ff1 (§27.6 / §26.5 / §12.4, v0.361): the WITNESS of an
+    // INTERFACE member over a VALUE-shaped receiver — a record, a choice or
+    // an enum.
+    //
+    // §27.6 (v0.361): the receiver-qualified reference forms "the member
+    // resolved on the value exactly as the call `v.Scaled()` is" (§26.5) — so
+    // a reference and a call over the same receiver resolve the SAME member.
+    // The CALL devirtualizes a value-shaped receiver to the value type's own
+    // member (LlvmBackend_Calls2.cpp's `emitMethodCall` devirtualization arm),
+    // because §12.4 (v0.361): "The value kinds are implicitly sealed (for
+    // records, §9.6) and have no virtual-dispatch surface of their own, so
+    // the dispatch modifiers carry no meaning on their members; such members
+    // are always dispatched statically" — the witness IS the interface
+    // member's implementation.
+    //
+    // Returns null when the member is not an interface member, when the
+    // receiver's concrete type is not a value kind, or when the type declares
+    // no witness.
+    sema::MethodSymbol* valueReceiverWitness(sema::MethodSymbol* ms,
+                                             const sema::TypeRef* recvTy) {
+        if (!ms || !ms->parent ||
+            ms->parent->kind != ast::TypeDeclKind::Interface)
+            return nullptr;
+        const sema::TypeRef* concrete = concreteReceiverType(recvTy);
+        if (!concrete || concrete->kind != sema::TypeRef::Kind::Named ||
+            !concrete->declaration)
+            return nullptr;
+        const auto k = concrete->declaration->kind;
+        if (k != ast::TypeDeclKind::Record &&
+            k != ast::TypeDeclKind::Choice &&
+            k != ast::TypeDeclKind::Enum)
+            return nullptr;
+        return findInterfaceImpl(concrete->declaration, ms);
+    }
+
     // fix #5115 (§11.1 / §11.2, v0.313): the class method witnessing interface
     // method `iface` at ONE instantiation of its generic interface — `args`
     // are that instantiation's concrete type arguments. §11.1 lets a class
