@@ -12426,6 +12426,21 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
                     // property-getter read is handled by the
                     // property-read sibling site, not fieldAddr.
                     if (!ms && cit->second->declaration) {
+                        // fix #10052 (§27.6 / §14.2, v0.361): a METHOD
+                        // reference over a bare type-parameter receiver
+                        // (`var f: (string) -> string := e.Get;` under
+                        // `where T: IA, IB`) is not a field read: sema
+                        // resolved the member (its symbol is a MethodSymbol),
+                        // so the member IS on the receiver's surface through
+                        // the bound (§14.2: "Inside the generic body, T's
+                        // surface includes IFoo's members"). The #2445
+                        // diagnostic below is about a member that is ABSENT
+                        // from the substituted type's surface, so it must
+                        // not fire for a member sema found: the §27.6
+                        // method-reference path (CG60) lowers the reference.
+                        if (dynamic_cast<const sema::MethodSymbol*>(
+                                ctx_.exprSymbol(ma)))
+                            return nullptr;
                         std::string_view subName =
                             cit->second->declaration->name;
                         ctx_.diagnostics().report(
