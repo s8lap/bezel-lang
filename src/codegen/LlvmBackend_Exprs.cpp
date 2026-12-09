@@ -13505,15 +13505,59 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // carrier of the receiver's own nullable type — so a receiver that
             // is not the carrier is untouched.
             //
+            // fix #10052-ff2 (§14.1 / §7.4 / §22.6 / §27.6, v0.361): the
+            // receiver's CONCRETE type at THIS instantiation, with the
+            // OCCURRENCE's nullability PRESERVED — a bare `T?` receiver is
+            // `Rec?` / `Ch?` / `En?` here, not the erased `T?`.
+            //
+            // §14.1 (v0.361): the body is lowered ONCE PER INSTANTIATION and
+            // what the receiver IS there is the substitution's type — §14.2:
+            // "the body cannot tell whether T was satisfied by a class, a
+            // record, an enum, an interface, a primitive, or another type
+            // parameter, and does not need to."
+            //
+            // The #9483 unwrap below is guarded by the EXACT carrier of the
+            // receiver's own nullable type, and the ERASED `T?` has NO
+            // DECLARATION — so `nullableValueStructTy` gave the PLACEHOLDER
+            // carrier `{i8, i32}` while the instantiation materialised the
+            // CONCRETE carrier (`{i8, {i32, i32}}` for a record, `{i8,
+            // {i32, i32, ptr}}` for a choice). The test therefore never
+            // fired, the capture kept the CARRIER, and the thunk — built for
+            // the VALUE type's own witness — read the tag byte as the
+            // record's first field.
+            //
+            // MEASURED on the tip of fix-forward 1 (c5b0371ad): a
+            // `record Rec(N: int, M: int)` type argument printed "n14" (the
+            // hasValue byte read as `N`, the real `N` read as `M`) where the
+            // record's own member must print "n46", and a choice type
+            // argument SEGVed in `bz_string_retain` on the same bogus tag.
+            // The CONCRETE spelling (`e: Rec?`) was right on both trees:
+            // there the receiver's own type IS the concrete carrier's.
+            //
+            // `nullableTypeParamConcrete` is the ONE resolver for a nullable
+            // bare type parameter (LlvmBackend_Layout.cpp's `lowerTypeRef`
+            // mints the PARAMETER's carrier from it), so the carrier tested
+            // here is the carrier the receiver's VALUE has. The
+            // substitution's `T` is the bare type ARGUMENT (`Rec`), while
+            // the OCCURRENCE spells `T?` — the carrier is the nullable
+            // CONCRETE type's, so the `?` survives the resolution.
+            sema::TypeRef concreteRecvTyBuf;
+            const sema::TypeRef* concreteRecvTy = recvTy;
+            if (recvTy && recvTy->nullable &&
+                nullableTypeParamConcrete(recvTy, concreteRecvTyBuf))
+                concreteRecvTy = &concreteRecvTyBuf;
+            //
             // `captureRecvTy` is the receiver's type in the form the capture's
             // OWNERSHIP is computed from (§22.6): the non-nullable one, whose
             // layout is the receiver's own value and not the carrier's.
             const sema::TypeRef* captureRecvTy = recvTy;
             if (recv && recvTy && recvTy->nullable) {
-                if (llvm::StructType* carrier = nullableValueStructTy(recvTy))
+                if (llvm::StructType* carrier =
+                        nullableValueStructTy(concreteRecvTy))
                     if (recv->getType() == carrier) {
                         recv = nullablePrimValue(recv);
-                        captureRecvTy = nonNullableReceiverType(ctx_, recvTy);
+                        captureRecvTy =
+                            nonNullableReceiverType(ctx_, concreteRecvTy);
                     }
             }
             // fix #10052-ff1 (§14.2 / §27.6 / §26.5 / §11.2 / §12.4,

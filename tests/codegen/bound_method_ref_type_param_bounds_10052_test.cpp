@@ -71,6 +71,17 @@
 // shapes of the issue (the `(int) -> int` target, the same-identity merge,
 // the bound chain, the single-bound variant and the genuinely-absent member)
 // are in the lane's probe directory under `corpus-candidates/`, not here.
+//
+// ROWS 5 AND 6 — the fix-forward of the fix-forward. The receiver is spelled
+// `e: T?` — a NULLABLE BARE TYPE PARAMETER — and §7.4 narrows it before the
+// §27.6 reference is taken. On the first fix's tip (c5b0371ad, rebased as
+// 8544d4b22) the #9483 carrier unwrap never fired for that spelling (the
+// erased `T?` has no declaration, so the carrier test could not match the
+// instantiation's concrete carrier), the capture kept the CARRIER, and the
+// thunk read the carrier's hasValue byte as the receiver's first field: row 5
+// printed "n14" where the record's own member must print "n46", and row 6
+// SEGFAULTed in `bz_string_retain` on a choice. Both are RED there and GREEN
+// with this fix.
 
 #include <iostream>
 #include <string>
@@ -221,6 +232,77 @@ std::string recordProgram(const char* body) {
            "end Prog;\n";
 }
 
+// The NULLABLE bare-type-parameter receiver — the §7.4 arm.
+//
+// The receiver is spelled `e: T?` — a bare type parameter with a `?`, NOT a
+// concrete nullable type — and the body NARROWS it (§7.4: "if e is not null
+// then") before taking the §27.6 reference over it. §22.6 (v0.361): "a read
+// of a binding §7.4 has narrowed non-null is of its non-nullable type" — so
+// the capture must hold the PAYLOAD (`Rec`), not the carrier
+// (`{i8 hasValue; Rec}`).
+//
+// The RECORD arm: a record with TWO components, so a carrier misread is
+// VISIBLE — the hasValue byte lands in the first component and the real
+// first component lands in the second.
+std::string nullableRecordProgram(const char* body) {
+    return std::string(
+        "module M; import System;\n"
+        "public interface IA\n"
+        "  method Get(s: string): string;\n"
+        "end IA;\n"
+        "public record Rec(N: int, M: int): IA\n"
+        "  public method Get(s: string): string\n"
+        "    return s + this.N.ToString() + this.M.ToString();\n"
+        "  end Get;\n"
+        "end Rec;\n"
+        "public class Prog\n"
+        "  static method D<T>(e: T?): string where T: IA\n"
+        "    if e is not null then\n"
+        "      var f: (string) -> string := e.Get;\n"
+        "      return f(\"n\");\n"
+        "    end if;\n"
+        "    return \"null\";\n"
+        "  end D;\n"
+        "  public static method Main()\n") + body +
+           "  end Main;\n"
+           "end Prog;\n";
+}
+
+// The same nullable bare-`T?` receiver, over a CHOICE and an ENUM type
+// argument — the two remaining value-shaped kinds (§12.4: the value kinds are
+// sealed and "always dispatched statically"). A choice carries a runtime
+// payload (a `string` in its `B` alternative), so this shape is also the one
+// that makes the §28.9 ownership of a by-copy capture observable.
+std::string nullableChoiceEnumProgram(const char* body) {
+    return std::string(
+        "module M; import System;\n"
+        "public interface IA\n"
+        "  method Get(s: string): string;\n"
+        "end IA;\n"
+        "public choice Ch: IA\n"
+        "  A,\n"
+        "  B(n: int, t: string);\n"
+        "  public method Get(s: string): string => (case this of "
+        "A => s + \"A\", B(n, t) => s + \"B\" + t + n.ToString());\n"
+        "end Ch;\n"
+        "public enum En: IA\n"
+        "  Lo, Hi;\n"
+        "  public method Get(s: string): string => s + \"E\" + "
+        "int(this).ToString();\n"
+        "end En;\n"
+        "public class Prog\n"
+        "  static method D<T>(e: T?): string where T: IA\n"
+        "    if e is not null then\n"
+        "      var f: (string) -> string := e.Get;\n"
+        "      return f(\"n\") + \"/\" + e.Get(\"c\");\n"
+        "    end if;\n"
+        "    return \"null\";\n"
+        "  end D;\n"
+        "  public static method Main()\n") + body +
+           "  end Main;\n"
+           "end Prog;\n";
+}
+
 }  // namespace
 
 // ---- ROW 1: the issue's own repro ------------------------------------------
@@ -315,4 +397,79 @@ BEZEL_TEST(bound_method_ref_type_param_bounds_10052,
         "    end;\n"
         "    Console.WriteLine(total);\n");
     expectClean(runAotChecked(source), 0, "690\n");
+}
+
+// ---- ROW 5: the NULLABLE bare-`T?` receiver over a RECORD -------------------
+//
+// §7.4 narrows `e: T?` to non-null, and §22.6 (v0.361) makes that read "of
+// its non-nullable type" — so the §27.6 reference captures the RECORD's
+// VALUE (`Rec`), and the record's own member runs (§26.5 / §12.4).
+//
+// The program prints "n46" — the capture is `Rec.Get`, called with "n", and
+// `Rec.Get` returns "n" + "4" + "6" — and "null" for the null receiver (the
+// `if e is not null` arm is not taken, so no reference is formed at all).
+//
+// RED on the tip of fix-forward 1 (c5b0371ad, rebased as 8544d4b22): the
+// program COMPILES and prints "n14" — the capture kept the CARRIER
+// (`{i8 hasValue; Rec}`), so the thunk read the hasValue byte as `N` (1) and
+// the real `N` (4) as `M`. The null arm still prints "null". GREEN with this
+// fix: "n46" then "null".
+BEZEL_TEST(bound_method_ref_type_param_bounds_10052,
+           method_reference_over_a_narrowed_nullable_type_parameter_bound_to_a_record_runs_spec_7_4_22_6_27_6) {
+    const std::string source = nullableRecordProgram(
+        "    var r: Rec? := new Rec(4, 6);\n"
+        "    Console.WriteLine(D<Rec>(r));\n"
+        "    Console.WriteLine(D<Rec>(null));\n");
+    expectRan(runAot(source), 0, "n46\nnull\n");
+}
+
+// ---- ROW 6: the NULLABLE bare-`T?` receiver over a CHOICE and an ENUM ------
+//
+// The two remaining value-shaped kinds (§12.4), over the same nullable bare
+// `T?` receiver: the reference must resolve to the value's own witness, and
+// the DIRECT call `e.Get("c")` — which §7.4 already narrowed — must agree
+// with the reference's answer.
+//
+// The program prints "nBx3/cBx3" (the choice's `B` alternative: "n" + "B" +
+// "x" + "3", then "c" + "B" + "x" + "3") and "nE1/cE1" (the enum's `Hi`:
+// "n" + "E" + "1", then "c" + "E" + "1").
+//
+// RED on the tip of fix-forward 1 (c5b0371ad, rebased as 8544d4b22): the
+// program SEGFAULTS — "AddressSanitizer: SEGV on unknown address 0x00000000001b
+// … in bz_string_retain" — the same carrier misread, on a choice whose
+// payload the bogus tag byte made the runtime treat as a live string
+// reference. GREEN with this fix: "nBx3/cBx3" then "nE1/cE1".
+BEZEL_TEST(bound_method_ref_type_param_bounds_10052,
+           method_reference_over_a_narrowed_nullable_type_parameter_bound_to_a_choice_and_an_enum_runs_spec_7_4_22_6_27_6) {
+    const std::string source = nullableChoiceEnumProgram(
+        "    var c: Ch? := Ch.B(3, \"x\");\n"
+        "    Console.WriteLine(D<Ch>(c));\n"
+        "    var en: En? := En.Hi;\n"
+        "    Console.WriteLine(D<En>(en));\n");
+    expectRan(runAot(source), 0, "nBx3/cBx3\nnE1/cE1\n");
+}
+
+// ---- ROW 7: the same CHOICE/ENUM shape under the sanitizer ------------------
+//
+// The same program as ROW 6, run through the CHECKED AOT path — the
+// AddressSanitizer pass over the GENERATED module and LeakSanitizer at exit.
+//
+// The choice's `B` alternative carries a runtime-managed `string`, so this row
+// is also the §28.9 ownership oracle for a BY-COPY capture of a value-shaped
+// receiver that owns something: the capture must neither leak the payload nor
+// over-release it (the over-release check is part of `didNotCrash`).
+//
+// RED on the tip of fix-forward 1 (c5b0371ad, rebased as 8544d4b22): the
+// program SEGFAULTS ("AddressSanitizer: SEGV on unknown address 0x00000000001b
+// … in bz_string_retain") — the carrier's tag byte made the runtime treat a
+// payload slot as a live string reference. GREEN with this fix: the two
+// lines, ASan clean, no leak.
+BEZEL_TEST(bound_method_ref_type_param_bounds_10052,
+           method_reference_over_a_narrowed_nullable_type_parameter_bound_to_a_choice_is_leak_free_spec_7_4_22_6_27_6_28_9) {
+    const std::string source = nullableChoiceEnumProgram(
+        "    var c: Ch? := Ch.B(3, \"x\");\n"
+        "    Console.WriteLine(D<Ch>(c));\n"
+        "    var en: En? := En.Hi;\n"
+        "    Console.WriteLine(D<En>(en));\n");
+    expectClean(runAotChecked(source), 0, "nBx3/cBx3\nnE1/cE1\n");
 }
