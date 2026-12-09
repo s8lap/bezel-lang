@@ -97,7 +97,7 @@ BEZEL_TEST(substitute_generic_args_unified_walker_4212,
     const std::string prog =
         "module M; "
         "class InlineBox4212<T> "
-        "  public f: [3]T; "
+        "  public f: [3]T?; "
         "end InlineBox4212; "
         "public static class C "
         "  public static method Main(): int "

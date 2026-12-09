@@ -23798,8 +23798,21 @@ bool isNonNullableReferenceField(const ast::FieldDecl& f,
             }
             return rt->declaration->kind == ast::TypeDeclKind::Class ||
                    rt->declaration->kind == ast::TypeDeclKind::Interface;
+        case sema::TypeRef::Kind::InlineArray:
+            // fix #10231 (§7.10, v0.361): "or of any type the constraints in
+            // scope do not establish defaultable (§17.11; an inline array
+            // `[3]T` among them)". The array's ELEMENTS are the storage: an
+            // element of bare type `T` is a non-nullable reference with no
+            // default value, so §7.9's must-initialize rule reaches the
+            // field — the constructor must initialize it. A `[3]T?` element
+            // array and a `[3]SomeClass` element array keep the previous
+            // answer (the R-2 deferred row is not this fix's scope).
+            if (std::optional<bool> strict =
+                    sema::bareTypeParamInlineArrayIsSevenNineStrict(owner, rt))
+                return *strict;
+            return false;
         default:
-            return false;  // Unit, InlineArray, Error → value/unknown
+            return false;  // Unit, Error → value/unknown
     }
 }
 
@@ -23846,7 +23859,8 @@ bool isNonNullableReferenceField(const ast::FieldDecl& f,
 // risk. Both now call the shared `isAbstractPropertyShorthand`
 // (sema/Symbol.hpp) instead of keeping separate copies in lock-step.
 bool isNonNullableReferenceAutoProp(const ast::PropertyDecl& p,
-                                     sema::SemaContext& ctx) {
+                                     sema::SemaContext& ctx,
+                                     const ast::TypeDecl& owner) {
     if (p.bodyKind != ast::PropertyBodyKind::Auto) return false;
     if (p.isIndexer) return false;
     if (sema::isAbstractPropertyShorthand(p)) return false;
@@ -23863,6 +23877,18 @@ bool isNonNullableReferenceAutoProp(const ast::PropertyDecl& p,
         case sema::TypeRef::Kind::Function:
             return true;
         case sema::TypeRef::Kind::Named:
+            // fix #10231 (§7.10, v0.361): an auto-property's backing storage
+            // IS a field (§22.7), so the owner's own bare type parameter
+            // reaches §7.9's must-initialize rule here too — decided before
+            // the builtin arm below, by the resolver's binding rather than the
+            // name (the same reason as isNonNullableReferenceField above).
+            if (!rt->declaration && rt->isResolvedTypeParam()) {
+                if (std::optional<bool> strict =
+                        sema::bareTypeParamFieldIsSevenNineStrict(
+                            owner, rt->headName()))
+                    return *strict;
+                return false;
+            }
             // fix #4025 / §7.9: see isNonNullableReferenceField above — the
             // same builtin-class carve-out applies to auto-properties.
             if (!rt->declaration) return isBuiltinClassTypeRef(rt);
@@ -23894,7 +23920,7 @@ void checkOwnedFieldDA(const ast::TypeDecl& td, sema::SemaContext& ctx) {
             if (f->initializer) continue;
             ownedNoInit.push_back({f->name, f->span.begin});
         } else if (auto* p = dynamic_cast<const ast::PropertyDecl*>(m.get())) {
-            if (!isNonNullableReferenceAutoProp(*p, ctx)) continue;
+            if (!isNonNullableReferenceAutoProp(*p, ctx, td)) continue;
             if (p->autoInitializer) continue;
             ownedNoInit.push_back({p->name, p->span.begin});
         }

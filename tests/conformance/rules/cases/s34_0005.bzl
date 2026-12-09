@@ -16,9 +16,9 @@ module Conf;
 public class Pair<TFirst, TSecond>
   /// <summary>The first value.</summary>
   /// <typeparamref name="TFirst"/>
-  public property First: TFirst;
+  public property First: TFirst?;
 
   /// <summary>The second value.</summary>
   /// <typeparamref name="TSecond"/>
-  public property Second: TSecond;
+  public property Second: TSecond?;
 end Pair;

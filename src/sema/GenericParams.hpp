@@ -287,4 +287,26 @@ inline std::optional<bool> bareTypeParamFieldIsSevenNineStrict(
     return !(kinds.hasValue() && kinds.has("new"));
 }
 
+// fix #10231 (§7.10, §7.9, §17.11, v0.361): the INLINE-ARRAY sibling of the
+// rule above. §7.10 names "an inline array `[3]T`" among the types "the
+// constraints in scope do not establish defaultable", so it too follows §7.9's
+// non-nullable-reference rules. The array's ELEMENTS are the storage: an
+// element of bare type `T` is a non-nullable reference with no default value,
+// so the constructor must initialize the field.
+//
+// Returns nullopt when the slot is not an inline array of the owner's own
+// bare type parameter — a `[3]T?` element array (nullable elements), a
+// `[3]SomeClass` element array (the R-2 deferred row, not this fix's scope),
+// or an enclosing declaration's parameter seen from a nested type (whose
+// clauses are not in `owner`'s AST) — and the caller keeps its previous
+// answer there.
+inline std::optional<bool> bareTypeParamInlineArrayIsSevenNineStrict(
+        const ast::TypeDecl& owner, const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::InlineArray) return std::nullopt;
+    const TypeRef* elem = rt->arrayElement;
+    if (!elem || elem->nullable) return std::nullopt;
+    if (elem->declaration || !elem->isResolvedTypeParam()) return std::nullopt;
+    return bareTypeParamFieldIsSevenNineStrict(owner, elem->headName());
+}
+
 }  // namespace bezel::sema

@@ -240,16 +240,24 @@ BEZEL_TEST(sema_class_autoprop_da_4012,
         5);
 }
 
-// A GENERIC class whose auto-property's declared type is a bare, unresolved
-// type parameter `T` is conservatively NOT flagged — matching the existing,
-// pre-fix (and unchanged by this fix) treatment of a bare-`T` FIELD, per
-// isNonNullableReferenceField's own documented posture ("Generic-parameter
-// and unresolved types are conservatively treated as non-reference"). Pinned
-// as a control so this fix does not silently narrow that existing, symmetric
-// exemption to fields only.
+// A GENERIC class whose auto-property's declared type is a bare type
+// parameter `T` is §7.9-STRICT, and this row is the BEHAVIOUR FLIP that
+// fix #10231 makes. §22.7 (v0.184): "auto-property assignments and reads … each
+// is the backing field's assignment or read" — the backing storage IS a
+// field, and §7.10 (v0.361) sends a field of bare type `T` under an
+// unconstrained parameter to §7.9's must-initialize rule. The §7.9 no-constructor
+// screen (Ownership.cpp's checkOwnedFieldDA) therefore reaches it.
+//
+// Before #10231 this row pinned the OLD acceptance — the row's own comment
+// said the auto-property shape was "conservatively NOT flagged … matching the
+// existing, pre-fix treatment of a bare-`T` FIELD". The FIELD twin of that
+// exemption was removed by fix #10182 (§7.10) and this row is the auto-property
+// twin of it, so the exemption is gone on both sides: `where T: class`
+// restricts T to non-nullable reference types, none of which is defaultable
+// (§17.11), so the slot must be initialized.
 BEZEL_TEST(sema_class_autoprop_da_4012,
-           generic_bare_t_autoprop_no_ctor_accepted_control_spec_7_10) {
-    BEZEL_EXPECT_EQ(runProg(
+           generic_bare_t_autoprop_no_ctor_rejected_spec_7_10) {
+    auto r = runAot(
         "module M; "
         "public class Box4012<T> where T: class "
         "  public property Item: T; "
@@ -259,6 +267,9 @@ BEZEL_TEST(sema_class_autoprop_da_4012,
         "    var b := new Box4012<string>(); "
         "    return 0; "
         "  end Main; "
-        "end C;"),
-        0);
+        "end C;");
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagContains(
+        r, "non-nullable field `Item` needs an initializer or a constructor "
+           "that assigns it"));
 }

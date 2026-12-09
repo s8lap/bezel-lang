@@ -95,10 +95,10 @@ BEZEL_TEST(codegen_generic, stack_push_pop_int) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "class Stack<T> "
-        "  private _d: [5]T; private _top: int := 0; "
+        "  private _d: [5]T?; private _top: int := 0; "
         "  public constructor() end constructor; "
         "  public method Push(v: T) _d[_top] := v; _top := _top + 1; end Push; "
-        "  public method Pop(): T _top := _top - 1; return _d[_top]; end Pop; "
+        "  public method Pop(): T _top := _top - 1; return _d[_top]!; end Pop; "
         "  public method Size(): int => _top; "
         "  destructor end destructor; "
         "end Stack; "
@@ -114,10 +114,10 @@ BEZEL_TEST(codegen_generic, stack_push_pop_double) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "class Stack<T> "
-        "  private _d: [5]T; private _top: int := 0; "
+        "  private _d: [5]T?; private _top: int := 0; "
         "  public constructor() end constructor; "
         "  public method Push(v: T) _d[_top] := v; _top := _top + 1; end Push; "
-        "  public method Pop(): T _top := _top - 1; return _d[_top]; end Pop; "
+        "  public method Pop(): T _top := _top - 1; return _d[_top]!; end Pop; "
         "  destructor end destructor; "
         "end Stack; "
         "class C public static method Main(): int "
@@ -129,11 +129,11 @@ BEZEL_TEST(codegen_generic, stack_push_pop_double) {
 
 BEZEL_TEST(codegen_generic, generic_size_after_layout_change) {
     // §14: Size() (returns int, not T) must still use the specialized struct
-    // layout — the [5]T field has different byte size for T=int vs T=double.
+    // layout — the [5]T? field has different byte size for T=int vs T=double.
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "class Stack<T> "
-        "  private _d: [5]T; private _top: int := 0; "
+        "  private _d: [5]T?; private _top: int := 0; "
         "  public constructor() end constructor; "
         "  public method Push(v: T) _d[_top] := v; _top := _top + 1; end Push; "
         "  public method Size(): int => _top; "
@@ -312,11 +312,11 @@ BEZEL_TEST(codegen_generic, string_generic_contains) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "class Stk<T> "
-        "  private _d: [10]T; private _n: int := 0; "
+        "  private _d: [10]T?; private _n: int := 0; "
         "  public constructor() end constructor; "
         "  public method Push(v: T) _d[_n] := v; _n := _n + 1; end Push; "
         "  public method Contains(item: T): bool "
-        "    for var i in 0.._n-1 do if _d[i] = item then return true; end; end; "
+        "    for var i in 0.._n-1 do if _d[i]! = item then return true; end; end; "
         "    return false; "
         "  end Contains; "
         "  destructor end destructor; "
@@ -336,10 +336,10 @@ BEZEL_TEST(codegen_generic, two_param_string_key_map) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "class Map<K, V> "
-        "  private _k: [10]K; private _v: [10]V; private _n: int := 0; "
+        "  private _k: [10]K?; private _v: [10]V?; private _n: int := 0; "
         "  public constructor() end constructor; "
         "  private method Idx(key: K): int "
-        "    for var i in 0.._n-1 do if _k[i] = key then return i; end; end; "
+        "    for var i in 0.._n-1 do if _k[i]! = key then return i; end; end; "
         "    return -1; "
         "  end Idx; "
         "  public method Set(key: K, val: V) "
@@ -347,7 +347,7 @@ BEZEL_TEST(codegen_generic, two_param_string_key_map) {
         "    if i >= 0 then _v[i] := val; return; end; "
         "    _k[_n] := key; _v[_n] := val; _n := _n + 1; "
         "  end Set; "
-        "  public method Get(key: K): V var i := Idx(key); return _v[i]; end Get; "
+        "  public method Get(key: K): V var i := Idx(key); return _v[i]!; end Get; "
         "  public method Has(key: K): bool => Idx(key) >= 0; "
         "  destructor end destructor; "
         "end Map; "
@@ -366,11 +366,11 @@ BEZEL_TEST(codegen_generic, ref_param_in_spec_inorder) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "class Coll<K> "
-        "  private _d: [10]K; private _n: int := 0; "
+        "  private _d: [10]K?; private _n: int := 0; "
         "  public constructor() end constructor; "
         "  public method Add(v: K) _d[_n] := v; _n := _n + 1; end Add; "
         "  public method Copy(ref r: [20]K, ref n: int) "
-        "    for var i in 0.._n-1 do r[n] := _d[i]; n := n + 1; end; "
+        "    for var i in 0.._n-1 do r[n] := _d[i]!; n := n + 1; end; "
         "  end Copy; "
         "  destructor end destructor; "
         "end Coll; "

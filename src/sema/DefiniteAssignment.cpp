@@ -164,8 +164,21 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
             }
             return rt->declaration->kind == ast::TypeDeclKind::Class ||
                    rt->declaration->kind == ast::TypeDeclKind::Interface;
+        case TypeRef::Kind::InlineArray:
+            // fix #10231 (§7.10, v0.361): "or of any type the constraints
+            // in scope do not establish defaultable (§17.11; an inline array
+            // `[3]T` among them)". The array's ELEMENTS are the storage: an
+            // element of bare type `T` is a non-nullable reference with no
+            // default value, so §7.9's must-initialize rule reaches the
+            // field — the constructor must initialize it. A `[3]T?` element
+            // array and a `[3]SomeClass` element array keep the previous
+            // answer (the R-2 deferred row is not this fix's scope).
+            if (std::optional<bool> strict =
+                    bareTypeParamInlineArrayIsSevenNineStrict(owner, rt))
+                return *strict;
+            return false;
         default:
-            return false;  // Unit, InlineArray, Error → value/unknown
+            return false;  // Unit, Error → value/unknown
     }
 }
 
@@ -191,7 +204,8 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
 // `isNonNullableReferenceAutoProp`) had already excluded on its own path.
 // Uses the shared `isAbstractPropertyShorthand` (sema/Symbol.hpp) rather than
 // a third copy of the modifier scan.
-bool isSevenNineStrictAutoProp(const ast::PropertyDecl& p, SemaContext& ctx) {
+bool isSevenNineStrictAutoProp(const ast::PropertyDecl& p, SemaContext& ctx,
+                                const ast::TypeDecl& owner) {
     if (p.bodyKind != ast::PropertyBodyKind::Auto) return false;
     if (p.isIndexer || p.autoInitializer) return false;
     if (isAbstractPropertyShorthand(p)) return false;
@@ -207,6 +221,19 @@ bool isSevenNineStrictAutoProp(const ast::PropertyDecl& p, SemaContext& ctx) {
         case TypeRef::Kind::Function:
             return true;
         case TypeRef::Kind::Named:
+            // fix #10231 (§7.10, v0.361): an auto-property's backing storage
+            // IS a field (§22.7: "auto-property assignments and reads … each is
+            // the backing field's assignment or read"), so the owner's own bare
+            // type parameter reaches §7.9's must-initialize rule here too —
+            // decided before the builtin arm below, by the resolver's binding
+            // rather than the name (the same reason as isSevenNineStrictField).
+            if (!rt->declaration && rt->isResolvedTypeParam()) {
+                if (std::optional<bool> strict =
+                        bareTypeParamFieldIsSevenNineStrict(owner,
+                                                            rt->headName()))
+                    return *strict;
+                return false;
+            }
             // fix #4025 / §7.9: see isSevenNineStrictField above — the same
             // builtin-class carve-out applies to auto-properties.
             if (!rt->declaration) return isBuiltinClassTypeRef(rt);
@@ -698,7 +725,7 @@ public:
                     readonlyInitialized.push_back(f->name);
             } else if (auto* p =
                            dynamic_cast<const ast::PropertyDecl*>(m.get())) {
-                if (isSevenNineStrictAutoProp(*p, ctx_)) {
+                if (isSevenNineStrictAutoProp(*p, ctx_, klass)) {
                     fieldsNeedingInit_.push_back(p->name);
                     if (propTypeIsConstructorOnlyRecord(*p, ctx_))
                         constructorOnlyTypedFields_.insert(p->name);
@@ -929,7 +956,7 @@ public:
                 // read" — a record's auto-property backing storage is the
                 // §7.9 obligation §7.9's "Default initialization" subsection
                 // states for any non-defaultable storage, record or class.
-                if (isSevenNineStrictAutoProp(*p, ctx_)) {
+                if (isSevenNineStrictAutoProp(*p, ctx_, rec)) {
                     fieldsNeedingInit_.push_back(p->name);
                     if (propTypeIsConstructorOnlyRecord(*p, ctx_))
                         constructorOnlyTypedFields_.insert(p->name);
@@ -3700,7 +3727,7 @@ void checkRecordNoCtorFieldCompletion(const ast::TypeDecl& rec,
             name = f->name;
             loc = f->span.begin;
         } else if (auto* p = dynamic_cast<const ast::PropertyDecl*>(m.get())) {
-            if (!isSevenNineStrictAutoProp(*p, ctx)) continue;
+            if (!isSevenNineStrictAutoProp(*p, ctx, rec)) continue;
             name = p->name;
             loc = p->span.begin;
         } else {
