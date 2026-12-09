@@ -36395,6 +36395,15 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
                                            const ast::Expr* eventTarget) {
     // Classify the argument form and enumerate its captures.
     std::vector<const ast::IdentifierExpr*> rawIds;
+    // fix #9293 (§28.14, v0.361): the BARE instance method group — the
+    // argument is an `IdentifierExpr` resolving to an instance `MethodSymbol`
+    // of the enclosing type — captures the IMPLICIT `this` (§27.6: "the
+    // instance is captured at formation"), exactly as the qualified spelling
+    // `this.M` does. Set when that arm below is taken; consumed by the
+    // capture reduction (the `this` entry) and the bounding-object
+    // resolution, so the bare spelling reaches the SAME admission as the
+    // qualified one.
+    bool capturesImplicitThis = false;
     // #2342 (§28.14): while collecting captures below, record the FORWARDED
     // lambda's own params (+ nested lambdas' params) into this set so the
     // reduction gate can skip them (they are internal to the forwarded
@@ -36449,10 +36458,35 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
                 return;  // forwarding a scoped param — callee-side rule checks it
         }
         if (auto* ms = dynamic_cast<sema::MethodSymbol*>(sym)) {
-            // Bare method reference. A static method captures nothing; an
-            // instance method captures `this` (which outlives every local).
-            (void)ms;
-            return;
+            // fix #9293 (§28.14, v0.361): a BARE instance method group is the
+            // SAME bound reference the qualified spelling `this.M` forms —
+            // §27.6: "the instance is captured at formation … by reference for
+            // class- or interface-typed receivers" — so it carries the SAME
+            // capture (`this`) and must reach the SAME admission. The arm
+            // used to return unconditionally ("an instance method captures
+            // `this` (which outlives every local)"), which admitted the shape
+            // wherever the call sat: §28.14 admits a capture-bearing argument
+            // only when the BOUNDING OBJECT resolves to a `using var` local or
+            // to `this` ("A bounding object that is none of the admitted
+            // resolutions — a plain expression, a parameter, a returned value
+            // that reaches no admitted slot — admits no capture-bearing
+            // arguments"), so the qualified twin `new H(this.Get)` was
+            // rejected at a `return`ed construction and the bare spelling was
+            // admitted — the same function value, two verdicts.
+            //
+            // A STATIC method group captures nothing, so it stays admitted
+            // wherever it is passed ("capture-free callbacks are always
+            // admitted", §28.14) — the arm's old verdict, kept.
+            bool isStatic = false;
+            for (std::string_view mod : ms->modifiers)
+                if (mod == "static") isStatic = true;
+            if (isStatic) return;  // capture-free → always admitted
+            // The capture is `this`: a borrow of the receiver that needs a
+            // bound and precedes every local — the entry the qualified
+            // spelling contributes (the MemberAccessExpr arm below enumerates
+            // the receiver's roots, and `this` is one). The capture reduction
+            // and the bounding-object resolution below judge it.
+            capturesImplicitThis = true;
         }
         // §28.14 v0.177 (#1419): a CALL-BOUNDED parameter (or a local
         // carrying one) may not be forwarded into a `scoped` position — the
@@ -36483,6 +36517,14 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             scopedLambdaInternalSink_ = &forwardedInternalParams;
             scopedCollectCaptures(*lit->second, rawIds);
             scopedLambdaInternalSink_ = nullptr;
+        } else if (capturesImplicitThis) {
+            // fix #9293 (§28.14, v0.361): the bare INSTANCE method group's
+            // capture set is exactly `this` — a VERIFIED form (§28.14's v1
+            // admission bound 3: "The verified forms are lambda literals and
+            // method references (whose capture is the receiver)"), so the
+            // "cannot be verified" report below does not apply to it; the
+            // bounding-object resolution judges it, exactly as it judges the
+            // qualified `this.M` spelling.
         } else {
             report(Severity::Error, arg.span.begin,
                    std::string("the captures of the function value `") +
@@ -36546,6 +36588,12 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
     std::vector<const ast::IdentifierExpr*> nonThisCaptures;
     bool anyCapture = false;
     std::unordered_set<sema::Symbol*> seen;
+    // fix #9293 (§28.14, v0.361): the bare instance method group's capture is
+    // the IMPLICIT `this` — the same entry the loop below takes for an
+    // explicit `this` identifier: a borrow of the receiver that needs a bound
+    // and precedes every local (so it is never a non-`this` capture and never
+    // an order-constrained source).
+    if (capturesImplicitThis) anyCapture = true;
     for (const ast::IdentifierExpr* id : rawIds) {
         if (id->name == "this" || id->name == "base") {
             anyCapture = true;  // a borrow of the receiver — needs a bound,
