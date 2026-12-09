@@ -7118,10 +7118,9 @@ bool ExprTC::mentionsUnsubstitutedTypeParam(const TypeRef* t) const {
     return refOutParamTypeMentionsTypeParam(t, tpNames);
 }
 
-// fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361) — see the declaration
-// comment in ExprTypecheck_impl.hpp. The #5469 FORWARD direction as ONE
-// predicate: a CONCRETE class/record SOURCE at a BARE type-parameter
-// TARGET.
+// fix #10453 / #10462 (§5.1, §3.6 rule 2, §14.2, v0.361) — see the
+// declaration comment in ExprTypecheck_impl.hpp. The #5469 FORWARD direction
+// as ONE predicate: a CONCRETE type SOURCE at a BARE type-parameter TARGET.
 //
 // `checkAssignable`'s #5469 arm decides this rule and owns its wording;
 // this predicate is that arm's own trigger set, factored out so the three
@@ -7129,8 +7128,20 @@ bool ExprTC::mentionsUnsubstitutedTypeParam(const TypeRef* t) const {
 // `checkAssignable` call — the class field initializer, the auto-property
 // initializer and the optional-parameter default (§22.5) — reach the SAME
 // decision instead of re-deriving it.
-bool ExprTC::sourceIsConcreteClassRecordIntoBareTypeParam(
-    const TypeRef* from, const TypeRef* to) const {
+//
+// fix #10462 (§5.1, §3.6 rule 2, §14.2, v0.361): the SOURCE test now names
+// EVERY CONCRETE type kind — a class, a record, an ENUM and a CHOICE — and
+// not only a class and a record. The arm's trigger set was narrower than the
+// rule the arm itself states ("§5.1 lists no conversion from a concrete
+// class or record to a bare type parameter"): §5.1's list names a type
+// parameter only as the SOURCE of a conversion, so no row converts an enum
+// or a choice to a bare type parameter either, and §3.6 rule 2's weakest
+// assumption applies to them as it does to a record. MEASURED on r30-c1
+// (dd0381abb): `var y: T := Color.Green;` and `var y: T := Opt.None;` at a
+// bare `T` COMPILED CLEAN (rc=0) at every conversion site, while the
+// class/record sibling was rejected at each.
+bool ExprTC::sourceIsConcreteTypeIntoBareTypeParam(const TypeRef* from,
+                                                    const TypeRef* to) const {
     if (!from || !to) return false;
     // The TARGET: a bare type parameter of the enclosing scope (§14.1) —
     // a Named ref with no owning declaration and no generic arguments,
@@ -7139,11 +7150,20 @@ bool ExprTC::sourceIsConcreteClassRecordIntoBareTypeParam(
         !to->genericArgs.empty() || to->isAliasQualifiedBuiltin())
         return false;
     if (!currentScopeGenericParamNames().count(to->headName())) return false;
-    // The SOURCE: a concrete class or a concrete record — a Named ref WITH
-    // a declaration whose declaration is one of those two kinds.
+    // The SOURCE: a CONCRETE type — a Named ref WITH a declaration whose
+    // declaration is a class, a record, an enum or a choice. An INTERFACE is
+    // not one of them (§5.1's interface rows all have an interface as the
+    // TARGET, and an interface names no value of its own), so it stays out.
     if (from->kind != TypeRef::Kind::Named || !from->declaration) return false;
-    return from->declaration->kind == ast::TypeDeclKind::Class ||
-           from->declaration->kind == ast::TypeDeclKind::Record;
+    switch (from->declaration->kind) {
+        case ast::TypeDeclKind::Class:
+        case ast::TypeDeclKind::Record:
+        case ast::TypeDeclKind::Enum:
+        case ast::TypeDeclKind::Choice:
+            return true;
+        default:
+            return false;
+    }
 }
 
 // fix #8687 / #10470 (§5.1, §3.6 rule 2, §14.2, §22.5, §22.10, v0.361) —
@@ -13482,6 +13502,34 @@ void ExprTC::checkAssignable(
     // function just before the catch-all so that Object → T (boxing),
     // primitive → T (#4810), and type parameter → T (generic deferral)
     // all take their existing paths first.
+    //
+    // fix #10462 (§5.1, §3.6 rule 2, §14.2, v0.361): the arm's TRIGGER SET
+    // now names EVERY CONCRETE type — a class, a record, an ENUM and a
+    // CHOICE — not only a class and a record. The rule the arm states was
+    // always the general one ("§5.1 lists no conversion from a concrete
+    // class or record to a bare type parameter"), but §5.1's closed list
+    // names a type parameter only as the SOURCE of a conversion, so no row
+    // converts an enum or a choice to a bare type parameter either.
+    //
+    // §3.6 rule 2's WEAKEST assumption is what decides the constrained
+    // shapes, and it applies to an enum and a choice exactly as it applies
+    // to a record: the initializer must be assignable to EVERY admitted
+    // substitution, and an enum is not one of them under `notnull` (an `int`
+    // is admitted too), nor under `value` (an `int` is admitted too), nor
+    // under `class` (no enum is a class), nor under an interface or a class
+    // bound (a conforming class is admitted too); a choice is not one of
+    // them under `notnull` (an `int` is admitted too), nor under `value` (an
+    // `int` is admitted too), nor under `class` (no choice is a class), nor
+    // under an interface or a class bound (a conforming class is admitted
+    // too) — and §35.10 records that no choice is defaultable, so
+    // `default(T)` is no remedy for a choice either.
+    //
+    // The trigger set was narrower than the rule it stated, so an enum (and
+    // a choice) source was ADMITTED at every conversion site — including the
+    // local-variable site where the class/record sibling is rejected.
+    // MEASURED on r30-c1 (dd0381abb): `var y: T := Color.Green;` and
+    // `var y: T := Opt.None;` at a bare `T` compiled clean (rc=0) at every
+    // conversion site.
     {
         std::string_view toTpHead =
             (to->kind == TypeRef::Kind::Named && !to->declaration &&
@@ -13495,7 +13543,7 @@ void ExprTC::checkAssignable(
             freeTypeParamNames->count(toTpHead);
         // fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361): the arm's trigger
         // set is now the SHARED predicate
-        // `sourceIsConcreteClassRecordIntoBareTypeParam` — the #5469 forward
+        // `sourceIsConcreteTypeIntoBareTypeParam` — the #5469 forward
         // direction, factored out so the three initializer sites whose §14.1
         // deferral (#2926) skips this arm (the class field initializer, the
         // auto-property initializer and the optional-parameter default,
@@ -13503,8 +13551,8 @@ void ExprTC::checkAssignable(
         // callee-free exclusion stays here, where the caller's inference
         // slots are known.
         if (!toIsCalleeFreeParam &&
-            sourceIsConcreteClassRecordIntoBareTypeParam(from, to)) {
-            // A concrete class or record: it HAS a declaration.
+            sourceIsConcreteTypeIntoBareTypeParam(from, to)) {
+            // A concrete class, record, enum or choice: it HAS a declaration.
             //
             // fix #7997 / #7992 (§5.1, §8.1, v0.350): the exemption this
             // check used to carry for the ROOT `Object` was NAME-KEYED
@@ -13531,13 +13579,34 @@ void ExprTC::checkAssignable(
             // `Kind::Primitive` Object ref and so never reaches here at
             // all), never by its SPELLING. Any ref that HAS a declaration
             // is subject to the rule, whatever it is called.
+            // fix #10462 (§5.1, §3.6 rule 2, §14.2, v0.361): the SOURCE's
+            // name is read from the DECLARATION when the ref carries no AST
+            // node of its own. An ENUM CONSTANT's value type and a CHOICE
+            // CASE's value type are minted by the resolver with no
+            // `astNode`, so `headName()` — which reads the syntactic head —
+            // is EMPTY for them, and the diagnostic would name no type at
+            // all ("the type `` is not implicitly convertible"). The
+            // declaration's own name is the type's name, and it is what the
+            // class/record spelling already named (a class source's ref
+            // carries its `astNode`, so `headName()` and
+            // `declaration->name` agree there).
             std::string fromName(from->headName());
+            if (fromName.empty() && from->declaration)
+                fromName = std::string(from->declaration->name);
+            // fix #10462 (§5.1, §3.6 rule 2, §14.2, v0.361): the rule clause
+            // names EVERY CONCRETE type — a class, a record, an enum or a
+            // choice — because the arm's trigger set now covers all four. The
+            // old wording named only a class and a record, which was TRUE of
+            // the rule the arm stated and narrower than the trigger set that
+            // decided it (the defect #10462 reports): an enum or a choice
+            // source was therefore admitted at every conversion site while
+            // the rule the arm states forbade it.
             reportNotConvertible(
                 std::string("the type `") + fromName +
                 "` is not implicitly convertible to the type parameter `" +
                 std::string(toTpHead) +
-                "` — §5.1 lists no conversion from a concrete class or "
-                "record to a bare type parameter; constrain `" +
+                "` — §5.1 lists no conversion from a concrete type to a bare "
+                "type parameter; constrain `" +
                 std::string(toTpHead) +
                 "` to the class or an interface it implements, "
                 "or construct the target type directly");
@@ -29106,7 +29175,7 @@ void ExprTC::runMethodBody(
         //
         // The gate is deliberately NARROW: it fires ONLY for the #5469 arm's
         // own trigger set (the shared predicate
-        // `sourceIsConcreteClassRecordIntoBareTypeParam`), so the arm it
+        // `sourceIsConcreteTypeIntoBareTypeParam`), so the arm it
         // unblocks is the arm that decides the verdict and owns the wording —
         // the SAME wording the local-variable site already emits for this
         // shape. Every other shape keeps the §14.1 deferral: #2926's
@@ -29119,7 +29188,7 @@ void ExprTC::runMethodBody(
         if (params[i].type) {
             if (TypeRef* pty = ctx_.resolvedType(*params[i].type)) {
                 TypeRef* dvTy = ctx_.exprType(*params[i].defaultValue);
-                if (sourceIsConcreteClassRecordIntoBareTypeParam(dvTy, pty))
+                if (sourceIsConcreteTypeIntoBareTypeParam(dvTy, pty))
                     checkAssignable(
                         dvTy, pty, params[i].defaultValue->span.begin,
                         std::string("default value of parameter `") +
@@ -30541,15 +30610,15 @@ void ExprTC::visitMember(const ast::Member& m) {
                     //
                     // fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361): the
                     // deferral does NOT cover the FORWARD direction — a
-                    // CONCRETE class/record SOURCE into a BARE type-parameter
+                    // CONCRETE type SOURCE into a BARE type-parameter
                     // TARGET — for the same reason #4810 and #8639 gave for
                     // the PRIMITIVE source: §5.1's implicit-conversion list
                     // names a type parameter only as the SOURCE of a
-                    // conversion, so no row converts a concrete class or
-                    // record to a bare type parameter; a constraint ADMITS
-                    // substitutions (§14.2) and creates no conversion; and
-                    // §3.6 rule 2 type-checks the body under the WEAKEST
-                    // assumption its constraints establish, so the
+                    // conversion, so no row converts a concrete class,
+                    // record, enum or choice to a bare type parameter; a
+                    // constraint ADMITS substitutions (§14.2) and creates no
+                    // conversion; and §3.6 rule 2 type-checks the body under
+                    // the WEAKEST assumption its constraints establish, so the
                     // initializer must be assignable to EVERY admitted
                     // substitution — and a record is not one of them under
                     // `notnull` (an `int` is admitted too), nor under
@@ -30559,7 +30628,7 @@ void ExprTC::visitMember(const ast::Member& m) {
                     //
                     // The deferral has NO mechanism for this direction: the
                     // body is NOT re-checked at the instantiation.
-                    // MEASURED on r30-c1 (3733d7373): `public V: T := new
+                    // MEASURED on r30-c1 (3733d7377): `public V: T := new
                     // Point(7, 9);` compiled clean, and at `Box<int>` the
                     // record was stored into an `int` slot — the program read
                     // the record's FIRST FIELD (`7`) as the `int`, a silent
@@ -30568,7 +30637,7 @@ void ExprTC::visitMember(const ast::Member& m) {
                     //
                     // The gate is deliberately NARROW: it fires ONLY for the
                     // #5469 arm's own trigger set (the shared predicate
-                    // `sourceIsConcreteClassRecordIntoBareTypeParam`), so
+                    // `sourceIsConcreteTypeIntoBareTypeParam`), so
                     // the arm it unblocks is the arm that decides the
                     // verdict and owns the wording — the SAME wording the
                     // local-variable site already emits for this shape.
@@ -30578,7 +30647,7 @@ void ExprTC::visitMember(const ast::Member& m) {
                     // Box.Noop;` reached checkAssignable's
                     // Function→non-Function arm).
                     if (!mentionsUnsubstitutedTypeParam(fty) ||
-                        sourceIsConcreteClassRecordIntoBareTypeParam(
+                        sourceIsConcreteTypeIntoBareTypeParam(
                             ctx_.exprType(*fd->initializer), fty))
                         checkAssignable(ctx_.exprType(*fd->initializer), fty,
                                         fd->initializer->span.begin,
@@ -31009,7 +31078,7 @@ void ExprTC::visitMember(const ast::Member& m) {
                     //
                     // fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361): the
                     // deferral does NOT cover the FORWARD direction — a
-                    // CONCRETE class/record SOURCE into a BARE type-parameter
+                    // CONCRETE type SOURCE into a BARE type-parameter
                     // TARGET — for the same reason #4810 and #8639 gave for
                     // the PRIMITIVE source, and for the same reason the
                     // FieldDecl arm just above gained it: §5.1's
@@ -31030,7 +31099,7 @@ void ExprTC::visitMember(const ast::Member& m) {
                     // #5469 arm's own trigger set, so the arm it unblocks is
                     // the arm that decides the verdict and owns the wording.
                     if (!mentionsUnsubstitutedTypeParam(pty) ||
-                        sourceIsConcreteClassRecordIntoBareTypeParam(
+                        sourceIsConcreteTypeIntoBareTypeParam(
                             ctx_.exprType(*pd->autoInitializer), pty))
                         checkAssignable(
                             ctx_.exprType(*pd->autoInitializer), pty,

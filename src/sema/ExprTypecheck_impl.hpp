@@ -3174,19 +3174,19 @@ private:
     // guard is what made that check false-reject and get reverted four times).
     bool mentionsUnsubstitutedTypeParam(const TypeRef* t) const;
 
-    // fix #10453 (§5.1, §3.6 rule 2, §14.2, v0.361): the #5469 FORWARD
-    // direction — a CONCRETE class/record SOURCE at a BARE type-parameter
+    // fix #10453 / #10462 (§5.1, §3.6 rule 2, §14.2, v0.361): the #5469
+    // FORWARD direction — a CONCRETE type SOURCE at a BARE type-parameter
     // TARGET — as ONE predicate.
     //
     // THE RULE. §5.1's implicit-conversion list is CLOSED and names a type
     // parameter only as the SOURCE of a conversion; no row converts a
-    // concrete class or record to a bare type parameter. A constraint ADMITS
-    // substitutions (§14.2) and creates no conversion, and §3.6 rule 2
-    // type-checks a generic body under the WEAKEST assumption its
-    // constraints establish — so the initializer must be assignable to EVERY
-    // admitted substitution, and a record is not one of them under `value`,
-    // `class` or `notnull` (a `string` is admitted too), nor under an
-    // interface or a class bound.
+    // concrete type — a class, a record, an enum or a choice — to a bare
+    // type parameter. A constraint ADMITS substitutions (§14.2) and creates
+    // no conversion, and §3.6 rule 2 type-checks a generic body under the
+    // WEAKEST assumption its constraints establish — so the initializer must
+    // be assignable to EVERY admitted substitution, and a record is not one
+    // of them under `value`, `class` or `notnull` (a `string` is admitted
+    // too), nor under an interface or a class bound.
     //
     // WHY IT IS A PREDICATE AND NOT A Wording. `checkAssignable`'s #5469 arm
     // already decides this rule and already owns its wording; the defect
@@ -3198,13 +3198,38 @@ private:
     // trigger set, factored out so those sites can ask the SAME question
     // instead of re-deriving it.
     //
+    // fix #10462 (§5.1, §3.6 rule 2, §14.2, v0.361): the SOURCE test now
+    // names EVERY CONCRETE type kind — a class, a record, an ENUM and a
+    // CHOICE — not only a class and a record. The arm's trigger set was
+    // narrower than the rule the arm itself states: §5.1's list names a type
+    // parameter only as the SOURCE of a conversion, so no row converts an
+    // enum or a choice to a bare type parameter either, and §3.6 rule 2's
+    // weakest assumption applies to them as it does to a record — an enum is
+    // not one of the admitted substitutions under `notnull` (an `int` is
+    // admitted too), nor under `value` (an `int` is admitted too), nor under
+    // `class` (no enum is a class), nor under an interface or a class bound
+    // (a conforming class is admitted too); a choice is not one of them
+    // under `notnull` or `value` (an `int` is admitted too), nor under
+    // `class` (no choice is a class), nor under an interface or a class
+    // bound (a conforming class is admitted too) — and §35.10 records that
+    // no choice is defaultable, so `default(T)` is no remedy for a choice
+    // either. The widening is therefore ONE predicate change, and it reaches
+    // every site at once: the #5469 arm itself (the local-variable site) and
+    // the three initializer sites, whose narrow gate asks this same
+    // predicate.
+    //
     // The TARGET test mirrors the #4810 arm's: a bare Named ref with no
     // owning declaration and no generic arguments, never an alias-qualified
     // built-in (§2.2, #5241), whose head name is one of the enclosing
     // scope's own type parameters. The SOURCE test is the #5469 arm's: a
-    // Named ref WITH a declaration whose declaration is a class or a record.
-    bool sourceIsConcreteClassRecordIntoBareTypeParam(
-        const TypeRef* from, const TypeRef* to) const;
+    // Named ref WITH a declaration whose declaration is a CONCRETE type — a
+    // class, a record, an enum or a choice. An INTERFACE is NOT one of
+    // them: §5.1's "a type to an interface it implements" row and the
+    // interface-to-extended-interface row both have an interface as the
+    // TARGET, and an interface names no value of its own, so the arm leaves
+    // it as it was.
+    bool sourceIsConcreteTypeIntoBareTypeParam(const TypeRef* from,
+                                                const TypeRef* to) const;
 
     // §14.1 / §12.9 (#4199): the SET of type-parameter names in scope at the
     // current position — the enclosing type's (currentType_), the enclosing

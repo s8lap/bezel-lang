@@ -147,8 +147,11 @@ bool sectionFiveOneClassToTypeParamDiagnostic(const JitResult& r,
                                         "type parameter `") &&
            diagnosticMessageContains(r, typeParam) &&
            diagnosticMessageContains(r, "5.1") &&
+           // fix #10462 (§5.1, §3.6 rule 2, §14.2, v0.361): the rule clause
+           // names a CONCRETE TYPE — the arm's trigger set covers every
+           // concrete kind (a class, a record, an enum, a choice).
            diagnosticMessageContains(
-               r, "no conversion from a concrete class or record to a bare "
+               r, "no conversion from a concrete type to a bare "
                   "type parameter");
 }
 

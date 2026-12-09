@@ -114,8 +114,11 @@ constexpr const char* kClassRecordArmWording =
     "is not implicitly convertible to the type parameter";
 
 // The #5469 arm's rule clause — the §5.1 sentence that decides the shape.
+// fix #10462 (§5.1, §3.6 rule 2, §14.2, v0.361): the clause now names a
+// CONCRETE TYPE, because the arm's trigger set covers every concrete kind —
+// a class, a record, an enum and a choice — not only a class and a record.
 constexpr const char* kClassRecordRuleClause =
-    "§5.1 lists no conversion from a concrete class or record to a bare "
+    "§5.1 lists no conversion from a concrete type to a bare "
     "type parameter";
 
 // The §22.5 site's own `what` — the default value of a PARAMETER. A row
