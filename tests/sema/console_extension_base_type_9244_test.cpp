@@ -32,8 +32,8 @@
 // receiver, before the §26.5 matcher (`extensionFindMatchingAncestor`) was
 // consulted. The matcher is the authority on applicability, and it does NOT
 // reach `Object` for a built-in I/O-class receiver: a `TextReader` /
-// `TextWriter` value is the i32 standard-stream DESCRIPTOR (stdlib §2.1 /
-// §7.4; codegen's `lowerTypeRef`), not a heap object reference, so the
+// `TextWriter` value is the i32 standard-stream DESCRIPTOR (stdlib §7.4 /
+// §2.1; codegen's `lowerTypeRef`), not a heap object reference, so the
 // callee's `this: Object` (an object pointer, §8.1) cannot carry it — the
 // same reason the dictionary / set / linked-list families and the collection
 // interface heads are outside the `Object` reachability table (#7822: "their
