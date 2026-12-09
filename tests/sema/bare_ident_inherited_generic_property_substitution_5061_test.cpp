@@ -13,11 +13,11 @@ using bezel::test::runAot;
 namespace {
 std::string prog(const std::string& t, const std::string& lit,
                  const std::string& stmt) {
-    return "module M5061; class B<T> public property Q: T?; end B; "
+    return "module M5061; class B<T> public property Q: T := default(T); end B; "
            "class E: B<" + t + "> "
            "  public method Set(v: " + t + ") Q := v; end Set; "
-           "  public method Get(): " + t + " => Q!; "
-           "  public method Twice(): " + t + " => Q! + Q!; "
+           "  public method Get(): " + t + " => Q; "
+           "  public method Twice(): " + t + " => Q + Q; "
            "  public method Bump() " + stmt + " end Bump; "
            "end E; "
            "class Program5061 public static method Main(): int "
@@ -29,25 +29,25 @@ std::string prog(const std::string& t, const std::string& lit,
 }  // namespace
 
 BEZEL_TEST(bare_ident_inherited_generic_property_5061, int_read_write_compound) {
-    auto r = runAot(prog("int", "40", "Q := Q! + 1;"));
+    auto r = runAot(prog("int", "40", "Q += 1;"));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.stdoutText, "41\n82\n");
 }
 
 BEZEL_TEST(bare_ident_inherited_generic_property_5061, byte_read_write_compound) {
-    auto r = runAot(prog("byte", "20", "Q := byte(Q! + 1);"));
+    auto r = runAot(prog("byte", "20", "Q += 1;"));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.stdoutText, "21\n42\n");
 }
 
 BEZEL_TEST(bare_ident_inherited_generic_property_5061, long_read_write_compound) {
-    auto r = runAot(prog("long", "5000000000L", "Q := Q! + 1;"));
+    auto r = runAot(prog("long", "5000000000L", "Q += 1;"));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.stdoutText, "5000000001\n10000000002\n");
 }
 
 BEZEL_TEST(bare_ident_inherited_generic_property_5061, double_read_write_compound) {
-    auto r = runAot(prog("double", "1.5", "Q := Q! + 1.0;"));
+    auto r = runAot(prog("double", "1.5", "Q += 1.0;"));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.stdoutText, "2.5\n5\n");
 }
