@@ -34120,18 +34120,35 @@ private:
         const sema::TypeSymbol* iface,
         std::vector<std::vector<const sema::TypeRef*>>& out, bool& unknown,
         int depth = 0);
-    // fix #10079 (§14.2 / §11.2, v0.361): a member of a GENERIC INTERFACE
-    // called on a bare type-parameter receiver (`e.Get(x)`, `where E:
-    // IGet<string>`) whose active substitution is `recvSubst` (`E := R`).
+    // fix #10079 / #10457 (§14.2 / §11.1 / §11.2, v0.361): a member
+    // of a GENERIC INTERFACE called on a bare type-parameter receiver
+    // (`e.Get(x)`, `where E: IGet<string>`) whose active substitution is
+    // `recvSubst` (`E := R`); `recvDeclared` is the receiver's DECLARED type
+    // (the bare type parameter `E`).
+    //
     // Installs the CALLEE environment that binds the interface's own type
-    // parameters to the instantiation `recvSubst` implements (`T := string`),
-    // positionally, and appends it to `instArgs` — what the receiver-binding
-    // arm does for a receiver written `IGet<string>`. Installs nothing and
-    // returns false unless that instantiation is unique and concrete. The
-    // caller saves and restores the substitution maps around the call.
+    // parameters to the instantiation the call runs, positionally, and appends
+    // it to `instArgs` — what the receiver-binding arm does for a receiver
+    // written `IGet<string>`.
+    //
+    // The instantiation is the RECEIVER's own when it is unique and concrete
+    // (the #10079 shape); otherwise it is the one the receiver's type
+    // parameter's BOUND names — fix #10457: a class may list the interface at
+    // SEVERAL instantiations, each with its own witness overload, and only the
+    // bound selects one of them.
+    //
+    // Returns false when no instantiation can be resolved. The caller saves
+    // and restores the substitution maps around the call.
     bool bindBoundReceiverIfaceInst10079(
-        const sema::TypeRef* recvSubst, const sema::MethodSymbol* ms,
+        const sema::TypeRef* recvDeclared, const sema::TypeRef* recvSubst,
+        const sema::MethodSymbol* ms,
         std::vector<const sema::TypeRef*>& instArgs);
+    // fix #10457 (§14.2 / §11.1, v0.361): the interface instantiation the
+    // receiver's type parameter's BOUND names — the bound's own arguments, read
+    // in the ENCLOSING declaration's scope and returned AS WRITTEN. Empty when
+    // the bound does not name `iface`.
+    std::vector<const sema::TypeRef*> boundIfaceInstArgs10457(
+        const sema::TypeRef* recvDeclared, const sema::TypeSymbol* iface);
 
     // CG-generic: emit a method body inline with the current genericSubst_
     // active, binding `this` and the parameters to the actual arguments.

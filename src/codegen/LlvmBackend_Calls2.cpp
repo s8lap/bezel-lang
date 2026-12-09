@@ -20481,7 +20481,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     sit->second->declaration == ms->parent)
                     recvTy = sit->second;
                 else if (sit != genericSubstSemaTy_.end())
-                    bindBoundReceiverIfaceInst10079(sit->second, ms,
+                    bindBoundReceiverIfaceInst10079(recvTy, sit->second, ms,
                                                     recvInstArgs);
             }
             if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
@@ -28236,10 +28236,10 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                 const sema::TypeRef* rt = ifaceRecvTy;
                 if (!genericSubstSemaTy_.empty())
                     rt = substituteTypeRefLocal(rt, genericSubstSemaTy_);
+                std::vector<const sema::TypeRef*> ra;
                 if (rt && rt->kind == sema::TypeRef::Kind::Named &&
                     rt->declaration == iface && !rt->genericArgs.empty()) {
-                    std::vector<const sema::TypeRef*> ra(
-                        rt->genericArgs.begin(), rt->genericArgs.end());
+                    ra.assign(rt->genericArgs.begin(), rt->genericArgs.end());
                     // fix #6631 (§11.1 / §11.2 / §14.1, v0.359): the
                     // receiver's INSTANTIATION is the interface's type
                     // parameters bound to the receiver's ARGUMENTS,
@@ -28278,10 +28278,19 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                             descArgsConcrete(env))
                             ra = std::move(env);
                     }
-                    if (descArgsConcrete(ra)) {
-                        llvm::GlobalVariable* g = instanceDescriptorFor(iface, ra);
-                        if (g && g != descIt->second) instTd = g;
-                    }
+                } else if (!ifaceInstArgs.empty() &&
+                           descArgsConcrete(ifaceInstArgs)) {
+                    // fix #10457 (§14.2 / §11.1, v0.361): a BOUND receiver
+                    // (`e.Get(x)` where `where E: IGet<string>`) is a CLASS
+                    // implementing the interface, so the shared td$I entry
+                    // would select the class's FIRST instantiation's witness —
+                    // the BOUND names the instantiation the call runs (§14.2),
+                    // and its itab is the one to select (§11.1 / §11.2).
+                    ra = ifaceInstArgs;
+                }
+                if (descArgsConcrete(ra)) {
+                    llvm::GlobalVariable* g = instanceDescriptorFor(iface, ra);
+                    if (g && g != descIt->second) instTd = g;
                 }
             }
             llvm::Value* itab = nullptr;
@@ -29909,11 +29918,19 @@ void Emitter::collectIfaceInstantiations(
 // scope (it is the active substitution's value), so nothing it names is
 // captured by the callee environment installed here.
 //
-// Installs nothing when `S` implements the interface at several
-// instantiations or at an unresolvable one — the call then lowers exactly as
-// before.
+// fix #10457 (§14.2 / §11.1, v0.361): the receiver's base clauses cannot
+// always name the instantiation the call runs — a class may list the
+// interface at SEVERAL instantiations (`class C3: IGet<string>, IGet<int>`),
+// each with its own witness overload (§11.1) — so the BOUND names it
+// (§14.2: the bound puts IFoo's members on T's surface, and the bound's
+// arguments ARE the instantiation). The bound's arguments are read in the
+// ENCLOSING declaration's scope, where they are written.
+//
+// Installs nothing when neither the receiver's unique instantiation nor the
+// bound's is a usable instantiation — the call then lowers exactly as before.
 bool Emitter::bindBoundReceiverIfaceInst10079(
-        const sema::TypeRef* recvSubst, const sema::MethodSymbol* ms,
+        const sema::TypeRef* recvDeclared, const sema::TypeRef* recvSubst,
+        const sema::MethodSymbol* ms,
         std::vector<const sema::TypeRef*>& instArgs) {
     if (!recvSubst || !ms || !ms->parent) return false;
     const sema::TypeSymbol* iface = ms->parent;
@@ -29933,19 +29950,158 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
     std::vector<std::vector<const sema::TypeRef*>> got;
     bool unknown = false;
     collectIfaceInstantiations(sd, sm, iface, got, unknown);
-    if (unknown || got.size() != 1 || got[0].size() != gpNames.size() ||
-        !descArgsConcrete(got[0]))
+    if (unknown) return false;
+
+    // fix #10457 (§14.2 / §11.1, v0.361): the BOUND's instantiation. The
+    // receiver's base clauses cannot always name the instantiation the call
+    // runs — a class may list the interface at SEVERAL instantiations (`class
+    // C3: IGet<string>, IGet<int>`), each with its own witness overload
+    // (§11.1) — and only the BOUND selects one of them (§14.2: the bound puts
+    // IFoo's members on T's surface, and the bound's arguments ARE the
+    // instantiation).
+    //
+    // The bound's arguments are written in the ENCLOSING declaration's scope,
+    // so they are read THERE and returned as written — the enclosing method's
+    // own parameters (which may be spelled like the INTERFACE's parameters)
+    // must not capture them. The receiver's own instantiation is spelled in the
+    // CALLER's scope, so its arguments cannot be read the same way; where the
+    // two disagree the BOUND wins.
+    const std::vector<const sema::TypeRef*> boundRaw =
+        boundIfaceInstArgs10457(recvDeclared, iface);
+    std::vector<const sema::TypeRef*> boundArgs;
+    for (const sema::TypeRef* a : boundRaw)
+        boundArgs.push_back(substituteTypeRefLocal(a, genericSubstSemaTy_));
+    const bool haveBound = boundRaw.size() == gpNames.size();
+    const bool boundConcrete = haveBound && descArgsConcrete(boundArgs);
+    const bool haveRecv = got.size() == 1 && got[0].size() == gpNames.size();
+    const bool recvConcrete = haveRecv && descArgsConcrete(got[0]);
+
+    std::vector<const sema::TypeRef*> args;
+    std::vector<llvm::Type*> argTys;
+    if (boundConcrete) {
+        // The bound's instantiation, under the active substitution.
+        args = boundArgs;
+        for (const sema::TypeRef* a : boundRaw)
+            argTys.push_back(lowerTypeRef(a));
+    } else if (recvConcrete) {
+        // The receiver's own unique instantiation (the #10079 shape).
+        args = got[0];
+        for (const sema::TypeRef* a : got[0])
+            argTys.push_back(lowerTypeRef(a));
+    } else {
         return false;
+    }
     std::unordered_map<std::string_view, llvm::Type*> newSubst;
     std::unordered_map<std::string_view, const sema::TypeRef*> newSema;
     for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
-        newSubst[gpNames[gi]] = lowerTypeRef(got[0][gi]);
-        newSema[gpNames[gi]] = got[0][gi];
-        instArgs.push_back(got[0][gi]);
+        newSubst[gpNames[gi]] = argTys[gi];
+        newSema[gpNames[gi]] = args[gi];
+        instArgs.push_back(args[gi]);
     }
     genericSubst_ = std::move(newSubst);
     genericSubstSemaTy_ = std::move(newSema);
     return true;
+}
+
+// fix #10457 (§14.2 / §11.1, v0.361): the interface instantiation the
+// receiver's type parameter's BOUND names.
+//
+// §14.2: "Inside the generic body, T's surface includes IFoo's members" — the
+// members come from the BOUND, and the bound's own arguments are the
+// instantiation the bound call runs (`where E: IGet<string>` → `IGet<string>`).
+// The receiver's base clauses cannot always say which instantiation that is: a
+// class may list the interface at SEVERAL instantiations (`class C3:
+// IGet<string>, IGet<int>`), each with its own witness overload (§11.1), and
+// only the bound selects one of them.
+//
+// The bound's arguments are written in the ENCLOSING declaration's scope — the
+// method's own type parameters, or the enclosing type's (§14.2: "another type
+// parameter — of the same declaration, or of the enclosing type") — so they are
+// read in THAT scope, and they are returned AS WRITTEN: the caller's
+// environment binds them by name, and the enclosing method's own parameters
+// must not capture them (fix #10458).
+std::vector<const sema::TypeRef*> Emitter::boundIfaceInstArgs10457(
+        const sema::TypeRef* recvDeclared, const sema::TypeSymbol* iface) {
+    std::vector<const sema::TypeRef*> out;
+    if (!recvDeclared || !iface) return out;
+    // The receiver must be a BARE TYPE PARAMETER.
+    if (recvDeclared->kind != sema::TypeRef::Kind::Named ||
+        recvDeclared->declaration || !recvDeclared->astNode ||
+        !recvDeclared->astNode->name ||
+        recvDeclared->astNode->name->parts.size() != 1 ||
+        !recvDeclared->genericArgs.empty())
+        return out;
+    const std::string_view pname = recvDeclared->headName();
+    // The declaration whose body is being emitted: the SPECIALIZATION's method
+    // (a generic body is emitted as one) or the method itself.
+    const sema::MethodSymbol* env =
+        currentSpecMethodSymbol_ ? currentSpecMethodSymbol_ : currentMethod_;
+    if (!env) return out;
+    // The type parameter by NAME: the method's own first, then the enclosing
+    // type's (§14.2).
+    auto findParam = [&](std::string_view name)
+            -> const sema::GenericParamSymbol* {
+        auto scan = [&](const std::vector<sema::Symbol*>& ps)
+                -> const sema::GenericParamSymbol* {
+            for (sema::Symbol* s : ps) {
+                auto* cand =
+                    dynamic_cast<const sema::GenericParamSymbol*>(s);
+                if (cand && cand->name == name) return cand;
+            }
+            return nullptr;
+        };
+        if (auto* g = scan(env->genericParams)) return g;
+        if (env->parent) return scan(env->parent->genericParams);
+        return nullptr;
+    };
+    const sema::GenericParamSymbol* gp = findParam(pname);
+    if (!gp) return out;
+    // The constraint chain: the parameter's own constraints and — through a
+    // TYPE-PARAMETER bound (`where T: U`, §14.2) — the parameter it names.
+    std::vector<const sema::GenericParamSymbol*> chain{gp};
+    std::unordered_set<const sema::GenericParamSymbol*> visited{gp};
+    for (std::size_t i = 0; i < chain.size(); ++i) {
+        const sema::GenericParamSymbol* cur = chain[i];
+        for (const sema::GenericParamConstraint& c : cur->constraints) {
+            if (c.kind != "type") continue;
+            const sema::TypeRef* b = c.importedBound;
+            if (!b && c.astBound) b = ctx_.resolvedType(*c.astBound);
+            if (!b) continue;
+            if (!b->declaration) {
+                // A TYPE-PARAMETER bound (#10134): the chain continues at the
+                // parameter it names.
+                if (b->kind != sema::TypeRef::Kind::Named ||
+                    !b->genericArgs.empty())
+                    continue;
+                const sema::GenericParamSymbol* next =
+                    findParam(b->headName());
+                if (next && visited.insert(next).second)
+                    chain.push_back(next);
+                continue;
+            }
+            if (b->declaration == iface) {
+                // The bound names the interface: its arguments ARE the
+                // instantiation, as written.
+                return std::vector<const sema::TypeRef*>(
+                    b->genericArgs.begin(), b->genericArgs.end());
+            }
+            // An ANCESTOR interface: compose the instantiation through it
+            // (§14.2: the bound's surface includes its ancestors' members).
+            const std::vector<std::string_view> bn =
+                sema::genericParamNames(b->declaration);
+            if (bn.size() != b->genericArgs.size()) continue;
+            std::unordered_map<std::string_view, const sema::TypeRef*> bm;
+            for (std::size_t k = 0; k < bn.size(); ++k)
+                bm[bn[k]] = b->genericArgs[k];
+            std::vector<std::vector<const sema::TypeRef*>> got;
+            bool unk = false;
+            collectIfaceInstantiations(b->declaration, bm, iface, got, unk);
+            if (unk || got.size() != 1) continue;
+            out = got[0];
+            return out;
+        }
+    }
+    return out;
 }
 
 llvm::Value* Emitter::emitVirtualGenericDispatch(
@@ -33142,6 +33298,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // for the call. The substituted receiver is read HERE, in the CALLER's
     // substitution, before any callee environment is installed.
     const sema::TypeRef* ncBoundRecv = nullptr;
+    const sema::TypeRef* ncBoundRecvDeclared = nullptr;
     {
         const sema::TypeRef* rt = ctx_.exprType(*nm.target);
         if (rt && rt->kind == sema::TypeRef::Kind::Named &&
@@ -33150,13 +33307,22 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface &&
             !ms->parent->genericParams.empty()) {
             auto sit = substSemaFind(rt);
-            if (sit != genericSubstSemaTy_.end()) ncBoundRecv = sit->second;
+            if (sit != genericSubstSemaTy_.end()) {
+                ncBoundRecv = sit->second;
+                ncBoundRecvDeclared = rt;
+            }
         }
     }
+    // fix #10457 (§14.2 / §11.1, v0.361): the BOUND's instantiation, handed to
+    // the itable dispatch so it selects that instantiation's itab — the
+    // receiver is a CLASS implementing the interface, so the shared td$I entry
+    // would select the class's FIRST instantiation's witness.
+    std::vector<const sema::TypeRef*> ncBoundInstArgs;
     auto installNcBoundRecv = [&]() {
-        std::vector<const sema::TypeRef*> ignored;
+        ncBoundInstArgs.clear();
         if (ncBoundRecv)
-            bindBoundReceiverIfaceInst10079(ncBoundRecv, ms, ignored);
+            bindBoundReceiverIfaceInst10079(ncBoundRecvDeclared, ncBoundRecv,
+                                            ms, ncBoundInstArgs);
     };
     if (auto* md0 = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
         if (!md0->genericParams.empty() || ncExtBnd || ncBoundRecv) {
@@ -33994,9 +34160,18 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // Set HERE, immediately before the call, so the values cannot leak to a
     // nested call — they are consumed at emitMethodCall's entry, exactly like
     // `pendingIfaceRecvTy_` on the `.` spelling.
-    if (ncRecvTy && ncRecvTy->kind == sema::TypeRef::Kind::Named &&
-        ncRecvTy->declaration &&
-        ncRecvTy->declaration->kind == ast::TypeDeclKind::Interface) {
+    //
+    // fix #10457 (§14.2 / §11.1, v0.361): a BOUND receiver (`e?.Get(x)` where
+    // `where E: IGet<string>`) is a CLASS implementing the interface, so the
+    // shared td$I entry would select the class's FIRST instantiation's witness
+    // — the BOUND names the instantiation the call runs, and its itab is the
+    // one to select.
+    if (ncBoundRecv && ncBoundRecvDeclared) {
+        pendingIfaceRecvTy_ = ncBoundRecvDeclared;
+        pendingIfaceInstArgs_ = ncBoundInstArgs;
+    } else if (ncRecvTy && ncRecvTy->kind == sema::TypeRef::Kind::Named &&
+               ncRecvTy->declaration &&
+               ncRecvTy->declaration->kind == ast::TypeDeclKind::Interface) {
         pendingIfaceRecvTy_ = ncRecvTy;
         pendingIfaceInstArgs_ = std::move(ncInstArgs);
     }
