@@ -16781,6 +16781,25 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // is unchanged here.  The check therefore runs BEFORE the
             // `inferred.empty()` bail below: a call whose only binding
             // comes from the later lambda has no binding yet at this turn.
+            //
+            // fix-forward #10073 (rev-m13 REJECT): whether the position is
+            // still OPEN is a question about the CALLEE's own type
+            // parameters and THIS call's inference state — never about the
+            // SPELLING of the substituted type.  A type of the ENCLOSING
+            // declaration can share a NAME with one of the callee's own
+            // (`Outer<T, R>` calling `Run<T, R>`), and §14.5 phase 1 binds
+            // the callee's `R` to the enclosing declaration's own `R` — a
+            // RIGID scope type (§14.5 phase 1/phase 2: the enclosing
+            // declaration's parameters are not free).  The substituted type
+            // then reads `R` all the same, and a name-keyed test over it
+            // says "still free" while the callee's `R` HAS a binding at this
+            // turn — the over-rejection rev-m13 measured.
+            //
+            // So the names are read from the FORMAL — the callee's own
+            // scope, where `R` is the callee's `R` and nothing else — and
+            // each is looked up in the call's own binding map (`inferred`,
+            // §14.5 phase 1/phase 2): a callee type parameter with NO
+            // binding there is still free at this argument's turn.
             if (deferredLam2[pos]) {
                 TypeRef* substPt = substituteReturnType(pt, inferred);
                 if (substPt && substPt->kind == TypeRef::Kind::Function) {
@@ -16789,8 +16808,30 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                             ce->args[pos].value.get());
                     for (std::size_t i = 0; i < substPt->funcParams.size();
                          ++i) {
-                        const TypeRef* st = substPt->funcParams[i].type;
-                        if (!st || !mentionsOwnGeneric(st)) continue;
+                        // The callee's OWN type parameters this position
+                        // depends on, read from the FORMAL — the callee's
+                        // own scope, where the name `R` is the callee's `R`
+                        // and nothing else.
+                        std::vector<std::string> own;
+                        if (i < pt->funcParams.size())
+                            collectOwnGenericNames(pt->funcParams[i].type,
+                                                   own);
+                        // The open one: a callee type parameter with NO
+                        // binding in this call's inference state at this
+                        // argument's turn.  A binding that EXISTS closes
+                        // the position — even when what it binds to is
+                        // spelled with the same NAME as the callee's type
+                        // parameter (the enclosing declaration's own
+                        // parameter, a rigid scope type).
+                        std::string openName;
+                        for (const std::string& nm : own) {
+                            if (inferred.find(std::string_view(nm)) ==
+                                inferred.end()) {
+                                openName = nm;
+                                break;
+                            }
+                        }
+                        if (openName.empty()) continue;
                         // Only an UNANNOTATED parameter needs the inference:
                         // §14.5 phase 1 makes a lambda's annotated parameter
                         // types self-determined, so a written type closes the
@@ -16798,11 +16839,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         if (!lam || i >= lam->params.size() ||
                             lam->params[i].type)
                             continue;
-                        // The open type parameter's NAME.
-                        std::vector<std::string> open;
-                        collectOwnGenericNames(st, open);
-                        if (open.empty()) continue;
-                        if (!laterLambdaBindsName(pos, open.front())) continue;
+                        if (!laterLambdaBindsName(pos, openName)) continue;
                         // The named spelling's advice: §22.5 binds a named
                         // argument to its parameter, and the phase's order is
                         // the call-site TEXTUAL order ("Argument order" means
@@ -16820,7 +16857,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                             Severity::Error, at,
                             "the parameter `" + pname + "` of this lambda "
                             "cannot be typed: the callee's type parameter `" +
-                            open.front() +
+                            openName +
                             "` is still free at this argument's turn, and "
                             "§14.5 phase 2 types the call's lambda-literal "
                             "arguments in argument order — a binding a later "
@@ -16831,7 +16868,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                             "arguments" +
                             (namedCall
                                  ? ", or write the argument that binds `" +
-                                       open.front() + "` first"
+                                       openName + "` first"
                                  : std::string()) +
                             " (§14.5)");
                     }
