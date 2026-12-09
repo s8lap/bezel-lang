@@ -19387,41 +19387,55 @@ static const TypeRef* extensionFindMatchingAncestor(
     // Walk builtin (null-declaration) receiver's conceptual interface chain.
     if (recv->kind == TypeRef::Kind::Named &&
         (!recv->declaration || !isUserDeclaredTypeSym(recv->declaration))) {
-        // fix #8393 (§16.3 / §26.5 rule 2 / §5.1, v0.357): a `Range<T>` is
-        // NOT a candidate receiver for an EXTENSION block, even though
-        // stdlib §9.8 declares it `public record Range<T>: IEnumerable<T>`
-        // (the §26.5 builtin-conformance table carries that row, so the
-        // table walk below would find `IEnumerable<int>`).
+        // fix #8393 (§16.3 / §26.5 rule 2 / §5.1, v0.357), RETIRED by
+        // #8536: a `Range<T>` was NOT a candidate receiver for an EXTENSION
+        // block, even though stdlib §9.8 declares it
+        // `public record Range<T>: IEnumerable<T>` (the §26.5
+        // builtin-conformance table carries that row, so the table walk below
+        // would find `IEnumerable<int>`).
         //
-        // WHY. §16.3 / #7029 admit the `Range<T>` → `IEnumerable<T>`
-        // conversion only where codegen's owning enumerator frame has a
-        // disposal edge — a local declaration's initializer, a method or
-        // constructor ARGUMENT, or a returned value. An extension RECEIVER
-        // is none of those, and no check converts the receiver: so a matched
-        // block would reach codegen and lower to NOTHING. MEASURED on the
-        // pre-fix base: `(1..10).UserExt()` was REFUSED ("`UserExt` on
+        // WHY THE GATE EXISTED. §16.3 / #7029 admit the `Range<T>` →
+        // `IEnumerable<T>` conversion only where codegen's owning enumerator
+        // frame has a disposal edge — a local declaration's initializer, a
+        // method or constructor ARGUMENT, or a returned value. An extension
+        // RECEIVER was none of those, and no check converted the receiver: so
+        // a matched block reached codegen and lowered to NOTHING. MEASURED on
+        // the pre-fix base: `(1..10).UserExt()` was REFUSED ("`UserExt` on
         // built-in type `Range` produced no value … (#2457)"); with the
         // `Range` row in the table and no gate here, the same program
         // COMPILED, printed nothing, and emitted only an internal
         // "failed to lower to a value" warning — a silent wrong answer where
         // the base gave a clean refusal.
         //
-        // The stdlib §5 LINQ operators over a range are unaffected: they have
-        // their OWN dedicated route (`isRangeLinqRecv`, issue #775), which
-        // does not consult this walk.
-        //
-        // The gate is the #3022 discriminator (a BUILT-IN `Range`, not a user
+        // The gate was the #3022 discriminator (a BUILT-IN `Range`, not a user
         // class that happens to be named `Range`): the compiler-intrinsic
         // symbol answers `moduleName.empty()`.
-        const bool isBuiltinRangeReceiver =
-            recv->declaration && recv->declaration->name == "Range" &&
-            recv->declaration->moduleName.empty();
-        if (!isBuiltinRangeReceiver) {
-            auto builtinAncs = builtinInterfaceAncestorsOf(recv, owned);
-            for (const TypeRef* anc : builtinAncs)
-                if (extensionTargetMatchesReceiver(target, anc, freeVars))
-                    return anc;
-        }
+        //
+        // fix #8536 (§26.5 rule 2, §16.3, stdlib §9.8, v0.361): the gate is
+        // GONE — a builtin `Range<T>` receiver DOES reach a USER extension
+        // block whose head is an interface the range implements. stdlib §9.8
+        // declares `public record Range<T>: IEnumerable<T>`, and §26.5 rule
+        // 2's search covers "extension blocks on `x`'s type, base types, or
+        // implemented interfaces" — so `extension IEnumerable<T>` is a
+        // CANDIDATE for a `Range<T>` receiver.
+        //
+        // THE REPAIR IS IN CODEGEN, not here: the extension RECEIVER position
+        // now MATERIALIZES the range into a snapshot and owns it
+        // (LlvmBackend_Calls2.cpp's extension-receiver shaping,
+        // `materializeRangeSnapshotArray`), so the receiver position has the
+        // disposal edge #7029 asks for. This arm therefore admits the block;
+        // the conversion itself is codegen's, at that one position.
+        //
+        // The walk is the SAME one every other builtin receiver uses, so the
+        // table row (#8393's `Range` → `IEnumerable<T>`) is what decides the
+        // match — a block on any other head still finds no ancestor and stays
+        // inapplicable. The stdlib §5 LINQ operators over a range are
+        // unaffected: they have their OWN dedicated route (`isRangeLinqRecv`,
+        // issue #775), which does not consult this walk.
+        auto builtinAncs = builtinInterfaceAncestorsOf(recv, owned);
+        for (const TypeRef* anc : builtinAncs)
+            if (extensionTargetMatchesReceiver(target, anc, freeVars))
+                return anc;
     }
     return nullptr;
 }

@@ -423,27 +423,36 @@ BEZEL_TEST(sema_generic_inference_range_ienumerable_8393,
 }
 
 // ===========================================================================
-// T5 — MUST-STAY-REJECTED: a range is not an EXTENSION receiver.
+// T5 — a range IS an EXTENSION receiver (retired by #8536).
 // ===========================================================================
 
-// §16.3 / #7029 (v0.357): the `Range<T>` → `IEnumerable<T>` conversion is
-// admitted only where codegen's owning enumerator frame has a disposal edge —
-// a local declaration's initializer, a method or constructor argument, or a
-// returned value. An extension RECEIVER is none of those, so a user
-// `extension IEnumerable<T>` block must not be matched to a range receiver.
+// §26.5 rule 2 (v0.355) searches "extension blocks on `x`'s type, base types,
+// or implemented interfaces", and stdlib §9.8 (v0.357) declares
+// `public record Range<T>: IEnumerable<T>` — so a user
+// `extension IEnumerable<T>` block IS a candidate for a range receiver.
 //
-// MEASURED: with the §26.5 table's `Range` row and no gate on the extension
-// walk, this program COMPILED, printed NOTHING, and emitted only an internal
-// "failed to lower to a value" warning — a silent wrong answer where the
-// pre-fix compiler gave a clean refusal. The refusal must survive the fix.
+// HISTORY. This row used to pin the OPPOSITE: #8393 gated the §26.5 walk for
+// a builtin `Range` receiver, because §16.3 / #7029 admit the `Range<T>` →
+// `IEnumerable<T>` conversion only where codegen's owning enumerator frame has
+// a disposal edge (a local declaration's initializer, a method or constructor
+// ARGUMENT, or a returned value) — and an extension RECEIVER was none of
+// those. The measurement that motivated the gate is preserved above: with the
+// §26.5 table's `Range` row and NO conversion at the receiver position, the
+// program COMPILED, printed NOTHING, and emitted only an internal "failed to
+// lower to a value" warning (#3079) — a silent wrong answer where the pre-fix
+// compiler gave a clean refusal.
+//
+// #8536 (v0.361) closed the gap at the ROOT: the extension RECEIVER position
+// now MATERIALIZES the range into a snapshot and OWNS it (the disposal edge
+// §16.3 / #7029 asks for), so the block matches AND the call lowers to a real
+// value. The row now pins the ADMITTED behaviour: the program compiles and
+// prints the block's answer — never the silent nothing of the pre-#8536
+// state.
 BEZEL_TEST(sema_generic_inference_range_ienumerable_8393,
-           t5_range_is_not_an_extension_receiver_spec_16_3) {
+           t5_range_is_an_extension_receiver_spec_26_5) {
     auto r = runAot(userExtensionOnRange());
-    BEZEL_EXPECT_FALSE(r.ran);
-    // A COMPILE-TIME refusal at a real source location — not a crash, a
-    // timeout or an IR-verification failure.
-    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "Range"));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("7\n"));
     // The program must not have been accepted silently: no "produced no
     // value" degradation may have let it through as a compile.
     BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "failed to lower"));

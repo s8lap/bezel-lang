@@ -14425,6 +14425,74 @@ llvm::Value* Emitter::wrapRangeAsOwnedIEnumerable(
     return drainLazyPipelineToOwnedIEnumerable(lazy, drainTy);
 }
 
+// fix #8536 (§26.5 rule 2, §16.3, §26.7, stdlib §9.8, v0.361): the
+// EXTENSION-RECEIVER counterpart of `wrapRangeAsOwnedIEnumerable`.
+//
+// A builtin `Range<T>` receiver of a USER `extension IEnumerable<T>` block
+// has no runtime collection value of its own: a range lowers to the
+// by-value `%bz.range { i64 start, i64 end, i64 step, i8 flags }` struct,
+// which carries no vtable and no array header. §26.5 rule 2 admits the
+// block for such a receiver (stdlib §9.8's `public record Range<T>:
+// IEnumerable<T>`), so the RECEIVER POSITION must produce the value the
+// block's `this` denotes.
+//
+// WHAT IT PRODUCES. The same shape an `Array<T>` / `FrozenArray<T>`
+// receiver already passes: the raw `bz_array_t*` the extension body's
+// `for var x in this` scans with the array protocol (the runtime-kind
+// dispatch in `lowerIEnumerableBuiltinFor`). So the range is MATERIALIZED
+// into a snapshot array here — the same lazy range source the LINQ receiver
+// path builds (`bz_lazy_from_range`, including the open-ended
+// InvalidOperationException guard and the char-stepping flag), drained by
+// `bz_lazy_to_array`, which ALSO disposes the lazy frame.
+//
+// OWNERSHIP. The snapshot is the CALLER's: §26.7 makes the extension
+// receiver a BORROW ("extensions cannot store `this`, return it, or
+// dispose it"), so the callee never owns it and the caller disposes it at
+// the end of the enclosing scope (the disposal edge §16.3 / #7029 asks for
+// at a conversion position). The elements are the range's own — §16.3's
+// element is an integer type or a char — so the snapshot owns nothing that
+// needs an element disposer and `bz_array_free(arr, null)` is the whole
+// release.
+llvm::Value* Emitter::materializeRangeSnapshotArray(
+        llvm::Value* rangeVal, const sema::TypeRef* rangeTy) {
+    if (!rangeVal || !rangeTy) return nullptr;
+    const sema::TypeRef* elemRef =
+        rangeTy->genericArgs.empty() ? nullptr : rangeTy->genericArgs[0];
+    llvm::Type* et = elemRef ? lowerTypeRef(elemRef) : i32();
+    // Element stride: the RANGE'S OWN element width (§16.3), the same
+    // mapping `wrapRangeAsOwnedIEnumerable` uses. The extension's `T` binds
+    // to the range's element (stdlib §9.8's `Range<T>: IEnumerable<T>` plus
+    // §5.1's element-type identity), so the body's scan reads the snapshot
+    // at this same width.
+    int64_t esz = 8;
+    if (et->isIntegerTy(32) || et->isFloatTy()) esz = 4;
+    else if (et->isIntegerTy(1) || et->isIntegerTy(8)) esz = 1;
+    else if (et->isIntegerTy(16)) esz = 2;
+    llvm::Value* start = builder_.CreateExtractValue(rangeVal, {0u}, "rng.start");
+    llvm::Value* end   = builder_.CreateExtractValue(rangeVal, {1u}, "rng.end");
+    llvm::Value* step  = builder_.CreateExtractValue(rangeVal, {2u}, "rng.step");
+    llvm::Value* flags = builder_.CreateExtractValue(rangeVal, {3u}, "rng.flags");
+    if (elemRef && elemRef->kind == sema::TypeRef::Kind::Primitive &&
+        elemRef->primitive == sema::PrimitiveType::Char)
+        flags = builder_.CreateOr(flags, builder_.getInt8(0x8), "rng.flg.char");
+    // §16.3: an OPEN-ENDED range has no elements to enumerate — the
+    // `GetEnumerator` on it raises InvalidOperationException.
+    llvm::Value* isOpen = builder_.CreateICmpNE(
+        builder_.CreateAnd(flags, builder_.getInt8(6)), builder_.getInt8(0),
+        "rng.open");
+    emitGuardThrow(isOpen, "InvalidOperationException");
+    auto* fromRange = declareC("bz_lazy_from_range", ptrTy(),
+        {i64(), i64(), i64(), llvm::Type::getInt8Ty(llvm_), i64()});
+    llvm::Value* lazy = builder_.CreateCall(
+        fromRange, {start, end, step, flags, builder_.getInt64(esz)},
+        "lazy.range");
+    // `bz_lazy_to_array` walks the frame to completion AND disposes it, so
+    // the snapshot is independent of the lazy source.
+    auto* toArray = declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
+    return builder_.CreateCall(
+        toArray, {lazy, builder_.getInt64(esz)}, "rng.snap");
+}
+
 // fix #5612 / §29.11 item 3 (v0.333): the ARGUMENT-position counterpart of
 // drainLazyPipelineToOwnedIEnumerable, which SPENDS the lazy frame's enumeration
 // right at the call site — bz_lazy_to_array walks the pipeline to completion and

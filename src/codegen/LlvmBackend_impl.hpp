@@ -16364,6 +16364,26 @@ private:
     llvm::Value* wrapRangeAsOwnedIEnumerable(
         llvm::Value* rangeVal, const sema::TypeRef* rangeTy,
         const sema::TypeRef* iEnumTy);
+    // fix #8536 (§26.5 rule 2, §16.3, §26.7, stdlib §9.8, v0.361): the
+    // EXTENSION-RECEIVER counterpart of `wrapRangeAsOwnedIEnumerable` — a
+    // builtin `Range<T>` receiver of a USER `extension IEnumerable<T>` block
+    // is MATERIALIZED into a snapshot `bz_array_t*` (the lazy range source
+    // drained by `bz_lazy_to_array`, which disposes the frame), and the
+    // CALLER owns the snapshot (the disposal edge §16.3 / #7029 asks for).
+    //
+    // WHY A SNAPSHOT AND NOT THE OWNING WRAPPER. §26.7 makes the extension
+    // receiver a BORROW, and the extension body's `this` is the receiver's
+    // own runtime collection value — the same shape an `Array<T>` /
+    // `FrozenArray<T>` receiver already passes (the raw `bz_array_t*`, which
+    // the body's `for var x in this` scans with the array protocol). The
+    // vtable-backed OWNING wrapper (`wrapRangeAsOwnedIEnumerable`) is the
+    // shape an `IEnumerable<T>`-TYPED LOCAL holds; the receiver position
+    // does not hold one.
+    //
+    // `rangeVal` is the lowered `%bz.range` value; `rangeTy` is the
+    // receiver's `Range<T>` type (its element argument supplies the stride).
+    llvm::Value* materializeRangeSnapshotArray(
+        llvm::Value* rangeVal, const sema::TypeRef* rangeTy);
     // fix #6998 review (§16.3, §5.1, v0.340): is `src` -> `dst` the builtin
     // `Range<T>` -> vtable-backed `IEnumerable<T>` coercion? Keyed on the
     // builtin symbol (`isRangeType`, #6973), never the spelling, so a user

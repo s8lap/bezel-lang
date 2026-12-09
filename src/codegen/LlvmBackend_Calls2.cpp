@@ -18835,7 +18835,61 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                         call.callee.get()))
                     keepFnValueAtObjectSlot(recv, extTgt, ma->target.get());
-            if (targetIsObject && recvSemaTy && isBoxableValueType(recvSemaTy) &&
+            // fix #8536 (§26.5 rule 2, §16.3, §26.7, stdlib §9.8, v0.361): a
+            // builtin `Range<T>` receiver of a USER extension whose head is
+            // the `IEnumerable<T>` interface the range implements.
+            //
+            // stdlib §9.8 declares `public record Range<T>: IEnumerable<T>`, so
+            // §26.5 rule 2's search over "implemented interfaces" finds the
+            // block; the RECEIVER POSITION is then the one place the
+            // `Range<T>` → `IEnumerable<T>` conversion happens (a range
+            // lowers to a by-value struct with no vtable and no collection
+            // header, so it cannot BE the block's `this`).
+            //
+            // The value produced is the same shape an `Array<T>` /
+            // `FrozenArray<T>` receiver already passes — the raw
+            // `bz_array_t*` the extension body's `for var x in this` scans
+            // with the array protocol — so the range is MATERIALIZED into a
+            // snapshot (`materializeRangeSnapshotArray`).
+            //
+            // OWNERSHIP. §26.7 makes the extension receiver a BORROW: the
+            // callee may not store it, return it, or dispose it. The
+            // snapshot is therefore the CALLER's, and the caller releases it
+            // at the end of the enclosing scope — the disposal edge §16.3 /
+            // #7029 requires of a `Range<T>` → `IEnumerable<T>` conversion.
+            // Registering it on `disposeStack_` discharges it exactly once on
+            // the normal edge AND on the unwind edge (a throw from the
+            // callee), because the scope's disposal walk reads the slot and
+            // frees the snapshot (the elements are the range's own integers
+            // or chars, §16.3, so `bz_array_free(arr, null)` is the whole
+            // release).
+            //
+            // The head test is the interface the range IMPLEMENTS, not the
+            // spelling: `extTgt` is the block's declared target, and a block
+            // on any other head never matched this receiver (§26.5's walk).
+            bool rangeExtReceiver = false;
+            if (extTgt && recvSemaTy && isRangeType(recvSemaTy) &&
+                !recvSemaTy->nullable &&
+                extTgt->kind == sema::TypeRef::Kind::Named &&
+                extTgt->headName() == "IEnumerable" &&
+                !recv->getType()->isPointerTy()) {
+                llvm::Value* snap =
+                    materializeRangeSnapshotArray(recv, recvSemaTy);
+                if (snap) {
+                    auto* snapSlot = entryAllocaNullPtr();
+                    builder_.CreateStore(snap, snapSlot);
+                    recv = builder_.CreateLoad(ptrTy(), snapSlot);
+                    if (!disposeStack_.empty()) {
+                        Disposal d{snapSlot, /*ty=*/nullptr};
+                        d.collection = true;
+                        d.collectionElemDisposer = nullptr;
+                        disposeStack_.back().push_back(d);
+                    }
+                    rangeExtReceiver = true;
+                }
+            }
+            if (!rangeExtReceiver && targetIsObject && recvSemaTy &&
+                isBoxableValueType(recvSemaTy) &&
                 !recv->getType()->isPointerTy()) {
                 // §8.6 / §28.9: boxing is a +1 producer; boxValue returns the
                 // heap-box pointer (the §28.9 producer). The callee either
