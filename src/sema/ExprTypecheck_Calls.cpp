@@ -39274,7 +39274,36 @@ void ExprTC::checkPositionalArgsAssignable(
         TypeRef* ft = const_cast<TypeRef*>(storageComponentType(fields[j], ctx_));
         if (!ft) continue;
         if (!t->genericParams.empty()) {
+            // §14.1 (v0.361): the positional field's DECLARED type is
+            // substituted at THIS instantiation before the §5.1 check runs.
+            // Two shapes, two rules:
+            //
+            //  (a) the field is declared AT a bare type parameter (`v: T`):
+            //      the parameter IS the field's type, so the instantiation's
+            //      k-th argument IS the field's type. (unchanged)
+            //
+            //  (b) the field's type CARRIES one of the type's own parameters
+            //      as another type's type ARGUMENT (`b: Bx<T>`): the field's
+            //      type at `Rw<int>` is the CONSTRUCTED type `Bx` at this
+            //      instantiation's argument — `Bx<int>` — so the substitution
+            //      has to recurse INTO the constructed type.
+            //
+            // fix #10489 (§14.1 / §9.1 / §5.1, v0.361): (b) was MISSING.
+            // The head of `Bx<T>` is `Bx`, not a parameter name, so (a)'s
+            // loop did not fire, and the §5.1 check compared the argument's
+            // `Bx<int>` against the UNSUBSTITUTED `Bx<T>` — a conversion the
+            // program does not have (§14.1: an instantiation substitutes the
+            // type arguments for the type parameters, so at `Rw<int>` the
+            // parameter's type IS `Bx<int>`). MEASURED on `r30-c1`: an
+            // imported `record Rw<T>(b: Bx<T>)` rejected `new Rw<int>(b)`
+            // with "the argument `b` to `new Rw` has a type that is not
+            // implicitly convertible to the target type (§5.1)", while the
+            // one-module twin compiled and ran. The same miss rejected the
+            // LOCAL twin of a generic CLASS's primary constructor
+            // (`class Gb<T>(f: Bx<T>)`), which routes through this same
+            // helper — so one fix closes both.
             const std::string_view head = ft->headName();
+            bool atBareParam = false;
             for (std::size_t k = 0; k < t->genericParams.size(); ++k) {
                 if (t->genericParams[k]->name != head) continue;
                 // The field is declared at type parameter k: substitute this
@@ -39284,8 +39313,11 @@ void ExprTC::checkPositionalArgsAssignable(
                 ft = (!ft->nullable && target && k < target->genericArgs.size())
                          ? target->genericArgs[k]
                          : nullptr;
+                atBareParam = true;
                 break;
             }
+            if (!atBareParam)
+                ft = substitutePositionalFieldType(ft, t, target);
             if (!ft) continue;  // deferred — never a false reject
         }
         // per §22.3 / §14.5: a `ref`/`out` argument ALIASES the caller's
@@ -39324,6 +39356,56 @@ void ExprTC::checkPositionalArgsAssignable(
                             std::string(fields[j]->name) + "` to " + desc,
                         a.value.get());  // per §7.4 / §27.6 (#1191)
     }
+}
+
+// fix #10489 (§14.1 / §9.1 / §5.1, v0.361): substitute a positional field's
+// DECLARED type at THIS instantiation, when the field's type CARRIES one of
+// the type's own parameters as another type's type ARGUMENT.
+//
+// §14.1: "An instantiation of a generic declaration is the constructed type
+// or constructed member obtained by substituting type arguments for its type
+// parameters" — so at `new Rw<int>(b)` against `record Rw<T>(b: Bx<T>)` the
+// field's type IS `Bx<int>`, exactly the argument's type, and §5.1 has
+// nothing to convert.
+//
+// The substitution engine is `substituteReturnType` — the same one the
+// IMPORTED generic CLASS's constructor parameters go through
+// (`substituteMemberType` -> `substituteReturnType`), whose
+// constructed-generic arm substitutes each type argument IN PLACE
+// (`Bx<T>` -> `Bx<int>`) and whose #428-phase-B arm resolves an IMPORTED
+// parameter reference (a declaration-less Named with no AST, carrying the
+// parameter's name on `importedName` — set by `ModuleLoader`'s `convert`).
+// Reusing it is what keeps the two paths from drifting.
+//
+// Both sides of the map come from the SYMBOL TABLE, which is the only source
+// an imported type has (§2.8.3 rule 4): the parameter names are
+// `t->genericParams` (`ModuleLoader`'s `convertGenericParams` populates them
+// for an imported type, exactly as the local side does) and the arguments are
+// the instantiation's own `target->genericArgs`.
+//
+// Returns `declared` unchanged when no substitution applies: a non-generic
+// type, a missing target (the `this(...)` chain site, which has no `new`
+// target), a target that is not this type's instantiation, or an arity
+// mismatch. The caller then checks the argument against the unsubstituted
+// declared type — the pre-#10489 shape for a field that mentions no type
+// parameter at all.
+TypeRef* ExprTC::substitutePositionalFieldType(TypeRef* declared,
+                                                const TypeSymbol* t,
+                                                const TypeRef* target) {
+    if (!declared || !t || !target) return declared;
+    if (t->genericParams.empty()) return declared;
+    // The target must be THIS type's instantiation: its type arguments are
+    // the right-hand side of the substitution. A target that names another
+    // type carries arguments that say nothing about this one.
+    if (target->declaration != t) return declared;
+    if (target->genericArgs.size() != t->genericParams.size()) return declared;
+    std::unordered_map<std::string_view, TypeRef*> classSubst;
+    for (std::size_t k = 0; k < t->genericParams.size(); ++k) {
+        if (!t->genericParams[k] || !target->genericArgs[k]) continue;
+        classSubst[t->genericParams[k]->name] = target->genericArgs[k];
+    }
+    if (classSubst.empty()) return declared;
+    return substituteReturnType(declared, classSubst);
 }
 
 // §2.2 / §2.5 / §22.7 (issue #328 FINDING [7] B): type-check `new ImportedT(args)`

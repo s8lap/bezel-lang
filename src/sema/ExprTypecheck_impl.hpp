@@ -6048,6 +6048,29 @@ private:
         const std::vector<ast::CallArgument>& args,
         const std::string& desc, const TypeRef* target, const TypeSymbol* t);
 
+    // fix #10489 (§14.1 / §9.1 / §5.1, v0.361): substitute a positional
+    // field's DECLARED type at THIS instantiation, when the field's type
+    // CARRIES one of the type's own parameters as another type's type
+    // ARGUMENT — `record Rw<T>(b: Bx<T>)` at `Rw<int>` has the field's type
+    // `Bx<int>`, not `Bx<T>` (§14.1: "an instantiation of a generic
+    // declaration is the constructed type or constructed member obtained by
+    // substituting type arguments for its type parameters").
+    //
+    // The engine is `substituteReturnType` — the one the imported generic
+    // CLASS's constructor parameters already go through (via
+    // `substituteMemberType`), whose constructed-generic arm substitutes each
+    // type argument in place and whose #428-phase-B arm resolves an IMPORTED
+    // parameter reference (a declaration-less Named with no AST, carrying the
+    // parameter's name on `importedName`). The two paths therefore cannot
+    // drift.
+    //
+    // Returns `declared` unchanged when no substitution applies — a
+    // non-generic type, a missing target, a target that is not this type's
+    // instantiation, or an arity mismatch.
+    TypeRef* substitutePositionalFieldType(TypeRef* declared,
+                                            const TypeSymbol* t,
+                                            const TypeRef* target);
+
     // §7 / stdlib §9.6 (#2315): a primitive `string` receiver's builtin
     // instance methods (IndexOf/Contains/StartsWith/EndsWith/LastIndexOf/
     // Replace/Split/Insert/Substring/...) declare NON-nullable `string`/
