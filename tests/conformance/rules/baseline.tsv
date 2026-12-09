@@ -67,6 +67,8 @@ s2_2_0040	pass
 s2_2_0041	pass	
 s2_2_0042	pass	
 s2_2_0043	pass	
+s2_2_7451	pass	
+s2_2_7452	pass	
 s2_3_0001	pass	
 s2_3_0002	fail	divergence
 s2_3_0003	pass	
@@ -163,6 +165,10 @@ s2_8_3_0009	pass
 s2_8_3_0010	pass	
 s2_8_3_0011	pass	
 s2_8_3_0012	pass	
+s2_8_3_7451	pass	
+s2_8_3_7452	pass	
+s2_8_3_7453	pass	
+s2_8_3_7454	pass	
 s2_8_4_0001	pass	
 s2_8_4_0002	pass	
 s2_8_4_0003	pass	
