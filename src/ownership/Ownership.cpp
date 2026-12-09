@@ -24544,8 +24544,12 @@ bool checkOwnership(const ast::SourceFile& src, sema::SemaContext& ctx) {
             eh.head = head->declaration;
             bool allBare = true;
             for (const sema::TypeRef* a : head->genericArgs) {
+                // fix-forward 3: a built-in head (`extension
+                // Rec<StringBuilder>`) has a bare parameter's shape and is
+                // not one — the resolver's record tells them apart.
                 if (!a || a->kind != sema::TypeRef::Kind::Named ||
-                    a->declaration || !a->genericArgs.empty() || a->nullable) {
+                    a->declaration || !a->genericArgs.empty() || a->nullable ||
+                    a->isResolvedNonTypeParam()) {
                     allBare = false;
                     break;
                 }

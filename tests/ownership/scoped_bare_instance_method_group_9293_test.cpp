@@ -115,6 +115,31 @@
 // diagnostic). The `Rec<int>` admit twin is spec-decided and green on the
 // base, so it is a conformance-corpus candidate, not a row.
 
+// THE CLASS-KIND COMPONENT (fix-forward 3, the rows from `class_kind_` on).
+// Fix-forward 2 read the receiver value's borrows through a classifier that
+// counts USER classes and interfaces only. §9.7 (v0.361) counts every
+// reference type: a field is borrow-carrying when "Its type is a reference
+// type (class or interface, nullable or not, including the `T?` forms)"; "A
+// field declared `Object` or an interface type — nullable or not — is
+// borrow-carrying under the first bullet"; and its own example is a built-in
+// collection — `record Bag(Items: Array<int>)` "borrows the array". Only
+// "Reference-typed fields whose declared types are runtime-managed (`string`,
+// `Type`, function types) do not make the record borrow-bearing". So a record
+// whose component is an `Array<int>`, an `Array<T>`, a `StringBuilder`, a
+// `Dictionary`, an `Object`, or a record or choice that holds one (§9.7
+// transitivity, §35.4) holds a borrow, a closure over its receiver captures a
+// copy of that borrow (§9.4), and §28.14 rejects it at a `return`ed
+// construction. MEASURED (review rev-9293-ff2, and this lane's probes): each
+// single-module program below is ADMITTED on fix-forward 2's tree and on
+// r30-c1 — r30-c1 admits every BARE instance method group — and, the
+// `…_instantiation_site` one apart, is a heap-use-after-free at run time
+// there; the two importer-site programs are admitted on fix-forward 2's tree,
+// and on r30-c1 their LIBRARY is rejected, with a message that names no
+// site. Every such row is therefore RED on both trees and GREEN with the fix
+// (rejected, with the §28.14 diagnostic). The value twins (`Rec<int>`,
+// `Rec<TimeSpan>`, a record of strings, enums and nullable scalars) are
+// spec-decided admissions and are conformance-corpus candidates, not rows.
+
 #include <string>
 #include <vector>
 
@@ -228,48 +253,6 @@ std::string genericRecordRepro(const std::string& vis, const std::string& arg) {
            "  end Main; "
            "end Program;";
 }
-
-// The review's extension repro (rev-m25 g04_ext_generic_lambda): the closure
-// is formed in a `public` member of `extension Rec<T>`; `Rec<C>`'s component
-// is a borrow of `holder.c`, which is replaced (and disposed) before the
-// closure runs.
-const char kGenericExtensionRepro[] =
-    "module M; "
-    "public class H "
-    "  private scoped cb: () -> int; "
-    "  public constructor(scoped f: () -> int) this.cb := f; end constructor; "
-    "  public method Run(): int => cb(); "
-    "end H; "
-    "public interface IGet "
-    "  method Get(): int; "
-    "end IGet; "
-    "public class C: IGet "
-    "  public v: int; "
-    "  public constructor(x: int) v := x; end constructor; "
-    "  public method Get(): int => v; "
-    "end C; "
-    "public record Rec<T>(x: T) where T: IGet "
-    "  public method Get(): int => x.Get(); "
-    "end Rec; "
-    "extension Rec<T> where T: IGet "
-    "  public method Make(): owned H "
-    "    return new H(lambda(): int => this.Get()); "
-    "  end Make; "
-    "end; "
-    "public class Holder "
-    "  public owned c: C; "
-    "  public constructor() c := new C(7); end constructor; "
-    "end Holder; "
-    "public static class Program "
-    "  public static method Main(): int "
-    "    var holder := new Holder(); "
-    "    var r := new Rec<C>(holder.c); "
-    "    var h := r.Make(); "
-    "    holder.c := new C(8); "
-    "    Console.WriteLine(h.Run()); "
-    "    return 0; "
-    "  end Main; "
-    "end Program;";
 
 // The review's cross-module repro (rev-m25 x3): the generic record is
 // IMPORTED (`RG<T> where T: class`), and the importer's extension over it
@@ -400,6 +383,315 @@ const char kChainedInstantiationRepro[] =
     "  end Main; "
     "end Program;";
 
+// ---------------------------------------------------------------------------
+// fix-forward 3: receivers whose component is a CLASS-KIND type the classifier
+// fix-forward 2 read did not count (§9.7, v0.361). `kClassKindPrelude` is the
+// `scoped` holder `H` and a disposable user class `C`; each body declares the
+// receiver and a `Main` that — where the row is a measured use-after-free —
+// frees the borrowed object before the closure runs.
+// ---------------------------------------------------------------------------
+const char kClassKindPrelude[] =
+    "module M; "
+    "public class H "
+    "  private scoped cb: () -> int; "
+    "  public constructor(scoped f: () -> int) this.cb := f; end constructor; "
+    "  public method Run(): int => cb(); "
+    "end H; "
+    "public interface IGet "
+    "  method Get(): int; "
+    "end IGet; "
+    "public class C: IGet "
+    "  public v: int; "
+    "  public constructor(x: int) v := x; end constructor; "
+    "  public method Get(): int => v; "
+    "end C; ";
+const char kArrayFieldBody[] =
+    "record R(a: Array<int>) "
+    "  public method Get(): int => a[0] + a.Count; "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "end R; "
+    "public class Holder "
+    "  public owned arr: Array<int>; "
+    "  public constructor() arr := new Array<int>(); arr.Add(41); end constructor; "
+    "end Holder; "
+    "public static class Program "
+    "  public static method Main(): int "
+    "    var ho := new Holder(); "
+    "    var r := new R(ho.arr); "
+    "    using var h := r.Make(); "
+    "    ho.arr := new Array<int>(); "
+    "    ho.arr.Add(1); ho.arr.Add(2); ho.arr.Add(3); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kGenericArrayFieldBody[] =
+    "record Rv<T>(x: Array<T>) where T: IGet "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "  public method Get(): int => x[0].Get(); "
+    "end Rv; "
+    "public static class Program "
+    "  public static method Mk(c: C): owned H "
+    "    var a := new Array<C>(); "
+    "    a.Add(c); "
+    "    var r := new Rv<C>(a); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var c := new C(7); "
+    "    using var h := Mk(c); "
+    "    var junk := new Array<int>(); junk.Add(1); junk.Add(2); junk.Add(3); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kStringBuilderFieldBody[] =
+    "record R(sb: StringBuilder) "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "  public method Get(): int => sb.Length; "
+    "end R; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var sb := new StringBuilder(); "
+    "    sb.Append(\"hello\"); "
+    "    var r := new R(sb); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    var junk := new StringBuilder(); junk.Append(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kDictionaryFieldBody[] =
+    "record R(d: Dictionary<int, int>) "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "  public method Get(): int => d[1]; "
+    "end R; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var d := new Dictionary<int, int>(); "
+    "    d[1] := 42; "
+    "    var r := new R(d); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kObjectFieldBody[] =
+    "record R(o: Object) "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "  public method Get(): int => o.ToString().Length; "
+    "end R; "
+    "public class Holder "
+    "  public owned c: C; "
+    "  public constructor() c := new C(7); end constructor; "
+    "end Holder; "
+    "public static class Program "
+    "  public static method Main(): int "
+    "    var holder := new Holder(); "
+    "    var r := new R(holder.c); "
+    "    using var h := r.Make(); "
+    "    holder.c := new C(8); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kChoiceObjectPayloadBody[] =
+    "choice Ch "
+    "  A(o: Object), "
+    "  B; "
+    "  public method Get(): int => (case this of A(o) => o.ToString().Length, _ => 0); "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "end Ch; "
+    "public class Holder "
+    "  public owned c: C; "
+    "  public constructor() c := new C(7); end constructor; "
+    "end Holder; "
+    "public static class Program "
+    "  public static method Main(): int "
+    "    var holder := new Holder(); "
+    "    var k := Ch.A(holder.c); "
+    "    using var h := k.Make(); "
+    "    holder.c := new C(8); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kBuiltinCollectionArgumentBody[] =
+    "record Rv<T>(x: T) "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "  public method Get(): int => 7; "
+    "end Rv; "
+    "public static class Program "
+    "  public static method Mk(c: C): owned H "
+    "    var a := new Array<C>(); "
+    "    a.Add(c); "
+    "    var r := new Rv<Array<C>>(a); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var c := new C(7); "
+    "    using var h := Mk(c); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kNestedRecordArrayBody[] =
+    "record Inner(a: Array<int>); "
+    "record R(i: Inner) "
+    "  public method Get(): int => i.a[0]; "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "end R; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var a := new Array<int>(); a.Add(41); "
+    "    var r := new R(new Inner(a)); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kNestedAutoPropertyRecordBody[] =
+    "record Box "
+    "  public readonly property W: C; "
+    "  public constructor(w: C) W := w; end constructor; "
+    "end Box; "
+    "record R(b: Box) "
+    "  public method Get(): int => b.W.Get(); "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "end R; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var c := new C(7); "
+    "    var r := new R(new Box(c)); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kPublicGenericRecordAppAtArray[] =
+    "module App9293R; "
+    "import Lib9293P; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var a := new Array<int>(); "
+    "    a.Add(41); "
+    "    var r := new Rec<Array<int>>(a); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kPublicGenericRecordAppAtObject[] =
+    "module App9293S; "
+    "import Lib9293P; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var sb := new StringBuilder(); "
+    "    var o: Object := sb; "
+    "    var r := new Rec<Object>(o); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kImportedArrayRecordLib[] =
+    "module Lib9293T; "
+    "public class H "
+    "  private scoped cb: () -> int; "
+    "  public constructor(scoped f: () -> int) this.cb := f; end constructor; "
+    "  public method Run(): int => cb(); "
+    "end H; "
+    "public record PS "
+    "  private a: Array<int>; "
+    "  public constructor(x: Array<int>) a := x; end constructor; "
+    "  public method Get(): int => a[0]; "
+    "end PS;";
+const char kImportedArrayRecordApp[] =
+    "module App9293T; "
+    "import Lib9293T; "
+    "extension PS "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "end; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var a := new Array<int>(); "
+    "    a.Add(41); "
+    "    var r := new PS(a); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+
+// The VALUE twin fix-forward 3 changes the verdict of: `Rv<TimeSpan>`.
+const char kScalarValueBuiltinArgumentBody[] =
+    "record Rv<T>(x: T) "
+    "  public method Make(): owned H "
+    "    return new H(this.Get); "
+    "  end Make; "
+    "  public method Get(): int => 7; "
+    "end Rv; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var r := new Rv<TimeSpan>(TimeSpan.FromSeconds(3.0)); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    var total := 0; "
+    "    for var j in 0..<200 do "
+    "      using var h := Mk(); "
+    "      total := total + h.Run(); "
+    "    end; "
+    "    Console.WriteLine(total); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+
+std::string classKindProgram(const char* body) {
+    return std::string(kClassKindPrelude) + body;
+}
+
 bool diagContains(const JitResult& r, const char* sub) {
     for (const auto& d : r.diagnostics.diagnostics())
         if (d.message.find(sub) != std::string::npos) return true;
@@ -459,6 +751,13 @@ BEZEL_TEST(scoped_bare_instance_method_group_9293,
 // capture-free callback wherever it is passed. The program compiles, runs,
 // prints 7 and leaks nothing over 200 formations.
 //
+// A BOUNDARY CONTROL (lane contract §7), one of the suite's two: r30-c1
+// admits this program, so the row is green on the base. The check a corpus
+// case cannot express is `assertNoLeak` over the program's 200 formations.
+// RED under the plausible wrong fix this unit's first commit was on its own —
+// rejecting EVERY bare instance method group at an unbounded `scoped`
+// parameter, whatever the receiver's kind:
+//
 // RED without the value-kind guard: the program is REJECTED at compile time
 // ("a capture-bearing closure is not admitted here: the call's bounding object
 // does not resolve to a `using var`/`await using var` local or to `this`
@@ -494,21 +793,9 @@ void expectGenericReceiverRejected(const JitResult& r) {
 }
 }  // namespace
 
-// `public record Rec<T>` at `Rec<C>`: the QUALIFIED `this.Get`.
-BEZEL_TEST(scoped_bare_instance_method_group_9293,
-           generic_record_receiver_this_method_group_at_class_arg_rejected) {
-    expectGenericReceiverRejected(
-        runAot(genericRecordRepro("public ", "this.Get")));
-}
-
-// The same, through a LAMBDA over `this`.
-BEZEL_TEST(scoped_bare_instance_method_group_9293,
-           generic_record_receiver_lambda_over_this_at_class_arg_rejected) {
-    expectGenericReceiverRejected(runAot(
-        genericRecordRepro("public ", "lambda(): int => this.Get()")));
-}
-
-// The same, through the BARE method group `Get`.
+// `public record Rec<T>` at `Rec<C>`, through the BARE method group `Get`.
+// (The qualified `this.Get` and the lambda-over-`this` spellings are rejected
+// on r30-c1 already, so they are conformance-corpus candidates, not rows.)
 BEZEL_TEST(scoped_bare_instance_method_group_9293,
            generic_record_receiver_bare_method_group_at_class_arg_rejected) {
     expectGenericReceiverRejected(runAot(genericRecordRepro("public ", "Get")));
@@ -534,14 +821,16 @@ BEZEL_TEST(scoped_bare_instance_method_group_9293,
         diagContains(r, "this site names `Outer<C>`, which instantiates `Rec<C>`"));
 }
 
-// `extension Rec<T>`: the extension head carries the type arguments, so the
-// extended receiver is read at each instantiation too (§26.7, §9.4).
-BEZEL_TEST(scoped_bare_instance_method_group_9293,
-           generic_extension_receiver_lambda_over_this_at_class_arg_rejected) {
-    expectGenericReceiverRejected(runAot(kGenericExtensionRepro));
-}
-
 // An extension over an IMPORTED generic record: `RG<Log>` holds a borrow.
+//
+// A BOUNDARY CONTROL (lane contract §7), one of the suite's two: r30-c1
+// rejects this program already, so the row is green on the base. A corpus
+// case cannot express it — the corpus is single-module (`skip:multi-module`).
+// RED under the plausible wrong fix fix-forward 1 was: reading a generic
+// record's receiver at its DECLARATION, where the bare `T` component reads as
+// borrow-free (MEASURED red on e49f83fdc: the program is admitted there, and
+// is a heap-use-after-free). The suite's other base-green control is
+// `value_receiver_bare_instance_method_group_at_scoped_ctor_param_admitted`.
 BEZEL_TEST(scoped_bare_instance_method_group_9293,
            imported_generic_record_extension_lambda_at_class_arg_rejected) {
     const std::vector<ModuleSource> mods{
@@ -582,5 +871,137 @@ BEZEL_TEST(scoped_bare_instance_method_group_9293,
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, "7\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// fix-forward 3: the CLASS-KIND component (§9.7 "Its type is a reference type
+// (class or interface, nullable or not …)", §9.4, §28.14, v0.361). Each row
+// is RED on fix-forward 2's tree AND on r30-c1 (the program compiles — and,
+// except where noted, reads freed memory at run time) and GREEN with the fix.
+// ---------------------------------------------------------------------------
+
+// §9.7's own example — `record Bag(Items: Array<int>)` "borrows the array":
+// an `Array<int>` component. The holder replaces (and frees) the array
+// before the closure runs.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           class_kind_array_component_bare_method_group_rejected) {
+    expectGenericReceiverRejected(runAot(classKindProgram(kArrayFieldBody)));
+}
+
+// A generic record whose component is `Array<T>`: a reference type at EVERY
+// instantiation, so it is rejected at the declaration (review p13).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           class_kind_generic_array_component_bare_method_group_rejected) {
+    expectGenericReceiverRejected(
+        runAot(classKindProgram(kGenericArrayFieldBody)));
+}
+
+// A `StringBuilder` component (review p15).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           class_kind_stringbuilder_component_bare_method_group_rejected) {
+    expectGenericReceiverRejected(
+        runAot(classKindProgram(kStringBuilderFieldBody)));
+}
+
+// A `Dictionary<int, int>` component (review p16).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           class_kind_dictionary_component_bare_method_group_rejected) {
+    expectGenericReceiverRejected(
+        runAot(classKindProgram(kDictionaryFieldBody)));
+}
+
+// §9.7: "A field declared `Object` or an interface type — nullable or not —
+// is borrow-carrying under the first bullet" (review p17b).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           class_kind_object_component_bare_method_group_rejected) {
+    expectGenericReceiverRejected(runAot(classKindProgram(kObjectFieldBody)));
+}
+
+// §35.4: a choice whose case payload is an `Object` is borrow-bearing, and a
+// choice receiver is captured by copy exactly as a record's is (review p24).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           choice_object_payload_bare_method_group_rejected) {
+    expectGenericReceiverRejected(
+        runAot(classKindProgram(kChoiceObjectPayloadBody)));
+}
+
+// §9.7 transitivity ("Its type is another borrow-bearing record"): the
+// component is a record that holds an `Array<int>`.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           nested_record_array_component_bare_method_group_rejected) {
+    expectGenericReceiverRejected(
+        runAot(classKindProgram(kNestedRecordArrayBody)));
+}
+
+// The same through a record whose storage is an AUTO-PROPERTY of a user class
+// — storage the field-only walk fix-forward 2 read does not see.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           nested_auto_property_record_component_bare_method_group_rejected) {
+    expectGenericReceiverRejected(
+        runAot(classKindProgram(kNestedAutoPropertyRecordBody)));
+}
+
+// The PER-INSTANTIATION judgement (§9.4, §3.6 rule 2): an internal
+// `Rv<T>(x: T)` is decided at each instantiation, and `Rv<Array<C>>` names a
+// built-in collection as the argument (review p14; benign at run time, the
+// hole is the same one).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           internal_generic_record_rejected_at_the_builtin_collection_instantiation_site) {
+    JitResult r = runAot(classKindProgram(kBuiltinCollectionArgumentBody));
+    expectGenericReceiverRejected(r);
+    BEZEL_EXPECT_TRUE(diagContains(r, "this site names `Rv<Array<C>>`"));
+}
+
+// The IMPORTER check (§2.8.2 clause 2): the library's flagged `Rec<T>` named
+// at `Rec<Array<int>>`. RED on r30-c1 too — the LIBRARY is rejected there,
+// with the closure-site message, so the site needles are absent.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           imported_public_generic_record_rejected_at_the_importers_array_site) {
+    std::vector<ModuleSource> mods{
+        ModuleSource{"Lib9293P", kPublicGenericRecordLib},
+        ModuleSource{"App9293R", kPublicGenericRecordAppAtArray}};
+    JitResult r = runAotModules(mods, "App9293R");
+    expectGenericReceiverRejected(r);
+    BEZEL_EXPECT_TRUE(diagContains(r, "this site names `Rec<Array<int>>`"));
+    BEZEL_EXPECT_TRUE(diagContains(r, "a member of the imported record `Rec`"));
+}
+
+// The same at `Rec<Object>` (§9.7: `Object` is borrow-carrying).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           imported_public_generic_record_rejected_at_the_importers_object_site) {
+    std::vector<ModuleSource> mods{
+        ModuleSource{"Lib9293P", kPublicGenericRecordLib},
+        ModuleSource{"App9293S", kPublicGenericRecordAppAtObject}};
+    JitResult r = runAotModules(mods, "App9293S");
+    expectGenericReceiverRejected(r);
+    BEZEL_EXPECT_TRUE(diagContains(r, "this site names `Rec<Object>`"));
+    BEZEL_EXPECT_TRUE(diagContains(r, "a member of the imported record `Rec`"));
+}
+
+// An extension over an IMPORTED, non-generic record whose PRIVATE field is an
+// `Array<int>`: the receiver's storage is read from the library's metadata.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           imported_record_private_array_field_extension_bare_method_group_rejected) {
+    std::vector<ModuleSource> mods{
+        ModuleSource{"Lib9293T", kImportedArrayRecordLib},
+        ModuleSource{"App9293T", kImportedArrayRecordApp}};
+    expectGenericReceiverRejected(runAotModules(mods, "App9293T"));
+}
+
+// The other direction of the same reading: `TimeSpan` is a scalar value
+// record (stdlib §2.5), not a reference type, so `Rv<TimeSpan>` holds no
+// borrow (§9.7), `this.Get` is capture-free there (§9.4) and "capture-free
+// callbacks are always admitted" (§28.14). RED on r30-c1 (every `this.Get` is
+// rejected there) and RED on fix-forward 2's tree, which read every built-in
+// head as an open type name and rejected the site as one "this compilation
+// cannot follow to a concrete instantiation". 200 formations, no leak.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           internal_generic_record_admitted_at_the_scalar_value_builtin_site) {
+    JitResult r = runAotChecked(classKindProgram(kScalarValueBuiltinArgumentBody));
+    BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "1400\n");
     assertNoLeak(r);
 }

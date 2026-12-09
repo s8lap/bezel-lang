@@ -6305,6 +6305,22 @@ private:
     // naming it, is never judged here (the #6767 cross-module residual).
     enum class ScopedReceiverCapture { Free, Bearing, PerInstantiation };
     ScopedReceiverCapture scopedReceiverCaptureReading() const;
+    // fix #9293 fix-forward 3 (§9.7, §35.4, §28.9, §28.14, v0.361): does a
+    // value of type `t` hold a borrow — the reading every §28.14
+    // receiver-capture judgement uses (the declaration's, each
+    // instantiation's, the flag an exporting module ships, the importer's).
+    // FAIL-CLOSED: true unless `t` is positively a type that holds none, so
+    // every class-kind type counts — a built-in collection, `StringBuilder`,
+    // `Object`, an interface, a user class — at any depth of a record's
+    // storage, a choice's payloads or an inline array's element. It also
+    // answers true wherever fix-forward 2's two §9.7 walks did.
+    bool scopedCaptureTypeHoldsBorrow(const sema::TypeRef* t) const;
+    // Its recursive worker: `path` holds the record and choice refs on the
+    // current descent, `env` substitutes the bare parameters `ft` mentions.
+    bool scopedCaptureTypeHoldsBorrowImpl(
+        const sema::TypeRef* ft,
+        std::unordered_set<const sema::TypeRef*>& path,
+        const common::RecordSubstEnv* env, int depth) const;
     const sema::TypeRef* scopedAdmissionReceiverHead_ = nullptr;
     bool scopedAdmissionMemberExported_ = false;
     // Records the PerInstantiation verdict's obligation for the closure whose

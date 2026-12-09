@@ -11042,9 +11042,17 @@ bool MethodOwnership::receiverCarriesBorrowForSink(
 namespace {
 // A bare type-parameter reference: a declaration-less, argument-less,
 // non-nullable Named TypeRef (`T`).
+//
+// fix-forward 3: a built-in head has the SAME shape (`StringBuilder`,
+// `DateTime` — TypeRef.hpp, *TypeParamBinding*), and the resolver records
+// which one a spelling bound to. A head it resolved to something that is NOT
+// a type parameter is a concrete type, judged like any other (the
+// scopedCaptureTypeHoldsBorrow reading); a ref with no record (a synthesised
+// or metadata ref) keeps the open reading, the conservative one.
 bool isBareTypeParamRef(const sema::TypeRef* t) {
     return t && t->kind == sema::TypeRef::Kind::Named && !t->declaration &&
-           t->genericArgs.empty() && !t->nullable;
+           t->genericArgs.empty() && !t->nullable &&
+           !t->isResolvedNonTypeParam();
 }
 // Does `t` name, at any depth of its type arguments or inline-array element,
 // a declaration-less argument-less head — a type parameter (or a name this
@@ -11053,7 +11061,8 @@ bool mentionsOpenTypeName(const sema::TypeRef* t, int depth = 0) {
     if (!t || depth > 32) return t != nullptr;
     switch (t->kind) {
         case sema::TypeRef::Kind::Named:
-            if (!t->declaration && t->genericArgs.empty()) return true;
+            if (!t->declaration && t->genericArgs.empty())
+                return !t->isResolvedNonTypeParam();
             for (const sema::TypeRef* a : t->genericArgs)
                 if (mentionsOpenTypeName(a, depth + 1)) return true;
             return false;
@@ -11064,6 +11073,227 @@ bool mentionsOpenTypeName(const sema::TypeRef* t, int depth = 0) {
     }
 }
 }  // namespace
+
+// fix #9293 fix-forward 3 (§9.7, §35.4, §28.9, §9.4, §28.14, v0.361): DOES A
+// VALUE OF TYPE `ft` HOLD A BORROW — the §28.14 admission's own reading.
+//
+// THE DEFECT (review rev-9293-ff2, MEASURED under ASan). Fix-forward 2 read
+// "the receiver's type holds no borrows" (§9.4) through
+// recordFieldIsBorrowCarrying, the §9.7 classifier the storage rules share.
+// That classifier answers "not borrow-carrying" for every DECLARATION-LESS
+// head it cannot substitute — which is the shape of every built-in class
+// (`Array<int>`, `Dictionary<K, V>`, `StringBuilder`) — and for every
+// primitive, `Object` among them (its recorded gaps, #6737 and #5879). §9.7
+// decides each of them the other way: a field is borrow-carrying when "Its
+// type is a reference type (class or interface, nullable or not, including
+// the `T?` forms)", "A field declared `Object` or an interface type —
+// nullable or not — is **borrow-carrying** under the first bullet", and its
+// own example is `record Bag(Items: Array<int>)`, which "borrows the array".
+// So `record R(a: Array<int>)` read as capture-free, `new H(this.Get)` was
+// admitted at a `return`, and the closure's copy of the receiver kept a
+// borrow of a freed array: heap-use-after-free, and the same for a generic
+// `Array<T>` at a class argument, a `StringBuilder`, a `Dictionary`, an
+// `Object` field and a choice's `Object` payload.
+//
+// THE READING. An ADMISSION turns on this answer (§28.14: "capture-free
+// callbacks are always admitted"), so the predicate is FAIL-CLOSED: a type
+// holds a borrow unless it is POSITIVELY one that holds none. The types that
+// hold none are exactly:
+//   - the primitive scalars and `string` (§28.9: runtime-managed), nullable
+//     or not — but not `Object` (§9.7, above);
+//   - a function type and `Type` (§9.7: "Reference-typed fields whose
+//     declared types are runtime-managed (`string`, `Type`, function types)
+//     do not make the record borrow-bearing"), and the unit type;
+//   - an enum;
+//   - the standard library's scalar value records (`DateTime`, `TimeSpan`,
+//     `DateOnly`, `TimeOnly`, `Guid`, `IntPtr`, `UIntPtr`, and a `Range<T>`
+//     whose bounds hold none) — `CancellationToken` is NOT one: §30.8,
+//     "`CancellationToken` is a record holding a borrowed reference to its
+//     source", and §9.7 names it beside the borrow-bearing records;
+//   - a record every one of whose instance storage members (auto-properties
+//     included, #6708) holds none, and a copyable choice every one of whose
+//     payloads holds none — each read "after substitution at the
+//     instantiation (§3.6 rule 2)" (§9.7; §35.4 for the choice);
+//   - an inline array without the `owned` marker whose element holds none
+//     (§9.7's second bullet, §15.1.2).
+// EVERYTHING ELSE holds one: a class or an interface, user-declared or
+// built-in (every collection, `StringBuilder`, a task, an iterator
+// interface, a span view); `Object`; a type parameter no substitution
+// reaches; an `owned` payload or slot (a move-only value is not copied into
+// a closure at all); a choice whose cases this compilation cannot see; an
+// unresolved type; and any head this pass does not recognise.
+//
+// `env` substitutes the bare parameters `ft` mentions (#2145's
+// RecordSubstEnv); a generic record or choice reached WITHOUT its arguments
+// has each parameter read as a reference type — the strongest substitution.
+// `path` holds the record and choice refs on the current descent: a ref met
+// again closes a cycle and adds nothing the rest of the walk does not read.
+//
+// This is deliberately NOT a change to recordFieldIsBorrowCarrying: its
+// other callers are the §9.7 storage rules, whose verdicts #6737 and #5879
+// track; widening it here would flip them without their own tests.
+// per §9.7, §35.4, §28.9, §28.14
+namespace {
+// The standard library's scalar value records: no reference-typed storage.
+// `CancellationToken` is a value built-in too and is deliberately NOT here:
+// §30.8 — "`CancellationToken` is a record holding a borrowed reference to
+// its source".
+bool isBorrowFreeValueBuiltinName(std::string_view n) {
+    return n == "DateTime" || n == "TimeSpan" || n == "DateOnly" ||
+           n == "TimeOnly" || n == "Guid" || n == "Range" || n == "IntPtr" ||
+           n == "UIntPtr";
+}
+// A declaration-less Named ref's head: alias-transparent (#1462), the LAST
+// path part of a qualified spelling, else the metadata name.
+std::string_view declarationLessHeadName(const sema::TypeRef* t) {
+    if (!t->aliasResolvedHead.empty()) return t->aliasResolvedHead;
+    if (t->astNode && t->astNode->name && !t->astNode->name->parts.empty())
+        return t->astNode->name->parts.back();
+    return t->importedName;
+}
+}  // namespace
+
+bool MethodOwnership::scopedCaptureTypeHoldsBorrowImpl(
+    const sema::TypeRef* ft, std::unordered_set<const sema::TypeRef*>& path,
+    const common::RecordSubstEnv* env, int depth) const {
+    if (!ft || depth > 64) return true;  // unknown / too deep: fail closed
+    switch (ft->kind) {
+        case sema::TypeRef::Kind::Primitive:
+            // `Object` is borrow-carrying (§9.7); `None` is not a type.
+            return ft->primitive == sema::PrimitiveType::Object ||
+                   ft->primitive == sema::PrimitiveType::None;
+        case sema::TypeRef::Kind::Function:
+        case sema::TypeRef::Kind::Unit:
+            return false;  // runtime-managed (§28.9) / no storage
+        case sema::TypeRef::Kind::InlineArray:
+            if (ft->arrayOwned || !ft->arrayElement) return true;
+            return scopedCaptureTypeHoldsBorrowImpl(ft->arrayElement, path,
+                                                    env, depth + 1);
+        case sema::TypeRef::Kind::Named:
+            break;
+        default:
+            return true;  // Error: unresolved
+    }
+    auto anyArgumentHolds = [&]() {
+        for (const sema::TypeRef* a : ft->genericArgs)
+            if (scopedCaptureTypeHoldsBorrowImpl(a, path, env, depth + 1))
+                return true;
+        return false;
+    };
+    if (!ft->declaration) {
+        // A bare parameter the environment substitutes: the argument, read
+        // in the environment its own parameters resolve in.
+        const common::RecordSubstEnv::Entry sub =
+            common::resolveRecordFieldSubst(ft, env);
+        if (sub.ty && sub.ty != ft)
+            return scopedCaptureTypeHoldsBorrowImpl(sub.ty, path, sub.env,
+                                                    depth + 1);
+        // A type parameter no substitution reaches.
+        if (ft->isResolvedTypeParam()) return true;
+        // A built-in head. The scalar value records and `Type` hold none;
+        // every other built-in is a class or an interface, or a head this
+        // pass does not recognise. The NAME decides only where it cannot be
+        // a type parameter's (a parameter may be NAMED `Guid`): the resolver
+        // recorded that the spelling names none, or the ref is a component
+        // read under its own type's environment — which maps every parameter
+        // of that type above, and a component can name no other (§11.6:
+        // "The enclosing type's type parameters are therefore **not in
+        // scope** in a nested type's declaration"). So an imported record's
+        // `TimeSpan` field, whose metadata ref carries no resolver record,
+        // still reads as the scalar it is.
+        const std::string_view head = declarationLessHeadName(ft);
+        if ((ft->isResolvedNonTypeParam() || env) &&
+            (isBorrowFreeValueBuiltinName(head) ||
+             (head == "Type" && ft->genericArgs.empty())))
+            return anyArgumentHolds();  // `Range<T>`: what its bounds hold
+        return true;
+    }
+    const sema::TypeSymbol* ts = ft->declaration;
+    if (!sema::isUserDeclaredTypeSym(ts)) {
+        // A compiler-intrinsic symbol (SemaContext::builtinClassSym): a
+        // class, unless it is one of the scalar value records.
+        if (!(ts->isValueBuiltin && isBorrowFreeValueBuiltinName(ts->name)))
+            return true;
+        return anyArgumentHolds();
+    }
+    switch (ts->kind) {
+        case ast::TypeDeclKind::Enum:
+            return false;
+        case ast::TypeDeclKind::Record:
+        case ast::TypeDeclKind::Choice:
+            break;
+        default:
+            return true;  // a class or an interface: a reference (§9.7)
+    }
+    if (!path.insert(ft).second) return false;  // a cycle edge: nothing new
+    // This instantiation's substitution; a parameter it leaves unseeded (the
+    // type reached without its arguments, or an arity mismatch under error
+    // recovery) is read as a reference type.
+    static const sema::TypeRef unseeded;  // Kind::Error: holds a borrow
+    common::RecordSubstEnv myEnv;
+    common::seedRecordSubstEnv(*ts, *ft, env, myEnv);
+    for (const sema::Symbol* gp : ts->genericParams)
+        if (gp && myEnv.map.find(gp->name) == myEnv.map.end())
+            myEnv.map.emplace(gp->name,
+                              common::RecordSubstEnv::Entry{&unseeded, nullptr});
+    // Always non-null below, even when empty: it marks "a component of a
+    // record or choice", which the built-in-name reading above relies on.
+    const common::RecordSubstEnv* envp = &myEnv;
+    bool holds = false;
+    if (ts->kind == ast::TypeDeclKind::Record) {
+        sema::recordStorageMembers(
+            ts, ctx_, [&](const sema::RecordStorageMember& rsm) {
+                if (rsm.isOwned || !rsm.type ||
+                    scopedCaptureTypeHoldsBorrowImpl(rsm.type, path, envp,
+                                                     depth + 1)) {
+                    holds = true;
+                    return false;  // stop
+                }
+                return true;
+            });
+    } else {
+        // §35.1: "A choice declares at least one case" — none visible means
+        // a choice this compilation cannot see the cases of.
+        const std::vector<const sema::ChoiceCaseSymbol*> cases =
+            sema::choiceCasesOf(ts);
+        holds = cases.empty();
+        for (const sema::ChoiceCaseSymbol* ccs : cases) {
+            if (holds) break;
+            if (!ccs || !ccs->caseDecl) {
+                holds = true;
+                break;
+            }
+            for (const auto& pf : ccs->caseDecl->payload) {
+                const sema::TypeRef* pt =
+                    pf.type ? ctx_.resolvedType(*pf.type) : nullptr;
+                if (pf.modifier == "owned" || !pt ||
+                    scopedCaptureTypeHoldsBorrowImpl(pt, path, envp,
+                                                     depth + 1)) {
+                    holds = true;
+                    break;
+                }
+            }
+        }
+    }
+    path.erase(ft);  // PATH semantics (#2145's diamond)
+    return holds;
+}
+
+// The one entry point the four judgement sites read: the reading above, and
+// — so that this rule never admits what fix-forward 2 rejected — the two
+// §9.7 walks fix-forward 2 read (recordFieldIsBorrowCarrying over a field
+// type, recordInstantiationCarriesBorrow over a constructed record).
+bool MethodOwnership::scopedCaptureTypeHoldsBorrow(
+    const sema::TypeRef* t) const {
+    if (!t) return true;
+    {
+        std::unordered_set<const sema::TypeRef*> seen;
+        if (recordFieldIsBorrowCarrying(t, seen, nullptr)) return true;
+    }
+    if (recordInstantiationCarriesBorrow(t)) return true;
+    std::unordered_set<const sema::TypeRef*> path;
+    return scopedCaptureTypeHoldsBorrowImpl(t, path, nullptr, 0);
+}
 
 MethodOwnership::ScopedReceiverCapture
 MethodOwnership::scopedReceiverCaptureReading() const {
@@ -11091,14 +11321,15 @@ MethodOwnership::scopedReceiverCaptureReading() const {
     // #6767 residual, conservative) keeps the first reading: the copy
     // contributes what the type holds — nothing where it holds no borrow
     // (§9.4); a borrow-bearing or move-only choice holds borrows.
+    //
+    // fix-forward 3: "holds no borrow" is scopedCaptureTypeHoldsBorrow's
+    // fail-closed reading, here and below — a choice with an `Object` payload
+    // holds one (§9.7, §35.4), which the shared classifier misses.
     if (rt->kind != ast::TypeDeclKind::Record)
-        return receiverCarriesBorrowForSink(rt) ? R::Bearing : R::Free;
-    // A record, read under the head's substitution (§9.7's field kinds over
-    // every instance storage member, each bare-parameter component resolved
-    // to its type argument): a borrow held there is held at every
-    // instantiation the receiver denotes.
-    if (recordInstantiationCarriesBorrow(head)) return R::Bearing;
-    if (rt->genericParams.empty()) return R::Free;
+        return receiverCarriesBorrowForSink(rt) ||
+                       scopedCaptureTypeHoldsBorrow(head)
+                   ? R::Bearing
+                   : R::Free;
     // The parameters the receiver leaves OPEN, substituted by a reference
     // type: a member body's receiver leaves every parameter of its record
     // open; an extension head leaves open each argument that is a bare type
@@ -11110,29 +11341,48 @@ MethodOwnership::scopedReceiverCaptureReading() const {
     sema::TypeRef probeRef;
     probeRef.kind = sema::TypeRef::Kind::Named;
     probeRef.declaration = &probeClass;
+    // fix-forward 3: and by a VALUE type (`int`), the weakest substitution —
+    // a borrow the receiver value holds THERE is held at every instantiation
+    // the receiver denotes (a component the substitution does not reach:
+    // §9.7's `record Tag<T>(Src: Item, V: T)`, and `record R(a: Array<int>)`).
+    sema::TypeRef valueRef;
+    valueRef.kind = sema::TypeRef::Kind::Primitive;
+    valueRef.primitive = sema::PrimitiveType::Int;
     sema::TypeRef probeInst;
     probeInst.kind = sema::TypeRef::Kind::Named;
     probeInst.declaration = rt;
+    sema::TypeRef floorInst = probeInst;
     bool anyOpen = false;
     if (head->genericArgs.empty()) {
         probeInst.genericArgs.assign(rt->genericParams.size(), &probeRef);
+        floorInst.genericArgs.assign(rt->genericParams.size(), &valueRef);
         anyOpen = !rt->genericParams.empty();
     } else {
         for (sema::TypeRef* a : head->genericArgs) {
             if (isBareTypeParamRef(a)) {
                 probeInst.genericArgs.push_back(&probeRef);
+                floorInst.genericArgs.push_back(&valueRef);
                 anyOpen = true;
             } else if (mentionsOpenTypeName(a)) {
                 return R::Bearing;
             } else {
                 probeInst.genericArgs.push_back(a);
+                floorInst.genericArgs.push_back(a);
             }
         }
     }
+    // A record, read under the head's substitution (§9.7's field kinds over
+    // every instance storage member, each bare-parameter component resolved
+    // to its type argument): a borrow held there is held at every
+    // instantiation the receiver denotes.
+    if (recordInstantiationCarriesBorrow(head) ||
+        scopedCaptureTypeHoldsBorrow(&floorInst))
+        return R::Bearing;
+    if (rt->genericParams.empty()) return R::Free;
     // Every argument concrete (decided above), or no type-parameter-typed
     // component holds a borrow even at a reference substitution: no
     // instantiation holds one.
-    if (!anyOpen || !recordInstantiationCarriesBorrow(&probeInst))
+    if (!anyOpen || !scopedCaptureTypeHoldsBorrow(&probeInst))
         return R::Free;
     // Instantiation-dependent. Decided per instantiation only when every
     // instantiation that can reach this body is named in this compilation and
@@ -11809,7 +12059,7 @@ void MethodOwnership::checkGenericScopedAdmissionInstantiations(
             for (std::size_t k = 0; k < rec->genericParams.size(); ++k)
                 probeInst.genericArgs.push_back(k == i ? &probeRef : &intRef);
             if (rec->genericParams[i] &&
-                recordInstantiationCarriesBorrow(&probeInst))
+                scopedCaptureTypeHoldsBorrow(&probeInst))
                 flagged.emplace_back(rec->genericParams[i]->name);
         }
         scopedreq::publish(rec, flagged);
@@ -11891,17 +12141,19 @@ void MethodOwnership::checkGenericScopedAdmissionInstantiations(
                 inst.declaration = const_cast<sema::TypeSymbol*>(rec);
                 for (const sema::TypeRef* a : args)
                     inst.genericArgs.push_back(const_cast<sema::TypeRef*>(a));
+                // fix-forward 3: both judgements read
+                // scopedCaptureTypeHoldsBorrow — a built-in class argument
+                // (`Rec<Array<int>>`, `Rec<StringBuilder>`) and `Rec<Object>`
+                // hold a borrow (§9.7).
                 auto argCarries = [&](std::size_t i) {
-                    std::unordered_set<const sema::TypeRef*> seenArg;
-                    return recordFieldIsBorrowCarrying(args[i], seenArg,
-                                                       nullptr);
+                    return scopedCaptureTypeHoldsBorrow(args[i]);
                 };
                 if (imported) {
                     bool any = false;
                     for (std::size_t k : flaggedIdx)
                         if (k < args.size() && argCarries(k)) any = true;
                     if (!any) return;
-                } else if (!recordInstantiationCarriesBorrow(&inst)) {
+                } else if (!scopedCaptureTypeHoldsBorrow(&inst)) {
                     return;
                 }
                 if (!reported
