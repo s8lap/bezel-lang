@@ -9546,6 +9546,12 @@ static bool isSerializationFacadeMember(const MethodSymbol* ms,
            (ms->parent->name == "Json" || ms->parent->name == "Binary");
 }
 
+// per §14.1 / §14.5 "Target-typed completion" / §2.8.3 rule 2 — the ONE
+// house definition of "a bare type-parameter reference" (defined below, with
+// its two spellings: an AST-backed name, or the loader's `importedName`).
+// Forward-declared here because `typeCall` reads it (fix #10449).
+static bool bareTypeParamRef(const TypeRef* t);
+
 void ExprTC::typeCall(const ast::CallExpr& ce) {
     if (!ce.callee) return;
     // §22.16 (v0.250, #3038): `old(E)` — the callee is the contextual
@@ -12083,6 +12089,43 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 methodGenericConstraints.push_back(std::move(mgc));
             }
         }
+        // fix #10449 (§14.5 phase 1 / §22.6 / §14.2 case 2, v0.361): the
+        // type parameters whose INFERRED binding came ONLY from a §7.4-
+        // NARROWED argument. The value is `true` while EVERY argument that
+        // bound the parameter was a narrowed read, and `false` as soon as one
+        // of them was not.
+        //
+        // §22.6: "The argument's static type is its type at the call: a read
+        // of a binding §7.4 has narrowed non-null is of its non-nullable
+        // type" — so a narrowed read contributes a NON-NULLABLE type
+        // argument. The INFERENCE, though, binds the argument's DECLARED
+        // type (sema keeps a narrowed read's exprType at the declared `T?`,
+        // SemaContext::markNarrowedValueRead), so the substitution carries
+        // the nullability the narrowing removed. That gap is what the
+        // §14.2 bound check below must not read as a violation: a narrowed
+        // `d` at a `where T: IFoo` bound binds a `Dog`, which satisfies the
+        // bound, and must keep being admitted (#10107's controls).
+        //
+        // The parameter is recorded at the INFERENCE site, where both the
+        // formal and the argument are in hand; the check reads the record
+        // through the capture below.
+        std::unordered_map<std::string_view, bool> narrowedOnlyBinding;
+        // Record the source of one type parameter's binding: a §7.4-narrowed
+        // argument (`narrowed`) or an ordinary one. A parameter bound by BOTH
+        // a narrowed and an ordinary argument is not narrowed-only — the
+        // agreement the substitution records is the DECLARED type, and the
+        // ordinary argument's nullability is the binding's.
+        auto noteBindingSource = [&](std::string_view tpName,
+                                     const ast::Expr* argExpr) {
+            if (tpName.empty()) return;
+            const bool narrowed =
+                argExpr && isNarrowedNonNullRead(argExpr);
+            auto it = narrowedOnlyBinding.find(tpName);
+            if (it == narrowedOnlyBinding.end())
+                narrowedOnlyBinding.emplace(tpName, narrowed);
+            else if (!narrowed)
+                it->second = false;
+        };
         // §14.2 (#729 / #746 R41-C): enforce a generic METHOD's
         // `where T: …` constraints at the CALL SITE. #729 covered only
         // `type` (interface/class) bounds; the `class`/`value`/`notnull`
@@ -12726,7 +12769,40 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             // narrowed binding its NON-NULLABLE type, so
                             // `if n <> null then Q(n)` must keep admitting
                             // (review rev-m01 R2).
-                            if (!inferred && argRef && argRef->nullable) {
+                            //
+                            // fix #10449 (§14.2 case 2 / §14.5 phase 1 /
+                            // §22.6, v0.361): the rule covers an INFERRED
+                            // type argument too. The `#10107` gate above
+                            // (EXPLICIT type arguments only) was a PROXY for
+                            // the narrowing, not the rule itself: what §14.2
+                            // case 2 says is "a nullable type argument does
+                            // not satisfy an interface or class type bound",
+                            // and an INFERRED type argument is a type
+                            // argument like any other — §14.5 phase 1 binds
+                            // it to the argument's static type, so an
+                            // un-narrowed `d: Dog?` binds `Dog?`, which
+                            // satisfies NO type bound. Reading the rule for
+                            // explicit arguments only left the inferred half
+                            // unchecked: `H.Cmp(n)` with `n: int?` compiled
+                            // where `H.Cmp<int?>(n)` is refused, and the
+                            // callee — specialised at the non-nullable
+                            // `Dog` — dereferenced the null it was handed
+                            // (#8703's crash shape).
+                            //
+                            // The NARROWED read is the one exception, and it
+                            // is read from the §7.4 facts (§22.6): a read
+                            // §7.4 has narrowed non-null is of its
+                            // non-nullable type, so the type argument it
+                            // binds is NOT nullable and satisfies the bound
+                            // (`if n <> null then Q(n)` keeps admitting —
+                            // #10107's controls). `narrowedOnlyBinding` says
+                            // whether EVERY argument that bound the
+                            // parameter was such a read.
+                            const bool narrowedBinding =
+                                inferred &&
+                                narrowedOnlyBinding.count(gc.typeParam) &&
+                                narrowedOnlyBinding.at(gc.typeParam);
+                            if (argRef && argRef->nullable && !narrowedBinding) {
                                 report(boundSubstituted
                                            ? spellTypeRefWithArgs(boundSubst)
                                            : std::string(
@@ -13749,6 +13825,21 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // bind (phase 1's last bullet).
                         const bool nullBodyLambda =
                             lambdaBodyIsBareNull(cArg.value.get(), argTy);
+                        // fix #10449 (§22.6 / §14.2 case 2, v0.361): record
+                        // whether this argument's binding came from a §7.4-
+                        // NARROWED read — a narrowed read is of its
+                        // non-nullable type (§22.6), so the type argument it
+                        // binds satisfies a type bound, and the §14.2 check
+                        // must not read the substitution's carried
+                        // nullability as a violation.
+                        {
+                            const ast::Type* pt = md->params[pi].type.get();
+                            if (pt && pt->kind == ast::TypeKind::Named &&
+                                pt->name && pt->name->parts.size() == 1 &&
+                                paramNames.count(pt->name->parts[0]))
+                                noteBindingSource(pt->name->parts[0],
+                                                  cArg.value.get());
+                        }
                         unifyArgSubst(md->params[pi].type.get(), argTy,
                                       paramNames, argSubst, &inferConflicts,
                                       /*bindFunctionReturnSlot=*/!nullBodyLambda);
@@ -14650,6 +14741,20 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             argTy->primitive == PrimitiveType::Object &&
                             argTy->nullable)
                             continue;
+                        // fix #10449 (§22.6 / §14.2 case 2, v0.361): the
+                        // void arm's twin of the non-void arm's record — a
+                        // §7.4-NARROWED argument binds a non-nullable type
+                        // argument (§22.6), so the §14.2 bound check must not
+                        // read the substitution's carried nullability as a
+                        // violation.
+                        {
+                            const ast::Type* pt = md->params[pi].type.get();
+                            if (pt && pt->kind == ast::TypeKind::Named &&
+                                pt->name && pt->name->parts.size() == 1 &&
+                                paramNames.count(pt->name->parts[0]))
+                                noteBindingSource(pt->name->parts[0],
+                                                  cArg.value.get());
+                        }
                         unifyArgSubst(md->params[pi].type.get(), argTy,
                                       paramNames, argSubst, &inferConflicts);
                     }
@@ -14863,6 +14968,20 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 argTy->primitive == PrimitiveType::Object &&
                                 argTy->nullable)
                                 continue;
+                            // fix #10449 (§22.6 / §14.2 case 2, v0.361): the
+                            // IMPORTED channel's twin of the local arms'
+                            // record — a §7.4-NARROWED argument binds a
+                            // non-nullable type argument (§22.6), so the
+                            // §14.2 bound check must not read the
+                            // substitution's carried nullability as a
+                            // violation. An imported signature has no AST, so
+                            // the formal's bare-parameter shape is read
+                            // through `bareTypeParamRef` (the loader's
+                            // `importedName` spelling).
+                            if (bareTypeParamRef(pt) &&
+                                mParamNames.count(pt->headName()))
+                                noteBindingSource(pt->headName(),
+                                                  iArg.value.get());
                             // A disagreeing second binding (§14.5 *Agreement*)
                             // returns false. Abandon the whole substitution
                             // rather than install a half-solved type: the call
