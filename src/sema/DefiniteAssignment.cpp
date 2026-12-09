@@ -98,18 +98,42 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // record row (a field whose type is a record with a non-defaultable
 // component) stays deferred — it is not this fix's scope.
 //
-// fix #10182 (§7.10, §7.9, v0.361): `owner` is the declaration the field
-// belongs to. A field of BARE type `T` — one of `owner`'s own type parameters
-// — is §7.9-strict unless `owner`'s clauses on `T` establish defaultable
+// §7.9 (v0.361) / §17.11 (v0.361): the §7.9 must-initialize classification of
+// a STORAGE TYPE — the ONE place the field screen and the auto-property
+// screen below ask the question, so the two cannot drift.
+//
+// §22.7 (v0.361) is why the two are the SAME question: "Direct field
+// assignments and reads, and **auto-property** assignments and reads
+// (compiler-known storage, §23.1 — each is the backing field's assignment or
+// read, and the assignment counts toward the gate), are not observations —
+// they keep their existing definite-assignment rules (§28.8.1, constructors
+// paragraph)." An auto-property's backing storage IS a field, so §7.9's
+// must-initialize rule reaches it exactly as it reaches the field.
+//
+// `rt` is the resolved, NON-NULLABLE type of the storage; `owner` is the
+// declaration the storage belongs to — fix #10182 (§7.10, §7.9, v0.361): a
+// storage of BARE type `T`, one of `owner`'s own type parameters, is
+// §7.9-strict unless `owner`'s clauses on `T` establish defaultable
 // (`bareTypeParamFieldIsSevenNineStrict`, sema/GenericParams.hpp).
-bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
-                            const ast::TypeDecl& owner) {
-    for (auto m : f.modifiers)
-        if (m == "static") return false;
-    if (f.initializer) return false;  // assigned at body entry
-    if (!f.type) return false;
-    auto* rt = ctx.resolvedType(*f.type);
-    if (!rt || rt->nullable) return false;
+//
+// fix #10441 (§7.9, §15.1, §17.11, v0.361): of the three R-2 deferred rows
+// named above, the two INLINE-ARRAY rows are folded in here: "Inline-array
+// fields take this rule through their element type. An inline-array field is
+// defaultable exactly when its element type is (§17.11 — the owning forms
+// included)". The record row (a field whose type is a record with a
+// non-defaultable component) stays deferred — it is not this fix's scope.
+//
+// fix #10527 (§7.9, §15.1, §17.11, §22.7, v0.361): the AUTO-PROPERTY screen
+// reaches this function too, so the auto-property pair mirrors the field pair
+// instead of keeping its own copy of the type-kind switch. That copy had NO
+// inline-array arm at all, so an auto-property of an inline-array type
+// (`public property P: [3]Cell;`) was admitted with no initializer and no
+// assigning constructor, and the array's element slots had no default — the
+// first read of `b.P[0]` read an unset reference (issue #10527's measured
+// repro). The field twin `public v: [3]Cell;` was refused by #10441's fix
+// all along.
+static bool sevenNineStrictStorageType(const TypeRef* rt, SemaContext& ctx,
+                                        const ast::TypeDecl& owner) {
     switch (rt->kind) {
         case TypeRef::Kind::Primitive:
             return rt->primitive == PrimitiveType::String ||
@@ -140,7 +164,7 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
             // field/auto-prop of that type compiled with no initializer and
             // SIGSEGVed on first use (issue #4025's measured repro).
             if (!rt->declaration) return isBuiltinClassTypeRef(rt);
-            // fix #3072 / §7.9 / §17.11: a zero-less enum field has no
+            // fix #3072 / §7.9 / §17.11: a zero-less enum has no
             // well-defined default — `default(E)` is ill-formed for it
             // (and zero-fill leaves the slot holding an undeclared value, in
             // violation of §5.4's invariant). Treat it as §7.9-strict so the
@@ -154,21 +178,6 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
                     enumHasZeroConstant(*rt->declaration);
                 return hasZero && !*hasZero;
             }
-            // fix #4699 (§9.9, v0.307, proposal 0107): a constructor-only
-            // record has no well-defined zero value (§17.11's "Not
-            // defaultable" list names it directly) — so default
-            // initialization of `R`-typed storage (§7.9) leaves the slot
-            // holding a value with no constructor behind it, in violation
-            // of §9.9's provenance property. §7.9-strict: the constructor
-            // must assign it on every normal-exit path. The fields may all
-            // be defaultable value types (the cycle-23 s9_9_0006 case is
-            // exactly that — `record Port { readonly property Value: int; … }`),
-            // so this is NOT covered by the existing "fields non-defaultable"
-            // chain (which would otherwise subsume it).
-            if (rt->declaration->kind == ast::TypeDeclKind::Record &&
-                recordIsConstructorOnly(rt->declaration)) {
-                return true;
-            }
             return rt->declaration->kind == ast::TypeDeclKind::Class ||
                    rt->declaration->kind == ast::TypeDeclKind::Interface;
         case TypeRef::Kind::InlineArray:
@@ -177,7 +186,7 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
             // `[3]T` among them)". The array's ELEMENTS are the storage: an
             // element of bare type `T` is a non-nullable reference with no
             // default value, so §7.9's must-initialize rule reaches the
-            // field — the constructor must initialize it. A `[3]T?` element
+            // storage — the constructor must initialize it. A `[3]T?` element
             // array keeps the previous answer (the R-2 deferred row is not
             // this fix's scope).
             if (std::optional<bool> strict =
@@ -190,15 +199,15 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
             // SLOTS are the storage: an element of a NON-defaultable type
             // (a non-nullable class type is the common case) leaves the
             // slots with no default, and §7.9's must-initialize rule reaches
-            // the field — the constructor must assign it. A `[3]Cell?`
+            // the storage — the constructor must assign it. A `[3]Cell?`
             // element array (a nullable element — every nullable type is
             // defaultable, §17.11) and a `[3]int` element array (a
             // defaultable value type) keep the previous answer.
             //
             // The element's defaultability is read from the SHARED §17.11
             // authority — `sema::typeHasNoDefault`, the same one the LOCAL
-            // rule above reads for `var a: [3]Cell;` (§7.9, #4419) — so the
-            // field rule and the local rule agree by construction, and the
+            // rule reads for `var a: [3]Cell;` (§7.9, #4419) — so the
+            // storage rule and the local rule agree by construction, and the
             // recursion into a record element's own components (§17.11's
             // "a record any of whose declared fields is not defaultable")
             // comes from the one place that already decides it.
@@ -213,6 +222,40 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
         default:
             return false;  // Unit, Error → value/unknown
     }
+}
+
+// The §7.9-strict classification of a FIELD's storage. `owner` is the
+// declaration the field belongs to (fix #10182, §7.10, §7.9, v0.361) — the
+// rule sevenNineStrictStorageType above reads.
+bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
+                            const ast::TypeDecl& owner) {
+    for (auto m : f.modifiers)
+        if (m == "static") return false;
+    if (f.initializer) return false;  // assigned at body entry
+    if (!f.type) return false;
+    auto* rt = ctx.resolvedType(*f.type);
+    if (!rt || rt->nullable) return false;
+    // fix #4699 (§9.9, v0.307, proposal 0107): a constructor-only
+    // record has no well-defined zero value (§17.11's "Not
+    // defaultable" list names it directly) — so default
+    // initialization of `R`-typed storage (§7.9) leaves the slot
+    // holding a value with no constructor behind it, in violation
+    // of §9.9's provenance property. §7.9-strict: the constructor
+    // must assign it on every normal-exit path. The fields may all
+    // be defaultable value types (the cycle-23 s9_9_0006 case is
+    // exactly that — `record Port { readonly property Value: int; … }`),
+    // so this is NOT covered by the existing "fields non-defaultable"
+    // chain (which would otherwise subsume it).
+    //
+    // This ONE row stays in the field screen: the auto-property screen has
+    // never carried it (an auto-property of a constructor-only record type is
+    // its own separate gap, not this fix's scope).
+    if (rt->kind == TypeRef::Kind::Named && rt->declaration &&
+        rt->declaration->kind == ast::TypeDeclKind::Record &&
+        recordIsConstructorOnly(rt->declaration)) {
+        return true;
+    }
+    return sevenNineStrictStorageType(rt, ctx, owner);
 }
 
 // §22.7 (v0.184): a non-nullable-reference *auto-property* without an
@@ -237,6 +280,17 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
 // `isNonNullableReferenceAutoProp`) had already excluded on its own path.
 // Uses the shared `isAbstractPropertyShorthand` (sema/Symbol.hpp) rather than
 // a third copy of the modifier scan.
+//
+// fix #10527 (§7.9, §15.1, §17.11, §22.7, v0.361): the auto-property screen
+// now asks sevenNineStrictStorageType above the SAME question the field
+// screen asks. Before this fix it kept its own copy of the type-kind switch —
+// and that copy had NO inline-array arm at all (its `default:` arm answered
+// "value/unknown" for `TypeRef::Kind::InlineArray`), so an auto-property of
+// an inline-array type (`public property P: [3]Cell;`) was admitted with no
+// initializer and no assigning constructor, and the array's element slots had
+// no default. §22.7 makes an auto-property's backing storage a field, so
+// §7.9's must-initialize rule — and §7.10's bare-type-parameter row — reach
+// it exactly as they reach the field (issue #10527).
 bool isSevenNineStrictAutoProp(const ast::PropertyDecl& p, SemaContext& ctx,
                                 const ast::TypeDecl& owner) {
     if (p.bodyKind != ast::PropertyBodyKind::Auto) return false;
@@ -247,41 +301,7 @@ bool isSevenNineStrictAutoProp(const ast::PropertyDecl& p, SemaContext& ctx,
     if (!p.type) return false;
     auto* rt = ctx.resolvedType(*p.type);
     if (!rt || rt->nullable) return false;
-    switch (rt->kind) {
-        case TypeRef::Kind::Primitive:
-            return rt->primitive == PrimitiveType::String ||
-                   rt->primitive == PrimitiveType::Object;
-        case TypeRef::Kind::Function:
-            return true;
-        case TypeRef::Kind::Named:
-            // fix #10231 (§7.10, v0.361): an auto-property's backing storage
-            // IS a field (§22.7: "auto-property assignments and reads … each is
-            // the backing field's assignment or read"), so the owner's own bare
-            // type parameter reaches §7.9's must-initialize rule here too —
-            // decided before the builtin arm below, by the resolver's binding
-            // rather than the name (the same reason as isSevenNineStrictField).
-            if (!rt->declaration && rt->isResolvedTypeParam()) {
-                if (std::optional<bool> strict =
-                        bareTypeParamFieldIsSevenNineStrict(owner,
-                                                            rt->headName()))
-                    return *strict;
-                return false;
-            }
-            // fix #4025 / §7.9: see isSevenNineStrictField above — the same
-            // builtin-class carve-out applies to auto-properties.
-            if (!rt->declaration) return isBuiltinClassTypeRef(rt);
-            // fix #3072 / §7.9 / §17.11: zero-less enum auto-prop storage is
-            // §7.9-strict (same reasoning as isSevenNineStrictField).
-            if (rt->declaration->kind == ast::TypeDeclKind::Enum) {
-                std::optional<bool> hasZero =
-                    enumHasZeroConstant(*rt->declaration);
-                return hasZero && !*hasZero;
-            }
-            return rt->declaration->kind == ast::TypeDeclKind::Class ||
-                   rt->declaration->kind == ast::TypeDeclKind::Interface;
-        default:
-            return false;
-    }
+    return sevenNineStrictStorageType(rt, ctx, owner);
 }
 
 // fix #4699 (§9.9, v0.307, proposal 0107): does the type of this field /

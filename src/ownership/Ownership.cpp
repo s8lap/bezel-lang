@@ -23800,15 +23800,42 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // defaultable exactly when its element type is (§17.11 — the owning forms
 // included)". The record row (a field whose type is a record with a
 // non-defaultable component) stays deferred — it is not this fix's scope.
-bool isNonNullableReferenceField(const ast::FieldDecl& f,
-                                 sema::SemaContext& ctx,
-                                 const ast::TypeDecl& owner) {
-    for (auto m : f.modifiers) {
-        if (m == "static") return false;
-    }
-    if (!f.type) return false;
-    auto* rt = ctx.resolvedType(*f.type);
-    if (!rt || rt->nullable) return false;
+// §7.9 (v0.361) / §17.11 (v0.361): the §7.9 must-initialize classification of
+// a STORAGE TYPE — the ONE place the field screen and the auto-property
+// screen below ask the question, so the two cannot drift.
+//
+// §22.7 (v0.361) is why the two are the SAME question: "Direct field
+// assignments and reads, and **auto-property** assignments and reads
+// (compiler-known storage, §23.1 — each is the backing field's assignment or
+// read, and the assignment counts toward the gate), are not observations —
+// they keep their existing definite-assignment rules (§28.8.1, constructors
+// paragraph)." An auto-property's backing storage IS a field, so §7.9's
+// must-initialize rule reaches it exactly as it reaches the field.
+//
+// `rt` is the resolved, NON-NULLABLE type of the storage; `owner` is the
+// declaration the storage belongs to — fix #10182 (§7.10, §7.9, v0.361): a
+// storage of BARE type `T`, one of `owner`'s own type parameters, is
+// §7.9-strict unless `owner`'s clauses on `T` establish defaultable.
+//
+// fix #10441 (§7.9, §15.1, §17.11, v0.361): of the three R-2 deferred rows
+// named above, the two INLINE-ARRAY rows are folded in here: "Inline-array
+// fields take this rule through their element type. An inline-array field is
+// defaultable exactly when its element type is (§17.11 — the owning forms
+// included)". The record row (a field whose type is a record with a
+// non-defaultable component) stays deferred — it is not this fix's scope.
+//
+// fix #10527 (§7.9, §15.1, §17.11, §22.7, v0.361): the AUTO-PROPERTY screen
+// reaches this function too, so the auto-property pair mirrors the field pair
+// instead of keeping its own copy of the type-kind switch. That copy had NO
+// inline-array arm at all, so an auto-property of an inline-array type
+// (`public property P: [3]Cell;`) was admitted with no initializer and no
+// assigning constructor, and the array's element slots had no default — the
+// first read of `b.P[0]` read an unset reference (issue #10527's measured
+// repro). The field twin `public v: [3]Cell;` was refused by #10441's fix
+// all along.
+static bool nonNullableReferenceStorageType(const sema::TypeRef* rt,
+                                            sema::SemaContext& ctx,
+                                            const ast::TypeDecl& owner) {
     switch (rt->kind) {
         case sema::TypeRef::Kind::Primitive:
             return rt->primitive == sema::PrimitiveType::String ||
@@ -23857,7 +23884,7 @@ bool isNonNullableReferenceField(const ast::FieldDecl& f,
             // `[3]T` among them)". The array's ELEMENTS are the storage: an
             // element of bare type `T` is a non-nullable reference with no
             // default value, so §7.9's must-initialize rule reaches the
-            // field — the constructor must initialize it. A `[3]T?` element
+            // storage — the constructor must initialize it. A `[3]T?` element
             // array keeps the previous answer (the R-2 deferred row is not
             // this fix's scope).
             if (std::optional<bool> strict =
@@ -23869,7 +23896,7 @@ bool isNonNullableReferenceField(const ast::FieldDecl& f,
             // type is (§17.11 — the owning forms included)". An element of a
             // NON-defaultable type (a non-nullable class type is the common
             // case) leaves the slots with no default, so §7.9's
-            // must-initialize rule reaches the field; a `[3]Cell?` element
+            // must-initialize rule reaches the storage; a `[3]Cell?` element
             // array (a nullable element) and a `[3]int` element array (a
             // defaultable value type) keep the previous answer.
             //
@@ -23881,6 +23908,21 @@ bool isNonNullableReferenceField(const ast::FieldDecl& f,
         default:
             return false;  // Unit, Error → value/unknown
     }
+}
+
+// The §7.9-strict classification of a FIELD's storage (fix #10182, §7.10,
+// §7.9, v0.361: `owner` is the declaration the field belongs to) — the rule
+// nonNullableReferenceStorageType above reads.
+bool isNonNullableReferenceField(const ast::FieldDecl& f,
+                                 sema::SemaContext& ctx,
+                                 const ast::TypeDecl& owner) {
+    for (auto m : f.modifiers) {
+        if (m == "static") return false;
+    }
+    if (!f.type) return false;
+    auto* rt = ctx.resolvedType(*f.type);
+    if (!rt || rt->nullable) return false;
+    return nonNullableReferenceStorageType(rt, ctx, owner);
 }
 
 // fix #4012 / §7.9: the auto-property analogue of isNonNullableReferenceField
@@ -23925,6 +23967,17 @@ bool isNonNullableReferenceField(const ast::FieldDecl& f,
 // had NO such scan at all, a live false-reject, not a hypothetical drift
 // risk. Both now call the shared `isAbstractPropertyShorthand`
 // (sema/Symbol.hpp) instead of keeping separate copies in lock-step.
+//
+// fix #10527 (§7.9, §15.1, §17.11, §22.7, v0.361): the auto-property screen
+// now asks nonNullableReferenceStorageType above the SAME question the field
+// screen asks. Before this fix it kept its own copy of the type-kind switch —
+// and that copy had NO inline-array arm at all (its `default:` arm answered
+// "value/unknown" for `TypeRef::Kind::InlineArray`), so an auto-property of
+// an inline-array type (`public property P: [3]Cell;`) was admitted with no
+// initializer and no assigning constructor, and the array's element slots had
+// no default. §22.7 makes an auto-property's backing storage a field, so
+// §7.9's must-initialize rule — and §7.10's bare-type-parameter row — reach
+// it exactly as they reach the field (issue #10527).
 bool isNonNullableReferenceAutoProp(const ast::PropertyDecl& p,
                                      sema::SemaContext& ctx,
                                      const ast::TypeDecl& owner) {
@@ -23937,38 +23990,7 @@ bool isNonNullableReferenceAutoProp(const ast::PropertyDecl& p,
     if (!p.type) return false;
     auto* rt = ctx.resolvedType(*p.type);
     if (!rt || rt->nullable) return false;
-    switch (rt->kind) {
-        case sema::TypeRef::Kind::Primitive:
-            return rt->primitive == sema::PrimitiveType::String ||
-                   rt->primitive == sema::PrimitiveType::Object;
-        case sema::TypeRef::Kind::Function:
-            return true;
-        case sema::TypeRef::Kind::Named:
-            // fix #10231 (§7.10, v0.361): an auto-property's backing storage
-            // IS a field (§22.7), so the owner's own bare type parameter
-            // reaches §7.9's must-initialize rule here too — decided before
-            // the builtin arm below, by the resolver's binding rather than the
-            // name (the same reason as isNonNullableReferenceField above).
-            if (!rt->declaration && rt->isResolvedTypeParam()) {
-                if (std::optional<bool> strict =
-                        sema::bareTypeParamFieldIsSevenNineStrict(
-                            owner, rt->headName()))
-                    return *strict;
-                return false;
-            }
-            // fix #4025 / §7.9: see isNonNullableReferenceField above — the
-            // same builtin-class carve-out applies to auto-properties.
-            if (!rt->declaration) return isBuiltinClassTypeRef(rt);
-            if (rt->declaration->kind == ast::TypeDeclKind::Enum) {
-                std::optional<bool> hasZero =
-                    enumHasZeroConstant(*rt->declaration);
-                return hasZero && !*hasZero;
-            }
-            return rt->declaration->kind == ast::TypeDeclKind::Class ||
-                   rt->declaration->kind == ast::TypeDeclKind::Interface;
-        default:
-            return false;  // Unit, InlineArray, Error → value/unknown
-    }
+    return nonNullableReferenceStorageType(rt, ctx, owner);
 }
 
 void checkOwnedFieldDA(const ast::TypeDecl& td, sema::SemaContext& ctx) {
