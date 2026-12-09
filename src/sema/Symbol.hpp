@@ -873,6 +873,14 @@ struct GenericParamConstraint {
     // most one is non-null.
     const ast::Type* astBound = nullptr;
     TypeRef* importedBound = nullptr;
+    // fix #8678 (§14.2, v0.361): for a constraint MATERIALIZED from an
+    // overridden declaration (`materializeConstraintUpChain`), the class whose
+    // type-parameter scope the bound is written in: the class of the level
+    // that WRITES the clause. The copy is verbatim, so a name inside the bound
+    // means that class's parameter, whichever name the overriding class (or a
+    // class between them) gives the same position. Null for a clause written on
+    // the symbol's own declaration (already in the owner's scope).
+    const TypeSymbol* scopeClass = nullptr;
 };
 
 // A.3 GenericParam (`Variance? Identifier`). Lives in the parent type or

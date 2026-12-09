@@ -22356,7 +22356,52 @@ std::vector<ExprTC::InheritedConstraintSet> ExprTC::inheritedConstraintSets(
             // constraint set — the AST arm here, the imported side table
             // (`importedGenericConstraints`) in the `else` arm below.
             auto* inhDecl = dynamic_cast<const ast::MethodDecl*>(inh->decl);
-            if (inhDecl) {
+            // fix #8678 (§14.2, v0.361): an IMPORTED member's `decl` is NOT
+            // the declaration's own AST — it is a RECONSTRUCTION artifact the
+            // loader built (a method stub, or the re-parsed body), and it
+            // carries NO `where` clause: the loader's stub header renders the
+            // method's type parameters but not its constraints, and the
+            // constraint set rides the WIRE in the module side table
+            // (`ModuleLoader`, #2391) instead.
+            //
+            // Reading the AST arm for such a member therefore said "this level
+            // OMITS the clause" — the §14.2 recommended spelling — and the
+            // climb went on to look for a SAME-MODULE ancestor to inherit from.
+            // An imported member has no such ancestor (the resolver records no
+            // override witness for an imported member, so `directInherited`
+            // finds nothing), the climb ended in an EMPTY set, and the
+            // inherited constraint was silently dropped: the importing
+            // module's own override of the imported intermediate override was
+            // admitted, and so was a call whose type argument violates the
+            // constraint the base declared.
+            //
+            // MEASURED (the issue's two-module repro): a library declaring
+            //     public class G<X>
+            //       public virtual method Y<S>(a: S): int where S: IBox<X> => 1;
+            //     end G;
+            //     public class G2<W>: G<W>
+            //       public override method Y<S>(a: S): int => 2;   // omits it
+            //     end G2;
+            // and an importer declaring `class D: G2<Num>` with an override
+            // that omits its own clause, then calling `d.Y(new Q())` with a
+            // `Q` that does not implement `IBox<Num>`: the call COMPILED and
+            // printed 5, while the identical declarations in ONE module were
+            // rejected with "type argument `Q` does not satisfy the constraint
+            // `where S: IBox` (§14.2)". §14.2: "An `override` ... inherits the
+            // overridden ... declaration's constraints. Omitting the `where`
+            // clauses is the recommended spelling and means exactly the
+            // inherited set" — the imported intermediate override's set is
+            // carried by the side table, so that is what the importer must
+            // read.
+            //
+            // The side table is the WHOLE set for an imported member (the
+            // exporter writes the written clause and the inherited set into
+            // the same `MetaGenericParam`), so it is read here whatever the
+            // reconstruction left on `decl`. A member that is NOT imported
+            // keeps the AST arm: its `decl` IS the declaration's own AST, and
+            // an absent clause there means the §14.2 omission.
+            const bool inhImported = ctx_.isImported(inh);
+            if (inhDecl && !inhImported) {
                 if (gi >= inhDecl->genericParams.size()) continue;
                 for (const auto& gp : inhDecl->genericParams)
                     inhParamNames.push_back(gp.name);
@@ -22374,10 +22419,11 @@ std::vector<ExprTC::InheritedConstraintSet> ExprTC::inheritedConstraintSets(
                     continue;
                 }
             } else {
-                // An IMPORTED base/interface member carries no AST; its
-                // constraint set comes from the module side table
-                // (ModuleLoader, #2391). An absent side table is the climb
-                // boundary — nothing is known, so nothing is inherited.
+                // An IMPORTED base/interface member carries no AST of its own
+                // (or only a reconstruction, above); its constraint set comes
+                // from the module side table (ModuleLoader, #2391). An absent
+                // side table is the climb boundary — nothing is known, so
+                // nothing is inherited.
                 const auto* imp = ctx_.importedGenericConstraints(inh);
                 if (!imp || gi >= imp->size()) continue;
                 set.imported = &(*imp)[gi];

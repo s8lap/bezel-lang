@@ -19,6 +19,7 @@
 #include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2: the §28.14 receiver-capture requirement
 #include "sema/SemaContext.hpp"
+#include "sema/SubstArgs.hpp"  // fix #8678: sema::substituteGenericArgs, the one substitution authority
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
 #include "support/Diagnostic.hpp"
@@ -1178,8 +1179,85 @@ void fillParamDefaults(std::vector<MetaParam>& out,
 
 // --- §14 generic parameters -------------------------------------------------
 
-// Convert a method/type's generic parameters. Variance comes from the symbol;
+// fix #8678 (§14.2, v0.361): re-express a bound that was copied VERBATIM from
+// an overridden declaration in the OWNING class's type-parameter scope.
+//
+// An override that omits its `where` clause inherits the set of the nearest
+// ancestor level that WRITES one (§14.2: "Omitting the `where` clauses is the
+// recommended spelling and means exactly the inherited set"), and
+// `materializeConstraintUpChain` (#5039 / #5075 / #5091) copies that clause
+// onto the override's own `GenericParamSymbol::constraints` verbatim, in the
+// scope of the WRITING class (`GenericParamConstraint::scopeClass`). A name in
+// the bound is that class's type parameter, whatever name another level of
+// the chain gives the same position: `class G<K>` over `class G2<K, V>: G<V>`
+// over `class G3: G2<Num, Str2>` reads `where S: IBox<K>` written in `G` as
+// `IBox<Str2>` in `G3`'s scope, not `IBox<Num>`.
+//
+// The substitution is therefore composed LEVEL BY LEVEL up the owner's base
+// chain: each base clause maps the WRITING level's parameters positionally to
+// that clause's arguments, and an argument is itself written in the level
+// below it, so it is re-expressed through the map composed so far before the
+// next level is entered. No level's map is ever looked up by a name that
+// belongs to another level (the flat name-keyed map this replaces kept the
+// NEAREST binding of a reused name, and rewrote the bound with the wrong
+// level's). Breadth-first over every base clause (class and interfaces), so
+// the first path reaching `scope` wins; it stops at 64 levels.
+//
+// Returns false when `scope` is not an ancestor of `owner` (nothing is known,
+// so the bound is exported as written, the pre-fix behaviour).
+bool ownerScopeSubstFor(const sema::TypeSymbol* owner,
+                        const sema::TypeSymbol* scope, sema::SemaContext& ctx,
+                        std::unordered_map<std::string_view, sema::TypeRef*>& out) {
+    if (!owner || !scope || owner == scope) return false;
+    struct Level {
+        const sema::TypeSymbol* cls;
+        // `cls`'s own type parameters, in the OWNER's scope. Empty for the
+        // owner itself (identity).
+        std::unordered_map<std::string_view, sema::TypeRef*> map;
+    };
+    std::vector<Level> queue{{owner, {}}};
+    for (std::size_t i = 0; i < queue.size() && i < 64; ++i) {
+        const sema::TypeSymbol* cls = queue[i].cls;
+        const std::unordered_map<std::string_view, sema::TypeRef*> curMap =
+            queue[i].map;
+        for (std::size_t b = 0; b < cls->baseTypes.size(); ++b) {
+            const sema::TypeSymbol* base = cls->baseTypes[b];
+            if (!base) continue;
+            const sema::TypeRef* bref =
+                b < cls->baseTypeRefs.size() ? cls->baseTypeRefs[b] : nullptr;
+            if (!bref) continue;
+            std::unordered_map<std::string_view, sema::TypeRef*> next;
+            for (std::size_t k = 0; k < base->genericParams.size() &&
+                                     k < bref->genericArgs.size(); ++k) {
+                auto* gp = dynamic_cast<const sema::GenericParamSymbol*>(
+                    base->genericParams[k]);
+                sema::TypeRef* arg = bref->genericArgs[k];
+                if (!gp || !arg) continue;
+                // The base clause's argument is written in `cls`'s scope;
+                // `curMap` maps `cls`'s parameters into the owner's.
+                if (!curMap.empty())
+                    arg = sema::substituteGenericArgs(
+                        arg, sema::SubstArgs{ctx, curMap});
+                next[gp->name] = arg;
+            }
+            if (base == scope) {
+                out = std::move(next);
+                return true;
+            }
+            queue.push_back({base, std::move(next)});
+        }
+    }
+    return false;
+}
+
+// Convert a method's/type's generic parameters. Variance comes from the symbol;
 // constraints (§14.2) come from the declaring AST node's GenericConstraints.
+//
+// `owner` — the class that OWNS the declaration (the scope the exported
+// constraint set must be read in). It is null for a TYPE's own parameters
+// (a class's `where` clause is written in the class's own scope) and set for
+// a MEMBER's (an inherited constraint set is copied from the base's scope and
+// must be re-expressed in the owner's — fix #8678).
 //
 // fix #7094 (§17.11 / §2.8.2 clause 2, v0.343): `requiresDefault`
 // is the OWNING generic's set of type parameters whose substitution must have
@@ -1194,7 +1272,8 @@ std::vector<MetaGenericParam> convertGenericParams(
     const std::vector<ast::GenericConstraint>& constraints,
     sema::SemaContext& ctx,
     const std::vector<std::string>* requiresDefault = nullptr,
-    const std::vector<std::string>* requiresBorrowFree = nullptr) {
+    const std::vector<std::string>* requiresBorrowFree = nullptr,
+    const sema::TypeSymbol* owner = nullptr) {
     std::vector<MetaGenericParam> out;
     out.reserve(gps.size());
     for (sema::Symbol* s : gps) {
@@ -1246,14 +1325,30 @@ std::vector<MetaGenericParam> convertGenericParams(
             for (const auto& c : gp->constraints) {
                 if (c.kind == "type") {
                     // c.astBound is set for a same-module override.
-                    if (c.astBound) {
-                        mg.constraintTypes.push_back(
-                            convertAstType(c.astBound, ctx));
-                    }
                     // c.importedBound is set for a cross-module override.
-                    else if (c.importedBound) {
-                        mg.constraintTypes.push_back(
-                            convertType(c.importedBound));
+                    //
+                    // fix #8678 (§14.2, v0.361): the materialized set is
+                    // copied VERBATIM from the scope of the class that WRITES
+                    // the clause (`c.scopeClass`), so before it crosses the
+                    // artifact boundary the bound is re-expressed in the
+                    // OWNING class's scope, one base clause at a time
+                    // (`ownerScopeSubstFor`). Otherwise the exported bound
+                    // names a parameter of another class, and the importer
+                    // either cannot resolve it (a violating type argument is
+                    // admitted) or binds it to a same-named parameter of a
+                    // different level (a legal argument is rejected).
+                    sema::TypeRef* bound = nullptr;
+                    if (c.astBound) bound = ctx.resolvedType(*c.astBound);
+                    else if (c.importedBound) bound = c.importedBound;
+                    if (bound) {
+                        std::unordered_map<std::string_view, sema::TypeRef*>
+                            toOwner;
+                        if (ownerScopeSubstFor(owner, c.scopeClass, ctx,
+                                               toOwner) &&
+                            !toOwner.empty())
+                            bound = sema::substituteGenericArgs(
+                                bound, sema::SubstArgs{ctx, toOwner});
+                        mg.constraintTypes.push_back(convertType(bound));
                     }
                 } else {
                     mg.specialConstraints.emplace_back(c.kind);
@@ -1557,7 +1652,13 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
                 // chain uses alike. The owner key is the method's
                 // `ast::MethodDecl`, the key the exporting module's
                 // typecheck records both against.
-                ctx.unconstrainedDefaultParamsOfOwner(md));
+                ctx.unconstrainedDefaultParamsOfOwner(md),
+                /*requiresBorrowFree=*/nullptr,
+                // fix #8678 (§14.2, v0.361): the OWNING class — the scope an
+                // INHERITED constraint set must be re-expressed in before it
+                // is exported (the class-level substitution of the ancestors'
+                // parameters).
+                meth->parent);
             out.params = convertParams(meth->params, ctx);
             fillParamDefaults(out.params, md->params, &ctx);
             std::vector<sema::Symbol*> contractGenerics;
