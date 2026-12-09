@@ -28878,6 +28878,56 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                                                callLoc, /*virtualCall=*/false))
             return llvm::PoisonValue::get(callee->getReturnType());
     }
+    // fix #10498 (§14.1 / §2.8.2 *No restrictions beyond visibility* / §2.8.3,
+    // v0.361): the #1943 argument-width gate, for a method of an imported
+    // generic CLASS. The gate above is scoped to a generic METHOD (`!ms->
+    // genericParams.empty()`); a generic class's own method reaches this point
+    // with the defining module's i32-placeholder template as its only callee
+    // exactly when its body was not reconstructed importer-side (the body
+    // names a sibling type, another module's type, or a constraint type the
+    // fresh re-parse context cannot bind — #783's soundness gate, which
+    // `ModuleLoader.cpp` documents as "a clean reject, never a wrong value").
+    // The sema gate (return type) and #2821's layout gate (instance storage)
+    // cannot see an argument: `G<T>` with no field and `Gen(v: T): int` is
+    // both layout-equal and return-clean, so `new G<string>().Gen("q")` called
+    // the template `bz$Mid.G.1$Gen(ptr, i32)` with a `ptr`, and LLVM's
+    // verifier aborted with an unlocated "Call parameter type does not match
+    // function signature". §2.8.2: an implementation unable to carry a body
+    // shape must reject the import "with a diagnostic naming the shape" and
+    // "must not alter the instantiation's semantics". Report that, located at
+    // the offending argument. Only a call the verifier would reject reaches
+    // the report, so no accepted program changes.
+    if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Class &&
+        !ms->parent->genericParams.empty() && ctx_.isImported(ms->parent) &&
+        ms->genericParams.empty()) {
+        auto* cftc = callee->getFunctionType();
+        for (std::size_t ai = 0;
+             ai < args.size() && ai < cftc->getNumParams(); ++ai) {
+            if (args[ai]->getType() == cftc->getParamType(ai)) continue;
+            SourceLocation loc = callLoc;
+            const std::size_t thisOff = isStaticMethod(ms) ? 0u : 1u;
+            if (ai >= thisOff && argExprs && ai - thisOff < argExprs->size() &&
+                (*argExprs)[ai - thisOff])
+                loc = (*argExprs)[ai - thisOff]->span.begin;
+            ctx_.diagnostics().report(
+                Severity::Error, loc,
+                "calling `" + std::string(ms->name) + "` on the imported "
+                "generic class `" + std::string(ms->parent->name) +
+                "` with a type argument whose representation is not the "
+                "compiled `int` (i32) placeholder is not yet monomorphized "
+                "across the module boundary (\xC2\xA7""14.1 / \xC2\xA7""2.8.2 / "
+                "\xC2\xA7""2.8.3 / #783, #10498): this method's body could "
+                "not be reconstructed importer-side (it reaches a sibling "
+                "type, another module's type, or a constraint type), so the "
+                "only available callee is the defining module's placeholder-"
+                "compiled function, and the argument would cross the boundary "
+                "at the wrong width. Use an `int` instantiation, or keep this "
+                "method's body to this class's own members, until importer-"
+                "side method monomorphization lands");
+            if (callee->getReturnType()->isVoidTy()) return nullptr;
+            return llvm::PoisonValue::get(callee->getReturnType());
+        }
+    }
     // fix #5009 fix-forward 5 (§14.1 / §2.8.3 rule 4, v0.307): the direct-call
     // sibling of the slot-call gate in the virtual arm above. The width gate
     // just above cannot see a `T` that crosses inside a pointer (`RBox<T>`)
