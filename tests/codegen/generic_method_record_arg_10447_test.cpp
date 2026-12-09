@@ -188,11 +188,12 @@ BEZEL_TEST(codegen_generic_method_record_arg_10447,
         "      var r := new Rec(i, $\"r{i}\");\n"
         "      total := total + Take<Rec>(r, h) + h.kept.T.Length;\n"
         "    end for;\n"
+        "    total := total + h.kept.T.Length;\n"
         "    Console.WriteLine(total);\n"
         "  end Main;\n"
         "end Prog;\n",
         // 201 iterations, each adding the callee's 1 and the length of the
         // stored record's string field ("r0" .. "r200": 2 for 0-9, 3 for
         // 10-99, 4 for 100-200) — 201 + 694.
-        "895\n");
+        "899\n");
 }
