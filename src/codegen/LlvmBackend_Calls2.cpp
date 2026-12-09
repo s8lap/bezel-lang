@@ -29926,6 +29926,12 @@ void Emitter::collectIfaceInstantiations(
 // arguments ARE the instantiation). The bound's arguments are read in the
 // ENCLOSING declaration's scope, where they are written.
 //
+// fix #10458 (§14.1 / §14.2, v0.361): the same reading discipline answers the
+// ERASED instantiation too: the interface's parameters bind to the bound's
+// arguments — the enclosing method's own parameters must not capture them —
+// so an alpha-renaming of the enclosing method's type parameters cannot
+// change the bound call's result type.
+//
 // Installs nothing when neither the receiver's unique instantiation nor the
 // bound's is a usable instantiation — the call then lowers exactly as before.
 bool Emitter::bindBoundReceiverIfaceInst10079(
@@ -29960,12 +29966,12 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
     // IFoo's members on T's surface, and the bound's arguments ARE the
     // instantiation).
     //
-    // The bound's arguments are written in the ENCLOSING declaration's scope,
-    // so they are read THERE and returned as written — the enclosing method's
-    // own parameters (which may be spelled like the INTERFACE's parameters)
-    // must not capture them. The receiver's own instantiation is spelled in the
-    // CALLER's scope, so its arguments cannot be read the same way; where the
-    // two disagree the BOUND wins.
+    // fix #10458 (§14.1 / §14.2, v0.361): the bound's arguments are written in
+    // the ENCLOSING declaration's scope, so they are read THERE and returned
+    // as written — the enclosing method's own parameters (which may be spelled
+    // like the INTERFACE's parameters) must not capture them. The receiver's
+    // own instantiation is spelled in the CALLER's scope, so its arguments
+    // cannot be read the same way; where the two disagree the BOUND wins.
     const std::vector<const sema::TypeRef*> boundRaw =
         boundIfaceInstArgs10457(recvDeclared, iface);
     std::vector<const sema::TypeRef*> boundArgs;
@@ -29987,6 +29993,16 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
         // The receiver's own unique instantiation (the #10079 shape).
         args = got[0];
         for (const sema::TypeRef* a : got[0])
+            argTys.push_back(lowerTypeRef(a));
+    } else if (haveBound) {
+        // fix #10458: the ERASED instantiation. The bound's arguments are the
+        // enclosing scope's own spelling, so the interface's parameters bind to
+        // THEM — the enclosing method's same-named parameters (a receiver
+        // parameter spelled `T` under an interface whose parameter is also
+        // spelled `T`) must not capture the interface's `T`, or the call's
+        // result type is the enclosing method's and the IR does not verify.
+        args = boundArgs;
+        for (const sema::TypeRef* a : boundRaw)
             argTys.push_back(lowerTypeRef(a));
     } else {
         return false;

@@ -34120,7 +34120,7 @@ private:
         const sema::TypeSymbol* iface,
         std::vector<std::vector<const sema::TypeRef*>>& out, bool& unknown,
         int depth = 0);
-    // fix #10079 / #10457 (§14.2 / §11.1 / §11.2, v0.361): a member
+    // fix #10079 / #10457 / #10458 (§14.2 / §11.1 / §11.2, v0.361): a member
     // of a GENERIC INTERFACE called on a bare type-parameter receiver
     // (`e.Get(x)`, `where E: IGet<string>`) whose active substitution is
     // `recvSubst` (`E := R`); `recvDeclared` is the receiver's DECLARED type
@@ -34135,7 +34135,9 @@ private:
     // (the #10079 shape); otherwise it is the one the receiver's type
     // parameter's BOUND names — fix #10457: a class may list the interface at
     // SEVERAL instantiations, each with its own witness overload, and only the
-    // bound selects one of them.
+    // bound selects one of them; fix #10458: the bound's arguments are the
+    // ENCLOSING scope's own spelling, so the interface's parameters bind to
+    // them and NOT to the enclosing method's same-named parameters.
     //
     // Returns false when no instantiation can be resolved. The caller saves
     // and restores the substitution maps around the call.
