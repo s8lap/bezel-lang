@@ -16314,11 +16314,26 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             // the parameter's own clause names `IFormattable` (or an interface
             // extending it). `Equals`/`GetHashCode`/`GetType`/`Dispose` keep
             // the §8.1 universal arity exactly as before.
+            // fix #10033 (§7.5 rule 2 / §14.2 rule 6 / stdlib §2.18, v0.361):
+            // the `?.` spelling of the same call has a NULLABLE receiver (`T?`),
+            // and §7.5 rule 2 requires `x?.M` to resolve `M` as `x.M` does — so
+            // this arm reads the receiver the SAME way for both spellings: a
+            // bare in-scope type parameter whose `where` clause establishes
+            // the `IFormattable` conformance, nullable or not. The `?.`
+            // receiver's type parameter is read off the NULLABLE ref
+            // (`headName()` still answers `T`), and the `?.` CALL types itself
+            // through the `?.`-call twin, which lowers the receiver to its
+            // NON-nullable form before re-typechecking the dotted shape — so
+            // the resolution lands on the same `IFormattable.ToString(format)`
+            // the `.` spelling finds. (The CODEGEN half of the same
+            // obligation — the `?.` call must PERFORM the access the `.`
+            // spelling performs — is `lowerNullCondBuiltinCall` /
+            // `lowerNullCondCall` in src/codegen/LlvmBackend_Calls2.cpp.)
             bool constraintFormattableToString = false;
             if (umName == "ToString" && ce.args.size() == 1 && umTarget) {
                 const TypeRef* rty8247 = ctx_.exprType(*umTarget);
                 if (rty8247 && rty8247->kind == TypeRef::Kind::Named &&
-                    !rty8247->declaration && !rty8247->nullable &&
+                    !rty8247->declaration &&
                     rty8247->astNode && rty8247->astNode->name &&
                     rty8247->astNode->name->parts.size() == 1 &&
                     isInScopeTypeParam(rty8247->headName()) &&

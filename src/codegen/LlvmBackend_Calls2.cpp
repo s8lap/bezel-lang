@@ -31871,6 +31871,47 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
     const sema::TypeRef* callTy = ctx_.exprType(call);
     const sema::TypeRef* rcvTy = ctx_.exprType(*nm.target);
     if (!rcvTy) return nullptr;
+    // fix #10033 (§7.5 rule 2 / §14.1 / stdlib §2.18, v0.361): the RECEIVER'S
+    // CONCRETE TYPE under the active monomorphization.
+    //
+    // §14.1: a generic body is monomorphized per instantiation, and the type
+    // parameter `T` STANDS FOR the concrete type the instantiation binds it
+    // to. This function read the SEMANTIC type (`T?` — a bare type parameter),
+    // which is not a known VALUE type, so `isNullableValueTy` below was
+    // false for EVERY `?.` call on a `T?` receiver — and the consequences
+    // were three defects at once:
+    //
+    //   (a) NO NULL CHECK: the `?.` never short-circuited, so a NULL receiver
+    //       still performed the call (§7.5: "if `x` is null the access does
+    //       not occur");
+    //   (b) THE CARRIER, NOT THE PAYLOAD: the `.` twin (below) received the
+    //       `{ i8, T }` carrier while its static type said `double` / `int`,
+    //       so the dispatch formatted the carrier's bytes — MEASURED (issue
+    //       #10033, on the base): `Q<double>(1.5)` with `e?.ToString("F2")`
+    //       raised `System.FormatException` (exit 70) where the `.` spelling
+    //       prints "1.50", and `Q<int>(7)` with `e?.ToString("D3")` ABORTED
+    //       the compiler ("SExt only operates on integer / %3 = sext { i8,
+    //       i32 } %2 to i64" → "IR verification failed (malformed IR
+    //       emitted)");
+    //   (c) THE MISSING CONCRETE TYPE: the twin's own dispatch resolves the
+    //       receiver's STATIC type through this same substitution (the `#730`
+    //       block in LlvmBackend_Exprs.cpp), so the two disagreed about what
+    //       the receiver IS.
+    //
+    // ONE resolution must drive the receiver's VALUE, its TYPE and its NULL
+    // CHECK. The twin's receiver TYPE stays the SEMANTIC non-nullable type
+    // (`T`), so the twin dispatches EXACTLY as the `.` spelling does — the
+    // `#730` substitution and the §8.1 gate included (§7.5 rule 2: "`x?.M`
+    // resolves `M` as `x.M` does").
+    sema::TypeRef* substRcvTy = nullptr;
+    if (rcvTy->nullable && isBareTypeParamRef(rcvTy)) {
+        const sema::TypeRef* concrete = resolveTypeParamRef(rcvTy);
+        if (concrete && concrete != rcvTy) {
+            substRcvTy = ctx_.makeTypeRef(*concrete);
+            substRcvTy->nullable = true;
+        }
+    }
+    const sema::TypeRef* valueRcvTy = substRcvTy ? substRcvTy : rcvTy;
     // fix #8501 (§7.5, v0.357): a UNIT-returning built-in procedure reached
     // through `?.` -- `arr?.Add(5)`, `arr?.Sort()`, `arr?.Clear()`,
     // `d?.Add(k, v)`, `s?.Add(x)`, `q?.Enqueue(x)`, `k?.Push(x)`.
@@ -31914,15 +31955,55 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
     // receiver is the tagged {i8 hasValue; T} struct: the null edge tests
     // hasValue, and the `.` twin gets the unwrapped payload through the same
     // placeholder, typed as the NON-nullable receiver.
-    const bool nullableValueRcv = isNullableValueTy(rcvTy);
+    const bool nullableValueRcv = isNullableValueTy(valueRcvTy);
     if (nullableValueRcv) {
-        const std::string_view rh = builtinTypeName(rcvTy);
+        const std::string_view rh = builtinTypeName(valueRcvTy);
+        // fix #10033 (stdlib §2.18 / §7.5 rule 2 / §14.2, v0.361): the
+        // `IFormattable.ToString(format)` shape over a nullable VALUE receiver.
+        //
+        // stdlib §2.18 gives `IFormattable` the member `ToString(format:
+        // string): string`, and §7.5 rule 2 requires `x?.M` to resolve `M` as
+        // `x.M` does — so the `?.` spelling of that member over a nullable
+        // value receiver must PERFORM the same access the `.` spelling does.
+        // The `.` spelling's own dispatch is the numeric format arm
+        // (LlvmBackend_Exprs.cpp), which the `.` twin below runs verbatim.
+        //
+        // The guard above refuses a nullable VALUE receiver because
+        // `lowerNullCondValueSemCall` covers the VALUE-SEMANTICS members
+        // (`ToString()` / `GetHashCode()` / `Equals(..)`) and this helper is
+        // not where they belong. The FORMAT-CARRYING `ToString(format)` is
+        // NOT one of them (it takes an argument, so the value-semantics
+        // helper's own gate never matches it) — it belongs to the `.` twin
+        // mechanism, which is what this helper is.
+        //
+        // NARROW BY CONSTRUCTION (fix #10033, §7.5 rule 2). The arm is
+        // admitted ONLY for the receiver this issue is about: a type
+        // parameter whose CONCRETE type came from the active
+        // monomorphization (`substRcvTy` is set — see above). A CONCRETE
+        // nullable value receiver (`var d: double? := 1.5; d?.ToString("F2")`)
+        // keeps the base's behaviour, which is to refuse this helper and let
+        // the call degrade (issue #7332's shape). MEASURED on this tree: the
+        // widened arm MINTS the formatted string and then LEAKS it —
+        // "Direct leak of 32 byte(s) in 1 object(s) allocated from: #1 main"
+        // — because the `?.` expression's owned value is not discharged where
+        // the `.` spelling's temporary is. That is #7332's own defect (its
+        // own wording is "DEGRADES to a zero-initialised local"), and it is
+        // NOT this issue's shape; widening the arm here would fix #7332's
+        // OUTPUT and introduce a leak. The type-parameter shape — the shape
+        // #10033 is about — mints the string through the same twin and does
+        // NOT leak (the rows in
+        // tests/sema/iformattable_typeparam_nullcond_tostring_10033_test.cpp
+        // loop it 200x and assert zero leaks under ASan).
+        const bool formattableToString =
+            nm.member == "ToString" && call.args.size() == 1 &&
+            substRcvTy != nullptr;
         if (!(rh == "DateTime" || rh == "TimeSpan" || rh == "DateOnly" ||
               rh == "TimeOnly" || rh == "Guid" ||
               // fix #9812 (stdlib §7.4 / §3.2, §7.5): `TextReader?` /
               // `Encoding?` are the `{i8; i32}` carrier of a built-in whose
               // `.` spelling lowers over the bare i32.
-              isNullableI32BuiltinTy(rcvTy)))
+              isNullableI32BuiltinTy(valueRcvTy) ||
+              formattableToString))
             return nullptr;
     }
     const bool valueResult = !unitResult && isNullableValueTy(callTy);
@@ -32610,6 +32691,42 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         bool isEquals      = nm.member == "Equals"       && call.args.size() == 1;
         if (isToString || isGetHashCode || isEquals) {
             const sema::TypeRef* recvTy0 = ctx_.exprType(*nm.target);
+            // fix #10033 (§7.5 rule 2 / §14.1 / §14.2, v0.361): the RECEIVER'S
+            // TYPE, resolved through the ACTIVE MONOMORPHIZATION.
+            //
+            // §14.1: a generic body is monomorphized per instantiation, and
+            // the type parameter `T` STANDS FOR the concrete type the
+            // instantiation binds it to. The `.` spelling resolves the
+            // receiver's concrete type through that substitution (the `#730`
+            // block in LlvmBackend_Exprs.cpp), so the `.` spelling's dispatch
+            // sees the CONCRETE type; this `?.` block read the SEMANTIC type
+            // (`T?` — a bare type parameter), which is not a known VALUE type,
+            // so the value-semantics helper below was skipped for EVERY
+            // `?.` call on a `T?` receiver.
+            //
+            // MEASURED (issue #10033, on the base): `e?.ToString()` over a
+            // `T?` receiver at `T = double` reached the `.` dispatch with the
+            // `{ i8, double }` CARRIER where a `double` was expected —
+            // "SExt only operates on integer / %dbl.r0 = call ptr
+            // @bz_double_to_string_r({ i8, double } %2)" — and the compiler
+            // ABORTED with "IR verification failed (malformed IR emitted)";
+            // `e?.Equals(e)` at the same binding aborted the same way
+            // ("fcmp oeq { i8, double } %3, %4"), and `e?.GetHashCode()` was
+            // refused with the §8.1 gate ("member `GetHashCode` on `T` …").
+            //
+            // ONE resolution must drive the receiver's VALUE, its TYPE and its
+            // NULL CHECK (see `lowerNullCondBuiltinCall` for the same
+            // resolution on the argument-carrying shapes), so the two spellings
+            // of ONE member cannot disagree (§7.5 rule 2).
+            sema::TypeRef* substRecvTy0 = nullptr;
+            if (recvTy0 && recvTy0->nullable && isBareTypeParamRef(recvTy0)) {
+                const sema::TypeRef* concrete = resolveTypeParamRef(recvTy0);
+                if (concrete && concrete != recvTy0) {
+                    substRecvTy0 = ctx_.makeTypeRef(*concrete);
+                    substRecvTy0->nullable = true;
+                }
+            }
+            if (substRecvTy0) recvTy0 = substRecvTy0;
             // fix #9523 (§8.1 / §8.3 / §7.5, v0.360): the `?.` spelling of
             // `Equals` / `GetHashCode` on a `this` receiver. `this` carries NO
             // sema exprType (sema leaves it unresolved — see
