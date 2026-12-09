@@ -27934,6 +27934,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                                  argTy);
                             }
                         }
+                        // fix #10471 (spec §14.2 *Constraints*, §14.5
+                        // *Explicit lists are all-or-nothing*, stdlib §2.2,
+                        // v0.361): the CLASS / RECORD / ENUM / INTERFACE arm
+                        // below answers §14.2's NULLABILITY question at the
+                        // WRITTEN type argument — but only for its own family
+                        // of OPERANDS. This flag records that it has, so the
+                        // check after the arm asks the question only where no
+                        // arm has.
+                        bool mathClassArmAnswered = false;
                         if (argTy)
                             if (!timeProbe && !guidProbe &&
                                 argTy->kind == TypeRef::Kind::Named &&
@@ -27968,6 +27977,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                  // alone was not enough.
                                  argTy->declaration->kind ==
                                      ast::TypeDeclKind::Interface)) {
+                                mathClassArmAnswered = true;
                                 // #1215 / §14.2: nullable types do not satisfy
                                 // interface constraints — reject with a clean
                                 // diagnostic so the call never reaches codegen.
@@ -28325,6 +28335,71 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                                      : boundT));
                                 }
                             }
+                        // fix #10471 (spec §14.2 *Constraints*, §14.5
+                        // *Explicit lists are all-or-nothing*, stdlib §2.2,
+                        // v0.361): §14.2's NULLABILITY question at an
+                        // EXPLICIT type argument, for the operands no other
+                        // arm of this block answers it for.
+                        //
+                        // WHAT THE DEFECT WAS. The bound names an INTERFACE --
+                        // `where T: IComparable<T>` (stdlib §2.8) -- so
+                        // §14.2 decides it: "A type-bound constraint — naming
+                        // a class or interface — implies non-null T ... a
+                        // class or interface bound admits only non-nullable
+                        // substitutions". The question was asked at the
+                        // WRITTEN type argument by the class / record / enum /
+                        // interface arm above — but that arm is entered only
+                        // when the OPERAND is of that family — and by the
+                        // time-value probe for a `DateTime?` / `TimeSpan?`
+                        // head. The NUMERIC arm's own table
+                        // (`stdlibNonComparableValueHead`, #8287 / #10442)
+                        // answers the CONFORMING question only, and it skips a
+                        // NULLABLE type on purpose ("a nullable type satisfies
+                        // no type bound" is asked elsewhere). So an explicit
+                        // NULLABLE type argument over a PRIMITIVE operand was
+                        // ADMITTED:
+                        //
+                        //     Math.Min<int?>(1, 2)          -- compiles
+                        //     Math.Max<Object?>(1, 2)       -- compiles
+                        //     Math.Clamp<string?>("b", "a", "c") -- compiles
+                        //
+                        // §14.5: constraint satisfaction "is checked after
+                        // inference completes, on the full substitution,
+                        // exactly as for a written type-argument list", and
+                        // §14.1 makes the CALL an instantiation site — so the
+                        // written list is the substitution, and a nullable one
+                        // satisfies nothing. The METHOD-REFERENCE formation of
+                        // the same list is already refused on exactly this
+                        // ground (#6295 part 3: "a NULLABLE type argument
+                        // never satisfies an interface constraint"), so the
+                        // two spellings of one instantiation site disagreed.
+                        //
+                        // The arms that answer the question for their own
+                        // families keep their verdicts: the time-value probe
+                        // refuses a nullable `DateTime?`, and the class /
+                        // record / enum / interface arm refuses a nullable
+                        // `Animal?` (and its own argument-conversion
+                        // diagnostic first, where the operand does not
+                        // convert). This check asks the question only where no
+                        // arm has, and reports it with the SAME diagnostic
+                        // they use.
+                        const TypeRef* mathWrittenT = nullptr;
+                        if (ma->typeArgs.size() == 1 && ma->typeArgs[0])
+                            mathWrittenT = ctx_.resolvedType(*ma->typeArgs[0]);
+                        if (mathWrittenT && mathWrittenT->nullable &&
+                            mathWrittenT->kind != TypeRef::Kind::Error &&
+                            !mathClassArmAnswered &&
+                            mathOrderedTimeValueHead(mathWrittenT).empty()) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, ce.span.begin,
+                                "nullable type `" +
+                                    mathSpellT(mathWrittenT) +
+                                    "` does not satisfy the `where T: "
+                                    "IComparable<T>` constraint — nullable "
+                                    "types do not implement interface "
+                                    "constraints (§14.2)");
+                            return;
+                        }
                     }
                 }
             }
