@@ -13047,10 +13047,28 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     report(std::string(bn));
                                     continue;
                                 }
-                                if (primitiveConformsToBuiltinInstanceIface(
+                                // fix #10486 (spec §14.2 *Interface
+                                // conformance* rule 5, stdlib §2.8 / §2.9 / §9,
+                                // v0.361): the bound's argument may also be a
+                                // NAMED type, and the standard library
+                                // declares the primitives' comparison
+                                // conformance AT THEIR OWN TYPE ONLY — "the
+                                // stdlib's primitives and `string` conform to
+                                // `IComparable<T>` / `IEquatable<T>` at their
+                                // own type only (`Int32: IComparable<int>`, …);
+                                // both interfaces are invariant" (stdlib
+                                // §2.8). So `int` does NOT satisfy
+                                // `IComparable<TimeSpan>`, and the type
+                                // argument is REFUSED.
+                                //
+                                // The predicate is SHARED with the type
+                                // NAMING site (`Resolver::checkOneConstraint`
+                                // in TypeResolution_Checks.cpp), so the two
+                                // cannot drift.
+                                if (primitiveConformsToComparisonIface(
                                         argRef->primitive, bn,
                                         boundSubst->genericArgs) ==
-                                    PrimBuiltinIfaceConformance::Rejects)
+                                    PrimComparisonIfaceConformance::Rejects)
                                     report(std::string(bn));
                                 continue;
                             }

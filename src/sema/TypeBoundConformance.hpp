@@ -196,4 +196,66 @@ enum class StdlibValueBuiltinIfaceConformance { Conforms, Rejects, Defer };
 StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
     const TypeRef* arg, const TypeRef* bound, SemaContext* ctx);
 
+// fix #10486 (spec §14.2 *Interface conformance* rule 5, stdlib §2.8 / §2.9 /
+// §9, v0.361): does this PRIMITIVE type argument conform to this COMPARISON
+// interface bound — `IComparable<Q>` / `IEquatable<Q>` — judged by the
+// STANDARD LIBRARY's own declarations?
+//
+// The verdict is three-valued, so a shape this predicate cannot decide is
+// DEFERRED (the house rule: a refusal needs a decided answer, never a guess):
+//
+//   * `Conforms` — the standard library declares this primitive at this
+//     instantiation (stdlib §2.8: "The stdlib's primitives and `string`
+//     conform to `IComparable<T>`/`IEquatable<T>` at their own type only
+//     (`Int32: IComparable<int>`, …); both interfaces are invariant"), so the
+//     argument satisfies the bound — `int` at `IComparable<int>`, `string` at
+//     `IEquatable<string>`;
+//   * `Rejects` — the bound names an instantiation at which this primitive
+//     does NOT conform: another primitive (`int` at `IComparable<long>`), a
+//     stdlib value builtin (`int` at `IComparable<TimeSpan>`), or any other
+//     concrete named type — the interfaces are INVARIANT, so `int` is not an
+//     `IComparable<TimeSpan>`;
+//   * `Defer` — the question is not this predicate's to answer: the bound's
+//     argument is an OPEN type-parameter marker (`where S: IComparable<T>`),
+//     whose substitution may be this primitive, or the bound's head is not one
+//     of the two comparison interfaces (the other synthesized built-in
+//     interfaces keep their own verdicts).
+//
+// THE STANDARD LIBRARY'S DECLARATIONS (docs/Bezel_Standard_Library.md, v0.361)
+// — the table this predicate reads. stdlib §9 declares each primitive in
+// record syntax, so §14.2 rule 5 reads it as the primitive's conformance
+// source, and each declares the comparison pair AT ITS OWN TYPE:
+//
+//   line 5230  public record Int32: IComparable<int>, IEquatable<int>
+//   line 5276  public record Double: IComparable<double>, IEquatable<double>
+//   line 5315  public record Float: IComparable<float>, IEquatable<float>
+//   line 5357  public record Decimal: IComparable<decimal>, IEquatable<decimal>
+//   line 5388  public record Boolean: IEquatable<bool>
+//   line 5404  public record Char: IComparable<char>, IEquatable<char>
+//   line 5442  public class String: IEnumerable<char>, IComparable<string>, IEquatable<string>
+//
+// (`Boolean` declares no `IComparable` conformance at all — stdlib §9.4 —
+// so `bool` is refused at the comparison interface, `IComparable<bool>`.)
+//
+// WHY A NEW PREDICATE AND NOT A CHANGE TO #1867's TABLE. The historical table
+// (`TypeRef::primitiveConformsToBuiltinInstanceIface`, TypeRef.hpp) answers
+// the same question for the case where the bound's argument is itself a
+// PRIMITIVE, and DEFERS when the argument is anything else — a named type, a
+// type parameter. That deferral is the DEFECT #10486 reports: a bound spelled
+// with another stdlib type (`IComparable<TimeSpan>`) left the question
+// undecided, so the primitive was admitted. This predicate keeps the
+// historical table for the primitive-argument case and decides the NAMED
+// argument case beside it, so the two cannot drift apart.
+//
+// Exposed as a free function so the type NAMING site
+// (`Resolver::checkOneConstraint`, src/sema/TypeResolution_Checks.cpp) and
+// the type-argument CALL site (`ExprTC::checkMethodGenericConstraints`,
+// src/sema/ExprTypecheck_Calls.cpp) read the SAME answer and the two cannot
+// drift.
+enum class PrimComparisonIfaceConformance { Conforms, Rejects, Defer };
+
+PrimComparisonIfaceConformance primitiveConformsToComparisonIface(
+    PrimitiveType p, std::string_view ifaceHead,
+    const std::vector<TypeRef*>& boundArgs);
+
 }  // namespace bezel::sema
