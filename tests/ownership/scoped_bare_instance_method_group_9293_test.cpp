@@ -70,6 +70,34 @@
 // NOT rows here: they are green on the base, so they pin nothing. They are
 // left as conformance-corpus candidates under the lane's
 // `probes/corpus-candidates/` directory.
+//
+// THE VALUE-SHAPED RECEIVER (the second row, below). The fix above judged the
+// capture of the implicit `this` as capture-bearing for EVERY receiver kind.
+// §27.6 (v0.361) captures a value-shaped receiver BY COPY — "the instance is
+// captured at formation — by reference for class- or interface-typed
+// receivers, by copy for value-shaped receivers — a record, an enum, a
+// copyable choice …" — and §9.4 (v0.361, *The receiver value is fixed at the
+// call*) reads what that copy contributes: "The capture contributes to the
+// closure's source set exactly what a captured local of the receiver's type
+// contributes: nothing where the type holds no borrows (§3.6), so such a
+// closure is CAPTURE-FREE and goes wherever a capture-free function value
+// goes — returned, stored, passed to a set-erasing position". A record
+// receiver that holds no borrow therefore forms a capture-free closure, and
+// §28.14 admits a capture-free callback everywhere ("capture-free callbacks
+// are always admitted") — the `return`ed construction is no obstacle.
+// MEASURED: r30-c1 compiles the program below and prints 7; the fix above
+// REJECTS it ("a capture-bearing closure is not admitted here: the call's
+// bounding object does not resolve to a `using var`/`await using var` local or
+// to `this` (§28.14 …)"), a false rejection. The QUALIFIED twin
+// `new H(this.Get)` was already wrongly rejected on the base — the same
+// predicate, the same `this` capture entry — and the same guard admits it.
+//
+// The second row is a gtest BOUNDARY CONTROL (lane contract §7): the admit
+// verdict is decided by a spec sentence, but the check a corpus case cannot
+// express is the LEAK one — `assertNoLeak` over 200 iterations of the
+// formation — so the row lives here; the plain admit shape is also left as a
+// conformance-corpus candidate under the lane's `probes/corpus-candidates/`
+// directory.
 
 #include <string>
 
@@ -77,9 +105,11 @@
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
+using bezel::test::checkedToolchainSkipped;
 using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::JitResult;
 using bezel::test::runAot;
+using bezel::test::runAotChecked;
 
 namespace {
 
@@ -106,10 +136,74 @@ const char kRepro[] =
     "  end Main; "
     "end P;";
 
+// The VALUE-SHAPED twin of the repro: the same `scoped` ctor parameter and
+// the same BARE instance method group, but the enclosing type is a RECORD
+// whose component holds no borrow — so the receiver is captured BY COPY
+// (§27.6) and the capture contributes nothing to the closure's source set
+// (§9.4). The program's own repro loop runs the formation 200 times (a
+// per-formation cell leak cannot hide under the sanitizer's noise) and prints
+// the answer it got — 7.
+const char kValueReceiverRepro[] =
+    "module M; "
+    "public class H "
+    "  private scoped cb: () -> int; "
+    "  public constructor(scoped f: () -> int) this.cb := f; end constructor; "
+    "  public method Run(): int => cb(); "
+    "end H; "
+    "public record R(v: int) "
+    "  public method Get(): int => v; "
+    "  public method Make(): owned H "
+    "    return new H(Get); "
+    "  end Make; "
+    "end R; "
+    "public class P "
+    "  public static method Main(): int "
+    "    var total := 0; "
+    "    for var j in 0..<200 do "
+    "      var r := new R(7); "
+    "      using var h := r.Make(); "
+    "      total := total + h.Run(); "
+    "    end; "
+    "    Console.WriteLine(total / 200); "
+    "    return 0; "
+    "  end Main; "
+    "end P;";
+
 bool diagContains(const JitResult& r, const char* sub) {
     for (const auto& d : r.diagnostics.diagnostics())
         if (d.message.find(sub) != std::string::npos) return true;
     return false;
+}
+
+// Every diagnostic the harness produced, concatenated — the sanitizer report
+// the AOT harness embeds in the diagnostic message when ASan / LSan fires.
+std::string diagnosticText(const JitResult& r) {
+    std::string out;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        out += d.message;
+        out += '\n';
+    }
+    return out;
+}
+
+// LeakSanitizer counted nothing: 0 leaked allocations, 0 leaked bytes. LSan
+// prints a SUMMARY line only when it finds a leak, so "no summary" is 0.
+void assertNoLeak(const JitResult& r) {
+    BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+    const std::string text = diagnosticText(r);
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary =
+        bezel::test::aot_detail::parseLeakSummary(text, leakedBytes, leakedAllocs);
+    const unsigned long long leakedAllocations = sawSummary ? leakedAllocs : 0ull;
+    const unsigned long long leakedByteCount = sawSummary ? leakedBytes : 0ull;
+    if (sawSummary)
+        std::cout << "    [ LEAK COUNT ] " << leakedAllocations
+                  << " allocation(s) / " << leakedByteCount
+                  << " byte(s) leaked (expected 0 / 0)\n";
+    BEZEL_EXPECT_EQ(leakedAllocations, 0ull);
+    BEZEL_EXPECT_EQ(leakedByteCount, 0ull);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: LeakSanitizer") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
 }
 
 }  // namespace
@@ -125,4 +219,29 @@ BEZEL_TEST(scoped_bare_instance_method_group_9293,
     BEZEL_EXPECT_TRUE(
         diagContains(r, "a capture-bearing closure is not admitted here"));
     BEZEL_EXPECT_TRUE(diagContains(r, "§28.14"));
+}
+
+// §9.4 (v0.361, *The receiver value is fixed at the call*) + §27.6 (v0.361)
+// + §28.14 (v0.361): the VALUE-SHAPED receiver — a record that holds no
+// borrow — is captured BY COPY, so the capture contributes nothing to the
+// closure's source set and the closure is CAPTURE-FREE; §28.14 admits a
+// capture-free callback wherever it is passed. The program compiles, runs,
+// prints 7 and leaks nothing over 200 formations.
+//
+// RED without the value-kind guard: the program is REJECTED at compile time
+// ("a capture-bearing closure is not admitted here: the call's bounding object
+// does not resolve to a `using var`/`await using var` local or to `this`
+// (§28.14 …)"), so the row fails — the program never runs.
+//
+// ORACLE. `runAotChecked` — the shipping AOT path under the ASan/LSan net
+// (the checked oracle the neighbouring #9216 rows use; the row asserts a
+// LEAK, which a plain `runAot` cannot see).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           value_receiver_bare_instance_method_group_at_scoped_ctor_param_admitted) {
+    JitResult r = runAotChecked(kValueReceiverRepro);
+    BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "7\n");
+    assertNoLeak(r);
 }

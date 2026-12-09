@@ -699,6 +699,15 @@ public:
     // (receiverCarriesBorrowForSink): a class or interface, or a record or
     // choice that holds borrows (§9.7, §35.4); tracker #6721.
     void setReceiverType(sema::TypeSymbol* ts) { receiverType_ = ts; }
+    // fix #9293 (§9.4, §26.7, §27.6, §28.14, v0.361): the receiver type the
+    // §28.14 CALLER-SIDE ADMISSION reads when it judges the receiver capture
+    // — the EXTENDED type for an extension member, whose receiver is the
+    // extended value (§26.7), and §9.4 reads a value-kind extension receiver
+    // exactly as a value-kind member's. Unset for an ordinary member, whose
+    // receiver type is the enclosing type (receiverType_).
+    void setScopedAdmissionReceiverType(sema::TypeSymbol* ts) {
+        scopedAdmissionReceiverType_ = ts;
+    }
     // fix #6767: the instance member whose body is analysed, named by the
     // per-instantiation receiver-capture diagnostic.
     void setReceiverMemberName(std::string name) {
@@ -6225,7 +6234,26 @@ private:
     // (§9.7, §35.4). A borrow-free value receiver's copy contributes nothing
     // (§9.4, v0.340).
     bool receiverCarriesBorrowForSink() const;
+    // The same walk, for an ARBITRARY receiver type — the §28.14 admission
+    // reads the receiver of an EXTENSION member, whose receiver is the
+    // extended value (§26.7) and is not the sink rule's receiver.
+    bool receiverCarriesBorrowForSink(sema::TypeSymbol* rt) const;
     bool receiverIsMoveOnlyChoice() const;
+    // The move-only (owning-classified, §35.4) reading of an arbitrary
+    // receiver type.
+    bool choiceIsMoveOnly(sema::TypeSymbol* rt) const;
+    // fix #9293 (§9.4 *The receiver value is fixed at the call*, §27.6,
+    // §28.14, v0.361): true when the capture of the receiver contributes
+    // NOTHING to a closure's source set — a VALUE-KIND receiver whose type
+    // holds no borrows. §27.6: the instance is captured "by copy for
+    // value-shaped receivers"; §9.4: "The capture contributes to the closure's
+    // source set exactly what a captured local of the receiver's type
+    // contributes: nothing where the type holds no borrows … so such a closure
+    // is capture-free". A class- or interface-typed receiver is captured BY
+    // REFERENCE — a borrow of the caller's object — and contributes its
+    // source, so the closure stays capture-bearing.
+    bool receiverCaptureContributesNothing() const;
+    sema::TypeSymbol* scopedAdmissionReceiverType_ = nullptr;
     // Reports the sink-rule rejection for a receiver capture at `site`
     // (`what` names the position, e.g. "returned from the method").
     void reportReceiverCaptureAtSink(const ast::IdentifierExpr& id,

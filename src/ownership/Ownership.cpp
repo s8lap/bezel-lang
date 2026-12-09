@@ -22970,6 +22970,23 @@ static sema::TypeSymbol* receiverTypeSymbolOf(const ast::TypeDecl* td,
     return nullptr;
 }
 
+// fix #9293 (§9.4, §26.7, §27.6, §28.14, v0.361): the EXTENDED type of an
+// extension block — the receiver type of the block's member bodies. §26.7:
+// "The receiver is always a borrow" of the extended value, and §9.4 reads a
+// value-kind extension receiver exactly as it reads a value-kind member's
+// (`this` binds a borrow of the receiver value, copied into a closure).
+// The §28.14 caller-side admission reads the receiver's KIND to judge the
+// receiver capture; the sink rule's own receiver (receiverType_) is NOT set
+// for an extension member, and this rule does not read that one.
+static sema::TypeSymbol* extensionTargetSymbolOf(const ast::ExtensionDecl& ext,
+                                                 sema::SemaContext& ctx) {
+    if (!ext.targetType) return nullptr;
+    const sema::TypeRef* t = ctx.resolvedType(*ext.targetType);
+    if (!t || t->kind != sema::TypeRef::Kind::Named || !t->declaration)
+        return nullptr;
+    return t->declaration;
+}
+
 void checkMember(const ast::Member& m, sema::SemaContext& ctx,
                  const ast::TypeDecl* enclosingType = nullptr,
                  const ast::ExtensionDecl* enclosingExtension = nullptr);
@@ -23079,9 +23096,21 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         sema::TypeSymbol* receiverType =
             methodIsStatic(*md) ? nullptr
                                 : receiverTypeSymbolOf(enclosingType, ctx);
+        // fix #9293 (§9.4, §26.7, §27.6, §28.14, v0.361): the §28.14
+        // caller-side admission judges the RECEIVER capture, and it reads the
+        // receiver's KIND — for an EXTENSION member the receiver is the
+        // EXTENDED value (§26.7), which the sink rule's receiver (null here)
+        // does not name. §9.4 reads a value-kind extension receiver exactly as
+        // it reads a value-kind member's, so the extended type is what this
+        // rule needs.
+        sema::TypeSymbol* scopedAdmissionReceiverType =
+            enclosingExtension
+                ? extensionTargetSymbolOf(*enclosingExtension, ctx)
+                : nullptr;
         if (md->bodyKind == ast::MethodBodyKind::Block) {
             MethodOwnership mo(ctx);
             mo.setReceiverType(receiverType);
+            mo.setScopedAdmissionReceiverType(scopedAdmissionReceiverType);
             mo.setReceiverMemberName(std::string(md->name));
             // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, v0.359): the
             // body's generic scope, for the owning-collection element-category

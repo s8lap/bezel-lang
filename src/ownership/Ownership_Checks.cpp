@@ -10928,9 +10928,17 @@ void MethodOwnership::checkRefOutLambdaCaptureOnStore(
 // nothing, so its closure is capture-free and goes wherever a capture-free
 // function value goes (receiverCarriesBorrowForSink below).
 bool MethodOwnership::receiverCarriesBorrowForSink() const {
-    if (!receiverType_) return false;
-    if (receiverType_->kind == ast::TypeDeclKind::Class ||
-        receiverType_->kind == ast::TypeDeclKind::Interface)
+    return receiverCarriesBorrowForSink(receiverType_);
+}
+
+// fix #9293 (§9.4, §26.7, §27.6, §28.14, v0.361): the same walk, for an
+// arbitrary receiver type — the §28.14 admission reads the receiver of an
+// EXTENSION member, whose receiver is the extended value (§26.7).
+bool MethodOwnership::receiverCarriesBorrowForSink(
+    sema::TypeSymbol* rt) const {
+    if (!rt) return false;
+    if (rt->kind == ast::TypeDeclKind::Class ||
+        rt->kind == ast::TypeDeclKind::Interface)
         return true;
     // §9.4 (v0.340): a copyable value receiver's `this` is captured by copy
     // and contributes what a captured local of its type contributes — nothing
@@ -10938,8 +10946,8 @@ bool MethodOwnership::receiverCarriesBorrowForSink() const {
     // judged here (tracker #6721).
     sema::TypeRef self;
     self.kind = sema::TypeRef::Kind::Named;
-    self.declaration = receiverType_;
-    if (receiverType_->kind == ast::TypeDeclKind::Record) {
+    self.declaration = rt;
+    if (rt->kind == ast::TypeDeclKind::Record) {
         if (isBorrowBearingRecordOrSpan(&self)) return true;
         // §9.7: "Reference-typed fields in records are always borrows", and a
         // body record's components are its auto-properties (§9.2; §9.1 calls
@@ -10953,7 +10961,7 @@ bool MethodOwnership::receiverCarriesBorrowForSink() const {
         std::unordered_set<const sema::TypeRef*> seen;
         seen.insert(&self);
         sema::recordStorageMembers(
-            receiverType_, ctx_, [&](const sema::RecordStorageMember& rsm) {
+            rt, ctx_, [&](const sema::RecordStorageMember& rsm) {
                 if (rsm.type && recordFieldIsBorrowCarrying(rsm.type, seen,
                                                             nullptr)) {
                     carries = true;
@@ -10963,9 +10971,57 @@ bool MethodOwnership::receiverCarriesBorrowForSink() const {
             });
         return carries;
     }
-    if (receiverType_->kind == ast::TypeDeclKind::Choice)
-        return receiverIsMoveOnlyChoice() || isBorrowBearingChoice(&self);
+    if (rt->kind == ast::TypeDeclKind::Choice)
+        return choiceIsMoveOnly(rt) || isBorrowBearingChoice(&self);
     return false;  // enum: carries no borrow
+}
+
+// fix #9293 (§9.4 *The receiver value is fixed at the call*, §27.6, §28.14,
+// v0.361): true when the capture of the receiver contributes NOTHING to a
+// closure's source set — a VALUE-KIND receiver whose type holds no borrows.
+//
+// §27.6 (v0.361) captures the instance "by reference for class- or
+// interface-typed receivers, by copy for value-shaped receivers — a record, an
+// enum, a copyable choice …", and §9.4 (v0.361) reads what the copy
+// contributes: "The capture contributes to the closure's source set exactly
+// what a captured local of the receiver's type contributes: nothing where the
+// type holds no borrows (§3.6), so such a closure is CAPTURE-FREE and goes
+// wherever a capture-free function value goes — returned, stored, passed to a
+// set-erasing position — and the sources of the borrows the value carries
+// where it holds them".
+//
+// So the §28.14 admission (which admits a capture-free callback everywhere —
+// "capture-free callbacks are always admitted") turns on the RECEIVER'S KIND,
+// not on the spelling: a class- or interface-typed receiver is captured by
+// reference — a borrow of the caller's object — and stays capture-bearing,
+// while a value-shaped receiver that holds no borrow contributes nothing and
+// the closure is capture-free.
+//
+// The receiver's type is read at its DECLARATION, exactly as the sink rule's
+// own leg reads it (receiverCarriesBorrowForSink above): a generic value
+// kind's counts are read at each instantiation (§3.6 rule 2), and the
+// declaration-site reading of a generic record's type-parameter field is the
+// borrow-free one (the per-instantiation question is the sink leg's to
+// record). // per §9.4, §27.6, §28.14
+bool MethodOwnership::receiverCaptureContributesNothing() const {
+    // The receiver the §28.14 admission judges: the enclosing type for an
+    // ordinary member, the EXTENDED type for an extension member (§26.7).
+    sema::TypeSymbol* rt = scopedAdmissionReceiverType_
+                                ? scopedAdmissionReceiverType_
+                                : receiverType_;
+    // No receiver (a static member): there is no receiver value to copy, so
+    // nothing is read here — the capture stays capture-bearing.
+    if (!rt) return false;
+    // A class- or interface-typed receiver is captured BY REFERENCE (§27.6) —
+    // a borrow of the caller's object, whose source it contributes.
+    if (rt->kind == ast::TypeDeclKind::Class ||
+        rt->kind == ast::TypeDeclKind::Interface)
+        return false;
+    // A value kind: the capture is a COPY of the receiver value (§27.6), and
+    // the copy contributes what the type holds — nothing where it holds no
+    // borrow (§9.4). A borrow-bearing record or choice, and a move-only
+    // choice, hold borrows, so their capture contributes sources.
+    return !receiverCarriesBorrowForSink(rt);
 }
 
 // fix #6721 (§9.4, v0.340): "In a move-only receiver's member body a lambda's
@@ -10975,11 +11031,17 @@ bool MethodOwnership::receiverCarriesBorrowForSink() const {
 // body can be declared on (§15.3). Read on the declaration: a generic choice's
 // per-instantiation classification is not judged here (#6767).
 bool MethodOwnership::receiverIsMoveOnlyChoice() const {
-    if (!receiverType_ || receiverType_->kind != ast::TypeDeclKind::Choice)
+    return choiceIsMoveOnly(receiverType_);
+}
+
+// fix #9293 (§9.4, §26.7, §35.4, v0.361): the move-only reading of an
+// arbitrary receiver type.
+bool MethodOwnership::choiceIsMoveOnly(sema::TypeSymbol* rt) const {
+    if (!rt || rt->kind != ast::TypeDeclKind::Choice)
         return false;
     sema::TypeRef self;
     self.kind = sema::TypeRef::Kind::Named;
-    self.declaration = receiverType_;
+    self.declaration = rt;
     auto verdict = common::classifyChoiceType(&self, ctx_);
     return verdict && *verdict == common::ChoiceClassification::Owning;
 }
@@ -36593,11 +36655,30 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
     // explicit `this` identifier: a borrow of the receiver that needs a bound
     // and precedes every local (so it is never a non-`this` capture and never
     // an order-constrained source).
-    if (capturesImplicitThis) anyCapture = true;
+    //
+    // fix #9293 follow-up (§9.4, §27.6, §28.14, v0.361): the receiver's KIND
+    // decides what that capture contributes. A value-shaped receiver is
+    // captured BY COPY (§27.6) and a copy of a type that holds no borrows
+    // contributes NOTHING to the source set (§9.4) — so the closure is
+    // CAPTURE-FREE and §28.14 admits it wherever it is passed ("capture-free
+    // callbacks are always admitted"). A class- or interface-typed receiver is
+    // captured by reference — a borrow of the caller's object — and the
+    // capture stays capture-bearing, so the bounding-object resolution below
+    // judges it.
+    if (capturesImplicitThis && !receiverCaptureContributesNothing())
+        anyCapture = true;
     for (const ast::IdentifierExpr* id : rawIds) {
         if (id->name == "this" || id->name == "base") {
-            anyCapture = true;  // a borrow of the receiver — needs a bound,
-                                // but always precedes every local
+            // fix #9293 follow-up (§9.4, §27.6, §28.14, v0.361): the SAME
+            // value-kind guard the bare spelling reads, on the QUALIFIED
+            // spelling's receiver entry — `this.Get` in a record member body
+            // captures a COPY of the receiver value, and a copy of a type that
+            // holds no borrows contributes nothing (§9.4), so the closure is
+            // capture-free. (A class- or interface-typed receiver is captured
+            // by reference and contributes its source: unchanged.)
+            if (!receiverCaptureContributesNothing())
+                anyCapture = true;  // a borrow of the receiver — needs a bound,
+                                    // but always precedes every local
             continue;
         }
         sema::Symbol* sym = ctx_.exprSymbol(*id);
