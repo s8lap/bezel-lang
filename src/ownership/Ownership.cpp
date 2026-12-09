@@ -22,6 +22,7 @@
 #include "ownership/StmtWalker.hpp"  // fix #3565: forEachNestedStmt — the
                                      // single statement grammar (#3656)
 #include "sema/ConstFold.hpp"   // §15.3 (#1549): fold a constant `move arr[i]` index
+#include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §7.9 / §17.11 enum row (#3072)
 #include "sema/GenericParams.hpp"  // bareTypeParamFieldIsSevenNineStrict — §7.10 (#10182)
 #include "sema/SemaContext.hpp"
@@ -24524,7 +24525,10 @@ bool checkOwnership(const ast::SourceFile& src, sema::SemaContext& ctx) {
         MethodOwnership mo(ctx);
         mo.checkGenericReceiverCaptureInstantiations(sinkObligations, sites);
     }
-    if (!admissionObligations.empty()) {
+    // fix-forward 2's cross-module leg: an imported record whose module
+    // shipped the requirement is judged at this compilation's sites even
+    // when no local closure is obligated.
+    if (!admissionObligations.empty() || !scopedreq::all().empty()) {
         MethodOwnership mo(ctx);
         std::vector<MethodOwnership::ExtensionHeadSpan> extensionHeads;
         for (const auto& d : src.topDecls) {

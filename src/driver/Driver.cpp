@@ -26,6 +26,7 @@
 #include "sema/EntryPoint.hpp"
 #include "sema/PureChecker.hpp"
 #include "sema/RefParamStoreSummary.hpp"
+#include "sema/ScopedReceiverRequirement.hpp"
 #include "sema/StaticInitCycles.hpp"
 #include "sema/ExprTypecheck.hpp"
 #include "sema/SemaContext.hpp"
@@ -1097,6 +1098,9 @@ CompileResult Driver::compileExecutableObject(
         sema::SemaContext semaCtx(diagnostics);
         // fix-forward #9457 (second): one compilation's ref-store masks only.
         refstore::reset();
+        // fix #9293 fix-forward 2: one compilation's §28.14 receiver-capture
+        // requirements only (sema/ScopedReceiverRequirement.hpp).
+        scopedreq::reset();
         // §28.3 *Diagnostics* trust-admission report mode (v0.307, #4605).
         // Off by default; set before any pass runs so every admission site in
         // the ownership pass can consult it.
@@ -1309,6 +1313,9 @@ CompileResult Driver::compileObject(const std::string& path,
         sema::SemaContext semaCtx(diagnostics);
         // fix-forward #9457 (second): one compilation's ref-store masks only.
         refstore::reset();
+        // fix #9293 fix-forward 2: one compilation's §28.14 receiver-capture
+        // requirements only (sema/ScopedReceiverRequirement.hpp).
+        scopedreq::reset();
         // §28.3 *Diagnostics* trust-admission report mode (v0.307, #4605).
         // Off by default; set before any pass runs so every admission site in
         // the ownership pass can consult it.

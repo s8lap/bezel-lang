@@ -17,6 +17,7 @@
 #include "lexer/Lexer.hpp"
 #include "sema/ConstFold.hpp"
 #include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
+#include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2: the §28.14 receiver-capture requirement
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
@@ -1192,7 +1193,8 @@ std::vector<MetaGenericParam> convertGenericParams(
     const std::vector<sema::Symbol*>& gps,
     const std::vector<ast::GenericConstraint>& constraints,
     sema::SemaContext& ctx,
-    const std::vector<std::string>* requiresDefault = nullptr) {
+    const std::vector<std::string>* requiresDefault = nullptr,
+    const std::vector<std::string>* requiresBorrowFree = nullptr) {
     std::vector<MetaGenericParam> out;
     out.reserve(gps.size());
     for (sema::Symbol* s : gps) {
@@ -1207,6 +1209,15 @@ std::vector<MetaGenericParam> convertGenericParams(
             for (const std::string& r : *requiresDefault)
                 if (r == mg.name) {
                     mg.requiresWellDefinedDefault = true;
+                    break;
+                }
+        // fix #9293 fix-forward 2 (§9.4, §28.14, v0.361): the §28.14
+        // receiver-capture requirement the ownership pass published for this
+        // record (sema/ScopedReceiverRequirement.hpp).
+        if (requiresBorrowFree)
+            for (const std::string& r : *requiresBorrowFree)
+                if (r == mg.name) {
+                    mg.requiresBorrowFreeReceiver = true;
                     break;
                 }
         // §14.2: gather constraints whose `where T:` parameter matches.
@@ -2253,7 +2264,11 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
                                  // §17.11 obligation the class's OWN body
                                  // creates for its class-level type
                                  // parameters.
-                                 ctx.unconstrainedDefaultParamsOfOwner(td));
+                                 ctx.unconstrainedDefaultParamsOfOwner(td),
+                                 // fix #9293 fix-forward 2 (§28.14,
+                                 // v0.361): the receiver-capture
+                                 // requirement of the record's members.
+                                 scopedreq::paramsOf(&t));
     }
 
     // §12 base class + interfaces (resolved TypeRefs, parallel to baseTypes).

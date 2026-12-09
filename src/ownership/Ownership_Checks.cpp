@@ -21,6 +21,7 @@
 #include "common/DisposalKind.hpp"     // #7406: isRuntimeManagedValue
 #include "common/OwnershipFacts.hpp"  // #1801: bare-type-parameter source set
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767
+#include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
 #include "sema/SubstArgs.hpp"  // fix #10181: instantiation substitution
 #include <unordered_map>
 #include "common/PatternAResultCollection.hpp"  // fix #3638: the both-sides
@@ -11139,15 +11140,19 @@ MethodOwnership::scopedReceiverCaptureReading() const {
     // otherwise the conservative reading (r30-c1's verdict for `this.Get`):
     //   - an imported record (no local declaration): an imported generic can
     //     hand this compilation an instantiation it never names;
-    //   - a `public` record: an importing module may name any instantiation
-    //     of it (§13.1);
-    //   - a `public` extension member: an importing module may call it at any
-    //     instantiation of the extended record;
-    //   - any member, extension members included, over a `public` record.
+    //   - a `public` extension member over a non-`public` record: an
+    //     importing module may call it at an instantiation this compilation
+    //     never names.
+    // A local `public` record is decided per instantiation too: the join
+    // publishes the record's requirement, the metadata builder ships it
+    // (`MetaGenericParam::requiresBorrowFreeReceiver`), and an importing
+    // module's join rejects each of ITS sites at a borrow-carrying argument
+    // (§2.8.2 clause 2: an external instantiation behaves identically to a
+    // same-module one).
     if (!activeGenericReceiverCaptureObligations() || !rt->decl)
         return R::Bearing;
-    if (rt->visibility == ast::Visibility::Public ||
-        (scopedAdmissionReceiverHead_ && scopedAdmissionMemberExported_))
+    if (rt->visibility != ast::Visibility::Public &&
+        scopedAdmissionReceiverHead_ && scopedAdmissionMemberExported_)
         return R::Bearing;
     return R::PerInstantiation;
 }
@@ -11781,15 +11786,65 @@ void MethodOwnership::checkGenericScopedAdmissionInstantiations(
             records.end())
             records.push_back(o.record);
     }
+    // A local `public` obligated record: publish the parameters whose
+    // borrow-carrying substitution makes the receiver hold a borrow, for the
+    // metadata builder to ship (MetaGenericParam::requiresBorrowFreeReceiver)
+    // — each one substituted ALONE by a reference type, the others by `int`.
+    for (const sema::TypeSymbol* rec : records) {
+        if (!rec->decl || rec->visibility != ast::Visibility::Public) continue;
+        sema::TypeSymbol probeClass;
+        probeClass.kind = ast::TypeDeclKind::Class;
+        probeClass.name = "a reference type";
+        sema::TypeRef probeRef;
+        probeRef.kind = sema::TypeRef::Kind::Named;
+        probeRef.declaration = &probeClass;
+        sema::TypeRef intRef;
+        intRef.kind = sema::TypeRef::Kind::Primitive;
+        intRef.primitive = sema::PrimitiveType::Int;
+        std::vector<std::string> flagged;
+        for (std::size_t i = 0; i < rec->genericParams.size(); ++i) {
+            sema::TypeRef probeInst;
+            probeInst.kind = sema::TypeRef::Kind::Named;
+            probeInst.declaration = const_cast<sema::TypeSymbol*>(rec);
+            for (std::size_t k = 0; k < rec->genericParams.size(); ++k)
+                probeInst.genericArgs.push_back(k == i ? &probeRef : &intRef);
+            if (rec->genericParams[i] &&
+                recordInstantiationCarriesBorrow(&probeInst))
+                flagged.emplace_back(rec->genericParams[i]->name);
+        }
+        scopedreq::publish(rec, flagged);
+    }
+    // An IMPORTED record whose exporter shipped the requirement: every site
+    // here naming it is judged against the shipped flags (§2.8.2 clause 2),
+    // in the order the sites were recorded.
+    const std::size_t nLocal = records.size();
+    for (const sema::RecordedTypeInstantiation& site : sites) {
+        if (!site.type || site.type->decl) continue;
+        if (!scopedreq::paramsOf(site.type)) continue;
+        if (std::find(records.begin(), records.end(), site.type) ==
+            records.end())
+            records.push_back(site.type);
+    }
     std::set<std::pair<const void*, const sema::TypeSymbol*>> reported;
     std::set<const ast::IdentifierExpr*> reportedClosure;
-    for (const sema::TypeSymbol* rec : records) {
+    for (std::size_t ri = 0; ri < records.size(); ++ri) {
+        const sema::TypeSymbol* rec = records[ri];
         const GenericReceiverCaptureObligation* first = nullptr;
         for (const GenericReceiverCaptureObligation& o : obligations)
             if (o.scopedAdmission && o.record == rec) {
                 first = &o;
                 break;
             }
+        // The imported record's shipped flags, as argument positions; null
+        // for a local record, which is judged by its own storage instead.
+        std::vector<std::size_t> flaggedIdx;
+        const bool imported = ri >= nLocal;
+        if (imported)
+            for (const std::string& n : *scopedreq::paramsOf(rec))
+                for (std::size_t k = 0; k < rec->genericParams.size(); ++k)
+                    if (rec->genericParams[k] &&
+                        rec->genericParams[k]->name == n)
+                        flaggedIdx.push_back(k);
         // One template slot of `rec`'s argument list: a concrete type, or the
         // index of a type parameter of the generic type being followed.
         struct Slot {
@@ -11799,6 +11854,23 @@ void MethodOwnership::checkGenericScopedAdmissionInstantiations(
         const sema::RecordedTypeInstantiation* undecidedAt = nullptr;
         std::set<std::pair<const sema::TypeSymbol*, std::vector<std::uintptr_t>>>
             followed;
+        // Who passes the closure: the local member (its body is here), or —
+        // for an imported record — the requirement its module shipped.
+        auto closureWhat = [&]() -> std::string {
+            if (!first)
+                return "a member of the imported record `" +
+                       std::string(rec->name) +
+                       "` passes a closure over its receiver (the requirement "
+                       "its module's metadata carries, §2.8.2 clause 2)";
+            return "`" + std::string(rec->name) + "`'s member `" +
+                   (first->member.empty() ? std::string("?") : first->member) +
+                   "` passes a closure that captures " +
+                   (first->capture == "this" || first->capture == "base"
+                        ? "`" + first->capture + "`"
+                        : "the receiver (`" + first->capture +
+                              "` reads `this`)") +
+                   " (line " + std::to_string(first->loc.line) + ")";
+        };
         // Judge `args` (rec's arguments) at `site`, following a chain through
         // `site.enclosingType`'s own sites when the arguments name its
         // parameters. `depth` bounds the chain.
@@ -11819,16 +11891,30 @@ void MethodOwnership::checkGenericScopedAdmissionInstantiations(
                 inst.declaration = const_cast<sema::TypeSymbol*>(rec);
                 for (const sema::TypeRef* a : args)
                     inst.genericArgs.push_back(const_cast<sema::TypeRef*>(a));
-                if (!recordInstantiationCarriesBorrow(&inst)) return;
+                auto argCarries = [&](std::size_t i) {
+                    std::unordered_set<const sema::TypeRef*> seenArg;
+                    return recordFieldIsBorrowCarrying(args[i], seenArg,
+                                                       nullptr);
+                };
+                if (imported) {
+                    bool any = false;
+                    for (std::size_t k : flaggedIdx)
+                        if (k < args.size() && argCarries(k)) any = true;
+                    if (!any) return;
+                } else if (!recordInstantiationCarriesBorrow(&inst)) {
+                    return;
+                }
                 if (!reported
                          .insert({site.siteKey ? site.siteKey : &site, rec})
                          .second)
                     return;
                 std::string offending;
                 for (std::size_t i = 0; i < args.size(); ++i) {
-                    std::unordered_set<const sema::TypeRef*> seenArg;
-                    if (!recordFieldIsBorrowCarrying(args[i], seenArg, nullptr))
+                    if (imported &&
+                        std::find(flaggedIdx.begin(), flaggedIdx.end(), i) ==
+                            flaggedIdx.end())
                         continue;
+                    if (!argCarries(i)) continue;
                     std::string pn =
                         i < rec->genericParams.size() && rec->genericParams[i]
                             ? std::string(rec->genericParams[i]->name)
@@ -11859,16 +11945,8 @@ void MethodOwnership::checkGenericScopedAdmissionInstantiations(
                                       " is or holds a reference, and a "
                                       "record's reference-typed fields are "
                                       "borrows (§9.7)") +
-                           "; `" + std::string(rec->name) + "`'s member `" +
-                           (first->member.empty() ? std::string("?")
-                                                  : first->member) +
-                           "` passes a closure that captures " +
-                           (first->capture == "this" || first->capture == "base"
-                                ? "`" + first->capture + "`"
-                                : "the receiver (`" + first->capture +
-                                      "` reads `this`)") +
-                           " (line " + std::to_string(first->loc.line) +
-                           ") to a `scoped` parameter whose call's bounding "
+                           "; " + closureWhat() +
+                           " to a `scoped` parameter whose call's bounding "
                            "object does not resolve to a `using var`/`await "
                            "using var` local or to `this`, and at this "
                            "instantiation that closure captures a copy of the "
@@ -11904,7 +11982,8 @@ void MethodOwnership::checkGenericScopedAdmissionInstantiations(
                 }
             }
             std::vector<Slot> tmpl;
-            bool identity = outer == rec && args.size() == rec->genericParams.size();
+            bool identity = !imported && outer == rec &&
+                            args.size() == rec->genericParams.size();
             for (std::size_t k = 0; k < args.size(); ++k) {
                 const sema::TypeRef* a = args[k];
                 if (!mentionsOpenTypeName(a)) {
@@ -11959,6 +12038,30 @@ void MethodOwnership::checkGenericScopedAdmissionInstantiations(
             if (undecidedAt) break;
         }
         if (!undecidedAt) continue;
+        if (imported) {
+            if (!reported
+                     .insert({undecidedAt->siteKey ? undecidedAt->siteKey
+                                                   : undecidedAt,
+                              rec})
+                     .second)
+                continue;
+            report(Severity::Error, undecidedAt->loc,
+                   std::string("this site names the imported generic record `") +
+                       std::string(rec->name) +
+                       "` at a type argument this compilation cannot follow "
+                       "to a concrete instantiation (§3.6 rule 2), and " +
+                       closureWhat() +
+                       " to a `scoped` parameter whose call's bounding object "
+                       "does not resolve to a `using var`/`await using var` "
+                       "local or to `this`: at an instantiation whose type "
+                       "argument is or holds a reference, that closure "
+                       "captures a copy of a receiver value holding borrows "
+                       "(§9.4, §9.7), a capture-bearing closure, which §28.14 "
+                       "admits only under such a bounding object; name `" +
+                       std::string(rec->name) +
+                       "` at a concrete type argument here");
+            continue;
+        }
         for (const GenericReceiverCaptureObligation& o : obligations) {
             if (!o.scopedAdmission || o.record != rec) continue;
             if (!reportedClosure.insert(o.id).second) continue;

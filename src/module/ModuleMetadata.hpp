@@ -351,7 +351,14 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // compiler reading an artifact written before #10445 sees the SAME stamp,
 // computes the OLD (arity-less) mangled name for an imported generic type, and
 // links against a symbol the exporter never emitted.
-inline constexpr std::uint32_t kProducerContentRevision = 5;
+// fix #9293 fix-forward 2 (§9.4, §28.14, §2.8.2 clause 2, v0.361) bumped
+// 5 -> 6: the exporting module now ships a generic record's §28.14 receiver-
+// capture requirement (`MetaGenericParam::requiresBorrowFreeReceiver`, a 4th
+// scalar of GENERIC_BLOCK's REC_SCALARS) and folds it into the semantic hash.
+// An artifact written before it carries no requirement, and a compiler
+// loading it under the same stamp would ADMIT `Rec<C>` in the importer and
+// reproduce the heap-use-after-free the requirement exists to reject.
+inline constexpr std::uint32_t kProducerContentRevision = 6;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
@@ -481,6 +488,23 @@ struct MetaGenericParam {
     // given a predating blob reads the missing 3rd scalar as false — the
     // value every blob had before this field existed.
     bool requiresWellDefinedDefault = false;
+
+    // fix #9293 fix-forward 2 (§9.4, §3.6 rule 2, §9.7, §28.14, §2.8.2
+    // clause 2, v0.361): substituting this parameter of a generic RECORD by a
+    // type that is or holds a reference makes a closure over the record's
+    // receiver, which a member hands to a `scoped` parameter whose call has no
+    // bounding object, capture-bearing — so §28.14 rejects that instantiation.
+    // §9.4: "For a generic value kind both counts are read at each
+    // instantiation (§3.6 rule 2)"; §9.7: a record's reference-typed fields
+    // are borrows. The exporting module judges its own sites; an importer has
+    // no body to judge, so the exporter ships the requirement and the
+    // importer rejects every site that names the record at a borrow-carrying
+    // argument for a flagged parameter (sema/ScopedReceiverRequirement.hpp).
+    //
+    // WIRE: a 4th scalar in GENERIC_BLOCK's REC_SCALARS, additive exactly as
+    // the 3rd (a predating blob reads it as false). A missing flag is the
+    // UNSAFE direction, so kProducerContentRevision moved 5 -> 6.
+    bool requiresBorrowFreeReceiver = false;
 
     bool operator==(const MetaGenericParam&) const;
 };

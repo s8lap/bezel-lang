@@ -20,6 +20,7 @@
 #include "parser/Parser.hpp"
 #include "sema/ExprTypecheck.hpp"
 #include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
+#include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2: the §28.14 receiver-capture requirement
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/SymbolCollection.hpp"
@@ -6716,6 +6717,17 @@ static void loadMetadataPass2(
                     reqDefault.push_back(mg.name);
             if (!reqDefault.empty())
                 publishImportedDefaultRequirement(ctx, t, reqDefault);
+        }
+        // fix #9293 fix-forward 2 (§9.4, §3.6 rule 2, §28.14, §2.8.2 clause
+        // 2, v0.361): the record's §28.14 receiver-capture requirement — the
+        // parameters whose borrow-carrying substitution the importer's
+        // ownership pass rejects at every site naming the record.
+        {
+            std::vector<std::string> reqBorrowFree;
+            for (const MetaGenericParam& mg : td.genericParams)
+                if (mg.requiresBorrowFreeReceiver)
+                    reqBorrowFree.push_back(mg.name);
+            scopedreq::publish(t, reqBorrowFree);
         }
         // fix #3151 (§2.8.3 rule 4, v0.252): mirror the local rule from
         // reconstructTypeSymbol above — push to `baseTypeRefs` and

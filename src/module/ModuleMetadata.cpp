@@ -258,6 +258,9 @@ void hashGeneric(std::uint64_t& h, const MetaGenericParam& g) {
     // the parameter's identity — two blobs that differ only in it are
     // semantically different interfaces, so the hash must separate them.
     hashBool(h, g.requiresWellDefinedDefault);
+    // fix #9293 fix-forward 2 (§28.14, v0.361): likewise the §28.14
+    // receiver-capture requirement.
+    hashBool(h, g.requiresBorrowFreeReceiver);
 }
 
 void hashParam(std::uint64_t& h, const MetaParam& p) {
@@ -662,7 +665,9 @@ bool MetaGenericParam::operator==(const MetaGenericParam& o) const {
            // fix #7094 (§17.11, v0.343): the §17.11 obligation is
            // part of the interface's identity — a blob that carries it and
            // one that does not are different interfaces.
-           requiresWellDefinedDefault == o.requiresWellDefinedDefault;
+           requiresWellDefinedDefault == o.requiresWellDefinedDefault &&
+           // fix #9293 fix-forward 2 (§28.14, v0.361).
+           requiresBorrowFreeReceiver == o.requiresBorrowFreeReceiver;
 }
 
 bool MetaChoicePayloadField::operator==(const MetaChoicePayloadField& o) const {
@@ -976,10 +981,12 @@ void emitGeneric(llvm::BitstreamWriter& w, const MetaGenericParam& g) {
     // `outNullWhen` precedent: a reader predating this scalar never looks
     // past index 1, and a current reader given a predating blob reads the
     // missing 3rd scalar as false.
-    llvm::SmallVector<std::uint64_t, 3> sc{g.constraintTypes.size(),
-                                           g.specialConstraints.size(),
-                                           g.requiresWellDefinedDefault ? 1u
-                                                                         : 0u};
+    // fix #9293 fix-forward 2 (§28.14, v0.361): a 4th scalar carries the
+    // §28.14 receiver-capture requirement, additive the same way.
+    llvm::SmallVector<std::uint64_t, 4> sc{
+        g.constraintTypes.size(), g.specialConstraints.size(),
+        g.requiresWellDefinedDefault ? 1u : 0u,
+        g.requiresBorrowFreeReceiver ? 1u : 0u};
     w.EmitRecord(REC_SCALARS, sc);
     emitString(w, g.name);
     emitString(w, g.variance);
@@ -1940,13 +1947,16 @@ bool readType(Reader& r, MetaType& t) {
 }
 
 bool readGenericBody(Reader& r, MetaGenericParam& g) {
-    llvm::SmallVector<std::uint64_t, 3> sc;
+    llvm::SmallVector<std::uint64_t, 4> sc;
     if (!expectScalars(r, sc) || sc.size() < 2) return false;
     std::uint64_t nConstraints = sc[0];
     // fix #7094 (§17.11, v0.343): the 3rd scalar is the §17.11
     // obligation; absent (a predating blob) reads as false, the value every
     // blob had before the field existed.
     g.requiresWellDefinedDefault = sc.size() >= 3 ? (sc[2] != 0) : false;
+    // fix #9293 fix-forward 2 (§28.14, v0.361): the 4th scalar, absent in a
+    // predating blob (which the stamp refuses anyway).
+    g.requiresBorrowFreeReceiver = sc.size() >= 4 ? (sc[3] != 0) : false;
     if (!expectString(r, g.name)) return false;
     if (!expectString(r, g.variance)) return false;
     if (!readStringList(r, g.specialConstraints)) return false;

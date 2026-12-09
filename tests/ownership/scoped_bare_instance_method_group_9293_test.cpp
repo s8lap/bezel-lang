@@ -128,6 +128,7 @@ using bezel::test::JitResult;
 using bezel::test::ModuleSource;
 using bezel::test::runAot;
 using bezel::test::runAotModules;
+using bezel::test::runAotModulesChecked;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -303,6 +304,55 @@ const char kImportedGenericApp[] =
     "  end Mk; "
     "  public static method Main(): int "
     "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+
+// fix-forward 2's CROSS-MODULE leg: a PUBLIC generic record whose own member
+// hands `this.Get` to a `scoped` parameter with no bounding object. The
+// exporting module names no instantiation; the importer names `Rec<C>`
+// (rejected there, from the requirement the library's metadata ships) or
+// `Rec<int>` (admitted: capture-free there, §9.4).
+const char kPublicGenericRecordLib[] =
+    "module Lib9293P; "
+    "public class H "
+    "  private scoped cb: () -> int; "
+    "  public constructor(scoped f: () -> int) this.cb := f; end constructor; "
+    "  public method Run(): int => cb(); "
+    "end H; "
+    "public record Rec<T>(x: T) "
+    "  public method Get(): int => 7; "
+    "  public method Make(): owned H "
+    "    return new H(this.Get); "
+    "  end Make; "
+    "end Rec;";
+const char kPublicGenericRecordAppAtClass[] =
+    "module App9293P; "
+    "import Lib9293P; "
+    "public class C "
+    "  public v: int; "
+    "  public constructor(x: int) v := x; end constructor; "
+    "end C; "
+    "public static class Program "
+    "  public static method Mk(): owned H "
+    "    var c := new C(7); "
+    "    var r := new Rec<C>(c); "
+    "    return r.Make(); "
+    "  end Mk; "
+    "  public static method Main(): int "
+    "    using var h := Mk(); "
+    "    Console.WriteLine(h.Run()); "
+    "    return 0; "
+    "  end Main; "
+    "end Program;";
+const char kPublicGenericRecordAppAtInt[] =
+    "module App9293Q; "
+    "import Lib9293P; "
+    "public static class Program "
+    "  public static method Main(): int "
+    "    var r := new Rec<int>(1); "
+    "    using var h := r.Make(); "
     "    Console.WriteLine(h.Run()); "
     "    return 0; "
     "  end Main; "
@@ -498,4 +548,39 @@ BEZEL_TEST(scoped_bare_instance_method_group_9293,
         ModuleSource{"Lib9293G", kImportedGenericLib},
         ModuleSource{"App9293G", kImportedGenericApp}};
     expectGenericReceiverRejected(runAotModules(mods, "App9293G"));
+}
+
+// §9.4, §3.6 rule 2, §28.14, §2.8.2 clause 2 (v0.361): the importer's
+// `Rec<C>` site is rejected from the requirement the library's metadata
+// ships (MetaGenericParam::requiresBorrowFreeReceiver). RED on e49f83fdc
+// (admitted) and on the parent commit (the LIBRARY is rejected, with the
+// closure-site message, so the site needle is absent).
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           imported_public_generic_record_rejected_at_the_importers_class_site) {
+    std::vector<ModuleSource> mods{
+        ModuleSource{"Lib9293P", kPublicGenericRecordLib},
+        ModuleSource{"App9293P", kPublicGenericRecordAppAtClass}};
+    JitResult r = runAotModules(mods, "App9293P");
+    expectGenericReceiverRejected(r);
+    BEZEL_EXPECT_TRUE(diagContains(r, "this site names `Rec<C>`"));
+    BEZEL_EXPECT_TRUE(diagContains(r, "a member of the imported record `Rec`"));
+}
+
+// The BOUNDARY CONTROL for the row above (a corpus case cannot express it:
+// the corpus is single-module, `skip:multi-module`). §9.4: at `Rec<int>` the
+// receiver holds no borrow, so `this.Get` is capture-free, and "capture-free
+// callbacks are always admitted" (§28.14). RED on the parent commit (the
+// library is rejected) and on r30-c1; RED under the plausible wrong fix that
+// rejects every importer site of a flagged record whatever its argument.
+BEZEL_TEST(scoped_bare_instance_method_group_9293,
+           imported_public_generic_record_admitted_at_the_importers_int_site) {
+    std::vector<ModuleSource> mods{
+        ModuleSource{"Lib9293P", kPublicGenericRecordLib},
+        ModuleSource{"App9293Q", kPublicGenericRecordAppAtInt}};
+    JitResult r = runAotModulesChecked(mods, "App9293Q");
+    BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "7\n");
+    assertNoLeak(r);
 }

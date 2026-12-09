@@ -83,8 +83,8 @@ namespace {
 //   fix. With the literal 3 the test is RED before the bump (the tip expects
 //   3, the artifact carries 3 → silently accepted → the "must be rejected"
 //   assertion FAILS) and GREEN after (the tip expects 4, the artifact carries
-//   3 → rejected). fix #10445 later bumped the stamp 4 -> 5, so the tip now
-//   expects 5.
+//   3 → rejected). fix #10445 later bumped the stamp 4 -> 5 and fix #9293
+//   5 -> 6, so the tip now expects 6.
 constexpr std::uint32_t kPreBumpStamp = 3;
 
 // The exporting module: a generic class whose body takes `default(T)`. §17.11
@@ -124,14 +124,20 @@ const char* kLocalSrc =
     "end Program;\n";
 
 // The loader's stamp-mismatch diagnostic (ModuleLoader.cpp). The "(got 3,
-// expected 4)" pair (expected 5 since fix #10445) is the observable proof that the producer stamp moved.
+// expected 4)" pair (expected 5 since fix #10445, expected 6 since fix #9293)
+// is the observable proof that the producer stamp moved.
 //
 // fix #10445 (§2.8.3 rule 3, v0.361) bumped the stamp 4 -> 5 (the mangled
 // name of a GENERIC type now carries its own arity, which is importer-visible
 // codegen ABI), so the loader's "expected" side moved with it. The "got 3"
 // side is unchanged: the FORGED artifact still carries the PRE-BUMP stamp 3.
+//
+// fix #9293 fix-forward 2 (§28.14, §2.8.2 clause 2, v0.361) bumped the stamp
+// 5 -> 6 (MetaGenericParam::requiresBorrowFreeReceiver, a new metadata field
+// and a new fold into the semantic hash), so "expected" moved again. The
+// forged artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 5)";
+const char* kStampMismatchPair = "(got 3, expected 6)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable
