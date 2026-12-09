@@ -1215,9 +1215,41 @@ llvm::Type* Emitter::lowerTypeRef(const sema::TypeRef* rt) {
     //     {i8, i32}. `return null` then emits a valid zeroinitializer struct and
     //     `return v` (v:T lowered to the i32 placeholder) wraps as tag=1. The
     //     template is never called; only the per-instantiation specialization is.
+    //
+    // fix #10443 / #10234 (§7.2 / §7.4 / §14.1 / §2.8.3 rule 4, v0.361): the
+    // arm recognized ONLY the PARSED shape of a nullable bare type parameter
+    // (`T?` carrying an `astNode`). An IMPORTED generic's `T?` FIELD reaches
+    // codegen with NO `astNode` — the loader restores the parameter NAME in
+    // `importedName` (#428's shape) — so the arm was SKIPPED and the field
+    // fell through to the Named case below, which resolves the name through
+    // `genericSubst_` and DROPS the nullability. The importer's `T?` slot then
+    // became the bare `int` (4 bytes) where the EXPORTER's erased template
+    // keeps the `{i8, i32}` carrier (8 bytes), and the two layouts disagreed:
+    //   * the `!` / `??` unwrap (#7.4) read an `i32` where sema says `int?`,
+    //     so `CreateExtractValue` was handed a non-aggregate: its result type
+    //     is null and the COMPILER SEGFAULTED inside
+    //     `Emitter::nullablePrimHasValue` (#10443);
+    //   * `instanceLayoutDiffersFromErasedTemplate` compared the importer's
+    //     two WRONG layouts ({i32} against {i32}), concluded "identical", and
+    //     let the EXPORTER's erased body into the dispatch slot — a body that
+    //     GEPs the exporter's offsets, so the class's own `int` field was read
+    //     as 0 (#10234).
+    // One root, two symptoms. The imported shape must lower EXACTLY as the
+    // parsed one does, which is what the second disjunct below admits: the
+    // `importedName` shape #428's Named-case arm already resolves for the
+    // NON-nullable `T`.
+    //
+    // The imported disjunct is the parsed one with its AST replaced by the
+    // loader's `importedName`, so it keeps the parsed shape's SINGLE-PART
+    // requirement: a type parameter is one identifier, and a dotted
+    // `importedName` is a qualified user type (or a type this importer cannot
+    // resolve), never a parameter.
     if (rt->nullable && rt->kind == sema::TypeRef::Kind::Named &&
-        !rt->declaration && rt->astNode && rt->astNode->name &&
-        rt->astNode->name->parts.size() == 1 &&
+        !rt->declaration &&
+        ((rt->astNode && rt->astNode->name &&
+          rt->astNode->name->parts.size() == 1) ||
+         (rt->astNode == nullptr && !rt->importedName.empty() &&
+          rt->importedName.find('.') == std::string_view::npos)) &&
         !isBuiltinTypeRefName(rt->headName())) {
         // fix #6870 (§14.2 / §11.8, v0.343): a type parameter whose
         // constraints make it a REFERENCE (§14.2's `class` arm, or a
