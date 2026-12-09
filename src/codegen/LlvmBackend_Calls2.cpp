@@ -29688,6 +29688,18 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // virtual generic method whose override is `=> $"..."` (an expression body)
     // produces a callable standalone function for dispatch-by-descriptor.
     if (ci.bodyKind == ast::MethodBodyKind::Expression && ci.exprBody) {
+        // #9543 lane G (§28.3.11 *The return slot*, K8, v0.361): open the
+        // function-body ROOT dispose scope around the arrow body, as
+        // emitMethodBody's arrow face does (fix #8905). Without it no
+        // statement encloses the body, so its +1 function-valued temps are
+        // parked LOOSE and `lowerExpr`'s own K8 boundary releases them
+        // before the return-slot mint below retains the result: for
+        // `=> Holder.Pick(c) ?? lambda …` the arm's temp is the cell's ONLY
+        // reference, so the release freed it and the mint retained a freed
+        // cell (heap-use-after-free in the caller). Inside the scope the
+        // temps are discharged just before the return, after the mint.
+        disposeStack_.emplace_back();
+        const std::size_t specArrowScopeDepth = disposeStack_.size() - 1;
         llvm::Value* rv = nullptr;
         // fix #6325 (§15.4 *Collection literals*, v0.338): the generic-
         // specialisation arrow-body face's twin of emitMethodBody's new arm.
@@ -29709,7 +29721,9 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         // `=> throw E`) already terminated the block; otherwise box a value-typed
         // result returned through an Object/interface return type (§8.6).
         if (diverged_) {
-            /* block already terminated */
+            /* block already terminated: the unwind edge discharged the scope */
+            while (disposeStack_.size() > specArrowScopeDepth)
+                disposeStack_.pop_back();
         } else {
             if (rv && ci.returnType)
                 rv = boxForTarget(rv, ctx_.resolvedType(*ci.returnType),
@@ -29765,6 +29779,12 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                     "value (degraded to a zero/null return value) — #2491");
             }
             flushHeldK8RecvTemps();  // fix #9864: the body's K8 boundary
+            // The root scope opened above, discharged innermost-first, THEN
+            // the return (emitMethodBody's arrow-face order, §28.3).
+            while (disposeStack_.size() > specArrowScopeDepth) {
+                emitDisposals(disposeStack_.back());
+                disposeStack_.pop_back();
+            }
             if (!emitReturn(specFn, rv)) emitImplicitReturn(specFn);
         }
     } else {
