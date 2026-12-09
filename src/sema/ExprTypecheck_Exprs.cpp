@@ -16143,6 +16143,60 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             }
             return false;
         };
+        // fix #10073 (§14.5 phase 2, v0.361): the callee's OWN type
+        // parameters a type mentions, by name — the diagnostic names the open
+        // one ("the type parameter `R`"), so it must be the NAME the
+        // declaration gave it, not a position.
+        std::function<void(const TypeRef*, std::vector<std::string>&)>
+            collectOwnGenericNames =
+                [&](const TypeRef* t, std::vector<std::string>& out) {
+            if (!t) return;
+            if (t->kind == TypeRef::Kind::Named) {
+                const std::string_view h = t->headName();
+                if (!h.empty() && calleeOwnGenericNames.count(h) &&
+                    std::find(out.begin(), out.end(), h) == out.end())
+                    out.push_back(std::string(h));
+                for (const TypeRef* ga : t->genericArgs)
+                    collectOwnGenericNames(ga, out);
+            } else if (t->kind == TypeRef::Kind::Function) {
+                for (const auto& fp : t->funcParams)
+                    collectOwnGenericNames(fp.type, out);
+                collectOwnGenericNames(t->funcReturn, out);
+            } else if (t->kind == TypeRef::Kind::InlineArray) {
+                collectOwnGenericNames(t->arrayElement, out);
+            }
+        };
+        // fix #10073 (§14.5 phase 2, v0.361): does a LATER lambda-literal
+        // argument of this call bind the callee's type parameter `nm`?  The
+        // binding a lambda argument produces is its INFERRED RETURN type
+        // unified against its formal's return slot (§14.5 phase 2: "the
+        // lambda's inferred return type then unifies against the function
+        // type's return position, binding type parameters still free"), so a
+        // later lambda binds `nm` exactly when that lambda's formal's RETURN
+        // slot names it.  The later argument's formal is the one §22.5 binds
+        // it to (`formalIndexOf2`), named arguments included.
+        auto laterLambdaBindsName = [&](std::size_t pos,
+                                        const std::string& nm) -> bool {
+            for (std::size_t i = pos + 1; i < ce->args.size(); ++i) {
+                const auto& ea = ce->args[i];
+                if (!ea.value) continue;
+                if (!dynamic_cast<const ast::LambdaExpr*>(ea.value.get()))
+                    continue;
+                const std::size_t fi = formalIndexOf2(i);
+                if (!calleeMd2 || fi >= calleeMd2->params.size()) continue;
+                const TypeRef* ft = calleeMd2->params[fi].type
+                    ? ctx_.resolvedType(*calleeMd2->params[fi].type)
+                    : nullptr;
+                if (!ft || ft->kind != TypeRef::Kind::Function ||
+                    !ft->funcReturn)
+                    continue;
+                std::vector<std::string> names;
+                collectOwnGenericNames(ft->funcReturn, names);
+                for (const std::string& n : names)
+                    if (n == nm) return true;
+            }
+            return false;
+        };
         // fix #5117 (§14.2, v0.307): build `methodSubst` from the explicit
         // method type arguments in the call expression, so that `formalFnParamType2`
         // can substitute method generics (U) that appear inside a Named type's
@@ -16694,6 +16748,94 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     codegenBinds2(
                         ctx_.resolvedType(*calleeMd2->params[fi].type), at,
                         codegenBound);
+            }
+            // fix #10073 (§14.5 phase 2, §27.4, §22.5, v0.361): phase 2 is
+            // ONE left-to-right pass over the call's lambda-literal arguments,
+            // and a lambda is typed at ITS OWN turn — "For each lambda-literal
+            // argument in argument order: the bindings established so far are
+            // substituted into its parameter's function type; if every
+            // parameter position of the lambda is then closed, the lambda's
+            // parameters take those types … If a lambda's parameter positions
+            // are still open after this phase, inference fails: annotate the
+            // lambda's parameters or supply explicit type arguments"
+            // (§14.5).  A lambda whose parameter position is still OPEN at
+            // its own turn is never revisited: the phase's only
+            // cross-argument rule points one way ("A later function-typed
+            // argument may use bindings an EARLIER one produced"), so a
+            // binding a LATER argument produces never reaches back.
+            //
+            // THE DEFECT (#10073).  Such a lambda was left UNTYPED: the
+            // compile was ADMITTED, the lambda was lowered at the
+            // placeholder, and the program printed an empty line or SEGV'd
+            // (`G.Two2(lambda(r) => (r + 1).ToString(), lambda(v) => v * 10,
+            // 3)` over `Two2<T, R>(g: (R) -> string, f: (T) -> R, x: T)`) —
+            // instead of the compile error the phase's closing sentence
+            // requires.  This is the report the phase owes.
+            //
+            // It is made only where the call is ACCEPTED otherwise: the open
+            // type parameter must be one a LATER lambda-literal argument
+            // binds, so the call's own inference succeeds and this lambda is
+            // the only thing left untyped.  A call whose open parameter is
+            // bound by NOTHING is already rejected by the call's own
+            // inference ("cannot infer the type argument"), and that verdict
+            // is unchanged here.  The check therefore runs BEFORE the
+            // `inferred.empty()` bail below: a call whose only binding
+            // comes from the later lambda has no binding yet at this turn.
+            if (deferredLam2[pos]) {
+                TypeRef* substPt = substituteReturnType(pt, inferred);
+                if (substPt && substPt->kind == TypeRef::Kind::Function) {
+                    const ast::LambdaExpr* lam =
+                        dynamic_cast<const ast::LambdaExpr*>(
+                            ce->args[pos].value.get());
+                    for (std::size_t i = 0; i < substPt->funcParams.size();
+                         ++i) {
+                        const TypeRef* st = substPt->funcParams[i].type;
+                        if (!st || !mentionsOwnGeneric(st)) continue;
+                        // Only an UNANNOTATED parameter needs the inference:
+                        // §14.5 phase 1 makes a lambda's annotated parameter
+                        // types self-determined, so a written type closes the
+                        // position by itself.
+                        if (!lam || i >= lam->params.size() ||
+                            lam->params[i].type)
+                            continue;
+                        // The open type parameter's NAME.
+                        std::vector<std::string> open;
+                        collectOwnGenericNames(st, open);
+                        if (open.empty()) continue;
+                        if (!laterLambdaBindsName(pos, open.front())) continue;
+                        // The named spelling's advice: §22.5 binds a named
+                        // argument to its parameter, and the phase's order is
+                        // the call-site TEXTUAL order ("Argument order" means
+                        // call-site textual order, named arguments included),
+                        // so writing the binding argument first fixes the
+                        // call.
+                        bool namedCall = false;
+                        for (const auto& ea : ce->args)
+                            if (!ea.name.empty()) namedCall = true;
+                        const std::string pname(lam->params[i].name);
+                        const SourceLocation at =
+                            lam->params[i].loc.line ? lam->params[i].loc
+                                                    : lam->span.begin;
+                        ctx_.diagnostics().report(
+                            Severity::Error, at,
+                            "the parameter `" + pname + "` of this lambda "
+                            "cannot be typed: the callee's type parameter `" +
+                            open.front() +
+                            "` is still free at this argument's turn, and "
+                            "§14.5 phase 2 types the call's lambda-literal "
+                            "arguments in argument order — a binding a later "
+                            "argument produces does not reach back to this "
+                            "one, so the lambda's parameter position stays "
+                            "open (§14.5, §27.4, §22.5); annotate the "
+                            "lambda's parameter, or supply explicit type "
+                            "arguments" +
+                            (namedCall
+                                 ? ", or write the argument that binds `" +
+                                       open.front() + "` first"
+                                 : std::string()) +
+                            " (§14.5)");
+                    }
+                }
             }
             if (inferred.empty()) return nullptr;
             for (const auto& [nm, b] : inferred)
