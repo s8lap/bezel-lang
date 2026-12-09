@@ -7146,6 +7146,33 @@ bool ExprTC::sourceIsConcreteClassRecordIntoBareTypeParam(
            from->declaration->kind == ast::TypeDeclKind::Record;
 }
 
+// fix #8687 / #10470 (§5.1, §3.6 rule 2, §14.2, §22.5, §22.10, v0.361) —
+// see the declaration in ExprTypecheck_impl.hpp for the full rationale. The
+// #8687 GATE, shared by the two optional-parameter default sites: a
+// CONCRETE PRIMITIVE source into a BARE type-parameter target.
+//
+// The two tests mirror the #4810 arm's own, so the arm this unblocks is the
+// arm that decides the verdict and owns the wording.
+bool ExprTC::paramDefaultIsPrimitiveIntoTypeParam(
+    const TypeRef* paramType, const TypeRef* defaultType) const {
+    if (!paramType) return false;
+    // The target test mirrors the #4810 arm's own: a bare Named ref with no
+    // owning declaration and no generic arguments, never an alias-qualified
+    // built-in (§2.2, #5241), whose head name is one of the enclosing
+    // scope's own type parameters.
+    const bool toIsBareTypeParam =
+        paramType->kind == TypeRef::Kind::Named && !paramType->declaration &&
+        paramType->genericArgs.empty() &&
+        !paramType->isAliasQualifiedBuiltin() &&
+        currentScopeGenericParamNames().count(paramType->headName());
+    // The source test mirrors it too: a concrete primitive (the `Object`
+    // spelling is the boxing target, not a source).
+    const bool fromIsConcretePrimitive =
+        defaultType && defaultType->kind == TypeRef::Kind::Primitive &&
+        defaultType->primitive != PrimitiveType::Object;
+    return toIsBareTypeParam && fromIsConcretePrimitive;
+}
+
 // §14.1 / §12.9 (#4199) — see the header comment. The enclosing type's own
 // generic params, the enclosing method's own, and (§26.4/#3083) an enclosing
 // extension's target-type parameter names.
@@ -27602,65 +27629,13 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
         // filed as a follow-up if anyone reports it as a problem. The
         // common, correct shape (the default reads earlier parameters
         // only) is what this pass enables.
-        if (td->kind == ast::TypeDeclKind::Class &&
-            td->hasPositionalFields) {
-            Scope posScope;
-            posScope.parent = declRootScope();
-            if (currentType_) {
-                for (Symbol* mem : currentType_->members) {
-                    if (auto* fs = dynamic_cast<FieldSymbol*>(mem)) {
-                        if (fs->posParam && !fs->name.empty()) {
-                            posScope.names[fs->name] = fs;
-                        }
-                    }
-                }
-            }
-            if (!posScope.names.empty()) {
-                Scope* saveScope = currentScope_;
-                currentScope_ = &posScope;
-                for (const auto& pf : td->positionalFields) {
-                    if (pf.defaultValue) {
-                        bool saveIFI = inFieldInitializer_;
-                        bool savePCD = inPrimaryCtorDefault_;
-                        inFieldInitializer_ = true;
-                        inPrimaryCtorDefault_ = true;
-                        visitExpr(*pf.defaultValue);
-                        inFieldInitializer_ = saveIFI;
-                        inPrimaryCtorDefault_ = savePCD;
-                        // fix #3750 (§22.10 "primary constructors" /
-                        // §22.5 "Defaults and modifiers" / §28.3 rule 5 /
-                        // §28.9, v0.286): a primary-ctor positional field's
-                        // `:= Expr` default is exactly the same shape as a
-                        // METHOD parameter's default — `runMethodBody` already
-                        // runs this exact check on method/ctor parameter
-                        // defaults (line 11096), but the primary-ctor
-                        // positional-fields loop was missing it. Mirror that
-                        // check here so `class Holder(a: int, r: Res := new
-                        // Res(77))` is rejected the same way
-                        // `public method M(h: Res := new Res())` already is.
-                        // A trivial-dispose producer stays admissible per the
-                        // spec's "stays admissible on either form" clause —
-                        // the predicate itself excludes trivial-dispose.
-                        if (pf.modifier.empty() &&
-                            exprIsOwnedProducerOfNonTrivialDisposeClass(
-                                *pf.defaultValue)) {
-                            ctx_.diagnostics().report(
-                                Severity::Error, pf.defaultValue->span.begin,
-                                std::string("default value of primary "
-                                            "constructor parameter `") +
-                                    std::string(pf.name) +
-                                    "` produces an owned value of "
-                                    "non-trivial-dispose class type, which "
-                                    "would have no owner to discharge it; "
-                                    "declare the parameter `owned` to receive "
-                                    "it, or use a trivial-dispose default "
-                                    "(§22.5)");
-                        }
-                    }
-                }
-                currentScope_ = saveScope;
-            }
-        }
+        // fix #10470 (§22.10, v0.361): the primary-constructor parameter
+        // defaults are visited and checked by ONE function, shared with the
+        // NESTED class declaration (`visitMember`'s `NestedTypeMember` arm) —
+        // a nested class's header defaults are the same §22.10 position and
+        // the same §22.5 rule. The function guards itself on "a class with
+        // positional fields".
+        visitPrimaryCtorDefaults(*td);
         // fix #4549 (§12.8 "Constructor chaining" / §22.5 / §22.7 / §22.10,
         // v0.306): the IMPLICIT `base()` chain, checked against §12.8's own
         // requirement on it.
@@ -28188,6 +28163,129 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
         currentType_ = save;
         currentExtension_ = saveExt;
     }
+}
+
+// fix #10470 (§22.10 "Primary constructors" / §22.5 "Optional parameters and
+// named arguments", v0.361) — the class header's parameter DEFAULT site.
+//
+// §22.10 puts a primary-constructor parameter's `:= Expr` default in the
+// class HEADER, and §22.5 requires that default-value expression to be
+// type-compatible with the parameter's declared type ("the same rule" §5.1
+// names for default-argument typing). The METHOD / declared-constructor
+// parameter default site has run that check since #8687 (v0.361); the
+// primary-constructor site ran NO assignability check at all — only the
+// #3750 owned-producer check — so a parameter typed by a bare type parameter
+// accepted a concrete primitive default.
+//
+// MEASURED on r30-c1 (f49a3515d), `class Box<T>(x: T, z: T := 5)` compiled
+// clean and `new Box<string>("a")` SEGFAULTED at runtime (rc 139) after
+// printing `a` — the §22.10 twin of #8687's malformed-IR crash. The
+// sibling shapes were already rejected: a declared constructor
+// (`constructor(x: T, z: T := 5)`) and a record's declared constructor go
+// through `runMethodBody`, so #8687 already covers them.
+//
+// A RECORD's positional list admits no default at all (A.3
+// `PositionalField ::= Identifier ":" Type SerializedClause?` — the parser
+// uses `parsePositionalFieldList` for a record and `parseParamList` for a
+// class), so `record Rec<T>(x: T, z: T := 5)` is a PARSE error and there is
+// no record-primary-ctor site to screen.
+//
+// The §5.1 check itself is the #8687 GATE, shared with the method / declared
+// -constructor parameter site (`paramDefaultIsPrimitiveIntoTypeParam`): a
+// CONCRETE PRIMITIVE source into a BARE type-parameter target. It is
+// deliberately narrow, and the wording is the #8687 wording — the SAME
+// diagnostic text the method site reports, so one rule, one needle.
+//
+// The general (non-type-parameter) assignability check — the
+// `!mentionsUnsubstitutedTypeParam(pty)` arm the method site also runs — is
+// NOT added here: that is a DIFFERENT defect (a concrete-typed primary-ctor
+// parameter whose default has an unrelated type, e.g. `class Box(x: int, y:
+// string := 5)`, is admitted and segfaults at runtime), filed separately.
+void ExprTC::visitPrimaryCtorDefaults(const ast::TypeDecl& td) {
+    if (td.kind != ast::TypeDeclKind::Class || !td.hasPositionalFields)
+        return;
+    Scope posScope;
+    posScope.parent = declRootScope();
+    if (currentType_) {
+        for (Symbol* mem : currentType_->members) {
+            if (auto* fs = dynamic_cast<FieldSymbol*>(mem)) {
+                if (fs->posParam && !fs->name.empty()) {
+                    posScope.names[fs->name] = fs;
+                }
+            }
+        }
+    }
+    if (posScope.names.empty()) return;
+    Scope* saveScope = currentScope_;
+    currentScope_ = &posScope;
+    for (const auto& pf : td.positionalFields) {
+        if (!pf.defaultValue) continue;
+        bool saveIFI = inFieldInitializer_;
+        bool savePCD = inPrimaryCtorDefault_;
+        inFieldInitializer_ = true;
+        inPrimaryCtorDefault_ = true;
+        visitExpr(*pf.defaultValue);
+        inFieldInitializer_ = saveIFI;
+        inPrimaryCtorDefault_ = savePCD;
+        // fix #3750 (§22.10 "primary constructors" /
+        // §22.5 "Defaults and modifiers" / §28.3 rule 5 /
+        // §28.9, v0.286): a primary-ctor positional field's
+        // `:= Expr` default is exactly the same shape as a
+        // METHOD parameter's default — `runMethodBody` already
+        // runs this exact check on method/ctor parameter
+        // defaults (line 11096), but the primary-ctor
+        // positional-fields loop was missing it. Mirror that
+        // check here so `class Holder(a: int, r: Res := new
+        // Res(77))` is rejected the same way
+        // `public method M(h: Res := new Res())` already is.
+        // A trivial-dispose producer stays admissible per the
+        // spec's "stays admissible on either form" clause —
+        // the predicate itself excludes trivial-dispose.
+        if (pf.modifier.empty() &&
+            exprIsOwnedProducerOfNonTrivialDisposeClass(
+                *pf.defaultValue)) {
+            ctx_.diagnostics().report(
+                Severity::Error, pf.defaultValue->span.begin,
+                std::string("default value of primary "
+                            "constructor parameter `") +
+                    std::string(pf.name) +
+                    "` produces an owned value of "
+                    "non-trivial-dispose class type, which "
+                    "would have no owner to discharge it; "
+                    "declare the parameter `owned` to receive "
+                    "it, or use a trivial-dispose default "
+                    "(§22.5)");
+        }
+        // fix #10470 (§5.1, §3.6 rule 2, §14.2, §22.5, §22.10, v0.361):
+        // the §5.1 screen the method / declared-constructor parameter
+        // default site runs (#8687), at the §22.10 position. §5.1's
+        // implicit-conversion list names a type parameter only as the SOURCE
+        // of a conversion, so no row converts a concrete primitive to a
+        // bare type parameter; a constraint ADMITS substitutions (§14.2) and
+        // creates no conversion; and §3.6 rule 2 type-checks a body under
+        // the WEAKEST assumption its constraints establish, so the default
+        // must be assignable to EVERY admitted substitution (`int` is not
+        // one of them — a `string` is admitted under `notnull`, a record
+        // under `value`, no primitive at all under `class`).
+        //
+        // The wording is the #8687 wording, unchanged: the same site phrase
+        // ("the default value of parameter `z`") and the same general-arm
+        // text the #4810 arm owns, so one rule, one needle.
+        if (pf.type) {
+            if (TypeRef* pty = ctx_.resolvedType(*pf.type)) {
+                const TypeRef* dvTy = ctx_.exprType(*pf.defaultValue);
+                if (paramDefaultIsPrimitiveIntoTypeParam(pty, dvTy)) {
+                    checkAssignable(
+                        ctx_.exprType(*pf.defaultValue), pty,
+                        pf.defaultValue->span.begin,
+                        std::string("default value of parameter `") +
+                            std::string(pf.name) + "`",
+                        pf.defaultValue.get());
+                }
+            }
+        }
+    }
+    currentScope_ = saveScope;
 }
 
 // Param-symbol lookup for the in-progress method/ctor on currentType_.
@@ -28772,21 +28870,10 @@ void ExprTC::runMethodBody(
         if (params[i].type) {
             if (TypeRef* pty = ctx_.resolvedType(*params[i].type)) {
                 const TypeRef* dvTy = ctx_.exprType(*params[i].defaultValue);
-                // The target test mirrors the #4810 arm's own: a bare Named
-                // ref with no owning declaration and no generic arguments,
-                // never an alias-qualified built-in (§2.2, #5241), whose head
-                // name is one of the enclosing scope's own type parameters.
-                const bool toIsBareTypeParam =
-                    pty->kind == TypeRef::Kind::Named && !pty->declaration &&
-                    pty->genericArgs.empty() &&
-                    !pty->isAliasQualifiedBuiltin() &&
-                    currentScopeGenericParamNames().count(pty->headName());
-                // The source test mirrors it too: a concrete primitive (the
-                // `Object` spelling is the boxing target, not a source).
-                const bool fromIsConcretePrimitive =
-                    dvTy && dvTy->kind == TypeRef::Kind::Primitive &&
-                    dvTy->primitive != PrimitiveType::Object;
-                if ((toIsBareTypeParam && fromIsConcretePrimitive) ||
+                // The #8687 GATE — shared with the class primary-constructor
+                // parameter default site (`visitPrimaryCtorDefaults`), which
+                // is the same §22.5 rule at the §22.10 position.
+                if (paramDefaultIsPrimitiveIntoTypeParam(pty, dvTy) ||
                     !mentionsUnsubstitutedTypeParam(pty))
                     checkAssignable(
                         ctx_.exprType(*params[i].defaultValue), pty,
@@ -30939,6 +31026,18 @@ void ExprTC::visitMember(const ast::Member& m) {
             for (const auto& innerM : nt->decl->members) {
                 if (innerM) visitMember(*innerM);
             }
+            // fix #10470 (§22.10, §22.5, v0.361): a NESTED class's
+            // primary-constructor parameter defaults are the same §22.10
+            // position and the same §22.5 rule as a top-level class's, and
+            // they were visited NOWHERE — `visitTopDecl`'s primary-ctor loop
+            // covers a top-level declaration only, so a nested class's
+            // header defaults were never type-checked at all (not even
+            // `visitExpr`-ed: `class Outer { class Inner(x: int, y: int :=
+            // undefinedThing) }` reported NOTHING on the pre-fix base).
+            // The one function, both positions — and AFTER the nested
+            // class's own members, exactly as `visitTopDecl` orders the
+            // top-level class's.
+            visitPrimaryCtorDefaults(*nt->decl);
             // fix #5151 (§12.8 / Appendix C.5, v0.309): same cycle check as
             // `visitTopDecl`'s, for a NESTED type's own constructors.
             checkConstructorChainCycles(nested);

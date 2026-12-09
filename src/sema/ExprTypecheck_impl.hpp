@@ -3065,6 +3065,51 @@ private:
         bool allowMethodRefOverloadSelection = true,
         bool allowDictionaryEntrySource = false);
 
+    // fix #8687 / #10470 (§5.1, §3.6 rule 2, §14.2, §22.5, §22.10, v0.361):
+    // the #8687 GATE — a CONCRETE PRIMITIVE source into a BARE type-parameter
+    // target — shared by the TWO optional-parameter default sites: a method /
+    // constructor parameter (§22.5) and a class primary-constructor parameter
+    // (§22.10). ONE predicate, both sites: the two sites differ only in
+    // WHETHER the §14.1 deferral applies, and the gate is the part they
+    // share.
+    //
+    // §5.1's implicit-conversion list names a type parameter only as the
+    // SOURCE of a conversion: no row converts a concrete type to a type
+    // parameter. A constraint ADMITS substitutions (§14.2) and creates no
+    // conversion, and §3.6 rule 2 type-checks a body under the WEAKEST
+    // assumption its constraints establish — so a default value of type
+    // `int` is not assignable to a parameter typed `T` under ANY constraint
+    // (`string` is admitted under `notnull`, a record under `value`, no
+    // primitive at all under `class`).
+    //
+    // The two tests mirror the #4810 arm's own, so the arm this unblocks is
+    // the arm that decides the verdict and owns the wording:
+    //   * the TARGET is a bare `Named` ref with no owning declaration and no
+    //     generic arguments, never an alias-qualified built-in (§2.2, #5241),
+    //     whose head name is one of the enclosing scope's own type parameters;
+    //   * the SOURCE is a concrete primitive — the `Object` spelling is the
+    //     boxing target, not a source.
+    //
+    // Everything else keeps the §14.1 deferral: #2926 measured a false
+    // reject at the field site when the deferral was dropped wholesale
+    // (`public V: U := Box.Noop;` reached checkAssignable's
+    // Function→non-Function arm), and the same deferral guards these sites
+    // for the same reason. A source that is itself a type parameter
+    // (`z: T := x`), a `default(T)` (§17.11), or a concrete class/record
+    // (#5469) is NOT this arm's trigger set and stays deferred.
+    bool paramDefaultIsPrimitiveIntoTypeParam(
+        const TypeRef* paramType, const TypeRef* defaultType) const;
+
+    // fix #10470 (§22.10 "Primary constructors" / §22.5, v0.361): the
+    // primary-constructor parameter DEFAULT site — the class header's
+    // `:= Expr` defaults (§22.10) — visited and checked for a class
+    // declaration. ONE function, every class: the top-level declaration
+    // (`visitTopDecl`) and a NESTED class declaration
+    // (`visitMember`'s `NestedTypeMember` arm) both call it, because a
+    // nested class's header defaults are the same §22.10 position and the
+    // same §22.5 rule.
+    void visitPrimaryCtorDefaults(const ast::TypeDecl& td);
+
     // §5.1 "Constant narrowing" (#2925) — the ONE definition of the rule, for
     // every §5.1 conversion site. Verbatim (v0.240):
     //
