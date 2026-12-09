@@ -11329,6 +11329,46 @@ private:
     // `spec85QualifiedTypeName` below for observable §8.5 output; this is the
     // LINKER spelling and is deliberately not the same string, for the same
     // reason that helper is deliberately a separate function.
+    // fix #10445 (§2.8.3 rule 3, v0.361): the type's OWN generic arity is the
+    // LAST component of rule 3's identity ("its declaring module name, its
+    // qualified type name (including any enclosing-type path, §11.6, each
+    // enclosing type in it keyed with its own generic arity, ...), and its
+    // generic arity"), so it belongs in the LINKER name too. The ENCLOSING
+    // types' arities are already carried by `enclosingTypePath`
+    // (`TypeSymbol::arityEnclosingPath()`, §11.6 / #3574); the type's OWN was
+    // missing, and a module may declare a non-generic `Box` and a generic
+    // `Box<T>` — TWO DISTINCT types under rule 3 — whose symbols were then
+    // emitted under ONE name.
+    //
+    // MEASURED on the issue's own repro (before this fix): a module declaring
+    // ONLY `public class Box<T>` and a module declaring ONLY
+    // `public class Box` emitted BYTE-IDENTICAL mangled symbol sets
+    // (`bz$M.Box$Dispose`, `vt$M.Box`, `td$M.Box`, `itmap$M.Box`,
+    // `bz$eq$M.Box`, `bz$hash$M.Box`, `bz$tostr$M.Box`), so a module
+    // declaring BOTH twins emitted two definitions of `bz$M.Box$Dispose` and
+    // two of `vt$M.Box` / `td$M.Box` — the linker sees a duplicate-symbol
+    // collision.
+    //
+    // The spelling is ".<arity>", the same convention
+    // `TypeSymbol::arityEnclosingPath()` uses for an ENCLOSING type's arity
+    // ("Outer+1+Inner"), and it is unambiguous: a type name is an identifier
+    // (never a number), so a trailing ".<digits>" can only be the arity, and
+    // a module name is dotted but can never end in a numeric component. It is
+    // NOT '$': '$' is this scheme's FIELD separator, and the tooling splits
+    // symbol names on it (see the '+' note above).
+    //
+    // The component is added for EVERY generic type, so a generic-only
+    // program's mangled names DO move (".<arity>" appears on each). That is
+    // accepted: the coordinator ruling on #10445 waives the issue's second
+    // constraint ("a generic-only program's pinned names must not move"),
+    // because the spec fixes no linker spelling and §2.8.5 disclaims ABI
+    // stability (https://github.com/s8lap/bezel-lang/issues/10445#issuecomment-7537393641).
+    //
+    // The arity is a property of the TYPE, not of the module's other
+    // declarations, so an exporter and every importer compute the same name
+    // from the same `TypeSymbol` — the §2.8.2 clause-3 agreement requirement
+    // holds without any metadata change beyond the importer-visible ABI
+    // stamp (`kProducerContentRevision`).
     static std::string mangledTypeName(const sema::TypeSymbol* ts) {
         if (!ts) return "";
         std::string cls(ts->name);
@@ -11340,6 +11380,8 @@ private:
                 if (c == '.') c = '+';
             cls = path + "+" + cls;
         }
+        if (!ts->genericParams.empty())
+            cls += "." + std::to_string(ts->genericParams.size());
         if (ts->moduleName.empty()) return cls;
         return ts->moduleName + "." + cls;
     }

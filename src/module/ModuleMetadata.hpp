@@ -339,7 +339,19 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // the SAME stamp and LOADS IT SILENTLY: the obligation's fold is missing, the
 // importer judges the instantiation against an empty obligation set, ACCEPTS
 // it, and the program SEGFAULTS (exit 139) instead of being rejected.
-inline constexpr std::uint32_t kProducerContentRevision = 4;
+// fix #10445 (§2.8.3 rule 3, v0.361) bumped 4 -> 5: the LINKER name of a
+// GENERIC type now carries the type's own generic arity
+// (`Emitter::mangledTypeName`, "M.Box.1" beside "M.Box"), because rule 3 keys
+// a type's program-wide identity by "its declaring module name, its qualified
+// type name ... and its generic arity", and a module may declare a non-generic
+// `Box` and a generic `Box<T>` — two DISTINCT types whose symbols were
+// emitted under ONE name. The mangled names ARE the importer-visible codegen
+// ABI (the names an importer must reproduce to link against the exporter's
+// object), and this stamp exists to police exactly that: without the bump, a
+// compiler reading an artifact written before #10445 sees the SAME stamp,
+// computes the OLD (arity-less) mangled name for an imported generic type, and
+// links against a symbol the exporter never emitted.
+inline constexpr std::uint32_t kProducerContentRevision = 5;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 

@@ -98,7 +98,7 @@ std::string compileAndCaptureIR(const std::string& source) {
 // — never a `bz$<Type>` PREFIX. #1488 module-qualifies every cross-module
 // symbol (`bz$<module>.<Type>...`) and #1513's per-instantiation guard adds a
 // SECOND qualifier on top of that (`bz$<module>.<Type>$<type-arg-mangle>$...`,
-// e.g. `bz$M.Reg$int$ensureinit`) — a prefix-anchored marker breaks the moment
+// e.g. `bz$M.Reg.1$int$ensureinit`) — a prefix-anchored marker breaks the moment
 // either qualifier changes (this exact failure mode broke
 // static_init_atomic_1391_test.cpp's own marker once already, per that file's
 // comment). The trailing `"() {` distinguishes the DEFINITION from a CALL
@@ -106,12 +106,17 @@ std::string compileAndCaptureIR(const std::string& source) {
 // whose `()` is followed by a newline, not ` {`.
 //
 // For the per-instantiation case this file also needs to tell the TEMPLATE-
-// level ensureinit (`bz$M.Reg$ensureinit`, non-generic-instantiation, always
+// level ensureinit (`bz$M.Reg.1$ensureinit`, non-generic-instantiation, always
 // present but a no-op/dead path for a generic type per emitEnsureInitFns'
 // #796 comment) apart from the INSTANTIATION-level one this fix added
-// (`bz$M.Reg$int$ensureinit`) — both contain "Reg" and "ensureinit". Anchoring
+// (`bz$M.Reg.1$int$ensureinit`) — both contain "Reg" and "ensureinit".
+// Anchoring
 // on the instantiation mangle (`"int$ensureinit"...`) rather than just
-// `"Reg$ensureinit"` picks the right one specifically.
+// `"Reg.1$ensureinit"` picks the right one specifically.
+//
+// fix #10445 (§2.8.3 rule 3, v0.361): a GENERIC type's mangled name carries
+// its OWN arity ("M.Reg.1" beside "M.Reg"), so the two names above moved by
+// one component.
 std::string sliceEnsureInit(const std::string& ir, const std::string& marker) {
     std::string full = marker + "\"() {";
     auto start = ir.find(full);
@@ -214,7 +219,7 @@ BEZEL_TEST(generic_static_atomic_1513,
 }
 
 // Sanity/negative check: the marker discipline itself. The TEMPLATE-level
-// ensureinit (`bz$M.Reg$ensureinit`, always emitted for a type with static
+// ensureinit (`bz$M.Reg.1$ensureinit`, always emitted for a type with static
 // state per emitEnsureInitFns, but a dead/no-op path for a GENERIC type since
 // nothing ever calls it — #796's own comment) must NOT be what
 // sliceEnsureInit("int$ensureinit") finds; confirms the instantiation-mangle
@@ -226,13 +231,16 @@ BEZEL_TEST(generic_static_atomic_1513,
     std::string ir = compileAndCaptureIR(kSource);
     BEZEL_EXPECT_TRUE(!ir.empty());
     // The template-level ensureinit exists (dead code, but still emitted)...
-    BEZEL_EXPECT_TRUE(ir.find("Reg$ensureinit\"() {") != std::string::npos);
+    // fix #10445 (§2.8.3 rule 3, v0.361): a GENERIC type's mangled name
+    // carries its OWN arity, so the template-level ensureinit is
+    // "bz$M.Reg.1$ensureinit" (was "bz$M.Reg$ensureinit").
+    BEZEL_EXPECT_TRUE(ir.find("Reg.1$ensureinit\"() {") != std::string::npos);
     // ...and is InternalLinkage (per-module, never exported for a generic
     // type — emitEnsureInitFns' own "generics: cross-module deferred" gate),
     // unlike the LinkOnceODR per-instantiation one this fix added.
     std::string fn = sliceEnsureInit(ir, "int$ensureinit");
     BEZEL_EXPECT_TRUE(!fn.empty());
-    BEZEL_EXPECT_TRUE(ir.find("define linkonce_odr void @\"bz$M.Reg$int$ensureinit\"") !=
+    BEZEL_EXPECT_TRUE(ir.find("define linkonce_odr void @\"bz$M.Reg.1$int$ensureinit\"") !=
                        std::string::npos);
 }
 

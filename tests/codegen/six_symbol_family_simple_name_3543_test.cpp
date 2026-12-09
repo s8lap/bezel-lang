@@ -202,10 +202,15 @@ BEZEL_TEST(six_symbol_family_simple_name_3543,
     // Each Ord class implements IComparable, so an itab per class. The
     // interface is module-qualified (#3543 (c) head fix), so the full name
     // is `itab$M.Outer{1,2}+Ord$System.IComparable`.
+    //
+    // fix #10445 (§2.8.3 rule 3, v0.361): the SYNTHESIZED builtin interface
+    // `IComparable<T>` is a GENERIC type (arity 1), so its own mangled name
+    // carries the arity component ("System.IComparable.1") — the same rule
+    // that gives a user-declared `Box<T>` the name "M.Box.1".
     BEZEL_EXPECT_TRUE(ir.find(
-        "\"itab$M.Outer1+Ord$System.IComparable\"") != std::string::npos);
+        "\"itab$M.Outer1+Ord$System.IComparable.1\"") != std::string::npos);
     BEZEL_EXPECT_TRUE(ir.find(
-        "\"itab$M.Outer2+Ord$System.IComparable\"") != std::string::npos);
+        "\"itab$M.Outer2+Ord$System.IComparable.1\"") != std::string::npos);
 }
 
 // --- (b) itmap$<T> family: itmap$ + class, at line 4851 (class vtable) and
@@ -235,7 +240,11 @@ BEZEL_TEST(six_symbol_family_simple_name_3543,
     BEZEL_EXPECT_TRUE(!ir.empty());
     // Post-fix: `td$System.IComparable` is the head descriptor for the
     // synthesized builtin IComparable (LinkOnceODR per #2776 / §2.8.3 rule 5).
-    BEZEL_EXPECT_TRUE(ir.find("\"td$System.IComparable\"") != std::string::npos);
+    //
+    // fix #10445 (§2.8.3 rule 3, v0.361): the synthesized `IComparable<T>` is
+    // a GENERIC type (arity 1), so its own mangled name carries the arity
+    // component: `td$System.IComparable.1`.
+    BEZEL_EXPECT_TRUE(ir.find("\"td$System.IComparable.1\"") != std::string::npos);
     // Pre-fix: `td$IComparable` was emitted bare. FAIL-WITHOUT: this
     // assertion fails because the pre-fix compiler emits the bare
     // `"td$IComparable"` with NO `System.` prefix.
