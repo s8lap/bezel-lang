@@ -12696,7 +12696,35 @@ void ExprTC::checkAssignable(
     // target's base type, so §7.1's distinction is the only thing that fails.
     // The class↔primitive pair whose base types do NOT convert is decided by
     // the §5.1 gate above, which now runs first.
-    if (from->nullable && !to->nullable) { reportNullable(); return; }
+    //
+    // fix #8703 (§14.5 phase 1 / §14.2, v0.361): a still-free CALLEE type
+    // parameter is an INFERENCE SLOT, not a conversion target — §14.5 phase
+    // 1's rule for that position is "a parameter type that is a bare type
+    // parameter X binds X to the argument's static type", so the binding
+    // ALREADY carries the argument's nullability (`T := int?`), and §14.2's
+    // row *(none)* admits "Any type, nullable or not". Judging the
+    // nullable argument against the UNSUBSTITUTED `T` (spelled
+    // non-nullable) therefore rejected a call whose only "failure" was the
+    // very nullability the binding had just taken over.
+    //
+    // MEASURED: `Map<T>(v: T, w: int)` called as `Map(x, 1)` with
+    // `x: int?` was rejected with "the argument `v` to call to `Map` is
+    // nullable but the target type is non-nullable (§7)" — a §7 message
+    // for a §5.1 position that does not exist. The `where T: notnull`
+    // spelling is NOT lost by this: §14.2's `notnull` row excludes a
+    // nullable type and is checked against the INFERRED type argument
+    // (the constraint check on `argSubst`), so that call is still
+    // rejected, with the constraint's own diagnostic.
+    //
+    // Only a BARE callee type parameter is exempt: a COMPOUND target that
+    // mentions one (`Array<T>`) is substituted before this check runs
+    // (the §14.1 substitution in `checkArgsAgainstParams`), so its
+    // nullability is already the binding's.
+    if (from->nullable && !to->nullable &&
+        !isFreeGenericTypeVarRef(to, freeTypeParamNames)) {
+        reportNullable();
+        return;
+    }
     // stdlib §4.3 (conformance cases l4_3_0002, l4_3_0003): the borrowing
     // and owning collection families are UNRELATED — there is no implicit
     // conversion between them. OwningArray<T> does not convert to Array<T>,
