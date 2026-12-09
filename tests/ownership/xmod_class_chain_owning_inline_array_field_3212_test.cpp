@@ -111,7 +111,16 @@ const char* kDecls3212 =
     "  public constructor() n := 1; end constructor; "
     "end LibCell; "
     "public class ClassLib3212 "
-    "  public arr: [2 owned]LibCell; "
+    // fix #10441 (§7.9, §15.1, §15.1.1, v0.361): an owning inline-array
+    // field of a NON-defaultable element type has no default slots — "Non-null
+    // owned slots; no default slots, so initialized explicitly (§7.9)" — so
+    // the field needs a field initializer (or an assignment in every
+    // constructor). The fixture's declaration was `public arr: [2 owned]
+    // LibCell;` with an empty constructor, which §7.9 now refuses; the
+    // initializer discharges it and leaves the row's subject (an owning
+    // inline-array FIELD, which is what the §28.9 trivial-dispose exemption
+    // and its §28.3 auto-drop warning are keyed on) unchanged.
+    "  public arr: [2 owned]LibCell := [new LibCell(), new LibCell()]; "
     "  public constructor() end constructor; "
     "end ClassLib3212;";
 

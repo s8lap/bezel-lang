@@ -27,6 +27,7 @@
 #include "sema/GenericParams.hpp"  // bareTypeParamFieldIsSevenNineStrict — §7.10 (#10182)
 #include "sema/SemaContext.hpp"
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767: the instantiation sites
+#include "sema/TypeResolution.hpp"  // typeHasNoDefault — §7.9 / §17.11 defaultable (#10441)
 #include "sema/Symbol.hpp"
 
 namespace bezel::ownership {
@@ -23792,6 +23793,13 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // §7.10 sends it to §7.9's must-initialize rule unless the clauses on `T`
 // establish defaultable. The rule is the one DefiniteAssignment.cpp's
 // isSevenNineStrictField reads (`sema::bareTypeParamFieldIsSevenNineStrict`).
+//
+// fix #10441 (§7.9, §15.1, §17.11, v0.361): of the three R-2 deferred rows
+// named above, the two INLINE-ARRAY rows are now folded in: "Inline-array
+// fields take this rule through their element type. An inline-array field is
+// defaultable exactly when its element type is (§17.11 — the owning forms
+// included)". The record row (a field whose type is a record with a
+// non-defaultable component) stays deferred — it is not this fix's scope.
 bool isNonNullableReferenceField(const ast::FieldDecl& f,
                                  sema::SemaContext& ctx,
                                  const ast::TypeDecl& owner) {
@@ -23850,12 +23858,26 @@ bool isNonNullableReferenceField(const ast::FieldDecl& f,
             // element of bare type `T` is a non-nullable reference with no
             // default value, so §7.9's must-initialize rule reaches the
             // field — the constructor must initialize it. A `[3]T?` element
-            // array and a `[3]SomeClass` element array keep the previous
-            // answer (the R-2 deferred row is not this fix's scope).
+            // array keeps the previous answer (the R-2 deferred row is not
+            // this fix's scope).
             if (std::optional<bool> strict =
                     sema::bareTypeParamInlineArrayIsSevenNineStrict(owner, rt))
                 return *strict;
-            return false;
+            // fix #10441 (§7.9, §15.1, §17.11, v0.361): "Inline-array
+            // fields take this rule through their element type. An
+            // inline-array field is defaultable exactly when its element
+            // type is (§17.11 — the owning forms included)". An element of a
+            // NON-defaultable type (a non-nullable class type is the common
+            // case) leaves the slots with no default, so §7.9's
+            // must-initialize rule reaches the field; a `[3]Cell?` element
+            // array (a nullable element) and a `[3]int` element array (a
+            // defaultable value type) keep the previous answer.
+            //
+            // The element's defaultability is read from the SHARED §17.11
+            // authority — `sema::typeHasNoDefault`, the same one
+            // DefiniteAssignment.cpp's isSevenNineStrictField reads — so the
+            // two screens classify identically by construction.
+            return sema::typeHasNoDefault(rt->arrayElement, ctx);
         default:
             return false;  // Unit, Error → value/unknown
     }

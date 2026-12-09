@@ -91,6 +91,13 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // reference elements, owning inline arrays) are intentionally NOT folded in
 // here — landing the enum row alone keeps the fix narrowly scoped (#3072).
 //
+// fix #10441 (§7.9, §15.1, §17.11, v0.361): of those three rows, the two
+// INLINE-ARRAY rows are now folded in: "Inline-array fields take this rule
+// through their element type. An inline-array field is defaultable exactly
+// when its element type is (§17.11 — the owning forms included)". The
+// record row (a field whose type is a record with a non-defaultable
+// component) stays deferred — it is not this fix's scope.
+//
 // fix #10182 (§7.10, §7.9, v0.361): `owner` is the declaration the field
 // belongs to. A field of BARE type `T` — one of `owner`'s own type parameters
 // — is §7.9-strict unless `owner`'s clauses on `T` establish defaultable
@@ -171,12 +178,38 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
             // element of bare type `T` is a non-nullable reference with no
             // default value, so §7.9's must-initialize rule reaches the
             // field — the constructor must initialize it. A `[3]T?` element
-            // array and a `[3]SomeClass` element array keep the previous
-            // answer (the R-2 deferred row is not this fix's scope).
+            // array keeps the previous answer (the R-2 deferred row is not
+            // this fix's scope).
             if (std::optional<bool> strict =
                     bareTypeParamInlineArrayIsSevenNineStrict(owner, rt))
                 return *strict;
-            return false;
+            // fix #10441 (§7.9, §15.1, §17.11, v0.361): "Inline-array
+            // fields take this rule through their element type. An
+            // inline-array field is defaultable exactly when its element
+            // type is (§17.11 — the owning forms included)". So the array's
+            // SLOTS are the storage: an element of a NON-defaultable type
+            // (a non-nullable class type is the common case) leaves the
+            // slots with no default, and §7.9's must-initialize rule reaches
+            // the field — the constructor must assign it. A `[3]Cell?`
+            // element array (a nullable element — every nullable type is
+            // defaultable, §17.11) and a `[3]int` element array (a
+            // defaultable value type) keep the previous answer.
+            //
+            // The element's defaultability is read from the SHARED §17.11
+            // authority — `sema::typeHasNoDefault`, the same one the LOCAL
+            // rule above reads for `var a: [3]Cell;` (§7.9, #4419) — so the
+            // field rule and the local rule agree by construction, and the
+            // recursion into a record element's own components (§17.11's
+            // "a record any of whose declared fields is not defaultable")
+            // comes from the one place that already decides it.
+            //
+            // The owning form is the same rule: §15.1.1's own example says
+            // "Non-null owned slots; no default slots, so initialized
+            // explicitly (§7.9)" — `[N owned]Cell` has a non-nullable class
+            // element, so it is §7.9-strict; `[N owned]Cell?` has a
+            // nullable element, so it stays defaultable (§17.11 admits
+            // `default([16 owned]Connection?)`).
+            return typeHasNoDefault(rt->arrayElement, ctx);
         default:
             return false;  // Unit, Error → value/unknown
     }
