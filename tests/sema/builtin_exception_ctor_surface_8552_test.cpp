@@ -51,13 +51,18 @@
 // (`corpus-candidates/`), where the harvest lane turns them into conformance
 // cases.
 
+#include <iostream>
+#include <string>
+
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::diagnosticMessageContains;
 using bezel::test::failedAtCompileTimeWithRealLocation;
+using bezel::test::JitResult;
 using bezel::test::runAot;
+using bezel::test::runAotChecked;
 
 namespace {
 
@@ -233,6 +238,156 @@ BEZEL_TEST(sema_builtin_exception_ctor_surface_8552,
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kThreeArguments));
+}
+
+// ── fix #8552-ff1: the two shapes the FIRST cut of #8552 over-rejected ─────
+//
+// The first cut (f3bdd29c2) checked the `cause` / `inner` position with
+// `common::isExceptionDerivedClass` alone, which is true only for a NAMED
+// class declaration or a built-in exception name. Two programs the spec
+// admits were consequently REFUSED — the base (r30-c1) admits and RUNS both.
+//
+// (1) §14.2 / §3.6 rule 2 / §5.1: a type parameter whose CLASS BOUND reaches
+//     an `Exception`-derived class is statically an `Exception`-derived class
+//     ("a class bound admits Non-nullable subtypes of `SomeClass`"; "A
+//     generic body type-checks under the weakest assumption its constraints
+//     establish"), so §5.1's reference conversion ("class to base class,
+//     transitively") carries it to the `cause: Exception` position §31.4
+//     declares. The `throw` operand rule reads exactly this
+//     (`checkThrowableType`'s `exceptionBoundParam`), and §5.1's assignment
+//     rule reads it too — the SAME `t` is admitted at `var e: Exception := t`
+//     and at `Take(e: Exception)` (the review's `o10_tp_assign` probe), so
+//     the first cut's position contradicted both. It refused the program with
+//     "the argument's type is `TEx`".
+//
+// (2) §31.2.1 "Interface arm types": "a binding arm over an interface binds
+//     `name` at `Exception` […] The binding therefore reads `Message`, is an
+//     argument where an `Exception` is expected, and chains as a cause
+//     (§31.4), whatever interface selected it." The first cut's position
+//     typed the binding at the INTERFACE (`IFailure`) and refused it.
+//
+// BOTH ROWS BELOW RUN THE PROGRAM — the AOT oracle under the ASan/LSan leg
+// (`runAotChecked`, the checked oracle the exception/disposal families use),
+// over 200 iterations — so each asserts the OBSERVABLE (the cause chain's
+// length, summed) and not merely that the compiler stayed quiet.
+
+// Every diagnostic the harness produced, concatenated — the sanitizer report
+// the AOT harness embeds in the diagnostic message when ASan / LSan fires.
+std::string diagnosticText(const JitResult& r) {
+    std::string out;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        out += d.message;
+        out += '\n';
+    }
+    return out;
+}
+
+// The program ran to completion: it compiled, the sanitizer leg really ran
+// (a toolchain SKIP fails the row instead of passing it silently), it exited
+// normally with the program's own exit code and the exact expected output,
+// and neither AddressSanitizer nor the runtime's §28.9 over-release check
+// fired.
+void didNotCrash(const JitResult& r, int exitCode, const std::string& out) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, exitCode);
+    BEZEL_EXPECT_EQ(r.stdoutText, out);
+    const std::string text = diagnosticText(r);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") ==
+                      std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
+}
+
+// LeakSanitizer counted nothing: 0 leaked allocations, 0 leaked bytes. LSan
+// prints a SUMMARY line only when it finds a leak, so "no summary" is 0.
+void assertNoLeak(const JitResult& r) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    const std::string text = diagnosticText(r);
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary =
+        bezel::test::aot_detail::parseLeakSummary(text, leakedBytes,
+                                                   leakedAllocs);
+    const unsigned long long leakedAllocations = sawSummary ? leakedAllocs : 0ull;
+    const unsigned long long leakedByteCount = sawSummary ? leakedBytes : 0ull;
+    if (sawSummary)
+        std::cout << "    [ LEAK COUNT ] " << leakedAllocations
+                  << " allocation(s) / " << leakedByteCount
+                  << " byte(s) leaked (expected 0 / 0)\n";
+    BEZEL_EXPECT_EQ(leakedAllocations, 0ull);
+    BEZEL_EXPECT_EQ(leakedByteCount, 0ull);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: LeakSanitizer") == std::string::npos);
+}
+
+void expectClean(const JitResult& r, int exitCode, const std::string& out) {
+    didNotCrash(r, exitCode, out);
+    assertNoLeak(r);
+}
+
+// (1) The type parameter's class bound. `Wrap<TEx>(t: TEx): Exception where
+// TEx: Exception` — inside the generic body `t` is an `Exception`-derived
+// class (§14.2), so it is a legal `cause` (§31.4's `cause: Exception`, §5.1's
+// reference conversion).
+//
+// The 200-iteration loop makes the cause-chain snapshot visible 200 times (a
+// one-shot construction can hide a wrong disposal), and the SUM is the
+// observable: each wrapper's `CauseChain` holds exactly one entry — the
+// `ArgumentException` it was given.
+BEZEL_TEST(sema_builtin_exception_ctor_surface_8552,
+           cause_is_type_param_with_exception_bound_admitted_s31_4) {
+    const std::string src =
+        "module M;\n"
+        "class C\n"
+        "  public static method Wrap<TEx>(t: TEx): Exception where TEx: Exception\n"
+        "    return new Exception(\"wrapped\", t);\n"
+        "  end Wrap;\n"
+        "  public static method Main(): int\n"
+        "    var n: int := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      using var a := new ArgumentException(\"a\");\n"
+        "      using var w := Wrap<ArgumentException>(a);\n"
+        "      n := n + w.CauseChain.Count;\n"
+        "    end for;\n"
+        "    Console.WriteLine(n);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    const JitResult r = runAotChecked(src);
+    expectClean(r, 0, "200\n");
+}
+
+// (2) The catch-arm binding over an interface. §31.2.1 types `var f: IFailure`
+// at `Exception` and says the binding "is an argument where an `Exception` is
+// expected, and chains as a cause (§31.4), whatever interface selected it" —
+// so `new Exception("w", f)` is a legal `cause`.
+//
+// The arm body is a `do … end` block (the §31.2.2 ArmBody form 3), so the
+// wrapper exception is BOUND (`using var`) and disposed — the unbound
+// temporary of the one-expression spelling is a §28.3.11 unbound owned
+// temporary, and this row is about the CAUSE position, not about that.
+BEZEL_TEST(sema_builtin_exception_ctor_surface_8552,
+           cause_is_interface_catch_arm_binding_admitted_s31_2_1) {
+    const std::string src =
+        "module M;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    var n: int := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      try\n"
+        "        throw new TimeoutException(\"t\");\n"
+        "      catch\n"
+        "        var f: IFailure =>\n"
+        "          do\n"
+        "            using var w := new Exception(\"w\", f);\n"
+        "            n := n + w.CauseChain.Count;\n"
+        "          end\n"
+        "      end try;\n"
+        "    end for;\n"
+        "    Console.WriteLine(n);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n";
+    const JitResult r = runAotChecked(src);
+    expectClean(r, 0, "200\n");
 }
 
 }  // namespace

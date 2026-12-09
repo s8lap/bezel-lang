@@ -2453,6 +2453,59 @@ void ExprTC::checkBuiltinNullableCtorArgs(const ast::NewExpr& ne,
 // that does not fire, never a false one. The arithmetic is `checkAssignable`'s,
 // the very conversion every other typed position uses (as `Array<T>`'s capacity
 // does), so the constant narrowing and the widening table are not restated.
+// fix #8552-ff1 (§14.2 / §3.6 rule 2 / §5.1 / §31.4, v0.361): is `ty` a bare
+// generic type parameter whose CLASS BOUND reaches an `Exception`-derived
+// class?
+//
+// §14.2: "a class bound admits Non-nullable subtypes of `SomeClass` (the class
+// itself and its descendants)"; §3.6 rule 2: "A generic body type-checks under
+// the weakest assumption its constraints establish". So inside
+// `method Wrap<TEx>(t: TEx): Exception where TEx: Exception`, the operand `t`
+// is statically an `Exception`-derived class, and §5.1's reference conversion
+// ("class to base class, transitively, up to `Object`") carries it to the
+// `cause: Exception` position §31.4 declares.
+//
+// The predicate is the `throw` operand rule's OWN (`checkThrowableType`'s
+// `exceptionBoundParam`), read through the same two helpers, so the two sites
+// cannot drift — the `throw` rule admits the operand, and the `cause` /
+// `inner` position admits the same value at the same type.
+bool ExprTC::builtinExceptionBoundTypeParam(const TypeRef* ty) {
+    if (!ty || ty->kind != TypeRef::Kind::Named || ty->declaration)
+        return false;
+    std::string_view n = namedRefSimpleName(ty);
+    if (n.empty() || !isEnclosingTypeParamName(n)) return false;
+    return !typeParamBuiltinExceptionBase(n).empty();
+}
+
+// fix #8552-ff1 (§31.2.1 "Interface arm types", v0.361): is `value` a
+// CATCH-ARM BINDING over an INTERFACE?
+//
+// §31.2.1: "An interface named in an arm is a filter: the arm takes exactly
+// the throwables whose class implements it. It does not type a binding. […]
+// a binding arm over an interface binds `name` at `Exception` […] The binding
+// therefore reads `Message`, is an argument where an `Exception` is expected,
+// and chains as a cause (§31.4), whatever interface selected it."
+//
+// The compiler types the binding at the INTERFACE today (`catchArmNcb` returns
+// the single listed type) — a separate, pre-existing typing defect, NOT this
+// fix's to make — so the `cause` / `inner` position, where §31.2.1 says the
+// binding IS an `Exception` argument, has to admit the binding itself.
+//
+// NARROWLY: the test is on the SYMBOL (a catch-arm binding — `LocalSymbol`'s
+// `isCatchBinding`), not on the type: an interface-typed value from anywhere
+// else stays refused at this position (§31.1: "no interface derives from
+// `Exception`").
+bool ExprTC::isInterfaceArmCatchBinding(const ast::Expr& value) {
+    Symbol* sym = ctx_.exprSymbol(value);
+    const LocalSymbol* ls = dynamic_cast<const LocalSymbol*>(sym);
+    if (!ls || !ls->isCatchBinding) return false;
+    const TypeRef* dt = ls->declType;
+    if (!dt || dt->kind != TypeRef::Kind::Named) return false;
+    if (dt->declaration)
+        return dt->declaration->kind == ast::TypeDeclKind::Interface;
+    return common::isBuiltinInterfaceHead(namedRefSimpleName(dt));
+}
+
 void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
                                       const std::string& head) {
     // fix #9146 (stdlib §4.14, §27.1.1 fourth bullet, §28.3.5 rows 1 and 4,
@@ -3036,6 +3089,15 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
         // predicate for "an `Exception`-derived class" (the one the `throw`
         // operand rule reads), so the two cannot drift.
         //
+        // TWO further shapes are §5.1-convertible to `Exception` and are
+        // admitted below: a type parameter whose class bound reaches an
+        // `Exception`-derived class (§14.2 / §3.6 rule 2 — the `throw` rule's
+        // own `exceptionBoundParam` reading), and a catch-arm binding over an
+        // interface (§31.2.1 "Interface arm types" — the binding IS an
+        // `Exception` argument "whatever interface selected it"). Both are
+        // fix #8552-ff1's additions; before them this position over-rejected
+        // two programs the base admitted.
+        //
         // Before this the position carried NO type opinion at all (the
         // vocabulary named the scalar and interface kinds only), so
         // `new Exception("a", "b")` — a `string` where an `Exception` is
@@ -3044,6 +3106,35 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
         // an `int` slot and aborted the LLVM verifier.
         if (exceptionTarget) {
             if (isExceptionDerivedClass(argTy)) continue;  // admitted
+            // fix #8552-ff1 (§14.2 / §3.6 rule 2 / §5.1 / §31.4, v0.361): a
+            // bare type parameter whose CLASS BOUND reaches an
+            // `Exception`-derived class is statically an `Exception`-derived
+            // class, and §5.1's reference conversion ("class to base class,
+            // transitively") carries it to the `cause: Exception` position
+            // §31.4 declares. The `throw` operand rule reads exactly this
+            // (`checkThrowableType`'s `exceptionBoundParam`), so the position
+            // reads the same predicate — `new Exception("wrapped", t)` with
+            // `where TEx: Exception` is the same shape the `throw` rule
+            // admits, and §5.1's assignment reading (§5.1, `var e: Exception
+            // := t`) admits it too.
+            if (builtinExceptionBoundTypeParam(argTy)) continue;  // admitted
+            // fix #8552-ff1 (§31.2.1 "Interface arm types", v0.361): "a
+            // binding arm over an interface binds `name` at `Exception` […]
+            // The binding therefore reads `Message`, is an argument where an
+            // `Exception` is expected, and chains as a cause (§31.4),
+            // whatever interface selected it." So a catch-arm binding over an
+            // interface IS an `Exception` argument here, and the position
+            // admits it.
+            //
+            // NARROWLY: only a CATCH-ARM BINDING is admitted (the symbol's
+            // own `isCatchBinding`), so an interface-typed value from
+            // anywhere else stays refused at this position — §31.1: "no
+            // interface derives from `Exception`". The binding's own static
+            // type is the INTERFACE today (`catchArmNcb` returns the single
+            // listed type) — a separate, pre-existing typing defect, which
+            // this fix does NOT make: only this position reads §31.2.1's
+            // "is an argument where an `Exception` is expected" clause.
+            if (isInterfaceArmCatchBinding(*arg.value)) continue;  // admitted
             ctx_.diagnostics().report(
                 Severity::Error, arg.value->span.begin,
                 "the `" + std::string(pname) + "` argument of the `" + head +

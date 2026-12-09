@@ -4248,6 +4248,26 @@ private:
     // one — or "" when none does.
     std::string_view typeParamBuiltinExceptionBase(std::string_view paramName);
 
+    // fix #8552-ff1 (§14.2 / §3.6 rule 2 / §5.1 / §31.4, v0.361): is `ty` a
+    // bare generic type parameter whose CLASS BOUND reaches an
+    // `Exception`-derived class? This is the `throw` operand rule's own
+    // `exceptionBoundParam` predicate (`checkThrowableType`), read here so the
+    // two sites cannot drift: a type parameter is a declaration-less Named ref
+    // whose name is a type parameter of the enclosing declaration, and
+    // `typeParamBuiltinExceptionBase` walks the bound chain (`where TEx:
+    // Exception`, `where TEx: U`, a user class deriving from a built-in
+    // exception).
+    bool builtinExceptionBoundTypeParam(const TypeRef* ty);
+
+    // fix #8552-ff1 (§31.2.1 "Interface arm types", v0.361): is `value` a
+    // CATCH-ARM BINDING whose arm type is an INTERFACE? §31.2.1 types such a
+    // binding at `Exception` and says it "is an argument where an `Exception`
+    // is expected, and chains as a cause (§31.4), whatever interface selected
+    // it". The compiler types the binding at the INTERFACE today (a separate,
+    // pre-existing typing defect), so the `cause` / `inner` position admits
+    // the binding itself.
+    bool isInterfaceArmCatchBinding(const ast::Expr& value);
+
     // stdlib §2.14 / §2.15 (v0.360, #9511 / #2349): does the enclosing
     // declaration's constraint set bound `paramName` by the DECLARATION-LESS
     // built-in interface `iface` (`ISerializable`, `IDeserializable`) —
